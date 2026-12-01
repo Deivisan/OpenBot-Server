@@ -4,6 +4,15 @@
 
 > Estado: **0.2.0** — primeira release pública. Testado de ponta a ponta em um celular real (veja [Configuração testada](#configuração-testada)).
 
+
+[![Release](https://img.shields.io/github/v/release/Deivisan/openbot-android-server?color=a855f7&label=release)](https://github.com/Deivisan/openbot-android-server/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-ec4899)](LICENSE)
+[![Android](https://img.shields.io/badge/android-arm64-34d399)](https://github.com/Deivisan/openbot-android-server)
+[![KernelSU Next](https://img.shields.io/badge/KernelSU-Next%20v3.4.2-a855f7)](https://github.com/KernelSU-Next/KernelSU-Next)
+[![Landing page](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/openbot-android-server/)
+
+**[ Landing page (EN)](https://deivisan.github.io/openbot-android-server/) · [(PT-BR)](https://deivisan.github.io/openbot-android-server/pt-br.html) · [Docs](docs/architecture.md)**
+
 ---
 
 ## Por quê
