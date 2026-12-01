@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  syntax:
+    name: scripts and structure
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shell syntax
+        run: |
+          fail=0
+          for f in $(git ls-files '*.sh' 'module/bin/*'); do
+            case "$f" in
+              *openbot-headless) bash -n "$f" || fail=1 ;;
+              *) sh -n "$f" || fail=1 ;;
+            esac
+          done
+          exit $fail
+
+      - name: module.prop sanity
+        run: |
+          for k in id name version versionCode author description; do
+            grep -q "^$k=" module/module.prop || { echo "faltando $k"; exit 1; }
+          done
+          echo "module.prop ok"
+
+      - name: panel is self-contained
+        run: |
+          test -f module/webroot/index.html
+          ! grep -qE 'src="https?://|href="https?://.*\.(css|js)' module/webroot/index.html \
+            || { echo "o painel não deve carregar CSS/JS externos"; exit 1; }
+          echo "panel ok"
+
+      - name: docs assets exist
+        run: |
+          for f in $(grep -oE 'src="[a-zA-Z0-9_./-]+\.(png|svg|html)"' docs/index.html docs/pt-br.html | cut -d'"' -f2 | sort -u); do
+            [ -e "docs/$f" ] || { echo "faltando docs/$f"; exit 1; }
+          done
+          echo "assets ok"
+
+      - name: container files present
+        run: |
+          test -f container/Dockerfile
+          test -f container/compose.yaml
+          sh -n container/entrypoint.sh
+          echo "container ok"

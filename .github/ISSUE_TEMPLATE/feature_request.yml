@@ -1,0 +1,32 @@
+name: Feature request
+description: An idea that fits the project's contracts
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project is intentionally a set of small adapters. Before proposing, check the
+        contracts in `docs/architecture.md`: runtime, root, control surface, host, clients.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do that is hard today?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Proposed solution
+      description: Which piece would change (runtime, control surface, host, docs, other)?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: I can implement this myself (PR welcome)
+        - label: This needs a new access level / runtime (worth discussing first)

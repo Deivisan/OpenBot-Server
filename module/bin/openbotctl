@@ -16,7 +16,7 @@ set -u
 MODDIR=$(cd "${0%/*}/.." 2>/dev/null && pwd)
 [ -n "$MODDIR" ] || MODDIR=/data/adb/modules/OpenBot
 STATE=${OPENBOT_MODULE_STATE:-/data/adb/openbot}
-VERSION=0.1.0
+VERSION=0.0.1
 ARCH=${ARCH_ROOT:-/data/arch}
 ENTER=${OPENBOT_HEADLESS_ENTRY:-/usr/local/bin/openbot-headless}
 HOST_LOG=$ARCH/var/lib/openbot/openbot-headless.log

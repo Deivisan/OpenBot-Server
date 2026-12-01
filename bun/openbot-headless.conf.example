@@ -1,4 +1,4 @@
-# openbot-headless 0.1.0 — overrides (descomente o que precisar)
+# openbot-headless 0.0.1 — overrides (descomente o que precisar)
 # OPENBOT_HEADLESS_WORKDIR=/opt/openbot
 # OPENBOT_HEADLESS_BUN=/var/lib/openbot/.config/OpenBot/provider-runtimes/bun/linux-arm64/1.4.5/bin/bun
 # OPENBOT_HEADLESS_MODEL=opencode/deepseek-v4.1-flash-free

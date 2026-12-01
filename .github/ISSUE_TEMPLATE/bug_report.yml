@@ -1,0 +1,60 @@
+name: Bug report
+description: Something does not work the way it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please check `docs/limitations.md` first —
+        "no browser" and "no desktop renderer" are by design.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Expected vs. actual, in one or two sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. open the panel
+        2. tap Reiniciar
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime
+      options:
+        - KernelSU / KernelSU Next module + chroot
+        - Magisk / APatch module + chroot
+        - Termux (no root)
+        - Docker
+        - Podman
+        - other (describe below)
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device and Android version
+      placeholder: POCO X7 Pro 5G (rodin), Android 17
+  - type: input
+    id: version
+    attributes:
+      label: Project version
+      description: module.prop version, or `openbot-headless status --json | grep version`
+      placeholder: 0.0.1
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        `sh /data/adb/modules/OpenBot/bin/openbotctl logs 60`, `/data/adb/openbot/webui.log`,
+        and the output of `openbot-headless status --json`. Redact e-mails and tokens.
+      render: shell

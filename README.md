@@ -15,7 +15,7 @@ surface**, not the product.
 [![Root](https://img.shields.io/badge/root-optional%20%C2%B7%20any%20manager-a855f7)](docs/access-and-control.md)
 [![Landing](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/openbot-android-server/)
 
-**[Landing (EN)](https://deivisan.github.io/openbot-android-server/) · [(PT-BR)](https://deivisan.github.io/openbot-android-server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md)**
+**[Landing (EN)](https://deivisan.github.io/openbot-android-server/) · [(PT-BR)](https://deivisan.github.io/openbot-android-server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
 
 ---
 
