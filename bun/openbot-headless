@@ -1,0 +1,414 @@
+#!/bin/bash
+# openbot-headless — ciclo de vida do host OpenBot em Bun, dentro do chroot.
+#
+# O host headless é o runtime PADRÃO do OpenBot no rodin: o app fala WebRTC com
+# este processo (register -> ticket -> Signal -> DataChannels) e o Electron fica
+# como fallback (`OPENBOT_SERVER=electron`).
+#
+# Uso:
+#   openbot-headless start|stop|restart|status [--json]|metrics [--json]
+#   openbot-headless is-active        (0 = rodando, 3 = parado)
+#   openbot-headless logs [linhas]
+#   openbot-headless enable|disable   (marca/limpa o stop manual persistente)
+#   openbot-headless config           (mostra a configuração efetiva)
+#
+# Variáveis (ou /etc/openbot-headless.conf):
+#   OPENBOT_HEADLESS_WORKDIR   árvore do fork com packages/server-headless (default)
+#   OPENBOT_HEADLESS_BUN       binário Bun (default: runtime pinado do OpenBot)
+#   OPENBOT_HEADLESS_MODEL     modelo padrão do host
+#   OPENBOT_HEADLESS_USER_DATA userData do OpenBot (default: o real)
+#   OPENBOT_HEADLESS_LOG       log do host
+#   OPENBOT_PERSIST_DIR        estado persistente (default /mnt/data-android/adb/openbot)
+set -uo pipefail
+
+CONFIG=${OPENBOT_HEADLESS_CONFIG:-/etc/openbot-headless.conf}
+# shellcheck disable=SC1090
+[ -r "$CONFIG" ] && . "$CONFIG"
+
+RUNDIR=${OPENBOT_HEADLESS_RUNTIME:-/run/openbot-headless}
+SOCKET=$RUNDIR/control.sock
+PIDFILE=$RUNDIR/openbot.pid
+CPU_CACHE=$RUNDIR/cpu.cache
+PERSIST=${OPENBOT_PERSIST_DIR:-/mnt/data-android/adb/openbot}
+MANUAL_STOP=$PERSIST/manual-stop
+LEGACY_MANUAL_STOP=/run/openbot-up.manual-stop
+SERVICE_USER=${OPENBOT_SERVICE_USER:-openbot}
+SERVICE_HOME=/var/lib/$SERVICE_USER
+USER_DATA=${OPENBOT_HEADLESS_USER_DATA:-$SERVICE_HOME/.config/OpenBot}
+LOG=${OPENBOT_HEADLESS_LOG:-$SERVICE_HOME/openbot-headless.log}
+WORKDIR=${OPENBOT_HEADLESS_WORKDIR:-/opt/openbot}
+MODEL=${OPENBOT_HEADLESS_MODEL:-opencode/deepseek-v4.1-flash-free}
+START_TIMEOUT=${OPENBOT_HEADLESS_START_TIMEOUT:-45}
+STOP_TIMEOUT=${OPENBOT_HEADLESS_STOP_TIMEOUT:-20}
+
+find_bun() {
+  if [ -n "${OPENBOT_HEADLESS_BUN:-}" ] && [ -x "$OPENBOT_HEADLESS_BUN" ]; then
+    printf '%s\n' "$OPENBOT_HEADLESS_BUN"; return 0
+  fi
+  local candidate
+  for candidate in \
+    "$SERVICE_HOME/.config/OpenBot/provider-runtimes/bun/linux-arm64/1.4.5/bin/bun" \
+    "$SERVICE_HOME"/.config/OpenBot/provider-runtimes/bun/linux-arm64/*/bin/bun \
+    /usr/local/bin/bun \
+    "$SERVICE_HOME/.bun/bin/bun"
+  do
+    [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  command -v bun 2>/dev/null || return 1
+}
+
+bun_pid() {
+  local pid
+  if [ -r "$PIDFILE" ]; then
+    pid=$(cat "$PIDFILE" 2>/dev/null)
+    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q "server-headless/src/main.ts"; then
+      printf '%s\n' "$pid"; return 0
+    fi
+  fi
+  # Adota um host já em execução (subido por outro caminho).
+  # `read` é builtin: sem um `cat` por pid, a varredura de ~600 processos cai
+  # de ~3 s para poucos ms (era isso que fazia o status demorar com host parado).
+  local comm line
+  for pid in /proc/[0-9]*; do
+    pid=${pid#/proc/}
+    comm=""
+    read -r comm <"/proc/$pid/comm" 2>/dev/null || true
+    [ "$comm" = "bun" ] || continue
+    line=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
+    case "$line" in
+      *server-headless/src/main.ts*) printf '%s\n' "$pid"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# /proc/<pid>/stat tem o nome do processo entre parênteses; campos depois do
+# último ")" deslocam em 2. Índices aqui já são pós-deslocamento.
+stat_after() { awk '{ sub(/.*\) /,""); print $'"$1"' }' "/proc/$2/stat" 2>/dev/null; }
+proc_pgid() { stat_after 3 "$1"; }
+proc_start_ticks() { stat_after 20 "$1"; }
+proc_rss_kb() { awk '/^VmRSS:/{print $2}' "/proc/$1/status" 2>/dev/null; }
+proc_threads() { awk '/^Threads:/{print $2}' "/proc/$1/status" 2>/dev/null; }
+
+# Árvore (bun -> ACP) em uma passada de `ps`; o CPU é amostrado ao vivo em 0.5 s
+# (o pcpu do ps é a média desde o início e enganaria no painel).
+tree_pids() {
+  ps -e -o pid=,ppid= 2>/dev/null | awk -v root="$1" '
+    { pid=$1; par[pid]=$2; all[pid]=1 }
+    END {
+      q[1]=root; n=1; seen[root]=1
+      for (i=1;i<=n;i++) for (p in all) if (par[p]==q[i] && !seen[p]) { seen[p]=1; q[++n]=p }
+      for (i=1;i<=n;i++) print q[i]
+    }'
+}
+
+tree_ticks() { # "pids" -> soma de utime+stime
+  local s=0 p
+  for p in $1; do
+    s=$((s + $(stat_after 12 "$p") + $(stat_after 13 "$p")))
+  done
+  printf '%s' "$s"
+}
+
+tree_metrics() { # root -> "rss_kb cpu_pct"
+  local root=$1 pids pid rss=0 hz t=0 now prev_t="" prev_now="" pct="" t0 n0 t2 n2
+  pids=$(tree_pids "$root")
+  for pid in $pids; do
+    rss=$((rss + $(proc_rss_kb "$pid" 2>/dev/null || echo 0)))
+  done
+  hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+  # CPU em % do TOTAL de núcleos (0-100). Medir por núcleo dava 166%, que
+  # parece erro visual no painel.
+  local nc
+  nc=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null)
+  [ -n "$nc" ] && [ "$nc" -gt 0 ] 2>/dev/null || nc=1
+  t=$(tree_ticks "$pids")
+  now=$(awk '{print $1}' /proc/uptime)
+  # Reusa a amostra anterior (a diferença de ticks / tempo real dá o %): status
+  # fica instantâneo em vez de dormir 0.5 s a cada chamada do painel.
+  [ -r "$CPU_CACHE" ] && read -r prev_t prev_now <"$CPU_CACHE" 2>/dev/null
+  if [ -n "${prev_t:-}" ] && [ -n "${prev_now:-}" ]; then
+    pct=$(awk -v a="$t" -v b="$prev_t" -v n="$now" -v p="$prev_now" -v hz="$hz" -v nc="$nc" \
+      'BEGIN{d=a-b; dt=n-p; if(d<0)d=0; if(dt<=0)exit; v=d/hz/dt*100/nc; if(v>100)v=100; printf "%.1f", v}')
+  fi
+  if [ -z "$pct" ]; then
+    t0=$t; n0=$now
+    sleep 0.4
+    t2=$(tree_ticks "$pids"); n2=$(awk '{print $1}' /proc/uptime)
+    pct=$(awk -v a="$t2" -v b="$t0" -v n="$n2" -v p="$n0" -v hz="$hz" -v nc="$nc" \
+      'BEGIN{d=a-b; dt=n-p; if(d<0)d=0; if(dt<=0)dt=0.4; v=d/hz/dt*100/nc; if(v>100)v=100; printf "%.1f", v}')
+    t=$t2; now=$n2
+  fi
+  printf '%s %s %s\n' "$t" "$now" "$rss" >"$CPU_CACHE" 2>/dev/null || true
+  printf '%d %s' "$rss" "$pct"
+}
+
+uptime_seconds() {
+  local start ticks uptime hz
+  start=$(proc_start_ticks "$1"); [ -n "$start" ] || { echo 0; return; }
+  hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+  uptime=$(awk '{print $1}' /proc/uptime)
+  awk -v u="$uptime" -v s="$start" -v hz="$hz" 'BEGIN{v=u-s/hz; if(v<0)v=0; printf "%d", v}'
+}
+
+socket_status() { # key=value da control socket
+  [ -S "$SOCKET" ] || return 1
+  curl -sS --max-time 4 --unix-socket "$SOCKET" http://openbot/v1/status 2>/dev/null
+}
+
+ensure_dirs() {
+  mkdir -p "$RUNDIR" "$PERSIST" 2>/dev/null || true
+  chown "$SERVICE_USER:$SERVICE_USER" "$RUNDIR" 2>/dev/null || true
+  chmod 700 "$RUNDIR" 2>/dev/null || true
+}
+
+manual_stopped() { [ -e "$MANUAL_STOP" ] || [ -e "$LEGACY_MANUAL_STOP" ]; }
+
+UNPRIV=${OPENBOT_HEADLESS_ALLOW_UNPRIVILEGED:-0}
+
+require_root() {
+  # Termux (sem root) usa o mesmo controlador: dono do processo é o próprio usuário.
+  [ "$UNPRIV" = 1 ] && return 0
+  [ "$(id -u)" -eq 0 ] || { echo "openbot-headless: execute como root" >&2; exit 1; }
+}
+
+clear_manual_stop() {
+  rm -f "$MANUAL_STOP" "$LEGACY_MANUAL_STOP" 2>/dev/null || true
+}
+
+write_manual_stop() {
+  mkdir -p "$PERSIST" 2>/dev/null || true
+  : >"$MANUAL_STOP" 2>/dev/null || true
+  : >"$LEGACY_MANUAL_STOP" 2>/dev/null || true
+}
+
+cmd_start() {
+  require_root
+  local pid bun
+  if pid=$(bun_pid); then
+    printf '%s\n' "$pid" >"$PIDFILE" 2>/dev/null || true
+    echo "já está rodando (pid $pid)"
+    cmd_status_short
+    return 0
+  fi
+  bun=$(find_bun) || { echo "openbot-headless: Bun não encontrado" >&2; return 1; }
+  if [ ! -f "$WORKDIR/packages/server-headless/src/main.ts" ]; then
+    echo "openbot-headless: árvore do host ausente em $WORKDIR" >&2
+    return 1
+  fi
+  if [ "$UNPRIV" != 1 ] && ! id "$SERVICE_USER" >/dev/null 2>&1; then
+    echo "openbot-headless: usuário $SERVICE_USER não existe" >&2
+    return 1
+  fi
+
+  # Um start por vez: o boot, o login e a WebUI podem chamar juntos.
+  exec 8>>"$RUNDIR/start.lock" || return 1
+  flock -w 60 8 || { echo "openbot-headless: start concorrente" >&2; return 1; }
+  if pid=$(bun_pid); then
+    echo "já está rodando (pid $pid)"
+    return 0
+  fi
+
+  ensure_dirs
+  clear_manual_stop
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+  # append + rotação: truncar escondia por que o host caiu
+  if [ -f "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt 2000000 ]; then
+    mv -f "$LOG" "$LOG.1" 2>/dev/null || true
+  fi
+  : >>"$LOG" 2>/dev/null || true
+  chown "$SERVICE_USER:$SERVICE_USER" "$LOG" 2>/dev/null || true
+  echo "$(date '+%F %T') start: $WORKDIR (bun $bun, userData $USER_DATA)" >>"$LOG"
+
+  local launch="cd '$WORKDIR' && '$bun' run packages/server-headless/src/main.ts; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
+  if [ "$UNPRIV" = 1 ]; then
+    setsid env \
+      HOME="$HOME" \
+      XDG_RUNTIME_DIR="$RUNDIR" \
+      OPENBOT_HEADLESS_USER_DATA="$USER_DATA" \
+      OPENBOT_HEADLESS_CONTROL_DIR="$RUNDIR" \
+      OPENBOT_HEADLESS_MODEL="$MODEL" \
+      /bin/sh -c "$launch" >>"$LOG" 2>&1 &
+  else
+    setsid runuser -u "$SERVICE_USER" -- env \
+      HOME="/var/lib/$SERVICE_USER" \
+      XDG_RUNTIME_DIR="$RUNDIR" \
+      OPENBOT_HEADLESS_USER_DATA="$USER_DATA" \
+      OPENBOT_HEADLESS_CONTROL_DIR="$RUNDIR" \
+      OPENBOT_HEADLESS_MODEL="$MODEL" \
+      /bin/sh -c "$launch" >>"$LOG" 2>&1 &
+  fi
+  local leader=$!
+  printf '%s\n' "$leader" >"$RUNDIR/launcher.pid" 2>/dev/null || true
+
+  local waited=0
+  while [ "$waited" -lt "$START_TIMEOUT" ]; do
+    sleep 1; waited=$((waited + 1))
+    if pid=$(bun_pid); then
+      printf '%s\n' "$pid" >"$PIDFILE" 2>/dev/null || true
+      if [ -S "$SOCKET" ] && socket_status | grep -q '^account='; then
+        echo "start: online em ${waited}s (pid $pid)"
+        cmd_status_short
+        return 0
+      fi
+    fi
+    if ! kill -0 "$leader" 2>/dev/null && ! pid=$(bun_pid); then
+      echo "openbot-headless: o host morreu ao iniciar; veja $LOG" >&2
+      tail -n 15 "$LOG" 2>/dev/null || true
+      return 1
+    fi
+  done
+  if pid=$(bun_pid); then
+    printf '%s\n' "$pid" >"$PIDFILE" 2>/dev/null || true
+    echo "start: processo vivo (pid $pid) mas a control socket ainda não respondeu" >&2
+    return 1
+  fi
+  echo "openbot-headless: start não confirmou em ${START_TIMEOUT}s" >&2
+  tail -n 15 "$LOG" 2>/dev/null || true
+  return 1
+}
+
+cmd_stop() {
+  require_root
+  local pid pgid leader waited=0
+  write_manual_stop
+  if ! pid=$(bun_pid); then
+    rm -f "$PIDFILE" "$SOCKET" "$RUNDIR/launcher.pid" 2>/dev/null || true
+    echo "já está parado"
+    return 0
+  fi
+  pgid=$(proc_pgid "$pid"); [ -n "$pgid" ] || pgid=$pid
+  echo "$(date '+%F %T') stop: pid $pid pgid $pgid" >>"$LOG"
+  kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  while [ "$waited" -lt "$STOP_TIMEOUT" ]; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1; waited=$((waited + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    sleep 1
+  fi
+  leader=$(cat "$RUNDIR/launcher.pid" 2>/dev/null || true)
+  [ -n "$leader" ] && kill -TERM "$leader" 2>/dev/null || true
+  rm -f "$PIDFILE" "$SOCKET" "$RUNDIR/launcher.pid" 2>/dev/null || true
+  echo "parado em ${waited}s"
+}
+
+cmd_restart() {
+  cmd_stop
+  cmd_start
+}
+
+cmd_status_short() {
+  local pid
+  if ! pid=$(bun_pid); then echo "offline (parado)"; return 3; fi
+  local line
+  line=$(socket_status 2>/dev/null | awk -F= '/^(account|server|server_message)=/{printf "%s%s", sep, $2; sep=" | "}')
+  echo "online pid=$pid${line:+ | $line}"
+}
+
+status_pairs() {
+  local pid phase=offline account= email= server= remote= message= version= started= rss= threads= cpu=
+  if pid=$(bun_pid); then
+    phase=running
+    local stats rss_kb cpu_pct
+    stats=$(tree_metrics "$pid"); rss_kb=${stats%% *}; cpu_pct=${stats##* }
+    rss=$(( ${rss_kb:-0} / 1024 ))
+    cpu=$cpu_pct
+    threads=$(proc_threads "$pid")
+    started=$(uptime_seconds "$pid")
+    local raw
+    raw=$(socket_status 2>/dev/null) || raw=""
+    if [ -n "$raw" ]; then
+      phase=$(printf '%s\n' "$raw" | awk -F= '$1=="server"{print ($2=="online"?"online":"starting")}')
+      account=$(printf '%s\n' "$raw" | awk -F= '$1=="account"{print $2}')
+      email=$(printf '%s\n' "$raw" | awk -F= '$1=="email"{print $2}')
+      server=$(printf '%s\n' "$raw" | awk -F= '$1=="server_name"{print substr($0, index($0,"=")+1)}')
+      remote=$(printf '%s\n' "$raw" | awk -F= '$1=="server"{print $2}')
+      message=$(printf '%s\n' "$raw" | awk -F= '$1=="server_message"{print substr($0, index($0,"=")+1)}')
+      version=$(printf '%s\n' "$raw" | awk -F= '$1=="version"{print $2}')
+      [ -n "$phase" ] || phase=running
+    else
+      phase=starting
+    fi
+  fi
+  printf 'running=%s\n' "$([ -n "${pid:-}" ] && echo 1 || echo 0)"
+  printf 'pid=%s\n' "${pid:-}"
+  printf 'phase=%s\n' "$phase"
+  printf 'account=%s\n' "$account"
+  printf 'email=%s\n' "$email"
+  printf 'server=%s\n' "$server"
+  printf 'remote=%s\n' "$remote"
+  printf 'message=%s\n' "$message"
+  printf 'version=%s\n' "$version"
+  printf 'uptime_s=%s\n' "${started:-0}"
+  printf 'rss_mb=%s\n' "${rss:-0}"
+  printf 'threads=%s\n' "${threads:-0}"
+  printf 'cpu_pct=%s\n' "${cpu:-0}"
+  printf 'manual_stop=%s\n' "$(manual_stopped && echo 1 || echo 0)"
+}
+
+cmd_status() {
+  if [ "${1:-}" = "--json" ]; then status_pairs | awk -F= 'BEGIN{printf "{"} {gsub(/"/,"\\\"",$2); printf "%s\"%s\":\"%s\"", (NR>1?",":""), $1, $2} END{print "}"}'
+  else status_pairs; fi
+}
+
+host_metrics() {
+  local mem_total used swap_proc load cores temp battery charging model
+  mem_total=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+  used=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print int((t-a)/1024)}' /proc/meminfo)
+  swap_proc=$(awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} END{print int((t-f)/1024)}' /proc/meminfo)
+  load=$(awk '{print $1}' /proc/loadavg)
+  cores=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
+  temp=$(awk '{printf "%.1f", $1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+  battery=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
+  charging=$(cat /sys/class/power_supply/battery/status 2>/dev/null)
+  model=$(getprop ro.product.model 2>/dev/null || true)
+  printf 'ram_total_mb=%s\n' "$mem_total"
+  printf 'ram_used_mb=%s\n' "$used"
+  printf 'ram_pct=%s\n' "$(awk -v u="$used" -v t="$mem_total" 'BEGIN{printf "%.1f", t?u*100/t:0}')"
+  printf 'swap_used_mb=%s\n' "$swap_proc"
+  printf 'load1=%s\n' "$load"
+  printf 'cores=%s\n' "$cores"
+  printf 'temp_c=%s\n' "${temp:-}"
+  printf 'battery_pct=%s\n' "${battery:-}"
+  printf 'charging=%s\n' "${charging:-}"
+  printf 'model=%s\n' "${model:-}"
+  printf 'kernel=%s\n' "$(uname -r)"
+}
+
+cmd_metrics() {
+  if [ "${1:-}" = "--json" ]; then host_metrics | awk -F= 'BEGIN{printf "{"} {gsub(/"/,"\\\"",$2); printf "%s\"%s\":\"%s\"", (NR>1?",":""), $1, $2} END{print "}"}'
+  else host_metrics; fi
+}
+
+cmd_logs() { tail -n "${1:-40}" "$LOG" 2>/dev/null || echo "(sem log em $LOG)"; }
+
+cmd_config() {
+  printf 'config     : %s%s\n' "$CONFIG" "$([ -r "$CONFIG" ] && echo "" || echo " (ausente)")"
+  printf 'workdir    : %s\n' "$WORKDIR"
+  printf 'bun        : %s\n' "$(find_bun || echo NAO ENCONTRADO)"
+  printf 'userData   : %s\n' "$USER_DATA"
+  printf 'model      : %s\n' "$MODEL"
+  printf 'runtime    : %s\n' "$RUNDIR"
+  printf 'log        : %s\n' "$LOG"
+  printf 'persist    : %s\n' "$PERSIST"
+  printf 'manual stop: %s\n' "$(manual_stopped && echo sim || echo nao)"
+  printf 'serviço    : %s\n' "$SERVICE_USER"
+}
+
+case "${1:-status}" in
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_restart ;;
+  is-active)
+    if bun_pid >/dev/null; then exit 0; else exit 3; fi ;;
+  status) shift || true; cmd_status "${1:-}" ;;
+  metrics) shift || true; cmd_metrics "${1:-}" ;;
+  logs) shift || true; cmd_logs "${1:-40}" ;;
+  enable) require_root; clear_manual_stop; echo "stop manual removido" ;;
+  disable) require_root; write_manual_stop; echo "stop manual gravado (não sobe no boot)" ;;
+  config) cmd_config ;;
+  help|--help|-h|"") sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "openbot-headless: comando inválido: $1" >&2; exit 1 ;;
+esac

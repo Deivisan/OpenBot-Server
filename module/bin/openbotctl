@@ -1,0 +1,283 @@
+#!/system/bin/sh
+# openbotctl — controle do host OpenBot headless a partir do Android (root).
+#
+# A interface do KernelSU e o action.sh falam com este script. Ele nunca depende
+# do chroot para responder: se o host estiver no ar, /proc basta; o chroot só
+# entra para ligar/desligar e para a conta (control socket).
+#
+# Uso:
+#   openbotctl status        key=value (métricas + estado)
+#   openbotctl on|off|restart
+#   openbotctl logs [linhas]
+#   openbotctl autostart [on|off]
+#   openbotctl diag
+set -u
+
+MODDIR=$(cd "${0%/*}/.." 2>/dev/null && pwd)
+[ -n "$MODDIR" ] || MODDIR=/data/adb/modules/OpenBot
+STATE=${OPENBOT_MODULE_STATE:-/data/adb/openbot}
+VERSION=0.1.0
+ARCH=${ARCH_ROOT:-/data/arch}
+ENTER=${OPENBOT_HEADLESS_ENTRY:-/usr/local/bin/openbot-headless}
+HOST_LOG=$ARCH/var/lib/openbot/openbot-headless.log
+MODLOG=$STATE/module.log
+
+# toybox timeout não executa funções do shell: o chroot vai escrito em cada uso.
+ENV_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+manual_stopped() { [ -e "$STATE/manual-stop" ]; }
+
+host_pid() {
+  local d pid
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$(cat "$d/comm" 2>/dev/null)" = "bun" ] || continue
+    if tr '\0' ' ' <"$d/cmdline" 2>/dev/null | grep -q "server-headless/src/main.ts"; then
+      printf '%s\n' "$pid"
+      return 0
+    fi
+  done
+  return 1
+}
+
+host_tree_rss_mb() { # pid + TODOS os descendentes (bun -> opencode acp -> serve)
+  ps -A -o pid=,ppid=,rss= 2>/dev/null | awk -v root="$1" '
+    { pid[NR]=$1; par[$1]=$2; mem[$1]=$3+0; n=NR }
+    END {
+      seen[root]=1; total=mem[root]+0; changed=1
+      while (changed) {
+        changed=0
+        for (i=1;i<=n;i++) {
+          p=pid[i]
+          if (seen[p]) continue
+          if (seen[par[p]]) { seen[p]=1; total+=mem[p]; changed=1 }
+        }
+      }
+      printf "%d\n", total/1024
+    }'
+}
+
+kill_tree() { # pid -> TERM em filhos e no pid (sh aceita recursão)
+  local p=$1 kid
+  for kid in $(ps -A -o pid=,ppid= 2>/dev/null | awk -v p="$p" '$2==p{print $1}'); do
+    kill_tree "$kid"
+  done
+  kill -TERM "$p" 2>/dev/null || true
+}
+
+host_metrics() {
+  awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2} END{
+      printf "ram_total_mb=%d\n", t/1024;
+      printf "ram_used_mb=%d\n", (t-a)/1024;
+      printf "ram_pct=%.1f\n", t ? (t-a)*100/t : 0;
+      printf "swap_used_mb=%d\n", (st-sf)/1024;
+    }' /proc/meminfo 2>/dev/null
+  echo "load1=$(awk '{print $1}' /proc/loadavg 2>/dev/null)"
+  echo "cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)"
+  echo "battery_pct=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)"
+  echo "charging=$(cat /sys/class/power_supply/battery/status 2>/dev/null)"
+  echo "temp_c=$(awk '{printf "%.1f", $1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+  echo "model=$(getprop ro.product.model 2>/dev/null)"
+  echo "abi=$(getprop ro.product.cpu.abi 2>/dev/null)"
+}
+
+chroot_status() {
+  [ -x "$ARCH/usr/bin/env" ] || return 1
+  timeout 10 chroot "$ARCH" /usr/bin/env -i HOME=/root PATH="$ENV_PATH" TERM=dumb "$ENTER" status 2>/dev/null
+}
+
+to_json() {
+  awk 'BEGIN{printf "{"} {
+      i=index($0,"="); if (i<2) next;
+      k=substr($0,1,i-1); v=substr($0,i+1);
+      gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); gsub(/\t/, " ", v);
+      printf "%s\"%s\":\"%s\"", (n++?",":""), k, v
+    } END{print "}"}'
+}
+
+cmd_status() {
+  local pid
+  if [ "${1:-}" = "--json" ]; then
+    cmd_status_pairs | to_json
+    return 0
+  fi
+  cmd_status_pairs
+}
+
+cmd_status_pairs() {
+  local pid
+  echo "mode=headless"
+  echo "autostart=$([ "$(cat "$STATE/autostart" 2>/dev/null || echo 1)" = 0 ] && echo 0 || echo 1)"
+  echo "manual_stop=$(manual_stopped && echo 1 || echo 0)"
+  echo "chroot=$([ -x "$ARCH/usr/bin/env" ] && echo up || echo down)"
+  host_metrics
+
+  local pairs=""
+  if pairs=$(chroot_status); then
+    printf '%s\n' "$pairs"
+    return 0
+  fi
+
+  # Fallback sem chroot: o que o /proc do Android conta.
+  if pid=$(host_pid); then
+    echo "running=1"
+    echo "pid=$pid"
+    echo "phase=running"
+    echo "rss_mb=$(host_tree_rss_mb "$pid")"
+    local up_ticks hz up
+    up_ticks=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)
+    hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    up=$(awk -v u="$(awk '{print $1}' /proc/uptime)" -v s="${up_ticks:-0}" -v hz="$hz" 'BEGIN{v=u-s/hz; if(v<0)v=0; printf "%d", v}')
+    echo "uptime_s=$up"
+    echo "account=unknown"
+    echo "server=OpenBot"
+    echo "version=?"
+  else
+    echo "running=0"
+    echo "pid="
+    echo "phase=offline"
+    echo "account="
+    echo "server="
+    echo "version="
+  fi
+}
+
+bg_run() { # on|off|restart -> responde na hora e conclui em background
+  local v=$1
+  (
+    out=$(case "$v" in
+            on) cmd_on --json ;;
+            off) cmd_off --json ;;
+            restart) cmd_restart --json ;;
+          esac 2>&1)
+    rc=$?
+    # quando a ação devolve JSON, guarda só a mensagem dele (sem aninhar)
+    case "$out" in
+      *'"message":"'*) out=$(printf '%s' "$out" | sed 's/.*"message":"//; s/"[^"]*$//') ;;
+    esac
+    msg=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-220)
+    printf '{"ok":"%s","at":%s,"action":"%s","message":"%s"}\n' \
+      "$([ $rc -eq 0 ] && echo 1 || echo 0)" "$(date +%s)" "$v" "$msg"
+  ) > "$STATE/last-action.json" 2>&1 </dev/null &
+  printf '{"ok":"1","action":"%s","message":"%s em andamento"}\n' "$v" "$v"
+}
+
+cmd_action() { # resultado da última ação em segundo plano
+  if [ -r "$STATE/last-action.json" ]; then cat "$STATE/last-action.json"; else echo '{}'; fi
+}
+
+json_out() { # ok|message
+  local msg
+  msg=$(printf '%s' "$1" | tr '\n' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-220)
+  printf '{"ok":"%s","message":"%s"}\n' "$2" "$msg"
+}
+
+cmd_on() {
+  local json=${1:-}
+  rm -f "$STATE/manual-stop" 2>/dev/null || true
+  if [ ! -x "$ARCH/usr/bin/env" ]; then
+    echo "chroot Arch ausente em $ARCH" >&2
+    return 1
+  fi
+  local out
+  out=$(timeout 120 chroot "$ARCH" /usr/bin/env -i HOME=/root PATH="$ENV_PATH" TERM=dumb "$ENTER" start 2>&1)
+  local rc=$?
+  [ -n "$json" ] && { json_out "$out" "$([ $rc -eq 0 ] && echo 1 || echo 0)"; return $rc; }
+  printf '%s\n' "$out"
+  return $rc
+}
+
+cmd_off() {
+  local json=${1:-}
+  mkdir -p "$STATE" 2>/dev/null
+  : > "$STATE/manual-stop" 2>/dev/null || true
+  local out=""
+  if [ -x "$ARCH/usr/bin/env" ]; then
+    out=$(timeout 60 chroot "$ARCH" /usr/bin/env -i HOME=/root PATH="$ENV_PATH" TERM=dumb "$ENTER" stop 2>&1)
+    if [ $? -eq 0 ]; then
+      [ -n "$json" ] && json_out "$out" 1 || printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  # Chroot fora do ar: derruba pelo /proc do Android.
+  local pid n=0
+  if pid=$(host_pid); then
+    kill_tree "$pid"
+    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 15 ]; do sleep 1; n=$((n + 1)); done
+    kill -KILL "$pid" 2>/dev/null || true
+    [ -n "$json" ] && json_out "parado pelo host (pid $pid)" 1 || echo "parado pelo host (pid $pid)"
+    return 0
+  fi
+  [ -n "$json" ] && json_out "já está parado" 1 || echo "já está parado"
+}
+
+cmd_logs() {
+  local n=${1:-40} json=${2:-} body
+  case "$n" in ''|*[!0-9]*) n=40 ;; esac
+  body="$(
+    if [ -r "$HOST_LOG" ]; then tail -n "$n" "$HOST_LOG"; else echo "(sem log do host em $HOST_LOG)"; fi
+    if [ -r "$MODLOG" ]; then echo; echo "── módulo ($MODLOG)"; tail -n 10 "$MODLOG"; fi
+  )"
+  if [ "$json" = "--json" ] || [ "${1:-}" = "--json" ]; then
+    # base64 em uma linha: a bridge do KernelSU entrega só a última linha do stdout
+    printf '{"log_b64":"%s"}\n' "$(printf '%s' "$body" | base64 | tr -d '\n')"
+    return 0
+  fi
+  printf '%s\n' "$body"
+}
+
+cmd_autostart() {
+  mkdir -p "$STATE" 2>/dev/null
+  case "${1:-}" in
+    on|1)  printf '1\n' > "$STATE/autostart"; echo "autostart=1" ;;
+    off|0) printf '0\n' > "$STATE/autostart"; echo "autostart=0" ;;
+    "")    echo "autostart=$([ "$(cat "$STATE/autostart" 2>/dev/null || echo 1)" = 0 ] && echo 0 || echo 1)" ;;
+    *) echo "uso: openbotctl autostart [on|off]" >&2; return 1 ;;
+  esac
+}
+
+cmd_diag() {
+  echo "OpenBot Android Server $VERSION"
+  echo "módulo : $MODDIR"
+  echo "estado : $STATE"
+  echo "data   : $(date '+%F %T')"
+  echo "----------------------------------------"
+  cmd_status
+  echo "----------------------------------------"
+  if [ -e "$ARCH/run/.devsan-mounts-ok" ]; then
+    echo "chroot : montagens ok"
+  else
+    echo "chroot : SEM marca de montagens ($ARCH/run/.devsan-mounts-ok)"
+  fi
+  echo "bun    : $(pidof bun 2>/dev/null || echo —)"
+  echo "----------------------------------------"
+  cmd_logs 12
+}
+
+cmd_restart() {
+  local json=${1:-} out="" rc=0
+  if [ -n "$json" ]; then
+    out=$(cmd_off 2>&1); rc=$?
+    out="$out $(cmd_on 2>&1)"; rc=$?
+    json_out "$out" "$([ $rc -eq 0 ] && echo 1 || echo 0)"
+    return $rc
+  fi
+  cmd_off
+  cmd_on
+}
+
+case "${1:-status}" in
+  status) shift || true; cmd_status "${1:-}" ;;
+  on|start) shift || true
+    case "${1:-}" in --bg) bg_run on ;; *) cmd_on "${1:-}" ;; esac ;;
+  off|stop) shift || true
+    case "${1:-}" in --bg) bg_run off ;; *) cmd_off "${1:-}" ;; esac ;;
+  restart) shift || true
+    case "${1:-}" in --bg) bg_run restart ;; *) cmd_restart "${1:-}" ;; esac ;;
+  action) cmd_action ;;
+  logs) shift || true; if [ "${1:-}" = "--json" ]; then cmd_logs 60 --json; else cmd_logs "${1:-40}"; fi ;;
+  autostart) shift || true; cmd_autostart "${1:-}" ;;
+  diag) cmd_diag ;;
+  version) echo "OpenBot Android Server $VERSION" ;;
+  *) echo "uso: openbotctl status [--json]|on|off|restart|logs [n] [--json]|autostart [on|off]|action|diag|version" >&2; exit 1 ;;
+esac

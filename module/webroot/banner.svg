@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="500" viewBox="0 0 1024 500">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#120a1b"/>
+      <stop offset="0.55" stop-color="#0a0610"/>
+      <stop offset="1" stop-color="#1b0a2a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff4fa3"/>
+      <stop offset="1" stop-color="#b44cff"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="18" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="round"><rect x="64" y="118" width="264" height="264" rx="64"/></clipPath>
+  </defs>
+  <rect width="1024" height="500" fill="url(#bg)"/>
+  <circle cx="880" cy="60" r="220" fill="#b44cff" opacity="0.10"/>
+  <circle cx="980" cy="470" r="200" fill="#ff4fa3" opacity="0.10"/>
+
+  <!-- faixa pixelada -->
+  <g opacity="0.9">
+    <rect x="0" y="0" width="64" height="12" fill="#ff4fa3"/>
+    <rect x="64" y="0" width="64" height="12" fill="#b44cff"/>
+    <rect x="128" y="0" width="64" height="12" fill="#7a2fd6"/>
+    <rect x="192" y="0" width="64" height="12" fill="#2a1040"/>
+    <rect x="256" y="0" width="64" height="12" fill="#ff4fa3"/>
+    <rect x="320" y="0" width="64" height="12" fill="#b44cff"/>
+    <rect x="384" y="0" width="64" height="12" fill="#7a2fd6"/>
+    <rect x="448" y="0" width="64" height="12" fill="#2a1040"/>
+    <rect x="512" y="0" width="64" height="12" fill="#ff4fa3"/>
+    <rect x="576" y="0" width="64" height="12" fill="#b44cff"/>
+    <rect x="640" y="0" width="64" height="12" fill="#7a2fd6"/>
+    <rect x="704" y="0" width="64" height="12" fill="#2a1040"/>
+    <rect x="768" y="0" width="64" height="12" fill="#ff4fa3"/>
+    <rect x="832" y="0" width="64" height="12" fill="#b44cff"/>
+    <rect x="896" y="0" width="64" height="12" fill="#7a2fd6"/>
+    <rect x="960" y="0" width="64" height="12" fill="#2a1040"/>
+  </g>
+
+  <!-- mascote -->
+  <rect x="64" y="118" width="264" height="264" rx="64" fill="url(#accent)" filter="url(#glow)" opacity="0.35"/>
+  <image x="64" y="118" width="264" height="264" xlink:href="icon.png" clip-path="url(#round)"/>
+
+  <text x="392" y="238" font-family="DejaVu Sans" font-weight="bold" font-size="96" fill="#f2ecfa">OpenBot</text>
+  <text x="396" y="300" font-family="DejaVu Sans" font-size="30" fill="#d9b3f5" letter-spacing="3">HEADLESS · BUN · RODIN</text>
+  <rect x="394" y="330" width="330" height="6" rx="3" fill="url(#accent)"/>
+  <text x="396" y="392" font-family="DejaVu Sans" font-size="24" fill="#a48fb8">liga/desliga · RAM · CPU · logs · KernelSU</text>
+  <text x="396" y="432" font-family="DejaVu Sans" font-size="20" fill="#6e5a82">DeiviCel · POCO X7 Pro</text>
+</svg>

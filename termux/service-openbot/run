@@ -1,0 +1,5 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# unit do termux-services: mantém o host vivo.
+exec 2>&1
+openbot start
+exec tail -f "$HOME/.local/state/openbot/host.log"
