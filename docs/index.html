@@ -4,395 +4,399 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenBot Android Server — your phone is the server</title>
-<meta name="description" content="Run the OpenBot host on the device with the access you choose: full root, a scoped shell, or none. Clients connect to the phone; the KernelSU panel is optional.">
+<meta name="description" content="Run the OpenBot host on your phone: the device becomes the server and the app, a desktop client or a CLI connect to it. Root is optional.">
 <meta name="color-scheme" content="dark">
 <meta property="og:type" content="website">
 <meta property="og:title" content="OpenBot Android Server 0.0.1">
-<meta property="og:description" content="The phone is the host. Access: full root, scoped shell or none. Panel, container and Termux are adapters.">
+<meta property="og:description" content="The phone is the host. Clients connect to it. Access: full root, scoped shell or none.">
 <meta property="og:image" content="https://deivisan.github.io/openbot-android-server/screenshots/panel-online.png">
 <link rel="icon" href="assets/openbot-icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-  :root{
-    --bg:#07040d; --bg2:#0f0918; --panel:#130c1e; --line:#271a3c; --line2:#3b2759;
-    --fg:#f4eefb; --dim:#a794bd; --dimmer:#786492;
-    --accent:#a855f7; --accent2:#ec4899; --accent3:#22d3ee;
-    --ok:#34d399; --warn:#fbbf24;
-  }
-  *{box-sizing:border-box}
-  html{scroll-behavior:smooth}
-  body{
-    margin:0;color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-    background:
-      radial-gradient(110% 50% at 50% -10%, #35124f 0%, rgba(15,9,24,0) 60%),
-      radial-gradient(70% 40% at 95% 6%, rgba(236,72,153,.14) 0%, rgba(15,9,24,0) 60%),
-      linear-gradient(180deg,var(--bg2),var(--bg) 42%);
-    -webkit-font-smoothing:antialiased;
-  }
-  a{color:#d8b4fe;text-decoration:none}
-  a:hover{color:#fff}
-  .wrap{max-width:1080px;margin:0 auto;padding:0 22px}
-  nav{position:sticky;top:0;z-index:30;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
-    background:rgba(7,4,13,.82);border-bottom:1px solid rgba(59,39,89,.5)}
-  nav .in{display:flex;align-items:center;gap:14px;max-width:1080px;margin:0 auto;padding:11px 22px}
-  nav img{width:26px;height:26px;border-radius:8px}
-  nav b{font-size:14px;letter-spacing:.2px}
-  nav .sp{flex:1}
-  nav ul{display:flex;gap:18px;list-style:none;margin:0;padding:0;font-size:13.5px}
-  nav ul a{color:var(--dim)}
-  @media (max-width:720px){nav ul{display:none}}
+:root{
+  --bg:#141414; --bg2:#0d0d0d; --surface:#1c1c1c; --surface2:#232323;
+  --line:rgba(255,255,255,.08); --line2:rgba(255,255,255,.16);
+  --fg:#f5f5f7; --dim:#96969b; --dimmer:#6f6f74;
+  --accent:#c4a7f7; --accent2:#8b5cf6; --ok:#34d399; --warn:#fbbf24;
+  --r:24px; --r-lg:28px;
+  --ease:cubic-bezier(.22,1,.36,1);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{
+  margin:0;background:var(--bg);color:var(--fg);
+  font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  font-size:16px;line-height:1.55;letter-spacing:-.01em;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  background-image:
+    radial-gradient(60% 40% at 50% -8%, rgba(139,92,246,.16), rgba(20,20,20,0) 70%),
+    linear-gradient(rgba(214,173,242,.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(214,173,242,.05) 1px, transparent 1px);
+  background-size:auto, 64px 64px, 64px 64px;
+  background-position:center top, center top, center top;
+  background-repeat:no-repeat, repeat, repeat;
+  background-attachment:scroll, fixed, fixed;
+}
+a{color:var(--accent);text-decoration:none}
+a:hover{color:#fff}
+img{max-width:100%;display:block}
+.wrap{width:min(100%,1120px);margin:0 auto;padding:0 20px}
 
-  header.hero{padding:64px 0 30px;text-align:center}
-  .badges{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-bottom:18px}
-  .badge{font-size:11px;letter-spacing:.4px;padding:4px 10px;border-radius:999px;
-    border:1px solid var(--line2);color:#d8b4fe;background:rgba(168,85,247,.08)}
-  h1{font-size:clamp(32px,6vw,54px);line-height:1.08;margin:0 0 14px;letter-spacing:-1.2px;font-weight:800}
-  h1 span{background:linear-gradient(100deg,#ec4899,#a855f7 55%,#22d3ee);
-    -webkit-background-clip:text;background-clip:text;color:transparent}
-  .lead{font-size:clamp(16px,2.1vw,19px);color:var(--dim);max-width:760px;margin:0 auto 26px}
-  .cta{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
-  .btn{display:inline-flex;align-items:center;gap:8px;padding:13px 22px;border-radius:14px;
-    font-weight:700;font-size:14.5px;border:1px solid var(--line2);transition:transform .15s,box-shadow .2s}
-  .btn:active{transform:scale(.98)}
-  .btn.primary{background:linear-gradient(120deg,var(--accent2),var(--accent));color:#160a22;border:0;
-    box-shadow:0 18px 40px -18px rgba(236,72,153,.85)}
-  .btn.ghost{background:rgba(255,255,255,.03);color:var(--fg)}
-  .btn svg{width:16px;height:16px}
+/* nav */
+nav{position:sticky;top:0;z-index:40;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  background:rgba(20,20,20,.78);border-bottom:1px solid var(--line)}
+nav .in{display:flex;align-items:center;gap:12px;width:min(100%,1120px);margin:0 auto;padding:10px 20px}
+nav img{width:26px;height:26px;border-radius:7px}
+nav b{font-size:13.5px;font-weight:600;letter-spacing:-.01em}
+nav .sp{flex:1}
+nav ul{display:flex;gap:20px;list-style:none;margin:0;padding:0;font-size:13px;color:var(--dim)}
+nav ul a{color:var(--dim)}
+nav ul a:hover{color:#fff}
+nav .gh{font-size:12.5px;padding:7px 13px;border:1px solid var(--line2);border-radius:999px;color:var(--fg)}
+nav .gh:hover{background:var(--surface2)}
+@media (max-width:820px){nav ul{display:none}}
 
-  section{padding:52px 0}
-  h2{font-size:clamp(23px,3.4vw,31px);margin:0 0 10px;letter-spacing:-.6px}
-  .sub{color:var(--dim);margin:0 0 26px;font-size:15px}
-  .grid{display:grid;gap:14px}
-  .g3{grid-template-columns:repeat(3,1fr)}
-  .g2{grid-template-columns:repeat(2,1fr)}
-  @media (max-width:860px){.g3{grid-template-columns:repeat(2,1fr)}}
-  @media (max-width:620px){.g3,.g2{grid-template-columns:1fr}}
-  .card{background:linear-gradient(165deg,#191129,#110b1c);border:1px solid var(--line);
-    border-radius:18px;padding:20px}
-  .card h3{margin:10px 0 6px;font-size:15.5px}
-  .card p{margin:0;color:var(--dim);font-size:14px}
-  .ico{width:34px;height:34px;border-radius:11px;display:grid;place-items:center;
-    background:linear-gradient(140deg,rgba(236,72,153,.2),rgba(168,85,247,.2));
-    border:1px solid var(--line2)}
-  .ico svg{width:17px;height:17px;stroke:#e9d5ff}
+/* hero */
+.hero{display:grid;grid-template-columns:1.05fr .95fr;gap:40px;align-items:center;
+  padding:clamp(44px,7vw,92px) 0 clamp(30px,5vw,54px)}
+@media (max-width:900px){.hero{grid-template-columns:1fr;gap:28px;text-align:center}}
+.pill-row{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:18px}
+@media (max-width:900px){.pill-row{justify-content:center}}
+.pill{font-size:11px;letter-spacing:0;color:var(--dim);border:1px solid var(--line);
+  background:rgba(255,255,255,.03);border-radius:999px;padding:5px 10px;white-space:nowrap}
+.pill b{color:var(--fg);font-weight:600}
+h1{margin:0;font-size:clamp(40px,7vw,72px);line-height:.98;font-weight:500;letter-spacing:-.055em}
+h1 span{color:var(--accent)}
+.lead{margin:22px 0 0;font-size:clamp(16px,1.7vw,18.5px);color:var(--dim);max-width:34em}
+@media (max-width:900px){.lead{margin-left:auto;margin-right:auto}}
+.cta{display:flex;gap:10px;flex-wrap:wrap;margin-top:26px}
+@media (max-width:900px){.cta{justify-content:center}}
+.btn{display:inline-flex;align-items:center;gap:8px;font-weight:600;font-size:14px;
+  padding:13px 22px;border-radius:999px;border:1px solid transparent;transition:transform .15s var(--ease),background .2s}
+.btn:active{transform:scale(.98)}
+.btn.primary{background:#f5f5f7;color:#111}
+.btn.primary:hover{background:#fff;color:#111}
+.btn.ghost{border-color:var(--line2);color:var(--fg)}
+.btn.ghost:hover{background:var(--surface2)}
+.btn svg{width:16px;height:16px}
 
-  .shots{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-  @media (max-width:720px){.shots{grid-template-columns:1fr}}
-  figure{margin:0;border-radius:20px;overflow:hidden;border:1px solid var(--line2);
-    background:#0b0713;box-shadow:0 30px 70px -40px rgba(168,85,247,.55)}
-  figure img{display:block;width:100%;height:auto}
-  figcaption{padding:10px 14px;font-size:12px;color:var(--dim);font-family:ui-monospace,monospace;
-    border-top:1px solid var(--line)}
+/* cluster de aparelhos */
+.cluster{display:flex;align-items:flex-end;justify-content:center;gap:16px;min-height:380px}
+@media (max-width:900px){.cluster{gap:10px;min-height:0;margin-top:10px}}
+.desktop{flex:1;min-width:0;border-radius:14px;overflow:hidden;
+  border:1px solid var(--line2);background:var(--bg2);
+  box-shadow:0 40px 80px -30px #000, 0 0 0 1px rgba(255,255,255,.03)}
+.desktop .bar{display:flex;align-items:center;gap:6px;padding:8px 10px;background:#161616;
+  border-bottom:1px solid var(--line)}
+.desktop .bar i{width:8px;height:8px;border-radius:50%;background:#3a3a3a}
+.desktop .bar i:nth-child(1){background:#ff5f57}.desktop .bar i:nth-child(2){background:#febc2e}
+.desktop .bar i:nth-child(3){background:#28c840}
+.desktop .body{display:grid;grid-template-columns:56px 1fr;min-height:208px}
+.desktop .side{background:#141414;border-right:1px solid var(--line);padding:10px 8px;
+  display:flex;flex-direction:column;gap:8px;align-items:center}
+.desktop .side span{width:26px;height:26px;border-radius:8px;background:var(--surface2)}
+.desktop .side span.on{background:linear-gradient(150deg,#2a1a44,#1a1028);box-shadow:0 0 0 1px var(--line2)}
+.desktop .chat{padding:12px 14px;display:flex;flex-direction:column;gap:8px;font-size:11px}
+.bub{max-width:82%;padding:7px 10px;border-radius:12px;color:#e9e9ee;background:var(--surface2)}
+.bub.me{align-self:flex-end;background:linear-gradient(120deg,#c4a7f7,#8b5cf6);color:#160a22;font-weight:600}
+.bub .who{display:flex;align-items:center;gap:5px;margin-bottom:2px;font-size:9.5px;color:var(--dim)}
+.bub .who img{width:11px;height:11px;border-radius:3px}
 
-  .tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
-  .tab{padding:9px 15px;border-radius:11px;border:1px solid var(--line2);background:rgba(255,255,255,.03);
-    color:var(--dim);font:inherit;font-size:13.5px;cursor:pointer}
-  .tab.on{background:linear-gradient(120deg,rgba(236,72,153,.2),rgba(168,85,247,.2));color:#fff;
-    border-color:rgba(236,72,153,.5)}
-  pre{background:#08050e;border:1px solid var(--line);border-radius:14px;padding:16px 18px;
-    overflow:auto;font:12.5px/1.75 ui-monospace,monospace;color:#cfc0e6;margin:0}
-  pre .c{color:#6e5a82}
-  pre .k{color:#f0abfc}
+.phone{flex:0 0 auto;width:168px;border-radius:24px;border:6px solid #0a0a0a;background:#0a0a0a;
+  box-shadow:0 40px 70px -30px #000, 0 0 0 1px rgba(255,255,255,.06);overflow:hidden}
+.phone .notch{position:absolute;top:6px;left:50%;transform:translateX(-50%);width:64px;height:5px;
+  border-radius:99px;background:#000;z-index:3;opacity:.9}
+.phone img{width:100%;height:auto}
+@media (max-width:900px){.phone{width:118px;border-width:5px;border-radius:20px}}
 
-  table{width:100%;border-collapse:collapse;font-size:14px}
-  th,td{text-align:left;padding:10px 12px;border-bottom:1px solid rgba(59,39,89,.45)}
-  th{color:var(--dimmer);font-weight:600;font-size:11.5px;letter-spacing:.8px;text-transform:uppercase}
-  td b{color:#fff}
-  .kbd{font-family:ui-monospace,monospace;font-size:12px;background:rgba(255,255,255,.05);
-    border:1px solid var(--line);border-radius:7px;padding:2px 7px}
+/* seções */
+section{padding:clamp(44px,6vw,74px) 0;border-top:1px solid var(--line)}
+section.slim{padding:clamp(30px,4vw,48px) 0}
+h2{margin:0 0 8px;font-size:clamp(24px,3.4vw,34px);font-weight:500;letter-spacing:-.035em}
+.sub{margin:0 0 26px;color:var(--dim);font-size:15.5px;max-width:56em}
+.grid{display:grid;gap:12px}
+.g4{grid-template-columns:repeat(4,1fr)}
+.g3{grid-template-columns:repeat(3,1fr)}
+.g2{grid-template-columns:repeat(2,1fr)}
+@media (max-width:920px){.g4{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:1fr}}
+@media (max-width:620px){.g4,.g2{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+  padding:18px 18px 20px;min-width:0}
+.card h3{margin:12px 0 6px;font-size:15px;font-weight:600}
+.card p{margin:0;color:var(--dim);font-size:13.5px;line-height:1.5}
+.ico{width:32px;height:32px;border-radius:10px;display:grid;place-items:center;
+  background:rgba(196,167,247,.12);border:1px solid rgba(196,167,247,.25)}
+.ico svg{width:16px;height:16px;stroke:var(--accent);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 
-  .note{border-radius:16px;padding:18px 20px;border:1px solid rgba(251,191,36,.4);
-    background:rgba(251,191,36,.06)}
-  .note h3{margin:0 0 8px;font-size:15px;color:#fde68a}
-  .note p{margin:0;color:var(--dim);font-size:14px}
-  .note ul{margin:8px 0 0;padding-left:18px;color:var(--dim);font-size:14px}
+/* passos */
+.steps{counter-reset:s;display:grid;gap:12px;grid-template-columns:repeat(3,1fr)}
+@media (max-width:820px){.steps{grid-template-columns:1fr}}
+.step{position:relative;padding:18px 18px 20px;border-radius:var(--r);border:1px solid var(--line);
+  background:linear-gradient(180deg,var(--surface),#191919)}
+.step:before{counter-increment:s;content:counter(s);position:absolute;top:14px;right:16px;
+  font-size:12px;color:var(--dimmer);font-family:ui-monospace,monospace}
+.step h3{margin:0 0 6px;font-size:15px}
+.step p{margin:0;font-size:13.5px;color:var(--dim)}
 
-  footer{padding:38px 0 60px;border-top:1px solid rgba(59,39,89,.5);margin-top:20px;
-    color:var(--dimmer);font-size:13px}
-  footer .in{display:flex;gap:18px;flex-wrap:wrap;justify-content:space-between;align-items:center}
-  .pill{font-size:11px;font-family:ui-monospace,monospace;color:#6e5a82}
-  .reveal{opacity:0;transform:translateY(14px);transition:opacity .55s ease,transform .55s cubic-bezier(.2,.8,.2,1)}
-  .reveal.in{opacity:1;transform:none}
-  @media (prefers-reduced-motion:reduce){.reveal{opacity:1;transform:none;transition:none}}
-  .appicon{width:88px;height:88px;border-radius:22px;display:block;margin:0 auto 18px;
-    box-shadow:0 18px 44px -18px rgba(168,85,247,.75),0 0 0 1px rgba(216,180,254,.25)}
+/* painel */
+.panel-shot{display:grid;grid-template-columns:300px 1fr;gap:28px;align-items:center}
+@media (max-width:820px){.panel-shot{grid-template-columns:1fr;gap:18px;justify-items:center}}
+.panel-shot .frame{width:100%;max-width:300px;border-radius:26px;border:7px solid #0a0a0a;
+  overflow:hidden;box-shadow:0 40px 80px -34px #000, 0 0 0 1px rgba(255,255,255,.06)}
+.panel-shot ul{margin:0;padding:0;list-style:none;display:grid;gap:12px}
+.panel-shot li{display:flex;gap:10px;font-size:14px;color:var(--dim)}
+.panel-shot li b{color:var(--fg);font-weight:600}
+.panel-shot li svg{width:16px;height:16px;flex:0 0 auto;margin-top:3px;stroke:var(--ok);fill:none;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+
+/* números */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+@media (max-width:820px){.stats{grid-template-columns:repeat(2,1fr)}}
+.stat{padding:18px;border-radius:18px;border:1px solid var(--line);background:var(--surface)}
+.stat b{display:block;font-size:clamp(22px,3vw,28px);font-weight:600;letter-spacing:-.03em}
+.stat span{display:block;margin-top:4px;font-size:12px;color:var(--dim)}
+
+/* instalação */
+details{border:1px solid var(--line);border-radius:16px;background:var(--surface);margin-top:10px;overflow:hidden}
+details[open]{border-color:var(--line2)}
+summary{cursor:pointer;padding:14px 16px;font-size:14px;font-weight:600;display:flex;align-items:center;gap:10px;
+  list-style:none}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";margin-left:auto;color:var(--dimmer);font-weight:400}
+details[open] summary:after{content:"–"}
+summary .tag{font-size:10.5px;color:var(--dim);border:1px solid var(--line);border-radius:99px;padding:2px 7px}
+details pre{margin:0;padding:0 16px 16px;overflow:auto;font:12.5px/1.7 ui-monospace,monospace;color:#cfcfd6}
+details pre .c{color:#6f6f74}
+
+/* limites */
+.note{border:1px solid rgba(251,191,36,.3);background:rgba(251,191,36,.06);border-radius:18px;padding:18px 20px}
+.note h3{margin:0 0 6px;font-size:14.5px;color:#fde68a}
+.note p{margin:0;color:var(--dim);font-size:13.5px}
+
+/* contribuir */
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.chips a{font-size:12.5px;color:var(--fg);border:1px solid var(--line2);border-radius:999px;padding:7px 13px}
+.chips a:hover{background:var(--surface2)}
+
+footer{border-top:1px solid var(--line);padding:28px 0 60px;color:var(--dimmer);font-size:12.5px}
+footer .in{display:flex;gap:14px;flex-wrap:wrap;justify-content:space-between;align-items:center}
+footer a{color:var(--dim)}
+
+.reveal{opacity:0;transform:translateY(12px);filter:blur(3px);transition:opacity .5s var(--ease),transform .5s var(--ease),filter .5s var(--ease)}
+.reveal.in{opacity:1;transform:none;filter:none}
+@media (prefers-reduced-motion:reduce){.reveal{opacity:1;transform:none;filter:none;transition:none}}
 </style>
 </head>
 <body>
+
 <nav>
   <div class="in">
     <img src="assets/openbot-icon.svg" alt="OpenBot">
     <b>OpenBot Android Server</b>
     <span class="sp"></span>
     <ul>
+      <li><a href="#clients">Clients</a></li>
       <li><a href="#how">How it works</a></li>
       <li><a href="#access">Access</a></li>
-      <li><a href="#adapters">Adapters</a></li>
       <li><a href="#install">Install</a></li>
-      <li><a href="#measured">Measured</a></li>
       <li><a href="pt-br.html">PT-BR</a></li>
-      <li><a href="https://github.com/Deivisan/openbot-android-server">GitHub ↗</a></li>
     </ul>
+    <a class="gh" href="https://github.com/Deivisan/openbot-android-server">GitHub ↗</a>
   </div>
 </nav>
 
 <header class="hero wrap">
-  <img class="appicon" src="assets/openbot-icon.png" alt="Official OpenBot app icon" width="88" height="88">
-  <div class="badges">
-    <span class="badge">v0.0.1</span>
-    <span class="badge">MIT</span>
-    <span class="badge">Android · arm64</span>
-    <span class="badge">root optional · any manager</span>
-    <span class="badge">Docker / Podman</span>
-    <span class="badge">Termux</span>
+  <div>
+    <div class="pill-row">
+      <span class="pill"><b>0.0.1</b> · first release</span>
+      <span class="pill">MIT</span>
+      <span class="pill">root optional</span>
+      <span class="pill">Docker · Podman · Termux</span>
+    </div>
+    <h1>Your phone<br><span>is the server</span></h1>
+    <p class="lead">The OpenBot host runs on the device, with the access you choose. The official app, a desktop client or a CLI connect to the phone — nothing is mirrored from a desktop, and the KernelSU panel is just one more way to manage it.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/Deivisan/openbot-android-server/releases/latest">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v12"/><path d="m7 12 5 5 5-5"/><path d="M5 21h14"/></svg>
+        Download 0.0.1
+      </a>
+      <a class="btn ghost" href="https://github.com/Deivisan/openbot-android-server">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.55v-1.94c-3.2.7-3.88-1.54-3.88-1.54-.53-1.34-1.3-1.7-1.3-1.7-1.05-.72.08-.7.08-.7 1.17.08 1.79 1.2 1.79 1.2 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.12 3.05.74.81 1.18 1.84 1.18 3.1 0 4.43-2.69 5.4-5.25 5.69.41.36.78 1.06.78 2.14v3.17c0 .3.2.66.79.55A11.5 11.5 0 0 0 23.5 12A11.5 11.5 0 0 0 12 .5z"/></svg>
+        Source
+      </a>
+    </div>
   </div>
-  <h1>Your phone<br><span>is the server</span></h1>
-  <p class="lead">
-    Run the OpenBot host <b>on the device</b> with the access you choose — full root, a scoped
-    shell, or no root at all. You drive it from the official app; a desktop connects to the
-    phone when you want one. The KernelSU panel is just one more way to manage it.
-  </p>
-  <div class="cta">
-    <a class="btn primary" href="https://github.com/Deivisan/openbot-android-server/releases/latest">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v12"/><path d="m7 12 5 5 5-5"/><path d="M5 21h14"/></svg>
-      Download 0.0.1
-    </a>
-    <a class="btn ghost" href="https://github.com/Deivisan/openbot-android-server">
-      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.55v-1.94c-3.2.7-3.88-1.54-3.88-1.54-.53-1.34-1.3-1.7-1.3-1.7-1.05-.72.08-.7.08-.7 1.17.08 1.79 1.2 1.79 1.2 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.12 3.05.74.81 1.18 1.84 1.18 3.1 0 4.43-2.69 5.4-5.25 5.69.41.36.78 1.06.78 2.14v3.17c0 .3.2.66.79.55A11.5 11.5 0 0 0 23.5 12A11.5 11.5 0 0 0 12 .5z"/></svg>
-      Source
-    </a>
-    <a class="btn ghost" href="#how">How it works</a>
+
+  <div class="cluster" aria-hidden="true">
+    <div class="desktop">
+      <div class="bar"><i></i><i></i><i></i></div>
+      <div class="body">
+        <div class="side"><span class="on"></span><span></span><span></span><span></span></div>
+        <div class="chat">
+          <div class="bub"><div class="who"><img src="assets/openbot-icon.svg" alt="">OpenBot</div>Three agents are up. Want me to open the store app and check the order?</div>
+          <div class="bub me">Yes — and send me the screenshot.</div>
+          <div class="bub"><div class="who"><img src="assets/openbot-icon.svg" alt="">OpenBot</div>Done. Order #4821 is ready for pickup.</div>
+        </div>
+      </div>
+    </div>
+    <div class="phone"><div class="notch"></div>
+      <img src="screenshots/panel-online.png" alt="OpenBot panel showing the host online">
+    </div>
   </div>
 </header>
 
-<div class="wrap">
-  <section id="how" class="reveal">
-    <h2>The phone is the host</h2>
-    <p class="sub">Nothing is mirrored from a desktop: the host lives on the phone and clients connect to it.</p>
-<pre>        your phone (the server)                         clients
-  ┌───────────────────────────────────┐      ┌─────────────────────────┐
-  │  OpenBot host (Bun + WebRTC)      │◄────►│ official mobile app     │
-  │   ├─ agent runtime                │      │ desktop app             │
-  │   ├─ control socket (HTTP/JSON)   │◄────►│ another phone / browser │
-  │   └─ tools: shell, intents, …     │      │ CLI / your own client   │
-  │                                   │      └─────────────────────────┘
-  │  access: full root · scoped · none│
-  └───────────────────────────────────┘</pre>
-    <div class="grid g3" style="margin-top:14px">
-      <div class="card">
-        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 19h2"/></svg></div>
-        <h3>The device is the runtime</h3>
-        <p>Always on, always online, already holding your data. It does not need a desktop renderer to be a server.</p>
-      </div>
-      <div class="card">
-        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M4 17V7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3z"/><path d="M8 9h8M8 13h5"/></svg></div>
-        <h3>The bot acts on the phone</h3>
-        <p>Open apps, send intents, read state, run commands — within the access you granted. That is the point of running it here.</p>
-      </div>
-      <div class="card">
-        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/></svg></div>
-        <h3>The panel is optional</h3>
-        <p>The KernelSU WebUI manages the lifecycle. A shell, the action button or your own client do exactly the same thing.</p>
-      </div>
+<section id="clients" class="wrap reveal">
+  <h2>One server, every client</h2>
+  <p class="sub">The phone hosts; the clients are just windows into it.</p>
+  <div class="grid g3">
+    <div class="card">
+      <div class="ico"><svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18.5h2"/></svg></div>
+      <h3>Official mobile app</h3>
+      <p>Talks to the host over WebRTC, on the same phone or from anywhere else. This is where you chat with the bot.</p>
     </div>
-  </section>
+    <div class="card">
+      <div class="ico"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></div>
+      <h3>Desktop client</h3>
+      <p>Open the app on a laptop and point it at the phone. The heavy work stays on the device.</p>
+    </div>
+    <div class="card">
+      <div class="ico"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h7"/></svg></div>
+      <h3>CLI and scripts</h3>
+      <p>openbotctl and the control socket give you the same verbs as the panel — for cron jobs, CI or your own tools.</p>
+    </div>
+  </div>
+</section>
 
-  <section id="access" class="reveal">
-    <h2>Access you choose</h2>
-    <p class="sub">The host is a process: what the bot can do is what its uid can do. Nothing here forces root — and nothing forces a sandbox.</p>
-    <div class="grid g2">
-      <div class="card">
-        <h3>Full system · root</h3>
-        <p>KernelSU, KernelSU Next, Magisk, APatch — or anything that gives a shell as uid 0.
-           <code>am</code>, <code>input</code>, <code>screencap</code>, files, services, reboot.</p>
-      </div>
-      <div class="card">
-        <h3>Controlled · ADB / bridge</h3>
-        <p>Wireless debugging or a Shizuku-style bridge: uid 2000 gives real device control — intents,
-           input, captures, <code>dumpsys</code> — without root.</p>
-      </div>
-      <div class="card">
-        <h3>Isolated · Termux</h3>
-        <p>Your app uid only: own files, Termux APIs (notification, clipboard, sensors), network. Nothing
-           of other apps.</p>
-      </div>
-      <div class="card">
-        <h3>Container · no device</h3>
-        <p>Docker/Podman with only the volumes you mount. Good for jobs that should not touch the phone
-           at all.</p>
-      </div>
-    </div>
-    <p class="sub" style="margin-top:14px">
-      Full capability matrix, allow-list wrapper and multi-bot isolation:
-      <a href="https://github.com/Deivisan/openbot-android-server/blob/main/docs/access-and-control.md">docs/access-and-control.md</a>
-    </p>
-  </section>
+<section id="how" class="wrap reveal">
+  <h2>How it works</h2>
+  <p class="sub">Three pieces, one contract each. Nothing pinned to a version.</p>
+  <div class="steps">
+    <div class="step"><h3>Install the controller</h3><p>One bash script in your chroot, distro or Termux. It manages start, stop, restart, status and logs.</p></div>
+    <div class="step"><h3>Give it access</h3><p>Full root, an ADB shell, or no root at all. You decide what the bot can touch.</p></div>
+    <div class="step"><h3>Connect a client</h3><p>The app on the phone, a desktop, or the CLI. Same protocol, same host.</p></div>
+  </div>
+</section>
 
-  <section id="adapters" class="reveal">
-    <h2>Adapters — nothing is locked in</h2>
-    <p class="sub">Small pieces, narrow contracts. Swap any one of them.</p>
-    <div class="card" style="padding:6px 4px">
-      <table>
-        <tr><th>Piece</th><th>Contract</th><th>Options</th></tr>
-        <tr><td>Runtime</td><td><code>openbot-headless start|stop|restart|status --json</code></td><td>Arch chroot · any distro · Termux · container · desktop</td></tr>
-        <tr><td>Root</td><td>a shell as some uid</td><td>any manager · ADB shell · none</td></tr>
-        <tr><td>Control surface</td><td><code>openbotctl … --json</code></td><td>KernelSU panel · action button · shell · control socket · your client</td></tr>
-        <tr><td>Host</td><td>unix socket + <code>/v1/status</code> JSON</td><td>upstream OpenBot · your fork · a future Rust host</td></tr>
-        <tr><td>Model</td><td>the host's provider config</td><td>any provider / model</td></tr>
-        <tr><td>Clients</td><td>OpenBot protocol</td><td>official app · desktop · another phone · CLI</td></tr>
-      </table>
-    </div>
-  </section>
+<section id="access" class="wrap reveal">
+  <h2>Access you choose</h2>
+  <p class="sub">The host is a process: what the bot can do is what its uid can do.</p>
+  <div class="grid g4">
+    <div class="card"><h3>Full system</h3><p>Any root manager. am, input, screencap, files, services, reboot.</p></div>
+    <div class="card"><h3>Controlled</h3><p>ADB or a bridge shell (uid 2000): device control without root.</p></div>
+    <div class="card"><h3>Isolated</h3><p>Termux without root: own files, Termux APIs, network.</p></div>
+    <div class="card"><h3>Container</h3><p>Docker or Podman: only the volumes you mount.</p></div>
+  </div>
+  <p class="sub" style="margin:16px 0 0"><a href="https://github.com/Deivisan/openbot-android-server/blob/main/docs/access-and-control.md">Full capability matrix and allow-list examples →</a></p>
+</section>
 
-  <section id="screens" class="reveal">
-    <h2>What the panel looks like</h2>
-    <p class="sub">Captured on a POCO X7 Pro. Real values, real actions — every stage of a restart is visible.</p>
-    <div class="shots">
-      <figure>
-        <img src="screenshots/panel-online.png" alt="Panel showing the host online with live metrics" loading="lazy">
-        <figcaption>Online · power card, device RAM, host RSS, CPU 0–100 %, swap, battery, temperature, account</figcaption>
-      </figure>
-      <figure>
-        <img src="screenshots/panel-restarting.png" alt="Panel showing a restart in progress" loading="lazy">
-        <figcaption>Restarting · 1 s after the tap: stage text, elapsed chip, indeterminate bar, sweep button</figcaption>
-      </figure>
+<section class="wrap reveal">
+  <div class="panel-shot">
+    <div class="frame"><img src="screenshots/panel-restarting.png" alt="OpenBot panel during a restart"></div>
+    <div>
+      <h2>The panel is optional — and honest</h2>
+      <p class="sub" style="margin-bottom:18px">A KernelSU-family WebUI adapter. Every button is a CLI call you could run yourself.</p>
+      <ul>
+        <li><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg><span><b>Actions in ~30 ms</b> — they run in the background and the panel shows each real stage until Online</span></li>
+        <li><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg><span><b>Real numbers</b> — device RAM, host RSS, CPU as 0–100 % of all cores, swap, battery, temperature</span></li>
+        <li><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg><span><b>No fake buttons</b> — logs, account and auto-start only appear because they exist</span></li>
+      </ul>
     </div>
-  </section>
+  </div>
+</section>
 
-  <section id="install" class="reveal">
-    <h2>Install</h2>
-    <p class="sub">Any root manager, any distro, any order. Nothing is pinned to a version.</p>
-    <div class="tabs" role="tablist">
-      <button class="tab on" data-t="ksu">Phone + panel</button>
-      <button class="tab" data-t="cli">Phone, no panel</button>
-      <button class="tab" data-t="docker">Docker / Podman</button>
-      <button class="tab" data-t="termux">Termux</button>
-    </div>
-    <div class="pane" id="p-ksu">
-<pre><span class="c"># 1. controller inside your chroot/distro (as root)</span>
+<section class="wrap slim reveal">
+  <div class="stats">
+    <div class="stat"><b>31 ms</b><span>panel action answer</span></div>
+    <div class="stat"><b>6–9 s</b><span>cold start to control socket</span></div>
+    <div class="stat"><b>0.1 %</b><span>idle CPU, of 8 cores</span></div>
+    <div class="stat"><b>0</b><span>memory leak over 7 min</span></div>
+  </div>
+  <p class="sub" style="margin:16px 0 0">Measured on a POCO X7 Pro 5G (Dimensity 8400-Ultra, Android 17, Arch chroot, Bun 1.4.5). Details in docs/measured.md.</p>
+</section>
+
+<section id="install" class="wrap reveal">
+  <h2>Install</h2>
+  <p class="sub">Pick where the host runs. The panel is a bonus, not a requirement.</p>
+
+  <details open>
+    <summary>Phone + panel <span class="tag">chroot + module</span></summary>
+<pre><span class="c"># controller inside your chroot (as root)</span>
 git clone https://github.com/Deivisan/openbot-android-server
 cd openbot-android-server && sh bun/install.sh
 
-<span class="c"># 2. the module zip (any manager with module support)</span>
+<span class="c"># module zip (any manager with module support)</span>
 zip -r OpenBot-Android-Server.zip module/*
-<span class="c"># install it, reboot, open the panel</span>
 sh /data/adb/modules/OpenBot/bin/openui.sh</pre>
-    </div>
-    <div class="pane" id="p-cli" hidden>
-<pre><span class="c"># same controller, no module, no panel</span>
-sh bun/install.sh
+  </details>
+
+  <details>
+    <summary>Phone, no panel <span class="tag">chroot only</span></summary>
+<pre>sh bun/install.sh
 openbot-headless start
-openbot-headless status --json
-openbot-headless logs 60</pre>
-    </div>
-    <div class="pane" id="p-docker" hidden>
-<pre><span class="c"># Docker</span>
-cd container
-docker build -t openbot-android-server . && docker compose up -d
+openbot-headless status --json</pre>
+  </details>
 
-<span class="c"># Podman (same compose file)</span>
-podman build -t openbot-android-server . && podman-compose up -d
+  <details>
+    <summary>Docker / Podman <span class="tag">any server</span></summary>
+<pre>cd container
+docker build -t openbot-android-server . &amp;&amp; docker compose up -d
+<span class="c"># or</span>
+podman build -t openbot-android-server . &amp;&amp; podman-compose up -d</pre>
+  </details>
 
-<span class="c"># another source tree</span>
-docker build --build-arg OPENBOT_REPO=&lt;url&gt; --build-arg OPENBOT_REF=&lt;branch&gt; .</pre>
-    </div>
-    <div class="pane" id="p-termux" hidden>
+  <details>
+    <summary>Termux <span class="tag">no root</span></summary>
 <pre>pkg install bun git
 sh termux/install.sh
-openbot start
-openbot status --json
+openbot start</pre>
+  </details>
+</section>
 
-<span class="c"># keep it alive with termux-services</span>
-pkg install termux-services
-cp termux/service-openbot/* ~/.termux/service/openbot/
-sv-enable openbot</pre>
-    </div>
-  </section>
+<section class="wrap slim reveal">
+  <div class="note">
+    <h3>No browser. Ever.</h3>
+    <p>There is no desktop renderer in the host: no Electron window, no browser view, no mirrored screen. Device automation is different — with root or an ADB shell the bot still opens apps, sends input and takes captures.</p>
+  </div>
+</section>
 
-  <section id="measured" class="reveal">
-    <h2>Measured on a real phone</h2>
-    <p class="sub">POCO X7 Pro 5G (<span class="kbd">2412DPC0AG</span>, <span class="kbd">rodin</span>) · Dimensity 8400-Ultra · 12 GB · Android 17 · KernelSU Next · Arch chroot · Bun 1.4.5</p>
-    <div class="card" style="padding:6px 4px">
-      <table>
-        <tr><th>Metric</th><th>Value</th></tr>
-        <tr><td>Answer to a panel action</td><td><b>31 ms</b></td></tr>
-        <tr><td>Cold start → control socket</td><td><b>6–9 s</b> (warm 1–3 s)</td></tr>
-        <tr><td><code>status</code> latency</td><td>0.17 s chroot · 0.19–0.30 s through the bridge</td></tr>
-        <tr><td>Host tree RSS</td><td>686–883 MB, oscillating, <b>no leak</b></td></tr>
-        <tr><td>Threads / fds over 7 min</td><td>21 → 13 · 32–41 → 32</td></tr>
-        <tr><td>Idle CPU</td><td>0.1–0.5 % of 8 cores</td></tr>
-        <tr><td>Device RAM after freeing caches</td><td>423 MB → <b>2.85 GB</b> free</td></tr>
-        <tr><td>Swap used</td><td>4.86 GB → 2.47 GB</td></tr>
-      </table>
-    </div>
-    <p class="sub" style="margin-top:12px">Other roots and runtimes are expected to behave the same — the contracts are shell + socket, nothing vendor-specific.</p>
-  </section>
+<section class="wrap slim reveal">
+  <h2>Contributing</h2>
+  <p class="sub">Small pieces with narrow contracts. CI checks syntax and structure on every push.</p>
+  <div class="chips">
+    <a href="https://github.com/Deivisan/openbot-android-server/blob/main/CONTRIBUTING.md">Contributing guide</a>
+    <a href="https://github.com/Deivisan/openbot-android-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">Good first issues</a>
+    <a href="https://github.com/Deivisan/openbot-android-server/discussions">Discussions</a>
+    <a href="https://github.com/Deivisan/openbot-android-server/security/advisories/new">Report a vulnerability</a>
+  </div>
+</section>
 
-  <section id="limits" class="reveal">
-    <h2>What does not work (by design)</h2>
-    <div class="note">
-      <h3>No desktop renderer on the host</h3>
-      <p>No Electron window, no browser view, no remote screen of a desktop app. That is the whole
-         point: the host is a server, not a GUI.</p>
-      <ul>
-        <li><b>browser-control / browser-view</b> do not exist in the headless host.</li>
-        <li>Device <b>automation</b> is different from a <b>renderer</b>: with root or an ADB shell the bot
-            still launches apps, sends input and takes screen captures.</li>
-        <li>Connectors (WhatsApp/Telegram/Discord), MCP wiring, storage and voice are upstream work in progress.</li>
-        <li>Docker/Podman on the phone itself needs kernel namespaces stock Android does not expose.</li>
-      </ul>
-    </div>
-  </section>
-
-  <section class="reveal">
-    <h2>Bun today, Rust tomorrow?</h2>
-    <p class="sub">We measured what a port would actually buy — and what it would not.</p>
-    <div class="grid g2">
-      <div class="card">
-        <h3>Where the memory goes</h3>
-        <p><b>bun</b> ~385 MB · <b>opencode serve</b> ~294 MB · <b>acp</b> ~137 MB — over half is the
-           agent runtime, TypeScript either way.</p>
-      </div>
-      <div class="card">
-        <h3>What Rust would save</h3>
-        <p>Porting only the transport (tokio + webrtc-rs): <b>25–60 MB</b> instead of 350–420 MB,
-           start ~10× faster, and a small process that survives Android's reclaim.
-           <a href="https://github.com/Deivisan/openbot-android-server/blob/main/docs/rust-vs-bun.md">Full analysis</a>.</p>
-      </div>
-    </div>
-  </section>
-
-  <footer>
-    <div class="wrap in">
-      <div>
-        <b>OpenBot Android Server</b> 0.0.1 · MIT ·
-        built by <a href="https://github.com/Deivisan">DeiviCel</a>
-      </div>
-      <div class="pill">
-        OpenBot name, icon and app artwork belong to
-        <a href="https://github.com/nightly-labs/openbot">nightly-labs/openbot</a>
-      </div>
-    </div>
-  </footer>
-</div>
+<footer>
+  <div class="wrap in">
+    <div><b>OpenBot Android Server</b> 0.0.1 · MIT · built by <a href="https://github.com/Deivisan">DeiviCel</a></div>
+    <div>OpenBot name, icon and app artwork belong to <a href="https://github.com/nightly-labs/openbot">nightly-labs/openbot</a></div>
+  </div>
+</footer>
 
 <script>
-  document.querySelectorAll('.tab').forEach(function (t) {
-    t.addEventListener('click', function () {
-      document.querySelectorAll('.tab').forEach(function (x) { x.classList.remove('on'); });
-      document.querySelectorAll('.pane').forEach(function (p) { p.hidden = true; });
-      t.classList.add('on');
-      document.getElementById('p-' + t.dataset.t).hidden = false;
-    });
-  });
-  if ('IntersectionObserver' in window) {
-    var io = new IntersectionObserver(function (es) {
-      es.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } });
-    }, { threshold: .12 });
-    document.querySelectorAll('.reveal').forEach(function (el) { io.observe(el); });
-  } else {
-    document.querySelectorAll('.reveal').forEach(function (el) { el.classList.add('in'); });
-  }
+  (function () {
+    if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+    var toTop = function () { window.scrollTo(0, 0); };
+    toTop(); window.addEventListener('load', toTop); window.addEventListener('pageshow', toTop);
+    setTimeout(toTop, 60); setTimeout(toTop, 300);
+    var els = document.querySelectorAll('.reveal');
+    if (!('IntersectionObserver' in window)) { els.forEach(function (e) { e.classList.add('in'); }); return; }
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (!en.isIntersecting) return;
+        var i = Array.prototype.indexOf.call(els, en.target) % 6;
+        en.target.style.transitionDelay = (i * 40) + 'ms';
+        en.target.classList.add('in');
+        io.unobserve(en.target);
+      });
+    }, { threshold: .1 });
+    els.forEach(function (e) { io.observe(e); });
+  })();
 </script>
-
 </body>
 </html>
