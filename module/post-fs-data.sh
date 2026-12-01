@@ -3,7 +3,7 @@
 # contexto system_file. Se o módulo for atualizado por adb push o contexto vira
 # adb_data_file e a página abre EM BRANCO; auto-cura a cada boot.
 MODDIR=${0%/*}
-STATE=/data/adb/openbot
+STATE=${OPENBOT_MODULE_STATE:-/data/adb/openbot}
 LOG=$STATE/module.log
 
 mkdir -p "$STATE" 2>/dev/null

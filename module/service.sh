@@ -2,7 +2,7 @@
 # service — sobe o host OpenBot headless no boot (a menos que o dono tenha
 # desligado pela WebUI). Idempotente: openbot-headless start trava e reusa.
 MODDIR=${0%/*}
-STATE=/data/adb/openbot
+STATE=${OPENBOT_MODULE_STATE:-/data/adb/openbot}
 ARCH=${ARCH_ROOT:-/data/arch}
 ENTER=/usr/local/bin/openbot-headless
 LOG=$STATE/module.log

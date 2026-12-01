@@ -1,162 +1,166 @@
 # OpenBot Android Server
 
-**Run the [OpenBot](https://github.com/nightly-labs/openbot) host as a headless server on Android** — no desktop UI renderer, no Electron, no screen. Bun + WebRTC inside an Arch Linux chroot, controlled from a **KernelSU Next** module panel, with a container image for Docker/Podman and a native Termux path.
+**Turn your phone into the OpenBot server.** The bot runs *on the device*, with the access
+you decide to give it; you talk to it from the official Android app — and if you want a
+desktop, the desktop connects to the phone. The KernelSU panel is **an extra control
+surface**, not the product.
 
-> Status: **0.2.0** — first public release. Tested end-to-end on a real phone (see [Tested configuration](#tested-configuration)).
-
+<p align="center">
+  <img src="docs/assets/openbot-icon.png" alt="OpenBot" width="96">
+</p>
 
 [![Release](https://img.shields.io/github/v/release/Deivisan/openbot-android-server?color=a855f7&label=release)](https://github.com/Deivisan/openbot-android-server/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-ec4899)](LICENSE)
 [![Android](https://img.shields.io/badge/android-arm64-34d399)](https://github.com/Deivisan/openbot-android-server)
-[![KernelSU Next](https://img.shields.io/badge/KernelSU-Next%20v3.4.2-a855f7)](https://github.com/KernelSU-Next/KernelSU-Next)
-[![Landing page](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/openbot-android-server/)
+[![Root](https://img.shields.io/badge/root-optional%20%C2%B7%20any%20manager-a855f7)](docs/access-and-control.md)
+[![Landing](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/openbot-android-server/)
 
-**[ Landing page (EN)](https://deivisan.github.io/openbot-android-server/) · [(PT-BR)](https://deivisan.github.io/openbot-android-server/pt-br.html) · [Docs](docs/architecture.md)**
+**[Landing (EN)](https://deivisan.github.io/openbot-android-server/) · [(PT-BR)](https://deivisan.github.io/openbot-android-server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md)**
 
 ---
 
-## Why
+## The idea
 
-Upstream OpenBot always loads the desktop renderer (`loadRenderer` → `window.loadURL`) even when the host runs on a machine where nobody can see a window. On a phone that costs RAM, GPU and battery for nothing, and there is no supported "server mode" runtime.
+OpenBot always loads a desktop UI renderer, even on a machine nobody watches. Remove that and
+a phone becomes a perfectly good **server**: it is always on, always online, and it already
+*is* the thing you want the bot to act on.
 
-This repository is an independent implementation of that missing mode:
-
-- **`bun/`** — `openbot-headless`, a lifecycle controller for the OpenBot host (start/stop/restart/status/metrics/logs, JSON output, watchog-friendly).
-- **`module/`** — a KernelSU Next module that turns the controller into a one-tap panel with live metrics, in the KernelSU WebUI.
-- **`container/`** — Dockerfile + compose (Docker **and** Podman) to run the same host on a PC/server.
-- **`termux/`** — native Termux install (no root, no chroot) for people who don't want either.
-
-It is not a fork of OpenBot. It runs the upstream (or your fork's) `packages/server-headless` entrypoint and adds the lifecycle, the Android integration and the UI around it.
-
-## Features
-
-**Panel (KernelSU WebUI)**
-
-- Power card with **Ligar/Desligar** (confirm on stop) — actions answer in **~30 ms** and run in the background while the panel shows every stage it sees (stopping → starting → online, with elapsed seconds).
-- Live: device RAM (used/total/free/%), host tree RSS, CPU as a **0–100 %** share of all cores, load average, threads, swap, battery, temperature, core count.
-- Account block: email, server, remote state, last Signal message.
-- **Restart**, **Logs** (host log + module log, base64-decoded) and **Auto: on/off** (start on boot).
-- First paint from the last known values — the page never opens empty.
-- Real status latency shown in the footer.
-
-**Lifecycle**
-
-- `manual-stop` marker: a stop from the panel survives reboots and logins.
-- Watchdog: restarts the host within ~60 s if it dies, never against a manual stop or `Auto: off`, and never races a start that is still in progress.
-- Host log in append mode with rotation, and `host saiu rc=N` when the host exits by itself.
-
-## Requirements
-
-| Piece | Needs |
-|---|---|
-| Module | KernelSU Next with working root, Android 12+ |
-| Controller | Arch Linux ARM chroot at `/data/arch` (module `ArchLinux`), `bun` runtime for the host |
-| Host | a checkout with `packages/server-headless` (upstream `nightly-labs/openbot` or your fork) |
-| Container | Docker or Podman (x86-64 or arm64) |
-| Termux | Termux + `bun` (no root) |
-
-## Install
-
-### 1. KernelSU module (recommended on a phone)
-
-```sh
-# from this repo
-zip -r OpenBot-Android-Server.zip module/*
-# install the zip in KernelSU → Modules → Install, then reboot
+```
+        your phone (the server)                     clients
+  ┌──────────────────────────────────┐      ┌────────────────────────┐
+  │  OpenBot host (Bun + WebRTC)     │◄────►│ official mobile app     │
+  │   ├─ agent runtime               │      │ desktop app             │
+  │   ├─ control socket (HTTP/JSON)  │◄────►│ another phone / browser │
+  │   └─ tools: shell, intents, …    │      │ CLI / your own client   │
+  │                                  │      └────────────────────────┘
+  │  access: full root · scoped · none│
+  └──────────────────────────────────┘
 ```
 
-The module expects the chroot controller in place:
+- **The phone is the host.** Clients connect *to it* — including the official app running on
+  the same phone, and a desktop app when you are away from it.
+- **The bot acts on the system**, within the access you grant: open apps, send intents, read
+  state, run commands. With full root it can do what a root shell can; without it, it is a
+  normal app.
+- **The panel is optional.** The KernelSU WebUI is one adapter for start/stop/restart/status/
+  logs. A plain shell, the KernelSU action button, a container healthcheck or your own
+  client can do the same through the same CLI/socket.
+
+## Access levels — you choose
+
+Nothing here forces root, and nothing forces "no root".
+
+| Level | How | What the bot can touch |
+|---|---|---|
+| **Full system** | any root: KernelSU, KernelSU Next, Magisk, APatch, or whatever gives a shell as uid 0 | everything a root shell can: `am`, `input`, `screencap`, `dumpsys`, files, services, reboot |
+| **Controlled** | ADB / wireless debugging shell (uid 2000), Shizuku-style bridges, or root behind an allow-list wrapper | device control without full root: intents, input, screen capture, app ops; no `/data` of other apps |
+| **Isolated** | Termux with no root | its own files, Termux APIs (notifications, clipboard, sensors), network |
+| **Container** | Docker / Podman | only the volumes you mount; no device access at all |
+
+Details and the full capability matrix: [`docs/access-and-control.md`](docs/access-and-control.md).
+
+## Adapters — pick any, mix them
+
+The project is deliberately a set of small pieces with narrow contracts, so nothing is
+locked in:
+
+| Piece | Contract | Options |
+|---|---|---|
+| **Runtime** | `openbot-headless start\|stop\|restart\|status --json` | Arch chroot, any distro chroot, Termux, container, plain desktop |
+| **Root** | a shell as some uid | any manager, ADB shell, or none |
+| **Control surface** | `openbotctl … --json` | KernelSU WebUI panel, KernelSU action button, shell, control socket, your client |
+| **Host** | unix socket + `/v1/status` JSON | upstream OpenBot, your fork, a future Rust host |
+| **Model** | the host's provider config | any provider/model |
+| **Clients** | OpenBot protocol | official mobile app, desktop app, another phone, CLI |
+
+Running more than one bot: give each instance its own config
+(`OPENBOT_HEADLESS_CONFIG`), runtime dir and userData — they do not share state.
+
+## Install (pick one)
+
+### A. Phone as the server, with the panel
 
 ```sh
-# inside the Arch chroot, as root
-sh bun/install.sh
+# inside the chroot/distro you use (as root)
+git clone https://github.com/Deivisan/openbot-android-server
+cd openbot-android-server && sh bun/install.sh
+
+# the KernelSU module (any manager that supports modules; KSU family tested)
+zip -r OpenBot-Android-Server.zip module/*
+# install the zip, reboot, open the panel:
+sh /data/adb/modules/OpenBot/bin/openui.sh
+```
+
+The module does not require a specific KernelSU version — it needs a root manager that runs
+module scripts and (for the panel) the KernelSU-style WebUI bridge. Without that bridge the
+panel is simply not available; everything else keeps working from a shell.
+
+### B. Phone as the server, no panel
+
+```sh
+sh bun/install.sh          # inside the chroot
+openbot-headless start
 openbot-headless status --json
 ```
 
-Open the panel with `sh /data/adb/modules/OpenBot/bin/openui.sh` (or the module card in KernelSU).
-
-### 2. Container (Docker / Podman)
+### C. Container (Docker / Podman)
 
 ```sh
-cd container
-docker build -t openbot-android-server .          # or: podman build
-docker compose up -d                              # or: podman-compose up -d
+cd container && docker compose up -d      # or podman-compose up -d
 ```
 
-The image clones OpenBot at build time (`OPENBOT_REPO`, `OPENBOT_REF`) and runs
-`packages/server-headless/src/main.ts` as a non-root user, with `/data` as the
-userData volume and the control socket in `/run/openbot-headless`.
-
-### 3. Termux (no root)
+### D. Termux, no root
 
 ```sh
-pkg install bun git
-sh termux/install.sh
-~/.local/bin/openbot-headless start
+pkg install bun git && sh termux/install.sh
+openbot-headless start
 ```
-
-See [`termux/README.md`](termux/README.md) for the `termux-services` unit.
 
 ## Configuration
 
-`/etc/openbot-headless.conf` (chroot) or environment variables — see
-[`bun/openbot-headless.conf.example`](bun/openbot-headless.conf.example).
+`/etc/openbot-headless.conf` or environment — see
+[`bun/openbot-headless.conf.example`](bun/openbot-headless.conf.example). Everything is a
+default: workdir, runtime dir, userData, state dir, model, timeouts, log path, and even the
+binary (any executable that speaks the same CLI/socket contract can replace Bun).
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `OPENBOT_HEADLESS_WORKDIR` | `/opt/openbot` | tree with `packages/server-headless` |
-| `OPENBOT_HEADLESS_BUN` | runtime pinned by OpenBot, then `bun` in `PATH` | Bun binary |
-| `OPENBOT_HEADLESS_MODEL` | `opencode/deepseek-v4.1-flash-free` | default model |
-| `OPENBOT_HEADLESS_USER_DATA` | `~/.config/OpenBot` | userData dir |
-| `OPENBOT_PERSIST_DIR` | `/data/adb/openbot` | state (manual-stop, autostart, logs) |
-| `OPENBOT_HEADLESS_START_TIMEOUT` | `45` | seconds to wait for the control socket |
-
-## Measured (real device)
+## Measured on a real phone
 
 | Metric | Value |
 |---|---|
-| Cold start → control socket online | 6–9 s |
-| Panel action response (`--bg`) | **31 ms** |
-| `status` (chroot) | 0.17 s · via KernelSU bridge 0.19–0.30 s |
-| Host tree RSS (bun + ACP + MCP) | 700–880 MB, oscillating |
-| Host CPU, idle | 0.1–0.5 % of 8 cores |
-| Memory stability over 3 min (30 s sampling) | RSS 702–883 MB, threads 21–23, fds 32–41 → **no leak** |
-| Device free RAM after freeing caches | 423 MB → 2.85 GB |
-| Swap used after | 4.86 GB → 2.47 GB |
+| Panel action answer | **31 ms** |
+| Cold start → control socket | 6–9 s (warm 1–3 s) |
+| `status` | 0.17 s chroot · 0.19–0.30 s through the WebUI bridge |
+| Host tree RSS | 686–883 MB, oscillating, no leak (threads 21→13, fds 32–41→32) |
+| Idle CPU | 0.1–0.5 % of 8 cores |
+| Device free RAM | 423 MB → 2.85 GB after freeing caches |
 
-Full numbers and method: [`docs/measured.md`](docs/measured.md).
+Tested on: **POCO X7 Pro 5G** (`2412DPC0AG`, `rodin`) · Dimensity 8400-Ultra · 12 GB ·
+Android 17 · KernelSU Next · Arch Linux ARM chroot · Bun 1.4.5. Other roots/runtimes are
+expected to work the same — the contracts are shell + socket, nothing vendor-specific.
 
-### Tested configuration
+## What does **not** work (by design)
 
-| | |
-|---|---|
-| Phone | **POCO X7 Pro 5G** (`2412DPC0AG`, codename `rodin`) |
-| SoC / RAM | MediaTek Dimensity 8400-Ultra, 8 cores · 12 GB LPDDR5X (10.6 GiB visible) · 480 GB |
-| Android | 17 (HyperOS 3.0), SELinux enforcing |
-| Root | **KernelSU Next v3.4.2** (`com.rifsxd.ksunext`) |
-| Runtime | Arch Linux ARM chroot at `/data/arch`, Bun 1.4.5 |
-| Versions | module **0.2.0** · controller **0.2.0** · OpenBot host **0.0.3-headless** · opencode runtime 2.4.3 |
+- **No desktop renderer on the host.** No Electron window, no browser view, no remote screen
+  of a desktop app. That is the whole point: the host is a server.
+- **Browser tools** (`browser-control`, `browser-view`) do not exist in the headless host.
+- Device *automation* is different from a *renderer*: with root or an ADB shell the bot can
+  still launch apps, send input and take screen captures. That works and is documented in
+  [`docs/access-and-control.md`](docs/access-and-control.md).
+- Connectors (WhatsApp/Telegram/Discord), MCP wiring, storage and voice are upstream work in
+  progress; this repository does not fake them.
 
-## Known limitations (by design)
+## Credits & art
 
-- **No browser.** `browser-control` / `browser-view` are not part of the headless
-  host: there is no desktop renderer and no remote screen. Anything that needs a
-  visible page will not work — this is intentional, not a bug.
-- **No desktop UI at all.** The panel is the KernelSU WebUI; there is no window.
-- **Connectors** (WhatsApp/Telegram/Discord), MCP wiring and storage/attachments
-  are upstream work in progress; this repository does not add them.
-- **The phone screen is not mirrored.** Use the mobile app to talk to the host.
-- KernelSU module needs a real root solution; the container/Termux paths do not.
-
-## Credits
-
-- **OpenBot** — the app and the `server-headless` package, by [nightly-labs/openbot](https://github.com/nightly-labs/openbot). This project only drives it.
-- **KernelSU Next** — the WebUI bridge (`ksu.exec`) and module framework.
-- **Arch Linux ARM** — the chroot.
-- Idea, implementation and testing: **DeiviCel** ([@Deivisan](https://github.com/Deivisan)).
+- **OpenBot** — the app, the agent and `server-headless` — [nightly-labs/openbot](https://github.com/nightly-labs/openbot).
+  The OpenBot name, icon, wordmark and app artwork in `docs/assets/` are theirs (official art,
+  used to identify the project this repository serves).
+- **KernelSU / KernelSU Next** — module framework and the WebUI bridge (`ksu.exec`).
+- **Arch Linux ARM**, **Bun**, **Docker/Podman**, **Termux** — the runtimes.
+- Implementation and testing: **DeiviCel** ([@Deivisan](https://github.com/Deivisan)).
 
 Not affiliated with the OpenBot maintainers.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Upstream OpenBot keeps its own license.
+MIT — see [LICENSE](LICENSE). Upstream OpenBot keeps its own license; the official artwork is
+used for identification, not relicensed.

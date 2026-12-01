@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0 — 2026-11-30
+
+**Positioning: the phone is the server, the panel is an adapter**
+
+- README and landing rewritten around what this actually is: the OpenBot host runs *on the
+  device*; clients (official app, desktop, CLI) connect **to the phone**; the KernelSU panel is
+  one more control surface, not the product.
+- New `docs/access-and-control.md`: four access levels (full root · ADB/bridge shell · isolated
+  Termux · container), a capability matrix, an allow-list wrapper example and multi-bot
+  isolation.
+- **No version pinning anywhere**: any root manager, any distro, any Bun version, any model
+  provider, any host implementation that speaks the CLI + socket contract.
+- `docs/architecture.md` rewritten as adapters + contracts (runtime, root, control surface,
+  host, clients) with a section on extending each one.
+- `docs/limitations.md` separates **renderer** (none, by design) from **device automation**
+  (works, up to the access you grant).
+
+**Official art**
+
+- `webroot/icon.png` is now the official OpenBot app icon (resized), and `docs/assets/` carries
+  the official vector + raster with attribution to nightly-labs/openbot.
+
+**Modularity**
+
+- Panel accepts `window.OPENBOT_CONFIG = { module, ctl, state }` — it works under any module id
+  and state dir.
+- `post-fs-data.sh` / `service.sh` honour `OPENBOT_MODULE_STATE`.
+- `module.prop` description no longer implies a specific root manager or version.
+
 ## 0.2.0 — 2026-11-30
 
 **Panel**

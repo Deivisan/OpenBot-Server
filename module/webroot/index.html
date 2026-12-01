@@ -220,6 +220,13 @@
 </style>
 </head>
 <body class="blank">
+<script>
+/* Instaladores podem sobrescrever antes deste arquivo (ou por módulo próprio):
+   window.OPENBOT_CONFIG = { module: '/data/adb/modules/MeuModulo',
+                             ctl:    '.../bin/openbotctl',
+                             state:  '/data/adb/openbot' };                       */
+window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
+</script>
 <header>
   <div class="head">
     <div class="logo"><img src="icon.png" alt="OpenBot"></div>
@@ -345,11 +352,13 @@
 <script>
 (function () {
   'use strict';
-  var MOD = '/data/adb/modules/OpenBot';
-  var CTL = MOD + '/bin/openbotctl';
+  var CFG = window.OPENBOT_CONFIG || {};
+  var MOD = CFG.module || '/data/adb/modules/OpenBot';
+  var CTL = CFG.ctl || (MOD + '/bin/openbotctl');
+  var STATE = CFG.state || '/data/adb/openbot';
   var bridge = (typeof ksu !== 'undefined' && ksu) ? ksu : (window.ksu || null);
   var seq = 0;
-  var UI_VERSION = '0.2.0';
+  var UI_VERSION = '0.3.0';
 
   function $(s) { return document.querySelector(s); }
   var out = $('#out');
@@ -431,9 +440,9 @@
 
   function logLine(msg) {
     var safe = String(msg).replace(/["`$\\]/g, '').replace(/\s+/g, ' ').slice(0, 160);
-    exec("echo \"$(date +%H:%M:%S) " + safe + "\" >> /data/adb/openbot/webui.log; " +
-      "tail -n 60 /data/adb/openbot/webui.log > /data/adb/openbot/.wl 2>/dev/null; " +
-      "mv /data/adb/openbot/.wl /data/adb/openbot/webui.log 2>/dev/null", 5000);
+    exec("echo \"$(date +%H:%M:%S) " + safe + "\" >> " + STATE + "/webui.log; " +
+      "tail -n 60 " + STATE + "/webui.log > " + STATE + "/.wl 2>/dev/null; " +
+      "mv " + STATE + "/.wl " + STATE + "/webui.log 2>/dev/null", 5000);
   }
 
   function render(next) {

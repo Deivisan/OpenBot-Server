@@ -1,44 +1,45 @@
 # Known limitations
 
-These are intentional. If something here looks like a bug, read the reason first.
+Separate two things that are easy to confuse:
 
-## By design
+- **renderer** — a GUI: Electron window, browser view, a desktop interface. The host has none.
+- **device automation** — acting on the phone: launching apps, sending input, capturing the
+  screen, reading state. That works, and it depends on the access level you grant.
 
-- **No browser.** The headless host has no renderer: `browser-control` and
-  `browser-view` do not exist, there is no remote screen and no way to "open a
-  page". Anything that needs a visible page — scraping through a real window, a
-  screenshot of a site, a UI automation flow — will not work. This is the whole
-  point: not loading a renderer is what makes the host affordable on a phone.
-- **No desktop UI.** The panel is the KernelSU WebUI. There is no window to mirror,
-  and no Electron in this path (`openbot-up mode electron` remains available in the
-  author's private setup, not part of this repo).
-- **No screen mirroring.** The phone's display is never captured.
-- **Connectors, MCP wiring, storage/attachments and voice** are upstream work in
-  progress. This repository does not implement them; the panel only shows what
-  actually exists (it never fakes a button).
+## By design: no renderer
 
-## Environment limits
+- **No desktop UI.** No Electron window, no remote screen, no VNC-style mirror.
+- **No browser engine.** `browser-control` and `browser-view` do not exist in the headless host:
+  there is no page to render, so nothing that needs a visible page works.
+- Removing the renderer is the reason the phone can be a server at all: no GPU, no compositor,
+  no UI process.
 
-- **Root is required** for the KernelSU module path (KernelSU Next v3.4.2 tested).
-  The container and Termux paths do not need root, and do not need the chroot.
-- **The chroot is required** for the module path: `/data/arch` with a working
-  Arch Linux ARM and the OpenBot checkout. Without it the panel still answers
-  (it reads `/proc`) but cannot start the host.
-- **Docker/Podman on the phone itself** needs kernel namespaces that stock Android
-  kernels do not expose. Use the container on a PC/server, and the module or
-  Termux on the phone.
-- **Termux has no root**: `openbot-headless` works, the KernelSU panel does not.
+## Device automation: depends on access
 
-## Behaviour worth knowing
+| Level | Can drive the phone? |
+|---|---|
+| Full root | yes — `am`, `input`, `screencap`, `dumpsys`, files, services |
+| ADB / Shizuku-style shell (uid 2000) | yes for device control; no access to other apps' data |
+| Termux (app uid) | no `am`/`input`; own APIs only (notifications, clipboard, sensors) |
+| Container | no |
 
-- `loadavg` on MediaTek devices sits around 20 even when idle: kernel threads
-  (`wdtk-*`, `mitee_worker`, `cmdq_buffer_usage`, …) stay in `D` state and Linux
-  counts them. Look at `%Cpu(s) idle` or `/proc/pressure/cpu`.
-- **CPU is 0–100 %** across all cores. If you see 166 % anywhere, it is a bug —
-  report it (that was fixed in 0.2.0).
-- **Stop is sticky.** "Desligar" writes `manual-stop`; the host will not come back
-  on boot, login or watchdog until you press "Ligar".
-- **The watchdog is not a supervisor of a broken setup.** If the chroot is not
-  mounted it stays quiet instead of logging an attempt every minute.
-- **First paint may be stale by a few seconds.** The panel renders the last known
-  values from `localStorage` and then refreshes; the footer shows the real latency.
+Full matrix: [`access-and-control.md`](access-and-control.md).
+
+## Not implemented here (upstream work)
+
+Connectors (WhatsApp/Telegram/Discord), MCP wiring, storage/attachments, voice and vault are
+OpenBot-side features. This repository drives the host; it does not fake what the host lacks —
+the panel only shows what actually exists.
+
+## Environment
+
+- **Root is optional, module is optional.** The panel needs a KernelSU-family manager with a
+  WebUI bridge; the host does not. Termux and the container need no root at all.
+- **Docker/Podman on the phone itself** needs kernel namespaces a stock Android kernel does not
+  expose. Use the container on a PC/server; the phone uses the module or Termux.
+- **Wireless debugging resets on reboot** — a "controlled access" setup needs a re-pair (or a
+  bridge app that keeps the shell).
+- **`loadavg` lies on MediaTek**: `wdtk-*`, `mitee_worker`, `cmdq_buffer_usage` and friends stay
+  in `D` state, and Linux counts them. Use `%Cpu(s) idle` or `/proc/pressure/cpu`.
+- **No version pinning anywhere.** If a piece is missing (no chroot, no bridge, no root), the
+  feature that needs it disappears — the rest keeps working.

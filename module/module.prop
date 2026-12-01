@@ -1,8 +1,8 @@
 id=OpenBot
 name=OpenBot Android Server
-version=0.2.0
-versionCode=200
+version=0.3.0
+versionCode=300
 author=DeiviCel
-description=Servidor OpenBot em Bun (WebRTC) rodando no chroot Arch Linux do rodin, com painel nativo na WebUI do KernelSU: liga/desliga, RAM/CPU/swap/bateria ao vivo, conta, logs e auto-start no boot. 0.2.0: ações em segundo plano (resposta em ~30 ms), feedback por etapas e CPU em % do total de núcleos. Runtime padrão do aparelho; o Electron segue disponível com "openbot-up mode electron".
+description=Roda o host do OpenBot (Bun + WebRTC) no celular e transforma o aparelho no servidor: o bot age direto no sistema (acesso total com root, limitado por ADB/ponte, ou isolado sem root) e os clientes (app oficial, desktop, CLI) se conectam ao celular. Este painel é apenas uma superfície de controle a mais (ligar/desligar, reiniciar, métricas, conta, logs, auto-start). Sem renderer de desktop.
 webuiIcon=icon.png
 banner=banner.png

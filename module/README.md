@@ -1,17 +1,29 @@
-# KernelSU Next module — OpenBot Android Server
+# KernelSU-family module — OpenBot Android Server
 
-A control panel for the headless OpenBot host, rendered in the KernelSU WebUI.
+A **panel adapter** for the headless OpenBot host. The host runs on the phone; the panel is one
+of several ways to manage it (shell, action button, control socket and your own client do the
+same).
+
+## What it is not
+
+- It is **not** the product and **not** the only way to control the bot — it only wraps
+  `openbotctl`, which you can call by hand.
+- It is **not** tied to a specific KernelSU version. It needs a root manager that runs module
+  scripts; the WebUI panel additionally needs the KernelSU-style WebUI bridge (`ksu.exec`).
+  Without the bridge you lose the panel, never the host.
+- It does **not** add a browser or a desktop renderer. Device automation (intents, input,
+  captures) is a different thing and comes from the access level you grant.
 
 ## What it gives you
 
-- Power card: **Ligar / Desligar** (stop asks for confirmation and is sticky —
-  it survives reboots and logins).
-- Live device RAM (used/total/free), host tree RSS, CPU as 0–100 % of all cores,
-  load, threads, swap, battery, temperature, core count.
+- Power card: **Ligar / Desligar** (stop asks for confirmation and is sticky — it survives
+  reboots and logins).
+- Live device RAM (used/total/free), host tree RSS, CPU as 0–100 % of all cores, load, threads,
+  swap, battery, temperature, core count.
 - Account: email, server, remote state, last Signal message.
 - **Reiniciar**, **Logs**, **Auto: on/off** (boot).
-- Actions answer in ~30 ms; the panel shows every stage it observes.
-- First paint from the last known values; real latency in the footer.
+- Actions answer in ~30 ms; the panel shows every stage it observes, and paints from the last
+  known values before the first refresh.
 
 ## Files
 
@@ -26,28 +38,20 @@ bin/watchdog.sh    respawns the host (respects manual-stop / Auto, never races a
 bin/openui.sh      opens the panel with the intent extras WebUIActivity requires
 bin/liberar-ram.sh frees RAM (kill-all + drop_caches), prints before/after
 bin/restart-watchdog.sh  leaves exactly one watchdog running
-webroot/           index.html + icon + banner (the panel)
+webroot/           index.html + icon + banner (the panel; official OpenBot icon)
 ```
-
-## Requirements
-
-- KernelSU Next (tested v3.4.2) with working root.
-- Arch Linux ARM chroot at `/data/arch` with `bun/install.sh` already applied
-  (`/usr/local/bin/openbot-headless`).
-- An OpenBot checkout with `packages/server-headless`.
 
 ## Install
 
 ```sh
 zip -r OpenBot-Android-Server.zip . -x '.*'
-# KernelSU -> Modules -> Install, then reboot
+# KernelSU-family manager -> Modules -> Install -> reboot
+sh /data/adb/modules/OpenBot/bin/openui.sh     # or the module card
 ```
 
-The panel opens from the module card, or:
-
-```sh
-sh /data/adb/modules/OpenBot/bin/openui.sh
-```
+Everything is configurable: `OPENBOT_MODULE_STATE` (state dir), `ARCH_ROOT` (chroot path),
+`OPENBOT_HEADLESS_ENTRY` (controller path), and in the panel
+`window.OPENBOT_CONFIG = { module, ctl, state }` for a different module id.
 
 ## State
 
@@ -59,17 +63,26 @@ sh /data/adb/modules/OpenBot/bin/openui.sh
 | `/data/adb/openbot/last-action.json` | result of the last background action |
 | `/data/adb/openbot/webui.log` | panel diagnostics (opened / errors / actions) |
 
-## KernelSU WebUI bridge notes
+## WebUI bridge notes (KernelSU family)
 
-Measured on KernelSU Next v3.4.2 (`manager/app/src/main/java/com/rifsxd/ksunext/ui/webui/`):
+Measured against the KernelSU-family implementation available at the time of writing:
 
 - The activity requires the extras **`id`** and **`name`**; without them it calls
   `finishAndRemoveTask()` immediately (looks like "the interface doesn't open").
-- `ksu.exec(cmd)` with **one** argument is synchronous and returns only the **last
-  line** of stdout (`ShellUtils.fastCmd`). Always use `ksu.exec(cmd, '{}', cb)`.
-- The page is served through `SuFilePathHandler` from `webroot/`, read via the root
-  shell — wrong SELinux context (`system_file`) or mode shows a **blank** page.
+- `ksu.exec(cmd)` with **one** argument is synchronous and returns only the **last line** of
+  stdout (`ShellUtils.fastCmd`). Always use `ksu.exec(cmd, '{}', cb)`.
+- The page is served from `webroot/` through the root shell — a wrong SELinux context
+  (`system_file`) or mode shows a **blank** page.
+
+If another manager implements a different bridge, keep `openbotctl` in the loop: it is the only
+part the panel needs, and it works from any shell.
+
+## Art
+
+`webroot/icon.png` is the **official OpenBot app icon** (resized), used to identify the project
+this module serves. OpenBot name and artwork belong to
+[nightly-labs/openbot](https://github.com/nightly-labs/openbot); see `../LICENSE`.
 
 ## License
 
-MIT. Panel/scripts by DeiviCel; KernelSU Next and OpenBot are separate projects.
+MIT for the module and scripts. Upstream OpenBot keeps its own license.

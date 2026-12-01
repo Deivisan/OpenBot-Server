@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OpenBot Android Server — headless Bun + WebRTC host for Android</title>
-<meta name="description" content="Run the OpenBot host as a headless server on Android: Bun + WebRTC, no desktop renderer, KernelSU Next panel with live metrics, Docker/Podman image and rootless Termux path.">
+<title>OpenBot Android Server — your phone is the server</title>
+<meta name="description" content="Run the OpenBot host on the device with the access you choose: full root, a scoped shell, or none. Clients connect to the phone; the KernelSU panel is optional.">
 <meta name="color-scheme" content="dark">
 <meta property="og:type" content="website">
-<meta property="og:title" content="OpenBot Android Server 0.2.0">
-<meta property="og:description" content="The server mode OpenBot never had: Bun + WebRTC on Android without a desktop renderer. KernelSU panel, container image, Termux path.">
+<meta property="og:title" content="OpenBot Android Server 0.3.0">
+<meta property="og:description" content="The phone is the host. Access: full root, scoped shell or none. Panel, container and Termux are adapters.">
 <meta property="og:image" content="https://deivisan.github.io/openbot-android-server/screenshots/panel-online.png">
-<link rel="icon" href="icon.png">
+<link rel="icon" href="assets/openbot-icon.svg">
 <style>
   :root{
     --bg:#07040d; --bg2:#0f0918; --panel:#130c1e; --line:#271a3c; --line2:#3b2759;
@@ -113,21 +113,22 @@
   .reveal{opacity:0;transform:translateY(14px);transition:opacity .55s ease,transform .55s cubic-bezier(.2,.8,.2,1)}
   .reveal.in{opacity:1;transform:none}
   @media (prefers-reduced-motion:reduce){.reveal{opacity:1;transform:none;transition:none}}
+  .appicon{width:88px;height:88px;border-radius:22px;display:block;margin:0 auto 18px;
+    box-shadow:0 18px 44px -18px rgba(168,85,247,.75),0 0 0 1px rgba(216,180,254,.25)}
 </style>
 </head>
 <body>
-
 <nav>
   <div class="in">
-    <img src="icon.png" alt="">
+    <img src="assets/openbot-icon.svg" alt="OpenBot">
     <b>OpenBot Android Server</b>
     <span class="sp"></span>
     <ul>
-      <li><a href="#screens">Screens</a></li>
-      <li><a href="#features">Features</a></li>
+      <li><a href="#how">How it works</a></li>
+      <li><a href="#access">Access</a></li>
+      <li><a href="#adapters">Adapters</a></li>
       <li><a href="#install">Install</a></li>
       <li><a href="#measured">Measured</a></li>
-      <li><a href="#limits">Limits</a></li>
       <li><a href="pt-br.html">PT-BR</a></li>
       <li><a href="https://github.com/Deivisan/openbot-android-server">GitHub ↗</a></li>
     </ul>
@@ -135,37 +136,116 @@
 </nav>
 
 <header class="hero wrap">
+  <img class="appicon" src="assets/openbot-icon.png" alt="Official OpenBot app icon" width="88" height="88">
   <div class="badges">
-    <span class="badge">v0.2.0</span>
+    <span class="badge">v0.3.0</span>
     <span class="badge">MIT</span>
     <span class="badge">Android · arm64</span>
-    <span class="badge">KernelSU Next v3.4.2</span>
-    <span class="badge">Bun 1.4.5</span>
+    <span class="badge">root optional · any manager</span>
     <span class="badge">Docker / Podman</span>
+    <span class="badge">Termux</span>
   </div>
-  <h1>The server mode<br><span>OpenBot never had</span></h1>
+  <h1>Your phone<br><span>is the server</span></h1>
   <p class="lead">
-    Run the OpenBot host as a <b>headless server on Android</b> — Bun + WebRTC, no desktop
-    renderer, no Electron, no screen. A KernelSU panel with live metrics, a container image
-    for Docker/Podman, and a rootless Termux path.
+    Run the OpenBot host <b>on the device</b> with the access you choose — full root, a scoped
+    shell, or no root at all. You drive it from the official app; a desktop connects to the
+    phone when you want one. The KernelSU panel is just one more way to manage it.
   </p>
   <div class="cta">
     <a class="btn primary" href="https://github.com/Deivisan/openbot-android-server/releases/latest">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v12"/><path d="m7 12 5 5 5-5"/><path d="M5 21h14"/></svg>
-      Download 0.2.0
+      Download 0.3.0
     </a>
     <a class="btn ghost" href="https://github.com/Deivisan/openbot-android-server">
       <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.55v-1.94c-3.2.7-3.88-1.54-3.88-1.54-.53-1.34-1.3-1.7-1.3-1.7-1.05-.72.08-.7.08-.7 1.17.08 1.79 1.2 1.79 1.2 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.12 3.05.74.81 1.18 1.84 1.18 3.1 0 4.43-2.69 5.4-5.25 5.69.41.36.78 1.06.78 2.14v3.17c0 .3.2.66.79.55A11.5 11.5 0 0 0 23.5 12A11.5 11.5 0 0 0 12 .5z"/></svg>
       Source
     </a>
-    <a class="btn ghost" href="#install">Install guide</a>
+    <a class="btn ghost" href="#how">How it works</a>
   </div>
 </header>
 
 <div class="wrap">
+  <section id="how" class="reveal">
+    <h2>The phone is the host</h2>
+    <p class="sub">Nothing is mirrored from a desktop: the host lives on the phone and clients connect to it.</p>
+<pre>        your phone (the server)                         clients
+  ┌───────────────────────────────────┐      ┌─────────────────────────┐
+  │  OpenBot host (Bun + WebRTC)      │◄────►│ official mobile app     │
+  │   ├─ agent runtime                │      │ desktop app             │
+  │   ├─ control socket (HTTP/JSON)   │◄────►│ another phone / browser │
+  │   └─ tools: shell, intents, …     │      │ CLI / your own client   │
+  │                                   │      └─────────────────────────┘
+  │  access: full root · scoped · none│
+  └───────────────────────────────────┘</pre>
+    <div class="grid g3" style="margin-top:14px">
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 19h2"/></svg></div>
+        <h3>The device is the runtime</h3>
+        <p>Always on, always online, already holding your data. It does not need a desktop renderer to be a server.</p>
+      </div>
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M4 17V7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3z"/><path d="M8 9h8M8 13h5"/></svg></div>
+        <h3>The bot acts on the phone</h3>
+        <p>Open apps, send intents, read state, run commands — within the access you granted. That is the point of running it here.</p>
+      </div>
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/></svg></div>
+        <h3>The panel is optional</h3>
+        <p>The KernelSU WebUI manages the lifecycle. A shell, the action button or your own client do exactly the same thing.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="access" class="reveal">
+    <h2>Access you choose</h2>
+    <p class="sub">The host is a process: what the bot can do is what its uid can do. Nothing here forces root — and nothing forces a sandbox.</p>
+    <div class="grid g2">
+      <div class="card">
+        <h3>Full system · root</h3>
+        <p>KernelSU, KernelSU Next, Magisk, APatch — or anything that gives a shell as uid 0.
+           <code>am</code>, <code>input</code>, <code>screencap</code>, files, services, reboot.</p>
+      </div>
+      <div class="card">
+        <h3>Controlled · ADB / bridge</h3>
+        <p>Wireless debugging or a Shizuku-style bridge: uid 2000 gives real device control — intents,
+           input, captures, <code>dumpsys</code> — without root.</p>
+      </div>
+      <div class="card">
+        <h3>Isolated · Termux</h3>
+        <p>Your app uid only: own files, Termux APIs (notification, clipboard, sensors), network. Nothing
+           of other apps.</p>
+      </div>
+      <div class="card">
+        <h3>Container · no device</h3>
+        <p>Docker/Podman with only the volumes you mount. Good for jobs that should not touch the phone
+           at all.</p>
+      </div>
+    </div>
+    <p class="sub" style="margin-top:14px">
+      Full capability matrix, allow-list wrapper and multi-bot isolation:
+      <a href="https://github.com/Deivisan/openbot-android-server/blob/main/docs/access-and-control.md">docs/access-and-control.md</a>
+    </p>
+  </section>
+
+  <section id="adapters" class="reveal">
+    <h2>Adapters — nothing is locked in</h2>
+    <p class="sub">Small pieces, narrow contracts. Swap any one of them.</p>
+    <div class="card" style="padding:6px 4px">
+      <table>
+        <tr><th>Piece</th><th>Contract</th><th>Options</th></tr>
+        <tr><td>Runtime</td><td><code>openbot-headless start|stop|restart|status --json</code></td><td>Arch chroot · any distro · Termux · container · desktop</td></tr>
+        <tr><td>Root</td><td>a shell as some uid</td><td>any manager · ADB shell · none</td></tr>
+        <tr><td>Control surface</td><td><code>openbotctl … --json</code></td><td>KernelSU panel · action button · shell · control socket · your client</td></tr>
+        <tr><td>Host</td><td>unix socket + <code>/v1/status</code> JSON</td><td>upstream OpenBot · your fork · a future Rust host</td></tr>
+        <tr><td>Model</td><td>the host's provider config</td><td>any provider / model</td></tr>
+        <tr><td>Clients</td><td>OpenBot protocol</td><td>official app · desktop · another phone · CLI</td></tr>
+      </table>
+    </div>
+  </section>
+
   <section id="screens" class="reveal">
-    <h2>What it looks like</h2>
-    <p class="sub">The KernelSU panel, captured on a POCO X7 Pro. Real values, real actions — and every stage of a restart is visible.</p>
+    <h2>What the panel looks like</h2>
+    <p class="sub">Captured on a POCO X7 Pro. Real values, real actions — every stage of a restart is visible.</p>
     <div class="shots">
       <figure>
         <img src="screenshots/panel-online.png" alt="Panel showing the host online with live metrics" loading="lazy">
@@ -178,84 +258,50 @@
     </div>
   </section>
 
-  <section id="features" class="reveal">
-    <h2>Features</h2>
-    <p class="sub">Everything below is implemented and was measured on a real device.</p>
-    <div class="grid g3">
-      <div class="card">
-        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/></svg></div>
-        <h3>One-tap lifecycle</h3>
-        <p>Start, stop, restart with confirmation. A stop is sticky: it survives reboots, logins and the watchdog.</p>
-      </div>
-      <div class="card">
-        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></div>
-        <h3>30 ms actions</h3>
-        <p>Commands run in the background; the panel shows the stages it observes instead of freezing.</p>
-      </div>
-      <div class="card">
-        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M4 18V9M10 18V5M16 18v-6M22 18v-9"/></svg></div>
-        <h3>Honest metrics</h3>
-        <p>RAM used/free, tree RSS, CPU as 0–100 % of all cores, threads, swap, battery, temperature, cores.</p>
-      </div>
-      <div class="card">
-        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M12 3v18"/><path d="M5 8h14M5 16h14"/></svg></div>
-        <h3>Watchdog that listens</h3>
-        <p>Respawns a dead host in ~60 s, never against a manual stop, and never races a start in progress.</p>
-      </div>
-      <div class="card">
-        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg></div>
-        <h3>Logs in the panel</h3>
-        <p>Host log and module log, base64-decoded through the bridge, plus the result of the last action.</p>
-      </div>
-      <div class="card">
-        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg></div>
-        <h3>Three runtimes</h3>
-        <p>KernelSU module with an Arch chroot, a Docker/Podman image, or Termux without root.</p>
-      </div>
-    </div>
-  </section>
-
   <section id="install" class="reveal">
     <h2>Install</h2>
-    <p class="sub">Pick the runtime you have. The panel talks to the same controller in all of them.</p>
+    <p class="sub">Any root manager, any distro, any order. Nothing is pinned to a version.</p>
     <div class="tabs" role="tablist">
-      <button class="tab on" data-t="ksu">KernelSU module</button>
+      <button class="tab on" data-t="ksu">Phone + panel</button>
+      <button class="tab" data-t="cli">Phone, no panel</button>
       <button class="tab" data-t="docker">Docker / Podman</button>
-      <button class="tab" data-t="termux">Termux (no root)</button>
+      <button class="tab" data-t="termux">Termux</button>
     </div>
     <div class="pane" id="p-ksu">
-<pre><span class="c"># 1. controller inside the Arch chroot (as root)</span>
+<pre><span class="c"># 1. controller inside your chroot/distro (as root)</span>
 git clone https://github.com/Deivisan/openbot-android-server
-cd openbot-android-server
-sh bun/install.sh
+cd openbot-android-server && sh bun/install.sh
 
-<span class="c"># 2. the KernelSU module</span>
+<span class="c"># 2. the module zip (any manager with module support)</span>
 zip -r OpenBot-Android-Server.zip module/*
-<span class="c"># KernelSU -&gt; Modules -&gt; Install -&gt; reboot</span>
-
-<span class="c"># 3. open the panel</span>
+<span class="c"># install it, reboot, open the panel</span>
 sh /data/adb/modules/OpenBot/bin/openui.sh</pre>
+    </div>
+    <div class="pane" id="p-cli" hidden>
+<pre><span class="c"># same controller, no module, no panel</span>
+sh bun/install.sh
+openbot-headless start
+openbot-headless status --json
+openbot-headless logs 60</pre>
     </div>
     <div class="pane" id="p-docker" hidden>
 <pre><span class="c"># Docker</span>
 cd container
-docker build -t openbot-android-server .
-docker compose up -d
+docker build -t openbot-android-server . && docker compose up -d
 
 <span class="c"># Podman (same compose file)</span>
-podman build -t openbot-android-server .
-podman-compose up -d
+podman build -t openbot-android-server . && podman-compose up -d
 
-<span class="c"># different source tree</span>
+<span class="c"># another source tree</span>
 docker build --build-arg OPENBOT_REPO=&lt;url&gt; --build-arg OPENBOT_REF=&lt;branch&gt; .</pre>
     </div>
     <div class="pane" id="p-termux" hidden>
 <pre>pkg install bun git
 sh termux/install.sh
-~/.local/bin/openbot-headless start
+openbot start
 openbot status --json
 
-<span class="c"># supervision with termux-services</span>
+<span class="c"># keep it alive with termux-services</span>
 pkg install termux-services
 cp termux/service-openbot/* ~/.termux/service/openbot/
 sv-enable openbot</pre>
@@ -264,7 +310,7 @@ sv-enable openbot</pre>
 
   <section id="measured" class="reveal">
     <h2>Measured on a real phone</h2>
-    <p class="sub">POCO X7 Pro 5G (<span class="kbd">2412DPC0AG</span>, <span class="kbd">rodin</span>) · Dimensity 8400-Ultra · 12 GB · Android 17 · KernelSU Next v3.4.2 · Bun 1.4.5</p>
+    <p class="sub">POCO X7 Pro 5G (<span class="kbd">2412DPC0AG</span>, <span class="kbd">rodin</span>) · Dimensity 8400-Ultra · 12 GB · Android 17 · KernelSU Next · Arch chroot · Bun 1.4.5</p>
     <div class="card" style="padding:6px 4px">
       <table>
         <tr><th>Metric</th><th>Value</th></tr>
@@ -272,25 +318,27 @@ sv-enable openbot</pre>
         <tr><td>Cold start → control socket</td><td><b>6–9 s</b> (warm 1–3 s)</td></tr>
         <tr><td><code>status</code> latency</td><td>0.17 s chroot · 0.19–0.30 s through the bridge</td></tr>
         <tr><td>Host tree RSS</td><td>686–883 MB, oscillating, <b>no leak</b></td></tr>
-        <tr><td>Idle CPU</td><td>0.1–0.5 % of 8 cores</td></tr>
         <tr><td>Threads / fds over 7 min</td><td>21 → 13 · 32–41 → 32</td></tr>
+        <tr><td>Idle CPU</td><td>0.1–0.5 % of 8 cores</td></tr>
         <tr><td>Device RAM after freeing caches</td><td>423 MB → <b>2.85 GB</b> free</td></tr>
         <tr><td>Swap used</td><td>4.86 GB → 2.47 GB</td></tr>
       </table>
     </div>
+    <p class="sub" style="margin-top:12px">Other roots and runtimes are expected to behave the same — the contracts are shell + socket, nothing vendor-specific.</p>
   </section>
 
   <section id="limits" class="reveal">
-    <h2>Known limits — by design</h2>
+    <h2>What does not work (by design)</h2>
     <div class="note">
-      <h3>No browser. Ever.</h3>
-      <p>The whole point of this project is <b>not</b> loading a renderer. There is no desktop UI,
-         no remote screen, no page to look at.</p>
+      <h3>No desktop renderer on the host</h3>
+      <p>No Electron window, no browser view, no remote screen of a desktop app. That is the whole
+         point: the host is a server, not a GUI.</p>
       <ul>
-        <li><b>browser-control / browser-view</b> do not exist in the host.</li>
+        <li><b>browser-control / browser-view</b> do not exist in the headless host.</li>
+        <li>Device <b>automation</b> is different from a <b>renderer</b>: with root or an ADB shell the bot
+            still launches apps, sends input and takes screen captures.</li>
         <li>Connectors (WhatsApp/Telegram/Discord), MCP wiring, storage and voice are upstream work in progress.</li>
-        <li>Docker/Podman on the phone itself needs kernel namespaces a stock Android kernel does not expose.</li>
-        <li>The KernelSU path needs real root; Termux and the container do not.</li>
+        <li>Docker/Podman on the phone itself needs kernel namespaces stock Android does not expose.</li>
       </ul>
     </div>
   </section>
@@ -301,39 +349,27 @@ sv-enable openbot</pre>
     <div class="grid g2">
       <div class="card">
         <h3>Where the memory goes</h3>
-        <p><b>bun</b> ~385 MB · <b>opencode serve</b> ~294 MB · <b>acp</b> ~137 MB — over half of the
-           footprint is the agent runtime, which is TypeScript either way.</p>
+        <p><b>bun</b> ~385 MB · <b>opencode serve</b> ~294 MB · <b>acp</b> ~137 MB — over half is the
+           agent runtime, TypeScript either way.</p>
       </div>
       <div class="card">
         <h3>What Rust would save</h3>
         <p>Porting only the transport (tokio + webrtc-rs): <b>25–60 MB</b> instead of 350–420 MB,
            start ~10× faster, and a small process that survives Android's reclaim.
-           Full analysis in <a href="https://github.com/Deivisan/openbot-android-server/blob/main/docs/rust-vs-bun.md">docs/rust-vs-bun.md</a>.</p>
+           <a href="https://github.com/Deivisan/openbot-android-server/blob/main/docs/rust-vs-bun.md">Full analysis</a>.</p>
       </div>
     </div>
-  </section>
-
-  <section class="reveal">
-    <h2>Architecture</h2>
-<pre>WebUI (KernelSU WebView)
-  └─ ksu.exec(cmd, '{}', cb)  →  openbotctl (sh, JSON, --bg actions)
-        └─ chroot /data/arch → openbot-headless (bash)
-              └─ runuser -u openbot -- bun run packages/server-headless/src/main.ts
-                    ├─ unix socket  /run/openbot-headless/control.sock   (/v1/status)
-                    ├─ child: opencode acp → opencode serve (agent)
-                    └─ WebRTC (werift) ⇄ OpenBot mobile app
-
-watchdog (60 s) → status → respawn   ·   service.sh (boot) → start + watchdog</pre>
   </section>
 
   <footer>
     <div class="wrap in">
       <div>
-        <b>OpenBot Android Server</b> 0.2.0 · MIT ·
+        <b>OpenBot Android Server</b> 0.3.0 · MIT ·
         built by <a href="https://github.com/Deivisan">DeiviCel</a>
       </div>
       <div class="pill">
-        credits: nightly-labs/openbot · KernelSU Next · Arch Linux ARM
+        OpenBot name, icon and app artwork belong to
+        <a href="https://github.com/nightly-labs/openbot">nightly-labs/openbot</a>
       </div>
     </div>
   </footer>
@@ -357,5 +393,6 @@ watchdog (60 s) → status → respawn   ·   service.sh (boot) → start + watc
     document.querySelectorAll('.reveal').forEach(function (el) { el.classList.add('in'); });
   }
 </script>
+
 </body>
 </html>
