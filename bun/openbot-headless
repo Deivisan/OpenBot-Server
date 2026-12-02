@@ -201,6 +201,11 @@ cmd_start() {
     return 1
   fi
 
+  # /run é tmpfs: o diretório do runtime desaparece a cada boot de verdade.
+  # Criar ANTES do lock (era o bug: `exec 8>>$RUNDIR/start.lock` falhava com
+  # "No such file or directory" e o host nunca subia no boot).
+  ensure_dirs
+
   # Um start por vez: o boot, o login e a WebUI podem chamar juntos.
   exec 8>>"$RUNDIR/start.lock" || return 1
   flock -w 60 8 || { echo "openbot-headless: start concorrente" >&2; return 1; }
@@ -208,8 +213,6 @@ cmd_start() {
     echo "já está rodando (pid $pid)"
     return 0
   fi
-
-  ensure_dirs
   clear_manual_stop
   mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
   # append + rotação: truncar escondia por que o host caiu

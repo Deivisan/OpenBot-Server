@@ -54,3 +54,12 @@ file) · plain desktop. Nothing pinned to a version.
 
 31 ms per action · start 6–9 s · `status` 0.17 s · host tree 686–883 MB with no leak
 (threads 21→13, fds 32–41→32) · idle CPU 0.1–0.5 % of 8 cores.
+
+### Boot fix (2026-12-02)
+
+- A real reboot wipes `/run` (tmpfs), so `/run/openbot-headless` disappeared and
+  `openbot-headless start` died on `start.lock: No such file or directory`
+  before `ensure_dirs`. The runtime directory is now created **before** the
+  lock; `openbot-start` and the module `service.sh` recreate it too.
+- Regression guard: `tests/openbot-boot-runtime.sh` (DevSan-Zsh) checks the
+  order and the boot recreation.

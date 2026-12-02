@@ -32,6 +32,11 @@ if [ ! -e "$ARCH/run/.devsan-mounts-ok" ] && [ -x /data/adb/modules/ArchLinux/bi
   sh /data/adb/modules/ArchLinux/bin/archctl repair --quiet
 fi
 
+# /run é tmpfs: recria o runtime do host headless antes do start. O binário
+# também faz isso (ensure_dirs), mas aqui é defesa em profundidade caso uma
+# versão antiga do openbot-headless esteja instalada.
+mkdir -p "$ARCH/run/openbot-headless" 2>/dev/null || true
+
 echo "start $(date '+%F %T')"
 timeout 120 chroot "$ARCH" /usr/bin/env -i \
   HOME=/root \
