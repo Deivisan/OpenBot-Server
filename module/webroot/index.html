@@ -207,6 +207,9 @@
 
   footer{padding:17px 4px 2px;text-align:center;color:#4b3b60;font-size:10.5px;
     font-family:ui-monospace,monospace}
+  .lang-switch{display:inline-flex;gap:4px;align-items:center;margin-left:6px}
+  .lang-switch button{border:0;background:none;color:inherit;font:inherit;padding:2px 3px;cursor:pointer}
+  .lang-switch button[aria-pressed="true"]{color:var(--lav);text-decoration:underline}
 
   .toast{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));
     transform:translate(-50%,24px);background:#1e1330;border:1px solid var(--line2);
@@ -344,7 +347,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     <pre id="out"></pre>
   </section>
 
-  <footer>OpenBot Android Server · DeiviCel · KernelSU Next<span id="f-lat"></span></footer>
+  <footer>OpenBot Android Server · DeiviCel · KernelSU Next<span id="f-lat"></span><span class="lang-switch" role="group" aria-label="Idioma"><button type="button" data-lang="pt-BR" aria-pressed="true">PT</button><span aria-hidden="true">|</span><button type="button" data-lang="en" aria-pressed="false">EN</button></span></footer>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -359,6 +362,145 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   var bridge = (typeof ksu !== 'undefined' && ksu) ? ksu : (window.ksu || null);
   var seq = 0;
   var UI_VERSION = '0.0.1';
+  var LANG_KEY = 'openbot.lang';
+  var I18N = {
+    'pt-BR': {},
+    en: {
+      'rodin · carregando…': 'rodin · loading…',
+      'Atualizar': 'Refresh',
+      'Verificando…': 'Checking…',
+      'lendo o host': 'reading host',
+      'Ligar': 'Start',
+      'Desligar': 'Stop',
+      'Ligando': 'Starting',
+      'Desligando': 'Stopping',
+      'Reiniciando': 'Restarting',
+      'Reiniciar': 'Restart',
+      'Confirmar?': 'Confirm?',
+      'Aplicando': 'Applying',
+      'subindo de novo…': 'starting again…',
+      'parando o host…': 'stopping host…',
+      'abrindo a control socket… ': 'opening control socket… ',
+      'fechando o host… ': 'closing host… ',
+      'Online': 'Online',
+      'Iniciando…': 'Starting…',
+      'Desligado': 'Stopped',
+      'conta ativa': 'active account',
+      'conta ?': 'account ?',
+      'host subindo': 'host starting',
+      'parado pelo botão Desligar': 'stopped by the Stop button',
+      'toque em ligar para subir o host': 'tap Start to start the host',
+      'parado': 'stopped',
+      '{pct}% usado': '{pct}% used',
+      'livre {value}G': 'free {value}G',
+      'online': 'online',
+      'chroot fora': 'chroot down',
+      'Arch chroot ok': 'Arch chroot ok',
+      'atualizando…': 'updating…',
+      'ligando': 'starting',
+      'desligando': 'stopping',
+      'reiniciando': 'restarting',
+      'ação': 'action',
+      'Sem resposta': 'No response',
+      'status vazio (bridge: {bytes} bytes)': 'empty status (bridge: {bytes} bytes)',
+      'última ação · {kind}': 'last action · {kind}',
+      '{label} concluído': '{label} completed',
+      '{label} demorou — veja os logs': '{label} took too long — check the logs',
+      'boot: {state}': 'boot: {state}',
+      'falhou {code}': 'failed {code}',
+      '(vazio)': '(empty)',
+      'Auto: {state}': 'Auto: {state}',
+      'on': 'on',
+      'off': 'off',
+      'uptime': 'uptime',
+      'memória do aparelho': 'device memory',
+      'livre —': 'free —',
+      'host rss': 'host RSS',
+      'carga': 'load',
+      'loadavg conta threads de kernel MediaTek em D-state; não é uso de CPU': 'loadavg counts MediaTek kernel threads in D-state; it is not CPU usage',
+      'bateria': 'battery',
+      'núcleos': 'cores',
+      'conta e servidor': 'account and server',
+      'email': 'email',
+      'servidor': 'server',
+      'remoto': 'remote',
+      'mensagem': 'message',
+      'Sobe sozinho no boot': 'Start automatically at boot',
+      'Fechar': 'Close',
+      'Idioma': 'Language',
+      'ksu.exec indisponível': 'ksu.exec unavailable',
+      'sem resposta do host (timeout)': 'no response from host (timeout)'
+    }
+  };
+
+  function normLang(value) {
+    var raw = String(value || '').toLowerCase();
+    if (raw === 'pt' || raw === 'pt-br' || raw.indexOf('pt-') === 0) return 'pt-BR';
+    if (raw === 'en' || raw.indexOf('en-') === 0) return 'en';
+    return null;
+  }
+  function storedLang() {
+    try { return localStorage.getItem(LANG_KEY); } catch (e) { return null; }
+  }
+  var lang = normLang(CFG.lang) || normLang(storedLang()) || normLang(navigator.language) || 'pt-BR';
+  var staticText = [];
+  var staticAttrs = [];
+
+  function t(source, vars) {
+    var table = I18N[lang] || I18N['pt-BR'];
+    var value = Object.prototype.hasOwnProperty.call(table, source) ? table[source] : source;
+    if (vars) {
+      Object.keys(vars).forEach(function (key) {
+        value = value.replace(new RegExp('\\{' + key + '\\}', 'g'), String(vars[key]));
+      });
+    }
+    return value;
+  }
+
+  function collectStaticText() {
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (node) {
+        var parent = node.parentElement;
+        if (!parent || /^(SCRIPT|STYLE)$/.test(parent.tagName)) return NodeFilter.FILTER_REJECT;
+        if (parent.closest('[id]')) return NodeFilter.FILTER_REJECT;
+        return node.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      }
+    });
+    while (walker.nextNode()) {
+      var node = walker.currentNode;
+      staticText.push({ node: node, source: node.nodeValue });
+    }
+    document.querySelectorAll('[title], [aria-label]').forEach(function (el) {
+      ['title', 'aria-label'].forEach(function (attr) {
+        if (el.hasAttribute(attr)) staticAttrs.push({ el: el, attr: attr, source: el.getAttribute(attr) });
+      });
+    });
+  }
+
+  function applyStaticText() {
+    staticText.forEach(function (entry) {
+      var leading = entry.source.match(/^\s*/)[0];
+      var trailing = entry.source.match(/\s*$/)[0];
+      entry.node.nodeValue = leading + t(entry.source.trim()) + trailing;
+    });
+    staticAttrs.forEach(function (entry) {
+      entry.el.setAttribute(entry.attr, t(entry.source));
+    });
+  }
+
+  function setLanguage(next, persist) {
+    lang = normLang(next) || 'pt-BR';
+    document.documentElement.lang = lang;
+    document.querySelectorAll('[data-lang]').forEach(function (button) {
+      button.setAttribute('aria-pressed', button.dataset.lang === lang ? 'true' : 'false');
+    });
+    if (persist) {
+      try { localStorage.setItem(LANG_KEY, lang); } catch (e) {}
+    }
+    applyStaticText();
+    $('#restart-txt').textContent = state.busy ? t('Reiniciando') : t('Reiniciar');
+    if (last && last['running'] !== undefined) render(last);
+  }
 
   function $(s) { return document.querySelector(s); }
   var out = $('#out');
@@ -378,11 +520,11 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   function exec(cmd, timeoutMs) {
     return new Promise(function (resolve) {
       if (!bridge || typeof bridge.exec !== 'function') {
-        resolve({ errno: -1, stdout: '', stderr: 'ksu.exec indisponível' }); return;
+        resolve({ errno: -1, stdout: '', stderr: t('ksu.exec indisponível') }); return;
       }
       var done = false;
       var cbName = '__obcb' + (++seq);
-      var timer = setTimeout(function () { finish({ errno: -2, stdout: '', stderr: 'sem resposta do host (timeout)' }); },
+      var timer = setTimeout(function () { finish({ errno: -2, stdout: '', stderr: t('sem resposta do host (timeout)') }); },
         timeoutMs || 12000);
       function finish(v) {
         if (done) return; done = true; clearTimeout(timer);
@@ -465,17 +607,17 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     var title, sub;
     if (acting) {
       var el = Math.round((Date.now() - state.actionT0) / 1000);
-      var label = { on: 'Ligando', off: 'Desligando', restart: 'Reiniciando' }[state.action] || 'Aplicando';
+      var label = { on: t('Ligando'), off: t('Desligando'), restart: t('Reiniciando') }[state.action] || t('Aplicando');
       title = label + '…';
       sub = state.action === 'restart'
-        ? ((state.sawDown ? 'subindo de novo…' : 'parando o host…')) + ' ' + el + 's'
-        : (state.action === 'on' ? 'abrindo a control socket… ' : 'fechando o host… ') + el + 's';
+        ? ((state.sawDown ? t('subindo de novo…') : t('parando o host…'))) + ' ' + el + 's'
+        : (state.action === 'on' ? t('abrindo a control socket… ') : t('fechando o host… ')) + el + 's';
     } else {
-      title = phase === 'online' ? 'Online' : (running ? 'Iniciando…' : 'Desligado');
+      title = phase === 'online' ? t('Online') : (running ? t('Iniciando…') : t('Desligado'));
       sub = phase === 'online'
-        ? ((p.server || 'OpenBot') + ' · ' + (p.account === 'signed_in' ? 'conta ativa' : (p.account || 'conta ?')))
-        : (running ? (p.message || 'host subindo')
-          : (p.manual_stop === '1' ? 'parado pelo botão Desligar' : 'toque em ligar para subir o host'));
+        ? ((p.server || 'OpenBot') + ' · ' + (p.account === 'signed_in' ? t('conta ativa') : (p.account || t('conta ?'))))
+        : (running ? (p.message || t('host subindo'))
+          : (p.manual_stop === '1' ? t('parado pelo botão Desligar') : t('toque em ligar para subir o host')));
     }
     text($('#state'), title);
     text($('#state-sub'), sub);
@@ -483,15 +625,15 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     var btn = $('#toggle'), label = $('#toggle-txt');
     if (acting) {
       btn.disabled = true; btn.className = 'toggle busy';
-      label.textContent = state.action === 'off' ? 'Desligando' : (state.action === 'on' ? 'Ligando' : 'Reiniciando');
+      label.textContent = state.action === 'off' ? t('Desligando') : (state.action === 'on' ? t('Ligando') : t('Reiniciando'));
     } else {
       btn.disabled = false;
       var confirming = Date.now() < state.confirmUntil;
       btn.className = 'toggle' + (running ? ' off' : '') + (confirming ? ' confirm' : '');
-      label.textContent = running ? (confirming ? 'Confirmar?' : 'Desligar') : 'Ligar';
+      label.textContent = running ? (confirming ? t('Confirmar?') : t('Desligar')) : t('Ligar');
     }
 
-    text($('#f-uptime'), running ? uptime(p.uptime_s) : 'parado');
+    text($('#f-uptime'), running ? uptime(p.uptime_s) : t('parado'));
     text($('#f-pid'), running ? p.pid : '—');
     text($('#f-ver'), (p.version || '').replace('-headless', ''));
 
@@ -499,8 +641,8 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     var pct = Number(p.ram_pct || (total ? used * 100 / total : 0));
     text($('#m-ram'), (used / 1024).toFixed(1) + 'G');
     text($('#m-ram-total'), '/ ' + (total / 1024).toFixed(1) + 'G');
-    text($('#m-ram-pct'), Math.min(100, pct).toFixed(0) + '% usado');
-    text($('#m-ram-left'), 'livre ' + (Math.max(0, total - used) / 1024).toFixed(1) + 'G');
+    text($('#m-ram-pct'), t('{pct}% usado', { pct: Math.min(100, pct).toFixed(0) }));
+    text($('#m-ram-left'), t('livre {value}G', { value: (Math.max(0, total - used) / 1024).toFixed(1) }));
     var bar = $('#m-bar');
     bar.style.width = Math.min(100, Math.max(2, pct)) + '%';
     bar.className = pct >= 85 ? 'hot' : '';
@@ -516,26 +658,26 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     text($('#m-temp'), p.temp_c ? p.temp_c + '°' : '—');
     text($('#m-cores'), p.cores || '—');
 
-    text($('#a-email'), p.email || (p.account === 'signed_in' ? 'conta ativa' : p.account || '—'));
+    text($('#a-email'), p.email || (p.account === 'signed_in' ? t('conta ativa') : p.account || '—'));
     text($('#a-server'), p.server || '—');
     var rem = $('#a-remote');
-    text(rem, p.remote === 'online' ? 'online' : (p.remote || '—'));
+    text(rem, p.remote === 'online' ? t('online') : (p.remote || '—'));
     rem.className = 'v' + (p.remote === 'online' ? ' ok' : '');
     text($('#a-message'), p.message || '—');
-    text($('#acc-state'), p.chroot === 'down' ? 'chroot fora' : (p.account === 'signed_in' ? 'ok' : ''));
+    text($('#acc-state'), p.chroot === 'down' ? t('chroot fora') : (p.account === 'signed_in' ? 'ok' : ''));
 
-    $('#boot-txt').textContent = 'Auto: ' + (p.autostart === '1' ? 'on' : 'off');
+    $('#boot-txt').textContent = t('Auto: {state}', { state: t(p.autostart === '1' ? 'on' : 'off') });
     $('#btn-boot').dataset.on = p.autostart === '1' ? '1' : '0';
 
     $('#sub').textContent = (p.model || 'POCO X7 Pro') + ' · ' +
-      (p.chroot === 'down' ? 'chroot fora' : 'Arch chroot ok') +
-      (p._stale ? ' · atualizando…' : '');
+      (p.chroot === 'down' ? t('chroot fora') : t('Arch chroot ok')) +
+      (p._stale ? ' · ' + t('atualizando…') : '');
     $('#f-lat').textContent = p._ms ? ' · ' + (p._ms / 1000).toFixed(1).replace('.', ',') + ' s' : '';
 
     var act = $('#f-action');
     if (acting) {
       act.hidden = false;
-      text($('#f-action-txt'), ({ on: 'ligando', off: 'desligando', restart: 'reiniciando' }[state.action] || 'ação') +
+      text($('#f-action-txt'), ({ on: t('ligando'), off: t('desligando'), restart: t('reiniciando') }[state.action] || t('ação')) +
         ' ' + Math.round((Date.now() - state.actionT0) / 1000) + 's');
     } else {
       act.hidden = true;
@@ -564,13 +706,13 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
         var p = Object.assign({ running: '0', phase: 'offline' }, parseStatus(r.res.stdout) || {});
         $('#sub').textContent = r.res.stderr
           ? String(r.res.stderr).slice(0, 80)
-          : 'status vazio (bridge: ' + String(r.res.stdout || '').length + ' bytes)';
+          : t('status vazio (bridge: {bytes} bytes)', { bytes: String(r.res.stdout || '').length });
         logLine('status vazio rc=' + r.res.errno + ' err=' + String(r.res.stderr || '').slice(0, 60));
         render(p);
       }
     } catch (e) {
       $('#orb').className = 'orb bad';
-      text($('#state'), 'Sem resposta');
+      text($('#state'), t('Sem resposta'));
       text($('#state-sub'), String(e.message || e).slice(0, 90));
       logLine('refresh falhou: ' + String(e.message || e).slice(0, 90));
     } finally {
@@ -618,7 +760,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     state.sawDown = false; state.pidBefore = last.pid || '';
     render(last);
     var pump = setInterval(tick, 250);
-    toast(label + '…');
+    toast(t(label) + '…');
     var res = await exec('sh ' + CTL + ' ' + kind + ' --bg', 15000);
     logLine(kind + ' bg rc=' + res.errno);
     var ok = await waitFor(kind, timeoutMs || 90000);
@@ -628,10 +770,10 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
 
     var fin = parseJson((await exec('sh ' + CTL + ' action', 8000)).stdout);
     if (fin.message) {
-      showLogs('$ openbotctl ' + kind + '\n' + fin.message, 'última ação · ' + kind);
+      showLogs('$ openbotctl ' + kind + '\n' + fin.message, t('última ação · {kind}', { kind: kind }));
     }
     var good = ok && fin.ok !== '0';
-    toast(good ? label + ' concluído' : (label + ' demorou — veja os logs'), good ? 'ok' : 'bad');
+    toast(good ? t('{label} concluído', { label: t(label) }) : t('{label} demorou — veja os logs', { label: t(label) }), good ? 'ok' : 'bad');
     render(last);
   }
 
@@ -649,10 +791,10 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   async function restart() {
     if (state.busy) return;
     spinner($('#btn-restart'), true);
-    text($('#restart-txt'), 'Reiniciando');
+    text($('#restart-txt'), t('Reiniciando'));
     await act('restart', 'Reiniciando', 120000);
     spinner($('#btn-restart'), false);
-    text($('#restart-txt'), 'Reiniciar');
+    text($('#restart-txt'), t('Reiniciar'));
   }
 
   function decodeB64(b64) {
@@ -670,7 +812,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   $('#btn-boot').addEventListener('click', async function () {
     var next = $('#btn-boot').dataset.on === '1' ? 'off' : 'on';
     var res = await exec('sh ' + CTL + ' autostart ' + next, 15000);
-    toast(res.errno === 0 ? ('boot: ' + next) : ('falhou ' + res.errno), res.errno === 0 ? 'ok' : 'bad');
+    toast(res.errno === 0 ? t('boot: {state}', { state: t(next) }) : t('falhou {code}', { code: res.errno }), res.errno === 0 ? 'ok' : 'bad');
     await refresh(true);
   });
   $('#btn-logs').addEventListener('click', async function () {
@@ -679,7 +821,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     var res = await exec('sh ' + CTL + ' logs --json', 20000);
     var txt = '';
     try { txt = decodeB64(parseJson(res.stdout).log_b64); } catch (e) { txt = res.stdout || res.stderr || ''; }
-    showLogs(txt || '(vazio)', 'openbot-headless.log');
+    showLogs(txt || t('(vazio)'), 'openbot-headless.log');
   });
   $('#btn-logs-close').addEventListener('click', function () { logs.hidden = true; });
 
@@ -688,6 +830,12 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   });
   window.addEventListener('unhandledrejection', function (ev) {
     logLine('promise: ' + String((ev.reason && ev.reason.message) || ev.reason || '').slice(0, 110));
+  });
+
+  collectStaticText();
+  setLanguage(lang, false);
+  document.querySelectorAll('[data-lang]').forEach(function (button) {
+    button.addEventListener('click', function () { setLanguage(button.dataset.lang, true); });
   });
 
   var cached = loadCache();

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Panel
+
+- Added an EN / PT-BR language switch. The choice follows `OPENBOT_CONFIG.lang`, then the saved panel preference, then the browser language, and persists in `localStorage`.
+
 ## 0.0.1 — 2026-11-30 · first public release
 
 The server mode OpenBot never had: the host runs **on the phone**, clients connect **to the
