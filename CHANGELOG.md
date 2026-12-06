@@ -12,6 +12,11 @@
   a resposta ao `turnId` da mensagem enviada (antes lia a resposta errada).
 - **Sem Electron:** o host continua 100% Bun; 12/12 gates e turno real
   (texto + ferramenta de banco) medidos no rodin.
+- **Painel:** seletor **EN / PT-BR** no rodapé. A escolha segue
+  `OPENBOT_CONFIG.lang` → preferência salva → idioma do navegador (padrão
+  pt-BR), e fica gravada no `localStorage`. Texto estático e dinâmico passam
+  pelo mesmo dicionário; IDs de elemento e a bridge de ações não mudaram.
+  (contribuição de @NginxL, PR #5 — fecha a issue #1)
 
 ## 0.0.1 — 2026-11-30 · first public release
 
