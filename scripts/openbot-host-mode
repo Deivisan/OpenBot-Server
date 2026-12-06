@@ -1,0 +1,28 @@
+#!/system/bin/sh
+# openbot-host-mode {rust|bun|status} — escolhe qual host serve o OpenBot.
+#   rust: openbot-headlessd (1,7 MB, control socket + chat local)
+#   bun : packages/server-headless da branch 0850 (inclui WebRTC/team API do app)
+#
+# Funciona dentro do chroot Arch e tambem do lado Android (detecta /data/arch).
+
+if [ -d /data/arch ]; then R=/data/arch; else R=""; fi
+CONF="$R/etc/openbot-headless.conf"
+ENTRY="openbot-headless"
+[ -n "$R" ] && ENTRY="chroot $R /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin /usr/local/bin/openbot-headless"
+
+MODE="$1"
+case "$MODE" in
+  rust|bun)
+    [ -f "$R/etc/openbot-headless-$MODE.conf" ] || { echo "sem $MODE.conf"; exit 1; }
+    ln -sf "/etc/openbot-headless-$MODE.conf" "$CONF"
+    $ENTRY restart 2>&1 | tail -4
+    echo "modo: $MODE"
+    $ENTRY status 2>&1 | head -8
+    ;;
+  status)
+    echo "conf -> $(readlink "$CONF" 2>/dev/null || echo 'arquivo regular')"
+    $ENTRY status 2>&1 | head -4
+    ;;
+  *)
+    echo "uso: openbot-host-mode {rust|bun|status}"; exit 2 ;;
+esac

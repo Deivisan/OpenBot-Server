@@ -72,3 +72,50 @@ o transporte que o app oficial usa. Por isso `account=signed_out` e
 `the remote host is not published`: painel, controle, CLI e chat local funcionam;
 o app ainda precisa do host Bun (`packages/server-headless` da branch
 `headless-server-mode-0850`) até esse marco ser portado.
+
+## Modo hibrido (06/12/2026) — Rust onde rende, Bun onde o app precisa
+
+`openbot-host-mode {rust|bun|status}` troca o host via symlink de
+`/etc/openbot-headless.conf` e reinicia pelo controlador.
+
+| Modo | Quem serve | Uso |
+|---|---|---|
+| `bun` (padrao) | `packages/server-headless` da branch `headless-server-mode-0850` | app oficial: WebRTC + team API + conta |
+| `rust` | `openbot-headlessd` 0.0.4 | controle/CLI/chat local, 1,7 MB de RSS |
+
+Medido no aparelho com o modo Bun:
+
+```
+account=signed_in  email=deivilsantana@outlook.com
+server=DeiviCel   server_message=the phone can reach this host
+host_rss_mb=340   tree_rss_mb=743
+tree: /var/lib/openbot/Projetos/openbot-0850 (1605 pacotes, 4.1 GB)
+```
+
+**Shim do Electron** (obrigatorio para o host Bun): o `server-headless` importa
+`src/main/*.ts`, que importa `electron`. Bun resolve `electron` do cache global,
+entao o `index.js` do cache e do `node_modules` aponta para
+`packages/server-headless/src/electron-stub.cjs` (originais salvos como
+`index.js.electron-original`).
+
+## SSH: so deivihome e deivicel, nos dois sentidos
+
+`~/.ssh/config` do PC e do chroot tem exatamente dois hosts:
+
+| Host | Endereco | Porta | Usuario | Chave |
+|---|---|---|---|---|
+| `deivihome` | 192.168.25.6 | 22 | deivi | `~/.ssh/deivihome_windows` (PC) / `~/.ssh/id_ed25519` (chroot) |
+| `deivicel` | 192.168.25.4 (PC) / 127.0.0.1 (chroot) | 2222 | root | `~/.ssh/rodin_arch` (PC) / `~/.ssh/id_ed25519` (chroot) |
+
+Testado: PC->cel, PC->PC, cel->PC e cel->cel. No `DevSan-Zsh`, o wrapper
+`_DEV_SSH_HOSTS` foi reduzido a esses dois nomes e `ssh <nome>` vai direto para
+`command ssh` (usa o config, portanto a porta 2222 do celular funciona);
+`deiviwork`, `deivibook`, `vps-aws` e `deivps` foram removidos.
+
+## Home e Projetos
+
+- `deivi` = `/home/deivi`; o usuario dos bots `openbot` = `/var/lib/openbot`.
+- A pasta `Projetos` e uma so: `/var/lib/openbot/Projetos`, com
+  `/home/deivi/Projetos` apontando para ela (symlink), dono `deivi` (2000).
+- Alias `Projetos='projetos'` (seletor fzf) no `aliases.zsh`.
+- 17 repos clonados (raso), incluindo `openbot-0850` e `EVONIX-Kernel` (4.2 GB).
