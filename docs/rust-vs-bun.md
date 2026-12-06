@@ -157,3 +157,25 @@ CLI compatibility matters more than the language: `start|stop|restart|status --j
 metrics|logs` and the `control.sock` contract are what the module, the watchdog and
 the panel depend on. Anything that implements them can replace `bun run main.ts`
 without touching a single line of the Android side.
+
+## The agent is pluggable: measured with `ocd` (opencode in Rust)
+
+`OPENBOT_HEADLESS_ACP_BIN` takes any ACP agent, so the runtime below the host can be
+swapped too. [sphinxid/ocd](https://github.com/sphinxid/ocd) is opencode v2 rewritten
+in Rust (drop-in CLI/data, ACP included) and it **works against `openbot-headlessd`
+with no code change**: `agent_state=ready`, 490 models, one turn in 3.76 s.
+
+Memory, same machine, same workload, summing the **whole process tree** (host + ACP
+wrapper + its server child + plugins + MCP servers):
+
+| | opencode 2.4.5 | ocd 0.5.4 |
+|---|---|---|
+| Empty config, no turn | 436 MB | **399 MB** |
+| Real config (plugins + 6 MCPs), after one turn | **845 MB** | 1004 MB |
+| One turn, warm | **2.3 s** | 3.8 s |
+
+So: with a plain config `ocd` saves ~37 MB (it is the `opencode acp` wrapper that
+shrinks, 121 MB → 37 MB); with this project's plugin/MCP-heavy config it is **heavier**
+than opencode, because ocd runs plugins in a Bun helper process of its own. The ~350 MB
+saving that matters is the host itself, not the agent. Worth retesting when the plugin
+host lands, and on a phone config without the desktop MCP set.

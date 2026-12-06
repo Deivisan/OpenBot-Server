@@ -93,6 +93,16 @@ Environment it reads:
   under the Bun host. For a read-only check, validate `/v1/status`, `/v1/health` and
   `/v1/models` and leave chat for the real switch-over.
 
+## The agent is pluggable (tested)
+
+`OPENBOT_HEADLESS_ACP_BIN` accepts any ACP agent; nothing in the host assumes Bun.
+Tested with [ocd](https://github.com/sphinxid/ocd) 0.5.4 (`ocd acp`, opencode
+rewritten in Rust): `agent_state=ready`, 490 models, a real turn in 3.8 s, no code
+change. Memory is the reason to care: with an empty config the whole tree is 399 MB
+against 436 MB for `opencode acp`; with this project's plugin/MCP config ocd is
+heavier (1004 MB vs 845 MB) because it runs plugins in its own Bun helper. Numbers
+and method in `docs/rust-vs-bun.md`.
+
 ## Install from the release
 
 The release on the `rust` branch ships two static binaries, the updated controller
