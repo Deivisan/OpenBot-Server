@@ -103,9 +103,12 @@ tree_pids() {
 }
 
 tree_ticks() { # "pids" -> soma de utime+stime
-  local s=0 p
+  local s=0 p a b
   for p in $1; do
-    s=$((s + $(stat_after 12 "$p") + $(stat_after 13 "$p")))
+    # Um filho pode sumir entre o `ps` e a leitura de /proc: trate como 0 em
+    # vez de quebrar a aritmética com operando vazio.
+    a=$(stat_after 12 "$p"); b=$(stat_after 13 "$p")
+    s=$((s + ${a:-0} + ${b:-0}))
   done
   printf '%s' "$s"
 }
