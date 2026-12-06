@@ -2,26 +2,32 @@
 
 ## 0.0.2 — 2026-12-05 · host base OpenBot 0.85.0
 
-- **Host base:** fork branch `headless-server-mode-0850`, merge do upstream
-  **v0.85.0** (802 commits desde a 0.81.3). Host reporta `0.0.4-headless`.
-- **Controlador:** soma de CPU não quebra mais quando um filho sai entre a
-  leitura de `ps` e `/proc` (o `status` cuspia `arithmetic syntax error`).
-- **Qualidade:** gate de boot usa runtime dir `0700` — exigência nova do
-  `server-mode` a partir da 0.82.
-- **Turno real:** o teste espera o turno de criação do agente terminar e amarra
-  a resposta ao `turnId` da mensagem enviada (antes lia a resposta errada).
-- **Sem Electron:** o host continua 100% Bun; 12/12 gates e turno real
-  (texto + ferramenta de banco) medidos no rodin.
-- **Painel:** seletor **EN / PT-BR** no rodapé. A escolha segue
-  `OPENBOT_CONFIG.lang` → preferência salva → idioma do navegador (padrão
-  pt-BR), e fica gravada no `localStorage`. Texto estático e dinâmico passam
-  pelo mesmo dicionário — inclusive o primeiro paint, antes do primeiro
-  `status`. IDs de elemento e a bridge de ações não mudaram.
-  (contribuição de @NginxL, PR #5 — fecha a issue #1)
-- **Instalação:** `bun/install.sh` voltou a funcionar na árvore do repo (ele
-  apontava para `bun/bin/`, `bun/etc/` e `bun/VERSION`, que só existem no
-  tarball) e agora aceita os dois layouts, lendo a versão do `module.prop`
-  quando não há `VERSION`.
+- **Host base:** fork branch `headless-server-mode-0850`, merged with upstream
+  **v0.85.0** (802 commits since 0.81.3). The host reports `0.0.4-headless`.
+- **Controller:** the CPU sum no longer breaks when a child exits between the
+  `ps` read and `/proc` (the `status` used to print `arithmetic syntax error`).
+- **Quality:** the boot gate uses a `0700` runtime dir — a new requirement of
+  `server-mode` since 0.82.
+- **Real turn:** the test waits for the agent-creation turn to finish and ties
+  the answer to the `turnId` of the message it sent (it used to read the wrong
+  reply).
+- **No Electron:** the host stays 100% Bun; 12/12 gates and a real turn
+  (text + database tool) measured on the device.
+- **Panel:** **EN / PT-BR** switch in the footer. The choice follows
+  `OPENBOT_CONFIG.lang` → saved preference → browser language (pt-BR fallback)
+  and persists in `localStorage`. Static and dynamic text share one dictionary,
+  including the first paint before the first `status`. Element ids and the
+  action bridge are unchanged. (contribution from @NginxL, PR #5 — closes #1)
+- **Install:** `bun/install.sh` works again from the repo tree (it pointed at
+  `bun/bin/`, `bun/etc/` and `bun/VERSION`, which only exist in the tarball) and
+  now accepts both layouts, reading the version from `module.prop` when there is
+  no `VERSION` file.
+- **Docs:** language policy written down in `CONTRIBUTING.md`, `README.md` and
+  `module/README.md` — everything published is English, the interface is PT-BR
+  with an English translation. Mirrored documents: `README.pt-BR.md`,
+  `docs/pt-br.html`, `module/README.pt-BR.md`.
+- **Efficiency:** desktop baseline measured and recorded in `docs/measured.md`;
+  the memory budget for the host tree is tracked as issue #6.
 
 ## 0.0.1 — 2026-11-30 · first public release
 

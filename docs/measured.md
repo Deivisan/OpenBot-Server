@@ -93,3 +93,27 @@ the raw number but is honest about it (tooltip on the "carga" tile).
 Idle host: 0.1–0.5 % of 8 cores, 37–38 °C, no sustained wakeups. Screen-off the
 phone keeps the host alive at the same cost; the panel poll (every 5 s) is the
 only regular work and it stops when the WebUI is not visible.
+
+## Desktop baseline (2026-12-06)
+
+Same host, same Bun 1.4.5, on Arch Linux CachyOS x86_64 (Ryzen 7 5700G, 16 cores,
+30 GiB) — taken while the panel served `status` and the ACP provider had already
+listed its models. This is the reference for the memory budget (issue #6), not a
+phone number.
+
+| Process | RSS | Threads |
+|---|---|---|
+| `bun` — the host (`packages/server-headless/src/main.ts`) | 237 MB | 21 |
+| `opencode` — ACP agent | 126 MB | 6 |
+| `opencode.exe` — agent runtime child | 307 MB | 14 |
+| `browse` — browser host child | 7 MB | 1 |
+| **host tree** | **~680 MB** | **42** |
+
+Extra processes on that machine, **not** part of the host: the ACP agent started the
+MCP servers from its own config — `git-mcp` (node 88 MB + bun 11 MB),
+`playwright-mcp` (node 100 MB + bun 11 MB), `gnome-desktop` (python3 62 MB) and
+`hex-mcp` (bun 56 MB), about **330 MB** more. The phone runs without them, which is
+why its tree stays at 686–883 MB.
+
+Reading: the Bun host itself is the small part; the agent runtime and whatever the
+agent starts dominate. A memory budget has to measure the whole tree, not `bun`.

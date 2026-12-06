@@ -50,3 +50,19 @@ jobs:
           test -f container/compose.yaml
           sh -n container/entrypoint.sh
           echo "container ok"
+
+      - name: module zip layout
+        run: |
+          # module.prop has to sit at the zip root, or the module installs as an empty folder
+          ( cd module && zip -qr /tmp/module.zip . -x '.*' )
+          unzip -Z1 /tmp/module.zip | grep -qx 'module.prop' || { echo "module.prop must be at the zip root"; exit 1; }
+          unzip -Z1 /tmp/module.zip | grep -qx 'webroot/index.html' || { echo "webroot/index.html missing"; exit 1; }
+          echo "module zip ok"
+
+      - name: language mirrors are paired
+        run: |
+          for pair in "README.md README.pt-BR.md" "docs/index.html docs/pt-br.html" "module/README.md module/README.pt-BR.md"; do
+            set -- $pair
+            test -f "$1" && test -f "$2" || { echo "incomplete mirrored pair: $pair"; exit 1; }
+          done
+          echo "mirrors ok"

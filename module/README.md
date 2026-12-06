@@ -25,6 +25,17 @@ same).
 - Actions answer in ~30 ms; the panel shows every stage it observes, and paints from the last
   known values before the first refresh.
 
+## Panel languages
+
+The panel opens in **PT-BR** and carries a **PT | EN** switch in the footer. The choice follows
+`window.OPENBOT_CONFIG.lang` → the saved preference (`localStorage`, key `openbot.lang`) →
+`navigator.language` → `pt-BR`, and every new string must land in the `I18N` table with its
+English translation. Besides the static text, the dynamic status/action strings go through the
+same `t()` lookup, so both languages stay complete.
+
+Repository convention: everything published is English, the interface is PT-BR. See
+[`../CONTRIBUTING.md`](../CONTRIBUTING.md#language).
+
 ## Files
 
 ```

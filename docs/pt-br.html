@@ -212,6 +212,7 @@ footer a{color:var(--dim)}
       <span class="pill"><b>0.0.2</b> · host 0.85.0</span>
       <span class="pill">MIT</span>
       <span class="pill">root opcional</span>
+      <span class="pill">painel PT-BR · EN</span>
       <span class="pill">Docker · Podman · Termux</span>
     </div>
     <h1>Seu celular<br><span>é o servidor</span></h1>
@@ -300,6 +301,7 @@ footer a{color:var(--dim)}
         <li><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg><span><b>Ações em ~30 ms</b> — rodam em segundo plano e o painel mostra cada etapa real até Online</span></li>
         <li><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg><span><b>Números reais</b> — RAM do aparelho, RSS do host, CPU em 0–100 % dos núcleos, swap, bateria, temperatura</span></li>
         <li><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg><span><b>Nenhum botão falso</b> — logs, conta e auto-start só aparecem porque existem</span></li>
+        <li><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg><span><b>PT-BR e EN</b> — o painel abre em português e o seletor do rodapé guarda a escolha</span></li>
       </ul>
     </div>
   </div>
@@ -325,8 +327,8 @@ footer a{color:var(--dim)}
 git clone https://github.com/Deivisan/openbot-android-server
 cd openbot-android-server && sh bun/install.sh
 
-<span class="c"># zip do módulo (qualquer gerenciador com suporte)</span>
-zip -r OpenBot-Android-Server.zip module/*
+<span class="c"># zip do módulo (por dentro de module/, para o module.prop ficar na raiz do zip)</span>
+(cd module &amp;&amp; zip -r ../OpenBot-Android-Server.zip . -x '.*')
 sh /data/adb/modules/OpenBot/bin/openui.sh</pre>
   </details>
 

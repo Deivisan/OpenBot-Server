@@ -70,14 +70,36 @@ sh /data/adb/modules/OpenBot/bin/openbotctl action                    # -> resul
 The CI runs steps 1 and a few structural checks (module.prop fields, docs assets, container
 files). If CI is red, fix it before asking for review.
 
+## Language
+
+Two languages, one rule each.
+
+- **Everything published is English:** code, comments, commit messages, issues, pull requests,
+  release notes, `CHANGELOG.md` and every `docs/*.md` page. A non-English issue, PR or release
+  is a review blocker.
+- **The interface is PT-BR:** the panel, the `module.prop` description and the strings the user
+  reads on the phone. Each new user-facing string ships with its English translation in the
+  panel's `I18N` table — the footer switch covers PT-BR (default) and EN.
+- **Mirrored documents move together:** `README.md` ↔ `README.pt-BR.md`,
+  `docs/index.html` ↔ `docs/pt-br.html`, `module/README.md` ↔ `module/README.pt-BR.md`. A change
+  on one side without the other is an incomplete change.
+
+## Efficiency
+
+The host runs on a phone, so memory and wakeups are part of the contract, not a nice-to-have.
+
+- No new dependency and no new resident process unless the PR explains why the existing pieces
+  cannot do it.
+- A PR that touches the host reports the tree RSS, thread and fd delta before/after
+  (`ps -e -o pid=,ppid=,rss=,nlwp=` over the host tree, see `docs/measured.md`).
+- Output still has to be one line of JSON; do not add a polling loop where an event will do.
+
 ## Style
 
 - **POSIX sh** in `module/` (`#!/system/bin/sh`), **bash** only in `bun/openbot-headless`
   (`#!/bin/bash`). No GNU-only flags in the module.
 - Everything the panel needs must come from one `openbotctl` call — no new paths hardcoded in
   the HTML beyond the `OPENBOT_CONFIG` fallbacks.
-- **English** in code, comments, commit messages and the main docs. `README.pt-BR.md` and
-  `docs/pt-br.html` are kept in sync with the English versions.
 - Prefer deleting a line over adding a dependency.
 - Commits: `area: what changed` (e.g. `panel: show the action stage while restarting`). Small,
   one idea per commit.
@@ -94,8 +116,6 @@ files). If CI is red, fix it before asking for review.
 Ideas that are useful, self-contained and do not require a phone:
 
 - **`docs/` link checker** in CI (cheap, catches rot).
-- **Panel i18n**: extract the strings into one object and ship `en`/`pt-BR` (the panel is
-  Portuguese today; a `?lang=` switch would be welcome).
 - **`openbotctl metrics --json`**: expose the raw numbers already computed for a machine-readable
   scrape.
 - **Termux end-to-end test script**: install, start, assert `status --json`, stop — runnable in
@@ -103,6 +123,8 @@ Ideas that are useful, self-contained and do not require a phone:
 - **Another runtime doc**: how to run the controller under `runit`/`systemd` on a desktop.
 - **Access level: `systemd` sandbox** — a unit file using `ProtectSystem`, `PrivateTmp`,
   `NoNewPrivileges` as the "controlled" example for desktops.
+- **Memory**: cut the host tree footprint (see issue #6) — lazy MCP startup, model listing on
+  demand, and a budget check in CI.
 
 Open an issue saying which one you want, so two people don't do the same thing.
 

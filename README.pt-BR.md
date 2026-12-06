@@ -82,6 +82,20 @@ branch `headless-server-mode-0850`, sobre o upstream **v0.85.0**. O host reporta
 `0.0.4-headless`; em execução não existe processo Electron — só Bun, o provider ACP
 e as ferramentas do agente.
 
+## Idioma
+
+Duas regras, uma por público:
+
+- **A interface é PT-BR.** O painel abre em português e tem o seletor **EN** no rodapé
+  (`OPENBOT_CONFIG.lang` → escolha salva → idioma do navegador → pt-BR). `module.prop`,
+  os toasts e as linhas de log que o usuário lê também são em português.
+- **Tudo que é publicado é em inglês.** Código, comentários, mensagens de commit, issues,
+  pull requests, notas de release, `CHANGELOG.md` e as páginas `docs/*.md`. Os documentos
+  espelhados andam juntos: [`README.md`](README.md), [`docs/index.html`](docs/index.html),
+  [`module/README.md`](module/README.md).
+
+Toda string nova de interface nasce com a tradução em inglês na tabela `I18N` do painel.
+
 ## Instalação (escolha um)
 
 ### A. Celular como servidor, com painel
@@ -91,8 +105,8 @@ e as ferramentas do agente.
 git clone https://github.com/Deivisan/openbot-android-server
 cd openbot-android-server && sh bun/install.sh
 
-# módulo KernelSU (qualquer gerenciador com suporte a módulos; família KSU testada)
-zip -r OpenBot-Android-Server.zip module/*
+# módulo KernelSU (gere o zip por dentro de module/, para o module.prop ficar na raiz do zip)
+(cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
 # instale o zip, reinicie e abra o painel:
 sh /data/adb/modules/OpenBot/bin/openui.sh
 ```

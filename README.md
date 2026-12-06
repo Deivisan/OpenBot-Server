@@ -76,6 +76,26 @@ locked in:
 Running more than one bot: give each instance its own config
 (`OPENBOT_HEADLESS_CONFIG`), runtime dir and userData — they do not share state.
 
+## Host base
+
+The host code lives in the fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot), branch
+`headless-server-mode-0850`, on top of upstream **v0.85.0**. The host reports `0.0.4-headless`;
+while running there is no Electron process — only Bun, the ACP provider and the agent tools.
+
+## Language
+
+Two rules, one per audience:
+
+- **The interface is PT-BR.** The panel opens in Portuguese and carries an **EN** switch in the
+  footer (`OPENBOT_CONFIG.lang` → saved choice → browser language → pt-BR). `module.prop`, the
+  toasts and the log lines the user reads are Portuguese too.
+- **Everything published is English.** Code, comments, commit messages, issues, pull requests,
+  release notes, `CHANGELOG.md` and the `docs/*.md` pages. Mirrored documents stay in sync:
+  [`README.pt-BR.md`](README.pt-BR.md), [`docs/pt-br.html`](docs/pt-br.html),
+  [`module/README.pt-BR.md`](module/README.pt-BR.md).
+
+Every new user-facing string ships with an English translation in the panel's `I18N` table.
+
 ## Install (pick one)
 
 ### A. Phone as the server, with the panel
@@ -85,8 +105,8 @@ Running more than one bot: give each instance its own config
 git clone https://github.com/Deivisan/openbot-android-server
 cd openbot-android-server && sh bun/install.sh
 
-# the KernelSU module (any manager that supports modules; KSU family tested)
-zip -r OpenBot-Android-Server.zip module/*
+# the KernelSU module (build the zip from inside module/, so module.prop is at the zip root)
+(cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
 # install the zip, reboot, open the panel:
 sh /data/adb/modules/OpenBot/bin/openui.sh
 ```
