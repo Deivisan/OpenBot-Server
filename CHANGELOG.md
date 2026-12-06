@@ -15,8 +15,13 @@
 - **Painel:** seletor **EN / PT-BR** no rodapé. A escolha segue
   `OPENBOT_CONFIG.lang` → preferência salva → idioma do navegador (padrão
   pt-BR), e fica gravada no `localStorage`. Texto estático e dinâmico passam
-  pelo mesmo dicionário; IDs de elemento e a bridge de ações não mudaram.
+  pelo mesmo dicionário — inclusive o primeiro paint, antes do primeiro
+  `status`. IDs de elemento e a bridge de ações não mudaram.
   (contribuição de @NginxL, PR #5 — fecha a issue #1)
+- **Instalação:** `bun/install.sh` voltou a funcionar na árvore do repo (ele
+  apontava para `bun/bin/`, `bun/etc/` e `bun/VERSION`, que só existem no
+  tarball) e agora aceita os dois layouts, lendo a versão do `module.prop`
+  quando não há `VERSION`.
 
 ## 0.0.1 — 2026-11-30 · first public release
 
