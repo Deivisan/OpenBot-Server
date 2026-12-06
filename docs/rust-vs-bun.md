@@ -1,9 +1,10 @@
 # Bun vs Rust — would Rust save memory and resources?
 
 Short answer: **yes for the transport, but not for the total.** The dominant cost
-of this stack is the agent runtime (`opencode acp` + `opencode serve`), which is
-TypeScript and would stay TypeScript. Below, the numbers we actually measured and
-an honest delta.
+of this stack is the agent runtime (`opencode` + `opencode.exe`, 433 MB), which is
+TypeScript and would stay TypeScript. The measured part: the same server needs
+**6.6 MB in Rust and 39.3 MB in Bun** — and the numbers below are what we actually
+ran, with the projections labelled as projections.
 
 ## What we measured
 
@@ -20,28 +21,83 @@ So **~52 % of the footprint is the agent**, not the transport. The Bun process
 itself carries: the Bun runtime, the host's JS heap (control API, config, state
 machine, WebRTC signalling) and `werift` (pure-TS WebRTC).
 
-## What Rust would change (estimates, clearly labelled)
+## Same workload, both stacks (measured 2026-12-06)
 
-These are engineering estimates based on comparable services, **not** measured
-here — we did not port it.
+To isolate the runtime cost instead of guessing it, the same minimal server was
+written twice and measured on the same machine (Arch x86_64, Ryzen 7 5700G,
+16 cores, Bun 1.4.5, rustc 1.100.1):
 
-| Part | Bun (measured) | Rust estimate | Notes |
+- unix socket serving `GET /v1/status` (small JSON) and `GET /v1/models`
+  (453 items, 55 KB);
+- SQLite in WAL mode: one table, 1000 rows written at boot, one row read per
+  request;
+- 200 status requests + 20 model requests, then 2 s idle before reading
+  `/proc/<pid>/status`.
+
+| | RSS | peak (VmHWM) | threads | socket ready |
+|---|---|---|---|---|
+| **Rust** (`axum` + `tokio` + `rusqlite`) | **6.6 MB** | 6.6 MB | 17 | 8–11 ms |
+| **Bun** (`Bun.serve` + `bun:sqlite`) | **39.3 MB** | 39.3 MB | 13 | 15–21 ms |
+| binary / bundle | 2.9 MB (stripped, LTO) | — | — | — |
+
+Same bytes served (55,891 B vs 55,886 B), same fds (10), no growth between RSS and
+peak in either one. The Rust thread count is higher only because tokio spawns one
+worker per core; on the 8-core phone it is ~9.
+
+**Reading:** for the same job, Rust needs ~6× less memory. The Bun process is not
+bloated by JS itself — 39 MB for a working socket+SQLite server is respectable —
+it is the *host* that is big, and the extra 198 MB over that baseline is the state,
+the model list and `werift`.
+
+## What the host actually carries
+
+`bun build --target=bun packages/server-headless/src/main.ts`:
+
+| Metric | Value |
+|---|---|
+| modules in the graph | 2,273 |
+| files from this repository | 1,791 |
+| source lines from this repository | 328,649 |
+| transpiled bundle | 21.8 MB, 367,185 lines |
+
+## What Rust would change
+
+The runtime baseline is measured now (6.6 MB vs 39.3 MB for the same server). The
+rest is projected from the host we measured here, and labelled as such:
+
+| Part | Bun | Rust | Basis |
 |---|---|---|---|
-| Runtime baseline | ~90–120 MB | ~8–15 MB | no JIT, no JS heap reserve |
-| Control API + state | ~40–80 MB heap | ~5–10 MB | serde_json, small state |
-| WebRTC (`werift` → `webrtc-rs`) | ~150–200 MB | ~15–35 MB | biggest single win |
-| Cold start | 1–3 s | 50–150 ms | no JIT warmup, no module graph |
-| Binary size | n/a | 12–25 MB | static-ish musl build |
+| Runtime baseline | 39 MB | 7 MB | **measured**, same server |
+| State + model list + `werift` | 198 MB (237 − 39; not split by us) | ~20–55 MB | projection: no JS object per message, no GC reserve, `webrtc-rs` instead of `werift` |
+| **Host process** | **237 MB** | **~25–60 MB** | sum of the two lines above |
+| Cold start to socket | 15–21 ms (minimal) / 1–3 s (host) | 8–11 ms (minimal) | **measured** on the minimal pair; the host's seconds are ACP + model probing, not the runtime |
 | Idle CPU | 0.1–0.5 % | ~equal | TLS/network dominated |
+| Binary | 2.9 MB (minimal server) | 12–25 MB (full host) | measured / projected |
 
-**Expected total for our part: 25–60 MB instead of 350–420 MB → saves ~300–360 MB
-(≈ 40 % of the tree), and start becomes ~10× faster.** The agent's 430 MB stays.
+**Saves ~180–210 MB on the host process.** The agent's 433 MB stays.
+
+## The three scenarios, with the measured baseline
+
+Totals use the desktop tree measured today (bun 237 + ACP 126 + ACP child 307 +
+browser 7 = 677 MB):
+
+| Scenario | Host | Agent | Total | Saves | Effort | Risk |
+|---|---|---|---|---|---|---|
+| **A. Today (Bun host)** | 237 MB | 433 MB | **677 MB** | — | — | — |
+| **B. Rust host, same agent** | 25–60 MB | 433 MB | **~480 MB** | **~197 MB (29 %)** | months: 1,791 files / 328k lines in the graph; only the socket+JSON+lifecycle part is rewritten | low: the contract is `control.sock` + one line of JSON, so the panel, module and watchdog do not change |
+| **C. Rust host + Rust agent** | 25–60 MB | ~60–90 MB (estimate; nothing to port yet) | **~90–150 MB** | **~530 MB (78 %)** | a different project: no ACP/OpenCode ecosystem in Rust, MCP servers would need Rust equivalents | high |
+
+Read it as: **29 % of the memory does not justify a rewrite; 78 % needs a second
+project.** Between them, the cheap wins are B's first half (trim the Bun host to
+150–200 MB with `--smol`, no buffered Base64, streaming logs) and C's precondition
+(do not start MCP servers the host never calls — that alone was 330 MB on the
+desktop).
 
 If the goal is "minimum RAM on the phone", the honest ranking is:
 
 1. **Replace the agent runtime** (430 MB) — biggest win, biggest cost: you lose
    the OpenCode/ACP ecosystem, MCP servers and the model tooling.
-2. **Port the transport to Rust** (works today, keeps the agent) — saves ~300 MB,
+2. **Port the transport to Rust** (works today, keeps the agent) — saves ~180–210 MB,
    keeps everything else identical because the contract is a unix socket with
    JSON; the KernelSU panel does not change at all.
 3. **Trim the Bun process** (achieve ~150–200 MB with `--smol`, avoiding
