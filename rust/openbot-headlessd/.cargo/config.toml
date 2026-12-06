@@ -1,0 +1,5 @@
+# Cross-compiles the daemon for the phone without a C toolchain:
+# rust-lld plus the self-contained musl crt that ships with rust-std.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]

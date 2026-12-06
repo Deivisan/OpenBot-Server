@@ -75,6 +75,54 @@ Environment it reads:
 | `OPENBOT_HEADLESS_LOG` | unset (enables `/v1/logs`) |
 | `OPENBOT_HEADLESS_VERSION` | `0.0.4-headless` |
 
+## Install from the release
+
+The release on the `rust` branch ships two static binaries plus `install.sh`:
+
+| Asset | Target | Size | sha256 |
+|---|---|---|---|
+| `openbot-headlessd-0.0.2-aarch64-linux` | aarch64-unknown-linux-musl | 1.1 MB | `38c11e01…8953608` |
+| `openbot-headlessd-0.0.2-x86_64-linux` | x86_64-unknown-linux-gnu | 1.2 MB | `20509df1…d262` |
+| `sha256sums.txt` | — | — | verify with `sha256sum -c` |
+
+The aarch64 build is **statically linked** (`rust-lld`, self-contained musl crt): it
+runs in the Arch ARM chroot with no glibc, no Bun and no shared libraries. The
+`aarch64` smoke test runs under `qemu-aarch64-static` in CI on every push.
+
+## Persistence: what it touches
+
+Nothing. The daemon keeps no database and no state directory of its own:
+
+| Path | Read | Written |
+|---|---|---|
+| `$OPENBOT_HEADLESS_CONTROL_DIR/control.sock` | — | yes (removed on stop) |
+| `$OPENBOT_HEADLESS_WORKDIR` | passed to the agent as cwd | no |
+| `/var/lib/openbot/.config/OpenBot`, `/var/lib/openbot/OpenBot`, `/data/adb/openbot` | no | no |
+
+That is deliberate: **the SQLite state (agents, threads, messages, memories) and the
+agent workspaces are not migrated or touched**. The ACP agent keeps using its own
+userData exactly as it does today. The catch is the mirror image: the host does not
+serve that state either — it is the WebRTC/team API milestone that reads it.
+
+## Testing on a phone without replacing the working host
+
+Run it beside the current host, on its own control dir, so nothing collides:
+
+```sh
+OPENBOT_HEADLESS_CONTROL_DIR=/run/openbot-headlessd-test \
+OPENBOT_HEADLESS_WORKDIR=/opt/openbot \
+OPENBOT_HEADLESS_ACP_BIN=/usr/local/bin/opencode \
+/usr/local/bin/openbot-headlessd &
+
+curl --unix-socket /run/openbot-headlessd-test/control.sock http://x/v1/status
+curl --unix-socket /run/openbot-headlessd-test/control.sock -X POST \
+  -H 'content-type: application/json' -d '{"text":"responda apenas: ok"}' http://x/v1/chat
+```
+
+Do **not** point the controller at it while the Bun host owns `/run/openbot-headless`:
+two hosts on one socket directory is the only way to break the module. Switching is
+one variable (`OPENBOT_HEADLESS_HOST_BIN`) and switching back is removing it.
+
 ## What it does not do yet
 
 - **WebRTC signalling and the team API** (the official app's transport). The panel,

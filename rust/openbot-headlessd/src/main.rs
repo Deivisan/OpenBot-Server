@@ -113,26 +113,17 @@ struct ChatIn {
 async fn v1_chat(State(app): State<Arc<App>>, Json(body): Json<ChatIn>) -> Response {
     let text = body.text.trim().to_string();
     if text.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "text is required"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "text is required"})),
+        )
+            .into_response();
     }
     let _turn = app.turn.lock().await;
     let started = Instant::now();
     let cwd = app.workdir.to_string_lossy().to_string();
     let timeout = body.timeout_s.unwrap_or(180);
-    let mut attempt = app.acp.prompt(&text, &cwd, timeout).await;
-    let retry = match &attempt {
-        Err(e) => {
-            let msg = e.to_string();
-            msg.contains("closed") || msg.contains("not running")
-        }
-        Ok(_) => false,
-    };
-    if retry {
-        // The agent may have died between turns; restart once and retry.
-        app.acp.reset_state().await;
-        attempt = app.acp.prompt(&text, &cwd, timeout).await;
-    }
-    match attempt {
+    match app.acp.prompt(&text, &cwd, timeout).await {
         Ok((reply, stop)) => Json(json!({
             "reply": reply,
             "stop_reason": stop,
@@ -157,7 +148,11 @@ async fn v1_model(State(app): State<Arc<App>>, Json(body): Json<ModelIn>) -> Res
     let cwd = app.workdir.to_string_lossy().to_string();
     match app.acp.set_model(&body.value, &cwd).await {
         Ok(v) => Json(json!({"ok": true, "model": body.value, "result": v})).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -174,8 +169,19 @@ async fn v1_logs(State(app): State<Arc<App>>, Query(q): Query<LogsIn>) -> Respon
     let n = q.n.unwrap_or(60).min(2000);
     match std::fs::read_to_string(&path) {
         Ok(text) => {
-            let tail: Vec<&str> = text.lines().rev().take(n).collect::<Vec<_>>().into_iter().rev().collect();
-            (StatusCode::OK, [("content-type", "text/plain; charset=utf-8")], tail.join("\n") + "\n")
+            let tail: Vec<&str> = text
+                .lines()
+                .rev()
+                .take(n)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            (
+                StatusCode::OK,
+                [("content-type", "text/plain; charset=utf-8")],
+                tail.join("\n") + "\n",
+            )
                 .into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -194,11 +200,16 @@ fn main() {
 }
 
 async fn run() -> anyhow::Result<()> {
-    let control_dir = PathBuf::from(env_or("OPENBOT_HEADLESS_CONTROL_DIR", "/run/openbot-headless"));
+    let control_dir = PathBuf::from(env_or(
+        "OPENBOT_HEADLESS_CONTROL_DIR",
+        "/run/openbot-headless",
+    ));
     let workdir = PathBuf::from(env_or("OPENBOT_HEADLESS_WORKDIR", "/opt/openbot"));
     let version = env_or("OPENBOT_HEADLESS_VERSION", "0.0.4-headless");
     let acp_bin = env_or("OPENBOT_HEADLESS_ACP_BIN", "opencode");
-    let log_path = std::env::var("OPENBOT_HEADLESS_LOG").ok().map(PathBuf::from);
+    let log_path = std::env::var("OPENBOT_HEADLESS_LOG")
+        .ok()
+        .map(PathBuf::from);
     let socket = control_dir.join("control.sock");
 
     std::fs::create_dir_all(&control_dir)?;

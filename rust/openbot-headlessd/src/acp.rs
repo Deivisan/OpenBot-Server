@@ -47,7 +47,11 @@ impl Acp {
     }
 
     pub fn models(&self) -> Value {
-        self.inner.models.lock().map(|m| m.clone()).unwrap_or(json!([]))
+        self.inner
+            .models
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or(json!([]))
     }
 
     pub async fn ensure_started(&self) -> anyhow::Result<()> {
@@ -74,7 +78,9 @@ impl Acp {
                 if line.is_empty() {
                     continue;
                 }
-                let Ok(msg) = serde_json::from_str::<Value>(line) else { continue };
+                let Ok(msg) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
 
                 // Agent -> client request: answer so it never blocks on a
                 // capability we did not advertise.
@@ -89,8 +95,9 @@ impl Acp {
                 }
                 if let Some(method) = msg.get("method").and_then(Value::as_str) {
                     if method == "session/update" {
-                        if let Some(text) =
-                            msg.pointer("/params/update/content/text").and_then(Value::as_str)
+                        if let Some(text) = msg
+                            .pointer("/params/update/content/text")
+                            .and_then(Value::as_str)
                         {
                             if let Ok(mut c) = inner.chunks.lock() {
                                 c.push(text.to_string());
@@ -117,7 +124,9 @@ impl Acp {
 
     async fn write(&self, msg: &Value) -> anyhow::Result<()> {
         let mut guard = self.inner.stdin.lock().await;
-        let stdin = guard.as_mut().ok_or_else(|| anyhow::anyhow!("agent not running"))?;
+        let stdin = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("agent not running"))?;
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
         stdin.write_all(&line).await?;
@@ -196,14 +205,16 @@ impl Acp {
                             list.iter()
                                 .filter_map(|o| {
                                     let value = o.get("value")?.as_str()?;
-                                    let name = o.get("name").and_then(Value::as_str).unwrap_or(value);
+                                    let name =
+                                        o.get("name").and_then(Value::as_str).unwrap_or(value);
                                     Some(json!({ "modelId": value, "name": name }))
                                 })
                                 .collect()
                         })
                         .unwrap_or_default();
                     let current = model.get("currentValue").cloned().unwrap_or(Value::Null);
-                    models = Some(json!({ "availableModels": available, "currentModelId": current }));
+                    models =
+                        Some(json!({ "availableModels": available, "currentModelId": current }));
                 }
             }
         }
@@ -232,8 +243,41 @@ impl Acp {
         Ok(result)
     }
 
-    /// One prompt turn: returns the accumulated text and the stop reason.
-    pub async fn prompt(&self, text: &str, cwd: &str, timeout_s: u64) -> anyhow::Result<(String, String)> {
+    /// One prompt turn, with one restart-and-retry when the agent transport died
+    /// (a killed `opencode` leaves a broken pipe behind).
+    pub async fn prompt(
+        &self,
+        text: &str,
+        cwd: &str,
+        timeout_s: u64,
+    ) -> anyhow::Result<(String, String)> {
+        match self.prompt_once(text, cwd, timeout_s).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let msg = e.to_string();
+                let transport = msg.contains("Broken pipe")
+                    || msg.contains("closed the connection")
+                    || msg.contains("agent not running")
+                    || msg.contains("initialize failed")
+                    || msg.contains("session/new failed");
+                if !transport {
+                    return Err(e);
+                }
+                eprintln!("agent transport failed ({msg}); restarting the agent and retrying once");
+                self.reset_state().await;
+                self.prompt_once(text, cwd, timeout_s)
+                    .await
+                    .map_err(|e2| anyhow::anyhow!("prompt failed after restart: {e2}"))
+            }
+        }
+    }
+
+    async fn prompt_once(
+        &self,
+        text: &str,
+        cwd: &str,
+        timeout_s: u64,
+    ) -> anyhow::Result<(String, String)> {
         let session = self.ensure_session(cwd).await?;
         if let Ok(mut c) = self.inner.chunks.lock() {
             c.clear();
@@ -246,13 +290,25 @@ impl Acp {
                 timeout_s,
             )
             .await;
-        let reply = self.inner.chunks.lock().map(|c| c.join("")).unwrap_or_default();
+        let reply = self
+            .inner
+            .chunks
+            .lock()
+            .map(|c| c.join(""))
+            .unwrap_or_default();
         match result {
             Ok(v) => {
-                let stop = v.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn").to_string();
+                let stop = v
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("end_turn")
+                    .to_string();
                 Ok((reply, stop))
             }
-            Err(e) => anyhow::bail!("prompt failed after {:.1}s: {e}", started.elapsed().as_secs_f32()),
+            Err(e) => anyhow::bail!(
+                "prompt failed after {:.1}s: {e}",
+                started.elapsed().as_secs_f32()
+            ),
         }
     }
 
@@ -272,7 +328,7 @@ impl Acp {
         }
     }
 
-    pub async fn reset_state(&self) {
+    async fn reset_state(&self) {
         self.shutdown_now();
         *self.inner.stdin.lock().await = None;
         *self.inner.session.lock().await = None;

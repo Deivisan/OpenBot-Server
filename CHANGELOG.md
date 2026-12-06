@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.0.2-rust — 2026-12-06 · host in Rust (branch `rust`, pre-release)
+
+The transport, rewritten: `rust/openbot-headlessd`, same control socket and CLI
+contract, **agent unchanged** (`opencode acp`).
+
+- `/v1/status` (key=value), `/v1/health`, `/v1/metrics`, `/v1/models`, `/v1/model`,
+  `/v1/chat`, `/v1/logs`. Status answers without the agent or the chroot.
+- Controller support: `OPENBOT_HEADLESS_HOST_BIN` launches it,
+  `OPENBOT_HEADLESS_HOST_MATCH` finds its pid. Unset = the Bun host, exactly as before.
+- Measured: host **5 MB** (was 237 MB), tree **469 MB** (was 670 MB), socket in 1 s,
+  stop in 1 s, **1.1 MB** static aarch64 binary.
+- `tests/smoke.sh` (no agent needed) and `tests/e2e-agent.sh` (real turns, parallel
+  turns, agent crash recovery); CI builds both targets and runs the aarch64 smoke
+  under qemu.
+- **Not yet:** WebRTC signalling and the team API (the app's transport), central
+  auth, and the SQLite stores. It touches no database and no agent workspace.
+
 ## 0.0.2 — 2026-12-05 · host base OpenBot 0.85.0
 
 - **Host base:** fork branch `headless-server-mode-0850`, merged with upstream

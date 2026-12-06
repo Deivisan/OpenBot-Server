@@ -26,7 +26,9 @@ fn first_kb(s: &str) -> u64 {
 pub fn memory_level(total: u64, available: u64) -> &'static str {
     let mib = 1024 * 1024;
     let critical = (256 * mib).max(total / 16);
-    let low = (critical + 64 * mib).max(total / 8).max((512 * mib).min(total / 5));
+    let low = (critical + 64 * mib)
+        .max(total / 8)
+        .max((512 * mib).min(total / 5));
     if available <= critical {
         "critical"
     } else if available <= low {

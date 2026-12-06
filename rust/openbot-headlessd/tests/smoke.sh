@@ -9,7 +9,8 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-bin="$here/../target/release/openbot-headlessd"
+bin="${SMOKE_BIN:-$here/../target/release/openbot-headlessd}"
+wrap="${SMOKE_WRAP:-}"
 run=$(mktemp -d /tmp/openbot-headlessd-smoke.XXXXXX)
 sock="$run/control.sock"
 fail=0
@@ -30,7 +31,7 @@ trap cleanup EXIT INT TERM
 OPENBOT_HEADLESS_CONTROL_DIR="$run" \
 OPENBOT_HEADLESS_WORKDIR="$here/.." \
 OPENBOT_HEADLESS_ACP_BIN="/nonexistent-acp-agent" \
-"$bin" >"$run/host.log" 2>&1 &
+${wrap:+$wrap} "$bin" >"$run/host.log" 2>&1 &
 pid=$!
 
 i=0
