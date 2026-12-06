@@ -75,6 +75,13 @@ O projeto é um conjunto de peças pequenas com contratos estreitos, para não t
 Vários bots ao mesmo tempo: cada instância com seu próprio config
 (`OPENBOT_HEADLESS_CONFIG`), runtime dir e userData — não compartilham estado.
 
+## Base do host
+
+O código do host vive no fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot),
+branch `headless-server-mode-0850`, sobre o upstream **v0.85.0**. O host reporta
+`0.0.4-headless`; em execução não existe processo Electron — só Bun, o provider ACP
+e as ferramentas do agente.
+
 ## Instalação (escolha um)
 
 ### A. Celular como servidor, com painel

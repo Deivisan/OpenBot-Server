@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.2 — 2026-12-05 · host base OpenBot 0.85.0
+
+- **Host base:** fork branch `headless-server-mode-0850`, merge do upstream
+  **v0.85.0** (802 commits desde a 0.81.3). Host reporta `0.0.4-headless`.
+- **Controlador:** soma de CPU não quebra mais quando um filho sai entre a
+  leitura de `ps` e `/proc` (o `status` cuspia `arithmetic syntax error`).
+- **Qualidade:** gate de boot usa runtime dir `0700` — exigência nova do
+  `server-mode` a partir da 0.82.
+- **Turno real:** o teste espera o turno de criação do agente terminar e amarra
+  a resposta ao `turnId` da mensagem enviada (antes lia a resposta errada).
+- **Sem Electron:** o host continua 100% Bun; 12/12 gates e turno real
+  (texto + ferramenta de banco) medidos no rodin.
+
 ## 0.0.1 — 2026-11-30 · first public release
 
 The server mode OpenBot never had: the host runs **on the phone**, clients connect **to the
