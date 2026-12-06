@@ -66,8 +66,16 @@ bun_pid() {
   local pid
   if [ -r "$PIDFILE" ]; then
     pid=$(cat "$PIDFILE" 2>/dev/null)
-    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -Eq "$HOST_MATCH"; then
-      printf '%s\n' "$pid"; return 0
+    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
+      # O pidfile é a fonte primária: o cmdline pode não ser confiável (wrappers
+      # reescrevem argv[0]) e o comm do host Rust é truncado em 15 caracteres.
+      local c ok=0
+      c=""
+      read -r c <"/proc/$pid/comm" 2>/dev/null || true
+      case "$c" in bun|openbot-headles|openbot-headless) ok=1 ;; esac
+      if [ "$ok" = 1 ] || tr '\0' ' ' <"/proc/$pid/cmdline" | grep -Eq "$HOST_MATCH"; then
+        printf '%s\n' "$pid"; return 0
+      fi
     fi
   fi
   # Adota um host já em execução (subido por outro caminho).
@@ -296,7 +304,8 @@ cmd_stop() {
   local pid pgid leader waited=0
   write_manual_stop
   if ! pid=$(bun_pid); then
-    rm -f "$PIDFILE" "$SOCKET" "$RUNDIR/launcher.pid" 2>/dev/null || true
+    # Não apaga socket/pidfile: eles podem pertencer a outro host que está vivo
+    # (foi assim que um stop no runtime errado derrubou o socket do host Bun).
     echo "já está parado"
     return 0
   fi

@@ -12,6 +12,7 @@
 mod acp;
 mod monitor;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,6 +27,23 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
 use acp::Acp;
+
+const USAGE: &str = "\
+openbot-headlessd — the OpenBot headless host
+
+Usage:
+  openbot-headlessd            run the host (normally started by openbot-headless)
+  openbot-headlessd --version  print the version and exit
+  openbot-headlessd --help     print this help and exit
+
+Environment:
+  OPENBOT_HEADLESS_CONTROL_DIR  socket + pidfile dir   (/run/openbot-headless)
+  OPENBOT_HEADLESS_WORKDIR      cwd for the agent, must exist (/opt/openbot)
+  OPENBOT_HEADLESS_ACP_BIN      agent binary            (opencode)
+  OPENBOT_HEADLESS_LOG          log file for /v1/logs   (unset)
+  OPENBOT_HEADLESS_VERSION      version reported        (0.0.4-headless)
+
+Routes: /v1/status /v1/health /v1/metrics /v1/models /v1/model /v1/chat /v1/logs";
 
 struct App {
     acp: Arc<Acp>,
@@ -52,6 +70,14 @@ fn status_text(app: &App) -> String {
         .get("currentModelId")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let ready = app.acp.session_ready();
+    let agent_state = if ready {
+        "ready"
+    } else if app.acp.last_error().is_some() {
+        "failed"
+    } else {
+        "starting"
+    };
 
     let lines = [
         format!("version={}", app.version),
@@ -64,6 +90,8 @@ fn status_text(app: &App) -> String {
         format!("memory_available={available}"),
         "turn_limit=16".to_string(),
         format!("agent={}", app.acp.command),
+        format!("agent_state={agent_state}"),
+        format!("config_loaded={}", u8::from(ready)),
         format!("models={count}"),
         format!("model={current}"),
         format!("uptime_s={}", app.started.elapsed().as_secs()),
@@ -96,6 +124,7 @@ async fn v1_metrics(State(app): State<Arc<App>>) -> Json<Value> {
         "cores": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         "version": app.version,
         "agent": app.acp.command,
+        "config_loaded": app.acp.session_ready(),
     }))
 }
 
@@ -189,6 +218,27 @@ async fn v1_logs(State(app): State<Arc<App>>, Query(q): Query<LogsIn>) -> Respon
 }
 
 fn main() {
+    // Arguments are handled before anything binds: `--version` used to start a
+    // daemon and steal the default control socket from a live Bun host.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    for arg in &args {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("openbot-headlessd {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return;
+            }
+            other if !other.is_empty() => {
+                eprintln!("openbot-headlessd: unknown argument: {other}\n\n{USAGE}");
+                std::process::exit(2);
+            }
+            _ => {}
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -211,9 +261,39 @@ async fn run() -> anyhow::Result<()> {
         .ok()
         .map(PathBuf::from);
     let socket = control_dir.join("control.sock");
+    let pidfile = control_dir.join("openbot.pid");
 
     std::fs::create_dir_all(&control_dir)?;
-    let _ = std::fs::remove_file(&socket);
+
+    // Refuse to take a socket from a live host: the pidfile first, then a real
+    // connect. A stale socket (nobody listening) is removed and replaced.
+    if let Ok(text) = std::fs::read_to_string(&pidfile) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            if pid != std::process::id() && PathBuf::from(format!("/proc/{pid}")).exists() {
+                anyhow::bail!(
+                    "another host is running (pid {pid}, {}); stop it first",
+                    pidfile.display()
+                );
+            }
+        }
+    }
+    if PathBuf::from(&socket).exists() {
+        match tokio::net::UnixStream::connect(&socket).await {
+            Ok(_) => anyhow::bail!(
+                "another host is already listening on {}; refusing to replace it",
+                socket.display()
+            ),
+            Err(_) => {
+                let _ = std::fs::remove_file(&socket);
+            }
+        }
+    }
+    if !workdir.is_dir() {
+        eprintln!(
+            "openbot-headlessd: warning: OPENBOT_HEADLESS_WORKDIR {} is not a directory; the agent session will fail",
+            workdir.display()
+        );
+    }
 
     let app = Arc::new(App {
         acp: Arc::new(Acp::new(acp_bin.clone())),
@@ -235,34 +315,43 @@ async fn run() -> anyhow::Result<()> {
         .with_state(Arc::clone(&app));
 
     let listener = tokio::net::UnixListener::bind(&socket)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
-    }
+    let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+    // The controller's stop/watchdog read this file; without it `openbot-headless
+    // stop` cannot find this process and acts on the other host instead.
+    let pid = std::process::id();
+    std::fs::write(&pidfile, format!("{pid}\n"))?;
+    let _ = std::fs::set_permissions(&pidfile, std::fs::Permissions::from_mode(0o644));
 
     eprintln!(
-        "openbot-headlessd {} listening on {} (agent: {} acp)",
+        "openbot-headlessd {} listening on {} (agent: {acp_bin} acp, pid {pid})",
         app.version,
-        socket.display(),
-        acp_bin
+        socket.display()
     );
 
     // Warm the agent in the background: the socket answers first, exactly like
-    // the Bun host (a slow provider probe must not block the CLI).
+    // the Bun host. Retried so a slow provider does not leave the panel with
+    // "no models" until somebody chats.
     {
         let acp = Arc::clone(&app.acp);
         let cwd = app.workdir.to_string_lossy().to_string();
         tokio::spawn(async move {
-            match acp.ensure_session(&cwd).await {
-                Ok(id) => eprintln!("agent session ready: {id}"),
-                Err(e) => eprintln!("agent not ready: {e:#}"),
+            for attempt in 1..=3u32 {
+                match acp.ensure_session(&cwd).await {
+                    Ok(id) => {
+                        eprintln!("agent session ready: {id} (attempt {attempt})");
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("agent not ready (attempt {attempt}): {e:#}");
+                        acp.set_error(Some(e.to_string()));
+                        tokio::time::sleep(std::time::Duration::from_secs(5 * u64::from(attempt)))
+                            .await;
+                    }
+                }
             }
         });
     }
 
-    // axum's with_graceful_shutdown waits for open keep-alive connections, which
-    // made SIGTERM take 10 s+ on a host that had served a request. Select on the
-    // signal instead and drop the server, then kill the agent and go.
     let result = tokio::select! {
         served = axum::serve(listener, router) => served.map_err(anyhow::Error::from),
         _ = shutdown_signal() => {
@@ -272,6 +361,7 @@ async fn run() -> anyhow::Result<()> {
     };
     app.acp.shutdown_now();
     let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&pidfile);
     result
 }
 

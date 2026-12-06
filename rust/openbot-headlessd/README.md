@@ -95,17 +95,40 @@ Environment it reads:
 
 ## Install from the release
 
-The release on the `rust` branch ships two static binaries plus `install.sh`:
+The release on the `rust` branch ships two static binaries, the updated controller
+and `install.sh`:
 
 | Asset | Target | Size | sha256 |
 |---|---|---|---|
-| `openbot-headlessd-0.0.2-aarch64-linux` | aarch64-unknown-linux-musl | 1.1 MB | `38c11e01…8953608` |
-| `openbot-headlessd-0.0.2-x86_64-linux` | x86_64-unknown-linux-gnu | 1.2 MB | `20509df1…d262` |
+| `openbot-headlessd-0.0.3-aarch64-linux` | aarch64-unknown-linux-musl | 1.157.832 B | `2b01a6c6…d54556` |
+| `openbot-headlessd-0.0.3-x86_64-linux` | x86_64-unknown-linux-gnu | 1.212.288 B | `a67552dd…c4cd5dc` |
+| `openbot-headless` | controller (not a binary) | — | in `sha256sums.txt` |
 | `sha256sums.txt` | — | — | verify with `sha256sum -c` |
 
 The aarch64 build is **statically linked** (`rust-lld`, self-contained musl crt): it
 runs in the Arch ARM chroot with no glibc, no Bun and no shared libraries. The
 `aarch64` smoke test runs under `qemu-aarch64-static` in CI on every push.
+
+## Safety and lifecycle
+
+- `openbot-headlessd --version` and `--help` print and exit; **any argument is
+  handled before binding**, so a typo can never start a second daemon. An unknown
+  argument exits 2.
+- It **refuses to take a socket from a live host**: if the pidfile points at a live
+  process, or if something already answers on `control.sock`, it exits with
+  `another host is running (pid …)` instead of replacing it. A stale socket (nobody
+  listening) is removed and replaced.
+- It writes **`openbot.pid`** in the control dir with its
+  own pid and removes it on SIGTERM. That is what makes `openbot-headless stop` find
+  it; the updated controller also recognises the `openbot-headles` comm (the 15-char
+  `/proc` truncation) so a wrapper that rewrites `argv[0]` cannot hide it.
+- `openbot-headless stop` no longer deletes `control.sock`/`openbot.pid` when it does
+  not find its own host — that was the path that killed a live Bun host's socket.
+- If you start the daemon by hand, use `setsid`: `stop` signals the process group,
+  and without `setsid` that group is your shell.
+- `config_loaded=0|1` and `agent_state=starting|ready|failed` are in `/v1/status`.
+  The agent session is warmed at start (3 attempts, 5 s/10 s/15 s apart), so the
+  panel gets the model list without waiting for someone to chat.
 
 ## Persistence: what it touches
 

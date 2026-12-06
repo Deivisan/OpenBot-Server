@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.0.3-rust — 2026-12-06 · host in Rust, device-tested fixes (branch `rust`, pre-release)
+
+Three defects found by running the daemon on the phone, fixed here.
+
+- **Arguments are handled before binding.** `--version`/`--help` print and exit; an
+  unknown argument exits 2. A typo used to start a daemon on the default control dir
+  and steal the socket of the live Bun host.
+- **It refuses to replace a live host.** If the pidfile points at a live process, or
+  something already answers on `control.sock`, it exits with `another host is
+  running (pid …)`; only a stale socket is removed.
+- **Pidfile.** The daemon writes `openbot.pid` in the control dir and removes it on
+  SIGTERM, so `openbot-headless stop` finds it. The controller also recognises the
+  `openbot-headles` comm (the `/proc` 15-char truncation), which survives wrappers
+  that rewrite `argv[0]`. `stop` no longer deletes a socket/pidfile it does not own.
+- **Config visibility.** `/v1/status` now reports `config_loaded=0|1` and
+  `agent_state=starting|ready|failed`; the agent session is warmed at start with 3
+  attempts, so the panel shows the model list without waiting for a chat.
+- The controller understands both hosts (`OPENBOT_HEADLESS_HOST_BIN`,
+  `OPENBOT_HEADLESS_HOST_MATCH`); unset, the Bun host runs as before.
+
 ## 0.0.2-rust — 2026-12-06 · host in Rust (branch `rust`, pre-release)
 
 The transport, rewritten: `rust/openbot-headlessd`, same control socket and CLI

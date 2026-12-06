@@ -23,6 +23,7 @@ struct Inner {
     next_id: AtomicU64,
     session: AsyncMutex<Option<String>>,
     models: Mutex<Value>,
+    last_error: Mutex<Option<String>>,
 }
 
 pub struct Acp {
@@ -41,9 +42,29 @@ impl Acp {
                 next_id: AtomicU64::new(1),
                 session: AsyncMutex::new(None),
                 models: Mutex::new(json!([])),
+                last_error: Mutex::new(None),
             }),
             command,
         }
+    }
+
+    /// Non-blocking: a warm-up holding the session lock reads as "not ready".
+    pub fn session_ready(&self) -> bool {
+        self.inner
+            .session
+            .try_lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn set_error(&self, message: Option<String>) {
+        if let Ok(mut slot) = self.inner.last_error.lock() {
+            *slot = message;
+        }
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.inner.last_error.lock().ok().and_then(|s| s.clone())
     }
 
     pub fn models(&self) -> Value {
@@ -222,6 +243,7 @@ impl Acp {
             *self.inner.models.lock().unwrap() = models;
         }
         *guard = Some(id.clone());
+        self.set_error(None);
         Ok(id)
     }
 
