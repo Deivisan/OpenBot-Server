@@ -38,6 +38,11 @@ USER_DATA=${OPENBOT_HEADLESS_USER_DATA:-$SERVICE_HOME/.config/OpenBot}
 LOG=${OPENBOT_HEADLESS_LOG:-$SERVICE_HOME/openbot-headless.log}
 WORKDIR=${OPENBOT_HEADLESS_WORKDIR:-/opt/openbot}
 MODEL=${OPENBOT_HEADLESS_MODEL:-opencode/deepseek-v4.1-flash-free}
+# Host implementation: empty = the Bun host in $WORKDIR; set it to any executable
+# that speaks the same CLI + control socket (e.g. the Rust openbot-headlessd).
+HOST_BIN=${OPENBOT_HEADLESS_HOST_BIN:-}
+# cmdline pattern that identifies the host process, whichever implementation runs
+HOST_MATCH=${OPENBOT_HEADLESS_HOST_MATCH:-server-headless/src/main.ts|openbot-headlessd}
 START_TIMEOUT=${OPENBOT_HEADLESS_START_TIMEOUT:-45}
 STOP_TIMEOUT=${OPENBOT_HEADLESS_STOP_TIMEOUT:-20}
 
@@ -61,7 +66,7 @@ bun_pid() {
   local pid
   if [ -r "$PIDFILE" ]; then
     pid=$(cat "$PIDFILE" 2>/dev/null)
-    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q "server-headless/src/main.ts"; then
+    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -Eq "$HOST_MATCH"; then
       printf '%s\n' "$pid"; return 0
     fi
   fi
@@ -73,11 +78,13 @@ bun_pid() {
     pid=${pid#/proc/}
     comm=""
     read -r comm <"/proc/$pid/comm" 2>/dev/null || true
-    [ "$comm" = "bun" ] || continue
-    line=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
-    case "$line" in
-      *server-headless/src/main.ts*) printf '%s\n' "$pid"; return 0 ;;
+    # "openbot-headles" is the 15-char truncation of openbot-headlessd in /proc
+    case "$comm" in
+      bun|openbot-headles|openbot-headless) ;;
+      *) continue ;;
     esac
+    line=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
+    printf '%s\n' "$line" | grep -Eq "$HOST_MATCH" && { printf '%s\n' "$pid"; return 0; }
   done
   return 1
 }
@@ -194,10 +201,15 @@ cmd_start() {
     cmd_status_short
     return 0
   fi
-  bun=$(find_bun) || { echo "openbot-headless: Bun não encontrado" >&2; return 1; }
-  if [ ! -f "$WORKDIR/packages/server-headless/src/main.ts" ]; then
-    echo "openbot-headless: árvore do host ausente em $WORKDIR" >&2
-    return 1
+  if [ -n "$HOST_BIN" ]; then
+    [ -x "$HOST_BIN" ] || { echo "openbot-headless: HOST_BIN não é executável: $HOST_BIN" >&2; return 1; }
+    bun=$HOST_BIN
+  else
+    bun=$(find_bun) || { echo "openbot-headless: Bun não encontrado" >&2; return 1; }
+    if [ ! -f "$WORKDIR/packages/server-headless/src/main.ts" ]; then
+      echo "openbot-headless: árvore do host ausente em $WORKDIR" >&2
+      return 1
+    fi
   fi
   if [ "$UNPRIV" != 1 ] && ! id "$SERVICE_USER" >/dev/null 2>&1; then
     echo "openbot-headless: usuário $SERVICE_USER não existe" >&2
@@ -224,9 +236,14 @@ cmd_start() {
   fi
   : >>"$LOG" 2>/dev/null || true
   chown "$SERVICE_USER:$SERVICE_USER" "$LOG" 2>/dev/null || true
-  echo "$(date '+%F %T') start: $WORKDIR (bun $bun, userData $USER_DATA)" >>"$LOG"
+  echo "$(date '+%F %T') start: $WORKDIR (host $bun, userData $USER_DATA)" >>"$LOG"
 
-  local launch="cd '$WORKDIR' && '$bun' run packages/server-headless/src/main.ts; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
+  local launch
+  if [ -n "$HOST_BIN" ]; then
+    launch="cd '$WORKDIR' && '$HOST_BIN'; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
+  else
+    launch="cd '$WORKDIR' && '$bun' run packages/server-headless/src/main.ts; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
+  fi
   if [ "$UNPRIV" = 1 ]; then
     setsid env \
       HOME="$HOME" \

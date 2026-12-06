@@ -82,6 +82,8 @@ The host code lives in the fork [`Deivisan/openbot`](https://github.com/Deivisan
 `headless-server-mode-0850`, on top of upstream **v0.85.0**. The host reports `0.0.4-headless`;
 while running there is no Electron process — only Bun, the ACP provider and the agent tools.
 
+A second host implementation lives in [`rust/openbot-headlessd`](rust/openbot-headlessd): same control socket, same CLI contract, 5 MB instead of 237 MB, agent untouched. It speaks `/v1/status`, `/v1/health`, `/v1/metrics`, `/v1/models`, `/v1/model`, `/v1/chat` and `/v1/logs`; WebRTC/team API are the next milestone. Point `OPENBOT_HEADLESS_HOST_BIN` at it and the controller, panel and module keep working.
+
 ## Language
 
 Two rules, one per audience:

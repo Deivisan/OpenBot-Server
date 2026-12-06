@@ -2,3 +2,5 @@ dist/
 *.zip
 *.tar.gz
 .DS_Store
+rust/**/target/
+target/

@@ -82,6 +82,8 @@ branch `headless-server-mode-0850`, sobre o upstream **v0.85.0**. O host reporta
 `0.0.4-headless`; em execução não existe processo Electron — só Bun, o provider ACP
 e as ferramentas do agente.
 
+Uma segunda implementação do host vive em [`rust/openbot-headlessd`](rust/openbot-headlessd): mesmo control socket, mesmo contrato de CLI, 5 MB em vez de 237 MB, agente intacto. Fala `/v1/status`, `/v1/health`, `/v1/metrics`, `/v1/models`, `/v1/model`, `/v1/chat` e `/v1/logs`; WebRTC/team API são o próximo marco. Aponte `OPENBOT_HEADLESS_HOST_BIN` para ele e o controlador, o painel e o módulo continuam funcionando.
+
 ## Idioma
 
 Duas regras, uma por público:

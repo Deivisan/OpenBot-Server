@@ -117,3 +117,18 @@ why its tree stays at 686–883 MB.
 
 Reading: the Bun host itself is the small part; the agent runtime and whatever the
 agent starts dominate. A memory budget has to measure the whole tree, not `bun`.
+
+### The same tree with the Rust host (`rust/openbot-headlessd`)
+
+Same desktop, same agent binary, one chat turn served:
+
+| Process | RSS | Threads |
+|---|---|---|
+| `openbot-headlessd` (Rust host) | **5 MB** | 17 |
+| `opencode` (ACP agent) | 131 MB | 17 |
+| `opencode.exe` (agent runtime) | 326 MB | 24 |
+| `browse` (browser host child) | 7 MB | 1 |
+| **tree** | **469 MB** | — |
+
+Start via the controller: `online em 1s`. Stop: 1 s. Binary: 1.2 MB. The agent is
+untouched — this is the 201 MB the host process was costing.

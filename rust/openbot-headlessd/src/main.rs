@@ -1,0 +1,275 @@
+//! openbot-headlessd — the OpenBot headless host in Rust.
+//!
+//! Same contract as `bun run packages/server-headless/src/main.ts`:
+//!   * a unix control socket serving `/v1/status` as `key=value`, one line each
+//!   * the agent is spawned over ACP and stays the TypeScript process it is
+//!   * `status` answers without the chroot, without the agent and without a DB
+//!
+//! What is deliberately not here yet: WebRTC signalling and the team API (the
+//! mobile app's transport). The panel, `openbotctl`, the watchdog and the module
+//! only need the control socket, so they work unchanged.
+
+mod acp;
+mod monitor;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::Mutex as AsyncMutex;
+
+use acp::Acp;
+
+struct App {
+    acp: Arc<Acp>,
+    started: Instant,
+    version: String,
+    workdir: PathBuf,
+    log_path: Option<PathBuf>,
+    turn: AsyncMutex<()>,
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn status_text(app: &App) -> String {
+    let (total, available) = monitor::meminfo();
+    let models = app.acp.models();
+    let count = models
+        .pointer("/availableModels")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let current = models
+        .get("currentModelId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let lines = [
+        format!("version={}", app.version),
+        "account=signed_out".to_string(),
+        "server=online".to_string(),
+        format!("server_name={}", monitor::hostname()),
+        "server_message=the remote host is not published".to_string(),
+        format!("memory_level={}", monitor::memory_level(total, available)),
+        format!("memory_limit={total}"),
+        format!("memory_available={available}"),
+        "turn_limit=16".to_string(),
+        format!("agent={}", app.acp.command),
+        format!("models={count}"),
+        format!("model={current}"),
+        format!("uptime_s={}", app.started.elapsed().as_secs()),
+    ];
+    lines.join("\n") + "\n"
+}
+
+async fn v1_status(State(app): State<Arc<App>>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; charset=utf-8")],
+        status_text(&app),
+    )
+}
+
+async fn v1_health(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({"ok": true, "version": app.version, "uptime_s": app.started.elapsed().as_secs()}))
+}
+
+async fn v1_metrics(State(app): State<Arc<App>>) -> Json<Value> {
+    let (total, available) = monitor::meminfo();
+    Json(json!({
+        "pid": std::process::id(),
+        "rss_mb": monitor::self_rss_kb() / 1024,
+        "threads": monitor::self_threads(),
+        "uptime_s": app.started.elapsed().as_secs(),
+        "ram_total_mb": total / 1024 / 1024,
+        "ram_available_mb": available / 1024 / 1024,
+        "load1": monitor::load1(),
+        "cores": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+        "version": app.version,
+        "agent": app.acp.command,
+    }))
+}
+
+async fn v1_models(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(app.acp.models())
+}
+
+#[derive(Deserialize)]
+struct ChatIn {
+    text: String,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+}
+
+async fn v1_chat(State(app): State<Arc<App>>, Json(body): Json<ChatIn>) -> Response {
+    let text = body.text.trim().to_string();
+    if text.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "text is required"}))).into_response();
+    }
+    let _turn = app.turn.lock().await;
+    let started = Instant::now();
+    let cwd = app.workdir.to_string_lossy().to_string();
+    let timeout = body.timeout_s.unwrap_or(180);
+    let mut attempt = app.acp.prompt(&text, &cwd, timeout).await;
+    let retry = match &attempt {
+        Err(e) => {
+            let msg = e.to_string();
+            msg.contains("closed") || msg.contains("not running")
+        }
+        Ok(_) => false,
+    };
+    if retry {
+        // The agent may have died between turns; restart once and retry.
+        app.acp.reset_state().await;
+        attempt = app.acp.prompt(&text, &cwd, timeout).await;
+    }
+    match attempt {
+        Ok((reply, stop)) => Json(json!({
+            "reply": reply,
+            "stop_reason": stop,
+            "ms": started.elapsed().as_millis() as u64,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": e.to_string(), "ms": started.elapsed().as_millis() as u64})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelIn {
+    value: String,
+}
+
+async fn v1_model(State(app): State<Arc<App>>, Json(body): Json<ModelIn>) -> Response {
+    let _turn = app.turn.lock().await;
+    let cwd = app.workdir.to_string_lossy().to_string();
+    match app.acp.set_model(&body.value, &cwd).await {
+        Ok(v) => Json(json!({"ok": true, "model": body.value, "result": v})).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogsIn {
+    #[serde(default)]
+    n: Option<usize>,
+}
+
+async fn v1_logs(State(app): State<Arc<App>>, Query(q): Query<LogsIn>) -> Response {
+    let Some(path) = app.log_path.clone() else {
+        return (StatusCode::NOT_FOUND, "no log configured").into_response();
+    };
+    let n = q.n.unwrap_or(60).min(2000);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let tail: Vec<&str> = text.lines().rev().take(n).collect::<Vec<_>>().into_iter().rev().collect();
+            (StatusCode::OK, [("content-type", "text/plain; charset=utf-8")], tail.join("\n") + "\n")
+                .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+fn main() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    if let Err(e) = rt.block_on(run()) {
+        eprintln!("openbot-headlessd: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
+    let control_dir = PathBuf::from(env_or("OPENBOT_HEADLESS_CONTROL_DIR", "/run/openbot-headless"));
+    let workdir = PathBuf::from(env_or("OPENBOT_HEADLESS_WORKDIR", "/opt/openbot"));
+    let version = env_or("OPENBOT_HEADLESS_VERSION", "0.0.4-headless");
+    let acp_bin = env_or("OPENBOT_HEADLESS_ACP_BIN", "opencode");
+    let log_path = std::env::var("OPENBOT_HEADLESS_LOG").ok().map(PathBuf::from);
+    let socket = control_dir.join("control.sock");
+
+    std::fs::create_dir_all(&control_dir)?;
+    let _ = std::fs::remove_file(&socket);
+
+    let app = Arc::new(App {
+        acp: Arc::new(Acp::new(acp_bin.clone())),
+        started: Instant::now(),
+        version,
+        workdir,
+        log_path,
+        turn: AsyncMutex::new(()),
+    });
+
+    let router = Router::new()
+        .route("/v1/status", get(v1_status))
+        .route("/v1/health", get(v1_health))
+        .route("/v1/metrics", get(v1_metrics))
+        .route("/v1/models", get(v1_models))
+        .route("/v1/logs", get(v1_logs))
+        .route("/v1/chat", post(v1_chat))
+        .route("/v1/model", post(v1_model))
+        .with_state(Arc::clone(&app));
+
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+    }
+
+    eprintln!(
+        "openbot-headlessd {} listening on {} (agent: {} acp)",
+        app.version,
+        socket.display(),
+        acp_bin
+    );
+
+    // Warm the agent in the background: the socket answers first, exactly like
+    // the Bun host (a slow provider probe must not block the CLI).
+    {
+        let acp = Arc::clone(&app.acp);
+        let cwd = app.workdir.to_string_lossy().to_string();
+        tokio::spawn(async move {
+            match acp.ensure_session(&cwd).await {
+                Ok(id) => eprintln!("agent session ready: {id}"),
+                Err(e) => eprintln!("agent not ready: {e:#}"),
+            }
+        });
+    }
+
+    // axum's with_graceful_shutdown waits for open keep-alive connections, which
+    // made SIGTERM take 10 s+ on a host that had served a request. Select on the
+    // signal instead and drop the server, then kill the agent and go.
+    let result = tokio::select! {
+        served = axum::serve(listener, router) => served.map_err(anyhow::Error::from),
+        _ = shutdown_signal() => {
+            eprintln!("openbot-headlessd: signal received, stopping");
+            Ok(())
+        }
+    };
+    app.acp.shutdown_now();
+    let _ = std::fs::remove_file(&socket);
+    result
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM");
+    let mut int = signal(SignalKind::interrupt()).expect("SIGINT");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+}

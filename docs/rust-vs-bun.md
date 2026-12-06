@@ -6,6 +6,26 @@ TypeScript and would stay TypeScript. The measured part: the same server needs
 **6.6 MB in Rust and 39.3 MB in Bun** — and the numbers below are what we actually
 ran, with the projections labelled as projections.
 
+## Status: the host port exists (`rust/openbot-headlessd`)
+
+The scenario B below is no longer a projection — it is implemented and measured on
+the same desktop, same agent, same workload:
+
+| | Bun host | Rust host |
+|---|---|---|
+| Host process RSS | 237 MB | **5 MB** |
+| Whole tree with the TS agent (no MCP) | 670 MB | **469 MB** |
+| Socket ready | 2 s | **1 s** |
+| SIGTERM to exit | 1–3 s | **1 s** |
+| Artifact | Bun + 21.8 MB bundle | **1.2 MB binary** |
+
+The Rust host keeps `opencode acp` exactly as it is, so the agent's 464 MB stays.
+It implements `/v1/status` (key=value), `/v1/health`, `/v1/metrics`, `/v1/models`,
+`/v1/model`, `/v1/chat` and `/v1/logs`, and the existing controller drives it with
+one variable (`OPENBOT_HEADLESS_HOST_BIN`). WebRTC signalling and the team API are
+the next milestone. On the phone the projection is 686–883 MB → **~305–505 MB**,
+using the measured 380 MB host delta.
+
 ## What we measured
 
 ```
@@ -84,7 +104,7 @@ browser 7 = 677 MB):
 | Scenario | Host | Agent | Total | Saves | Effort | Risk |
 |---|---|---|---|---|---|---|
 | **A. Today (Bun host)** | 237 MB | 433 MB | **677 MB** | — | — | — |
-| **B. Rust host, same agent** | 25–60 MB | 433 MB | **~480 MB** | **~197 MB (29 %)** | months: 1,791 files / 328k lines in the graph; only the socket+JSON+lifecycle part is rewritten | low: the contract is `control.sock` + one line of JSON, so the panel, module and watchdog do not change |
+| **B. Rust host, same agent** | **5 MB (measured)** | 464 MB (measured) | **469 MB (measured)** | **~201 MB (30 %)** | done for the transport: `rust/openbot-headlessd`; WebRTC + team API remain | low: the contract is `control.sock` + one line of JSON, so the panel, module and watchdog do not change |
 | **C. Rust host + Rust agent** | 25–60 MB | ~60–90 MB (estimate; nothing to port yet) | **~90–150 MB** | **~530 MB (78 %)** | a different project: no ACP/OpenCode ecosystem in Rust, MCP servers would need Rust equivalents | high |
 
 Read it as: **29 % of the memory does not justify a rewrite; 78 % needs a second
