@@ -75,6 +75,24 @@ Environment it reads:
 | `OPENBOT_HEADLESS_LOG` | unset (enables `/v1/logs`) |
 | `OPENBOT_HEADLESS_VERSION` | `0.0.4-headless` |
 
+## Requirements (measured, not assumed)
+
+- **`OPENBOT_HEADLESS_ACP_BIN`** — point it at the absolute path of the agent
+  (`…/provider-runtimes/opencode/linux-arm64/2.4.3/bin/opencode`). Without it the
+  daemon resolves `opencode` from its own PATH, which the module's `service.sh` does
+  not guarantee. Both paths work; the absolute one is the deterministic one.
+- **`OPENBOT_HEADLESS_WORKDIR`** — must be an **existing** directory: it is the
+  `cwd` sent in `session/new`. It does **not** need `packages/server-headless`, a
+  clone of the repo, or anything else. With a missing directory `/v1/status` keeps
+  answering, but `session/new` fails with `LocationNotFoundError` and chat returns
+  502 with that message.
+- **The host itself needs nothing else** — the binary is static (no glibc, no Bun,
+  no Node): it ran with `PATH=/nonexistent` and still answered a turn.
+- **Real turns need the agent's own config** (credentials, provider). The host
+  writes nothing; the agent writes its session in its userData, exactly as it does
+  under the Bun host. For a read-only check, validate `/v1/status`, `/v1/health` and
+  `/v1/models` and leave chat for the real switch-over.
+
 ## Install from the release
 
 The release on the `rust` branch ships two static binaries plus `install.sh`:
