@@ -499,7 +499,13 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     }
     applyStaticText();
     $('#restart-txt').textContent = state.busy ? t('Reiniciando') : t('Reiniciar');
-    if (last && last['running'] !== undefined) render(last);
+    if (last && last['running'] !== undefined) { render(last); return; }
+    // Antes do primeiro status: os textos iniciais vivem dentro de elementos com
+    // id, que applyStaticText pula — sem isso o painel em EN abre em português.
+    text($('#state'), t('Verificando…'));
+    text($('#state-sub'), t('lendo o host'));
+    text($('#sub'), t('rodin · carregando…'));
+    $('#toggle-txt').textContent = t('Ligar');
   }
 
   function $(s) { return document.querySelector(s); }
