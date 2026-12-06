@@ -179,3 +179,53 @@ shrinks, 121 MB → 37 MB); with this project's plugin/MCP-heavy config it is **
 than opencode, because ocd runs plugins in a Bun helper process of its own. The ~350 MB
 saving that matters is the host itself, not the agent. Worth retesting when the plugin
 host lands, and on a phone config without the desktop MCP set.
+
+## Porting the WebRTC transport: measured prize (2026-12-06)
+
+The question was whether moving only the remote transport (pairing/WebRTC) to Rust
+pays for itself in RAM. Measured on the Bun host, same tree, empty userData, idle 20 s
+after boot, RSS median of 3 runs × 5 samples:
+
+| Bun host | RSS |
+|---|---|
+| with the remote transport (today) | 246 MB |
+| remote host + bridge removed at import (stub in `main.ts`) | **241 MB** |
+
+**5 MB, 2 %.** The transport's module graph costs ~63 MB in a bare Bun
+(`import werift`), but inside this host it does not add RSS: the JSC heap already
+committed that slack, and removing the import does not return it. A connected session
+adds its own state: a loopback `werift` pair with the three data channels costs
+**+18 MB**, and after moving 30 MB of frames it holds ~85 MB of send buffers that are
+not returned on close — those are SCTP buffers, so a Rust stack would hold comparable
+memory.
+
+So the prize is ~5 MB idle and ~23 MB with a phone connected — below the 40 MB bar
+that would justify a second WebRTC implementation. The 350 MB that matters is the host
+process. (If the phone's complaint becomes CPU in ICE/DTLS rather than RAM, that is a
+different measurement.)
+
+### Protocol map, for whoever ports it later
+
+- Host ticket: `POST /v2/remote/hosts/{hostId}/ticket` with the account bearer and
+  `{ machineToken, signalHome: false }` → `{ signalUrl, ticket }`.
+- Signal socket: `new WebSocket(signalUrl)`, then JSON
+  `{"type":"hello","version":1,"peer":"host","token":<ticket>,"multiplex":true}`.
+  The server answers `ready` with `resumeToken` and `iceServers`; a `null`
+  `connectionId` means the host is published.
+- Ticket: an **ES256 JWT**, audience `openbot-remote`, protocol 2, verified against
+  `<apiUrl>/.well-known/jwks.json` (cached). Claims must carry `sessionId`, `hostId`,
+  `userId`, `membershipId`, `role`, `authEpoch`, `sessionExpiresAt`,
+  `clientPublicKey`.
+- Handshake: the client sends `auth-init(ticket, clientPublicKey, clientNonce,
+  signature)` over the `rpc` channel. The host checks that the ticket matches the
+  Signal connection (host, session, user, membership, role, key, expiry) and verifies
+  the client's **Ed25519** signature over
+  `JSON.stringify(["openbot-team-v2-auth", hostId, sessionId, ticket, clientPublicKey,
+  clientNonce, hostNonce ?? "", clientFingerprint, hostFingerprint])`, where the
+  fingerprints are the SDP `a=fingerprint:sha-256` of both DTLS certificates. It then
+  answers `auth-ready(clientNonce, hostNonce, signature)` signed with the host key in
+  `openbot-team-server-v2.json`; the client replies `auth-complete`.
+- Channels: `openbot-team-v2-rpc`, `openbot-team-v2-events`, `openbot-team-v2-files`
+  (+ `openbot.remote-desktop.signal.v1`), frames capped at 64 KiB.
+- ICE servers come from the signal `ready` message only — the repository has no
+  `stun:`/`turn:` constant, so a relay is whatever central hands out.
