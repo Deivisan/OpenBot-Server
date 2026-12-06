@@ -96,6 +96,12 @@ rest is projected from the host we measured here, and labelled as such:
 
 **Saves ~180–210 MB on the host process.** The agent's 433 MB stays.
 
+> Phone check (2026-12-06): on the POCO X7 Pro the saving held *while the agent is
+> warm* — Bun 722 MB tree vs Rust 503 MB, i.e. ~219 MB — but only because the Rust
+> host starts the agent at boot. Bun with the agent not yet started is 351 MB, so
+> the comparison flips depending on whether a turn already happened. See
+> "On the phone" below.
+
 ## The three scenarios, with the measured baseline
 
 Totals use the desktop tree measured today (bun 237 + ACP 126 + ACP child 307 +
@@ -108,21 +114,26 @@ browser 7 = 677 MB):
 | **C. Rust host + Rust agent** | 25–60 MB | ~60–90 MB (estimate; nothing to port yet) | **~90–150 MB** | **~530 MB (78 %)** | a different project: no ACP/OpenCode ecosystem in Rust, MCP servers would need Rust equivalents | high |
 
 Read it as: **29 % of the memory does not justify a rewrite; 78 % needs a second
-project.** Between them, the cheap wins are B's first half (trim the Bun host to
-150–200 MB with `--smol`, no buffered Base64, streaming logs) and C's precondition
-(do not start MCP servers the host never calls — that alone was 330 MB on the
-desktop).
+project.** C's precondition is still worth doing (do not start MCP servers the host
+never calls — that alone was 330 MB on the desktop). The "trim Bun with `--smol`"
+idea from this first draft was **measured on the phone and refuted** (it made the
+host 5 MB heavier, see below).
 
-If the goal is "minimum RAM on the phone", the honest ranking is:
+If the goal is "minimum RAM on the phone", the honest ranking after the phone
+measurements:
 
-1. **Replace the agent runtime** (430 MB) — biggest win, biggest cost: you lose
+1. **Replace the agent runtime** (~430 MB) — biggest win, biggest cost: you lose
    the OpenCode/ACP ecosystem, MCP servers and the model tooling.
-2. **Port the transport to Rust** (works today, keeps the agent) — saves ~180–210 MB,
-   keeps everything else identical because the contract is a unix socket with
-   JSON; the KernelSU panel does not change at all.
-3. **Trim the Bun process** (achieve ~150–200 MB with `--smol`, avoiding
-   Base64 buffers, streaming instead of buffering, `Bun.serve` instead of HTTP
-   servers, `jsc` flags) — cheap, no rewrite, maybe 30–40 % of the Bun process.
+2. **Do not keep host + agent alive when idle** (~350–720 MB) — no code; needs the
+   app or a timer to start the host on demand.
+3. **Swap the host for the Rust one** (already built) — saves ~220 MB while the
+   agent is warm (722 → 503 MB tree), but the app does not pair and the team API
+   is missing, so it is kept as a reference branch, not as the default.
+4. **Port only the WebRTC transport** — **5 MB idle / 23 MB connected**, measured;
+   rejected (below the 40 MB bar).
+5. **`--smol` and Bun flags** — **0, and 5 MB worse** measured; rejected.
+6. **The Android app** (~900 MB) is the largest block on the phone and is not this
+   repository's code.
 
 ## Why Rust also helps on Android specifically
 
@@ -229,3 +240,102 @@ different measurement.)
   (+ `openbot.remote-desktop.signal.v1`), frames capped at 64 KiB.
 - ICE servers come from the signal `ready` message only — the repository has no
   `stun:`/`turn:` constant, so a relay is whatever central hands out.
+
+## On the phone: POCO X7 Pro (`rodin`), 2026-12-06
+
+Hardware and environment: Dimensity 8400-Ultra, 10.86 GB RAM + 12.58 GB zram,
+ColorOS 17 (Android 17), chroot Arch Linux ARM in `/data/arch`, Bun 1.4.5 pinned in
+the host userData. Everything below was measured through `adb` on the device, not
+projected.
+
+### Same workload, three runtimes
+
+Unix socket serving `GET /v1/status` (small JSON) and `GET /v1/models` (453 items,
+~55 KB); 200 status + 20 model requests, 2 s idle, then `/proc/<pid>/status`.
+Two runs each, arm64 native.
+
+| Runtime | Start to socket | RSS idle | RSS after 220 req | Peak (VmHWM) | Threads | Artifact |
+|---|---:|---:|---:|---:|---:|---:|
+| **Rust** (`rustc -O`, std only) | 19 ms | **1.72 MB** | **1.92 MB** | 1.92 MB | **1** | **526 KB** static |
+| **Go** (1.27, stdlib, static) | 18–20 ms | 5.05–5.16 MB | 8.02–8.07 MB | 8.07 MB | 5 | 6.10 MB |
+| **Bun** (1.4.5, same TS server) | 30–32 ms | 29.6–31.6 MB | 31.2–32.9 MB | 32.9 MB | 11–12 | 107 MB runtime |
+
+Rust is ~3× smaller than Go and ~17× smaller than Bun for the same bytes served.
+Go grows ~3 MB under load (GC headroom) and keeps 5 runtime threads; Rust stays at
+one thread and does not grow. The runtime choice is worth **3–6 MB between Rust and
+Go**, against a 350 MB Bun host, a ~430 MB agent and a ~900 MB app.
+
+### The full host, same device
+
+| | Bun host (default) | Rust host (`openbot-headlessd` 0.0.4) |
+|---|---:|---:|
+| Host process RSS | 341–354 MB | **1.0 MB** |
+| Whole tree (host + `opencode acp` + `serve`) | **722–728 MB** | **~503 MB** |
+| Start until control socket | 6–9 s cold, 1–3 s warm | **1.2 s** by the controller |
+| `/v1/status` latency | tens of ms (controller) | **~1 ms** |
+| App pairing / agents in the app | **yes** | **no** (no WebRTC, no team API) |
+| Agent warm at boot | no (starts on first turn) | **yes, always** |
+
+The Rust tree is smaller only because the agent is warm; the Bun tree with the agent
+not yet started is 351 MB. The warm-up is not optional in the current binary: the
+only env names it reads are `CONTROL_DIR`, `WORKDIR`, `ACP_BIN`, `LOG` and `VERSION`.
+An `OPENBOT_HEADLESS_WARMUP=0` (or an idle timeout) is the one cheap item still open.
+
+### `--smol` on the phone (refuted)
+
+| Run | Bun default | `--smol` |
+|---|---:|---:|
+| 1 | 270.3 MB | 274.5 MB |
+| 2 | 269.8 MB | 275.9 MB |
+
+`--smol` is ~5 MB *heavier*. There is no JSC flag that removes the ~350 MB: that is
+product state (database, stores, model list, JSC heap), not configuration.
+
+### Controller 0.0.4 (official, replaces the phone patch)
+
+Release: <https://github.com/Deivisan/openbot-android-server/releases/tag/v0.0.4-rust>
+
+- `start` now passes `OPENBOT_HEADLESS_ACP_BIN` (conditional), `OPENBOT_HEADLESS_WORKDIR`
+  and `OPENBOT_HEADLESS_LOG` to **both** env blocks (`runuser` and unprivileged).
+  Without `WORKDIR`, `session/new` fails with `LocationNotFoundError` (default
+  `/opt/openbot`); without `ACP_BIN`, the host falls back to `opencode` in `PATH`.
+- `status` gained `host_rss_mb` and `tree_rss_mb`; `rss_mb` keeps the old meaning
+  (whole tree) so the panel and watchdog do not change.
+- Install over any local patch: `sha256sum -c sha256sums.txt && sudo sh install.sh
+  ./openbot-headlessd-0.0.4-aarch64-linux` (the installer backs up the previous
+  controller as `openbot-headless.bak.<timestamp>`).
+- Operational note: running `openbot-headless status` by hand inside the chroot
+  needs the Arch `PATH` (`/usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+  /usr/local/bin/openbot-headless status`), otherwise `curl` is not found and the
+  status shows `phase=starting` with empty account. The module sets `PATH` itself.
+
+## Decision (2026-12-06): keep the branch, Bun stays the default
+
+- **The Rust branch stays.** `rust/openbot-headlessd` is a working host with the same
+  control contract, ~1 MB of host RSS and ~50× faster start. It is the reference for
+  future work (CPU in ICE/DTLS, a host without the TS product, or an emergency host
+  when the Bun one cannot start).
+- **The phone runs the Bun host**, because pairing/agents need WebRTC + team API that
+  the Rust host does not implement. Rollback/switch is one config line plus
+  `restart`; the install, the 0.0.4 controller and the backups stay in place.
+- **Porting the transport is closed by measurement**: 5 MB idle / 23 MB connected,
+  below the 40 MB bar. Porting the team API is a separate project (4,926 files /
+  1.02 M lines in the graph) and is not started.
+- **Open cheap item**: warm-up off / idle timeout in `openbot-headlessd`, then the
+  Rust tree falls from ~503 MB to ~1 MB when no turn is running.
+
+### Switch and rollback on the device
+
+```sh
+# use the Rust host
+printf 'OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd\n' >> /etc/openbot-headless.conf
+/usr/local/bin/openbot-headless restart
+
+# back to Bun
+sed -i '/^OPENBOT_HEADLESS_HOST_BIN=/d' /etc/openbot-headless.conf
+/usr/local/bin/openbot-headless restart
+```
+
+The app only reconnects with the Bun host. The Rust host reports `server=online`
+from the stored account state, but it opens no WebRTC endpoint and serves no team
+API, so the app has nothing to connect to.
