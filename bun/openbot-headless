@@ -247,6 +247,14 @@ cmd_start() {
   echo "$(date '+%F %T') start: $WORKDIR (host $bun, userData $USER_DATA)" >>"$LOG"
 
   local launch
+  # The host does not inherit our environment: everything it needs is passed
+  # explicitly. ACP_BIN is conditional so an unset value keeps the host default
+  # ("opencode" from PATH); WORKDIR is always passed because `cd` alone is not
+  # enough — the daemon uses OPENBOT_HEADLESS_WORKDIR as the agent's cwd.
+  local acp_env=""
+  if [ -n "${OPENBOT_HEADLESS_ACP_BIN:-}" ]; then
+    acp_env="OPENBOT_HEADLESS_ACP_BIN=$OPENBOT_HEADLESS_ACP_BIN"
+  fi
   if [ -n "$HOST_BIN" ]; then
     launch="cd '$WORKDIR' && '$HOST_BIN'; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
   else
@@ -258,7 +266,10 @@ cmd_start() {
       XDG_RUNTIME_DIR="$RUNDIR" \
       OPENBOT_HEADLESS_USER_DATA="$USER_DATA" \
       OPENBOT_HEADLESS_CONTROL_DIR="$RUNDIR" \
+      OPENBOT_HEADLESS_WORKDIR="$WORKDIR" \
+      OPENBOT_HEADLESS_LOG="$LOG" \
       OPENBOT_HEADLESS_MODEL="$MODEL" \
+      $acp_env \
       /bin/sh -c "$launch" >>"$LOG" 2>&1 &
   else
     setsid runuser -u "$SERVICE_USER" -- env \
@@ -266,7 +277,10 @@ cmd_start() {
       XDG_RUNTIME_DIR="$RUNDIR" \
       OPENBOT_HEADLESS_USER_DATA="$USER_DATA" \
       OPENBOT_HEADLESS_CONTROL_DIR="$RUNDIR" \
+      OPENBOT_HEADLESS_WORKDIR="$WORKDIR" \
+      OPENBOT_HEADLESS_LOG="$LOG" \
       OPENBOT_HEADLESS_MODEL="$MODEL" \
+      $acp_env \
       /bin/sh -c "$launch" >>"$LOG" 2>&1 &
   fi
   local leader=$!
@@ -340,12 +354,15 @@ cmd_status_short() {
 }
 
 status_pairs() {
-  local pid phase=offline account= email= server= remote= message= version= started= rss= threads= cpu=
+  local pid phase=offline account= email= server= remote= message= version= started= rss= threads= cpu= host_kb=
   if pid=$(bun_pid); then
     phase=running
-    local stats rss_kb cpu_pct
+    local stats rss_kb cpu_pct host_kb
     stats=$(tree_metrics "$pid"); rss_kb=${stats%% *}; cpu_pct=${stats##* }
+    # rss_mb keeps its historical meaning (the whole tree, host + agent); the two
+    # new fields make the panel honest about how much of it is the host itself.
     rss=$(( ${rss_kb:-0} / 1024 ))
+    host_kb=$(proc_rss_kb "$pid" 2>/dev/null); host_kb=${host_kb:-0}
     cpu=$cpu_pct
     threads=$(proc_threads "$pid")
     started=$(uptime_seconds "$pid")
@@ -375,6 +392,8 @@ status_pairs() {
   printf 'version=%s\n' "$version"
   printf 'uptime_s=%s\n' "${started:-0}"
   printf 'rss_mb=%s\n' "${rss:-0}"
+  printf 'host_rss_mb=%s\n' "$(( ${host_kb:-0} / 1024 ))"
+  printf 'tree_rss_mb=%s\n' "${rss:-0}"
   printf 'threads=%s\n' "${threads:-0}"
   printf 'cpu_pct=%s\n' "${cpu:-0}"
   printf 'manual_stop=%s\n' "$(manual_stopped && echo 1 || echo 0)"

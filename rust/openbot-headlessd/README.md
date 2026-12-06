@@ -77,6 +77,13 @@ Environment it reads:
 
 ## Requirements (measured, not assumed)
 
+- **The controller passes these for you.** Since the 0.0.4 release, `start` forwards
+  `OPENBOT_HEADLESS_ACP_BIN`, `OPENBOT_HEADLESS_WORKDIR` and `OPENBOT_HEADLESS_LOG`
+  to the host (both the root and the unprivileged path). Older controllers set only
+  `HOME`, `XDG_RUNTIME_DIR`, the user data dir and the model, so the daemon fell back
+  to `opencode` on `PATH` and to `/opt/openbot` as the agent cwd — `agent_state=failed`
+  and `LocationNotFoundError`. Update `/usr/local/bin/openbot-headless` with the one
+  from the release.
 - **`OPENBOT_HEADLESS_ACP_BIN`** — point it at the absolute path of the agent
   (`…/provider-runtimes/opencode/linux-arm64/2.4.3/bin/opencode`). Without it the
   daemon resolves `opencode` from its own PATH, which the module's `service.sh` does
@@ -110,8 +117,8 @@ and `install.sh`:
 
 | Asset | Target | Size | sha256 |
 |---|---|---|---|
-| `openbot-headlessd-0.0.3-aarch64-linux` | aarch64-unknown-linux-musl | 1.157.832 B | `2b01a6c6…d54556` |
-| `openbot-headlessd-0.0.3-x86_64-linux` | x86_64-unknown-linux-gnu | 1.212.288 B | `a67552dd…c4cd5dc` |
+| `openbot-headlessd-0.0.4-aarch64-linux` | aarch64-unknown-linux-musl | 1 157 832 B | `50c0aea1…b0dfcc2` |
+| `openbot-headlessd-0.0.4-x86_64-linux` | x86_64-unknown-linux-gnu | 1 212 288 B | `7289f858…0fed56d` |
 | `openbot-headless` | controller (not a binary) | — | in `sha256sums.txt` |
 | `sha256sums.txt` | — | — | verify with `sha256sum -c` |
 
@@ -136,6 +143,9 @@ runs in the Arch ARM chroot with no glibc, no Bun and no shared libraries. The
   not find its own host — that was the path that killed a live Bun host's socket.
 - If you start the daemon by hand, use `setsid`: `stop` signals the process group,
   and without `setsid` that group is your shell.
+- `/v1/status` also carries `rss_mb` (the whole tree, its historical meaning),
+  `host_rss_mb` (the daemon alone) and `tree_rss_mb` (same as `rss_mb`), so the panel
+  can show 5 MB for the host while the agent tree is 500 MB.
 - `config_loaded=0|1` and `agent_state=starting|ready|failed` are in `/v1/status`.
   The agent session is warmed at start (3 attempts, 5 s/10 s/15 s apart), so the
   panel gets the model list without waiting for someone to chat.

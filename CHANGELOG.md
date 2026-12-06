@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.4-rust — 2026-12-06 · controller passes the host environment (branch `rust`, pre-release)
+
+The daemon was already correct; the controller was not handing it the variables it
+needs. Found on the phone with the real host switched over.
+
+- `start` now forwards `OPENBOT_HEADLESS_ACP_BIN`, `OPENBOT_HEADLESS_WORKDIR` and
+  `OPENBOT_HEADLESS_LOG` to the host, in both the root and the unprivileged path.
+  Before, a Rust host started by the controller fell back to `opencode` on `PATH`
+  (`agent_state=failed`) and to `/opt/openbot` as the agent cwd
+  (`LocationNotFoundError`), even with the values set in `/etc/openbot-headless.conf`.
+- `/v1/status` (controller) now reports `host_rss_mb` and `tree_rss_mb` besides
+  `rss_mb`; `rss_mb` keeps its historical meaning (whole tree).
+- No daemon behaviour changed beyond the version stamp.
+
 ## 0.0.3-rust — 2026-12-06 · host in Rust, device-tested fixes (branch `rust`, pre-release)
 
 Three defects found by running the daemon on the phone, fixed here.

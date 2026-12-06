@@ -1,6 +1,6 @@
 [package]
 name = "openbot-headlessd"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 description = "OpenBot headless host, Rust implementation — same control socket and CLI contract as the Bun host"
 license = "MIT"
