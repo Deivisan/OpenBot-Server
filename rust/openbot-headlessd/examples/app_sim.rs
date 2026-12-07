@@ -1895,6 +1895,126 @@ async fn harness_crud_extras(
         format!("status={:?}", xstatus(&clear)),
     );
 
+    // --- task/thread remainder: files, replies, requests, waits --------------
+    // `start-with-files` validates the attachment list before it starts the
+    // turn, so one id past the codec cap is a 400 and never creates a task.
+    let too_many_drafts: Vec<String> = (0..11).map(|i| format!("draft-{i}")).collect();
+    let thread_files = xreq(
+        rpc,
+        rx,
+        "sim-x-thread-files",
+        "POST",
+        "/v1/agent-threads/start-with-files",
+        json!({
+            "agentId": agent_id,
+            "text": "início com anexos (e2e)",
+            "attachmentDraftIds": too_many_drafts,
+        }),
+    )
+    .await;
+    let ok = xstatus(&thread_files) == Some(400);
+    xverdict(
+        &mut failures,
+        "extras-thread-files",
+        &thread_files,
+        ok,
+        format!(
+            "status={:?} body={}",
+            xstatus(&thread_files),
+            short_json(&xbody(&thread_files))
+        ),
+    );
+
+    // An unknown task id is a 404 before any reply row is written.
+    let thread_replies = xreq(
+        rpc,
+        rx,
+        "sim-x-thread-replies",
+        "POST",
+        "/v1/agent-threads/send-reply",
+        json!({
+            "agentId": agent_id,
+            "taskId": "task-unknown",
+            "replyToMessageId": target_message,
+            "text": "resposta (e2e)",
+        }),
+    )
+    .await;
+    let ok = xstatus(&thread_replies) == Some(404);
+    xverdict(
+        &mut failures,
+        "extras-thread-replies",
+        &thread_replies,
+        ok,
+        format!(
+            "status={:?} body={}",
+            xstatus(&thread_replies),
+            short_json(&xbody(&thread_replies))
+        ),
+    );
+
+    // Thread requests: shape only — nothing is queued at this point.
+    let thread_requests = xreq(
+        rpc,
+        rx,
+        "sim-x-thread-requests",
+        "POST",
+        "/v1/agent-thread-requests/list",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let requests_body = xbody(&thread_requests);
+    let ok = xstatus(&thread_requests) == Some(200)
+        && requests_body.get("agentId").and_then(Value::as_str) == Some(agent_id)
+        && requests_body.get("threads").and_then(Value::as_array).is_some();
+    xverdict(
+        &mut failures,
+        "extras-thread-requests",
+        &thread_requests,
+        ok,
+        format!(
+            "status={:?} threads={} body={}",
+            xstatus(&thread_requests),
+            requests_body
+                .get("threads")
+                .and_then(Value::as_array)
+                .map(|t| t.len())
+                .unwrap_or(0),
+            short_json(&requests_body)
+        ),
+    );
+
+    // Waits: no producer lands waits yet, so an empty list is legitimate.
+    let waits = xreq(
+        rpc,
+        rx,
+        "sim-x-waits-list",
+        "POST",
+        "/v1/agent-waits/list",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let waits_body = xbody(&waits);
+    let ok = xstatus(&waits) == Some(200)
+        && waits_body.get("agentId").and_then(Value::as_str) == Some(agent_id)
+        && waits_body.get("waits").and_then(Value::as_array).is_some();
+    xverdict(
+        &mut failures,
+        "extras-waits",
+        &waits,
+        ok,
+        format!(
+            "status={:?} waits={} body={}",
+            xstatus(&waits),
+            waits_body
+                .get("waits")
+                .and_then(Value::as_array)
+                .map(|w| w.len())
+                .unwrap_or(0),
+            short_json(&waits_body)
+        ),
+    );
+
     if failures > 0 {
         bail!("extras failed: {failures} step(s)");
     }

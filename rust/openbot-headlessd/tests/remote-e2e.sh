@@ -276,6 +276,10 @@ check_step extras-search
 check_step extras-reactions
 check_step extras-message-delete
 check_step extras-context-clear
+check_step extras-thread-files
+check_step extras-thread-replies
+check_step extras-thread-requests
+check_step extras-waits
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true
