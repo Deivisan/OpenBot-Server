@@ -21,20 +21,27 @@ Measured against the Bun host on the same machine and workload (see
 
 ## Status (2026-12-07)
 
-The host answers **80% of the app's daily use and 58% of every screen**; the full
+The host answers **85% of the app's daily use and 63% of every screen**; the full
 table lives in the root [`README.md`](../../README.md#completion). Per area:
 
 | Area | Done |
 |---|---|
 | Transport (Signal, WebRTC, auth, RPC, `events`, `files`) | 90% |
-| Day-to-day chat (history, streaming, stop, retry, read state, queue) | 93% |
+| Day-to-day chat (history, streaming, stop, retry, read state, queue) | 95% |
 | Attachments | 85% |
-| Agents (CRUD, model, memories, routines + scheduler, pins, threads) | 88% |
+| Agents (CRUD, model, memories, routines + scheduler, pins, threads, folders, session settings, limits) | 94% |
 | Sidebar/UI state | 100% |
-| Search, reactions, delete, pins, "new chat" | 95% |
-| Threads/tasks/queue | 60% |
-| Server config (usage, metrics, timezone, storage) | 45% |
+| Search, reactions, delete, pins, "new chat" | 99% |
+| Threads/tasks/queue (branches, archive paging, task start/send/stop/close, queue→task) | 74% |
+| Server config (usage, metrics, timezone, storage, cache/compaction, background processes) | 62% |
 | Channels, voice, browser, desktop | 5% |
+
+The hard number behind the percentages: **51 capabilities advertised** in
+`GET /v1/compatibility` (46 before the 2026-12-07 batch), out of the app's 294 v1
+codecs. Of the 248 not advertised, ~108 are out of scope by recorded decision
+(workflows/enterprise, channels/connectors, browser, live voice, push/live-activity);
+the rest are providers/MCP admin (45), host admin (30), routine extras (12),
+task/thread extras (6) and small UI extras (47).
 
 ## What it implements
 
@@ -85,10 +92,12 @@ yet" below for the gaps that matter to the app.
 **Compatibility / probe**
 
 - `GET /v1/compatibility` → `{appVersion, protocol:{minimum:9, maximum:10},
-  capabilities, absent:[]}`; capabilities advertise only what this host serves
-  (attachments, turn retry, pagination, runtime snapshots, sidebar state,
-  models, message delete, context reset, memories, routines, message pins).
-  Peers below protocol 9 get `client_update_required` (426).
+  capabilities, absent:[]}`. The advertised set is exactly the 51 capabilities whose
+  every route is implemented and covered by a test; the list lives in `src/rpc.rs` and
+  is the source of truth (attachments, turn retry, thread pages/reads/branches/archive,
+  tasks, queue, models and steering, sidebar state, memories, routines, pins, message
+  delete, context reset, storage, machine metrics, agent/host settings). Peers below
+  protocol 9 get `client_update_required` (426).
 - `GET /v1/health`, `GET /v1/status` → `{ok:true, status:"ok"}` (RPC aliases,
   distinct from the local control socket).
 
@@ -184,6 +193,46 @@ set, sha256 verified)
   `{agentId, provider, model, reasoningEffort?}` → persists the per-agent
   runtime and applies it to the live ACP session. (Locally, the control socket
   keeps `GET /v1/models` / `POST /v1/model`.)
+
+**Tasks** (`agent-tasks-v1`, `agent-queue-task-v1`)
+
+- `POST /v1/agent-tasks/{list,read,start,send,stop,close,reopen}` over
+  `projection_agent_threads` (the app's task table: `legacy_task_id`, `origin`,
+  `outcome`, `archived_at`, branch provenance, `routine_id`). `start` opens the thread,
+  writes the row and runs the turn; `send` posts into it; `stop` interrupts; `close`
+  and `reopen` move the state and feed the archive listing.
+- `POST /v1/agent-tasks/from-queued-message` `{agentId, deliveryId}` — promotes a queued
+  delivery into a task and removes it from the queue, so it cannot run twice.
+
+**Threads** (`agent-threads-v1`, `-pages`, `-reads`, `-branches`, `-archived-threads`, `agent-thread-queue-v1`)
+
+- `read`, `read-older`, `reads`, `rename`, `delete`, `list-archived` (paged),
+  `branch`/`branches` with provenance and history copy.
+- Per-agent queue: `list`, `reorder`, plus
+  `GET|POST /v1/agents/<id>/queue`, `…/queue/{cancel,edit,steer,update,reorder}`.
+  An open `queue/edit` session blocks the worker from starting that entry.
+
+**Storage** (`storage-v1`, `storage-disk-v1`, `storage-channel-v1`)
+
+- `POST /v1/storage/{usage,clear,delete-file}` — usage walks off the async runtime;
+  `GET /v1/agents/usage` and `…/admin/background-processes/{list,stop}` cover the
+  machine side (process list is limited to the host's own descendants).
+
+**Admin settings** (`agent-admin-v1`, `agent-host-settings-v1`, `agent-defaults-v1`,
+`agent-instructions-v1`, `agent-session-settings-v1`, `agent-backup-models-v1`,
+`agent-folders-v1`, and the per-agent limits)
+
+- `/v1/admin/agents/{settings,host-settings,defaults,instructions,backup-models,folders}`
+  with their `/update`, `/choice`, `/save`, `/add`, `/remove`, `/exclude`, `/include`,
+  `/browse` routes. `instructions` enforces the codec's expected-hash (409 on a stale
+  `expected`); `folders` refuses a path that exposes the host's own user-data in either
+  containment direction.
+- Limits: `agent-usage-limit-v1` (`list`/`switch`), `agent-memory-limit-v1`,
+  `agent-task-limit-v1`, `agent-speed-v1`, `agent-fast-mode-v1`, plus the host-wide
+  `…/admin/host/{agent-memory-limit,task-limit}` variants.
+- Host config: `prompt-cache-ttl`, `cache-expiry-compaction`, `context-compaction-sizes`,
+  `claude-compact-window`, `model-visibility` (+ `listing`), `machine/alerts/update`,
+  `timezone/update`.
 
 **Other served routes** (mostly honest stubs, not full surfaces)
 
@@ -358,67 +407,71 @@ Everything below is served by the host itself, no Bun process involved:
   delete them later; images preview inline;
 - create, rename, re-model and delete agents; "new chat" rotates the thread and
   drops the ACP context;
-- read conversation pages, search messages, react to and delete messages, pin
-  messages, read/unread state, sidebar folders/pins, hidden agents, colours,
-  notification levels, agent memories;
+- read conversation pages, search messages, react to and delete messages (also
+  task-scoped), pin messages and open the thread window around a pin, read/unread
+  state, sidebar folders/pins, hidden agents, colours, notification levels, agent
+  memories;
+- use the Tasks tab: list/read tasks, start a task (thread + first turn), send into it,
+  stop it, close and reopen it, branch a thread, page the archive, and promote a queued
+  message into a task;
+- manage the agent's own settings: folders, session settings (driven through the ACP
+  `configOptions`), per-agent limits, backup models, instructions (`AGENTS.md`), admin
+  and host settings, model visibility and inputs;
 - create and edit agent routines and run them on schedule (the host's own
   scheduler fires them in the routine's timezone, app connected or not) or on
-  demand, with a run history.
+  demand, with a run history;
+- see and clear storage, machine metrics, host timezone, cache/compaction windows and
+  the host's own background processes.
 
 ## Known rough edges
 
 Found in review, not blocking (none of these loses a message or exposes data):
 
-- `storage::usage` walks the workdir and runs `df` on the async runtime; a huge
-  workdir holds a worker thread. Move to `spawn_blocking`.
-- `threads` state does one `sqlite3` process per query (N+1 for many threads);
-  cache `table_exists` and batch the reads.
-- read-state monotonicity is read-then-write in Rust; two concurrent
-  `agent-threads/read` calls can move the cursor backwards. Do the comparison
-  in the SQL `WHERE`.
-- the `sqlite3` CLI runs without `PRAGMA foreign_keys=ON`, so `ON DELETE CASCADE`
-  does not fire: deleting a thread can leave rows in `projection_turns`,
-  `projection_thread_activities`, `projection_thread_read_baselines` and
-  `projection_provider_sessions`.
-- a queued turn that fails is removed from the queue without telling the app
-  (the sync path emits an `error` event; the queued path does not yet).
-- a queue entry stuck in `running` (worker task died) has no timeout or
-  reconciliation; only a restart clears it.
-- `storage`'s attachment `path` check is lexical (`starts_with` + parent name);
-  canonicalising both sides would close the remaining case.
+- the settings stores (`session-settings.json`, `agent-settings.json`, `limits.json`,
+  backup models, host config) load, mutate and save without a per-file lock, so two
+  concurrent `set` calls can lose one write. The fix belongs in `settings.rs` as a
+  serialised `mutate`, not as a lock in every route.
+- `delete_thread` removes the rows this host writes (messages, pins, reads, attachments,
+  thread, agent-thread); tables the agent may also write (`projection_turns`,
+  `projection_thread_activities`, `projection_thread_read_baselines`,
+  `projection_provider_sessions`) are not cleaned, because the `sqlite3` CLI runs
+  without `PRAGMA foreign_keys=ON` and there is no cascade.
+- the message queue is in memory: a host restart drops pending deliveries, and the app
+  re-renders the queue as empty. Nothing is silently retried after a restart.
+- a cancelled queued turn gives the agent 10 s to unwind before the child is killed; a
+  prompt wedged beyond that loses its turn (the app shows the retry card).
 
 ## What it does not do yet
 
 The prioritised queue, with the routes and the effort behind each item, lives in
 [`ROADMAP.md`](../../ROADMAP.md). In short:
 
-- **Tasks** (`agent-tasks-v1` and the replies/files/branches/archive routes around
-  it): the per-agent conversation, threads, read state and the message queue work;
-  the task object on top of them does not exist yet.
-- **Providers and admin screens** — the provider/model admin routes and the
-  agent/host settings routes are not implemented, so their capabilities are not
-  advertised and the app hides those screens. The admin-shaped routes served are
-  host update status, machine metrics/alerts, timezone and storage.
-- **`desktop` channel** (remote screen) and browser control: the capabilities are
-  not advertised, so the app hides those screens.
-- **Direct member-to-member threads and identity routes** (`/v1/direct/*`,
-  `/v1/identity`, `/v1/me`) — not implemented.
+- **Providers, MCP and skills admin** (45 codecs): provider accounts (code-login
+  excluded by decision), pools, defaults and detection, MCP servers/sign-in, skills and
+  library folders, plugins, `sync`, `subagents`. These screens stay hidden because the
+  capabilities are not advertised.
+- **Host admin** (30 codecs): restart, update/release, appearance, personality, turn
+  limits, voice model, key rotation, signal home, workspace directory, provider/model
+  input limits, `chat-history`/`history-extent`, `events-v1` counter.
+- **Task and thread extras** (6): thread replies, start/send with files, cross-agent
+  thread requests, waits, per-task UI blocks.
+- **Routine extras** (12): flows, results, run-command/run-place, pause reasons,
+  quiet answers, recovery, `routines-once`.
+- **Channels, connectors, push, browser, live voice, remote desktop** — out of scope by
+  decision: a headless phone host has no renderer, no browser profile and no messaging
+  channel of its own. The capabilities are absent, so the app hides those screens.
+- **Direct member-to-member routes** (`/v1/direct/*`, `/v1/identity`, `/v1/me`) — a
+  single-user host has no members.
 - **Wire adapters for protocol 4–8**: peers below protocol 9 get
   `client_update_required` (426) by design.
-- **Home moves (`go-away`) and `resumeToken`** — a Signal blip reconnects with a
-  fresh ticket and a fixed 5 s wait instead of the bridge's backoff/resume, and a
-  `peer-ready` carrying `resumed` is not handled yet.
-- **Mailbox store writes** — the host writes only the projection tables it owns
-  (agents, threads, messages, reads, attachments, memories, routines, pins,
-  reactions, UI state).
 
 Everything else the module needs is here and tested: `sh tests/smoke.sh` starts the
-host with a nonexistent agent, checks the socket contract and asserts a fast
-SIGTERM. `sh tests/remote-e2e.sh` exercises the whole remote path offline
-(pairing → auth → RPC → streaming chat → attachment → interrupt) against a fake
-account/Signal gateway (`examples/fake_account_signal.rs`) and the app simulator
-(`examples/app_sim.rs`); see `docs/rust-remote-protocol.md` §7. CI runs it on
-every push.
+host with a nonexistent agent, checks the socket contract and asserts a fast SIGTERM.
+`sh tests/remote-e2e.sh` exercises the whole remote path offline (pairing → auth → RPC →
+streaming chat → attachment → interrupt) against a fake account/Signal gateway
+(`examples/fake_account_signal.rs`) and the app simulator (`examples/app_sim.rs`); see
+`docs/rust-remote-protocol.md` §7. `scripts/verify-headless.sh` runs every PC gate in one
+command (144 unit tests, smoke, ACP with a fake agent, remote e2e).
 
 ## Design notes
 

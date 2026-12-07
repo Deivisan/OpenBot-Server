@@ -348,9 +348,13 @@ The transport milestone landed and then some: Signal + WebRTC + the Ed25519 auth
 handshake + the `http.request` RPC surface, the `events` channel with live streaming,
 and the `files` channel for attachments (`src/{signal,rpc,remote}.rs`). The app can
 pair, chat, stream, stop, retry, attach and manage agents against the Rust host
-alone — and since then: search/reactions/message delete, read state, memories,
-message pins, threads (rename/delete/read state/paging), an in-memory message queue,
-storage/machine metrics/host timezone, and routines with a real scheduler. The path
+alone — and since then: search/reactions/message delete (also task-scoped and around
+a pinned message), read state, memories, message pins, threads (rename/delete/read
+state/paging/archive/branches), the Tasks tab (start/send/stop/close/reopen, queue→
+task), an in-memory message queue with edit/steer/reorder, agent folders, session
+settings driven through the ACP `configOptions`, per-agent limits, backup models,
+instructions, admin/host settings, storage/machine metrics/host timezone, cache and
+compaction windows, background processes, and routines with a real scheduler. The path
 is validated offline end to end (`tests/remote-e2e.sh`: pairing → auth → RPC →
 streaming chat → attachment → interrupt; see `docs/rust-remote-protocol.md` §7).
 The Rust host is what this repository ships; the Bun host in the fork is the
@@ -392,12 +396,16 @@ native dispatch in `src/rpc.rs`, not a loopback proxy.
 | Desktop channel (remote screen/browser) | No (per-stream `unsupported`) | Yes |
 | Threads: rename, delete, read state, older pages | Yes | Yes |
 | Message queue (enqueue while busy, edit, cancel, steer, reorder) | Yes (in memory, lost on restart) | Yes (persisted) |
-| Tasks (`agent-tasks`), thread branches/replies | No | Yes |
+| Tasks (`agent-tasks`: list/read/start/send/stop/close/reopen, queue→task) | Yes | Yes |
+| Thread branches (`agent-threads/branch`, provenance + history copy) | Yes | Yes |
+| Thread replies, start/send with files, cross-agent thread requests, waits | No | Yes |
 | Direct member threads, identity routes | No | Yes |
 | Storage (usage/clear/delete-file/disk), machine metrics, host timezone | Yes (timezone writes need `OPENBOT_HEADLESS_ALLOW_HOST_WRITES=1`) | Yes |
-| Providers/MCP admin, host restart/update/appearance, turn limits, voice model, notification rules | No | Yes |
+| Agent admin: folders, session settings, per-agent limits, backup models, instructions, admin/host settings | Yes | Yes |
+| Host admin: restart/update/release, appearance, personality, turn limits, voice model, key rotation, notification rules | No | Yes |
+| Providers/MCP/skills/plugins admin (`provider-*`, `mcp-*`, `skills-*`) | No | Yes |
 | Protocol 4–8 wire adapters | No (426 below protocol 9) | Yes |
-| Home moves (`go-away`/`resumeToken` backoff) | No (fresh ticket, 5 s) | Yes |
+| Home moves (`go-away`), reconnect backoff/jitter, `resumed` peer-ready | Yes | Yes |
 
 ## Decision (2026-12-06, revised): Rust is the shipped host
 

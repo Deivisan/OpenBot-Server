@@ -51,10 +51,12 @@ handled today (`grep resumed src/` is empty), so at least that one is open.
 
 ## P1 — the task/thread surface (L)
 
-This is the one screen a daily user misses: the app's **Tasks** tab. Threads already
-rename/delete/page and carry read state; what does not exist is the task object on top
-of them. The fork has **only the contracts** for this (`packages/contracts/src/team-protocol/`),
-no reference implementation, so it is design + build, not a port.
+**Slices 1 and 3 are served** (2026-12-07): the task object, the seven task routes,
+the archive listing, branches and queue→task. What remains from slice 2 is replies,
+with-files and the request/wait records — the four capabilities listed below that are
+still not advertised. The fork has **only the contracts** for this
+(`packages/contracts/src/team-protocol/`), no reference implementation, so it was
+design + build, not a port.
 
 ### What the contract asks for
 
@@ -71,22 +73,23 @@ no reference implementation, so it is design + build, not a port.
 
 ### Slices
 
-1. **Task core** — `projection_tasks` (id, agent, thread, title, state
-   `idle|queued|running|closed`, timestamps, last message), the seven routes, a
-   `tasks-changed` event. A task owns one thread; `start` opens a thread and a turn,
-   `send` posts into it through the existing queue, `stop` interrupts, `close`/`reopen`
-   move the state and feed the archive listing.
-2. **Files, replies, archive** — `start-with-files`/`send-with-files` reuse the
-   attachment draft path already in `src/files.rs`; `send-reply` maps `replyToMessageId`
-   onto the existing message shape; `list-archived` pages closed tasks.
-3. **Branches, requests, waits, queue→task** — branch links
-   (`sourceTaskId`, `sourceMessageId`, `throughMessageId`), cross-agent request list,
-   wait records for routines, and promoting a queued delivery into a task.
+1. **Task core — done.** The task object lives on `projection_agent_threads` (the
+   app's own task table: `legacy_task_id`, `origin`, `outcome`, `archived_at`,
+   `branch_source_*`, `routine_id`), not a new schema. Seven routes in `src/tasks.rs`;
+   `start` opens the thread, writes the row and runs the turn, `send` posts into it,
+   `stop` interrupts, `close`/`reopen` move the state.
+2. **Files, replies, archive — archive done, the rest open.** `list-archived` pages
+   closed tasks; `agent-thread-replies-v1`, `agent-thread-files-v1`,
+   `agent-thread-requests-v1` and `agent-waits-v1` are not advertised yet.
+3. **Branches, requests, waits, queue→task — branches and queue→task done.** Branch
+   links carry `sourceTaskId`/`sourceMessageId`/`throughMessageId` and copy history;
+   `/v1/agent-tasks/from-queued-message` promotes a delivery and removes it from the
+   queue. The request and wait records are the two open items.
 
-Each slice advertises its capabilities only when its routes are in and covered by
-`tests/remote-e2e.sh` extras.
+Each slice advertises its capabilities only when its routes are in and covered by a
+test (unit + `tests/remote-e2e.sh` where the transport is crossed).
 
-Expected effect: **Threads/tasks 60 % → ~95 %**, and the Tasks tab stops being empty.
+Measured effect: **Threads/tasks/queue 60 % → 74 %**, and the Tasks tab is populated.
 
 ## P2 — providers and admin
 

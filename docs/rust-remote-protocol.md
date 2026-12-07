@@ -774,6 +774,32 @@ GET or POST, mutations are the `/set`, `/actions`, `/seed`, `/server` subroutes)
 | `GET\|POST /v1/model-steering/list` | `{models:[{provider, id}]}` |
 | `POST /v1/agent-pending-runtime/update` | `{agentId, provider, model, reasoningEffort?}` — persists the per-agent runtime and applies it to the live ACP session |
 
+**Tasks and threads**
+
+| Method + route | Behaviour |
+|---|---|
+| `POST /v1/agent-tasks/{list,read,start,send,stop,close,reopen}` | tasks over `projection_agent_threads` (the app's own task table); `start` opens the thread, writes the row and runs the turn, `send` posts into it, `stop` interrupts, `close`/`reopen` move the state |
+| `POST /v1/agent-tasks/from-queued-message` | `{agentId, deliveryId}` — promotes a queued delivery into a task and removes it from the queue |
+| `POST /v1/agent-threads/{read,read-older,reads,rename,delete,branch,branches,list-archived}` | thread reads/paging, rename, delete, branch with provenance and history copy, paged archive |
+| `GET\|POST /v1/agents/<id>/queue`, `POST …/queue/{cancel,edit,steer,update,reorder}` | per-agent queue; an open `edit` session blocks the worker from starting that entry |
+| `POST /v1/agent-thread-queue/{list,reorder}` | queue listing/reorder in the thread shape |
+
+**Admin settings** (all `POST`, all under `/v1/admin/…`)
+
+| Route family | Behaviour |
+|---|---|
+| `agents/{settings,host-settings,defaults,instructions,backup-models,folders}` (+ `/update`, `/choice`, `/save`, `/add`, `/remove`, `/exclude`, `/include`, `/browse`) | the agent's own admin screens; `instructions` enforces the codec's expected-hash (409 on a stale `expected`) |
+| `agents/{task-limit,session-settings}` and `host/agent-memory-limit` | per-agent limits and the ACP `configOptions` snapshot/set/reset |
+| `host/{prompt-cache-ttl,cache-expiry-compaction,context-compaction-sizes,claude-compact-window,model-visibility}` (+ `/update`, `/listing`) | cache and compaction windows, model visibility |
+| `host/{timezone,machine/alerts}` `/update`, `background-processes/{list,stop}` | host timezone, alerts, and the host's own descendants |
+
+**Storage**
+
+| Method + route | Behaviour |
+|---|---|
+| `POST /v1/storage/{usage,clear,delete-file}` | usage/clear/delete; the walk runs off the async runtime |
+| `GET /v1/agents/usage` | per-agent storage usage |
+
 **Other served routes** (honest stubs, not full surfaces)
 
 | Method + route | Behaviour |
@@ -781,7 +807,7 @@ GET or POST, mutations are the `/set`, `/actions`, `/seed`, `/server` subroutes)
 | `GET /v1/channels` | `projection_channels` rows with zero counters |
 | `GET /v1/browser/tabs` | `[]` (no browser in headless mode) |
 | `GET /v1/remote-screen/capabilities` | `{ready:false, platform:"linux", runtime:"sunshine-moonlight", protocolVersion:2, displays:[], activeSessions:0, maxSessions:1}` |
-| `GET\|POST /v1/admin/host/update/status` | up-to-date snapshot with remote updates disabled (the only admin-shaped route; there is no host admin) |
+| `GET\|POST /v1/admin/host/update/status` | up-to-date snapshot with remote updates disabled (restart/update/release are not implemented; the config routes are listed above) |
 
 On the `events` channel, `runtime-snapshot-request` is answered with a full
 `runtime-snapshot` event built from the database; `event-ack` is advisory and
@@ -789,10 +815,11 @@ ignored. The `desktop` channel is **not** proxied: frames get a per-stream
 `error` control (`unsupported`) or an unsupported-operation error.
 
 **Explicitly not implemented** (→ `unsupported_operation`): the `desktop`
-channel/streams, `agent-tasks`/`agent-threads`, queue controls
-(`queue/cancel`, `steer`, `reorder`), direct member threads (`/v1/direct/*`),
-identity routes (`/v1/identity`, `/v1/me`), providers/MCP admin, storage and
-host-admin screens, and the protocol 4–8 wire adapters (§4.4).
+channel/streams, thread replies and start/send-with-files, cross-agent thread
+requests and waits, `agent-waits`, direct member threads (`/v1/direct/*`),
+identity routes (`/v1/identity`, `/v1/me`), providers/MCP/skills admin, host
+restart/update/release/appearance/personality/turn-limits/voice-model, and the
+protocol 4–8 wire adapters (§4.4).
 
 ---
 

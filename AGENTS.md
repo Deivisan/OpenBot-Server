@@ -97,16 +97,40 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   interrupt): pareamento, chat com streaming, interrupt/retry, anexos,
   criar/editar/apagar agente, modelo por agente, busca, reações, memórias, pins de
   mensagem e "novo chat". Rotinas têm CRUD e agendador próprio (30 s, no timezone
-  da rotina, dispara sem app conectado); há fila de mensagens (em memória), threads
-  (renomear/apagar/estado de leitura/paginação), storage (uso/limpar/apagar/disco),
-  métricas da máquina e fuso do host. **Completude: 80% do uso diário do app, 58%
-  de todas as telas** — tabela por área no `README.md` ("Completion"). Falta: canal
-  desktop, tasks/branches, providers/MCP admin, host admin (restart/update/limites/
-  voz), canais/conectores, voz live e adapters de protocolo 4–8 (ver
-  `rust/openbot-headlessd/README.md` e o placar em `docs/rust-vs-bun.md`).
+  da rotina, dispara sem app conectado). A fila é em memória, com `edit`/`steer`/
+  `reorder`, prazo por turno e erro visível ao app.
+- Rust — superfícies fechadas em 2026-12-07: **tasks** (`agent-tasks-v1`: list/read/
+  start/send/stop/close/reopen sobre `projection_agent_threads`, que **é** a tabela de
+  tasks; `agent-queue-task-v1` promove entrega da fila a tarefa), **threads**
+  (renomear/apagar/lido/paginação, `list-archived` paginado, `branch`/`branches` com
+  proveniência, `agent-thread-queue-v1`), **pins** (`list`/`set`/`read-thread`),
+  **delete** (`messages/delete`, `delete-task`, `channels/messages/delete` → 404
+  honesto), **session settings** (do `configOptions` do ACP), **folders** (read/add/
+  remove/exclude/include/browse), **limits** (usage/memory/task/speed/fast-mode),
+  **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
+  settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
+  compactação**, **métricas da máquina**, **fuso** e **processos em background**.
+- Rust — **51 capabilities anunciadas** (46 antes da leva de 2026-12-07), de 294 codecs
+  v1 do app. **Completude: 85% do uso diário, 63% de todas as telas** — tabela por área
+  no `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
+- Rust — falta, em ordem de valor: providers/MCP/skills admin (45 codecs), host admin
+  (restart/update/appearance/limites/voz/chaves, 30), extras de task/thread (replies,
+  with-files, requests, waits, ui-blocks, 6), extras de rotina (flows/results/
+  run-command, 12). Fora de escopo por decisão: canais/conectores, push/live-activity,
+  browser, voz live, desktop remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
+- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **144 testes** e 8
+  blocos (shell, painel, controller, build release, `cargo test`, `smoke.sh`, `acp.sh`,
+  `remote-e2e.sh`). O HEAD de referência é o último commit de `master`, que fica à
+  frente de `origin/master` até o dono autorizar o push.
+- Aberto, registrado e não esquecido: stores de settings fazem read-modify-write sem
+  lock por arquivo (lost update sob concorrência — conserto é `mutate` no
+  `settings.rs`); `delete_thread` não limpa tabelas escritas pelo agente (`projection_
+  turns`, `_thread_activities`, `_read_baselines`, `_provider_sessions`) porque o
+  `sqlite3` roda sem `foreign_keys`; a fila é em memória (restart descarta entregas);
+  Mobile Connect (`getMobileConnectHost: () => null`) no fork.
 - Controller: modelo não é mais forçado; status com `stale`/`remote_signal`/`remote_peers`/`loopback`;
   painel não pinta "Desligado" sem prova; `openbotctl` acha o host Rust no fallback.
-- Aberto: P0 da ponte (backpressure, `resumed`, `permission_denied`/`desktop` fatais),
-  Mobile Connect (`getMobileConnectHost: () => null`), paridade de capabilities
-  (sidebar pins, context compaction sizes) e `module/bin/selftest.sh`.
-  Filas em [`docs/audit-2026-12-06.md`](docs/audit-2026-12-06.md) §10 e issues #7/#8/#9.
+- Subagentes (local, fora do repo): combo `omniroute/subagent` → `kg/stealth/tinsel-alpha`
+  no kilo-gateway; thinking oculto consome o orçamento de saída (max_tokens ≥ 1024);
+  **máximo 5 concorrentes**; commitar assim que `cargo check` passar. Detalhes em
+  `AGENTS.local.md` (ignorado pelo git).
