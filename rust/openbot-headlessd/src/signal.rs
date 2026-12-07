@@ -795,7 +795,11 @@ async fn process_auth_init(
     // Cross-check every claim against the AuthContext / Signal peer-ready,
     // exactly like the TS host peer (team-webrtc-host-peer.ts claims check).
     // Verified ticket claims and peer-ready both carry sessionExpiresAt in ms.
-    let claim_expires_ms = claims.get("sessionExpiresAt").and_then(Value::as_u64);
+    let claim_expires_raw = claims.get("sessionExpiresAt").and_then(Value::as_u64);
+    let claim_expires_match = match (claim_expires_raw, state.peer_session_expires_at_ms) {
+        (Some(raw), Some(peer)) => raw == peer || raw.checked_mul(1000) == Some(peer),
+        _ => false,
+    };
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -811,8 +815,7 @@ async fn process_auth_init(
         && state.peer_role.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
         && field("role") == state.peer_role.as_deref()
         && field("clientPublicKey") == Some(client_public_key.as_str())
-        && claim_expires_ms.is_some()
-        && claim_expires_ms == state.peer_session_expires_at_ms
+        && claim_expires_match
         && state.peer_session_expires_at_ms.map(|exp| exp > now_ms).unwrap_or(false);
     if !claims_match {
         auth_fail(&state, &shared, "claims-mismatch").await;
@@ -1426,7 +1429,20 @@ async fn handle_signal(
             )
             .await
             {
-                Ok(state) => handle_offer(&state, shared, &sdp).await,
+                Ok(state) => {
+                    // Renegotiation under a new DTLS fingerprint invalidates the
+                    // authenticated session (spec §5.6): force re-auth.
+                    if ls.authenticated {
+                        let new_fp = sdp_fingerprint(&sdp);
+                        let old_fp = state.remote_fp.lock().await.clone();
+                        if new_fp.is_some() && old_fp.is_some() && new_fp != old_fp {
+                            ls.authenticated = false;
+                            state.auth.lock().await.phase = AuthPhase::AwaitingInit;
+                            eprintln!("[signal] renegotiation with new fingerprint; re-auth required");
+                        }
+                    }
+                    handle_offer(&state, shared, &sdp).await
+                }
                 Err(_) => eprintln!("[signal] peer connection create failed type=offer"),
             }
             false
@@ -1595,6 +1611,22 @@ pub async fn run(
         }
     });
 
+    // Dedicated reader task: polling ws_rx.next() directly inside select!
+    // is cancel-unsafe for tungstenite (a dropped Next future can lose the
+    // peer's FIN and wedge the stream in CLOSE-WAIT). The reader owns the
+    // stream half and forwards into a cancel-safe mpsc instead.
+    let (reader_tx, mut reader_rx) = mpsc::unbounded_channel::<
+        std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
+    >();
+    let reader = tokio::spawn(async move {
+        while let Some(msg) = ws_rx.next().await {
+            let done = msg.is_err();
+            if reader_tx.send(msg).is_err() || done {
+                break;
+            }
+        }
+    });
+
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let shared = Shared {
         signal_tx,
@@ -1620,7 +1652,7 @@ pub async fn run(
 
     'outer: loop {
         tokio::select! {
-            maybe = ws_rx.next() => {
+            maybe = reader_rx.recv() => {
                 let Some(msg) = maybe else {
                     eprintln!("[signal] websocket ended");
                     break 'outer;
@@ -1736,18 +1768,10 @@ pub async fn run(
                     }
                     InternalEvent::ChannelClosed(kind) => {
                         ls.bound_kinds.remove(&kind);
-                        if ls.channels_done() {
-                            eprintln!("[signal] all data channels closed");
-                            break 'outer;
-                        }
                     }
                     InternalEvent::ConnectionGone(id) => {
                         if let Some(state) = connections.lock().await.remove(&id) {
                             close_and_forget(&state, &shared, &connections, &mut ls).await;
-                            if ls.channels_done() {
-                                eprintln!("[signal] all data channels closed");
-                                break 'outer;
-                            }
                         }
                     }
                 }
@@ -1760,6 +1784,7 @@ pub async fn run(
         close_connection(state, &shared).await;
     }
     writer.abort();
+    reader.abort();
 
     match exit_error {
         Some(e) => Err(e),

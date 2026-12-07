@@ -301,47 +301,43 @@ async fn ticket(
         .filter(|t| !t.is_empty())
         .ok_or_else(|| anyhow::anyhow!("ticket response has no signalUrl"))?
         .to_string();
-    let dev_host = signal_url.contains("://127.0.0.1") || signal_url.contains("://localhost");
-    if !signal_url.starts_with("wss://") && !(signal_url.starts_with("ws://") && dev_host) {
+    let parsed = reqwest::Url::parse(&signal_url).ok();
+    let dev_host = parsed
+        .as_ref()
+        .map(|u| u.host_str() == Some("127.0.0.1") || u.host_str() == Some("localhost"))
+        .unwrap_or(false);
+    let scheme_ok = parsed
+        .as_ref()
+        .map(|u| u.scheme() == "wss" || (u.scheme() == "ws" && dev_host))
+        .unwrap_or(false);
+    if !scheme_ok {
         bail!("signal URL is not wss");
     }
     Ok((signal_url, ticket))
+}
+
+async fn prepare(dir: &PathBuf) -> Result<(Session, Identity, reqwest::Client, String)> {
+    let session = load_session(dir)?;
+    let identity = load_identity(dir)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let bearer = fetch_bearer(&client, &session).await;
+    let machine_token = register(&client, &session, &identity, &bearer).await?;
+    Ok((session, identity, client, machine_token))
 }
 
 /// Register + ticket once, then (with OPENBOT_HEADLESS_SIGNAL=1) hold the
 /// Signal socket open, re-issuing a ticket on every reconnect.
 pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBuf, turn: Arc<tokio::sync::Mutex<()>>) {
     let dir = user_data_dir();
-    let session = match load_session(&dir) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[remote] session load failed: {e:#}");
-            return;
-        }
-    };
-    let identity = match load_identity(&dir) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("[remote] identity load failed: {e:#}");
-            return;
-        }
-    };
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[remote] http client failed: {e}");
-            return;
-        }
-    };
-    let bearer = fetch_bearer(&client, &session).await;
-    let machine_token = match register(&client, &session, &identity, &bearer).await {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("[remote] register failed: {e:#}");
-            return;
+    let (session, identity, client, machine_token) = loop {
+        match prepare(&dir).await {
+            Ok(prepared) => break prepared,
+            Err(e) => {
+                eprintln!("[remote] publish prepare failed: {e:#}");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
         }
     };
     if let Ok(mut st) = state.lock() {
@@ -393,28 +389,44 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
                 from_app: rpc_rx,
             },
         ));
+        // Watcher task + mpsc done-channel: polling a JoinHandle directly in
+        // select! panics ("JoinHandle polled after completion") once it has
+        // fired and another branch wins the race. mpsc recv is cancel-safe.
+        let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
+        tokio::spawn(async move {
+            let _ = signal_task.await;
+            let _ = done_tx.send(()).await;
+        });
         let mut announced = false;
-        while let Some((channel, text)) = app_rx.recv().await {
-            if !announced {
-                announced = true;
-                if let Ok(mut st) = state.lock() {
-                    st.signal_connected = true;
-                    st.message = "the phone can reach this host".to_string();
-                }
-                eprintln!("[remote] peer authenticated, rpc pump running");
-            }
-            let ctx2 = ctx.clone();
-            let tx2 = rpc_tx.clone();
-            tokio::spawn(async move {
-                let replies = crate::rpc::handle(&ctx2, &channel, &text).await;
-                for pair in replies {
-                    if tx2.send(pair).await.is_err() {
-                        break;
+        loop {
+            tokio::select! {
+                maybe = app_rx.recv() => {
+                    let Some((channel, text)) = maybe else { break; };
+                    if !announced {
+                        announced = true;
+                        if let Ok(mut st) = state.lock() {
+                            st.signal_connected = true;
+                            st.message = "the phone can reach this host".to_string();
+                        }
+                        eprintln!("[remote] peer authenticated, rpc pump running");
                     }
+                    let ctx2 = ctx.clone();
+                    let tx2 = rpc_tx.clone();
+                    tokio::spawn(async move {
+                        let replies = crate::rpc::handle(&ctx2, &channel, &text).await;
+                        for pair in replies {
+                            if tx2.send(pair).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
                 }
-            });
+                _ = done_rx.recv() => {
+                    eprintln!("[remote] signal task ended");
+                    break;
+                }
+            }
         }
-        let _ = signal_task.await;
         if let Ok(mut st) = state.lock() {
             st.signal_connected = false;
             if st.account == "signed_in" {

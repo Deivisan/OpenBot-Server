@@ -13,9 +13,14 @@
 //! * Error: `{version:2, type:"response", requestId,
 //!   error:{code, message, retryable, status}}`, code matches
 //!   `[a-z0-9][a-z0-9._:/-]{0,127}`, message truncated to 512 chars.
-//! * Chat streaming: one `events` frame
-//!   `{version:2, type:"event", sequence, payload:{type:"conversation-delta", ...}}`
-//!   per completed turn, emitted before the rpc response.
+//! * Chat streaming: `events` frames
+//!   `{version:2, type:"event", sequence, payload:{...}}` per completed turn
+//!   (wire `conversation-delta` with `botId`, then `turn-completed` and
+//!   `conversation-invalidated`), emitted before the rpc response. Frame
+//!   `sequence` is contiguous from 1 per process; the delta payload
+//!   `revision` is the thread's persisted `last_event_sequence`, which must
+//!   exceed the snapshot revision the client loaded (the client drops
+//!   deltas with `revision <= snapshot.revision`).
 //!
 //! Implemented routes (current team-API shapes, internal dispatch only —
 //! no listening port is opened here):
@@ -24,8 +29,28 @@
 //! * `GET  /v1/agents/status`   -> minimal v1 agent-status object
 //! * `GET  /v1/agents/<id>/conversation` -> last messages projected from
 //!   `projection_thread_messages` (v1 message keys; see load_conversation)
-//! * `POST /v1/agents/<id>/messages` `{text, ...}` -> `Acp::prompt`, queued-receipt body + reply extras
+//! * `GET  /v1/agents/<id>/conversation-page?before=&around=&limit=` ->
+//!   anchored page (query params, Bun `pageAnchor`/`pageLimit`) with
+//!   `references`/`pageInfo`; same projection as `conversation`
+//! * `POST /v1/agents/<id>/messages` `{text, ...}` -> persists the user
+//!   message, runs `Acp::prompt`, persists the assistant answer, then
+//!   answers 202 with the queued-receipt body `{messageId, deliveries}`
+//!   only (Bun `route-agent-conversation`); the reply text reaches the
+//!   client via the persisted page + events frames, not the receipt
 //! * `GET  /v1/health|/v1/status` -> trivial ok (headlessd-style aliases)
+//! * UI-state snapshots (POST reads + set subroutes, mirrored in
+//!   `openbot-rust-ui-state.json`): `POST /v1/sidebar-folders[/actions]`,
+//!   `POST /v1/hidden-agents[/set]`, `POST /v1/agent-colors[/set]`,
+//!   `POST /v1/sidebar-pins[/set|/seed]`,
+//!   `POST /v1/agent-notification-levels[/set|/server]`
+//! * `GET  /v1/agents/conversation-reads` -> read states from
+//!   `projection_thread_reads` joined to `projection_agents`
+//! * `GET  /v1/channels` -> `projection_channels` rows + zero counters
+//! * `GET  /v1/browser/tabs` -> `[]` (no browser headless; valid per contract)
+//! * `GET  /v1/remote-screen/capabilities` -> ready:false, no displays
+//! * `POST /v1/admin/host/update/status` -> up-to-date/disabled snapshot
+//! * `GET  /v1/agents/models`, `POST /v1/agent-speed/models`,
+//!   `POST /v1/model-steering/list` -> ACP model list (`Acp::models`)
 //!
 //! Any other operation (the protocol has exactly one, `http.request`) or
 //! route gets a protocol `unsupported_operation` error frame whenever a
@@ -36,17 +61,19 @@
 //! * Auth frames (`auth-init`/`auth-complete`), Signal, WebRTC, payload
 //!   chunking and the files transfer itself live outside this module; this
 //!   handler only sees reassembled text frames post-auth.
-//! * No protocol-version adapters: request/response/event bodies are current
-//!   shapes. Current phones (v9/v10) pass through nearly unchanged; older
-//!   phones may mis-decode. Rejecting protocol < 9 with 426 (from
-//!   `payload.capabilities`, see SS4.4 of the spec) is a product decision the
-//!   integrator still has to make.
-//! * The `events` payload is the v1 `conversation-delta` key set; the
-//!   negotiated-version event encoders may add/rename fields.
-//! * `POST .../messages` here runs the turn synchronously and reports
-//!   `status:"completed"` in the delivery receipt (the real API queues and
-//!   streams). `reply`/`text`/`stopReason` extras in the body are an MVP
-//!   divergence so a minimal client can read the answer without events.
+//! * Protocol floor: peers whose `payload.capabilities` carry neither the
+//!   v10 baseline marker (`capability-baseline-v1`) nor the v9
+//!   long-capability-lists marker (`long-capability-lists-v1`) — the SS4.4
+//!   markers — are rejected with 426 `client_update_required`, and
+//!   `/v1/compatibility` advertises `protocol.minimum = 9`. No v4-v9
+//!   down-conversion adapters; v9/v10 bodies pass through nearly unchanged.
+//! * The `events` payloads are the wire key sets (`botId`, converted to
+//!   `agentId` by the client); the negotiated-version event encoders may
+//!   add/rename fields.
+//! * `POST .../messages` here runs the turn synchronously but answers like
+//!   the queued Bun API (202 + receipt); persistence failures are logged
+//!   (generic code only) and never block the chat turn, so a missing DB
+//!   degrades to events-only delivery instead of an error.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,7 +155,8 @@ impl RpcError {
         Self::new("unsupported_operation", message, 400)
     }
     fn host_error(message: &str) -> Self {
-        Self::new("host_error", message, 502)
+        // Spec SS4.1: host-generated `host_error` maps to HTTP 500.
+        Self::new("host_error", message, 500)
     }
 }
 
@@ -210,11 +238,11 @@ fn error_response(request_id: &str, error: &RpcError) -> Vec<(String, String)> {
 pub async fn handle(ctx: &Ctx, channel: &str, payload: &str) -> Vec<(String, String)> {
     match channel_kind(channel) {
         ChannelKind::Rpc => handle_rpc(ctx, payload).await,
-        ChannelKind::Events => handle_events(payload),
+        ChannelKind::Events => handle_events(ctx, payload).await,
         ChannelKind::Files => handle_files(payload),
         ChannelKind::Desktop => handle_desktop(payload),
         ChannelKind::Unknown => {
-            eprintln!("rpc: unknown channel kind={}", truncate_chars(channel, 32));
+            eprintln!("rpc: unknown channel result=ignored");
             match serde_json::from_str::<Value>(payload) {
                 Ok(frame) => match valid_request_id(&frame) {
                     Some(request_id) => {
@@ -259,7 +287,9 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
         .filter(|op| is_operation(op))
         .map(str::to_string)
     else {
-        let error = RpcError::new("protocol_error", "RPC frame has no valid operation", 400);
+        // Spec SS4.1: anything that is not a valid `http.request` operation
+        // is an unsupported operation (400).
+        let error = RpcError::unsupported("operation not supported");
         return error_response(&request_id, &error);
     };
     let rpc_payload = frame.get("payload").cloned().unwrap_or(Value::Null);
@@ -275,7 +305,24 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
     match outcome {
         Ok((result, mut frames)) => {
             eprintln!("rpc: op={operation} result=ok");
-            frames.push(("rpc".to_string(), result_frame(&request_id, result)));
+            let frame = result_frame(&request_id, result);
+            // Spec SS3.2/SS4.1: a logical frame over the 2 MiB JSON limit
+            // is never sent; answer `response_too_large` (413) instead.
+            if frame.len() > MAX_JSON_FRAME_BYTES {
+                let error =
+                    RpcError::new("response_too_large", "response frame exceeds the JSON limit", 413);
+                return error_response(&request_id, &error);
+            }
+            // Same bound for event frames produced alongside the response.
+            frames.retain(|(_, text)| {
+                if text.len() > MAX_JSON_FRAME_BYTES {
+                    eprintln!("rpc: op=event result=dropped_too_large");
+                    false
+                } else {
+                    true
+                }
+            });
+            frames.push(("rpc".to_string(), frame));
             frames
         }
         Err(error) => error_response(&request_id, &error),
@@ -331,7 +378,38 @@ async fn dispatch_http(
             400,
         ));
     };
-    eprintln!("rpc: http {method} {normalized}");
+    // Query params live in the path string (Bun handlers read them from
+    // `url.searchParams`, e.g. conversation-page `before`/`around`/`limit`).
+    let query = query_params(raw_path);
+    eprintln!(
+        "rpc: http {method} {}",
+        truncate_chars(&normalized, 256)
+    );
+    // Protocol floor (spec SS4.4): without the v10 baseline marker
+    // (`capability-baseline-v1`) or the v9 long-capability-lists marker
+    // (`long-capability-lists-v1`) the peer is below protocol 9, which this
+    // host does not serve adapters for.
+    let caps: Vec<&str> = object
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let protocol_ok = caps.iter().any(|cap| {
+        matches!(
+            *cap,
+            "capability-baseline-v1"
+                | "team-capability-baseline"
+                | "long-capability-lists-v1"
+                | "long-capability-lists"
+        )
+    });
+    if !protocol_ok {
+        return Err(RpcError::new(
+            "client_update_required",
+            "client update required",
+            426,
+        ));
+    }
     let segments: Vec<String> = normalized
         .split('/')
         .filter(|seg| !seg.is_empty())
@@ -345,8 +423,8 @@ async fn dispatch_http(
                 200,
                 json!({
                     "appVersion": env!("CARGO_PKG_VERSION"),
-                    "protocol": {"minimum": 1, "maximum": 10},
-                    "capabilities": ["capability-baseline-v1"],
+                    "protocol": {"minimum": 9, "maximum": 10},
+                    "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"],
                     "absent": [],
                 }),
             ),
@@ -357,7 +435,7 @@ async fn dispatch_http(
             Vec::new(),
         )),
         ("GET", ["v1", "agents"]) => {
-            let agents = load_agents(ctx).map(|rows| {
+            let agents = load_agents(ctx).await.map(|rows| {
                 rows.iter().map(|row| row.bot.clone()).collect::<Vec<Value>>()
             })?;
             Ok((http_result(200, Value::Array(agents)), Vec::new()))
@@ -388,11 +466,20 @@ async fn dispatch_http(
             ))
         }
         ("GET", ["v1", "agents", agent_id, "conversation"]) => {
-            let snapshot = load_conversation(ctx, agent_id)?;
+            let snapshot = load_conversation(ctx, agent_id).await?;
             Ok((http_result(200, snapshot), Vec::new()))
+        }
+        ("GET", ["v1", "agents", agent_id, "conversation-page"]) => {
+            let page = load_conversation_page(ctx, agent_id, &query).await?;
+            Ok((http_result(200, page), Vec::new()))
         }
         ("POST", ["v1", "agents", agent_id, "messages"]) => {
             let sent = send_chat(ctx, request_id, agent_id, &body).await?;
+            // Bun `route-agent-conversation` answers 202 with the queued
+            // receipt only: `{messageId, deliveries:[{id, recipientBotId,
+            // status, position}]}` (wire keys, client converts
+            // `recipientBotId`). No reply/text extras — the persisted page
+            // and the events frames carry the answer.
             let result_body = json!({
                 "messageId": sent.message_id,
                 "deliveries": [{
@@ -401,11 +488,70 @@ async fn dispatch_http(
                     "status": "completed",
                     "position": 1,
                 }],
-                "reply": sent.reply,
-                "text": sent.reply,
-                "stopReason": sent.stop_reason,
             });
-            Ok((http_result(200, result_body), sent.event_frames))
+            Ok((http_result(202, result_body), sent.event_frames))
+        }
+        // UI-state routes. The Bun handlers are POST-only reads (empty body);
+        // GET is accepted too so a method variance cannot re-open the polling
+        // loop. Mutations live on the /set, /actions, /seed and /server
+        // subroutes, exactly as in the Bun route modules.
+        ("GET" | "POST", ["v1", "sidebar-folders"]) => {
+            let state = load_ui_state(ctx);
+            Ok((http_result(200, state_layout_snapshot(&state)), Vec::new()))
+        }
+        ("POST", ["v1", "sidebar-folders", "actions"]) => {
+            Ok((http_result(200, route_sidebar_action(ctx, &body)?), Vec::new()))
+        }
+        ("GET" | "POST", ["v1", "hidden-agents"]) => {
+            let state = load_ui_state(ctx);
+            Ok((http_result(200, state_hidden_snapshot(&state)), Vec::new()))
+        }
+        ("POST", ["v1", "hidden-agents", "set"]) => {
+            Ok((http_result(200, route_hidden_set(ctx, &body)?), Vec::new()))
+        }
+        ("GET" | "POST", ["v1", "agent-colors"]) => {
+            let state = load_ui_state(ctx);
+            Ok((http_result(200, state_colors_snapshot(&state)), Vec::new()))
+        }
+        ("POST", ["v1", "agent-colors", "set"]) => {
+            Ok((http_result(200, route_color_set(ctx, &body)?), Vec::new()))
+        }
+        ("GET" | "POST", ["v1", "sidebar-pins"]) => {
+            let state = load_ui_state(ctx);
+            Ok((http_result(200, state_pins_snapshot(&state)), Vec::new()))
+        }
+        ("POST", ["v1", "sidebar-pins", "set"]) | ("POST", ["v1", "sidebar-pins", "seed"]) => {
+            Ok((http_result(200, route_pins_set(ctx, &body)?), Vec::new()))
+        }
+        ("GET" | "POST", ["v1", "agent-notification-levels"]) => {
+            let state = load_ui_state(ctx);
+            Ok((http_result(200, state_levels_snapshot(&state)), Vec::new()))
+        }
+        ("POST", ["v1", "agent-notification-levels", "set"]) => {
+            Ok((http_result(200, route_level_set(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-notification-levels", "server"]) => {
+            Ok((http_result(200, route_level_server(ctx, &body)?), Vec::new()))
+        }
+        ("GET", ["v1", "agents", "conversation-reads"]) => {
+            Ok((http_result(200, load_conversation_reads(ctx).await?), Vec::new()))
+        }
+        ("GET", ["v1", "browser", "tabs"]) => Ok((http_result(200, json!([])), Vec::new())),
+        ("GET", ["v1", "channels"]) => Ok((http_result(200, load_channels(ctx).await?), Vec::new())),
+        ("GET", ["v1", "remote-screen", "capabilities"]) => {
+            Ok((http_result(200, remote_capabilities()), Vec::new()))
+        }
+        ("GET" | "POST", ["v1", "admin", "host", "update", "status"]) => {
+            Ok((http_result(200, host_update_status()), Vec::new()))
+        }
+        ("GET", ["v1", "agents", "models"]) => {
+            Ok((http_result(200, agent_models(ctx).await), Vec::new()))
+        }
+        ("GET" | "POST", ["v1", "agent-speed", "models"]) => {
+            Ok((http_result(200, agent_speed_models(ctx).await), Vec::new()))
+        }
+        ("GET" | "POST", ["v1", "model-steering", "list"]) => {
+            Ok((http_result(200, model_steering(ctx).await), Vec::new()))
         }
         _ => Err(RpcError::unsupported("route not supported by the Rust host yet")),
     }
@@ -416,11 +562,10 @@ fn http_result(status: u64, body: Value) -> Value {
 }
 
 struct SentChat {
+    /// User message id (the turn uuid; Bun receipts carry the user message).
     message_id: String,
     delivery_id: String,
     agent_id: String,
-    reply: String,
-    stop_reason: String,
     event_frames: Vec<(String, String)>,
 }
 
@@ -429,7 +574,7 @@ struct SentChat {
 /// serialised by a process-wide turn lock.
 async fn send_chat(
     ctx: &Ctx,
-    request_id: &str,
+    _request_id: &str,
     agent_id: &str,
     body: &Value,
 ) -> Result<SentChat, RpcError> {
@@ -468,7 +613,7 @@ async fn send_chat(
     // positively-known agent id is enforced.
     let mut resolved_agent = agent_id.to_string();
     let mut thread_id: Option<String> = None;
-    match load_agents(ctx) {
+    match load_agents(ctx).await {
         Ok(rows) => {
             if !agent_id.is_empty() {
                 match rows.iter().find(|row| row.id == agent_id) {
@@ -493,8 +638,41 @@ async fn send_chat(
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| resolved_agent.clone());
 
+    // Ids mirror the Bun projection rows: the turn uuid is both the user
+    // message id and the turn id; the assistant answer is `<turn>:assistant`.
+    let turn_id = new_uuid();
+    let user_message_id = turn_id.clone();
+    let assistant_message_id = format!("{turn_id}:assistant");
+    let delivery_id = new_uuid();
+    let reply_to: Option<String> = body
+        .get("replyToMessageId")
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+        .map(str::to_string);
+    let user_created_at = now_rfc3339_millis();
+
     let cwd = ctx.workdir.to_string_lossy().to_string();
     let _turn = ctx.turn.lock().await;
+
+    // Persist the user message BEFORE the prompt (single BEGIN IMMEDIATE
+    // transaction over the projection tables; see persist_turn_user). Any
+    // failure is logged generically and never blocks the turn.
+    let prep = prepare_persist(ctx, &thread_id).await;
+    if prep.thread_exists {
+        let _ = persist_turn_user(
+            ctx,
+            &thread_id,
+            &turn_id,
+            &user_message_id,
+            &delivery_id,
+            &text,
+            &user_created_at,
+            reply_to.as_deref(),
+            prep.sender_member.as_ref(),
+        )
+        .await;
+    }
+
     let (reply, stop_reason) = match ctx.acp.prompt(&text, &cwd, timeout_s).await {
         Ok(pair) => pair,
         Err(_) => {
@@ -504,44 +682,111 @@ async fn send_chat(
         }
     };
 
-    let message_id = truncate_chars(&format!("rust-{request_id}"), 128);
-    let delivery_id = truncate_chars(&format!("rust-delivery-{request_id}"), 128);
+    // Persist the assistant answer AFTER the turn, in its own transaction,
+    // bumping the thread revision (`projection_threads.last_event_sequence`)
+    // so snapshot/page revisions and the delta revision stay coherent.
+    let assistant_created_at = now_rfc3339_millis();
+    let persisted_seq: Option<u64> = if prep.thread_exists && !reply.is_empty() {
+        persist_turn_assistant(
+            ctx,
+            &thread_id,
+            &turn_id,
+            &assistant_message_id,
+            &user_message_id,
+            &reply,
+            &assistant_created_at,
+            &user_created_at,
+        )
+        .await
+    } else {
+        None
+    };
 
+    // Events frames (wire `botId` keys). The delta `revision` is the
+    // persisted thread sequence when available, else the pre-turn thread
+    // sequence + 2 (user+assistant slots), so it stays ahead of the
+    // snapshot revision the client loaded before sending.
     let mut event_frames = Vec::new();
-    if !reply.is_empty() {
-        let sequence = EVENT_SEQUENCE.fetch_add(1, Ordering::SeqCst);
-        let event = json!({
-            "version": 2,
-            "type": "event",
-            "sequence": sequence,
-            "payload": {
-                "type": "conversation-delta",
-                "botId": resolved_agent_string(&resolved_agent),
-                "threadId": thread_id,
-                "turnId": message_id,
-                "messageId": message_id,
-                "delta": reply,
-                "createdAt": now_rfc3339(),
-                "revision": sequence,
-            },
-        });
-        if let Ok(text_frame) = serde_json::to_string(&event) {
-            event_frames.push(("events".to_string(), text_frame));
+    let mut push_event = |payload: Value, frames: &mut Vec<(String, String)>| {
+        // Size-check the payload BEFORE allocating a sequence: the client
+        // treats any sequence gap as a fatal stream error, so a dropped
+        // oversized frame must not burn a sequence number.
+        let payload_len = serde_json::to_string(&payload).map(|t| t.len()).unwrap_or(usize::MAX);
+        if payload_len.saturating_add(256) > MAX_JSON_FRAME_BYTES {
+            eprintln!("rpc: op=event result=dropped_too_large");
+            return;
         }
+        if let Some(frame) = event_frame(payload) {
+            frames.push(("events".to_string(), frame));
+        }
+    };
+    if !reply.is_empty() {
+        let revision = persisted_seq.unwrap_or_else(|| prep.base_seq.saturating_add(2));
+        push_event(
+            json!({
+                "type": "conversation-delta",
+                "botId": resolved_agent,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "messageId": assistant_message_id,
+                "delta": reply,
+                "createdAt": assistant_created_at,
+                "revision": revision,
+            }),
+            &mut event_frames,
+        );
+    }
+    let completed_status = if stop_reason == "cancelled" {
+        "interrupted"
+    } else if reply.is_empty() && stop_reason != "end_turn" {
+        "failed"
+    } else {
+        "completed"
+    };
+    push_event(
+        json!({
+            "type": "turn-completed",
+            "botId": resolved_agent,
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "status": completed_status,
+        }),
+        &mut event_frames,
+    );
+    if let Some(seq) = persisted_seq {
+        push_event(
+            json!({
+                "type": "conversation-invalidated",
+                "botId": resolved_agent,
+                "revision": seq,
+            }),
+            &mut event_frames,
+        );
     }
 
     Ok(SentChat {
-        message_id,
+        message_id: user_message_id,
         delivery_id,
         agent_id: resolved_agent,
-        reply,
-        stop_reason,
         event_frames,
     })
 }
 
-fn resolved_agent_string(agent_id: &str) -> String {
-    agent_id.to_string()
+/// Allocate the next contiguous events-channel `sequence` (starts at 1 for
+/// the first frame of this process, matching a fresh peer `lastEventSequence`
+/// of 0; the client errors on any gap, so sequences are never skipped).
+fn next_event_sequence() -> u64 {
+    EVENT_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+}
+
+fn event_frame(payload: Value) -> Option<String> {
+    let frame = json!({
+        "version": 2,
+        "type": "event",
+        "sequence": next_event_sequence(),
+        "payload": payload,
+    });
+    serde_json::to_string(&frame).ok()
 }
 
 struct AgentRow {
@@ -565,20 +810,97 @@ fn db_path(user_data: &Path) -> PathBuf {
     direct
 }
 
-/// Agents from `projection_agents` via the `sqlite3` CLI in read-only mode
-/// (no rusqlite dependency). Synchronous and brief: a handful of rows behind
-/// one local file read. On any failure the caller gets a generic host error.
-/// Run one read-only query through the `sqlite3` CLI (`-json` output).
-fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcError> {
+const SQLITE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const SQLITE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run the `sqlite3` CLI to completion (killing it at `timeout`), returning
+/// stdout. Runs on a blocking thread; callers wrap it via `spawn_blocking`
+/// plus `tokio::time::timeout` so a hung CLI can never wedge the async
+/// runtime. Generic errors only — SQL text and paths are never logged.
+fn run_sqlite_cli_sync(
+    db: &Path,
+    args: &[String],
+    stdin_data: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, ()> {
+    use std::io::{Read, Write};
+    let mut child = std::process::Command::new("sqlite3")
+        .args(args)
+        .arg(db.to_string_lossy().as_ref())
+        .stdin(if stdin_data.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+    // Drain stdout on a side thread: a large `-json` result would
+    // otherwise fill the pipe buffer and deadlock against `try_wait`.
+    let reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        })
+    });
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            // A broken pipe here just means the CLI died; the exit-status
+            // check below reports the failure generically.
+            let _ = stdin.write_all(data.as_bytes());
+        }
+    }
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!("rpc: sqlite3 timeout");
+                    return Err(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return Err(()),
+        }
+    };
+    let stdout = reader.and_then(|handle| handle.join().ok()).unwrap_or_default();
+    Ok(std::process::Output { status, stdout, stderr: Vec::new() })
+}
+
+/// Run one read-only query through the `sqlite3` CLI (`-json` output) on a
+/// blocking thread with a timeout. On any failure the caller gets a
+/// generic host error.
+async fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcError> {
     let db = db_path(&ctx.user_data);
-    let output = std::process::Command::new("sqlite3")
-        .args(["-readonly", "-json", db.to_string_lossy().as_ref(), query])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|_| {
-            eprintln!("rpc: sqlite3 spawn failed");
-            RpcError::host_error("database unavailable")
-        })?;
+    let owned_query = query.to_string();
+    let joined = tokio::time::timeout(
+        SQLITE_READ_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let args = vec!["-readonly".to_string(), "-json".to_string()];
+            run_sqlite_cli_sync(&db, &args, Some(&owned_query), SQLITE_READ_TIMEOUT)
+        }),
+    )
+    .await;
+    let output = match joined {
+        Ok(Ok(Ok(output))) => output,
+        Ok(Ok(Err(()))) => {
+            eprintln!("rpc: sqlite3 query failed");
+            return Err(RpcError::host_error("database unavailable"));
+        }
+        Ok(Err(_)) => {
+            eprintln!("rpc: sqlite3 task failed");
+            return Err(RpcError::host_error("database unavailable"));
+        }
+        Err(_) => {
+            eprintln!("rpc: sqlite3 timeout");
+            return Err(RpcError::host_error("database unavailable"));
+        }
+    };
     if !output.status.success() {
         eprintln!("rpc: sqlite3 query failed");
         return Err(RpcError::host_error("database unavailable"));
@@ -596,10 +918,241 @@ fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcError> {
     }
 }
 
-fn load_agents(ctx: &Ctx) -> Result<Vec<AgentRow>, RpcError> {
+/// SQL string literal with single quotes doubled (the only escape SQLite
+/// string literals need; JSON payloads are already \-escaped by serde).
+fn sql_lit(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+struct PersistPrep {
+    thread_exists: bool,
+    base_seq: u64,
+    sender_member: Option<Value>,
+}
+
+/// Best-effort pre-turn reads for persistence: whether the thread row
+/// exists in `projection_threads` (the FK target), its current revision,
+/// and the `senderMember` object of the latest user message in the thread
+/// (reused verbatim so inserted rows mirror existing ones). Any failure
+/// yields `thread_exists = false` and persistence is skipped.
+async fn prepare_persist(ctx: &Ctx, thread_id: &str) -> PersistPrep {
+    let escaped = sql_lit(thread_id);
+    let query = format!(
+        "SELECT (SELECT last_event_sequence FROM projection_threads WHERE thread_id = {escaped}) AS thread_seq, \
+         (SELECT json_extract(message_json, '$.senderMember') FROM projection_thread_messages \
+          WHERE thread_id = {escaped} AND author = 'user' \
+          AND json_extract(message_json, '$.senderMember') IS NOT NULL \
+          ORDER BY ordinal DESC LIMIT 1) AS sender_json;"
+    );
+    match sqlite_json_rows(ctx, &query).await {
+        Ok(rows) => {
+            let Some(row) = rows.first() else {
+                return PersistPrep { thread_exists: false, base_seq: 0, sender_member: None };
+            };
+            let base_seq = row.get("thread_seq").and_then(Value::as_u64).unwrap_or(0);
+            let thread_exists = row.get("thread_seq").is_some_and(Value::is_number);
+            let sender_member = row
+                .get("sender_json")
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(|value| {
+                    value
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| is_identifier(id))
+                        && value.get("name").and_then(Value::as_str).is_some()
+                });
+            PersistPrep { thread_exists, base_seq, sender_member }
+        }
+        Err(_) => PersistPrep { thread_exists: false, base_seq: 0, sender_member: None },
+    }
+}
+
+/// Run a write script (BEGIN IMMEDIATE ... COMMIT) through the `sqlite3`
+/// CLI on a blocking thread with a timeout. Returns stdout on success.
+async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<String, ()> {
+    let db = db_path(&ctx.user_data);
+    let owned = script.to_string();
+    let joined = tokio::time::timeout(
+        SQLITE_WRITE_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            run_sqlite_cli_sync(&db, &["-bail".to_string()], Some(&owned), SQLITE_WRITE_TIMEOUT)
+        }),
+    )
+    .await;
+    match joined {
+        Ok(Ok(Ok(output))) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        _ => Err(()),
+    }
+}
+
+/// Persist the user message of a turn BEFORE the prompt runs. One
+/// transaction: `ordinal`/`last_event_sequence` are computed by subqueries
+/// inside the same `BEGIN IMMEDIATE`, and the insert only fires when the
+/// FK target thread row exists. Message JSON mirrors existing user rows
+/// (`id, author, source, text, senderMember, attachments, replyToMessageId,
+/// delivery, createdAt, status, reactions, reaction, turnId`; item_type
+/// NULL, status completed, delivery completed). Best-effort: failures are
+/// logged generically and reported as `false`, never blocking chat.
+#[allow(clippy::too_many_arguments)]
+async fn persist_turn_user(
+    ctx: &Ctx,
+    thread_id: &str,
+    turn_id: &str,
+    message_id: &str,
+    delivery_id: &str,
+    text: &str,
+    created_at: &str,
+    reply_to: Option<&str>,
+    sender_member: Option<&Value>,
+) -> bool {
+    let mut message = json!({
+        "id": message_id,
+        "author": "user",
+        "source": "user",
+        "text": text,
+        "attachments": [],
+        "replyToMessageId": reply_to,
+        "delivery": {"id": delivery_id, "status": "completed", "position": Value::Null},
+        "createdAt": created_at,
+        "status": "completed",
+        "reactions": [],
+        "reaction": Value::Null,
+        "turnId": turn_id,
+    });
+    if let Some(sender) = sender_member {
+        // Insert after `text` to mirror the stored key order of user rows.
+        if let Some(map) = message.as_object_mut() {
+            let mut rebuilt = serde_json::Map::new();
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let value = map.remove(&key).unwrap_or(Value::Null);
+                rebuilt.insert(key.clone(), value);
+                if key == "text" {
+                    rebuilt.insert("senderMember".to_string(), sender.clone());
+                }
+            }
+            *map = rebuilt;
+        }
+    }
+    let message_json = match serde_json::to_string(&message) {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    let tid = sql_lit(thread_id);
+    let next_seq = "(SELECT COALESCE(MAX(s), 0) + 1 FROM (SELECT MAX(last_event_sequence) AS s FROM projection_threads UNION ALL SELECT MAX(last_event_sequence) FROM projection_thread_messages))";
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_thread_messages \
+           (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, last_event_sequence, group_start, group_first, group_id, turn_rank) \
+         SELECT {tid}, {mid}, {turn}, 'user', 'completed', NULL, {created}, \
+           (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid}), \
+           {body}, {seq}, {created}, \
+           (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid}), \
+           {group}, 0 \
+         WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid});\n\
+         COMMIT;\n",
+        tid = tid,
+        mid = sql_lit(message_id),
+        turn = sql_lit(turn_id),
+        created = sql_lit(created_at),
+        body = sql_lit(&message_json),
+        seq = next_seq,
+        group = sql_lit(&format!("turn:{turn_id}")),
+    );
+    match sqlite_exec(ctx, &script).await {
+        Ok(_) => true,
+        Err(_) => {
+            eprintln!("rpc: persist user message failed");
+            false
+        }
+    }
+}
+
+/// Persist the assistant answer AFTER the prompt completes, in one
+/// transaction, and bump `projection_threads.last_event_sequence` (plus
+/// `updated_at`, clearing `active_turn_id`) to the assistant row's
+/// sequence so page/snapshot revisions move with the delta revision.
+/// Message JSON mirrors existing `final_answer` rows minus the optional
+/// `trace` object (commentary rows omit it too). Returns the assistant
+/// row's `last_event_sequence` (the delta/invalidated revision).
+#[allow(clippy::too_many_arguments)]
+async fn persist_turn_assistant(
+    ctx: &Ctx,
+    thread_id: &str,
+    turn_id: &str,
+    message_id: &str,
+    user_message_id: &str,
+    text: &str,
+    created_at: &str,
+    user_created_at: &str,
+) -> Option<u64> {
+    let message = json!({
+        "id": message_id,
+        "turnId": turn_id,
+        "author": "assistant",
+        "text": text,
+        "createdAt": created_at,
+        "status": "completed",
+        "itemType": "final_answer",
+        "reactions": [],
+        "reaction": Value::Null,
+    });
+    let message_json = serde_json::to_string(&message).ok()?;
+    let tid = sql_lit(thread_id);
+    let next_seq = "(SELECT COALESCE(MAX(s), 0) + 1 FROM (SELECT MAX(last_event_sequence) AS s FROM projection_threads UNION ALL SELECT MAX(last_event_sequence) FROM projection_thread_messages))";
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_thread_messages \
+           (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, last_event_sequence, group_start, group_first, group_id, turn_rank) \
+         SELECT {tid}, {mid}, {turn}, 'assistant', 'completed', 'final_answer', {created}, \
+           (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid}), \
+           {body}, {seq}, \
+           COALESCE((SELECT group_start FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {user_mid}), {user_created}), \
+           COALESCE((SELECT group_first FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {user_mid}), \
+                    (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid})), \
+           {group}, 3 \
+         WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid});\n\
+         UPDATE projection_threads SET \
+           last_event_sequence = COALESCE((SELECT last_event_sequence FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {mid}), last_event_sequence), \
+           updated_at = {created}, active_turn_id = NULL \
+         WHERE thread_id = {tid};\n\
+         COMMIT;\n\
+         SELECT last_event_sequence FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {mid};\n",
+        tid = tid,
+        mid = sql_lit(message_id),
+        user_mid = sql_lit(user_message_id),
+        turn = sql_lit(turn_id),
+        created = sql_lit(created_at),
+        user_created = sql_lit(user_created_at),
+        body = sql_lit(&message_json),
+        seq = next_seq,
+        group = sql_lit(&format!("turn:{turn_id}")),
+    );
+    match sqlite_exec(ctx, &script).await {
+        Ok(stdout) => {
+            let seq = stdout
+                .lines()
+                .rev()
+                .find_map(|line| line.trim().parse::<u64>().ok());
+            if seq.is_none() {
+                eprintln!("rpc: persist assistant message failed");
+            }
+            seq
+        }
+        Err(_) => {
+            eprintln!("rpc: persist assistant message failed");
+            None
+        }
+    }
+}
+
+async fn load_agents(ctx: &Ctx) -> Result<Vec<AgentRow>, RpcError> {
     let query = "SELECT agent_id, thread_id, model, updated_at, agent_json \
                  FROM projection_agents ORDER BY sort_order ASC, agent_id ASC LIMIT 500;";
-    let rows_owned = sqlite_json_rows(ctx, query)?;
+    let rows_owned = sqlite_json_rows(ctx, query).await?;
     let rows = &rows_owned;
 
     let mut agents = Vec::new();
@@ -695,42 +1248,155 @@ fn load_agents(ctx: &Ctx) -> Result<Vec<AgentRow>, RpcError> {
     Ok(agents)
 }
 
-/// `GET /v1/agents/<id>/conversation` (SS4.2): the newest messages of the
-/// agent thread projected to the v1 conversation-message keys
-/// (`id`, `text`, `createdAt`, `author`, `status`, optional `turnId`).
-///
-/// Deliberately lossy MVP projection: thought rows (`:thought:` ids),
-/// system rows and empty-text rows are dropped, at most 100 messages and
-/// ~1.2 M chars are returned so the frame stays under the 2 MiB limit, and
-/// `revision` is just the returned count (the real API derives it from the
-/// event sequence — the integrator must replace this and the fixed
-/// `readState`/`activeTurnId: null` with the real projection semantics).
-fn load_conversation(ctx: &Ctx, agent_id: &str) -> Result<Value, RpcError> {
-    let agents = load_agents(ctx)?;
+/// Order key shared by the conversation/page queries (the Bun
+/// `ORDER_KEY_COLUMNS`): group_start, group_first, group_id, turn_rank,
+/// created_at, ordinal, message_id. Nullable group columns fall back to
+/// the row's own created_at/ordinal so legacy rows still order sanely.
+const PAGE_ORDER_KEY: &str = "COALESCE(group_start, created_at), COALESCE(group_first, ordinal), COALESCE(group_id, ''), COALESCE(turn_rank, 0), created_at, ordinal, message_id";
+/// Same key with DESC per column (a trailing DESC alone would only
+/// apply to `message_id`).
+const PAGE_ORDER_KEY_DESC: &str = "COALESCE(group_start, created_at) DESC, COALESCE(group_first, ordinal) DESC, COALESCE(group_id, '') DESC, COALESCE(turn_rank, 0) DESC, created_at DESC, ordinal DESC, message_id DESC";
+/// Visibility filter shared by `conversation` and `conversation-page`
+/// (the pre-existing MVP projection): user/assistant/agent rows with
+/// non-empty text, thought-step rows excluded.
+const PAGE_VISIBLE_FILTER: &str = "author IN ('user', 'assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> ''";
+const PAGE_COLUMNS: &str =
+    "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json";
+
+fn empty_read_state(through: Value) -> Value {
+    json!({
+        "unreadCount": 0,
+        "firstUnreadMessageId": Value::Null,
+        "throughMessageId": through,
+    })
+}
+
+struct ThreadMeta {
+    revision: u64,
+    active_turn_id: Option<String>,
+}
+
+/// Thread revision/active turn from `projection_threads` — the same
+/// source the Bun API uses (`readConversationRevision` =
+/// `last_event_sequence`, conversation-queries.ts:294-302). Missing
+/// thread row or DB failure degrades to revision 0 / no active turn.
+async fn load_thread_meta(ctx: &Ctx, agent_id: &str, thread_id: &str) -> ThreadMeta {
+    let query = format!(
+        "SELECT last_event_sequence, active_turn_id FROM projection_threads \
+         WHERE thread_id = {} AND agent_id = {} LIMIT 1;",
+        sql_lit(thread_id),
+        sql_lit(agent_id)
+    );
+    match sqlite_json_rows(ctx, &query).await {
+        Ok(rows) => {
+            let Some(row) = rows.first() else {
+                return ThreadMeta { revision: 0, active_turn_id: None };
+            };
+            ThreadMeta {
+                revision: row.get("last_event_sequence").and_then(Value::as_u64).unwrap_or(0),
+                active_turn_id: row
+                    .get("active_turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty() && is_identifier(value))
+                    .map(str::to_string),
+            }
+        }
+        Err(_) => ThreadMeta { revision: 0, active_turn_id: None },
+    }
+}
+
+/// Resolve agent -> thread id. `Ok(None)` = agent has no thread;
+/// unknown agent is a 404 (mirrors `requireListedAgent`).
+async fn resolve_thread(ctx: &Ctx, agent_id: &str) -> Result<Option<String>, RpcError> {
+    let agents = load_agents(ctx).await?;
     let Some(agent) = agents.iter().find(|row| row.id == agent_id) else {
         return Err(RpcError::new("agent_not_found", "agent not found", 404));
     };
-    let Some(thread_id) = agent
-        .thread_id
-        .clone()
-        .filter(|value| !value.is_empty())
-    else {
+    Ok(agent.thread_id.clone().filter(|value| !value.is_empty()))
+}
+
+/// Project one `projection_thread_messages` row to the wire message keys
+/// (`id`, `text`, `createdAt`, `author`, `status`, optional `turnId`) —
+/// the exact projection the pre-existing `conversation` route used, now
+/// shared with `conversation-page`. Returns the message plus its
+/// `replyToMessageId` (for `references` resolution), if any.
+fn project_message_row(row: &Value) -> Option<(Value, Option<String>)> {
+    let message_id = row.get("message_id").and_then(Value::as_str).unwrap_or("");
+    if message_id.is_empty() || message_id.contains(":thought") {
+        return None;
+    }
+    let author = match row.get("author").and_then(Value::as_str) {
+        Some("user") => "user",
+        Some("assistant") => "assistant",
+        Some("agent") => "agent",
+        _ => return None,
+    };
+    let parsed: Value = row
+        .get("message_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    let text = truncate_chars(parsed.get("text").and_then(Value::as_str).unwrap_or(""), 50_000);
+    if text.is_empty() {
+        return None;
+    }
+    let status = match row.get("status").and_then(Value::as_str) {
+        Some("failed") => "failed",
+        Some("interrupted") => "interrupted",
+        Some("streaming") => "streaming",
+        _ => "completed",
+    };
+    let created_raw = row.get("created_at").and_then(Value::as_str).unwrap_or("");
+    let created_at = if created_raw.is_empty() {
+        "1970-01-01T00:00:00Z".to_string()
+    } else {
+        truncate_chars(created_raw, 160)
+    };
+    let mut message = json!({
+        "id": message_id,
+        "text": text,
+        "createdAt": created_at,
+        "author": author,
+        "status": status,
+    });
+    if let Some(turn_id) = row
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+    {
+        message["turnId"] = json!(turn_id);
+    }
+    let reply_to = parsed
+        .get("replyToMessageId")
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+        .map(str::to_string);
+    Some((message, reply_to))
+}
+
+/// `GET /v1/agents/<id>/conversation` (SS4.2): the newest messages of the
+/// agent thread. `revision`/`activeTurnId` now come from
+/// `projection_threads` (Bun semantics) instead of the returned count, so
+/// delta revisions compare coherently against the loaded snapshot.
+async fn load_conversation(ctx: &Ctx, agent_id: &str) -> Result<Value, RpcError> {
+    let Some(thread_id) = resolve_thread(ctx, agent_id).await? else {
         return Ok(json!({
             "botId": agent_id,
             "threadId": Value::Null,
             "activeTurnId": Value::Null,
             "revision": 0,
             "messages": [],
-            "readState": {"unreadCount": 0, "firstUnreadMessageId": Value::Null, "throughMessageId": Value::Null},
+            "readState": empty_read_state(Value::Null),
         }));
     };
-    let escaped = thread_id.replace('\'', "''");
+    let meta = load_thread_meta(ctx, agent_id, &thread_id).await;
     let query = format!(
-        "SELECT message_id, turn_id, author, status, created_at, message_json \
-         FROM projection_thread_messages WHERE thread_id = '{escaped}' \
-         ORDER BY created_at DESC, ordinal DESC LIMIT 500;"
+        "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+         WHERE thread_id = {} AND {PAGE_VISIBLE_FILTER} \
+         ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT 500;",
+        sql_lit(&thread_id)
     );
-    let rows = sqlite_json_rows(ctx, &query)?;
+    let rows = sqlite_json_rows(ctx, &query).await?;
 
     let mut newest_first: Vec<Value> = Vec::new();
     let mut chars: usize = 0;
@@ -738,52 +1404,14 @@ fn load_conversation(ctx: &Ctx, agent_id: &str) -> Result<Value, RpcError> {
         if newest_first.len() >= 100 || chars > 1_200_000 {
             break;
         }
-        let message_id = row.get("message_id").and_then(Value::as_str).unwrap_or("");
-        if message_id.is_empty() || message_id.contains(":thought:") {
+        let Some((message, _)) = project_message_row(row) else {
             continue;
-        }
-        let author = match row.get("author").and_then(Value::as_str) {
-            Some("user") => "user",
-            Some("assistant") => "assistant",
-            Some("agent") => "agent",
-            _ => continue,
         };
-        let parsed: Value = row
-            .get("message_json")
+        chars += message
+            .get("text")
             .and_then(Value::as_str)
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .unwrap_or(Value::Null);
-        let text = truncate_chars(parsed.get("text").and_then(Value::as_str).unwrap_or(""), 50_000);
-        if text.is_empty() {
-            continue;
-        }
-        chars += text.chars().count();
-        let status = match row.get("status").and_then(Value::as_str) {
-            Some("failed") => "failed",
-            Some("interrupted") => "interrupted",
-            Some("streaming") => "streaming",
-            _ => "completed",
-        };
-        let created_raw = row.get("created_at").and_then(Value::as_str).unwrap_or("");
-        let created_at = if created_raw.is_empty() {
-            "1970-01-01T00:00:00Z".to_string()
-        } else {
-            truncate_chars(created_raw, 160)
-        };
-        let mut message = json!({
-            "id": message_id,
-            "text": text,
-            "createdAt": created_at,
-            "author": author,
-            "status": status,
-        });
-        if let Some(turn_id) = row
-            .get("turn_id")
-            .and_then(Value::as_str)
-            .filter(|value| is_identifier(value))
-        {
-            message["turnId"] = json!(turn_id);
-        }
+            .map(|t| t.chars().count())
+            .unwrap_or(0);
         newest_first.push(message);
     }
     newest_first.reverse();
@@ -793,19 +1421,1414 @@ fn load_conversation(ctx: &Ctx, agent_id: &str) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .map(|id| json!(id))
         .unwrap_or(Value::Null);
-    let revision = newest_first.len() as u64;
     Ok(json!({
         "botId": agent_id,
         "threadId": thread_id,
-        "activeTurnId": Value::Null,
-        "revision": revision,
+        "activeTurnId": meta.active_turn_id,
+        "revision": meta.revision,
         "messages": newest_first,
-        "readState": {
-            "unreadCount": 0,
-            "firstUnreadMessageId": Value::Null,
-            "throughMessageId": through_message_id,
-        },
+        "readState": empty_read_state(through_message_id),
     }))
+}
+
+enum PageAnchor {
+    Latest,
+    Before(String),
+    Around(String),
+}
+
+/// Parse `before`/`around`/`limit` query params exactly like the Bun
+/// handler (`pageAnchor`/`pageLimit`, request-helpers.ts:633-650):
+/// both anchors at once is a 400, limit defaults to 50 and must be 1..=100.
+fn parse_page_params(query: &[(String, String)]) -> Result<(PageAnchor, usize), RpcError> {
+    let get = |key: &str| -> Option<String> {
+        query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+    };
+    let before = get("before");
+    let around = get("around");
+    if before.is_some() && around.is_some() {
+        return Err(invalid_request("choose one conversation page anchor"));
+    }
+    let anchor = match (before, around) {
+        (Some(cursor), None) => PageAnchor::Before(cursor),
+        (None, Some(message_id)) => PageAnchor::Around(message_id),
+        _ => PageAnchor::Latest,
+    };
+    let limit = match get("limit") {
+        None => 50,
+        Some(raw) => {
+            let value: usize = raw
+                .parse()
+                .map_err(|_| invalid_request("conversation page limit is invalid"))?;
+            if !(1..=100).contains(&value) {
+                return Err(invalid_request("conversation page limit is invalid"));
+            }
+            value
+        }
+    };
+    Ok((anchor, limit))
+}
+
+/// SQL tuple literal of a row's effective order key, for row-value
+/// comparisons `(keys) < (values)` in anchor queries.
+fn row_key_tuple(row: &Value) -> String {
+    let created = row.get("created_at").and_then(Value::as_str).unwrap_or("");
+    let group_start = row
+        .get("group_start")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(created);
+    let ordinal = row.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
+    let group_first = row.get("group_first").and_then(Value::as_i64).unwrap_or(ordinal);
+    let group_id = row.get("group_id").and_then(Value::as_str).unwrap_or("");
+    let turn_rank = row.get("turn_rank").and_then(Value::as_i64).unwrap_or(0);
+    let message_id = row.get("message_id").and_then(Value::as_str).unwrap_or("");
+    format!(
+        "({}, {}, {}, {}, {}, {}, {})",
+        sql_lit(group_start),
+        group_first,
+        sql_lit(group_id),
+        turn_rank,
+        sql_lit(created),
+        ordinal,
+        sql_lit(message_id)
+    )
+}
+
+async fn fetch_message_row(
+    ctx: &Ctx,
+    thread_id: &str,
+    message_id: &str,
+) -> Result<Option<Value>, RpcError> {
+    let query = format!(
+        "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+         WHERE thread_id = {} AND message_id = {} LIMIT 1;",
+        sql_lit(thread_id),
+        sql_lit(message_id)
+    );
+    let rows = sqlite_json_rows(ctx, &query).await?;
+    Ok(rows.into_iter().next())
+}
+
+fn empty_conversation_page(
+    agent_id: &str,
+    thread_id: Option<&str>,
+    meta: &ThreadMeta,
+) -> Value {
+    json!({
+        "botId": agent_id,
+        "threadId": thread_id,
+        "activeTurnId": meta.active_turn_id,
+        "revision": meta.revision,
+        "messages": [],
+        "references": {},
+        "pageInfo": {"hasOlder": false, "olderCursor": Value::Null},
+        "readState": empty_read_state(Value::Null),
+    })
+}
+
+/// `GET /v1/agents/<id>/conversation-page` (Bun
+/// `route-agent-conversation.ts:56-79`): anchored page over the same
+/// projection as `conversation`, plus `references` (reply targets outside
+/// the page) and `pageInfo {hasOlder, olderCursor}`. The cursor issued
+/// here is the oldest message id of the page; `before=<id>` returns the
+/// `limit` visible messages strictly older than it. Wire keys are the
+/// provider-aware conversation-page set (`botId`, `threadId`,
+/// `activeTurnId`, `revision`, `messages`, `references`, `pageInfo`,
+/// `readState`).
+async fn load_conversation_page(
+    ctx: &Ctx,
+    agent_id: &str,
+    query: &[(String, String)],
+) -> Result<Value, RpcError> {
+    let (anchor, limit) = parse_page_params(query)?;
+    let Some(thread_id) = resolve_thread(ctx, agent_id).await? else {
+        let meta = ThreadMeta { revision: 0, active_turn_id: None };
+        return Ok(empty_conversation_page(agent_id, None, &meta));
+    };
+    let meta = load_thread_meta(ctx, agent_id, &thread_id).await;
+    let tid = sql_lit(&thread_id);
+
+    // Raw rows in chronological order for the requested window.
+    let chrono_rows: Vec<Value> = match anchor {
+        PageAnchor::Latest => {
+            let rows = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                     WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                     ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT {};",
+                    limit + 1
+                ),
+            )
+            .await?;
+            rows.into_iter().take(limit).rev().collect()
+        }
+        PageAnchor::Before(cursor) => {
+            let Some(cursor_row) = fetch_message_row(ctx, &thread_id, &cursor).await? else {
+                return Err(invalid_request("invalid conversation page cursor"));
+            };
+            let key = row_key_tuple(&cursor_row);
+            let rows = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                     WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                     AND ({PAGE_ORDER_KEY}) < ({key}) \
+                     ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT {};",
+                    limit + 1
+                ),
+            )
+            .await?;
+            rows.into_iter().take(limit).rev().collect()
+        }
+        PageAnchor::Around(message_id) => {
+            let Some(anchor_row) = fetch_message_row(ctx, &thread_id, &message_id).await? else {
+                return Ok(empty_conversation_page(agent_id, Some(&thread_id), &meta));
+            };
+            let key = row_key_tuple(&anchor_row);
+            let newer = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                     WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                     AND ({PAGE_ORDER_KEY}) >= ({key}) \
+                     ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT {};",
+                    limit + 1
+                ),
+            )
+            .await?;
+            let older = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                     WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                     AND ({PAGE_ORDER_KEY}) < ({key}) \
+                     ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT {};",
+                    limit + 1
+                ),
+            )
+            .await?;
+            let older_take = older.len().min(limit / 2);
+            let room = limit.saturating_sub(older_take);
+            let mut out: Vec<Value> = older.into_iter().take(older_take).rev().collect();
+            out.extend(newer.into_iter().rev().take(room));
+            out
+        }
+    };
+
+    // Project (same keys as `conversation`), keeping the raw row of the
+    // oldest projected message for the hasOlder probe below.
+    let mut projected: Vec<(Value, Value, Option<String>)> = Vec::new();
+    for row in &chrono_rows {
+        if let Some((message, reply_to)) = project_message_row(row) {
+            projected.push((row.clone(), message, reply_to));
+        }
+    }
+    // Frame-size guard mirroring the conversation route: drop the oldest
+    // messages while the page text exceeds ~1.2 M chars.
+    let mut total_chars: usize = projected
+        .iter()
+        .map(|(_, m, _)| {
+            m.get("text")
+                .and_then(Value::as_str)
+                .map(|t| t.chars().count())
+                .unwrap_or(0)
+        })
+        .sum();
+    while projected.len() > 1 && total_chars > 1_200_000 {
+        let (_, dropped, _) = projected.remove(0);
+        total_chars = total_chars.saturating_sub(
+            dropped
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|t| t.chars().count())
+                .unwrap_or(0),
+        );
+    }
+
+    let messages: Vec<Value> = projected.iter().map(|(_, m, _)| m.clone()).collect();
+    let page_ids: Vec<String> = messages
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    // references: reply targets that are not themselves on the page.
+    let mut references = serde_json::Map::new();
+    let mut wanted: Vec<String> = Vec::new();
+    for (_, _, reply_to) in &projected {
+        if let Some(target) = reply_to {
+            if !page_ids.contains(target) && !wanted.contains(target) {
+                wanted.push(target.clone());
+            }
+        }
+    }
+    if !wanted.is_empty() {
+        let list = wanted.iter().map(|id| sql_lit(id)).collect::<Vec<_>>().join(", ");
+        if let Ok(rows) = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                 WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                 AND message_id IN ({list});"
+            ),
+        )
+        .await
+        {
+            for row in &rows {
+                if let Some((message, _)) = project_message_row(row) {
+                    if let Some(id) = message.get("id").and_then(Value::as_str) {
+                        references.insert(id.to_string(), message);
+                    }
+                }
+            }
+        }
+    }
+
+    // pageInfo: is there any visible message older than the page start?
+    let mut has_older = false;
+    let mut older_cursor: Value = Value::Null;
+    if let Some((oldest_raw, oldest_message, _)) = projected.first() {
+        let key = row_key_tuple(oldest_raw);
+        if let Ok(rows) = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT 1 AS one FROM projection_thread_messages \
+                 WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                 AND ({PAGE_ORDER_KEY}) < ({key}) LIMIT 1;"
+            ),
+        )
+        .await
+        {
+            has_older = !rows.is_empty();
+        }
+        if has_older {
+            older_cursor = oldest_message
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| json!(id))
+                .unwrap_or(Value::Null);
+        }
+    }
+
+    let through: Value = messages
+        .last()
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .map(|id| json!(id))
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "botId": agent_id,
+        "threadId": thread_id,
+        "activeTurnId": meta.active_turn_id,
+        "revision": meta.revision,
+        "messages": messages,
+        "references": Value::Object(references),
+        "pageInfo": {"hasOlder": has_older, "olderCursor": older_cursor},
+        "readState": empty_read_state(through),
+    }))
+}
+
+
+// ---------------------------------------------------------------------------
+// UI-state routes (sidebar folders, hidden agents, colours, pins and
+// notification levels). The Bun host keeps these in separate userData JSON
+// stores (`openbot-sidebar-layout-v1.json`, `openbot-agent-notification-
+// levels-v1.json`, `openbot-sidebar-pins-v1.json` — application-services.ts
+// :606-628, wired at :1479/:1669/:1675) and colours/hidden flags on the
+// agent record. Writing SQLite projection rows from here could corrupt the
+// Bun-owned projections, so this host mirrors the same snapshots in one own
+// file (`openbot-rust-ui-state.json` in the Ctx user_data dir, atomic
+// tmp+rename write, mode 600) with lazy load/save. Wire shapes follow the
+// optional-route codecs in `packages/contracts/src/team-protocol/`
+// (sidebar-folders-v1.ts, agent-hidden-v1.ts, agent-colors-v1.ts,
+// sidebar-pins-v1.ts, agent-notification-levels-v1.ts) and the Bun route
+// modules under `src/main/team-api/route-*.ts` (POST reads, /set mutations).
+
+const UI_STATE_FILE: &str = "openbot-rust-ui-state.json";
+/// Cap shared by the hidden/colours/pins/levels codecs (1000 entries).
+const UI_STATE_LIST_CAP: usize = 1000;
+const NOTIFICATION_LEVELS: [&str; 3] = ["all", "needs-me", "nothing"];
+
+fn invalid_request(message: &str) -> RpcError {
+    RpcError::new("invalid_request", message, 400)
+}
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_secs())
+        .unwrap_or(0)
+}
+
+fn ui_state_path(ctx: &Ctx) -> PathBuf {
+    let dir = if ctx.user_data.is_file() {
+        ctx.user_data
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| ctx.user_data.clone())
+    } else {
+        ctx.user_data.clone()
+    };
+    dir.join(UI_STATE_FILE)
+}
+
+fn default_ui_state() -> Value {
+    json!({
+        "version": 1,
+        "hiddenAgents": [],
+        "agentColors": [],
+        "notificationLevels": {"server": null, "agents": []},
+        "sidebarPins": {"items": [], "folderItems": [], "updatedAt": null},
+        "sidebarLayout": {
+            "revision": 0,
+            "sections": [],
+            "order": ["people", "unassigned"],
+            "agentAssignments": {},
+            "agentOrder": [],
+        },
+    })
+}
+
+/// Lazy load: missing/corrupt file yields defaults (never an error, so a
+/// damaged mirror cannot wedge the polling routes). Unknown keys are kept.
+fn load_ui_state(ctx: &Ctx) -> Value {
+    let path = ui_state_path(ctx);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => return default_ui_state(),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) if value.is_object() => {
+            let mut state = default_ui_state();
+            if let (Some(dst), Some(src)) = (state.as_object_mut(), value.as_object()) {
+                for (key, val) in src {
+                    dst.insert(key.clone(), val.clone());
+                }
+            }
+            state
+        }
+        _ => {
+            eprintln!("rpc: ui state unreadable; using defaults");
+            default_ui_state()
+        }
+    }
+}
+
+/// Atomic save: write a 0600 temp file in the same directory, fsync, rename.
+fn save_ui_state(ctx: &Ctx, state: &Value) -> Result<(), RpcError> {
+    let path = ui_state_path(ctx);
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string(state)
+        .map_err(|_| RpcError::host_error("ui state unavailable"))?;
+    let _ = std::fs::remove_file(&tmp);
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        eprintln!("rpc: ui state save failed");
+        return Err(RpcError::host_error("ui state unavailable"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|_| {
+        eprintln!("rpc: ui state save failed");
+        RpcError::host_error("ui state unavailable")
+    })
+}
+
+/// Codec identifier: non-empty, <= 128 chars, no whitespace/control chars.
+fn valid_state_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= 128
+        && value.chars().all(|c| !c.is_control() && !c.is_whitespace())
+}
+
+fn body_id(body: &Value, key: &str) -> Option<String> {
+    let value = body.get(key)?.as_str()?;
+    if valid_state_id(value) {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+/// Nullable identifier field: missing or null -> `Some(None)`.
+fn body_nullable_id(body: &Value, key: &str) -> Option<Option<String>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(value)) if valid_state_id(value) => Some(Some(value.clone())),
+        _ => None,
+    }
+}
+
+/// `#rrggbb` lowercase hex (agent-colors-v1.ts COLOR_PATTERN).
+fn valid_color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value[1..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+fn valid_level(value: &str) -> bool {
+    NOTIFICATION_LEVELS.contains(&value)
+}
+
+fn state_array_mut<'a>(state: &'a mut Value, key: &str) -> Option<&'a mut Vec<Value>> {
+    let map = state.as_object_mut()?;
+    let entry = map.entry(key.to_string()).or_insert_with(|| Value::Array(Vec::new()));
+    if !entry.is_array() {
+        *entry = Value::Array(Vec::new());
+    }
+    entry.as_array_mut()
+}
+
+fn state_hidden_snapshot(state: &Value) -> Value {
+    let agents = state
+        .get("hiddenAgents")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .take(UI_STATE_LIST_CAP)
+                .filter_map(|entry| {
+                    let agent_id = entry
+                        .get("agentId")
+                        .and_then(Value::as_str)
+                        .filter(|s| valid_state_id(s))?;
+                    let hidden_at = entry
+                        .get("hiddenAt")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.chars().count() <= 64)?;
+                    Some(json!({
+                        "agentId": agent_id,
+                        "hiddenAt": truncate_chars(hidden_at, 64),
+                    }))
+                })
+                .collect::<Vec<Value>>()
+        })
+        .unwrap_or_default();
+    json!({"agents": agents})
+}
+
+fn state_colors_snapshot(state: &Value) -> Value {
+    let agents = state
+        .get("agentColors")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .take(UI_STATE_LIST_CAP)
+                .filter_map(|entry| {
+                    let agent_id = entry
+                        .get("agentId")
+                        .and_then(Value::as_str)
+                        .filter(|s| valid_state_id(s))?;
+                    let color = entry
+                        .get("color")
+                        .and_then(Value::as_str)
+                        .filter(|s| valid_color(s))?;
+                    Some(json!({"agentId": agent_id, "color": color}))
+                })
+                .collect::<Vec<Value>>()
+        })
+        .unwrap_or_default();
+    json!({"agents": agents})
+}
+
+fn state_levels_snapshot(state: &Value) -> Value {
+    let levels = state.get("notificationLevels");
+    let server: Value = match levels.and_then(|l| l.get("server")) {
+        Some(Value::String(s)) if valid_level(s) => json!(s),
+        _ => Value::Null,
+    };
+    let agents = levels
+        .and_then(|l| l.get("agents"))
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .take(UI_STATE_LIST_CAP)
+                .filter_map(|entry| {
+                    let agent_id = entry
+                        .get("agentId")
+                        .and_then(Value::as_str)
+                        .filter(|s| valid_state_id(s))?;
+                    let level = entry
+                        .get("level")
+                        .and_then(Value::as_str)
+                        .filter(|s| valid_level(s))?;
+                    Some(json!({"agentId": agent_id, "level": level}))
+                })
+                .collect::<Vec<Value>>()
+        })
+        .unwrap_or_default();
+    json!({"server": server, "agents": agents})
+}
+
+fn sanitize_pins(list: &[Value]) -> Vec<Value> {
+    list.iter()
+        .take(UI_STATE_LIST_CAP)
+        .filter_map(|entry| {
+            let kind = entry
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|k| *k == "agent" || *k == "channel")?;
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| valid_state_id(s))?;
+            Some(json!({"kind": kind, "id": id}))
+        })
+        .collect()
+}
+
+/// Strict pin-list parse for requests: every entry must be valid.
+fn parse_pins_value(value: &Value) -> Option<Vec<Value>> {
+    let list = value.as_array()?;
+    if list.len() > UI_STATE_LIST_CAP {
+        return None;
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        let kind = entry.get("kind").and_then(Value::as_str)?;
+        if kind != "agent" && kind != "channel" {
+            return None;
+        }
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| valid_state_id(s))?;
+        out.push(json!({"kind": kind, "id": id}));
+    }
+    Some(out)
+}
+
+fn state_pins_snapshot(state: &Value) -> Value {
+    let pins = state.get("sidebarPins");
+    let items = pins
+        .and_then(|p| p.get("items"))
+        .and_then(Value::as_array)
+        .map(|list| sanitize_pins(list))
+        .unwrap_or_default();
+    let folder_items = pins
+        .and_then(|p| p.get("folderItems"))
+        .and_then(Value::as_array)
+        .map(|list| sanitize_pins(list))
+        .unwrap_or_default();
+    let updated_at: Value = match pins.and_then(|p| p.get("updatedAt")) {
+        Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 64 => {
+            json!(truncate_chars(s, 64))
+        }
+        _ => Value::Null,
+    };
+    json!({"items": items, "folderItems": folder_items, "updatedAt": updated_at})
+}
+
+/// Sanitized sidebar layout parts: (sections, order, assignments, agentOrder, revision).
+fn layout_parts(
+    layout: Option<&Value>,
+) -> (Vec<Value>, Vec<String>, serde_json::Map<String, Value>, Vec<String>, u64) {
+    let fallback = Value::Null;
+    let layout = layout.unwrap_or(&fallback);
+    let mut sections = Vec::new();
+    if let Some(list) = layout.get("sections").and_then(Value::as_array) {
+        for section in list.iter().take(100) {
+            let Some(id) = section
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| valid_state_id(s))
+            else {
+                continue;
+            };
+            let Some(name) = section
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 40)
+            else {
+                continue;
+            };
+            if sections.iter().any(|s: &Value| s.get("id").and_then(Value::as_str) == Some(id)) {
+                continue;
+            }
+            let mut cleaned = json!({"id": id, "name": truncate_chars(name, 40)});
+            if let Some(parent) = section
+                .get("parentId")
+                .and_then(Value::as_str)
+                .filter(|s| valid_state_id(s))
+            {
+                cleaned["parentId"] = json!(parent);
+            }
+            sections.push(cleaned);
+        }
+    }
+    let read_ids = |key: &str| -> Vec<String> {
+        layout
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .take(10_000)
+                    .filter_map(|v| {
+                        v.as_str()
+                            .filter(|s| valid_state_id(s))
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut assignments = serde_json::Map::new();
+    if let Some(map) = layout.get("agentAssignments").and_then(Value::as_object) {
+        for (agent_id, section_id) in map.iter().take(10_000) {
+            if valid_state_id(agent_id) {
+                if let Some(sec) = section_id.as_str().filter(|s| valid_state_id(s)) {
+                    assignments.insert(agent_id.clone(), json!(sec));
+                }
+            }
+        }
+    }
+    let revision = layout.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    // The app validator requires a complete section order: the built-in
+    // people/unassigned plus every section id, exactly once.
+    let raw_order = read_ids("order");
+    let mut order: Vec<String> = Vec::new();
+    let mut push_complete = |id: &String, out: &mut Vec<String>| {
+        let known = id == "people"
+            || id == "unassigned"
+            || sections
+                .iter()
+                .any(|s| s.get("id").and_then(Value::as_str) == Some(id.as_str()));
+        if known && !out.contains(id) {
+            out.push(id.clone());
+        }
+    };
+    for id in raw_order.iter() {
+        push_complete(id, &mut order);
+    }
+    for id in ["people".to_string(), "unassigned".to_string()] {
+        push_complete(&id, &mut order);
+    }
+    for section in &sections {
+        if let Some(id) = section.get("id").and_then(Value::as_str).map(str::to_string) {
+            push_complete(&id, &mut order);
+        }
+    }
+    let mut agent_order: Vec<String> = Vec::new();
+    for id in read_ids("agentOrder") {
+        if !agent_order.contains(&id) {
+            agent_order.push(id);
+        }
+    }
+    (sections, order, assignments, agent_order, revision)
+}
+
+fn build_layout_value(
+    revision: u64,
+    sections: &[Value],
+    order: &[String],
+    assignments: &serde_json::Map<String, Value>,
+    agent_order: &[String],
+) -> Value {
+    json!({
+        "revision": revision,
+        "sections": sections,
+        "order": order,
+        "agentAssignments": Value::Object(assignments.clone()),
+        "agentOrder": agent_order,
+    })
+}
+
+fn state_layout_snapshot(state: &Value) -> Value {
+    let (sections, order, assignments, agent_order, revision) =
+        layout_parts(state.get("sidebarLayout"));
+    build_layout_value(revision, &sections, &order, &assignments, &agent_order)
+}
+
+fn route_hidden_set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let Some(agent_id) = body_id(body, "agentId") else {
+        return Err(invalid_request("agentId is required"));
+    };
+    let Some(hidden) = body.get("hidden").and_then(Value::as_bool) else {
+        return Err(invalid_request("hidden is required"));
+    };
+    let mut state = load_ui_state(ctx);
+    {
+        let Some(list) = state_array_mut(&mut state, "hiddenAgents") else {
+            return Err(RpcError::host_error("ui state unavailable"));
+        };
+        if hidden {
+            let known = list
+                .iter()
+                .any(|e| e.get("agentId").and_then(Value::as_str) == Some(agent_id.as_str()));
+            if !known {
+                if list.len() >= UI_STATE_LIST_CAP {
+                    return Err(invalid_request("hidden agents limit reached"));
+                }
+                list.push(json!({"agentId": agent_id, "hiddenAt": now_rfc3339()}));
+            }
+        } else {
+            list.retain(|e| e.get("agentId").and_then(Value::as_str) != Some(agent_id.as_str()));
+        }
+    }
+    save_ui_state(ctx, &state)?;
+    Ok(state_hidden_snapshot(&state))
+}
+
+fn route_color_set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let Some(agent_id) = body_id(body, "agentId") else {
+        return Err(invalid_request("agentId is required"));
+    };
+    let color: Option<String> = match body.get("color") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if valid_color(s) => Some(s.clone()),
+        _ => return Err(invalid_request("color is invalid")),
+    };
+    let mut state = load_ui_state(ctx);
+    {
+        let Some(list) = state_array_mut(&mut state, "agentColors") else {
+            return Err(RpcError::host_error("ui state unavailable"));
+        };
+        list.retain(|e| e.get("agentId").and_then(Value::as_str) != Some(agent_id.as_str()));
+        if let Some(color) = color {
+            if list.len() >= UI_STATE_LIST_CAP {
+                return Err(invalid_request("agent colors limit reached"));
+            }
+            list.push(json!({"agentId": agent_id, "color": color}));
+        }
+    }
+    save_ui_state(ctx, &state)?;
+    Ok(state_colors_snapshot(&state))
+}
+
+fn notification_agents_mut<'a>(state: &'a mut Value) -> Option<&'a mut Vec<Value>> {
+    let map = state.as_object_mut()?;
+    let entry = map
+        .entry("notificationLevels".to_string())
+        .or_insert_with(|| json!({"server": null, "agents": []}));
+    if !entry.is_object() {
+        *entry = json!({"server": null, "agents": []});
+    }
+    let levels = entry.as_object_mut()?;
+    let agents = levels.entry("agents".to_string()).or_insert_with(|| Value::Array(Vec::new()));
+    if !agents.is_array() {
+        *agents = Value::Array(Vec::new());
+    }
+    agents.as_array_mut()
+}
+
+/// Nullable level field: missing/null -> `Some(None)`.
+fn body_nullable_level(body: &Value, key: &str) -> Option<Option<String>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if valid_level(s) => Some(Some(s.clone())),
+        _ => None,
+    }
+}
+
+fn route_level_set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let Some(agent_id) = body_id(body, "agentId") else {
+        return Err(invalid_request("agentId is required"));
+    };
+    let Some(level) = body_nullable_level(body, "level") else {
+        return Err(invalid_request("level is invalid"));
+    };
+    let mut state = load_ui_state(ctx);
+    {
+        let Some(list) = notification_agents_mut(&mut state) else {
+            return Err(RpcError::host_error("ui state unavailable"));
+        };
+        list.retain(|e| e.get("agentId").and_then(Value::as_str) != Some(agent_id.as_str()));
+        if let Some(level) = level {
+            if list.len() >= UI_STATE_LIST_CAP {
+                return Err(invalid_request("notification levels limit reached"));
+            }
+            list.push(json!({"agentId": agent_id, "level": level}));
+        }
+    }
+    save_ui_state(ctx, &state)?;
+    Ok(state_levels_snapshot(&state))
+}
+
+fn route_level_server(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let Some(level) = body_nullable_level(body, "level") else {
+        return Err(invalid_request("level is invalid"));
+    };
+    let mut state = load_ui_state(ctx);
+    {
+        let Some(map) = state.as_object_mut() else {
+            return Err(RpcError::host_error("ui state unavailable"));
+        };
+        let entry = map
+            .entry("notificationLevels".to_string())
+            .or_insert_with(|| json!({"server": null, "agents": []}));
+        if !entry.is_object() {
+            *entry = json!({"server": null, "agents": []});
+        }
+        if let Some(levels) = entry.as_object_mut() {
+            levels.insert(
+                "server".to_string(),
+                match level {
+                    Some(level) => json!(level),
+                    None => Value::Null,
+                },
+            );
+        }
+    }
+    save_ui_state(ctx, &state)?;
+    Ok(state_levels_snapshot(&state))
+}
+
+fn route_pins_set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let Some(items) = body.get("items").and_then(parse_pins_value) else {
+        return Err(invalid_request("items is invalid"));
+    };
+    let folder_items: Option<Vec<Value>> = match body.get("folderItems") {
+        None => None,
+        Some(value) => Some(
+            parse_pins_value(value).ok_or_else(|| invalid_request("folderItems is invalid"))?,
+        ),
+    };
+    let mut state = load_ui_state(ctx);
+    {
+        let Some(map) = state.as_object_mut() else {
+            return Err(RpcError::host_error("ui state unavailable"));
+        };
+        let entry = map
+            .entry("sidebarPins".to_string())
+            .or_insert_with(|| json!({"items": [], "folderItems": [], "updatedAt": null}));
+        if !entry.is_object() {
+            *entry = json!({"items": [], "folderItems": [], "updatedAt": null});
+        }
+        if let Some(pins) = entry.as_object_mut() {
+            pins.insert("items".to_string(), Value::Array(items));
+            if let Some(folder_items) = folder_items {
+                pins.insert("folderItems".to_string(), Value::Array(folder_items));
+            }
+            pins.insert("updatedAt".to_string(), json!(now_rfc3339()));
+        }
+    }
+    save_ui_state(ctx, &state)?;
+    Ok(state_pins_snapshot(&state))
+}
+
+/// Sidebar folder actions (`sidebar-folders/actions`). Minimal semantics:
+/// sections/order/assignments/agentOrder are maintained as plain lists;
+/// `revision` increments once per successful action.
+fn route_sidebar_action(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let Some(kind) = body.get("type").and_then(Value::as_str) else {
+        return Err(invalid_request("type is required"));
+    };
+    let kind = kind.to_string();
+    let mut state = load_ui_state(ctx);
+    let layout_in = state.get("sidebarLayout").cloned().unwrap_or(Value::Null);
+    let (mut sections, mut order, mut assignments, mut agent_order, revision) =
+        layout_parts(Some(&layout_in));
+    let next_revision = revision.saturating_add(1);
+    let folder_name = |b: &Value| -> Option<String> {
+        b.get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 40)
+            .map(|s| truncate_chars(s, 40))
+    };
+    let section_index = |sections: &[Value], id: &str| -> Option<usize> {
+        sections
+            .iter()
+            .position(|s| s.get("id").and_then(Value::as_str) == Some(id))
+    };
+
+    match kind.as_str() {
+        "create" => {
+            let Some(name) = folder_name(body) else {
+                return Err(invalid_request("name is invalid"));
+            };
+            if sections.len() >= 100 {
+                return Err(invalid_request("sidebar sections limit reached"));
+            }
+            let parent = body_nullable_id(body, "parentId")
+                .ok_or_else(|| invalid_request("parentId is invalid"))?;
+            if let Some(parent_id) = &parent {
+                if section_index(&sections, parent_id).is_none() {
+                    return Err(invalid_request("parent section not found"));
+                }
+            }
+            let agent = body_nullable_id(body, "agentId")
+                .ok_or_else(|| invalid_request("agentId is invalid"))?;
+            let base = format!("folder-{}-{}", epoch_secs(), next_revision);
+            let mut id = base.clone();
+            let mut suffix = 2u64;
+            while section_index(&sections, &id).is_some() {
+                id = format!("{base}-{suffix}");
+                suffix = suffix.saturating_add(1);
+            }
+            let mut section = json!({"id": id, "name": name});
+            if let Some(parent_id) = parent {
+                section["parentId"] = json!(parent_id);
+            }
+            sections.push(section);
+            order.push(id.clone());
+            if let Some(agent_id) = agent {
+                assignments.insert(agent_id.clone(), json!(id));
+                if !agent_order.contains(&agent_id) {
+                    agent_order.push(agent_id);
+                }
+            }
+        }
+        "rename" => {
+            let Some(section_id) = body_id(body, "sectionId") else {
+                return Err(invalid_request("sectionId is required"));
+            };
+            let Some(name) = folder_name(body) else {
+                return Err(invalid_request("name is invalid"));
+            };
+            let Some(section) = sections
+                .iter_mut()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(section_id.as_str()))
+            else {
+                return Err(invalid_request("section not found"));
+            };
+            section["name"] = json!(name);
+        }
+        "delete" => {
+            let Some(section_id) = body_id(body, "sectionId") else {
+                return Err(invalid_request("sectionId is required"));
+            };
+            if section_index(&sections, &section_id).is_none() {
+                return Err(invalid_request("section not found"));
+            }
+            sections.retain(|s| s.get("id").and_then(Value::as_str) != Some(section_id.as_str()));
+            for section in sections.iter_mut() {
+                if section.get("parentId").and_then(Value::as_str) == Some(section_id.as_str()) {
+                    if let Some(map) = section.as_object_mut() {
+                        map.remove("parentId");
+                    }
+                }
+            }
+            order.retain(|id| id != &section_id);
+            let stale: Vec<String> = assignments
+                .iter()
+                .filter(|(_, v)| v.as_str() == Some(section_id.as_str()))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in stale {
+                assignments.remove(&key);
+            }
+        }
+        "move" => {
+            let Some(section_id) = body_id(body, "sectionId") else {
+                return Err(invalid_request("sectionId is required"));
+            };
+            let direction = body
+                .get("direction")
+                .and_then(Value::as_str)
+                .filter(|d| *d == "up" || *d == "down")
+                .ok_or_else(|| invalid_request("direction is invalid"))?;
+            let steps = body.get("steps").and_then(Value::as_u64).unwrap_or(1);
+            if !(1..=102).contains(&steps) {
+                return Err(invalid_request("steps is invalid"));
+            }
+            let Some(pos) = order.iter().position(|id| id == &section_id) else {
+                return Err(invalid_request("section not found"));
+            };
+            let last = order.len() - 1;
+            let target = if direction == "up" {
+                pos.saturating_sub(steps as usize)
+            } else {
+                pos.saturating_add(steps as usize).min(last)
+            };
+            let id = order.remove(pos);
+            order.insert(target, id);
+        }
+        "assign" => {
+            let Some(agent_id) = body_id(body, "agentId") else {
+                return Err(invalid_request("agentId is required"));
+            };
+            let section = body_nullable_id(body, "sectionId")
+                .ok_or_else(|| invalid_request("sectionId is invalid"))?;
+            match section {
+                Some(section_id) => {
+                    if section_index(&sections, &section_id).is_none() {
+                        return Err(invalid_request("section not found"));
+                    }
+                    assignments.insert(agent_id.clone(), json!(section_id));
+                }
+                None => {
+                    assignments.remove(&agent_id);
+                }
+            }
+            if !agent_order.contains(&agent_id) {
+                agent_order.push(agent_id);
+            }
+        }
+        "move-agent" => {
+            let Some(agent_id) = body_id(body, "agentId") else {
+                return Err(invalid_request("agentId is required"));
+            };
+            let section = body_nullable_id(body, "sectionId")
+                .ok_or_else(|| invalid_request("sectionId is invalid"))?;
+            let before = body_nullable_id(body, "beforeAgentId")
+                .ok_or_else(|| invalid_request("beforeAgentId is invalid"))?;
+            match section {
+                Some(section_id) => {
+                    if section_index(&sections, &section_id).is_none() {
+                        return Err(invalid_request("section not found"));
+                    }
+                    assignments.insert(agent_id.clone(), json!(section_id));
+                }
+                None => {
+                    assignments.remove(&agent_id);
+                }
+            }
+            if let Some(pos) = agent_order.iter().position(|id| id == &agent_id) {
+                agent_order.remove(pos);
+            }
+            let insert_at = before
+                .as_ref()
+                .and_then(|b| agent_order.iter().position(|id| id == b))
+                .unwrap_or(agent_order.len());
+            agent_order.insert(insert_at, agent_id);
+        }
+        "nest" => {
+            let Some(section_id) = body_id(body, "sectionId") else {
+                return Err(invalid_request("sectionId is required"));
+            };
+            let parent = body_nullable_id(body, "parentId")
+                .ok_or_else(|| invalid_request("parentId is invalid"))?;
+            let before = body_nullable_id(body, "beforeSectionId")
+                .ok_or_else(|| invalid_request("beforeSectionId is invalid"))?;
+            if let Some(parent_id) = &parent {
+                if parent_id == &section_id || section_index(&sections, parent_id).is_none() {
+                    return Err(invalid_request("parent section not found"));
+                }
+            }
+            let Some(section) = sections
+                .iter_mut()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(section_id.as_str()))
+            else {
+                return Err(invalid_request("section not found"));
+            };
+            match parent {
+                Some(parent_id) => {
+                    section["parentId"] = json!(parent_id);
+                }
+                None => {
+                    if let Some(map) = section.as_object_mut() {
+                        map.remove("parentId");
+                    }
+                }
+            }
+            if let Some(before_id) = before {
+                if let Some(pos) = order.iter().position(|id| id == &section_id) {
+                    let id = order.remove(pos);
+                    let at = order
+                        .iter()
+                        .position(|x| x == &before_id)
+                        .unwrap_or(order.len());
+                    order.insert(at, id);
+                }
+            }
+        }
+        _ => return Err(invalid_request("unknown sidebar action")),
+    }
+
+    let layout = build_layout_value(next_revision, &sections, &order, &assignments, &agent_order);
+    if let Some(map) = state.as_object_mut() {
+        map.insert("sidebarLayout".to_string(), layout.clone());
+    }
+    save_ui_state(ctx, &state)?;
+    Ok(layout)
+}
+
+/// `GET /v1/agents/conversation-reads`: map agentId -> read state (v1
+/// `isV1ConversationReadStates` shape). `throughMessageId` comes from
+/// `projection_thread_reads` (latest row per thread wins); unread counts are
+/// not recomputed by this host, so they are reported as 0/null.
+async fn load_conversation_reads(ctx: &Ctx) -> Result<Value, RpcError> {
+    let agents = load_agents(ctx).await?;
+    let rows = sqlite_json_rows(
+        ctx,
+        "SELECT thread_id, through_message_id, updated_at \
+         FROM projection_thread_reads ORDER BY updated_at DESC LIMIT 5000;",
+    )
+    .await?;
+    let mut through_by_thread: Vec<(String, String)> = Vec::new();
+    for row in &rows {
+        let Some(thread_id) = row
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .filter(|s| valid_state_id(s))
+        else {
+            continue;
+        };
+        if through_by_thread.iter().any(|(t, _)| t == thread_id) {
+            continue;
+        }
+        let through = row
+            .get("through_message_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        through_by_thread.push((thread_id.to_string(), truncate_chars(through, 128)));
+    }
+    let mut out = serde_json::Map::new();
+    for agent in &agents {
+        let through: Value = agent
+            .thread_id
+            .as_ref()
+            .and_then(|tid| {
+                through_by_thread
+                    .iter()
+                    .find(|(t, _)| t == tid)
+                    .map(|(_, v)| v.clone())
+            })
+            .filter(|v| !v.is_empty())
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null);
+        out.insert(
+            agent.id.clone(),
+            json!({
+                "unreadCount": 0,
+                "firstUnreadMessageId": Value::Null,
+                "throughMessageId": through,
+            }),
+        );
+    }
+    Ok(Value::Object(out))
+}
+
+/// `GET /v1/channels`: one item per `projection_channels` row, shaped per
+/// channels-v1.ts `channelResponse` list decoder. Unread/task counters and
+/// last-message preview are not projected into SQLite, so they are reported
+/// as 0/null (the Bun host computes them from its channel store).
+async fn load_channels(ctx: &Ctx) -> Result<Value, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        "SELECT channel_id, channel_json FROM projection_channels \
+         ORDER BY channel_id ASC LIMIT 500;",
+    )
+    .await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let Some(parsed) = row
+            .get("channel_json")
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
+            continue;
+        };
+        let id = row
+            .get("channel_id")
+            .and_then(Value::as_str)
+            .filter(|s| valid_state_id(s))
+            .or_else(|| {
+                parsed
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| valid_state_id(s))
+            });
+        let Some(id) = id else {
+            continue;
+        };
+        let members: Vec<Value> = parsed
+            .get("members")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .take(500)
+                    .filter_map(|m| {
+                        m.get("agentId")
+                            .and_then(Value::as_str)
+                            .filter(|s| valid_state_id(s))
+                            .map(|a| json!({"agentId": a}))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let lead_agent_id: Value = match parsed.get("leadAgentId") {
+            Some(Value::String(s)) if valid_state_id(s) => json!(s),
+            _ => Value::Null,
+        };
+        let created_at = parsed
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 80))
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
+        out.push(json!({
+            "id": id,
+            "name": truncate_chars(parsed.get("name").and_then(Value::as_str).unwrap_or(""), 80),
+            "title": truncate_chars(parsed.get("title").and_then(Value::as_str).unwrap_or(""), 120),
+            "instructions": truncate_chars(
+                parsed.get("instructions").and_then(Value::as_str).unwrap_or(""),
+                2_000,
+            ),
+            "members": members,
+            "leadAgentId": lead_agent_id,
+            "archived": parsed.get("archived").and_then(Value::as_bool).unwrap_or(false),
+            "revision": parsed.get("revision").and_then(Value::as_u64).unwrap_or(0),
+            "createdAt": created_at,
+            "unreadCount": 0,
+            "activeTasks": 0,
+            "lastMessage": Value::Null,
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+/// `GET /v1/remote-screen/capabilities` (v1 `isV1RemoteCapabilities`):
+/// valid object with the screen off — not ready, no displays.
+fn remote_capabilities() -> Value {
+    json!({
+        "ready": false,
+        "platform": "linux",
+        "unattended": false,
+        "runtime": "sunshine-moonlight",
+        "protocolVersion": 2,
+        "displays": [],
+        "selectedDisplayId": Value::Null,
+        "activeSessions": 0,
+        "maxSessions": 1,
+    })
+}
+
+/// `POST /v1/admin/host/update/status` (host-update-v1.ts snapshot): this
+/// headless host never self-updates, so the honest answer is up-to-date
+/// with remote updates disabled.
+fn host_update_status() -> Value {
+    json!({
+        "phase": "up-to-date",
+        "currentVersion": env!("CARGO_PKG_VERSION"),
+        "availableVersion": Value::Null,
+        "progress": Value::Null,
+        "errorCode": Value::Null,
+        "remoteUpdates": "disabled",
+        "autoDownload": false,
+        "autoInstall": false,
+        "restart": Value::Null,
+    })
+}
+
+/// ACP model entries as `(id, name)`, tolerating both cached shapes
+/// (`Acp::models`: `{availableModels:[{modelId,name}], currentModelId}` or a
+/// raw list). Empty until the ACP session has reported its model option.
+fn acp_model_entries(ctx: &Ctx) -> Vec<(String, String)> {
+    let models = ctx.acp.models();
+    let list: Vec<Value> = match &models {
+        Value::Array(items) => items.clone(),
+        Value::Object(map) => map
+            .get("availableModels")
+            .and_then(Value::as_array)
+            .or_else(|| map.get("models").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for entry in &list {
+        let Some(raw_id) = entry
+            .get("modelId")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("id").and_then(Value::as_str))
+            .or_else(|| entry.get("model").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = truncate_chars(raw_id, 160);
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 160))
+            .unwrap_or_else(|| id.clone());
+        out.push((id, name));
+        if out.len() >= 1000 {
+            break;
+        }
+    }
+    out
+}
+
+/// Provider label for model lists: the first agent's provider when the DB is
+/// readable, else `opencode` (this host's ACP provider).
+async fn models_provider(ctx: &Ctx) -> String {
+    match load_agents(ctx).await {
+        Ok(rows) => rows
+            .first()
+            .and_then(|row| row.bot.get("provider"))
+            .and_then(Value::as_str)
+            .filter(|s| valid_state_id(s))
+            .map(|s| truncate_chars(s, 64))
+            .unwrap_or_else(|| "opencode".to_string()),
+        Err(_) => "opencode".to_string(),
+    }
+}
+
+/// `GET /v1/agents/models`: array of model options (v1 `isV1AgentModelOption`
+/// keys). The ACP cache carries no descriptions/efforts, so description is
+/// empty and the only advertised effort is the host default `medium`.
+async fn agent_models(ctx: &Ctx) -> Value {
+    let provider = models_provider(ctx).await;
+    Value::Array(
+        acp_model_entries(ctx)
+            .iter()
+            .map(|(id, name)| {
+                json!({
+                    "provider": provider,
+                    "id": id,
+                    "name": name,
+                    "description": "",
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": ["medium"],
+                })
+            })
+            .collect(),
+    )
+}
+
+/// `POST /v1/agent-speed/models`: `{models:[{provider,id,fastServiceTier}]}`.
+/// The ACP cache has no service-tier metadata; every model is listed with
+/// the plain `standard` tier so the picker mirrors the model list.
+async fn agent_speed_models(ctx: &Ctx) -> Value {
+    let provider = models_provider(ctx).await;
+    json!({
+        "models": acp_model_entries(ctx)
+            .iter()
+            .map(|(id, _)| json!({
+                "provider": provider,
+                "id": id,
+                "fastServiceTier": "standard",
+            }))
+            .collect::<Vec<Value>>(),
+    })
+}
+
+/// `POST /v1/model-steering/list`: `{models:[{provider,id}]}` from the same
+/// ACP cache (the Bun host filters to models that can steer turns, which
+/// the ACP cache does not record).
+async fn model_steering(ctx: &Ctx) -> Value {
+    let provider = models_provider(ctx).await;
+    json!({
+        "models": acp_model_entries(ctx)
+            .iter()
+            .map(|(id, _)| json!({"provider": provider, "id": id}))
+            .collect::<Vec<Value>>(),
+    })
 }
 
 fn non_empty<'a>(value: &'a str, fallback: &'a str) -> &'a str {
@@ -816,19 +2839,218 @@ fn non_empty<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     }
 }
 
-/// Inbound events-channel frames: acks and controls. There is no local
-/// events socket in this MVP, so controls are acknowledged by silence
-/// (returning no frames) — `runtime-snapshot-request` in particular needs a
-/// snapshot source this module does not have yet.
-fn handle_events(payload: &str) -> Vec<(String, String)> {
-    match serde_json::from_str::<Value>(payload) {
-        Ok(frame) => {
-            let ty = frame.get("type").and_then(Value::as_str).unwrap_or("");
-            eprintln!("rpc: events type={} result=ignored", truncate_chars(ty, 32));
+/// Inbound events-channel frames: acks and controls. `event-ack` stays
+/// ignored (advisory only). `event-control` with a
+/// `runtime-snapshot-request` control is answered with a full
+/// `runtime-snapshot` event frame built from the DB (agents roster +
+/// latest persisted message per agent), mirroring the Bun
+/// `#sendRuntimeSnapshot` path (team-api-server.ts:2788-2791, 2896-2940).
+/// Wire snapshot keys are the provider-aware set (`bots`, `botId` in
+/// `latestMessages`, ...; provider-aware-codec.ts:1859-1919, 791-821);
+/// the client converts them to current `agents`/`agentId` keys.
+async fn handle_events(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
+    let frame: Value = match serde_json::from_str(payload) {
+        Ok(frame) => frame,
+        Err(_) => {
+            eprintln!("rpc: events invalid_json result=error");
+            return Vec::new();
         }
-        Err(_) => eprintln!("rpc: events invalid_json result=error"),
+    };
+    let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
+    let control_type: &str = if frame_type == "event-control" {
+        frame
+            .get("control")
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    } else if frame_type == "runtime-snapshot-request" {
+        frame_type
+    } else {
+        ""
+    };
+    if control_type != "runtime-snapshot-request" {
+        eprintln!("rpc: events result=ignored");
+        return Vec::new();
     }
-    Vec::new()
+    match build_runtime_snapshot(ctx).await {
+        Some(frame_text) => vec![("events".to_string(), frame_text)],
+        None => {
+            eprintln!("rpc: events snapshot result=error");
+            Vec::new()
+        }
+    }
+}
+
+/// `avatarSeed` must match `^[a-z0-9:-]{1,128}$` on the wire
+/// (provider-aware runtime-bot validator); sanitize anything else.
+fn snapshot_avatar_seed(seed: &str, fallback_id: &str) -> String {
+    let cleaned: String = seed
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == ':' || lower == '-' {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = truncate_chars(cleaned.trim_matches('-'), 128);
+    if cleaned.is_empty() {
+        truncate_chars(
+            &fallback_id
+                .chars()
+                .map(|c| {
+                    let lower = c.to_ascii_lowercase();
+                    if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == ':' || lower == '-' {
+                        lower
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>(),
+            128,
+        )
+    } else {
+        cleaned
+    }
+}
+
+fn snapshot_avatar_hue(value: &Value) -> Value {
+    match value.as_u64() {
+        Some(hue) if [0, 30, 55, 100, 150, 185, 215, 245, 280, 320].contains(&hue) => json!(hue),
+        _ => Value::Null,
+    }
+}
+
+/// Build the `runtime-snapshot` event frame (wire shape) from the DB:
+/// roster entries sanitized to the runtime-bot validator, and
+/// `latestMessages` = latest visible persisted message per agent thread
+/// (text truncated to the 240-char wire limit). The snapshot is trimmed
+/// to the 256 KiB transport budget (AGENT_RUNTIME_SNAPSHOT_BYTES_LIMIT)
+/// before a sequence number is allocated, so the frame sequence stream
+/// never gains a gap from a dropped snapshot.
+async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
+    let agents = load_agents(ctx).await.unwrap_or_default();
+    let mut bots: Vec<Value> = Vec::new();
+    let mut thread_ids: Vec<String> = Vec::new();
+    for agent in &agents {
+        let updated_at: Value = match agent.bot.get("updatedAt") {
+            Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 160 => json!(s),
+            _ => Value::Null,
+        };
+        let avatar_url: Value = match agent.bot.get("avatarUrl") {
+            Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 2_048 => json!(s),
+            _ => Value::Null,
+        };
+        let avatar_hue = agent
+            .bot
+            .get("avatarHue")
+            .map(snapshot_avatar_hue)
+            .unwrap_or(Value::Null);
+        bots.push(json!({
+            "id": truncate_chars(&agent.id, 128),
+            "name": truncate_chars(
+                agent.bot.get("name").and_then(Value::as_str).unwrap_or(&agent.id),
+                80,
+            ),
+            "notifications": agent.bot.get("notifications").and_then(Value::as_bool).unwrap_or(true),
+            "preview": truncate_chars(
+                agent.bot.get("preview").and_then(Value::as_str).unwrap_or(""),
+                240,
+            ),
+            "updatedAt": updated_at,
+            "avatarSeed": snapshot_avatar_seed(
+                agent.bot.get("avatarSeed").and_then(Value::as_str).unwrap_or(""),
+                &agent.id,
+            ),
+            "avatarHue": avatar_hue,
+            "avatarUrl": avatar_url,
+        }));
+        if let Some(thread_id) = &agent.thread_id {
+            if !thread_id.is_empty() {
+                thread_ids.push(thread_id.clone());
+            }
+        }
+    }
+
+    // Latest visible persisted message per agent thread, in one query.
+    let mut latest_messages: Vec<Value> = Vec::new();
+    if !thread_ids.is_empty() {
+        let list = thread_ids
+            .iter()
+            .map(|id| sql_lit(id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "SELECT thread_id, message_id, created_at, \
+             substr(COALESCE(json_extract(message_json, '$.text'), ''), 1, 240) AS text \
+             FROM (SELECT thread_id, message_id, created_at, message_json, ROW_NUMBER() OVER \
+                   (PARTITION BY thread_id ORDER BY ordinal DESC) AS rn \
+                   FROM projection_thread_messages \
+                   WHERE thread_id IN ({list}) AND {PAGE_VISIBLE_FILTER}) \
+             WHERE rn = 1;"
+        );
+        if let Ok(rows) = sqlite_json_rows(ctx, &query).await {
+            let thread_to_agent: Vec<(String, String)> = agents
+                .iter()
+                .filter_map(|a| a.thread_id.as_ref().map(|t| (t.clone(), a.id.clone())))
+                .collect();
+            for row in &rows {
+                let Some(thread_id) = row.get("thread_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some((_, agent_id)) = thread_to_agent.iter().find(|(t, _)| t == thread_id) else {
+                    continue;
+                };
+                let message_id = row.get("message_id").and_then(Value::as_str).unwrap_or("");
+                if message_id.is_empty() || !is_identifier(agent_id) {
+                    continue;
+                }
+                latest_messages.push(json!({
+                    "botId": agent_id,
+                    "id": truncate_chars(message_id, 128),
+                    "text": truncate_chars(row.get("text").and_then(Value::as_str).unwrap_or(""), 240),
+                    "createdAt": truncate_chars(row.get("created_at").and_then(Value::as_str).unwrap_or(""), 160),
+                }));
+            }
+        }
+    }
+
+    let mut snapshot = json!({
+        "bots": bots,
+        "activeTurns": [],
+        "work": [],
+        "latestMessages": latest_messages,
+        "attentionComplete": true,
+        "pendingPrompts": [],
+        "pendingApprovals": [],
+        "pendingBrowserTakeovers": [],
+        "failedTurns": [],
+    });
+    // Trim to the snapshot transport budget before allocating a sequence.
+    const SNAPSHOT_BUDGET: usize = 256 * 1024;
+    loop {
+        let size = serde_json::to_string(&snapshot).map(|t| t.len()).unwrap_or(usize::MAX);
+        if size <= SNAPSHOT_BUDGET {
+            break;
+        }
+        let trimmed = snapshot
+            .get_mut("latestMessages")
+            .and_then(Value::as_array_mut)
+            .and_then(|list| if list.is_empty() { None } else { Some(list.pop()) })
+            .is_some()
+            || snapshot
+                .get_mut("bots")
+                .and_then(Value::as_array_mut)
+                .and_then(|list| if list.is_empty() { None } else { Some(list.pop()) })
+                .is_some();
+        if !trimmed {
+            break;
+        }
+    }
+    let payload = json!({"type": "runtime-snapshot", "snapshot": snapshot});
+    event_frame(payload)
 }
 
 /// Files channel: no transfer support yet. Answer with the protocol
@@ -890,6 +3112,65 @@ fn handle_desktop(payload: &str) -> Vec<(String, String)> {
     Vec::new()
 }
 
+/// Parse the query string of a `http.request` path (`?a=b&c=d`) into
+/// decoded key/value pairs. `+` decodes to space (form encoding), `%XX`
+/// percent-decoding applies to both keys and values.
+fn query_params(raw_path: &str) -> Vec<(String, String)> {
+    let Some(query) = raw_path.split('?').nth(1) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        out.push((
+            percent_decode(&key.replace('+', " ")),
+            percent_decode(&value.replace('+', " ")),
+        ));
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
+static UUID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Random-looking uuid (v4 layout) from clock nanos + pid + a process
+/// counter — uniqueness is what matters here (ids, not secrets). No
+/// `rand` dependency; never panics.
+fn new_uuid() -> String {
+    fn next_rand(mut x: u64) -> u64 {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() ^ d.subsec_nanos() as u64).wrapping_mul(1_000_000_007))
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let seed = nanos
+        ^ ((std::process::id() as u64) << 32)
+        ^ UUID_COUNTER.fetch_add(1, Ordering::SeqCst).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let a = next_rand(seed);
+    let b = next_rand(a ^ 0xA076_1D64_78BD_642F);
+    // Version-4 layout: version nibble in group 3, variant bits in group 4.
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (a >> 32) as u32,
+        ((a >> 16) & 0xFFFF) as u16,
+        ((a & 0x0FFF) | 0x4000) as u16,
+        (((b >> 48) & 0x3FFF) | 0x8000) as u16,
+        b & 0xFFFF_FFFF_FFFF
+    )
+}
+
 fn percent_decode(segment: &str) -> String {
     let bytes = segment.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -944,4 +3225,19 @@ fn now_rfc3339() -> String {
         year += 1;
     }
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Same as [`now_rfc3339`] plus milliseconds — the `created_at` format of
+/// existing `projection_thread_messages` rows (`2026-12-07T04:23:37.984Z`).
+fn now_rfc3339_millis() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let base = now_rfc3339();
+    // `now_rfc3339` ends with `Z` and has no fractional part; splice the
+    // millisecond field in before it.
+    match base.strip_suffix('Z') {
+        Some(stem) => format!("{stem}.{:03}Z", dur.subsec_millis()),
+        None => base,
+    }
 }
