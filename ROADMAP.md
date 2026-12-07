@@ -99,7 +99,9 @@ design + build, not a port.
 Each slice advertises its capabilities only when its routes are in and covered by a
 test (unit + `tests/remote-e2e.sh` where the transport is crossed).
 
-Measured effect: **Threads/tasks/queue 60 % → 74 %**, and the Tasks tab is populated.
+Measured effect with P1 closed: **Threads/tasks/queue ~95 %** (the Tasks tab is populated,
+tasks/threads/replies/with-files/requests/waits all served); the app-side measured numbers
+stay in `docs/rust-vs-bun.md`.
 
 ## P2 — providers and host admin — REFUSED (2026-12-07)
 
@@ -171,19 +173,19 @@ folded in when they are cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
 before the merge — the same rule that produced `27a8db5`.
 
-| Area | Now | After P1 | After P2 |
-|---|---|---|---|
-| Transport | 90 % | 90 % | 90 % |
-| Day-to-day chat | 93 % | 95 % | 95 % |
-| Attachments | 85 % | 90 % | 90 % |
-| Agents | 88 % | 95 % | 98 % |
-| Sidebar & UI state | 100 % | 100 % | 100 % |
-| Search, reactions, pins | 95 % | 95 % | 95 % |
-| Threads / tasks / queue | 60 % | ~95 % | ~95 % |
-| Server config | 45 % | 45 % | ~85 % |
-| Channels, voice, browser, desktop | 5 % | 5 % | 5 % |
-| **Daily use** | **80 %** | **~88 %** | **~95 %** |
-| **Every screen** | **58 %** | **~65 %** | **~75 %** |
+| Area | Now | After P2 |
+|---|---|---|
+| Transport | 90 % | 90 % |
+| Day-to-day chat | 93 % | 95 % |
+| Attachments | 85 % | 90 % |
+| Agents | 88 % | 98 % |
+| Sidebar & UI state | 100 % | 100 % |
+| Search, reactions, pins | 95 % | 95 % |
+| Threads / tasks / queue | ~95 % | ~95 % |
+| Server config | 45 % | ~85 % |
+| Channels, voice, browser, desktop | 5 % | 5 % |
+| **Daily use** | **85 %** | **~95 %** |
+| **Every screen** | **63 %** | **~75 %** |
 
 The last two columns are estimates with a stated basis (routes in the contract, screens
 that gate on them); the "Now" column is measured against the app.
