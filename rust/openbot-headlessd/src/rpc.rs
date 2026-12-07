@@ -732,6 +732,7 @@ async fn dispatch_http(
                         "machine-resources-v1",
                         "host-timezone-v1",
                         "agent-instructions-v1",
+                        "background-processes-v1",
                     ],
                     "absent": [],
                 }),
@@ -1188,6 +1189,34 @@ async fn dispatch_http(
         }
         ("GET", ["v1", "agents", "conversation-reads"]) => {
             Ok((http_result(200, load_conversation_reads(ctx).await?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "background-processes", "list"]) => {
+            let processes = crate::procs::list_processes();
+            Ok((
+                http_result(200, json!({"processes": processes})),
+                Vec::new(),
+            ))
+        }
+        ("POST", ["v1", "admin", "background-processes", "stop"]) => {
+            let id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match crate::procs::stop_process(&id) {
+                Ok(()) => Ok((http_result(200, json!({})), Vec::new())),
+                Err(crate::procs::ProcsError::NotFound) => {
+                    Err(RpcError::new("not_found", "background process not found", 404))
+                }
+                Err(crate::procs::ProcsError::Forbidden) => Err(RpcError::new(
+                    "forbidden",
+                    "process was not started by this host",
+                    403,
+                )),
+                Err(crate::procs::ProcsError::Host(message)) => {
+                    Err(RpcError::host_error(&message))
+                }
+            }
         }
         ("GET", ["v1", "browser", "tabs"]) => Ok((http_result(200, json!([])), Vec::new())),
         ("GET", ["v1", "channels"]) => Ok((http_result(200, load_channels(ctx).await?), Vec::new())),
