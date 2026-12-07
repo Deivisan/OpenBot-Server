@@ -362,7 +362,7 @@ cmd_status_short() {
 }
 
 status_pairs() {
-  local pid phase=offline account= email= server= remote= remote_signal= remote_peers= message= version= started= rss= threads= cpu= host_kb= stale=0
+  local pid phase=offline account= email= server= remote= remote_signal= remote_peers= message= version= started= rss= threads= cpu= host_kb= host_impl= model= stale=0
   if pid=$(bun_pid); then
     phase=running
     local stats rss_kb cpu_pct host_kb
@@ -398,6 +398,8 @@ status_pairs() {
       remote=$(printf '%s\n' "$raw" | awk -F= '$1=="server"{print $2}')
       message=$(printf '%s\n' "$raw" | awk -F= '$1=="server_message"{print substr($0, index($0,"=")+1)}')
       version=$(printf '%s\n' "$raw" | awk -F= '$1=="version"{print $2}')
+      host_impl=$(printf '%s\n' "$raw" | awk -F= '$1=="host_impl"{print $2}')
+      model=$(printf '%s\n' "$raw" | awk -F= '$1=="model"{print substr($0, index($0,"=")+1)}')
       # The host is moving from "server is the loopback API" to an explicit remote
       # state; read the new fields when they exist and keep `remote` as the alias the
       # panel already consumes. `loopback` is the honest name for the old value.
@@ -408,6 +410,7 @@ status_pairs() {
       phase=starting
     fi
   fi
+  [ -n "$host_impl" ] || host_impl=$([ -n "${HOST_BIN:-}" ] && echo rust || echo bun)
   printf 'running=%s\n' "$([ -n "${pid:-}" ] && echo 1 || echo 0)"
   printf 'pid=%s\n' "${pid:-}"
   printf 'phase=%s\n' "$phase"
@@ -428,6 +431,8 @@ status_pairs() {
   printf 'threads=%s\n' "${threads:-0}"
   printf 'cpu_pct=%s\n' "${cpu:-0}"
   printf 'manual_stop=%s\n' "$(manual_stopped && echo 1 || echo 0)"
+  printf 'host_impl=%s\n' "$host_impl"
+  printf 'model=%s\n' "$model"
 }
 
 cmd_status() {
