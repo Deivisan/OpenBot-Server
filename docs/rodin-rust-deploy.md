@@ -58,7 +58,7 @@ Banco API, Dev, Comandante Droid, DeiviWork, Downloader, Zelador, Voz + 4 sem
 
 `Android`, `Banco-Api`, `DeiviArch`, `DeiviBot`, `DeiviHome`, `DeiviWork`,
 `DevSan-Zsh`, `LinuxSubsystemOnAndroid`, `NetHunTech`, `OLX-MCP`, `Painel-TI`,
-`Pirate-Scraper`, `Prompts`, `localllm`, `openbot`, `openbot-android-server`
+`Pirate-Scraper`, `Prompts`, `localllm`, `openbot`, `OpenBot-Server`
 (+ `EVONIX-Kernel` em clone raso, 2,3 GB no remoto).
 Autenticação: `gh auth` já existia em `HOME=/var/lib/openbot` (`Deivisan`),
 todos clonados com `--depth 1`.
