@@ -1090,3 +1090,242 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Deletes one agent and every child row of its threads in a single
+/// transaction, following the `delete_thread` pattern for each thread of
+/// the agent: attachments (`owner_kind = 'thread-message'`) first (they
+/// link through `projection_thread_messages`), then pins, reads, messages
+/// and the `projection_agent_threads` registry rows, then the thread rows
+/// and finally the agent row.
+///
+/// `PRAGMA foreign_keys = ON` cannot do this cleanup: the schema this
+/// host writes against (see the `thread_fixture_db` / `agent_fixture_db`
+/// fixtures) declares no `REFERENCES`, so the pragma would be a no-op and
+/// the deletes below must stay explicit and ordered. Tables an older DB
+/// may not have (`projection_attachments`, `projection_agent_threads`)
+/// are skipped when absent; the same guard covers the other child
+/// tables, whose presence varies across fixtures.
+pub(super) async fn delete_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
+    let agent = sql_lit(agent_id);
+    let threads_of_agent =
+        format!("(SELECT thread_id FROM projection_threads WHERE agent_id = {agent})");
+    // ONE probe for every optional table: the old per-call `table_exists`
+    // spawned a process for each name and no longer exists (P0.2).
+    let existing = existing_tables(
+        ctx,
+        &[
+            "projection_attachments",
+            "projection_thread_messages",
+            "projection_pinned_thread_messages",
+            "projection_thread_reads",
+            "projection_agent_threads",
+        ],
+    )
+    .await;
+    let mut deletes = String::new();
+    if has_table(&existing, "projection_attachments")
+        && has_table(&existing, "projection_thread_messages")
+    {
+        deletes.push_str(&format!(
+            "DELETE FROM projection_attachments \
+             WHERE owner_kind = 'thread-message' AND owner_id IN \
+               (SELECT message_id FROM projection_thread_messages \
+                WHERE thread_id IN {threads});\n",
+            threads = threads_of_agent,
+        ));
+    }
+    for table in [
+        "projection_pinned_thread_messages",
+        "projection_thread_reads",
+        "projection_thread_messages",
+    ] {
+        if has_table(&existing, table) {
+            deletes.push_str(&format!(
+                "DELETE FROM {table} WHERE thread_id IN {threads};\n",
+                threads = threads_of_agent,
+            ));
+        }
+    }
+    if has_table(&existing, "projection_agent_threads") {
+        deletes.push_str(&format!(
+            "DELETE FROM projection_agent_threads WHERE thread_id IN {threads};\n",
+            threads = threads_of_agent,
+        ));
+    }
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         {deletes}\
+         DELETE FROM projection_threads WHERE agent_id = {agent};\n\
+         DELETE FROM projection_agents WHERE agent_id = {agent};\n\
+         COMMIT;\n",
+        deletes = deletes,
+        agent = agent,
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: delete agent failed");
+        return Err(RpcError::host_error("cannot delete the agent"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod delete_agent_tests {
+    use super::*;
+    use crate::acp::Acp;
+
+    fn scratch(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn ctx_for(dir: &Path) -> Ctx {
+        Ctx {
+            acp: Arc::new(Acp::new("/nonexistent-acp-agent".to_string())),
+            workdir: dir.to_path_buf(),
+            user_data: dir.to_path_buf(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(crate::files::Store::new(dir)),
+        }
+    }
+
+    async fn rpc_frame(ctx: &Ctx, method: &str, path: &str, body: Value) -> Value {
+        let request = json!({
+            "version": 2,
+            "type": "request",
+            "requestId": format!("agent-delete-{}", new_uuid()),
+            "operation": "http.request",
+            "payload": {
+                "method": method,
+                "path": path,
+                "body": body,
+                "capabilities": ["capability-baseline-v1"],
+            },
+        });
+        let frames = handle_text(ctx, "rpc", &request.to_string()).await;
+        let rpc: Vec<&(String, String)> = frames.iter().filter(|(k, _)| k == "rpc").collect();
+        assert_eq!(rpc.len(), 1, "exactly one rpc frame, got {frames:?}");
+        serde_json::from_str(&rpc[0].1).expect("rpc frame is JSON")
+    }
+
+    fn db_query(dir: &Path, sql: &str) -> String {
+        let output = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(sql)
+            .output()
+            .expect("sqlite3 query");
+        assert!(output.status.success(), "sqlite3 query failed: {sql}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Agents A (`agent-a`/`t-a`) and B (`agent-b`/`t-b`), each with a
+    /// message, a read, a pin, an attachment and a registry row. The
+    /// schema mirrors `thread_fixture_db` plus `projection_attachments`
+    /// (from `tests/remote-e2e.sh`); no `REFERENCES` anywhere, like the
+    /// real projections.
+    fn two_agent_fixture_db(dir: &Path) {
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+                 title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+                 turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, item_type TEXT, \
+                 created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
+                 last_event_sequence INTEGER NOT NULL, group_start TEXT, group_first INTEGER, \
+                 group_id TEXT, turn_rank INTEGER, PRIMARY KEY(thread_id, message_id));\
+                 CREATE TABLE projection_pinned_thread_messages (thread_id TEXT NOT NULL, \
+                 message_id TEXT NOT NULL, pinned_at TEXT NOT NULL, pinned_by_kind TEXT NOT NULL, \
+                 pinned_by_id TEXT, pinned_by_name TEXT, PRIMARY KEY(thread_id, message_id));\
+                 CREATE TABLE projection_thread_reads (thread_id TEXT NOT NULL, member_id TEXT NOT NULL, \
+                 through_message_id TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(thread_id, member_id));\
+                 CREATE TABLE projection_agent_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+                 legacy_task_id TEXT UNIQUE, origin TEXT NOT NULL, title TEXT NOT NULL, \
+                 title_source TEXT NOT NULL, outcome TEXT, error TEXT, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, archived_at TEXT, last_event_sequence INTEGER NOT NULL, \
+                 branch_source_thread_id TEXT, branch_source_message_id TEXT, \
+                 branch_through_message_id TEXT, routine_id TEXT);\
+                 CREATE TABLE projection_attachments (attachment_id TEXT, owner_kind TEXT, \
+                 owner_id TEXT, name TEXT, path TEXT, metadata_json TEXT, created_at TEXT, \
+                 last_event_sequence INTEGER);\
+                 INSERT INTO projection_agents VALUES \
+                 ('agent-a','t-a','opencode/x','2026-01-03T00:00:00.000Z',0,\
+                 '{\"id\":\"agent-a\",\"threadId\":\"t-a\"}',0),\
+                 ('agent-b','t-b','opencode/x','2026-01-03T00:00:00.000Z',1,\
+                 '{\"id\":\"agent-b\",\"threadId\":\"t-b\"}',0);\
+                 INSERT INTO projection_threads VALUES \
+                 ('t-a','agent-a','A',NULL,'2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',1),\
+                 ('t-b','agent-b','B',NULL,'2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',1);\
+                 INSERT INTO projection_thread_messages VALUES \
+                 ('t-a','m-a',NULL,'user','completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+                 '{\"id\":\"m-a\",\"text\":\"de a\"}',1,NULL,NULL,NULL,NULL),\
+                 ('t-b','m-b',NULL,'user','completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+                 '{\"id\":\"m-b\",\"text\":\"de b\"}',1,NULL,NULL,NULL,NULL);\
+                 INSERT INTO projection_pinned_thread_messages VALUES \
+                 ('t-a','m-a','2026-01-02T00:00:00.000Z','person',NULL,NULL),\
+                 ('t-b','m-b','2026-01-02T00:00:00.000Z','person',NULL,NULL);\
+                 INSERT INTO projection_thread_reads VALUES \
+                 ('t-a','local','m-a','2026-01-02T00:00:00.000Z'),\
+                 ('t-b','local','m-b','2026-01-02T00:00:00.000Z');\
+                 INSERT INTO projection_agent_threads VALUES \
+                 ('t-a','agent-a',NULL,'chat','A','user',NULL,NULL,\
+                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',NULL,1,NULL,NULL,NULL,NULL),\
+                 ('t-b','agent-b',NULL,'chat','B','user',NULL,NULL,\
+                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',NULL,1,NULL,NULL,NULL,NULL);\
+                 INSERT INTO projection_attachments VALUES \
+                 ('att-a','thread-message','m-a','a.txt','/tmp/a.txt','{}',\
+                 '2026-01-01T00:00:00.000Z',1),\
+                 ('att-b','thread-message','m-b','b.txt','/tmp/b.txt','{}',\
+                 '2026-01-01T00:00:00.000Z',1);",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "two-agent fixture");
+    }
+
+    #[tokio::test]
+    async fn deleting_an_agent_removes_every_child_row_of_its_threads() {
+        let dir = scratch("agent-delete");
+        two_agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        let deleted = rpc_frame(&ctx, "DELETE", "/v1/agents/agent-a", Value::Null).await;
+        assert_eq!(deleted["result"]["status"], 204, "{deleted}");
+
+        // Nothing of agent A remains: no parent rows and no orphaned
+        // children in any thread table.
+        for sql in [
+            "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-a';",
+            "SELECT COUNT(*) FROM projection_threads WHERE agent_id = 'agent-a';",
+            "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-a';",
+            "SELECT COUNT(*) FROM projection_thread_reads WHERE thread_id = 't-a';",
+            "SELECT COUNT(*) FROM projection_pinned_thread_messages WHERE thread_id = 't-a';",
+            "SELECT COUNT(*) FROM projection_agent_threads WHERE agent_id = 'agent-a';",
+            "SELECT COUNT(*) FROM projection_attachments \
+             WHERE owner_kind = 'thread-message' AND owner_id = 'm-a';",
+        ] {
+            assert_eq!(db_query(&dir, sql), "0", "{sql}");
+        }
+
+        // Agent B is untouched in every table.
+        for sql in [
+            "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-b';",
+            "SELECT COUNT(*) FROM projection_threads WHERE agent_id = 'agent-b';",
+            "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-b';",
+            "SELECT COUNT(*) FROM projection_thread_reads WHERE thread_id = 't-b';",
+            "SELECT COUNT(*) FROM projection_pinned_thread_messages WHERE thread_id = 't-b';",
+            "SELECT COUNT(*) FROM projection_agent_threads WHERE agent_id = 'agent-b';",
+            "SELECT COUNT(*) FROM projection_attachments \
+             WHERE owner_kind = 'thread-message' AND owner_id = 'm-b';",
+        ] {
+            assert_eq!(db_query(&dir, sql), "1", "{sql}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

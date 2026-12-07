@@ -751,17 +751,10 @@ async fn dispatch_http(
             Ok((http_result(200, Value::Array(agents)), Vec::new()))
         }
         ("DELETE", ["v1", "agents", agent_id]) => {
-            let script = format!(
-                "BEGIN IMMEDIATE;\n\
-                 DELETE FROM projection_agents WHERE agent_id = {agent};\n\
-                 DELETE FROM projection_threads WHERE agent_id = {agent};\n\
-                 COMMIT;\n",
-                agent = sql_lit(agent_id),
-            );
-            if sqlite_exec(ctx, &script).await.is_err() {
-                eprintln!("rpc: delete agent failed");
-                return Err(RpcError::host_error("cannot delete the agent"));
-            }
+            // One transaction that also removes every child row of the
+            // agent's threads (see `threads::delete_agent`); the old
+            // two-statement script orphaned those rows.
+            threads::delete_agent(ctx, agent_id).await?;
             notify_agents_changed(ctx).await;
             Ok((http_result(204, json!({})), Vec::new()))
         }
