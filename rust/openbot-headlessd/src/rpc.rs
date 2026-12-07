@@ -699,6 +699,7 @@ async fn dispatch_http(
                         "svg-attachments",
                         "any-file-attachments",
                         "agent-turn-retry-v1",
+                        "agent-pending-runtime-v1",
                     ],
                     "absent": [],
                 }),
@@ -709,6 +710,14 @@ async fn dispatch_http(
             http_result(200, json!({"ok": true, "status": "ok"})),
             Vec::new(),
         )),
+        ("POST", ["v1", "agents"]) => {
+            let created = create_agent(ctx, &body).await?;
+            Ok((http_result(201, created), Vec::new()))
+        }
+        ("PATCH", ["v1", "agents", agent_id]) => {
+            let updated = update_agent(ctx, agent_id, &body).await?;
+            Ok((http_result(200, updated), Vec::new()))
+        }
         ("GET", ["v1", "agents"]) => {
             let agents = load_agents(ctx).await.map(|rows| {
                 rows.iter().map(|row| row.bot.clone()).collect::<Vec<Value>>()
@@ -800,6 +809,39 @@ async fn dispatch_http(
                 }
                 None => Err(RpcError::new("not_found", "no user message to retry", 404)),
             }
+        }
+        // Model picker: the app persists provider/model/reasoningEffort per
+        // agent while the agent keeps running (`agent-pending-runtime-v1`).
+        ("POST", ["v1", "agent-pending-runtime", "update"]) => {
+            let agent_id = body
+                .get("agentId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("agentId is required"))?;
+            let provider = body
+                .get("provider")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty() && p.len() <= 128)
+                .ok_or_else(|| invalid_request("provider is required"))?;
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty() && m.len() <= 160)
+                .ok_or_else(|| invalid_request("model is required"))?;
+            let effort = body
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .filter(|e| !e.is_empty() && e.len() <= 32);
+            let combined = if model.contains('/') {
+                model.to_string()
+            } else {
+                format!("{provider}/{model}")
+            };
+            update_agent_runtime(ctx, agent_id, provider, &combined, effort).await?;
+            // Keep the live ACP session in step with the picker.
+            let cwd = ctx.workdir.to_string_lossy().to_string();
+            let _ = ctx.acp.set_model(&combined, &cwd).await;
+            Ok((http_result(200, json!({})), Vec::new()))
         }
         // Read state: the app marks a conversation read/unread and expects the
         // resulting state back (badges).
@@ -1105,6 +1147,25 @@ async fn send_chat(
 
     let cwd = ctx.workdir.to_string_lossy().to_string();
     let _turn = ctx.turn.lock().await;
+
+    // The agent's own model wins over whatever the shared ACP session had
+    // (each agent keeps its model in projection_agents). Best-effort: a model
+    // switch failure must not block the turn.
+    if let Some(model) = agent_model(ctx, &resolved_agent).await {
+        let current = ctx
+            .acp
+            .models()
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if model != current {
+            match ctx.acp.set_model(&model, &cwd).await {
+                Ok(_) => eprintln!("rpc: agent model applied len={}", model.len()),
+                Err(_) => eprintln!("rpc: agent model switch failed"),
+            }
+        }
+    }
 
     // Persist the user message BEFORE the prompt (single BEGIN IMMEDIATE
     // transaction over the projection tables; see persist_turn_user). Any
@@ -1734,6 +1795,238 @@ async fn persist_turn_assistant(
     }
 }
 
+/// Default model for a new agent: the most recently touched agent's model,
+/// else whatever the ACP session already loaded.
+async fn default_agent_model(ctx: &Ctx) -> String {
+    let rows = sqlite_json_rows(
+        ctx,
+        "SELECT model FROM projection_agents WHERE model <> '' \
+         ORDER BY updated_at DESC LIMIT 1;",
+    )
+    .await
+    .unwrap_or_default();
+    rows.first()
+        .and_then(|row| row.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            ctx.acp
+                .models()
+                .get("currentModelId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "opencode/default".to_string())
+}
+
+/// `POST /v1/agents` — the app's "new agent" flow. Writes the thread row and
+/// the agent row (projection tables only, never the mailbox store) and
+/// returns the same `AgentSummary` shape the list route serves.
+async fn create_agent(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.chars().count() <= 80)
+        .ok_or_else(|| invalid_request("name is required"))?
+        .to_string();
+    let description: String = body
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(2_000)
+        .collect();
+    let id = format!("agent-{}", new_uuid());
+    let thread_id = format!("openbot-thread-{id}");
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty() && model.len() <= 160)
+        .map(str::to_string)
+        .unwrap_or_else(|| "".to_string());
+    let model = if model.is_empty() {
+        default_agent_model(ctx).await
+    } else {
+        model
+    };
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|provider| !provider.is_empty() && provider.len() <= 128)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            model
+                .split('/')
+                .next()
+                .unwrap_or("opencode")
+                .to_string()
+        });
+    let effort = body
+        .get("reasoningEffort")
+        .and_then(Value::as_str)
+        .filter(|effort| !effort.is_empty() && effort.len() <= 32)
+        .unwrap_or("medium")
+        .to_string();
+    let seed = body
+        .get("avatarSeed")
+        .and_then(Value::as_str)
+        .map(|seed| snapshot_avatar_seed(seed, &id))
+        .unwrap_or_else(|| snapshot_avatar_seed("", &id));
+    let hue = body
+        .get("avatarHue")
+        .map(snapshot_avatar_hue)
+        .unwrap_or(Value::Null);
+    let now = now_rfc3339_millis();
+    let workspace = ctx.workdir.join("Agents").join(&id);
+    let _ = std::fs::create_dir_all(&workspace);
+    let agent = json!({
+        "id": id,
+        "name": name,
+        "title": "",
+        "description": description,
+        "notifications": true,
+        "provider": provider,
+        "model": model,
+        "reasoningEffort": effort,
+        "threadId": thread_id,
+        "workspacePath": workspace.to_string_lossy(),
+        "preview": "",
+        "updatedAt": now,
+        "avatarSeed": seed,
+        "avatarHue": hue,
+        "avatarColor": Value::Null,
+        "avatarUrl": Value::Null,
+        "access": "full",
+        "computerUse": true,
+        "backupModels": {"automatic": true, "order": [{"provider": provider, "model": model}]},
+    });
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_threads \n\
+           (thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence) \n\
+         VALUES ({thread}, {agent}, {title}, NULL, {now}, {now}, 0);\n\
+         INSERT INTO projection_agents \n\
+           (agent_id, thread_id, model, updated_at, sort_order, agent_json, last_event_sequence) \n\
+         SELECT {agent}, {thread}, {model}, {now}, \n\
+           COALESCE((SELECT MAX(sort_order) FROM projection_agents), -1) + 1, {json}, 0;\n\
+         COMMIT;\n",
+        thread = sql_lit(&thread_id),
+        agent = sql_lit(&id),
+        title = sql_lit(&name),
+        now = sql_lit(&now),
+        model = sql_lit(&model),
+        json = sql_lit(&agent.to_string()),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: create agent failed");
+        return Err(RpcError::host_error("cannot create the agent"));
+    }
+    Ok(agent)
+}
+
+/// `PATCH /v1/agents/<id>` — profile and runtime edits (name, description,
+/// notifications, model/provider/effort).
+async fn update_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Value, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT agent_json, model FROM projection_agents WHERE agent_id = {} LIMIT 1;",
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    let Some(row) = rows.first() else {
+        return Err(RpcError::new("agent_not_found", "agent not found", 404));
+    };
+    let mut agent: Value = row
+        .get("agent_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| json!({"id": agent_id}));
+    let current_model = row
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut model = current_model.clone();
+    let now = now_rfc3339_millis();
+    if let Some(map) = agent.as_object_mut() {
+        if let Some(name) = body
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.chars().count() <= 80)
+        {
+            map.insert("name".to_string(), json!(name));
+        }
+        if let Some(description) = body.get("description").and_then(Value::as_str) {
+            let description: String = description.chars().take(2_000).collect();
+            map.insert("description".to_string(), json!(description));
+        }
+        if let Some(notifications) = body.get("notifications").and_then(Value::as_bool) {
+            map.insert("notifications".to_string(), json!(notifications));
+        }
+        if let Some(provider) = body
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|provider| !provider.is_empty() && provider.len() <= 128)
+        {
+            map.insert("provider".to_string(), json!(provider));
+        }
+        if let Some(effort) = body
+            .get("reasoningEffort")
+            .and_then(Value::as_str)
+            .filter(|effort| !effort.is_empty() && effort.len() <= 32)
+        {
+            map.insert("reasoningEffort".to_string(), json!(effort));
+        }
+        if let Some(new_model) = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && value.len() <= 160)
+        {
+            model = new_model.to_string();
+            map.insert("model".to_string(), json!(new_model));
+        }
+        map.insert("updatedAt".to_string(), json!(now));
+    }
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         UPDATE projection_agents SET model = {model}, updated_at = {now}, agent_json = {json} \n\
+         WHERE agent_id = {agent};\n\
+         COMMIT;\n",
+        model = sql_lit(&model),
+        now = sql_lit(&now),
+        json = sql_lit(&agent.to_string()),
+        agent = sql_lit(agent_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: update agent failed");
+        return Err(RpcError::host_error("cannot update the agent"));
+    }
+    Ok(agent)
+}
+
+/// `model` field of one agent (`provider/model`), read from the projection.
+async fn agent_model(ctx: &Ctx, agent_id: &str) -> Option<String> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT model FROM projection_agents WHERE agent_id = {} LIMIT 1;",
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .ok()?;
+    rows.first()
+        .and_then(|row| row.get("model"))
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+}
+
 async fn load_agents(ctx: &Ctx) -> Result<Vec<AgentRow>, RpcError> {
     let query = "SELECT agent_id, thread_id, model, updated_at, agent_json \
                  FROM projection_agents ORDER BY sort_order ASC, agent_id ASC LIMIT 500;";
@@ -1847,6 +2140,39 @@ const PAGE_ORDER_KEY_DESC: &str = "COALESCE(group_start, created_at) DESC, COALE
 const PAGE_VISIBLE_FILTER: &str = "author IN ('user', 'assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> ''";
 const PAGE_COLUMNS: &str =
     "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json";
+
+/// Persists the model/provider/effort picked in the app on the agent row.
+async fn update_agent_runtime(
+    ctx: &Ctx,
+    agent_id: &str,
+    provider: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<(), RpcError> {
+    let effort_sql = match effort {
+        Some(effort) => format!(", '$.reasoningEffort', {}", sql_lit(effort)),
+        None => String::new(),
+    };
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         UPDATE projection_agents SET \n\
+           model = {model},\n\
+           agent_json = json_set(agent_json, '$.model', {model}, '$.provider', {provider}{effort}),\n\
+           updated_at = {now}\n\
+         WHERE agent_id = {agent};\n\
+         COMMIT;\n",
+        model = sql_lit(model),
+        provider = sql_lit(provider),
+        effort = effort_sql,
+        now = sql_lit(&now_rfc3339()),
+        agent = sql_lit(agent_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: agent runtime update failed");
+        return Err(RpcError::host_error("cannot update the agent model"));
+    }
+    Ok(())
+}
 
 /// Marks the conversation read up to `through` (latest message when absent)
 /// or clears the read state. Single-user host: any member id in the row works
@@ -4260,6 +4586,179 @@ mod tests {
             .map(|entry| entry.get("agentId").and_then(Value::as_str))
             .collect();
         assert_eq!(ids, vec![Some("a")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn agent_fixture_db(dir: &Path) {
+        let db = dir.join("openbot.db");
+        let status = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(
+                "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+                 title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
+                 last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 INSERT INTO projection_threads VALUES ('t-old','agent-old','Old',NULL,'2026-01-01T00:00:00.000Z',\
+                 '2026-01-01T00:00:00.000Z',0);\
+                 INSERT INTO projection_agents VALUES ('agent-old','t-old','opencode/old-model',\
+                 '2026-01-01T00:00:00.000Z',0,\
+                 '{\"id\":\"agent-old\",\"name\":\"Old\",\"title\":\"\",\"description\":\"\",\"notifications\":true,\"model\":\"opencode/old-model\",\"reasoningEffort\":\"medium\",\"threadId\":\"t-old\",\"workspacePath\":\"/tmp/old\",\"preview\":\"\",\"updatedAt\":null,\"avatarSeed\":\"old\",\"avatarHue\":null,\"avatarUrl\":null}',0);",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "agent fixture");
+    }
+
+    #[tokio::test]
+    async fn create_and_patch_agent_write_the_projections() {
+        let dir = scratch("rpc-create");
+        agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        let created = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "create-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/agents",
+                        "body": {
+                            "name": "Pesquisador",
+                            "description": "Acha coisas",
+                            "avatarSeed": "seed-1",
+                            "avatarHue": 100,
+                        },
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(created["result"]["status"], 201, "{created}");
+        let agent = &created["result"]["body"];
+        let id = agent["id"].as_str().unwrap();
+        assert!(id.starts_with("agent-"), "{id}");
+        assert_eq!(agent["model"], "opencode/old-model");
+        assert_eq!(agent["provider"], "opencode");
+        assert_eq!(agent["avatarHue"], 100);
+        assert_eq!(agent["threadId"].as_str().unwrap(), format!("openbot-thread-{id}"));
+
+        let listed = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("list-1", "GET", "/v1/agents", Value::Null),
+            )
+            .await,
+        );
+        let agents = listed["result"]["body"].as_array().cloned().unwrap_or_default();
+        assert!(agents.iter().any(|a| a["id"] == id));
+
+        let patched = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "patch-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "PATCH",
+                        "path": format!("/v1/agents/{id}"),
+                        "body": {"name": "Pesquisador 2", "model": "opencode/new-model"},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(patched["result"]["status"], 200, "{patched}");
+        assert_eq!(patched["result"]["body"]["name"], "Pesquisador 2");
+        assert_eq!(patched["result"]["body"]["model"], "opencode/new-model");
+
+        let out = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(format!(
+                "SELECT model || '|' || json_extract(agent_json,'$.name') FROM projection_agents WHERE agent_id = '{id}';"
+            ))
+            .output()
+            .expect("sqlite3 read");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "opencode/new-model|Pesquisador 2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn model_picker_updates_the_agent_row() {
+        let dir = scratch("rpc-model");
+        let db = dir.join("openbot.db");
+        let created = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 INSERT INTO projection_agents VALUES ('agent-1','thread-1','old/model',\
+                 '2026-01-01T00:00:00.000Z',0,\
+                 '{\"id\":\"agent-1\",\"model\":\"old/model\",\"provider\":\"old\"}',0);",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(created.success(), "sqlite3 fixture");
+
+        let ctx = ctx_for(&dir);
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "model-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/agent-pending-runtime/update",
+                        "body": {
+                            "agentId": "agent-1",
+                            "provider": "opencode",
+                            "model": "deepseek-v4.1-flash",
+                            "reasoningEffort": "high",
+                        },
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+
+        let out = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(
+                "SELECT model || '|' || json_extract(agent_json,'$.provider') || '|' \
+                 || json_extract(agent_json,'$.reasoningEffort') FROM projection_agents \
+                 WHERE agent_id = 'agent-1';",
+            )
+            .output()
+            .expect("sqlite3 read");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "opencode/deepseek-v4.1-flash|opencode|high"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
