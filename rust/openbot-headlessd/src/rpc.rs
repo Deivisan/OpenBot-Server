@@ -743,6 +743,8 @@ async fn dispatch_http(
                         "agent-threads-v1",
                         "agent-thread-reads-v1",
                         "agent-thread-pages-v1",
+                        "message-delete-v1",
+                        "message-pins-v1",
                         "agent-model-inputs-v1",
                         "model-visibility-v1",
                         "agent-archived-threads-v1",
@@ -1151,6 +1153,126 @@ async fn dispatch_http(
                 .ok_or_else(|| invalid_request("messageId is required"))?;
             delete_message(ctx, message_id).await?;
             Ok((http_result(200, json!({})), Vec::new()))
+        }
+        // Task-scoped delete (message-delete-v1 `task`): the same delete, but
+        // the message must belong to the task's thread, so a stale taskId
+        // cannot remove a message from another conversation.
+        ("POST", ["v1", "messages", "delete-task"]) => {
+            let agent_id = body
+                .get("agentId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("agentId is required"))?;
+            let task_id = body
+                .get("taskId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("taskId is required"))?;
+            let message_id = body
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("messageId is required"))?;
+            let thread_id = threads::resolve_task_thread(ctx, agent_id, task_id, None).await?;
+            let rows = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT 1 AS found FROM projection_thread_messages \
+                     WHERE thread_id = {thread} AND message_id = {message} LIMIT 1;",
+                    thread = sql_lit(&thread_id),
+                    message = sql_lit(message_id)
+                ),
+            )
+            .await?;
+            if rows.is_empty() {
+                return Err(RpcError::new("not_found", "message not found", 404));
+            }
+            delete_message(ctx, message_id).await?;
+            Ok((http_result(200, json!({})), Vec::new()))
+        }
+        // Channel-scoped delete (message-delete-v1 `channel`). This host
+        // serves no channel message store, so the only honest answer is 404:
+        // the channel is unknown here, and returning 200 would claim a delete
+        // that never happened.
+        ("POST", ["v1", "channels", "messages", "delete"]) => {
+            let channel_id = body
+                .get("channelId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("channelId is required"))?;
+            let known = threads::existing_tables(ctx, &["projection_channels"])
+                .await
+                .into_iter()
+                .any(|table| table == "projection_channels");
+            if known {
+                let rows = sqlite_json_rows(
+                    ctx,
+                    &format!(
+                        "SELECT 1 AS found FROM projection_channels WHERE channel_id = {} LIMIT 1;",
+                        sql_lit(channel_id)
+                    ),
+                )
+                .await
+                .unwrap_or_default();
+                if rows.is_empty() {
+                    return Err(RpcError::new("not_found", "channel not found", 404));
+                }
+            }
+            Err(RpcError::new("not_found", "channel message not found", 404))
+        }
+        // Thread window around one message (message-pins-v1 `readThread`):
+        // the conversation slice the app shows when a pinned message is
+        // opened, plus whether older/newer messages exist.
+        ("POST", ["v1", "message-pins", "read-thread"]) => {
+            let agent_id = body
+                .get("agentId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("agentId is required"))?;
+            let message_id = body
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("messageId is required"))?;
+            let limit = body
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 200);
+            let query = vec![
+                ("around".to_string(), message_id.to_string()),
+                ("limit".to_string(), limit.to_string()),
+            ];
+            let page = load_conversation_page(ctx, agent_id, &query).await?;
+            let has_older = page
+                .pointer("/pageInfo/hasOlder")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            // The page IS the conversation snapshot plus a `pageInfo` tail;
+            // the codec wants the snapshot without the paging metadata.
+            let mut conversation = page.clone();
+            if let Some(map) = conversation.as_object_mut() {
+                map.remove("pageInfo");
+            }
+            // Newer messages exist when the newest message of the thread is
+            // not the anchor itself.
+            let has_newer = match resolve_thread(ctx, agent_id).await? {
+                Some(thread_id) => threads::latest_message_id(ctx, &thread_id)
+                    .await
+                    .is_some_and(|latest| latest != message_id),
+                None => false,
+            };
+            Ok((
+                http_result(
+                    200,
+                    json!({
+                        "conversation": conversation,
+                        "hasOlder": has_older,
+                        "hasNewer": has_newer,
+                    }),
+                ),
+                Vec::new(),
+            ))
         }
         // Message search: the app's search screen (no capability gate).
         ("GET", ["v1", "messages", "search"]) => {
@@ -9012,4 +9134,93 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Contract test for the routes that complete `message-delete-v1` and
+    /// `message-pins-v1`: a task-scoped delete refuses a message that is not
+    /// in the task's thread, `read-thread` answers the codec shape, and a
+    /// channel delete never claims success for a store this host does not have.
+    #[tokio::test]
+    async fn task_delete_and_thread_read_shapes() {
+        let dir = scratch("rpc-task-delete");
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+                 title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+                 turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, item_type TEXT, \
+                 created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
+                 last_event_sequence INTEGER NOT NULL, group_start TEXT, group_first INTEGER, \
+                 group_id TEXT, turn_rank INTEGER, PRIMARY KEY(thread_id, message_id));\
+                 INSERT INTO projection_threads VALUES ('openbot-thread-1','agent-1','Chat',NULL,\
+                 '2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z',0);\
+                 INSERT INTO projection_agents VALUES ('agent-1','openbot-thread-1','opencode/x',\
+                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"openbot-thread-1\"}',0);\
+                 INSERT INTO projection_thread_messages VALUES ('openbot-thread-1','m-1',NULL,'user',\
+                 'completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+                 '{\"id\":\"m-1\",\"text\":\"hi\",\"author\":\"user\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"status\":\"completed\"}',\
+                 0,NULL,NULL,NULL,NULL);",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "task fixture");
+        let ctx = ctx_for(&dir);
+
+        // A task id that is not this agent's thread: refuse, touch nothing.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dt-1",
+                    "POST",
+                    "/v1/messages/delete-task",
+                    json!({"agentId": "agent-1", "taskId": "no-such-task", "messageId": "m-1"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["error"]["code"], "not_found", "{frame}");
+
+        // read-thread: codec shape, anchored on the message.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "rt-1",
+                    "POST",
+                    "/v1/message-pins/read-thread",
+                    json!({"agentId": "agent-1", "taskId": "openbot-thread-1", "messageId": "m-1", "limit": 20}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        assert!(frame["result"]["body"]["conversation"].is_object(), "{frame}");
+        assert!(frame["result"]["body"]["hasOlder"].is_boolean(), "{frame}");
+        assert!(frame["result"]["body"]["hasNewer"].is_boolean(), "{frame}");
+
+        // No channel store here: 404, never a hollow 200.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "cd-1",
+                    "POST",
+                    "/v1/channels/messages/delete",
+                    json!({"channelId": "c-1", "messageId": "m-1"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["error"]["code"], "not_found", "{frame}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

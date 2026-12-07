@@ -399,7 +399,7 @@ async fn stored_through(ctx: &Ctx, thread_id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn latest_message_id(ctx: &Ctx, thread_id: &str) -> Option<String> {
+pub(super) async fn latest_message_id(ctx: &Ctx, thread_id: &str) -> Option<String> {
     let rows = sqlite_json_rows(
         ctx,
         &format!(
