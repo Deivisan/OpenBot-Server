@@ -47,7 +47,6 @@ use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit}
 use webrtc::ice_transport::ice_credential_type::RTCIceCredentialType;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::offer_answer_options::RTCOfferOptions;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -174,12 +173,6 @@ struct LoopState {
     bound_kinds: HashSet<String>,
     ever_bound: bool,
     authenticated: bool,
-}
-
-impl LoopState {
-    fn channels_done(&self) -> bool {
-        self.ever_bound && self.bound_kinds.is_empty()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -618,6 +611,26 @@ async fn close_and_forget(
     }
 }
 
+/// Removes a connection from the registry and hands it out, so the caller can
+/// tear it down without holding the map lock: teardown takes the same lock
+/// (`close_and_forget`), and a `MutexGuard` kept across that `await` is a
+/// deadlock (tokio mutexes are not reentrant).
+async fn take_connection(
+    connections: &Arc<Mutex<HashMap<String, Arc<ConnState>>>>,
+    id: &str,
+) -> Option<Arc<ConnState>> {
+    connections.lock().await.remove(id)
+}
+
+/// Clones the connection out of the registry, releasing the map lock before
+/// the caller awaits anything else.
+async fn find_connection(
+    connections: &Arc<Mutex<HashMap<String, Arc<ConnState>>>>,
+    id: &str,
+) -> Option<Arc<ConnState>> {
+    connections.lock().await.get(id).cloned()
+}
+
 // ---------------------------------------------------------------------------
 // Peer connection setup and data channel binding
 // ---------------------------------------------------------------------------
@@ -1045,11 +1058,13 @@ async fn deliver_incoming(
     }
     match decoder.lock().await.push(&msg.data) {
         Ok(Some(Decoded::Text(text))) => route_text(kind, text, dc, state, shared).await,
-        Ok(Some(Decoded::Binary(_))) => {
+        Ok(Some(Decoded::Binary(decoded_len))) => {
             if matches!(kind.as_str(), "rpc" | "events") {
                 auth_fail(&state, &shared, "binary-payload").await;
             } else {
-                eprintln!("[signal] incoming binary payload dropped kind={kind} len={len}");
+                eprintln!(
+                    "[signal] incoming binary payload dropped kind={kind} len={len} decoded={decoded_len}"
+                );
             }
         }
         Ok(None) => {}
@@ -1132,6 +1147,11 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
                     }
                 }
                 let _ = shared.internal_tx.send(InternalEvent::ChannelClosed(kind));
+                // Bun parity: a current channel closing tears down the whole
+                // connection (the peer connection is rebuilt on the next
+                // peer-ready). Closing our own channels during teardown does
+                // not reach here: they are already out of `state.channels`.
+                let _ = shared.internal_tx.send(InternalEvent::ConnectionGone(state.id.clone()));
             })
         }));
     }
@@ -1166,7 +1186,7 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
 }
 
 // ---------------------------------------------------------------------------
-// Offer / answer / ice-restart handling (bridge wire formats)
+// Offer / answer handling (bridge wire formats)
 // ---------------------------------------------------------------------------
 
 async fn handle_offer(state: &Arc<ConnState>, shared: &Shared, sdp: &str) {
@@ -1246,50 +1266,6 @@ async fn handle_answer(state: &Arc<ConnState>, sdp: &str) {
     *state.remote_fp.lock().await = sdp_fingerprint(sdp);
     flush_pending_remote(state).await;
     eprintln!("[signal] remote answer applied len={}", sdp.len());
-}
-
-async fn handle_ice_restart(state: &Arc<ConnState>, shared: &Shared) {
-    // webrtc 0.11 has no public restartIce(); the standard trickle flow is a
-    // fresh offer with ice_restart, answered by the peer via Signal.
-    let offer = match state
-        .pc
-        .create_offer(Some(RTCOfferOptions {
-            ice_restart: true,
-            ..Default::default()
-        }))
-        .await
-    {
-        Ok(offer) => offer,
-        Err(_) => {
-            eprintln!("[signal] ice restart offer create failed");
-            return;
-        }
-    };
-    let offer_sdp = offer.sdp.clone();
-    if state.pc.set_local_description(offer).await.is_err() {
-        eprintln!("[signal] ice restart set local failed");
-        return;
-    }
-    let applied = state
-        .pc
-        .local_description()
-        .await
-        .map(|d| d.sdp)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(offer_sdp);
-    *state.local_fp.lock().await = sdp_fingerprint(&applied);
-    let offer_len = applied.len();
-    send_signal(
-        shared,
-        json!({
-            "type": "offer",
-            "version": 1,
-            "connectionId": state.id,
-            "channel": "team",
-            "sdp": applied,
-        }),
-    );
-    eprintln!("[signal] ice restart offer sent len={offer_len}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1378,7 +1354,7 @@ async fn handle_signal(
                 return false;
             };
             let connection_id = connection_id.to_string();
-            if let Some(existing) = connections.lock().await.get(&connection_id).cloned() {
+            if let Some(existing) = take_connection(connections, &connection_id).await {
                 close_and_forget(&existing, shared, connections, ls).await;
             }
             let session_id = get_str(&value, "sessionId").map(|s| s.to_string());
@@ -1454,7 +1430,7 @@ async fn handle_signal(
                 eprintln!("[signal] answer missing fields len={}", text.len());
                 return false;
             };
-            if let Some(state) = connections.lock().await.get(connection_id).cloned() {
+            if let Some(state) = find_connection(connections, connection_id).await {
                 handle_answer(&state, sdp).await;
             } else {
                 eprintln!("[signal] answer for unknown connection len={}", text.len());
@@ -1482,7 +1458,7 @@ async fn handle_signal(
                     .and_then(|n| u16::try_from(n).ok()),
                 username_fragment: None,
             };
-            if let Some(state) = connections.lock().await.get(connection_id).cloned() {
+            if let Some(state) = find_connection(connections, connection_id).await {
                 if state.remote_set.load(Ordering::SeqCst) {
                     if state.pc.add_ice_candidate(init).await.is_err() {
                         eprintln!("[signal] remote ice candidate rejected len={}", candidate.len());
@@ -1499,13 +1475,17 @@ async fn handle_signal(
             false
         }
         "ice-restart" => {
-            eprintln!("[signal] signal type=ice-restart ignored len={}", text.len());
+            // The phone is always the offerer (spec §2.1/§2.3): after this
+            // message it re-offers with `iceRestart: true` on the same
+            // connectionId, and the normal `offer` branch answers again.
+            // webrtc 0.11 has no restartIce(), so there is nothing to call.
+            eprintln!("[signal] signal type=ice-restart awaiting re-offer len={}", text.len());
             false
         }
         "disconnect" => {
             if let Some(connection_id) = get_str(&value, "connectionId") {
                 let connection_id = connection_id.to_string();
-                if let Some(state) = connections.lock().await.get(&connection_id).cloned() {
+                if let Some(state) = take_connection(connections, &connection_id).await {
                     close_and_forget(&state, shared, connections, ls).await;
                 }
             }
@@ -1770,7 +1750,9 @@ pub async fn run(
                         ls.bound_kinds.remove(&kind);
                     }
                     InternalEvent::ConnectionGone(id) => {
-                        if let Some(state) = connections.lock().await.remove(&id) {
+                        // take_connection releases the map lock before the
+                        // teardown, which takes it again.
+                        if let Some(state) = take_connection(&connections, &id).await {
                             close_and_forget(&state, &shared, &connections, &mut ls).await;
                         }
                     }
@@ -1789,5 +1771,150 @@ pub async fn run(
     match exit_error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure logic: framing, fingerprints, auth transcript)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(message_id: u32, total: usize, offset: usize, typ: u8, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FRAME_HEADER_BYTES + chunk.len());
+        out.extend_from_slice(&FRAME_MAGIC.to_be_bytes());
+        out.extend_from_slice(&message_id.to_be_bytes());
+        out.extend_from_slice(&(total as u32).to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.push(typ);
+        out.extend_from_slice(chunk);
+        out
+    }
+
+    #[test]
+    fn single_chunk_text_frame_decodes() {
+        let mut decoder = FrameDecoder::default();
+        let data = frame(7, 5, 0, FRAME_TYPE_TEXT, b"hello");
+        match decoder.push(&data) {
+            Ok(Some(Decoded::Text(text))) => assert_eq!(text, "hello"),
+            other => panic!("expected text, got {:?}", other.is_ok()),
+        }
+    }
+
+    #[test]
+    fn multi_chunk_text_frame_reassembles_in_order() {
+        let mut decoder = FrameDecoder::default();
+        assert!(matches!(decoder.push(&frame(1, 6, 0, FRAME_TYPE_TEXT, b"abc")), Ok(None)));
+        match decoder.push(&frame(1, 6, 3, FRAME_TYPE_TEXT, b"def")) {
+            Ok(Some(Decoded::Text(text))) => assert_eq!(text, "abcdef"),
+            _ => panic!("expected reassembled text"),
+        }
+        // Assembly is gone after completion: the same id can be reused.
+        assert!(matches!(decoder.push(&frame(1, 2, 0, FRAME_TYPE_TEXT, b"ok")), Ok(Some(Decoded::Text(t))) if t == "ok"));
+    }
+
+    #[test]
+    fn out_of_order_and_duplicate_chunks_fail_closed() {
+        let mut decoder = FrameDecoder::default();
+        assert!(decoder.push(&frame(2, 6, 0, FRAME_TYPE_TEXT, b"abc")).is_ok());
+        // offset 4 != received 3 -> protocol error and assembly dropped
+        assert!(decoder.push(&frame(2, 6, 4, FRAME_TYPE_TEXT, b"xx")).is_err());
+        // the dropped assembly must not accept the remainder later
+        assert!(decoder.push(&frame(2, 6, 3, FRAME_TYPE_TEXT, b"def")).is_err());
+    }
+
+    #[test]
+    fn malformed_frames_are_rejected() {
+        let mut decoder = FrameDecoder::default();
+        assert!(decoder.push(b"short").is_err());
+        let mut bad_magic = frame(0, 1, 0, FRAME_TYPE_TEXT, b"a");
+        bad_magic[0] ^= 0xFF;
+        assert!(decoder.push(&bad_magic).is_err());
+        // unknown payload type
+        assert!(decoder.push(&frame(3, 1, 0, 9, b"a")).is_err());
+        // offset beyond total
+        assert!(decoder.push(&frame(4, 2, 5, FRAME_TYPE_TEXT, b"a")).is_err());
+        // declared total above the 2 MiB cap
+        assert!(decoder
+            .push(&frame(5, MAX_PAYLOAD_BYTES + 1, 0, FRAME_TYPE_TEXT, b"a"))
+            .is_err());
+        // empty chunk for a non-empty message
+        assert!(decoder.push(&frame(6, 4, 0, FRAME_TYPE_TEXT, b"")).is_err());
+    }
+
+    #[test]
+    fn binary_payload_reports_its_size() {
+        let mut decoder = FrameDecoder::default();
+        match decoder.push(&frame(9, 4, 0, FRAME_TYPE_BINARY, b"bin!")) {
+            Ok(Some(Decoded::Binary(len))) => assert_eq!(len, 4),
+            _ => panic!("expected binary"),
+        }
+    }
+
+    #[test]
+    fn sdp_fingerprint_is_normalized_uppercase() {
+        let sdp = "v=0\r\na=fingerprint:sha-256 ab:cd:ef:01\r\na=setup:actpass\r\n";
+        assert_eq!(sdp_fingerprint(sdp).as_deref(), Some("AB:CD:EF:01"));
+        assert_eq!(sdp_fingerprint("v=0\r\n"), None);
+    }
+
+    #[test]
+    fn auth_transcript_matches_the_client_byte_for_byte() {
+        let transcript = auth_transcript(
+            "host-1", "sess-1", "ticket.jwt", "CLIENT-KEY", "nonce-c", "nonce-h", "FP-C", "FP-H",
+        )
+        .expect("transcript");
+        assert_eq!(
+            transcript,
+            r#"["openbot-team-v2-auth","host-1","sess-1","ticket.jwt","CLIENT-KEY","nonce-c","nonce-h","FP-C","FP-H"]"#
+        );
+    }
+
+    #[test]
+    fn client_key_accepts_spki_pem_and_raw_base64url() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+        use ed25519_dalek::pkcs8::EncodePublicKey;
+
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let pem = signing.verifying_key().to_public_key_pem(Default::default()).unwrap();
+        let from_pem = client_verifying_key(&pem).expect("pem");
+        assert_eq!(from_pem, signing.verifying_key());
+
+        let raw = B64URL.encode(signing.verifying_key().to_bytes());
+        let from_raw = client_verifying_key(&raw).expect("raw");
+        assert_eq!(from_raw, signing.verifying_key());
+
+        assert!(client_verifying_key("not-a-key").is_none());
+    }
+
+    #[test]
+    fn base64url_text_bounds_are_enforced() {
+        let thirty_two = random_b64url_32().expect("random");
+        assert!(is_b64url_text(&thirty_two, 32, 64));
+        assert!(!is_b64url_text("short", 8, 64));
+        assert!(!is_b64url_text("has spaces in it", 4, 64));
+        assert!(!is_b64url_text(&"a".repeat(70), 32, 64));
+    }
+
+    #[test]
+    fn ice_servers_are_sanitized_to_stun_turn_only() {
+        let parsed = parse_ice_servers(&json!({
+            "iceServers": [
+                {"urls": ["stun:stun.example:3478"]},
+                {"urls": "turn:turn.example:3478", "username": "u", "credential": "c"},
+                {"urls": ["http://evil.example"]},
+            ]
+        }));
+        assert_eq!(parsed.len(), 3, "parse keeps every URL list");
+        let clean = sanitize_ice_servers(&parsed);
+        assert_eq!(clean.len(), 2, "sanitize drops non-stun/turn URLs");
+        assert!(clean[0].urls[0].starts_with("stun:"));
+        assert!(clean[1].urls[0].starts_with("turn:"));
+
+        // a TURN server without credentials cannot authenticate: dropped
+        let no_creds = parse_ice_servers(&json!({"iceServers": [{"urls": "turn:relay.example:3478"}]}));
+        assert!(sanitize_ice_servers(&no_creds).is_empty());
     }
 }

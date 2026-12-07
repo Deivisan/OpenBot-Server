@@ -17,7 +17,7 @@ use aes_gcm::{Aes256Gcm, KeyInit};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
 use ed25519_dalek::pkcs8::DecodePublicKey;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -322,8 +322,6 @@ async fn run() -> Result<()> {
     let connection_id = Arc::new(tokio::sync::Mutex::new(new_uuid()));
     let (app_tx, mut app_rx) = mpsc::channel::<Incoming>(128);
 
-    let mut local_sdp = String::new();
-
     // signal pump: forward pc<->ws
     let (sig_tx, mut sig_rx) = mpsc::channel::<Value>(256);
     let ws_task = tokio::spawn(async move {
@@ -448,7 +446,7 @@ async fn run() -> Result<()> {
     }));
     let offer = pc.create_offer(None).await.context("create offer")?;
     pc.set_local_description(offer).await.context("set local offer")?;
-    local_sdp = pc
+    let local_sdp = pc
         .local_description()
         .await
         .map(|d| d.sdp)
@@ -651,7 +649,7 @@ async fn run() -> Result<()> {
     // chat round-trip with marker; collect rpc response + events until marker seen
     let marker = "pong42";
     let send_body = json!({"text": format!("Responda apenas com a palavra: {marker}")});
-    let (msg_tx, mut msg_rx) = tokio::sync::oneshot::channel::<String>();
+    let (msg_tx, _msg_rx) = tokio::sync::oneshot::channel::<String>();
     let rpc_dc2 = rpc_dc.clone();
     let frame = json!({
         "version": 2, "type": "request", "requestId": "sim-msg",
