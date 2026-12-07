@@ -18,7 +18,7 @@ controle a mais**, não o produto.
 
 **[Landing (PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [(EN)](https://deivisan.github.io/OpenBot-Server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
 
-**Estado: 80% do uso diário do app é atendido por este host, 58% de todas as telas.**
+**Estado: 85% do uso diário do app é atendido por este host, 63% de todas as telas.**
 O detalhamento está em [Completude](#completude) — atualizado a cada release.
 
 ---
@@ -87,21 +87,23 @@ A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode 
 
 As porcentagens são a fatia da superfície do app que este host responde hoje. "Uso diário"
 pesa o que a pessoa realmente faz (parear, conversar, anexar, buscar, gerenciar agentes);
-"todas as telas" trata cada tela de ajuste/admin como igual.
+"todas as telas" trata cada tela de ajuste/admin como igual. O número duro por trás delas:
+**51 capabilities anunciadas em `GET /v1/compatibility`** (46 antes desta leva), e uma capability
+só é anunciada quando todas as rotas dela existem.
 
 | Área | Pronto |
 |---|---|
 | Transporte — Signal, WebRTC, auth Ed25519, RPC, `events`, `files` | 90% |
-| Chat do dia a dia — histórico/paginação, streaming, parar, retry, lido, fila | 93% |
+| Chat do dia a dia — histórico/paginação, streaming, parar, retry, lido, fila | 95% |
 | Anexos — upload 100 MiB, download em chunks, preview, apagar | 85% |
-| Agentes — criar/editar/apagar, modelo, memórias, rotinas + agendador, pins, threads | 88% |
+| Agentes — criar/editar/apagar, modelo, memórias, rotinas + agendador, pins, threads, pastas, session settings, limites | 94% |
 | Sidebar e estado de UI — pastas, pins, cores, agentes ocultos, níveis de notificação | 100% |
-| Busca, reações, apagar mensagem, mensagens fixadas, "novo chat" | 95% |
-| Threads / tarefas / fila | 60% |
-| Config do servidor — uso, métricas da máquina, fuso, armazenamento | 45% |
+| Busca, reações, apagar mensagem, mensagens fixadas, "novo chat" | 99% |
+| Threads / tarefas / fila — branches, paginação de arquivadas, tarefa iniciar/enviar/parar/fechar, fila→tarefa | 74% |
+| Config do servidor — uso, métricas da máquina, fuso, armazenamento, cache/compactação, processos em background | 62% |
 | Canais, voz, navegador, desktop remoto | 5% |
-| **Geral — uso diário** | **80%** |
-| **Geral — todas as telas do app** | **58%** |
+| **Geral — uso diário** | **85%** |
+| **Geral — todas as telas do app** | **63%** |
 
 O que falta está em [O que ainda não funciona](#o-que-ainda-não-funciona); uma capability só é
 anunciada em `GET /v1/compatibility` quando a rota por trás existe, então o app esconde o que

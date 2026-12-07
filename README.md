@@ -18,7 +18,7 @@ control surface**, not the product.
 
 **[Landing (EN)](https://deivisan.github.io/OpenBot-Server/) · [(PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
 
-**Status: 80% of the app's daily use is served by this host, 58% of every screen.**
+**Status: 85% of the app's daily use is served by this host, 63% of every screen.**
 The breakdown is in [Completion](#completion) — it is updated with every release.
 
 ---
@@ -87,21 +87,23 @@ overlay rule is checked by `scripts/check-host-sync.sh` — it may only add file
 
 Percentages are the share of the app's surface this host answers today. "Daily use" weights
 what a person actually does (pair, chat, attach, search, manage agents); "every screen" counts
-each settings/admin screen as equal.
+each settings/admin screen as equal. The hard number behind them: **51 capabilities are
+advertised in `GET /v1/compatibility`** (46 before this batch), and a capability is only
+listed when every route behind it exists.
 
 | Area | Done |
 |---|---|
 | Transport — Signal, WebRTC, Ed25519 auth, RPC, `events`, `files` | 90% |
-| Day-to-day chat — history/pagination, streaming, stop, retry, read state, queue | 93% |
+| Day-to-day chat — history/pagination, streaming, stop, retry, read state, queue | 95% |
 | Attachments — upload 100 MiB, download chunks, preview, delete | 85% |
-| Agents — create/edit/delete, model, memories, routines + scheduler, pins, threads | 88% |
+| Agents — create/edit/delete, model, memories, routines + scheduler, pins, threads, folders, session settings, limits | 94% |
 | Sidebar & UI state — folders, pins, colours, hidden agents, notification levels | 100% |
-| Search, reactions, message delete, pinned messages, "new chat" | 95% |
-| Threads / tasks / queue | 60% |
-| Server config — usage, machine metrics, timezone, storage | 45% |
+| Search, reactions, message delete, pinned messages, "new chat" | 99% |
+| Threads / tasks / queue — branches, archived paging, task start/send/stop/close, queue→task | 74% |
+| Server config — usage, machine metrics, timezone, storage, cache/compaction, background processes | 62% |
 | Channels, voice, browser, remote desktop | 5% |
-| **Overall — daily use** | **80%** |
-| **Overall — every screen in the app** | **58%** |
+| **Overall — daily use** | **85%** |
+| **Overall — every screen in the app** | **63%** |
 
 What is missing is listed under [What does not work yet](#what-does-not-work-yet); a capability
 is only advertised in `GET /v1/compatibility` when the route behind it exists, so the app hides
@@ -214,10 +216,13 @@ with the routes and the effort behind each item, is in [ROADMAP.md](ROADMAP.md).
   capability is not advertised, so the app hides the screen.
 - **Browser control** — the host exposes an empty tab list and does not advertise
   `browser-control`.
-- **Tasks/threads surface** — rename/delete/read state/paging exist; task creation, branches
-  and thread replies do not.
-- **Admin screens** — providers/MCP management, host restart/update/appearance, turn limits,
-  voice model, notification rules, background processes, channels/connectors, storage quotas.
+- **Tasks/threads surface** — rename/delete/read state/paging, branches and task
+  start/send/stop/close/reopen exist; thread replies, task editing and task history paging do
+  not.
+- **Admin screens** — provider and MCP management, host restart/update/appearance, turn
+  limits, voice model, notification rules and channels/connectors do not exist yet (agent
+  folders, session settings, per-agent limits, backup models, cache/compaction and background
+  processes do).
 - **Voice (live) and side questions** — not implemented.
 - **Protocol 4–8 adapters** — peers below protocol 9 get `client_update_required` (426) by
   design; there is no down-conversion.

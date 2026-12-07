@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — Rust host: the app's daily surface closes
+
+Five capabilities now answer end to end, validated offline by `scripts/verify-headless.sh`
+(unit tests, fake-agent ACP and the remote e2e):
+
+- **Message delete and pinned messages** (`message-delete-v1`, `message-pins-v1`) are
+  advertised again: `messages/delete-task` refuses a message outside the task's thread,
+  `message-pins/read-thread` returns the window the codec asks for, and
+  `channels/messages/delete` answers 404 instead of a hollow 200 (this host has no channel
+  message store).
+- **Agent session settings** (`agent-session-settings-v1`) read the ACP `configOptions`
+  snapshot and drive `set`/`reset` through the agent, hiding the model, effort, mode and
+  security knobs.
+- **Agent folders** (`agent-folders-v1`): read/add/remove/exclude/include/browse over the
+  settings store, with the host's own data protected in both containment directions.
+- **Queue to task** (`agent-queue-task-v1`): a queued delivery becomes a task and leaves the
+  queue, so it cannot run twice.
+
+Robustness in the same batch:
+
+- A dead queue worker no longer builds a runtime inside `Drop`: it records the epoch it owned
+  and the next claim applies the cleanup, so a dead worker cannot clear its replacement's slot.
+- An open `queue/edit` session blocks the worker from marking that entry running, so
+  `edit_save` cannot answer 404 for an edit the user already made.
+- A queued-turn deadline no longer drops a live agent prompt: the turn is cancelled and
+  awaited (the child is killed if it refuses to unwind), so the next turn cannot interleave.
+
 ## Repository rename — OpenBot-Server (2026-12-07)
 
 - GitHub repository renamed from `openbot-android-server` to **`OpenBot-Server`**; the
