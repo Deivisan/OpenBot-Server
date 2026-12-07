@@ -5,12 +5,16 @@
 //!   * the agent is spawned over ACP and stays the TypeScript process it is
 //!   * `status` answers without the chroot, without the agent and without a DB
 //!
-//! What is deliberately not here yet: WebRTC signalling and the team API (the
-//! mobile app's transport). The panel, `openbotctl`, the watchdog and the module
-//! only need the control socket, so they work unchanged.
+//! Remote publish (account register, Signal ticket and presence) lives in
+//! `remote.rs`. The WebRTC peer/RPC transport for app chat is not implemented
+//! yet. The panel, `openbotctl`, the watchdog and the module only need the
+//! control socket, so they work unchanged.
 
 mod acp;
 mod monitor;
+mod remote;
+mod rpc;
+mod signal;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -52,7 +56,8 @@ struct App {
     version: String,
     workdir: PathBuf,
     log_path: Option<PathBuf>,
-    turn: AsyncMutex<()>,
+    turn: Arc<AsyncMutex<()>>,
+    publish: Arc<std::sync::Mutex<remote::PublishState>>,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -87,6 +92,11 @@ fn status_text(app: &App) -> String {
         .get("currentModelId")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let publish = app
+        .publish
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let ready = app.acp.session_ready();
     let agent_state = if ready {
         "ready"
@@ -99,10 +109,10 @@ fn status_text(app: &App) -> String {
     let lines = [
         format!("version={}", app.version),
         "host_impl=rust".to_string(),
-        "account=signed_out".to_string(),
+        format!("account={}", publish.account),
         "server=online".to_string(),
         format!("server_name={}", monitor::hostname()),
-        "server_message=the remote host is not published".to_string(),
+        format!("server_message={}", publish.message),
         format!("memory_level={}", monitor::memory_level(total, available)),
         format!("memory_limit={total}"),
         format!("memory_available={available}"),
@@ -344,7 +354,8 @@ async fn run() -> anyhow::Result<()> {
         version,
         workdir,
         log_path,
-        turn: AsyncMutex::new(()),
+        turn: Arc::new(AsyncMutex::new(())),
+        publish: Arc::new(std::sync::Mutex::new(remote::PublishState::default())),
     });
 
     let router = Router::new()
@@ -370,6 +381,17 @@ async fn run() -> anyhow::Result<()> {
         app.version,
         socket.display()
     );
+
+    if env_or("OPENBOT_HEADLESS_PUBLISH", "0") == "1" {
+        let publish = Arc::clone(&app.publish);
+        let acp = Arc::clone(&app.acp);
+        let workdir = app.workdir.clone();
+        let turn = Arc::clone(&app.turn);
+        tokio::spawn(async move {
+            remote::run(publish, acp, workdir, turn).await;
+        });
+        eprintln!("openbot-headlessd: remote publish enabled");
+    }
 
     // Warm the agent in the background: the socket answers first, exactly like
     // the Bun host. Retried so a slow provider does not leave the panel with

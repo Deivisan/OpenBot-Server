@@ -281,6 +281,7 @@ cmd_start() {
   # agent version survives a restart instead of silently upgrading (or breaking).
   [ -n "${OPENBOT_OPENCODE_PATH:-}" ] && host_env+=("OPENBOT_OPENCODE_PATH=$OPENBOT_OPENCODE_PATH")
   [ -n "${OPENBOT_HEADLESS_PUBLISH:-}" ] && host_env+=("OPENBOT_HEADLESS_PUBLISH=$OPENBOT_HEADLESS_PUBLISH")
+  [ -n "${OPENBOT_HEADLESS_SIGNAL:-}" ] && host_env+=("OPENBOT_HEADLESS_SIGNAL=$OPENBOT_HEADLESS_SIGNAL")
   if [ -n "$HOST_BIN" ]; then
     launch="cd '$WORKDIR' && '$HOST_BIN'; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
   else
@@ -413,7 +414,16 @@ status_pairs() {
     fi
   fi
   if [ -z "$email" ] && [ -r "$USER_DATA/openbot-team-server-v2.json" ]; then
-    email=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["hosts"][0]["members"][0].get("email",""))' "$USER_DATA/openbot-team-server-v2.json" 2>/dev/null)
+    email=$(python3 -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+act=d.get("activeAccountId","")
+hosts=d.get("hosts",[])
+h=next((x for x in hosts if any(m.get("accountId")==act for m in x.get("members",[]))), hosts[0] if hosts else {})
+ms=h.get("members",[])
+owner=next((m for m in ms if m.get("role")=="owner"), ms[0] if ms else {})
+print(owner.get("email",""))
+' "$USER_DATA/openbot-team-server-v2.json" 2>/dev/null)
   fi
   local legacy_kb=0 lpid lkb anc in_tree
   for lpid in $(pgrep -f 'agenthub/server.ts|server-headless/src/main.ts' 2>/dev/null); do
@@ -429,11 +439,15 @@ status_pairs() {
   done
   bun_rss=$((legacy_kb / 1024))
   total_rss=$(( ${rss:-0} + bun_rss ))
-  if [ -z "$model" ] && [ -r "$USER_DATA/openbot.db" ]; then
-    model=$(python3 -c 'import sqlite3,sys; db=sqlite3.connect(f"file:{sys.argv[1]}?mode=ro",uri=True); r=db.execute("SELECT model FROM projection_agents ORDER BY sort_order LIMIT 1").fetchone(); print(r[0] if r and r[0] else "")' "$USER_DATA/openbot.db" 2>/dev/null)
+  if [ -z "$model" ] && [ -z "${HOST_BIN:-}" ] && [ -r "$USER_DATA/openbot.db" ]; then
+    model=$(python3 -c 'import sqlite3,sys; db=sqlite3.connect(f"file:{sys.argv[1]}?mode=ro",uri=True); r=db.execute("SELECT model FROM projection_agents ORDER BY sort_order, agent_id LIMIT 1").fetchone(); print(r[0] if r and r[0] else "")' "$USER_DATA/openbot.db" 2>/dev/null)
   fi
   if [ -z "$turn_limit" ]; then
     turn_limit=$(awk '/MemTotal/{kb=$2; gib=1024*1024; print (kb<=5*gib)?2:((kb<=10*gib)?8:16); exit}' /proc/meminfo 2>/dev/null)
+  fi
+  if [ -z "$host_impl" ] && [ -n "${pid:-}" ] && [ -r "/proc/$pid/cmdline" ]; then
+    if tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'openbot-headlessd'; then host_impl=rust;
+    elif tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'server-headless'; then host_impl=bun; fi
   fi
   [ -n "$host_impl" ] || host_impl=$([ -n "${HOST_BIN:-}" ] && echo rust || echo bun)
   printf 'running=%s\n' "$([ -n "${pid:-}" ] && echo 1 || echo 0)"
