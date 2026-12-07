@@ -27,12 +27,39 @@ ENV_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 manual_stopped() { [ -e "$STATE/manual-stop" ]; }
 
+# Both hosts: "bun ... server-headless/src/main.ts" and the Rust
+# openbot-headlessd (comm is truncated to 15 chars: "openbot-headles").
+HOST_MATCH=${OPENBOT_HEADLESS_HOST_MATCH:-server-headless/src/main.ts|openbot-headlessd}
+RUNDIR=${OPENBOT_CTL_RUNTIME:-$ARCH/run/openbot-headless}
+
+looks_like_host() { # pid -> 0 when the pid is alive and is a headless host
+  local pid=$1 comm line
+  [ -r "/proc/$pid/comm" ] || return 1
+  comm=$(cat "/proc/$pid/comm" 2>/dev/null)
+  case "$comm" in
+    # The Rust daemon: the truncated comm is definitive, no other process uses it.
+    openbot-headles|openbot-headless) return 0 ;;
+    # Bun is generic: only a matching cmdline (the Bun host) counts. An MCP that
+    # happens to run under Bun must never be adopted as the host.
+    bun) ;;
+    *) return 1 ;;
+  esac
+  line=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
+  printf '%s' "$line" | grep -Eq "$HOST_MATCH"
+}
+
 host_pid() {
   local d pid
+  # The pidfile is the primary source and covers wrappers that rewrite argv[0]
+  # (a Bun MCP also has comm=bun). A stale pid is ignored: looks_like_host()
+  # re-checks the process, so a reused PID cannot be mistaken for the host.
+  if pid=$(cat "$RUNDIR/openbot.pid" 2>/dev/null) && [ -n "$pid" ] && looks_like_host "$pid"; then
+    printf '%s\n' "$pid"
+    return 0
+  fi
   for d in /proc/[0-9]*; do
     pid=${d#/proc/}
-    [ "$(cat "$d/comm" 2>/dev/null)" = "bun" ] || continue
-    if tr '\0' ' ' <"$d/cmdline" 2>/dev/null | grep -q "server-headless/src/main.ts"; then
+    if looks_like_host "$pid"; then
       printf '%s\n' "$pid"
       return 0
     fi
