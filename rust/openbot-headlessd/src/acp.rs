@@ -202,6 +202,13 @@ impl Acp {
         }
     }
 
+    /// Drops the ACP session so the next prompt starts a fresh context
+    /// (`POST /v1/agent-context/clear`, the app's "new chat").
+    pub async fn reset_session(&self) {
+        let mut guard = self.inner.session.lock().await;
+        *guard = None;
+    }
+
     /// Ask the agent to stop the running turn (`session/cancel` notification,
     /// ACP v1). Returns false when no session is known yet or the notice could
     /// not be written — the caller must not treat that as "turn stopped".

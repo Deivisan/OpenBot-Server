@@ -233,73 +233,109 @@ async fn main() {
 }
 
 async fn run() -> Result<()> {
-    let (session_token, api) = load_session_token().context("load session")?;
     let (host_id, host_name, host_pub_pem) = team_host().context("load identity")?;
     step("identity", !host_id.is_empty(), &format!("host={host_name}"));
 
-    let seed_vec = random_bytes(32);
+    // Harness mode: a local fake account/Signal (examples/fake_account_signal.rs)
+    // supplies the ticket, the signal URL and the client identity, so no real
+    // account, no internet and no desktop-app identity are touched.
+    let harness_ticket = std::env::var("OPENBOT_SIM_TICKET")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let harness_signal = std::env::var("OPENBOT_SIM_SIGNAL_URL")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let harness_mode = harness_ticket.is_some() && harness_signal.is_some();
+
+    let seed_vec = if harness_mode {
+        match std::env::var("OPENBOT_SIM_CLIENT_SEED").ok().filter(|v| !v.is_empty()) {
+            Some(encoded) => {
+                let bytes = B64URL.decode(encoded.trim_end_matches('='))?;
+                if bytes.len() != 32 {
+                    bail!("OPENBOT_SIM_CLIENT_SEED must decode to 32 bytes");
+                }
+                bytes
+            }
+            None => random_bytes(32),
+        }
+    } else {
+        random_bytes(32)
+    };
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&seed_vec);
     let signing = SigningKey::from_bytes(&seed);
     let client_pub_pem = spki_pem(signing.verifying_key().as_bytes());
     let client_nonce = B64URL.encode(random_bytes(16));
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()?;
-    let bearer = bearer(&client, &api, &session_token).await;
+    let (session_id, ticket, signal_url, saved_resume) = if let (Some(ticket), Some(signal_url)) =
+        (harness_ticket, harness_signal)
+    {
+        let session_id = std::env::var("OPENBOT_SIM_SESSION_ID")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("OPENBOT_SIM_SESSION_ID is required in harness mode"))?;
+        step("harness", true, "local account/signal");
+        (session_id, ticket, signal_url, None)
+    } else {
+        let (session_token, api) = load_session_token().context("load session")?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let bearer = bearer(&client, &api, &session_token).await;
 
-    let start: Value = client
-        .post(format!("{api}/v2/remote/sessions/"))
-        .bearer_auth(&session_token)
-        .json(&json!({ "hostId": host_id, "clientPublicKey": client_pub_pem }))
-        .send()
-        .await
-        .context("start session request")?
-        .error_for_status()
-        .context("start session status")?
-        .json()
-        .await
-        .context("start session body")?;
-    let session_id = start
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("start session: no sessionId"))?
-        .to_string();
-    step("session", true, &format!("session={}", &session_id[..8.min(session_id.len())]));
-    let sim_state_path = "/tmp/opencode/app-sim-state.json";
-    let saved_resume: Option<String> = std::fs::read_to_string(sim_state_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(|v| v.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str()))
-        .and_then(|v| v.get("resumeToken").and_then(Value::as_str).map(|s| s.to_string()));
+        let start: Value = client
+            .post(format!("{api}/v2/remote/sessions/"))
+            .bearer_auth(&session_token)
+            .json(&json!({ "hostId": host_id, "clientPublicKey": client_pub_pem }))
+            .send()
+            .await
+            .context("start session request")?
+            .error_for_status()
+            .context("start session status")?
+            .json()
+            .await
+            .context("start session body")?;
+        let session_id = start
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("start session: no sessionId"))?
+            .to_string();
+        step("session", true, &format!("session={}", &session_id[..8.min(session_id.len())]));
+        let sim_state_path = "/tmp/opencode/app-sim-state.json";
+        let saved_resume: Option<String> = std::fs::read_to_string(sim_state_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .filter(|v| v.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str()))
+            .and_then(|v| v.get("resumeToken").and_then(Value::as_str).map(|s| s.to_string()));
 
-    let ticket_resp: Value = client
-        .post(format!("{api}/v2/remote/sessions/{session_id}/ticket"))
-        .bearer_auth(&bearer)
-        .json(&json!({ "clientPublicKey": client_pub_pem }))
-        .send()
-        .await
-        .context("ticket request")?
-        .error_for_status()
-        .context("ticket status")?
-        .json()
-        .await
-        .context("ticket body")?;
-    let ticket = ticket_resp
-        .get("ticket")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("ticket: empty"))?
-        .to_string();
-    let signal_url = ticket_resp
-        .get("signalUrl")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("ticket: no signalUrl"))?
-        .to_string();
-    step("ticket", true, "ok");
+        let ticket_resp: Value = client
+            .post(format!("{api}/v2/remote/sessions/{session_id}/ticket"))
+            .bearer_auth(&bearer)
+            .json(&json!({ "clientPublicKey": client_pub_pem }))
+            .send()
+            .await
+            .context("ticket request")?
+            .error_for_status()
+            .context("ticket status")?
+            .json()
+            .await
+            .context("ticket body")?;
+        let ticket = ticket_resp
+            .get("ticket")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("ticket: empty"))?
+            .to_string();
+        let signal_url = ticket_resp
+            .get("signalUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("ticket: no signalUrl"))?
+            .to_string();
+        step("ticket", true, "ok");
+        (session_id, ticket, signal_url, saved_resume)
+    };
 
     let (ws, _) = tokio_tungstenite::connect_async(&signal_url)
         .await

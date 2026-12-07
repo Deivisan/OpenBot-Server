@@ -710,6 +710,8 @@ async fn dispatch_http(
                         "agent-notification-levels-v1",
                         "model-visibility-v1",
                         "message-delete-v1",
+                        "context-reset-v1",
+                        "agent-memories-v1",
                     ],
                     "absent": [],
                 }),
@@ -900,6 +902,55 @@ async fn dispatch_http(
                 Ok(state) => Ok((http_result(200, state), Vec::new())),
                 Err(_) => Ok((http_result(200, empty_read_state(Value::String(agent_id.to_string()))), Vec::new())),
             }
+        }
+        // Agent memories: list/create/update/delete (agent-memories-v1).
+        ("GET", ["v1", "agents", agent_id, "memories"]) => {
+            let memories = load_memories(ctx, agent_id).await;
+            Ok((http_result(200, Value::Array(memories)), Vec::new()))
+        }
+        ("POST", ["v1", "agents", agent_id, "memories"]) => {
+            let text = body
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && text.chars().count() <= 4_000)
+                .ok_or_else(|| invalid_request("text is required"))?;
+            let memory = save_memory(ctx, agent_id, None, text).await?;
+            Ok((http_result(200, memory), Vec::new()))
+        }
+        ("PATCH", ["v1", "agents", agent_id, "memories", memory_id]) => {
+            let text = body
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && text.chars().count() <= 4_000)
+                .ok_or_else(|| invalid_request("text is required"))?;
+            let memory = save_memory(ctx, agent_id, Some(memory_id), text).await?;
+            Ok((http_result(200, memory), Vec::new()))
+        }
+        ("DELETE", ["v1", "agents", agent_id, "memories", memory_id]) => {
+            let _ = agent_id;
+            let _ = sqlite_exec(
+                ctx,
+                &format!(
+                    "DELETE FROM projection_agent_memories WHERE memory_id = {};",
+                    sql_lit(memory_id)
+                ),
+            )
+            .await;
+            Ok((http_result(204, json!({})), Vec::new()))
+        }
+        // New chat: rotate the agent's thread and drop the ACP session so the
+        // next turn starts with an empty context (context-reset-v1).
+        ("POST", ["v1", "agent-context", "clear"]) => {
+            let agent_id = body
+                .get("agentId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("agentId is required"))?;
+            rotate_thread(ctx, agent_id).await?;
+            ctx.acp.reset_session().await;
+            Ok((http_result(200, json!({})), Vec::new()))
         }
         // Reactions: one emoji per message (`emoji: null` clears it).
         ("POST", ["v1", "agents", _agent_id, "reactions"]) => {
@@ -1880,6 +1931,160 @@ async fn persist_turn_assistant(
             None
         }
     }
+}
+
+/// `AgentMemory[]` for one agent (wire keys match `isAgentMemory`).
+async fn load_memories(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT memory_id, text, origin, source_turn_id, created_at, updated_at, site \
+             FROM projection_agent_memories WHERE agent_id = {} \
+             ORDER BY updated_at DESC, memory_id DESC LIMIT 500;",
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    rows.iter()
+        .filter_map(|row| {
+            let id = row.get("memory_id").and_then(Value::as_str)?;
+            let text = row.get("text").and_then(Value::as_str)?;
+            let origin = match row.get("origin").and_then(Value::as_str) {
+                Some("automatic") => "automatic",
+                _ => "manual",
+            };
+            let site = row.get("site").and_then(Value::as_str);
+            let mut memory = json!({
+                "id": id,
+                "agentId": agent_id,
+                "text": text,
+                "origin": origin,
+                "sourceTurnId": row.get("source_turn_id").cloned().filter(|v| !v.is_null()),
+                "createdAt": row.get("created_at").cloned().unwrap_or(Value::Null),
+                "updatedAt": row.get("updated_at").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(site) = site.filter(|site| !site.is_empty()) {
+                if let Some(map) = memory.as_object_mut() {
+                    map.insert("site".to_string(), json!(site));
+                }
+            }
+            Some(memory)
+        })
+        .collect()
+}
+
+/// Creates (no `memory_id`) or updates one manual memory and returns the row.
+async fn save_memory(
+    ctx: &Ctx,
+    agent_id: &str,
+    memory_id: Option<&str>,
+    text: &str,
+) -> Result<Value, RpcError> {
+    let now = now_rfc3339();
+    let normalized: String = text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let (id, created_at) = match memory_id {
+        Some(id) => {
+            let rows = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT created_at FROM projection_agent_memories WHERE memory_id = {} LIMIT 1;",
+                    sql_lit(id)
+                ),
+            )
+            .await
+            .unwrap_or_default();
+            let created = rows
+                .first()
+                .and_then(|row| row.get("created_at"))
+                .and_then(Value::as_str)
+                .unwrap_or(&now)
+                .to_string();
+            (id.to_string(), created)
+        }
+        None => (new_uuid(), now.clone()),
+    };
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_agent_memories \n\
+           (memory_id, agent_id, text, normalized_text, origin, source_turn_id, created_at, updated_at, last_event_sequence) \n\
+         VALUES ({id}, {agent}, {text}, {normalized}, 'manual', NULL, {created}, {now}, \n\
+           COALESCE((SELECT MAX(last_event_sequence) FROM projection_agent_memories), 0) + 1) \n\
+         ON CONFLICT(memory_id) DO UPDATE SET text = excluded.text, \n\
+           normalized_text = excluded.normalized_text, updated_at = excluded.updated_at;\n\
+         COMMIT;\n",
+        id = sql_lit(&id),
+        agent = sql_lit(agent_id),
+        text = sql_lit(text),
+        normalized = sql_lit(&normalized),
+        created = sql_lit(&created_at),
+        now = sql_lit(&now),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: memory save failed");
+        return Err(RpcError::host_error("cannot save the memory"));
+    }
+    Ok(json!({
+        "id": id,
+        "agentId": agent_id,
+        "text": text,
+        "origin": "manual",
+        "sourceTurnId": Value::Null,
+        "createdAt": created_at,
+        "updatedAt": now,
+    }))
+}
+
+/// Starts a new thread for the agent and points the agent row at it. History
+/// stays in the old thread rows; the app reads the new (empty) thread.
+async fn rotate_thread(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT agent_json FROM projection_agents WHERE agent_id = {} LIMIT 1;",
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    let Some(row) = rows.first() else {
+        return Err(RpcError::new("agent_not_found", "agent not found", 404));
+    };
+    let mut agent: Value = row
+        .get("agent_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| json!({"id": agent_id}));
+    let name = agent
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Chat")
+        .to_string();
+    let thread_id = format!("openbot-thread-{}", new_uuid());
+    let now = now_rfc3339_millis();
+    if let Some(map) = agent.as_object_mut() {
+        map.insert("threadId".to_string(), json!(thread_id));
+        map.insert("updatedAt".to_string(), json!(now));
+    }
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_threads \n\
+           (thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence) \n\
+         VALUES ({thread}, {agent}, {title}, NULL, {now}, {now}, 0);\n\
+         UPDATE projection_agents SET thread_id = {thread}, updated_at = {now}, agent_json = {json} \n\
+         WHERE agent_id = {agent};\n\
+         COMMIT;\n",
+        thread = sql_lit(&thread_id),
+        agent = sql_lit(agent_id),
+        title = sql_lit(&name),
+        now = sql_lit(&now),
+        json = sql_lit(&agent.to_string()),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: context clear failed");
+        return Err(RpcError::host_error("cannot start a new chat"));
+    }
+    Ok(())
 }
 
 /// One reaction per message, stored in the message JSON (`reaction` key) the
@@ -4813,6 +5018,155 @@ mod tests {
             .status()
             .expect("sqlite3");
         assert!(status.success(), "agent fixture");
+    }
+
+    #[tokio::test]
+    async fn memories_create_list_update_delete() {
+        let dir = scratch("rpc-memories");
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agent_memories (memory_id TEXT PRIMARY KEY, \
+                 agent_id TEXT NOT NULL, text TEXT NOT NULL, normalized_text TEXT NOT NULL, \
+                 origin TEXT NOT NULL, source_turn_id TEXT, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, site TEXT, \
+                 UNIQUE(agent_id, normalized_text));",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "memories fixture");
+        let ctx = ctx_for(&dir);
+
+        let created = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "mem-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/agents/agent-1/memories",
+                        "body": {"text": "gosta de café"},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(created["result"]["status"], 200, "{created}");
+        let memory_id = created["result"]["body"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["result"]["body"]["origin"], "manual");
+        assert_eq!(created["result"]["body"]["agentId"], "agent-1");
+
+        let listed = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("mem-2", "GET", "/v1/agents/agent-1/memories", Value::Null),
+            )
+            .await,
+        );
+        let memories = listed["result"]["body"].as_array().cloned().unwrap_or_default();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0]["id"], memory_id);
+
+        let patched = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "mem-3",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "PATCH",
+                        "path": format!("/v1/agents/agent-1/memories/{memory_id}"),
+                        "body": {"text": "gosta de chá"},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(patched["result"]["body"]["text"], "gosta de chá");
+
+        let deleted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "mem-4",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "DELETE",
+                        "path": format!("/v1/agents/agent-1/memories/{memory_id}"),
+                        "body": null,
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(deleted["result"]["status"], 204);
+        let left = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("mem-5", "GET", "/v1/agents/agent-1/memories", Value::Null),
+            )
+            .await,
+        );
+        assert!(left["result"]["body"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn new_chat_rotates_the_thread() {
+        let dir = scratch("rpc-clear");
+        agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        let cleared = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "clear-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/agent-context/clear",
+                        "body": {"agentId": "agent-old"},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(cleared["result"]["status"], 200, "{cleared}");
+        let out = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "SELECT (SELECT COUNT(*) FROM projection_threads) || '|' || \
+                 (SELECT COUNT(*) FROM projection_agents a JOIN projection_threads t \
+                   ON t.thread_id = a.thread_id WHERE a.agent_id = 'agent-old');",
+            )
+            .output()
+            .expect("sqlite3 read");
+        // old thread + the new one, and the agent points at the new thread
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2|1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
