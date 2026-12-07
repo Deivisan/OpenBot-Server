@@ -1273,7 +1273,11 @@ async fn dispatch_http(
             Ok((http_result(200, load_conversation_reads(ctx).await?), Vec::new()))
         }
         ("POST", ["v1", "admin", "background-processes", "list"]) => {
-            let processes = crate::procs::list_processes();
+            // Walks /proc: filesystem work that must not run on a worker.
+            let processes =
+                tokio::task::spawn_blocking(crate::procs::list_processes)
+                    .await
+                    .unwrap_or_default();
             Ok((
                 http_result(200, json!({"processes": processes})),
                 Vec::new(),
@@ -1285,7 +1289,14 @@ async fn dispatch_http(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            match crate::procs::stop_process(&id) {
+            // SIGTERM plus up to 3 s of waiting: blocking work, off the
+            // async runtime so a stubborn child cannot stall other requests.
+            let stopped = tokio::task::spawn_blocking(move || crate::procs::stop_process(&id)).await;
+            let outcome = match stopped {
+                Ok(result) => result,
+                Err(_) => Err(crate::procs::ProcsError::Host("stop task failed".to_string())),
+            };
+            match outcome {
                 Ok(()) => Ok((http_result(200, json!({})), Vec::new())),
                 Err(crate::procs::ProcsError::NotFound) => {
                     Err(RpcError::new("not_found", "background process not found", 404))
@@ -1555,7 +1566,7 @@ async fn dispatch_http(
             Ok((http_result(200, files), Vec::new()))
         }
         ("GET" | "POST", ["v1", "storage", "disk"]) => {
-            Ok((http_result(200, crate::storage::disk(ctx)), Vec::new()))
+            Ok((http_result(200, crate::storage::disk(ctx).await), Vec::new()))
         }
         // Message queue (queue-edit-v1 + agent-thread-queue-v1): the
         // per-agent queue filled by busy `messages` posts. Mutations answer

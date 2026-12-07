@@ -646,10 +646,16 @@ pub async fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
         .map_err(|_| StorageError::host_error("storage usage task failed"))
 }
 
-pub fn disk(ctx: &Ctx) -> Value {
+/// `GET|POST /v1/storage/disk`: the `df` probe runs on a blocking thread, so
+/// a slow filesystem cannot pin an async worker (same rule as `usage`).
+pub async fn disk(ctx: &Ctx) -> Value {
     let base = base_dir(&ctx.user_data);
-    let (free_bytes, total_bytes) = disk_usage(&base);
-    json!({"freeBytes": free_bytes, "totalBytes": total_bytes})
+    tokio::task::spawn_blocking(move || {
+        let (free_bytes, total_bytes) = disk_usage(&base);
+        json!({"freeBytes": free_bytes, "totalBytes": total_bytes})
+    })
+    .await
+    .unwrap_or_else(|_| json!({"freeBytes": null, "totalBytes": null}))
 }
 
 /// Removes the *contents* of one host-owned dir (`file-transfers` staging
