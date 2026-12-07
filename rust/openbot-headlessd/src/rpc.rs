@@ -2116,6 +2116,73 @@ fn drain_reported_turn_id(
     (found, saw_error)
 }
 
+/// How long a cancelled queued turn gets to unwind before the agent child is
+/// killed. Cancellation is a notification; the child still has to answer the
+/// in-flight prompt, and killing it is the only hard guarantee.
+const QUEUED_TURN_CANCEL_GRACE_S: u64 = 10;
+
+/// Outcome of one queued turn under the worker deadline.
+enum QueuedTurn {
+    /// The turn ran to completion.
+    Finished(SentChat),
+    /// The turn ran and failed; `send_chat` already emitted its own frames.
+    Failed(RpcError),
+    /// The deadline expired. The turn was cancelled and awaited, never
+    /// dropped mid-prompt, so the failure frame is still ours to emit.
+    TimedOut,
+}
+
+/// Runs one queued turn without ever dropping a live ACP prompt.
+///
+/// `tokio::time::timeout(.., send_chat(..))` looked simple but dropped the
+/// future on expiry, which releases the turn lock (a `MutexGuard` owned by
+/// `send_chat`) while the agent child is still answering the prompt: the next
+/// turn then interleaves with it and the first answer lands on the new turn's
+/// stream. Here the turn owns its own task; on expiry the agent is asked to
+/// cancel and the task is awaited, so the lock is only ever released by the
+/// prompt that actually holds it. If the child refuses to unwind, it is
+/// killed — the next turn restarts it — because a wedged prompt must not be
+/// allowed to answer into a later turn.
+async fn run_queued_turn(
+    ctx: &Ctx,
+    agent: &str,
+    body: &Value,
+    deadline_s: u64,
+    grace_s: u64,
+) -> QueuedTurn {
+    let mut task = {
+        let ctx = ctx.clone();
+        let agent = agent.to_string();
+        let body = body.clone();
+        tokio::spawn(async move { send_chat(&ctx, "", &agent, &body).await })
+    };
+    let deadline = std::time::Duration::from_secs(deadline_s);
+    match tokio::time::timeout(deadline, &mut task).await {
+        // The join itself failed: the turn task panicked or was aborted, so
+        // nothing else will report for it.
+        Ok(Ok(Ok(sent))) => QueuedTurn::Finished(sent),
+        Ok(Ok(Err(error))) => QueuedTurn::Failed(error),
+        Ok(Err(_join)) => QueuedTurn::Failed(RpcError::host_error("agent turn task failed")),
+        Err(_) => {
+            eprintln!("rpc: queued turn timed out after {deadline_s}s; cancelling the agent turn");
+            let _ = ctx.acp.cancel().await;
+            let grace = std::time::Duration::from_secs(grace_s);
+            match tokio::time::timeout(grace, &mut task).await {
+                // The turn finished while cancelling: report what it did. An
+                // error here already emitted its own frames, so it goes
+                // through the deduping `Failed` arm.
+                Ok(Ok(Ok(sent))) => QueuedTurn::Finished(sent),
+                Ok(Ok(Err(error))) => QueuedTurn::Failed(error),
+                Ok(Err(_)) | Err(_) => {
+                    eprintln!("rpc: cancelled turn did not unwind; killing the agent child");
+                    ctx.acp.shutdown_now();
+                    QueuedTurn::TimedOut
+                }
+            }
+        }
+    }
+}
+
 /// Spawns the per-agent drain worker when the queue has runnable work and
 /// none is running yet. The worker replays each entry through `send_chat`
 /// in FIFO order, forwards the collected event frames to the live channel
@@ -2168,13 +2235,16 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
             let mut turn_id: Option<String> = entry.turn_id.clone().filter(|id| !id.is_empty());
             let mut events_rx = ctx.events.as_ref().map(|events| events.subscribe());
             let deadline_s = queued_turn_timeout_s(&entry.body);
-            let outcome = tokio::time::timeout(
-                std::time::Duration::from_secs(deadline_s),
-                send_chat(&ctx, "", &agent, &entry.body),
+            let outcome = run_queued_turn(
+                &ctx,
+                &agent,
+                &entry.body,
+                deadline_s,
+                QUEUED_TURN_CANCEL_GRACE_S,
             )
             .await;
             match outcome {
-                Ok(Ok(sent)) => {
+                QueuedTurn::Finished(sent) => {
                     // `SentChat::message_id` IS the turn uuid (the user
                     // message id mirrors the turn id in send_chat).
                     if turn_id.is_none() {
@@ -2201,7 +2271,7 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
                         }
                     }
                 }
-                Ok(Err(error)) => {
+                QueuedTurn::Failed(error) => {
                     eprintln!(
                         "rpc: queued turn failed code={} status={}",
                         error.code, error.status
@@ -2220,10 +2290,10 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
                         emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
                     }
                 }
-                Err(_elapsed) => {
+                QueuedTurn::TimedOut => {
                     eprintln!("rpc: queued turn timed out after {}s", deadline_s);
-                    // A dropped future never emitted its own failure frame,
-                    // so this path always reports.
+                    // The turn was cancelled before it could finish, so it
+                    // never emitted its own failure frame: report here.
                     if let Some(rx) = events_rx.as_mut() {
                         let (reported, _) = drain_reported_turn_id(rx);
                         if turn_id.is_none() {
@@ -9212,4 +9282,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The queued-turn deadline must report instead of wedging. A turn that
+    /// never got the turn lock (another turn is holding it) expires without a
+    /// prompt ever starting, and the helper answers promptly; before the fix
+    /// this path dropped the future, which released the lock while the ACP
+    /// prompt behind it was still running.
+    #[tokio::test]
+    async fn queued_turn_deadline_reports_a_turn_blocked_on_the_lock() {
+        let dir = scratch("rpc-queued-deadline");
+        let ctx = ctx_for(&dir);
+        let held = ctx.turn.clone().lock_owned().await;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_queued_turn(&ctx, "agent-deadline", &json!({"text": "hi"}), 0, 0),
+        )
+        .await
+        .expect("the deadline path must not hang");
+        assert!(
+            matches!(outcome, QueuedTurn::TimedOut),
+            "an expired deadline must be reported"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

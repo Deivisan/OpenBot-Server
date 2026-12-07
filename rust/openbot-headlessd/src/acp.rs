@@ -235,8 +235,16 @@ impl Acp {
     /// Ask the agent to stop the running turn (`session/cancel` notification,
     /// ACP v1). Returns false when no session is known yet or the notice could
     /// not be written — the caller must not treat that as "turn stopped".
+    ///
+    /// Never queues behind a session being established: `ensure_session` holds
+    /// this lock while it may be waiting on the agent to start, and a deadline
+    /// handler that blocks here could never reach its kill path. No session
+    /// means no running turn to cancel.
     pub async fn cancel(&self) -> bool {
-        let session = self.inner.session.lock().await.clone();
+        let session = match self.inner.session.try_lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return false,
+        };
         let Some(session) = session else {
             return false;
         };
