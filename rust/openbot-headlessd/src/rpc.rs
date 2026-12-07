@@ -736,6 +736,7 @@ async fn dispatch_http(
                         "agent-routines-v1",
                         "storage-v1",
                         "storage-disk-v1",
+                        "storage-channel-v1",
                         "queue-edit-v1",
                         "agent-thread-queue-v1",
                         "model-steering-v1",
@@ -1547,6 +1548,11 @@ async fn dispatch_http(
             crate::storage::clear(ctx, &body)
                 .map_err(|e| RpcError::new(e.code.as_str(), &e.message, e.status))?;
             Ok((http_result(200, json!({})), Vec::new()))
+        }
+        ("GET" | "POST", ["v1", "storage", "channel-files"]) => {
+            let files = crate::storage_quotas::channel_files_route(ctx, &body)
+                .map_err(|e| RpcError::new(e.code.as_str(), &e.message, e.status))?;
+            Ok((http_result(200, files), Vec::new()))
         }
         ("GET" | "POST", ["v1", "storage", "disk"]) => {
             Ok((http_result(200, crate::storage::disk(ctx)), Vec::new()))

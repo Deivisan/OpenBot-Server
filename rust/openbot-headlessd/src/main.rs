@@ -23,6 +23,7 @@ mod routines;
 mod rpc;
 mod signal;
 mod storage;
+mod storage_quotas;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;

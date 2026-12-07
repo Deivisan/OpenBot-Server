@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use crate::rpc::Ctx;
 
-const MAX_FILES: usize = 2_000;
+pub(super) const MAX_FILES: usize = 2_000;
 const MAX_AGENTS: usize = 500;
 const EPOCH_AT: &str = "1970-01-01T00:00:00.000Z";
 
@@ -62,7 +62,7 @@ impl StorageError {
 
 /// Same identifier pattern as `rpc.rs` (`is_identifier`): no separators, no
 /// dots, so `../../etc/passwd` and absolute paths can never validate.
-fn is_identifier(value: &str) -> bool {
+pub(super) fn is_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && !value.contains("..")
@@ -71,7 +71,7 @@ fn is_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'-')
 }
 
-fn base_dir(user_data: &Path) -> PathBuf {
+pub(super) fn base_dir(user_data: &Path) -> PathBuf {
     if user_data.is_file() {
         user_data
             .parent()
@@ -302,7 +302,7 @@ fn file_row(id: &str, name: &str, size: u64, mime: &str, created_at: &str, statu
 /// Attachment drafts created by this host: `<drafts>/<id>/<file>` plus the
 /// `<drafts>/<id>.json` metadata written by `files::Store`. A metadata path
 /// that escapes `<drafts>/<id>/` is reported as `missing`, never followed.
-fn list_files(base: &Path) -> Vec<Value> {
+pub(super) fn list_files(base: &Path) -> Vec<Value> {
     let drafts = base.join("attachment-drafts");
     let mut rows: BTreeMap<String, Value> = BTreeMap::new();
     let Ok(entries) = fs::read_dir(&drafts) else {
