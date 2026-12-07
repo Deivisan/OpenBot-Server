@@ -213,6 +213,54 @@ pub async fn finish(agent_id: &str, delivery_id: &str) {
     }
 }
 
+/// Drops a `running` head back to `queued` without removing it, so a
+/// worker that died mid-turn (panic, cancelled task) leaves the entry
+/// runnable again instead of wedging the line forever. Returns true when
+/// an entry was actually reset; unknown agents/ids and already-queued
+/// entries are a plain false.
+pub async fn reset_running(agent_id: &str, delivery_id: &str) -> bool {
+    let mut guard = queues().lock().await;
+    let Some(state) = guard.get_mut(agent_id) else {
+        return false;
+    };
+    match state
+        .entries
+        .iter_mut()
+        .find(|entry| entry.id == delivery_id && entry.status == "running")
+    {
+        Some(entry) => {
+            entry.status = "queued".to_string();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Unconditionally releases the worker slot (unlike `release_worker`,
+/// which keeps it claimed while runnable work remains). This is the
+/// escape hatch for a worker task that is exiting for a bad reason
+/// (panic, abort): the slot must be freed even when the head still looks
+/// runnable, or no later `ensure_queue_worker` call can ever claim it.
+/// Returns true when anything was reset — the slot was held, or a
+/// `running` entry was put back to `queued` (via `reset_running` in the
+/// same critical section).
+pub async fn force_release_worker(agent_id: &str) -> bool {
+    let mut guard = queues().lock().await;
+    let Some(state) = guard.get_mut(agent_id) else {
+        return false;
+    };
+    let mut reset = false;
+    for entry in state.entries.iter_mut() {
+        if entry.status == "running" {
+            entry.status = "queued".to_string();
+            reset = true;
+        }
+    }
+    let was_running = state.worker_running;
+    state.worker_running = false;
+    was_running || reset
+}
+
 /// Cancels one queued (not running) entry.
 pub async fn cancel(agent_id: &str, delivery_id: &str) -> bool {
     let mut guard = queues().lock().await;

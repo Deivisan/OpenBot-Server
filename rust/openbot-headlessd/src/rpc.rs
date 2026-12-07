@@ -1568,11 +1568,138 @@ async fn queue_changed_frames(
     }
 }
 
+/// Extracts a `turnId` from a v2 events-channel frame text, if any.
+/// The turn itself reports its id in `turn-started` / `conversation-delta`
+/// / `turn-completed` payloads (and the failure frame carries it under
+/// `retry.turnId`); the worker harvests it so the `error` frame's retry
+/// target is the turn the app actually saw, not an invented id.
+fn frame_turn_id(frame: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(frame).ok()?;
+    let candidate = value
+        .pointer("/payload/turnId")
+        .or_else(|| value.pointer("/payload/retry/turnId"))
+        .or_else(|| value.get("turnId"))?;
+    candidate
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// Guard held for the whole drain loop: on ANY exit path (normal break,
+/// early return, panic unwinding through the task) it releases the
+/// worker slot and puts a `running` entry back to `queued`, so a dead
+/// worker can never wedge the agent's queue with `worker_running`
+/// claimed and the head stuck `running` forever (P0.6). Drop cannot
+/// await, so the cleanup runs on a detached blocking task — the store
+/// lock is a tokio mutex and the reset is one short critical section.
+/// The normal loop exit disarms the guard (`forget`) after releasing
+/// through the async path; the guard only fires when the loop did not
+/// reach that point.
+struct QueueWorkerGuard {
+    agent: String,
+    /// Delivery currently marked running by this loop, if any. Cleared
+    /// once the entry is finished, so Drop never resurrects a done row.
+    running_delivery: Option<String>,
+}
+
+impl QueueWorkerGuard {
+    fn new(agent: &str) -> Self {
+        Self {
+            agent: agent.to_string(),
+            running_delivery: None,
+        }
+    }
+
+    fn note_running(&mut self, delivery_id: &str) {
+        self.running_delivery = Some(delivery_id.to_string());
+    }
+
+    fn note_finished(&mut self) {
+        self.running_delivery = None;
+    }
+}
+
+impl Drop for QueueWorkerGuard {
+    fn drop(&mut self) {
+        let agent = self.agent.clone();
+        let delivery = self.running_delivery.take();
+        // Detached cleanup: Drop runs on panic unwinding too, where an
+        // await is impossible. spawn_blocking drives the async reset on
+        // its own runtime leg; if the runtime is already gone there is
+        // nothing left to protect (the process is dying with its store).
+        // `forget` on the normal-exit path means Drop only ever fires
+        // when the loop died without reaching it (panic/cancellation).
+        let _ = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if let Ok(runtime) = runtime {
+                runtime.block_on(async move {
+                    if let Some(delivery_id) = delivery.as_deref() {
+                        crate::queue::reset_running(&agent, delivery_id).await;
+                    }
+                    crate::queue::force_release_worker(&agent).await;
+                });
+            }
+        });
+    }
+}
+
+/// Per-turn deadline for a queued turn, derived from the same body
+/// knobs `send_chat` reads (`timeout_s`/`timeout`/`timeoutSec`, default
+/// `DEFAULT_TIMEOUT_S`, cap `MAX_TIMEOUT_S`) plus one extra turn
+/// allowance: `Acp::prompt` internally retries ONCE after a transport
+/// restart with the same per-attempt timeout, so a single
+/// `MAX_TIMEOUT_S` deadline could cut a healthy long turn mid-retry.
+/// Doubling the cap is the file's existing constants, not a new number.
+fn queued_turn_timeout_s(body: &Value) -> u64 {
+    let per_turn = body
+        .get("timeout_s")
+        .or_else(|| body.get("timeout"))
+        .or_else(|| body.get("timeoutSec"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_TIMEOUT_S)
+        .min(MAX_TIMEOUT_S);
+    per_turn.saturating_mul(2)
+}
+
+/// Drains already-buffered events-channel frames looking for the turn id
+/// the turn reported itself (`turn-started` is emitted live before the
+/// prompt). Non-blocking: whatever is in the buffer at failure time is
+/// what the turn managed to say; an empty harvest falls back to the
+/// entry's ids in `emit_queued_turn_failure`.
+fn drain_reported_turn_id(
+    rx: &mut tokio::sync::broadcast::Receiver<(String, String)>,
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    loop {
+        match rx.try_recv() {
+            Ok((kind, text)) => {
+                if kind == "events" && found.is_none() {
+                    found = frame_turn_id(&text);
+                }
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                // Buffer overflowed past us: keep draining what remains.
+                continue;
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+        }
+    }
+    found
+}
+
 /// Spawns the per-agent drain worker when the queue has runnable work and
 /// none is running yet. The worker replays each entry through `send_chat`
 /// in FIFO order, forwards the collected event frames to the live channel
-/// (streamed deltas already went there during the turn), and announces
-/// `queue-changed` after every step.
+/// (streamed deltas already went there during the turn), announces
+/// `queue-changed` after every step, and — when a queued turn fails —
+/// emits the same `error` frame (with `retry`) the synchronous path
+/// emits, so a failed queued turn is never dropped silently (P0.5). A
+/// per-turn deadline plus a Drop guard keep a hung or panicking worker
+/// from wedging the queue forever (P0.6).
 async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
     if !crate::queue::claim_worker(agent_id).await {
         return;
@@ -1580,11 +1707,19 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
     let ctx = ctx.clone();
     let agent = agent_id.to_string();
     tokio::spawn(async move {
+        // Armed from the first loop iteration: any exit that skips the
+        // normal release (panic, future cancellation) drops the guard,
+        // which resets the running entry and frees the worker slot.
+        let mut guard = QueueWorkerGuard::new(&agent);
         loop {
             let Some(entry) = crate::queue::peek_head(&agent).await else {
                 if crate::queue::release_worker(&agent).await {
                     continue;
                 }
+                // Normal exit: the slot is already released, so disarm
+                // the guard instead of letting Drop replay the cleanup.
+                guard.note_finished();
+                std::mem::forget(guard);
                 break;
             };
             // Wait for the turn lock before marking the entry running so
@@ -1593,13 +1728,33 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
             // lock itself; the brief release here is safe because new
             // posts see the busy queue and enqueue behind this worker.
             {
-                let _guard = ctx.turn.lock().await;
+                let _turn_guard = ctx.turn.lock().await;
             }
             if !crate::queue::mark_running(&agent, &entry.id).await {
                 continue;
             }
-            match send_chat(&ctx, "", &agent, &entry.body).await {
-                Ok(sent) => {
+            guard.note_running(&entry.id);
+            // The retry target the app can act on: prefer the entry's own
+            // turn id; when the turn never recorded one, harvest the id
+            // the turn itself reports on the events channel. `turn-started`
+            // goes out live BEFORE the prompt runs, so on failure the id
+            // is already on the wire: subscribe before the turn and drain
+            // the receiver on the failure path.
+            let mut turn_id: Option<String> = entry.turn_id.clone().filter(|id| !id.is_empty());
+            let mut events_rx = ctx.events.as_ref().map(|events| events.subscribe());
+            let deadline_s = queued_turn_timeout_s(&entry.body);
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(deadline_s),
+                send_chat(&ctx, "", &agent, &entry.body),
+            )
+            .await;
+            match outcome {
+                Ok(Ok(sent)) => {
+                    // `SentChat::message_id` IS the turn uuid (the user
+                    // message id mirrors the turn id in send_chat).
+                    if turn_id.is_none() {
+                        turn_id = Some(sent.message_id.clone());
+                    }
                     if let Some(events) = ctx.events.as_ref() {
                         for (kind, payload) in text_frames(sent.event_frames) {
                             if kind == "events" {
@@ -1610,14 +1765,30 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
                         }
                     }
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     eprintln!(
                         "rpc: queued turn failed code={} status={}",
                         error.code, error.status
                     );
+                    if turn_id.is_none() {
+                        if let Some(rx) = events_rx.as_mut() {
+                            turn_id = drain_reported_turn_id(rx);
+                        }
+                    }
+                    emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
+                }
+                Err(_elapsed) => {
+                    eprintln!("rpc: queued turn timed out after {}s", deadline_s);
+                    if turn_id.is_none() {
+                        if let Some(rx) = events_rx.as_mut() {
+                            turn_id = drain_reported_turn_id(rx);
+                        }
+                    }
+                    emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
                 }
             }
             crate::queue::finish(&agent, &entry.id).await;
+            guard.note_finished();
             if let Some(events) = ctx.events.as_ref() {
                 let snapshot = crate::queue::snapshot(&agent).await;
                 let _ = emit_event(
@@ -1633,6 +1804,66 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
             }
         }
     });
+}
+
+/// Emits the same failure frame the synchronous turn path emits on a
+/// prompt error (`rpc.rs` `turn_failed` + `retry`), so a queued turn
+/// that fails reaches the app instead of vanishing from the queue
+/// silently (P0.5). The retry turn id is `entry.turn_id` when recorded;
+/// otherwise the caller passes the id the turn itself reported
+/// (harvested from its event frames); the last resort is the entry's
+/// receipt message id, which `send_chat` uses AS the turn uuid — never
+/// an empty string, which the app rejects. Also emits the matching
+/// `turn-completed` (failed) frame the sync path sends, when a turn id
+/// is known to pair it with.
+async fn emit_queued_turn_failure(
+    ctx: &Ctx,
+    agent: &str,
+    entry: &crate::queue::QueuedMessage,
+    reported_turn_id: Option<&str>,
+) {
+    let Some(events) = ctx.events.as_ref() else {
+        return;
+    };
+    let turn_id = entry
+        .turn_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .or_else(|| reported_turn_id.filter(|id| !id.is_empty()))
+        .unwrap_or(&entry.message_id);
+    // The sync path reports the real thread id in `turn-completed`; using
+    // the agent id here would make the app close the wrong conversation.
+    let thread_id = resolve_thread(ctx, agent)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let _ = emit_event(
+        events,
+        json!({
+            "type": "error",
+            "botId": agent,
+            "code": "turn_failed",
+            "message": "O agente não conseguiu concluir este turno.",
+            "retry": {
+                "turnId": turn_id,
+                "attempts": 1,
+                "models": [],
+            },
+        }),
+    )
+    .await;
+    let _ = emit_event(
+        events,
+        json!({
+            "type": "turn-completed",
+            "botId": agent,
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "status": "failed",
+        }),
+    )
+    .await;
 }
 
 fn queue_delivery_id(body: &Value) -> Result<String, RpcError> {
@@ -7545,6 +7776,174 @@ mod tests {
         assert_eq!(listed["result"]["status"], 200, "{listed}");
         assert_eq!(listed["result"]["body"]["threads"][0]["deliveries"].as_array().unwrap().len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queued_turn_failure_reaches_app_and_leaves_no_running() {
+        // P0.5/P0.6: a queued turn that fails must emit the sync path's
+        // `error`/`turn_failed` frame to the app and must not leave a
+        // `running` entry (or a claimed worker) wedging the queue. The
+        // /nonexistent ACP command makes `send_chat` fail deterministically.
+        let dir = scratch("rpc-queue-fail");
+        let agent = format!("agent-{}", new_uuid());
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(format!(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 INSERT INTO projection_agents VALUES ('{agent}', NULL, 'opencode/x', NULL, 0, \
+                 '{{\"id\":\"{agent}\"}}', 0);"
+            ))
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "queue-fail fixture");
+        let (events_tx, mut events_rx) =
+            tokio::sync::broadcast::channel::<(String, String)>(512);
+        let mut ctx = ctx_for(&dir);
+        ctx.events = Some(events_tx);
+
+        // The turn lock is FREE, so the post would run synchronously — but
+        // enqueue directly and let the worker drain it, which is the path
+        // under test. (The sync fast path is covered elsewhere.)
+        let entry = match build_queued_entry(&ctx, &agent, &json!({"text": "will fail"})) {
+            Ok(entry) => entry,
+            Err(_) => panic!("queued entry must build"),
+        };
+        let entry_id = entry.id.clone();
+        let entry_message_id = entry.message_id.clone();
+        crate::queue::enqueue(&agent, entry).await;
+        ensure_queue_worker(&ctx, &agent).await;
+
+        // Wait for the failure frame (or the queue to drain, whichever the
+        // worker reaches first); the deadline keeps a wedged worker from
+        // hanging the test instead of failing it.
+        let mut error_frame: Option<Value> = None;
+        let mut saw_turn_started: Option<String> = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events_rx.recv()).await {
+                Ok(Ok((kind, text))) => {
+                    assert_eq!(kind, "events");
+                    let frame: Value = serde_json::from_str(&text).expect("event frame JSON");
+                    let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
+                    if payload.get("type").and_then(Value::as_str) == Some("turn-started") {
+                        saw_turn_started = payload
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                    }
+                    if payload.get("type").and_then(Value::as_str) == Some("error") {
+                        error_frame = Some(payload);
+                        break;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        let error = error_frame.expect("queued turn failure must reach the app as an error frame");
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["code"], "turn_failed");
+        assert_eq!(error["botId"], agent);
+        let retry_turn_id = error["retry"]["turnId"]
+            .as_str()
+            .expect("retry.turnId")
+            .to_string();
+        assert!(!retry_turn_id.is_empty(), "retry.turnId must never be empty");
+        assert_eq!(error["retry"]["attempts"], 1);
+        assert_eq!(error["retry"]["models"], json!([]));
+        // The retry target is the turn the app saw start (its `turn-started`
+        // id) when one was reported, else the entry receipt id — never an
+        // invented empty string.
+        if let Some(started) = saw_turn_started.as_deref() {
+            assert_eq!(retry_turn_id, started);
+        } else {
+            assert_eq!(retry_turn_id, entry_message_id);
+        }
+
+        // Give the worker a moment to finish and release, then the snapshot
+        // must show no `running` entry and no wedged worker.
+        let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snapshot = crate::queue::snapshot(&agent).await;
+            let deliveries = snapshot["deliveries"].as_array().cloned().unwrap_or_default();
+            let has_running = deliveries
+                .iter()
+                .any(|d| d.get("status").and_then(Value::as_str) == Some("running"));
+            let has_entry = deliveries.iter().any(|d| d.get("id").and_then(Value::as_str) == Some(entry_id.as_str()));
+            if !has_running && !has_entry && !crate::queue::is_busy(&agent).await {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < drain_deadline,
+                "queue wedged after failed turn: {snapshot}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let snapshot = crate::queue::snapshot(&agent).await;
+        let deliveries = snapshot["deliveries"].as_array().cloned().unwrap_or_default();
+        assert!(
+            deliveries.iter().all(|d| d.get("status").and_then(Value::as_str) != Some("running")),
+            "no running entry may survive a failed queued turn: {snapshot}"
+        );
+        assert!(!crate::queue::is_busy(&agent).await, "worker slot must be free");
+
+        // The queue accepts new work afterwards (the slot is not wedged):
+        // a fresh entry can be claimed and drained (and also fails fast).
+        let second = match build_queued_entry(&ctx, &agent, &json!({"text": "second will fail"})) {
+            Ok(entry) => entry,
+            Err(_) => panic!("second entry must build"),
+        };
+        crate::queue::enqueue(&agent, second).await;
+        ensure_queue_worker(&ctx, &agent).await;
+        // Wait until the worker has claimed the slot before polling
+        // `is_busy`, so the not-yet-spawned window cannot read as idle.
+        let claim_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match crate::queue::snapshot(&agent).await["deliveries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .find(|d| d.get("status").and_then(Value::as_str) == Some("running"))
+            {
+                Some(_) => break,
+                None => {
+                    assert!(
+                        tokio::time::Instant::now() < claim_deadline,
+                        "second entry never claimed by a worker"
+                    );
+                    // The first turn may already have failed and drained
+                    // before we observed `running`; accept idle-snapshot
+                    // once the entry is gone and the queue is not busy.
+                    let snap = crate::queue::snapshot(&agent).await;
+                    let gone = snap["deliveries"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .iter()
+                        .all(|d| d.get("status").and_then(Value::as_str) != Some("running"));
+                    if gone && !crate::queue::is_busy(&agent).await {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+        let drain2 = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if !crate::queue::is_busy(&agent).await {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < drain2, "second drain wedged");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
