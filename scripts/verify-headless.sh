@@ -71,7 +71,7 @@ else
 fi
 
 step "rust build"
-if (cd "$RUST" && cargo build --release >/dev/null 2>&1); then ok "cargo build --release"; else no "cargo build --release"; fi
+if (cd "$RUST" && cargo build --release --bins --examples >/dev/null 2>&1); then ok "cargo build --release --bins --examples"; else no "cargo build --release --bins --examples"; fi
 
 step "rust unit tests (cargo test)"
 if (cd "$RUST" && cargo test --release >/dev/null 2>&1); then
@@ -95,6 +95,15 @@ rm -f "$smoke_log"
 
 step "rust ACP (acp.sh, agente falso)"
 ( cd "$RUST" && sh tests/acp.sh >/dev/null 2>&1 ) && ok "acp.sh" || no "acp.sh"
+
+step "rust remote e2e (local signal)"
+e2e_log=$(mktemp)
+if ( cd "$RUST" && sh tests/remote-e2e.sh >"$e2e_log" 2>&1 ); then
+  ok "remote-e2e.sh"
+else
+  no "remote-e2e.sh"; tail -n 25 "$e2e_log"
+fi
+rm -f "$e2e_log"
 
 if [ "$WITH_AGENT" = 1 ]; then
   step "rust e2e com provider real (opt-in)"

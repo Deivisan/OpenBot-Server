@@ -16,10 +16,12 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
+use bytes::Bytes;
 use ed25519_dalek::pkcs8::DecodePublicKey;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -152,18 +154,20 @@ fn new_uuid() -> String {
 struct Incoming {
     kind: String,
     text: String,
+    binary: Option<Vec<u8>>,
 }
 
-fn reassemble(
+/// Decode one OBW2 frame (text or binary) into its reassembled payload.
+fn decode_frame(
     assemblies: &mut HashMap<u32, (usize, Vec<u8>)>,
     data: &[u8],
-) -> Option<String> {
+) -> Option<(u8, Vec<u8>)> {
     if data.len() < 17 || &data[0..4] != b"OBW2" {
-        return String::from_utf8_lossy(data).into_owned().into();
+        return None;
     }
     let be32 = |o: usize| u32::from_be_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
     let (message_id, total, offset, ty) = (be32(4), be32(8) as usize, be32(12) as usize, data[16]);
-    if ty != 1 || total > 2 * 1024 * 1024 {
+    if !matches!(ty, 1 | 2) || total > 2 * 1024 * 1024 {
         return None;
     }
     let entry = assemblies.entry(message_id).or_insert_with(|| (total, Vec::new()));
@@ -173,10 +177,30 @@ fn reassemble(
     entry.1.extend_from_slice(&data[17..]);
     if entry.1.len() >= total {
         let (_, buf) = assemblies.remove(&message_id)?;
-        String::from_utf8(buf).ok()
+        Some((ty, buf))
     } else {
         None
     }
+}
+
+/// Encode one logical binary payload as OBW2 type-2 frames (≤ 64 KiB − 17).
+fn encode_binary_frames(message_id: u32, bytes: &[u8]) -> Vec<Vec<u8>> {
+    const CHUNK: usize = 64 * 1024 - 17;
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = (offset + CHUNK).min(bytes.len());
+        let mut frame = Vec::with_capacity(17 + (end - offset));
+        frame.extend_from_slice(b"OBW2");
+        frame.extend_from_slice(&message_id.to_be_bytes());
+        frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&(offset as u32).to_be_bytes());
+        frame.push(2);
+        frame.extend_from_slice(&bytes[offset..end]);
+        out.push(frame);
+        offset = end;
+    }
+    out
 }
 
 async fn bearer(client: &reqwest::Client, api: &str, session_token: &str) -> String {
@@ -386,8 +410,10 @@ async fn run() -> Result<()> {
                 eprintln!("[sim] signal type={}", value.get("type").and_then(Value::as_str).unwrap_or("?"));
                 match value.get("type").and_then(Value::as_str).unwrap_or("") {
                     "ready" => {
-                        if let Some(rt) = value.get("resumeToken").and_then(Value::as_str) {
-                            let _ = std::fs::write(sim_state_path, json!({"sessionId": session_id, "resumeToken": rt}).to_string());
+                        if !harness_mode {
+                            if let Some(rt) = value.get("resumeToken").and_then(Value::as_str) {
+                                let _ = std::fs::write("/tmp/opencode/app-sim-state.json", json!({"sessionId": session_id, "resumeToken": rt}).to_string());
+                            }
                         }
                         ready_ice = parse_ice_servers_sim(&value);
                         ready = true;
@@ -450,16 +476,31 @@ async fn run() -> Result<()> {
             let kind_owned = kind_owned.clone();
             let assemblies = assemblies2.clone();
             Box::pin(async move {
-                let text = if msg.is_string {
-                    String::from_utf8_lossy(&msg.data).into_owned()
+                let incoming = if msg.is_string {
+                    Incoming {
+                        kind: kind_owned,
+                        text: String::from_utf8_lossy(&msg.data).into_owned(),
+                        binary: None,
+                    }
                 } else {
                     let mut guard = assemblies.lock().await;
-                    match reassemble(&mut guard, &msg.data) {
-                        Some(t) => t,
-                        None => return,
+                    match decode_frame(&mut guard, &msg.data) {
+                        Some((1, buf)) => Incoming {
+                            kind: kind_owned,
+                            text: String::from_utf8_lossy(&buf).into_owned(),
+                            binary: None,
+                        },
+                        Some((2, buf)) => Incoming {
+                            kind: kind_owned,
+                            text: String::new(),
+                            binary: Some(buf),
+                        },
+                        _ => {
+                            return;
+                        }
                     }
                 };
-                let _ = tx.send(Incoming { kind: kind_owned, text }).await;
+                let _ = tx.send(incoming).await;
             })
         }));
         channels.insert(kind.to_string(), dc);
@@ -688,15 +729,21 @@ async fn run() -> Result<()> {
         && expected.iter().all(|e| order.contains(e));
     step("sidebar-layout", layout_ok, &format!("order={order:?}"));
 
+    if harness_mode {
+        harness_extras(&rpc_dc, channels.get("files"), &mut app_rx, &agent_id).await?;
+    }
+
     // chat round-trip with marker; collect rpc response + events until marker seen
-    let marker = "pong42";
-    let send_body = json!({"text": format!("Responda apenas com a palavra: {marker}")});
+    let marker = if harness_mode { "reply-ok" } else { "pong42" };
+    let prompt_word = if harness_mode { "REPLY-OK" } else { "pong42" };
+    let send_body = json!({"text": format!("Responda apenas com a palavra: {prompt_word}")});
     let (msg_tx, _msg_rx) = tokio::sync::oneshot::channel::<String>();
     let rpc_dc2 = rpc_dc.clone();
     let frame = json!({
         "version": 2, "type": "request", "requestId": "sim-msg",
         "operation": "http.request",
-        "payload": {"method": "POST", "path": format!("/v1/agents/{agent_id}/messages"), "body": send_body},
+        "payload": {"method": "POST", "path": format!("/v1/agents/{agent_id}/messages"), "body": send_body,
+                    "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"]},
     });
     rpc_dc2.send_text(frame.to_string()).await.context("send messages frame")?;
     let mut found = String::new();
@@ -740,6 +787,10 @@ async fn run() -> Result<()> {
     }
     let _ = msg_tx.send(found.clone());
     step("chat-reply", !found.is_empty(), &format!("via={found}"));
+
+    if harness_mode && std::env::var("OPENBOT_SIM_INTERRUPT").ok().as_deref() == Some("1") {
+        interrupt_and_check(&rpc_dc, &mut app_rx, &agent_id).await?;
+    }
 
     let _ = ws_task.abort();
     if found.is_empty() {
@@ -820,10 +871,41 @@ async fn rpc_request(
     path: &str,
     body: Value,
 ) -> Result<Value> {
+    let payload = json!({
+        "method": method,
+        "path": path,
+        "body": body,
+        "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"],
+    });
+    rpc_request_payload(dc, rx, request_id, payload).await
+}
+
+async fn rpc_request_payload(
+    dc: &Arc<webrtc::data_channel::RTCDataChannel>,
+    rx: &mut mpsc::Receiver<Incoming>,
+    request_id: &str,
+    payload: Value,
+) -> Result<Value> {
+    let frame = rpc_frame(dc, rx, request_id, payload).await?;
+    if let Some(result) = frame.get("result") {
+        return Ok(result.clone());
+    }
+    bail!(
+        "rpc error frame: {}",
+        frame.get("error").map(|e| e.to_string()).unwrap_or_default()
+    )
+}
+
+async fn rpc_frame(
+    dc: &Arc<webrtc::data_channel::RTCDataChannel>,
+    rx: &mut mpsc::Receiver<Incoming>,
+    request_id: &str,
+    payload: Value,
+) -> Result<Value> {
     let frame = json!({
         "version": 2, "type": "request", "requestId": request_id,
         "operation": "http.request",
-        "payload": {"method": method, "path": path, "body": body},
+        "payload": payload,
     });
     dc.send_text(frame.to_string()).await.context("send rpc frame")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -836,17 +918,14 @@ async fn rpc_request(
                 }
                 let value: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
                 if value.get("requestId").and_then(Value::as_str) == Some(request_id) {
-                    if let Some(result) = value.get("result") {
-                        return Ok(result.clone());
-                    }
-                    bail!("rpc error frame: {}", value.get("error").map(|e| e.to_string()).unwrap_or_default());
+                    return Ok(value);
                 }
             }
             Ok(None) => bail!("channel closed waiting rpc response"),
-            Err(_) => bail!("timeout waiting rpc response for {path}"),
+            Err(_) => bail!("timeout waiting rpc response for {request_id}"),
         }
     }
-    bail!("timeout waiting rpc response for {path}")
+    bail!("timeout waiting rpc response for {request_id}")
 }
 
 fn find_first_agent_id(body: &Value) -> Option<String> {
@@ -859,4 +938,325 @@ fn find_first_agent_id(body: &Value) -> Option<String> {
         .and_then(|a| a.get("id").or_else(|| a.get("agentId")))
         .and_then(Value::as_str)
         .map(|s| s.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Harness extras: conversation page, attachment upload/download, interrupt.
+// Only compiled-in code paths reachable with OPENBOT_SIM_TICKET set.
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    format!("{:x}", hasher.finalize())
+}
+
+fn encode_file_chunk(transfer_id: &str, offset: u64, bytes: &[u8]) -> Vec<u8> {
+    let id = transfer_id.as_bytes();
+    let mut out = Vec::with_capacity(10 + id.len() + bytes.len());
+    out.push(2u8);
+    out.push(id.len() as u8);
+    out.extend_from_slice(id);
+    out.extend_from_slice(&offset.to_be_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Reassemble raw `files`-channel chunk frames (already unwrapped from OBW2).
+fn assemble_file_chunks(frames: &[Vec<u8>]) -> Option<(String, Vec<u8>)> {
+    let mut transfer_id = String::new();
+    let mut total = 0usize;
+    let mut parts: Vec<(u64, Vec<u8>)> = Vec::new();
+    for frame in frames {
+        if frame.len() < 12 || frame[0] != 2 {
+            return None;
+        }
+        let id_len = frame[1] as usize;
+        if id_len == 0 || frame.len() < 10 + id_len {
+            return None;
+        }
+        let id = std::str::from_utf8(&frame[2..2 + id_len]).ok()?.to_string();
+        let offset = u64::from_be_bytes(frame[2 + id_len..10 + id_len].try_into().ok()?);
+        let payload = &frame[10 + id_len..];
+        transfer_id = id;
+        total = total.max(offset as usize + payload.len());
+        parts.push((offset, payload.to_vec()));
+    }
+    let mut buf = vec![0u8; total];
+    for (offset, payload) in parts {
+        let at = offset as usize;
+        buf[at..at + payload.len()].copy_from_slice(&payload);
+    }
+    Some((transfer_id, buf))
+}
+
+async fn wait_files_text(
+    rx: &mut mpsc::Receiver<Incoming>,
+    needle: &str,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(incoming)) if incoming.kind == "files" && incoming.text.contains(needle) => {
+                return Ok(incoming.text);
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    bail!("timeout waiting files frame {needle}")
+}
+
+async fn rpc_frame_collect_files(
+    dc: &Arc<webrtc::data_channel::RTCDataChannel>,
+    rx: &mut mpsc::Receiver<Incoming>,
+    request_id: &str,
+    payload: Value,
+) -> Result<(Value, Vec<Vec<u8>>, Vec<String>)> {
+    let frame = json!({
+        "version": 2, "type": "request", "requestId": request_id,
+        "operation": "http.request",
+        "payload": payload,
+    });
+    dc.send_text(frame.to_string()).await.context("send rpc frame")?;
+    let mut binaries: Vec<Vec<u8>> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut response: Option<Value> = None;
+    let mut complete_seen = false;
+    let hard_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < hard_deadline {
+        let wait = if response.is_some() {
+            Duration::from_millis(1500)
+        } else {
+            hard_deadline.saturating_duration_since(tokio::time::Instant::now())
+        };
+        match tokio::time::timeout(wait, rx.recv()).await {
+            Ok(Some(incoming)) => {
+                if incoming.kind == "files" {
+                    match incoming.binary {
+                        Some(bytes) => binaries.push(bytes),
+                        None => {
+                            if incoming.text.contains("\"file-complete\"") {
+                                complete_seen = true;
+                            }
+                            texts.push(incoming.text);
+                        }
+                    }
+                    if complete_seen && response.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                if incoming.kind == "rpc" {
+                    let value: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
+                    if value.get("requestId").and_then(Value::as_str) == Some(request_id) {
+                        response = Some(value);
+                        if complete_seen {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                if response.is_some() {
+                    break;
+                }
+                bail!("timeout waiting rpc response for {request_id}");
+            }
+        }
+    }
+    match response {
+        Some(frame) => Ok((frame, binaries, texts)),
+        None => bail!("timeout waiting rpc response for {request_id}"),
+    }
+}
+
+async fn harness_extras(
+    rpc: &Arc<webrtc::data_channel::RTCDataChannel>,
+    files: Option<&Arc<webrtc::data_channel::RTCDataChannel>>,
+    rx: &mut mpsc::Receiver<Incoming>,
+    agent_id: &str,
+) -> Result<()> {
+    let files = files
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no files channel"))?;
+
+    // conversation-page over the rpc channel
+    let page = rpc_request(
+        rpc,
+        rx,
+        "sim-page",
+        "GET",
+        &format!("/v1/agents/{agent_id}/conversation-page?limit=10"),
+        json!(null),
+    )
+    .await?;
+    let page_ok = page.get("status").and_then(Value::as_u64) == Some(200)
+        && page.pointer("/body/messages").and_then(Value::as_array).is_some()
+        && page.pointer("/body/pageInfo").is_some();
+    step("conversation-page", page_ok, "");
+
+    // Upload an attachment: files channel (file-open + chunk + file-complete),
+    // then POST /v1/attachments with bodyTransferId.
+    let payload = b"openbot e2e attachment payload\n".repeat(200);
+    let sha = sha256_hex(&payload);
+    let transfer_id = "sim-upload-1";
+    let open = json!({
+        "version": 2, "type": "file-open", "transferId": transfer_id,
+        "name": "nota.txt", "size": payload.len(), "mimeType": "text/plain", "sha256": sha,
+    });
+    files
+        .send_text(open.to_string())
+        .await
+        .context("send file-open")?;
+    wait_files_text(rx, "\"file-ack\"", Duration::from_secs(10)).await?;
+    let chunk = encode_file_chunk(transfer_id, 0, &payload);
+    for frame in encode_binary_frames(0x51ab_cdef, &chunk) {
+        files.send(&Bytes::from(frame)).await.context("send upload chunk")?;
+    }
+    // The host dispatches each channel frame on its own spawned task, so the
+    // binary chunk and the file-complete control can race. Give the chunk task
+    // time to record the received bytes before completing the transfer.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    files
+        .send_text(json!({"version": 2, "type": "file-complete", "transferId": transfer_id}).to_string())
+        .await
+        .context("send file-complete")?;
+
+    let attach_payload = json!({
+        "method": "POST",
+        "path": "/v1/attachments?name=nota.txt",
+        "body": Value::Null,
+        "bodyTransferId": transfer_id,
+        "contentType": "text/plain",
+        "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"],
+    });
+    // file-complete and the attachment request are handled by separate spawned
+    // tasks on the host, so retry while the staged upload is not complete yet.
+    let mut attach = Value::Null;
+    for attempt in 0..20 {
+        let request_id = format!("sim-attach-{attempt}");
+        let frame = rpc_frame(rpc, rx, &request_id, attach_payload.clone()).await?;
+        attach = frame;
+        let status = attach.pointer("/result/status").and_then(Value::as_u64);
+        if status == Some(201) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let attach_status = attach.pointer("/result/status").and_then(Value::as_u64);
+    let attachment_id = attach
+        .pointer("/result/body/id")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string());
+    step(
+        "attachment-upload",
+        attach_status == Some(201) && attachment_id.is_some(),
+        &format!("status={attach_status:?}"),
+    );
+
+    // Download it back: GET /v1/attachments/<id> streams the file over `files`.
+    if let Some(id) = attachment_id {
+        let download_payload = json!({
+            "method": "GET",
+            "path": format!("/v1/attachments/{id}"),
+            "body": Value::Null,
+            "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"],
+        });
+        let (frame, binaries, texts) =
+            rpc_frame_collect_files(rpc, rx, "sim-download", download_payload).await?;
+        let assembled = assemble_file_chunks(&binaries);
+        let size_ok = frame
+            .pointer("/result/file/size")
+            .and_then(Value::as_u64)
+            == Some(payload.len() as u64);
+        let bytes_ok = assembled
+            .as_ref()
+            .map(|(_, bytes)| bytes.as_slice() == payload.as_slice())
+            .unwrap_or(false);
+        let complete_ok = texts.iter().any(|text| text.contains("\"file-complete\""));
+        step(
+            "attachment-download",
+            frame.pointer("/result/status").and_then(Value::as_u64) == Some(200)
+                && size_ok
+                && bytes_ok
+                && complete_ok,
+            &format!(
+                "bytes={}",
+                assembled.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
+            ),
+        );
+    } else {
+        step("attachment-download", false, "no attachment id");
+    }
+
+    Ok(())
+}
+
+async fn interrupt_and_check(
+    rpc: &Arc<webrtc::data_channel::RTCDataChannel>,
+    rx: &mut mpsc::Receiver<Incoming>,
+    agent_id: &str,
+) -> Result<()> {
+    let payload = json!({
+        "method": "POST",
+        "path": format!("/v1/agents/{agent_id}/interrupt"),
+        "body": Value::Null,
+        "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"],
+    });
+    let frame = json!({
+        "version": 2, "type": "request", "requestId": "sim-interrupt",
+        "operation": "http.request",
+        "payload": payload,
+    });
+    rpc.send_text(frame.to_string()).await.context("send interrupt")?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let mut cancelled = false;
+    let mut interrupted = false;
+    let mut chat_response = false;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(incoming)) if incoming.kind == "rpc" => {
+                let value: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
+                match value.get("requestId").and_then(Value::as_str) {
+                    Some("sim-interrupt") => {
+                        cancelled = value
+                            .pointer("/result/body/cancelled")
+                            .and_then(Value::as_bool)
+                            == Some(true);
+                    }
+                    Some("sim-msg") => chat_response = true,
+                    _ => {}
+                }
+            }
+            Ok(Some(incoming)) if incoming.kind == "events" => {
+                let value: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
+                if value.pointer("/payload/type").and_then(Value::as_str) == Some("turn-completed")
+                    && value.pointer("/payload/status").and_then(Value::as_str)
+                        == Some("interrupted")
+                {
+                    interrupted = true;
+                }
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+        if cancelled && (interrupted || chat_response) {
+            break;
+        }
+    }
+    step(
+        "interrupt",
+        cancelled && interrupted,
+        &format!("cancelled={cancelled} interrupted={interrupted} chat_response={chat_response}"),
+    );
+    if !(cancelled && interrupted) {
+        bail!("interrupt did not stop the running turn");
+    }
+    Ok(())
 }

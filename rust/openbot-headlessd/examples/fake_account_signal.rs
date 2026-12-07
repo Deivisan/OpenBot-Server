@@ -181,7 +181,6 @@ struct Peers {
 struct AppState {
     cfg: Config,
     ws_url: String,
-    http_port: u16,
     peers: Mutex<Peers>,
 }
 
@@ -360,7 +359,6 @@ async fn run_server(host_id: String, info_path: String) -> Result<()> {
     let st = Arc::new(AppState {
         cfg,
         ws_url: ws_url.clone(),
-        http_port,
         peers: Mutex::new(Peers {
             host: None,
             client: None,
@@ -408,8 +406,27 @@ async fn run_server(host_id: String, info_path: String) -> Result<()> {
         .route("/health/ready", get(health))
         .with_state(st);
 
-    axum::serve(http_listener, router).await?;
+    tokio::select! {
+        served = axum::serve(http_listener, router) => served?,
+        _ = shutdown_signal() => {}
+    }
     Ok(())
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = match signal(SignalKind::terminate()) {
+        Ok(term) => term,
+        Err(_) => return,
+    };
+    let mut int = match signal(SignalKind::interrupt()) {
+        Ok(int) => int,
+        Err(_) => return,
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
 }
 
 fn write_session(dir: &str, token: &str) -> Result<()> {

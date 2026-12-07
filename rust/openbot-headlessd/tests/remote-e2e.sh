@@ -1,0 +1,236 @@
+#!/bin/sh
+# remote-e2e.sh — offline end-to-end test of the Rust host remote path.
+#
+#   sh tests/remote-e2e.sh            # uses target/release (build first)
+#   sh tests/remote-e2e.sh --build    # cargo build --release --examples, then run
+#
+# No internet, no real account, no ~/.config/OpenBot: a local fake account +
+# Signal gateway (examples/fake_account_signal.rs) issues the ES256 ticket and
+# relays WebRTC signalling, while app_sim plays the phone:
+#
+#   register -> ticket -> Signal hello -> peer-ready -> offer/answer ->
+#   Ed25519 auth -> rpc http.request -> compatibility/agents/conversation-page
+#   -> chat with streaming -> attachment upload+download -> interrupt.
+#
+# PASS/FAIL per stage, exit code 0 only if every stage passed.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
+bin="${SMOKE_BIN:-$root/target/release/openbot-headlessd}"
+fake="$root/target/release/examples/fake_account_signal"
+sim="$root/target/release/examples/app_sim"
+
+[ "${1:-}" = "--build" ] && (cd "$root" && cargo build --release --examples)
+[ -x "$bin" ] || { echo "missing $bin (run with --build)" >&2; exit 1; }
+[ -x "$fake" ] || { echo "missing $fake (run with --build)" >&2; exit 1; }
+[ -x "$sim" ] || { echo "missing $sim (run with --build)" >&2; exit 1; }
+for tool in openssl sqlite3 python3 curl; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "$tool not found" >&2; exit 1; }
+done
+
+mkdir -p /tmp/opencode
+run=$(mktemp -d /tmp/opencode/remote-e2e.XXXXXX)
+ud="$run/userData"
+work="$run/work"
+control="$run/control"
+mkdir -p "$ud" "$work" "$control"
+fail=0
+host_pid=""
+fake_pid=""
+
+say() { printf '%s\n' "$*"; }
+ok() { say "PASS $*"; }
+no() { say "FAIL $*"; fail=1; }
+
+cleanup() {
+  [ -n "$host_pid" ] && kill -TERM "$host_pid" 2>/dev/null || true
+  [ -n "$fake_pid" ] && kill -TERM "$fake_pid" 2>/dev/null || true
+  if [ "$fail" -ne 0 ]; then
+    say "--- artifacts kept in $run"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+wait_file() {
+  i=0
+  while [ ! -f "$1" ] && [ "$i" -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+  [ -f "$1" ]
+}
+wait_log() {
+  i=0
+  while ! grep -q "$1" "$2" 2>/dev/null && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+  grep -q "$1" "$2" 2>/dev/null
+}
+wait_socket() {
+  i=0
+  while [ ! -S "$1" ] && [ "$i" -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+  [ -S "$1" ]
+}
+
+# --- identity: host Ed25519 key + userData store ---------------------------
+openssl genpkey -algorithm ed25519 -out "$run/host-priv.pem" 2>/dev/null
+openssl pkey -in "$run/host-priv.pem" -pubout -out "$run/host-pub.pem" 2>/dev/null
+host_id=$(cat /proc/sys/kernel/random/uuid)
+
+openssl rand -base64 32 | tr -d '\n' >"$ud/secret-storage.key"
+"$fake" --write-session "$ud" "sim-session-token" || { no "session blob"; exit 1; }
+
+python3 - "$run/host-pub.pem" "$run/host-priv.pem" "$host_id" "$ud/openbot-team-server-v2.json" <<'PY'
+import json, sys
+pub = open(sys.argv[1]).read()
+priv = open(sys.argv[2]).read()
+host_id = sys.argv[3]
+store = {
+    "activeAccountId": "acct-sim",
+    "hosts": [{
+        "serverId": host_id,
+        "serverName": "SimHost",
+        "publicKey": pub,
+        "privateKey": priv,
+        "members": [{"id": "member-owner", "accountId": "acct-sim", "role": "owner"}],
+    }],
+}
+json.dump(store, open(sys.argv[4], "w"))
+PY
+
+# --- projection DB the rpc routes read/write -------------------------------
+sqlite3 "$ud/openbot.db" "PRAGMA journal_mode=WAL;" >/dev/null
+sqlite3 "$ud/openbot.db" <<'SQL'
+CREATE TABLE projection_threads (
+  thread_id TEXT PRIMARY KEY, agent_id TEXT, title TEXT, active_turn_id TEXT,
+  created_at TEXT, updated_at TEXT, last_event_sequence INTEGER
+);
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY, thread_id TEXT, model TEXT, updated_at TEXT,
+  sort_order INTEGER, agent_json TEXT, last_event_sequence INTEGER
+);
+CREATE TABLE projection_thread_messages (
+  thread_id TEXT, message_id TEXT, turn_id TEXT, author TEXT, status TEXT,
+  item_type TEXT, created_at TEXT, ordinal INTEGER, message_json TEXT,
+  last_event_sequence INTEGER, group_start TEXT, group_first INTEGER,
+  group_id TEXT, turn_rank INTEGER
+);
+CREATE TABLE projection_attachments (
+  attachment_id TEXT, owner_kind TEXT, owner_id TEXT, name TEXT, path TEXT,
+  metadata_json TEXT, created_at TEXT, last_event_sequence INTEGER
+);
+CREATE TABLE projection_thread_reads (
+  thread_id TEXT, member_id TEXT, through_message_id TEXT, updated_at TEXT,
+  UNIQUE(thread_id, member_id)
+);
+CREATE TABLE projection_channels (channel_id TEXT PRIMARY KEY, channel_json TEXT);
+INSERT INTO projection_threads VALUES
+  ('openbot-thread-agent-sim','agent-sim','Sim Agent',NULL,
+   '2026-12-07T00:00:00.000Z','2026-12-07T00:00:00.000Z',0);
+INSERT INTO projection_agents VALUES
+  ('agent-sim','openbot-thread-agent-sim','fake/model','2026-12-07T00:00:00.000Z',0,
+   '{"id":"agent-sim","name":"Sim Agent","provider":"fake","model":"fake/model","reasoningEffort":"medium","threadId":"openbot-thread-agent-sim","workspacePath":"","updatedAt":"2026-12-07T00:00:00.000Z","avatarSeed":"agent-sim","avatarHue":null,"avatarUrl":null}',
+   0);
+INSERT INTO projection_thread_messages VALUES
+  ('openbot-thread-agent-sim','seed-user-1','seed-turn-1','user','completed',NULL,
+   '2026-12-07T00:00:01.000Z',1,
+   '{"id":"seed-user-1","author":"user","source":"user","text":"hello seed","attachments":[],"replyToMessageId":null,"delivery":{"id":"seed-delivery-1","status":"completed","position":null},"createdAt":"2026-12-07T00:00:01.000Z","status":"completed","reactions":[],"reaction":null,"turnId":"seed-turn-1"}',
+   1,'2026-12-07T00:00:01.000Z',1,'turn:seed-turn-1',0);
+INSERT INTO projection_thread_messages VALUES
+  ('openbot-thread-agent-sim','seed-turn-1:assistant','seed-turn-1','assistant','completed','final_answer',
+   '2026-12-07T00:00:02.000Z',2,
+   '{"id":"seed-turn-1:assistant","turnId":"seed-turn-1","author":"assistant","text":"seed reply","createdAt":"2026-12-07T00:00:02.000Z","status":"completed","itemType":"final_answer","reactions":[],"reaction":null}',
+   2,'2026-12-07T00:00:01.000Z',1,'turn:seed-turn-1',3);
+UPDATE projection_threads SET last_event_sequence = 2 WHERE thread_id = 'openbot-thread-agent-sim';
+SQL
+[ -f "$ud/openbot.db" ] && ok "userData + projection db" || no "projection db"
+
+# --- fake account + Signal gateway -----------------------------------------
+"$fake" --host-id "$host_id" --info "$run/fake.json" >"$run/fake.log" 2>&1 &
+fake_pid=$!
+if wait_file "$run/fake.json"; then ok "fake account/signal up"; else
+  no "fake account/signal did not start"; cat "$run/fake.log"; exit 1
+fi
+http_port=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["httpPort"])' "$run/fake.json")
+
+curl -sS --max-time 10 "http://127.0.0.1:$http_port/sim/ticket" -o "$run/sim.json"
+python3 - "$run/sim.json" "$run/sim.env" <<'PY'
+import json, shlex, sys
+d = json.load(open(sys.argv[1]))
+lines = [
+    ("OPENBOT_SIM_TICKET", d["ticket"]),
+    ("OPENBOT_SIM_SIGNAL_URL", d["signalUrl"]),
+    ("OPENBOT_SIM_SESSION_ID", d["sessionId"]),
+    ("OPENBOT_SIM_CLIENT_SEED", d["clientSeed"]),
+]
+with open(sys.argv[2], "w") as fh:
+    for key, value in lines:
+        fh.write(f"export {key}={shlex.quote(value)}\n")
+PY
+
+# --- host ------------------------------------------------------------------
+cat >"$run/fake-agent" <<EOF
+#!/bin/sh
+exec env FAKE_AGENT_HANG=1 python3 "$here/fake-agent.py" "\$@"
+EOF
+chmod +x "$run/fake-agent"
+
+OPENBOT_HEADLESS_USER_DATA="$ud" \
+OPENBOT_AUTH_API_URL="http://127.0.0.1:$http_port" \
+OPENBOT_HEADLESS_PUBLISH=1 \
+OPENBOT_HEADLESS_SIGNAL=1 \
+OPENBOT_HEADLESS_ACP_BIN="$run/fake-agent" \
+OPENBOT_HEADLESS_CONTROL_DIR="$control" \
+OPENBOT_HEADLESS_WORKDIR="$work" \
+OPENBOT_HEADLESS_LOG="$run/host.log" \
+"$bin" >"$run/host.log" 2>&1 &
+host_pid=$!
+
+if wait_socket "$control/control.sock"; then ok "host control socket"; else
+  no "host socket not created"; cat "$run/host.log"; exit 1
+fi
+if wait_log "\[signal\] connected type=hello" "$run/host.log"; then
+  ok "host registered + signal hello"
+else
+  no "host never reached signal"; tail -n 30 "$run/host.log"; exit 1
+fi
+
+# --- app simulator (phone) -------------------------------------------------
+set -a
+. "$run/sim.env"
+set +a
+
+sim_ok=0
+if OPENBOT_USER_DATA="$ud" OPENBOT_SIM_INTERRUPT=1 timeout 150 "$sim" >"$run/sim.log" 2>&1; then
+  sim_ok=1
+else
+  sim_ok=0
+fi
+
+say "--- app_sim ---"
+cat "$run/sim.log"
+
+check_step() {
+  if grep -q "^\[sim\] PASS $1 " "$run/sim.log"; then ok "$1"; else no "$1"; fi
+}
+check_step compatibility
+check_step agents
+check_step conversation-page
+check_step chat-reply
+check_step attachment-upload
+check_step attachment-download
+check_step interrupt
+
+[ "$sim_ok" = 1 ] && grep -q '^\[sim\] RESULT PASS' "$run/sim.log" && ok "app_sim RESULT PASS" ||
+  no "app_sim did not finish cleanly"
+
+if grep -Eiq 'panicked|fatal|thread .* panic' "$run/host.log"; then
+  no "host log has a panic/fatal error"
+  grep -Ein 'panicked|fatal|panic' "$run/host.log" | tail -n 10
+else
+  ok "host log clean (no panic/fatal)"
+fi
+
+printf '\n'
+if [ "$fail" -eq 0 ]; then
+  echo "REMOTE E2E PASS"
+else
+  echo "REMOTE E2E FAILED"
+  exit 1
+fi
