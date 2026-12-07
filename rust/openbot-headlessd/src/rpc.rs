@@ -94,6 +94,8 @@ mod agent_folders;
 mod threads;
 #[path = "thread_archive.rs"]
 mod thread_archive;
+#[path = "thread_requests.rs"]
+mod thread_requests;
 
 #[path = "instructions.rs"]
 mod instructions;
@@ -778,6 +780,7 @@ async fn dispatch_http(
                         "cache-expiry-compaction-v1",
                         "agent-session-settings-v1",
                         "agent-folders-v1",
+                        "agent-thread-requests-v1",
                     ],
                     "absent": [],
                 }),
@@ -1614,6 +1617,9 @@ async fn dispatch_http(
         }
         ("POST", ["v1", "agent-threads", "read-older"]) => {
             Ok((http_result(200, threads::read_older(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-thread-requests", "list"]) => {
+            Ok((http_result(200, thread_requests::list(ctx, &body).await?), Vec::new()))
         }
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
         // prompt-cache-ttl-pi-v1 alias, context-compaction-sizes-v1,
