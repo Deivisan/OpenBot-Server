@@ -57,7 +57,7 @@ struct Identity {
     secret_pem: String,
 }
 
-fn user_data_dir() -> PathBuf {
+pub(crate) fn user_data_dir() -> PathBuf {
     if let Ok(v) = std::env::var("OPENBOT_HEADLESS_USER_DATA") {
         if !v.is_empty() {
             return PathBuf::from(v);
@@ -365,6 +365,8 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
         events: Some(event_tx.clone()),
         files: std::sync::Arc::new(crate::files::Store::new(&dir)),
     };
+    // Routines fire from the host itself: one scheduler pass every 30 s.
+    tokio::spawn(crate::rpc::scheduler_loop(std::sync::Arc::new(ctx.clone())));
     loop {
         let bearer = fetch_bearer(&client, &session).await;
         let (signal_url, ticket) = match ticket(&client, &session, &identity, &bearer, &machine_token).await {

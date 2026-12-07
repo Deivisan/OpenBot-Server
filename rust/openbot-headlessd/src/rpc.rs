@@ -79,6 +79,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 #[derive(Clone)]
@@ -712,6 +713,7 @@ async fn dispatch_http(
                         "message-delete-v1",
                         "context-reset-v1",
                         "agent-memories-v1",
+                        "agent-routines-v1",
                     ],
                     "absent": [],
                 }),
@@ -1124,6 +1126,38 @@ async fn dispatch_http(
         }
         ("GET" | "POST", ["v1", "model-steering", "list"]) => {
             Ok((http_result(200, model_steering(ctx).await), Vec::new()))
+        }
+        // Agent routines: CRUD, manual test and run history. The scheduler in
+        // `scheduler_loop` fires the due ones even with no app connected.
+        ("GET", ["v1", "agents", agent_id, "routines"]) => Ok((
+            http_result(200, Value::Array(load_routines(ctx, agent_id).await)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agents", agent_id, "routines"]) => {
+            let routine = save_routine(ctx, agent_id, None, &body).await?;
+            notify_agent(ctx, "routines-changed", agent_id).await;
+            Ok((http_result(200, routine), Vec::new()))
+        }
+        ("PATCH", ["v1", "agents", agent_id, "routines", routine_id]) => {
+            let routine = save_routine(ctx, agent_id, Some(routine_id), &body).await?;
+            notify_agent(ctx, "routines-changed", agent_id).await;
+            Ok((http_result(200, routine), Vec::new()))
+        }
+        ("DELETE", ["v1", "agents", agent_id, "routines", routine_id]) => {
+            delete_routine(ctx, agent_id, routine_id).await?;
+            notify_agent(ctx, "routines-changed", agent_id).await;
+            Ok((http_result(204, json!({})), Vec::new()))
+        }
+        ("POST", ["v1", "agents", agent_id, "routines", routine_id, "test"]) => {
+            let run = run_routine_now(ctx, agent_id, routine_id, Some("test")).await?;
+            Ok((http_result(200, run), Vec::new()))
+        }
+        ("GET", ["v1", "agents", agent_id, "routines", routine_id, "runs"]) => {
+            let limit = query_get(&query, "limit")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(50);
+            let runs = list_routine_runs(ctx, agent_id, routine_id, limit).await;
+            Ok((http_result(200, Value::Array(runs)), Vec::new()))
         }
         _ => Err(RpcError::unsupported("route not supported by the Rust host yet")),
     }
@@ -1931,6 +1965,559 @@ async fn persist_turn_assistant(
             None
         }
     }
+}
+
+// ---- routines ---------------------------------------------------------------
+
+/// `Routine[]` for one agent, joined with its trigger row.
+async fn load_routines(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
+    let query = format!(
+        "SELECT r.routine_id, r.agent_id, r.name, r.instruction, r.active, r.timezone, \
+                r.created_at, r.updated_at, r.limit_policy, r.missed_policy, r.run_in, \
+                t.trigger_id, t.schedule_json, t.next_run_at, \
+                t.created_at AS trigger_created_at, t.updated_at AS trigger_updated_at \
+         FROM projection_agent_routines r \
+         LEFT JOIN projection_routine_triggers t ON t.routine_id = r.routine_id \
+         WHERE r.agent_id = {agent} \
+         ORDER BY r.created_at DESC, r.routine_id DESC LIMIT 200;",
+        agent = sql_lit(agent_id)
+    );
+    sqlite_json_rows(ctx, &query)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(routine_wire)
+        .collect()
+}
+
+/// One `Routine` from the joined projection row (`isRoutine` in the app).
+fn routine_wire(row: &Value) -> Option<Value> {
+    let id = row.get("routine_id").and_then(Value::as_str)?;
+    let agent_id = row.get("agent_id").and_then(Value::as_str)?;
+    let name = row.get("name").and_then(Value::as_str)?;
+    let instruction = row.get("instruction").and_then(Value::as_str)?;
+    let timezone = row.get("timezone").and_then(Value::as_str)?;
+    let schedule: Value = row
+        .get("schedule_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| json!({"kind": "daily", "time": "09:00"}));
+    let mut routine = json!({
+        "id": id,
+        "agentId": agent_id,
+        "name": name,
+        "instruction": instruction,
+        "active": row.get("active").and_then(Value::as_i64).unwrap_or(0) != 0,
+        "timezone": timezone,
+        "trigger": {
+            "id": row.get("trigger_id").cloned().unwrap_or(Value::Null),
+            "routineId": id,
+            "schedule": schedule,
+            "nextRunAt": row.get("next_run_at").cloned().unwrap_or(Value::Null),
+            "createdAt": row.get("trigger_created_at").cloned().unwrap_or(Value::Null),
+            "updatedAt": row.get("trigger_updated_at").cloned().unwrap_or(Value::Null),
+        },
+        "createdAt": row.get("created_at").cloned().unwrap_or(Value::Null),
+        "updatedAt": row.get("updated_at").cloned().unwrap_or(Value::Null),
+    });
+    let Some(map) = routine.as_object_mut() else {
+        return None;
+    };
+    for (key, column) in [
+        ("limitPolicy", "limit_policy"),
+        ("missedPolicy", "missed_policy"),
+        ("runIn", "run_in"),
+    ] {
+        if let Some(value) = row.get(column).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+            map.insert(key.to_string(), json!(value));
+        }
+    }
+    Some(routine)
+}
+
+/// `RoutineRun` from `projection_routine_runs`.
+fn routine_run_wire(row: &Value) -> Option<Value> {
+    let id = row.get("run_id").and_then(Value::as_str)?;
+    let mut run = json!({
+        "id": id,
+        "agentId": row.get("agent_id").cloned().unwrap_or(Value::Null),
+        "routineId": row.get("routine_id").cloned().unwrap_or(Value::Null),
+        "triggerId": row.get("trigger_id").cloned().filter(|v| !v.is_null()),
+        "kind": row.get("run_kind").cloned().unwrap_or(Value::Null),
+        "scheduledFor": row.get("scheduled_for").cloned().unwrap_or(Value::Null),
+        "routineName": row.get("routine_name").cloned().unwrap_or(Value::Null),
+        "instruction": row.get("instruction").cloned().unwrap_or(Value::Null),
+        "status": row.get("status").cloned().unwrap_or(Value::Null),
+        "error": row.get("error").cloned().unwrap_or(Value::Null),
+        "createdAt": row.get("created_at").cloned().unwrap_or(Value::Null),
+        "updatedAt": row.get("updated_at").cloned().unwrap_or(Value::Null),
+        "deliveryId": row.get("delivery_id").cloned().filter(|v| !v.is_null()),
+    });
+    let Some(map) = run.as_object_mut() else {
+        return None;
+    };
+    if let Some(source) = row.get("run_source").and_then(Value::as_str) {
+        map.insert("source".to_string(), json!(source));
+    }
+    if let Some(count) = row.get("missed_count").and_then(Value::as_i64).filter(|n| *n >= 1) {
+        map.insert(
+            "missed".to_string(),
+            json!({
+                "count": count,
+                "until": row.get("missed_until").cloned().filter(|v| !v.is_null()),
+            }),
+        );
+    }
+    Some(run)
+}
+
+async fn load_routine_row(ctx: &Ctx, agent_id: &str, routine_id: &str) -> Result<Value, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT r.routine_id, r.agent_id, r.name, r.instruction, r.active, r.timezone, \
+                    r.created_at, r.updated_at, r.limit_policy, r.missed_policy, r.run_in, \
+                    t.trigger_id, t.schedule_json, t.next_run_at, \
+                    t.created_at AS trigger_created_at, t.updated_at AS trigger_updated_at \
+             FROM projection_agent_routines r \
+             LEFT JOIN projection_routine_triggers t ON t.routine_id = r.routine_id \
+             WHERE r.routine_id = {routine} AND r.agent_id = {agent} LIMIT 1;",
+            routine = sql_lit(routine_id),
+            agent = sql_lit(agent_id),
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    rows.first()
+        .and_then(routine_wire)
+        .ok_or_else(|| RpcError::new("not_found", "routine not found", 404))
+}
+
+fn bounded_text(body: &Value, key: &str, max: usize) -> Option<String> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.chars().count() <= max)
+        .map(str::to_string)
+}
+
+/// Creates (`routine_id: None`) or updates one routine, recomputing
+/// `nextRunAt` from the schedule in the routine's own timezone.
+async fn save_routine(
+    ctx: &Ctx,
+    agent_id: &str,
+    routine_id: Option<&str>,
+    body: &Value,
+) -> Result<Value, RpcError> {
+    let existing = match routine_id {
+        Some(id) => Some(load_routine_row(ctx, agent_id, id).await?),
+        None => None,
+    };
+    let pick = |key: &str| -> Option<String> {
+        bounded_text(body, key, 4_000).or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|routine| routine.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+    };
+    let name = pick("name").ok_or_else(|| invalid_request("name is required"))?;
+    if name.chars().count() > 120 {
+        return Err(invalid_request("name is too long"));
+    }
+    let instruction = pick("instruction").ok_or_else(|| invalid_request("instruction is required"))?;
+    let timezone = pick("timezone").ok_or_else(|| invalid_request("timezone is required"))?;
+    let schedule = body
+        .get("schedule")
+        .cloned()
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|routine| routine.get("trigger"))
+                .and_then(|trigger| trigger.get("schedule"))
+                .cloned()
+        })
+        .ok_or_else(|| invalid_request("schedule is required"))?;
+    let active = body
+        .get("active")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|routine| routine.get("active"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true);
+    let limit_policy = pick("limitPolicy").unwrap_or_else(|| "wait".to_string());
+    let missed_policy = pick("missedPolicy").unwrap_or_else(|| "skip".to_string());
+    let run_in = pick("runIn").unwrap_or_else(|| "chat".to_string());
+    if !["wait", "skip"].contains(&limit_policy.as_str()) {
+        return Err(invalid_request("limitPolicy is invalid"));
+    }
+    if !["skip", "run-once"].contains(&missed_policy.as_str()) {
+        return Err(invalid_request("missedPolicy is invalid"));
+    }
+    if !["chat", "thread"].contains(&run_in.as_str()) {
+        return Err(invalid_request("runIn is invalid"));
+    }
+    let now = Utc::now();
+    let next = crate::routines::next_occurrence(&schedule, &timezone, now)
+        .map_err(|reason| invalid_request(&reason))?;
+    let now_text = now_rfc3339();
+    let next_text = rfc3339_millis(next);
+
+    let routine_id = routine_id.map(str::to_string).unwrap_or_else(new_uuid);
+    let trigger_id = existing
+        .as_ref()
+        .and_then(|routine| routine.get("trigger"))
+        .and_then(|trigger| trigger.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(new_uuid);
+    let created_at = existing
+        .as_ref()
+        .and_then(|routine| routine.get("createdAt"))
+        .and_then(Value::as_str)
+        .unwrap_or(&now_text)
+        .to_string();
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_agent_routines \
+           (routine_id, agent_id, name, instruction, active, timezone, created_at, updated_at, \
+            last_event_sequence, limit_policy, missed_policy, run_in) \
+         VALUES ({routine}, {agent}, {name}, {instruction}, {active}, {timezone}, {created}, {now}, \
+           COALESCE((SELECT MAX(last_event_sequence) FROM projection_agent_routines), 0) + 1, \
+           {limit_policy}, {missed_policy}, {run_in}) \
+         ON CONFLICT(routine_id) DO UPDATE SET name = excluded.name, \
+           instruction = excluded.instruction, active = excluded.active, \
+           timezone = excluded.timezone, updated_at = excluded.updated_at, \
+           limit_policy = excluded.limit_policy, missed_policy = excluded.missed_policy, \
+           run_in = excluded.run_in;\n\
+         INSERT INTO projection_routine_triggers \
+           (trigger_id, routine_id, schedule_json, next_run_at, created_at, updated_at, last_event_sequence) \
+         VALUES ({trigger}, {routine}, {schedule}, {next}, {created}, {now}, \
+           COALESCE((SELECT MAX(last_event_sequence) FROM projection_routine_triggers), 0) + 1) \
+         ON CONFLICT(routine_id) DO UPDATE SET schedule_json = excluded.schedule_json, \
+           next_run_at = excluded.next_run_at, updated_at = excluded.updated_at;\n\
+         COMMIT;\n",
+        routine = sql_lit(&routine_id),
+        agent = sql_lit(agent_id),
+        name = sql_lit(&name),
+        instruction = sql_lit(&instruction),
+        active = i32::from(active),
+        timezone = sql_lit(&timezone),
+        created = sql_lit(&created_at),
+        now = sql_lit(&now_text),
+        limit_policy = sql_lit(&limit_policy),
+        missed_policy = sql_lit(&missed_policy),
+        run_in = sql_lit(&run_in),
+        trigger = sql_lit(&trigger_id),
+        schedule = sql_lit(&schedule.to_string()),
+        next = sql_lit(&next_text),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: routine save failed");
+        return Err(RpcError::host_error("cannot save the routine"));
+    }
+    load_routine_row(ctx, agent_id, &routine_id).await
+}
+
+async fn delete_routine(ctx: &Ctx, agent_id: &str, routine_id: &str) -> Result<(), RpcError> {
+    // SQLite foreign keys are off by default, so the trigger goes first.
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         DELETE FROM projection_routine_triggers WHERE routine_id = {routine};\n\
+         DELETE FROM projection_agent_routines WHERE routine_id = {routine} AND agent_id = {agent};\n\
+         COMMIT;\n",
+        routine = sql_lit(routine_id),
+        agent = sql_lit(agent_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: routine delete failed");
+        return Err(RpcError::host_error("cannot delete the routine"));
+    }
+    Ok(())
+}
+
+async fn insert_routine_run(
+    ctx: &Ctx,
+    routine: &Value,
+    kind: &str,
+    source: Option<&str>,
+    scheduled_for: &str,
+) -> Result<String, RpcError> {
+    let run_id = new_uuid();
+    let now = now_rfc3339();
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_routine_runs \
+           (run_id, routine_id, agent_id, trigger_id, run_kind, scheduled_for, routine_name, \
+            instruction, delivery_id, status, error, created_at, updated_at, last_event_sequence, \
+            missed_count, missed_until, run_source) \
+         VALUES ({run}, {routine}, {agent}, {trigger}, {kind}, {scheduled}, {name}, {instruction}, \
+           NULL, 'queued', NULL, {now}, {now}, \
+           COALESCE((SELECT MAX(last_event_sequence) FROM projection_routine_runs), 0) + 1, \
+           NULL, NULL, {source});\n\
+         COMMIT;\n",
+        run = sql_lit(&run_id),
+        routine = sql_lit(
+            routine
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        ),
+        agent = sql_lit(
+            routine
+                .get("agentId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        ),
+        trigger = match routine
+            .get("trigger")
+            .and_then(|trigger| trigger.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => sql_lit(id),
+            None => "NULL".to_string(),
+        },
+        kind = sql_lit(kind),
+        scheduled = sql_lit(scheduled_for),
+        name = sql_lit(
+            routine
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Routine")
+        ),
+        instruction = sql_lit(
+            routine
+                .get("instruction")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        ),
+        now = sql_lit(&now),
+        source = match source {
+            Some(source) => sql_lit(source),
+            None => "NULL".to_string(),
+        },
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: routine run insert failed");
+        return Err(RpcError::host_error("cannot record the routine run"));
+    }
+    Ok(run_id)
+}
+
+async fn finish_routine_run(ctx: &Ctx, run_id: &str, status: &str, error: Option<&str>) {
+    let script = format!(
+        "UPDATE projection_routine_runs SET status = {status}, error = {error}, \
+         updated_at = {now} WHERE run_id = {run};",
+        status = sql_lit(status),
+        error = match error {
+            Some(error) => sql_lit(&error.chars().take(500).collect::<String>()),
+            None => "NULL".to_string(),
+        },
+        now = sql_lit(&now_rfc3339()),
+        run = sql_lit(run_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: routine run update failed");
+    }
+}
+
+async fn load_routine_run(ctx: &Ctx, run_id: &str) -> Result<Value, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT run_id, routine_id, agent_id, trigger_id, run_kind, scheduled_for, \
+                    routine_name, instruction, delivery_id, status, error, created_at, \
+                    updated_at, missed_count, missed_until, run_source \
+             FROM projection_routine_runs WHERE run_id = {run} LIMIT 1;",
+            run = sql_lit(run_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    rows.first()
+        .and_then(routine_run_wire)
+        .ok_or_else(|| RpcError::new("not_found", "routine run not found", 404))
+}
+
+/// Runs the routine's instruction as a normal agent turn, then records the
+/// outcome on the run row.
+async fn execute_routine_run(ctx: &Ctx, routine: &Value, run_id: &str) {
+    finish_routine_run(ctx, run_id, "running", None).await;
+    let agent_id = routine
+        .get("agentId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let instruction = routine
+        .get("instruction")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let result = send_chat(ctx, "", &agent_id, &json!({"text": instruction})).await;
+    match result {
+        Ok(_) => finish_routine_run(ctx, run_id, "succeeded", None).await,
+        Err(error) => {
+            let message = error.message.clone();
+            finish_routine_run(ctx, run_id, "failed", Some(&message)).await;
+        }
+    }
+}
+
+async fn run_routine_now(
+    ctx: &Ctx,
+    agent_id: &str,
+    routine_id: &str,
+    source: Option<&str>,
+) -> Result<Value, RpcError> {
+    let routine = load_routine_row(ctx, agent_id, routine_id).await?;
+    let run_id = insert_routine_run(ctx, &routine, "manual", source, &now_rfc3339()).await?;
+    execute_routine_run(ctx, &routine, &run_id).await;
+    load_routine_run(ctx, &run_id).await
+}
+
+async fn list_routine_runs(ctx: &Ctx, agent_id: &str, routine_id: &str, limit: usize) -> Vec<Value> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT run_id, routine_id, agent_id, trigger_id, run_kind, scheduled_for, \
+                    routine_name, instruction, delivery_id, status, error, created_at, \
+                    updated_at, missed_count, missed_until, run_source \
+             FROM projection_routine_runs \
+             WHERE routine_id = {routine} AND agent_id = {agent} \
+             ORDER BY created_at DESC, run_id DESC LIMIT {limit};",
+            routine = sql_lit(routine_id),
+            agent = sql_lit(agent_id),
+            limit = limit.clamp(1, 200),
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    rows.iter().filter_map(routine_run_wire).collect()
+}
+
+/// One scheduler pass: fires every trigger that is due. Serialised by
+/// [`SCHEDULER_LOCK`] so overlapping ticks cannot run the same routine twice.
+pub async fn scheduler_tick(ctx: &Ctx) {
+    let _guard = SCHEDULER_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    let now = Utc::now();
+    let due = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT r.routine_id, r.agent_id, r.name, r.instruction, r.active, r.timezone, \
+                    r.created_at, r.updated_at, r.limit_policy, r.missed_policy, r.run_in, \
+                    t.trigger_id, t.schedule_json, t.next_run_at, \
+                    t.created_at AS trigger_created_at, t.updated_at AS trigger_updated_at \
+             FROM projection_routine_triggers t \
+             JOIN projection_agent_routines r ON r.routine_id = t.routine_id \
+             WHERE r.active = 1 AND t.next_run_at <= {now} \
+             ORDER BY t.next_run_at LIMIT 8;",
+            now = sql_lit(&rfc3339_millis(now)),
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    for row in due {
+        let Some(routine) = routine_wire(&row) else {
+            continue;
+        };
+        let routine_id = routine.get("id").and_then(Value::as_str).unwrap_or_default();
+        let scheduled_for = routine
+            .get("trigger")
+            .and_then(|trigger| trigger.get("nextRunAt"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let schedule = routine
+            .get("trigger")
+            .and_then(|trigger| trigger.get("schedule"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let timezone = routine
+            .get("timezone")
+            .and_then(Value::as_str)
+            .unwrap_or("UTC");
+        // Advance the trigger first: a failing run must not make the routine
+        // fire again on the next tick.
+        match crate::routines::next_occurrence(&schedule, timezone, now) {
+            Ok(next) => {
+                let script = format!(
+                    "UPDATE projection_routine_triggers SET next_run_at = {next}, updated_at = {now} \
+                     WHERE routine_id = {routine};",
+                    next = sql_lit(&rfc3339_millis(next)),
+                    now = sql_lit(&now_rfc3339()),
+                    routine = sql_lit(routine_id),
+                );
+                let _ = sqlite_exec(ctx, &script).await;
+            }
+            Err(_) => {
+                // A one-off schedule that has passed: retire the routine.
+                let script = format!(
+                    "UPDATE projection_agent_routines SET active = 0, updated_at = {now} \
+                     WHERE routine_id = {routine};",
+                    now = sql_lit(&now_rfc3339()),
+                    routine = sql_lit(routine_id),
+                );
+                let _ = sqlite_exec(ctx, &script).await;
+            }
+        }
+        // "skip" means: drop this occurrence when a run is still going.
+        if routine.get("limitPolicy").and_then(Value::as_str) == Some("skip") {
+            let busy = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT COUNT(*) AS running FROM projection_routine_runs \
+                     WHERE routine_id = {routine} AND status IN ('queued', 'running');",
+                    routine = sql_lit(routine_id)
+                ),
+            )
+            .await
+            .unwrap_or_default()
+            .first()
+            .and_then(|row| row.get("running"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+            if busy > 0 {
+                if let Ok(run_id) = insert_routine_run(ctx, &routine, "scheduled", None, &scheduled_for).await {
+                    finish_routine_run(ctx, &run_id, "cancelled", Some("the previous run was still going")).await;
+                }
+                continue;
+            }
+        }
+        let run = insert_routine_run(ctx, &routine, "scheduled", None, &scheduled_for).await;
+        if let Ok(run_id) = run {
+            execute_routine_run(ctx, &routine, &run_id).await;
+        }
+    }
+}
+
+static SCHEDULER_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+/// Background loop: one tick every 30 s. Runs until the process exits.
+pub async fn scheduler_loop(ctx: Arc<Ctx>) {
+    // Align to the next half minute so a restart does not shift the cadence.
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    loop {
+        scheduler_tick(&ctx).await;
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
+
+/// Emits one of the app's per-agent change events (`routines-changed`,
+/// `memories-changed`, `agents-changed`).
+async fn notify_agent(ctx: &Ctx, kind: &str, agent_id: &str) {
+    if let Some(events) = ctx.events.as_ref() {
+        let _ = emit_event(events, json!({"type": kind, "agentId": agent_id})).await;
+    }
+}
+
+fn rfc3339_millis(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// `AgentMemory[]` for one agent (wire keys match `isAgentMemory`).
@@ -5018,6 +5605,168 @@ mod tests {
             .status()
             .expect("sqlite3");
         assert!(status.success(), "agent fixture");
+    }
+
+    #[tokio::test]
+    async fn routines_create_update_delete_with_a_next_run() {
+        let dir = scratch("rpc-routines");
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, \
+                 agent_id TEXT NOT NULL, name TEXT NOT NULL, instruction TEXT NOT NULL, \
+                 active INTEGER NOT NULL, timezone TEXT NOT NULL, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
+                 limit_policy TEXT NOT NULL DEFAULT 'wait', \
+                 missed_policy TEXT NOT NULL DEFAULT 'skip', \
+                 run_in TEXT NOT NULL DEFAULT 'chat');\
+                 CREATE TABLE projection_routine_triggers (trigger_id TEXT PRIMARY KEY, \
+                 routine_id TEXT NOT NULL, schedule_json TEXT NOT NULL, next_run_at TEXT NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
+                 last_event_sequence INTEGER NOT NULL, UNIQUE(routine_id));\
+                 CREATE TABLE projection_routine_runs (run_id TEXT PRIMARY KEY, \
+                 routine_id TEXT NOT NULL, agent_id TEXT NOT NULL, trigger_id TEXT, \
+                 run_kind TEXT NOT NULL, scheduled_for TEXT NOT NULL, routine_name TEXT NOT NULL, \
+                 instruction TEXT NOT NULL, delivery_id TEXT, status TEXT NOT NULL, error TEXT, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
+                 last_event_sequence INTEGER NOT NULL, missed_count INTEGER, missed_until TEXT, \
+                 run_source TEXT);",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "routines fixture");
+        let ctx = ctx_for(&dir);
+
+        let created = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "routine-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/agents/agent-1/routines",
+                        "body": {
+                            "name": "Briefing",
+                            "instruction": "Resuma as notícias",
+                            "active": true,
+                            "timezone": "America/Sao_Paulo",
+                            "schedule": {"kind": "daily", "time": "08:00"},
+                            "runIn": "chat"
+                        },
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(created["result"]["status"], 200, "{created}");
+        let routine = &created["result"]["body"];
+        assert_eq!(routine["agentId"], "agent-1");
+        assert_eq!(routine["active"], true);
+        assert_eq!(routine["runIn"], "chat");
+        assert_eq!(routine["trigger"]["schedule"]["kind"], "daily");
+        let next_run = routine["trigger"]["nextRunAt"].as_str().unwrap();
+        assert!(next_run.ends_with("Z"), "{next_run}");
+        assert!(chrono::DateTime::parse_from_rfc3339(next_run).unwrap() > Utc::now());
+        let routine_id = routine["id"].as_str().unwrap().to_string();
+
+        let listed = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("routine-2", "GET", "/v1/agents/agent-1/routines", Value::Null),
+            )
+            .await,
+        );
+        let routines = listed["result"]["body"].as_array().cloned().unwrap_or_default();
+        assert_eq!(routines.len(), 1);
+        assert_eq!(routines[0]["id"], routine_id);
+
+        let patched = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "routine-3",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "PATCH",
+                        "path": format!("/v1/agents/agent-1/routines/{routine_id}"),
+                        "body": {
+                            "name": "Briefing da noite",
+                            "schedule": {"kind": "hourly", "minute": 30}
+                        },
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(patched["result"]["body"]["name"], "Briefing da noite");
+        assert_eq!(patched["result"]["body"]["trigger"]["schedule"]["kind"], "hourly");
+        assert_eq!(patched["result"]["body"]["instruction"], "Resuma as notícias");
+
+        let bad = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "routine-4",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "PATCH",
+                        "path": format!("/v1/agents/agent-1/routines/{routine_id}"),
+                        "body": {"schedule": {"kind": "daily", "time": "99:00"}},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(bad["error"]["code"], "invalid_request");
+
+        let deleted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "routine-5",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "DELETE",
+                        "path": format!("/v1/agents/agent-1/routines/{routine_id}"),
+                        "body": null,
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(deleted["result"]["status"], 204, "{deleted}");
+        let left = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "SELECT (SELECT COUNT(*) FROM projection_agent_routines) || '|' || \
+                 (SELECT COUNT(*) FROM projection_routine_triggers);",
+            )
+            .output()
+            .expect("sqlite3 read");
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "0|0");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

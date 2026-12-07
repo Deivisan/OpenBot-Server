@@ -15,6 +15,7 @@ mod acp;
 mod files;
 mod monitor;
 mod remote;
+mod routines;
 mod rpc;
 mod signal;
 
@@ -401,6 +402,18 @@ async fn run() -> anyhow::Result<()> {
             remote::run(publish, acp, workdir, turn).await;
         });
         eprintln!("openbot-headlessd: remote publish enabled");
+    } else {
+        // Without the publish path there is no remote Ctx; the scheduler still
+        // runs so routines fire on a host used only through the local socket.
+        let ctx = rpc::Ctx {
+            acp: Arc::clone(&app.acp),
+            workdir: app.workdir.clone(),
+            user_data: remote::user_data_dir(),
+            turn: Arc::clone(&app.turn),
+            events: None,
+            files: Arc::new(files::Store::new(&remote::user_data_dir())),
+        };
+        tokio::spawn(rpc::scheduler_loop(Arc::new(ctx)));
     }
 
     // Warm the agent in the background: the socket answers first, exactly like

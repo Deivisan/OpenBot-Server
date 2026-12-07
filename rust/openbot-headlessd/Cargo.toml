@@ -26,6 +26,8 @@ futures-util = "0.3"
 webrtc = "0.11"
 bytes = "1"
 jsonwebtoken = "9"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono-tz = "0.10"
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 
 [profile.release]
