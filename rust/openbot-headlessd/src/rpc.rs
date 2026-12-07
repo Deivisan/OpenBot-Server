@@ -1699,22 +1699,22 @@ async fn dispatch_http(
             Ok((http_result(200, agent_settings::agent_settings_read(ctx, &body)?), Vec::new()))
         }
         ("POST", ["v1", "admin", "agents", "settings", "update"]) => {
-            Ok((http_result(200, agent_settings::agent_settings_update(ctx, &body)?), Vec::new()))
+            Ok((http_result(200, agent_settings::agent_settings_update(ctx, &body).await?), Vec::new()))
         }
         ("POST", ["v1", "admin", "agents", "host-settings"]) => {
             Ok((http_result(200, agent_settings::host_settings_read(ctx, &body)?), Vec::new()))
         }
         ("POST", ["v1", "admin", "agents", "host-settings", "update"]) => {
-            Ok((http_result(200, agent_settings::host_settings_update(ctx, &body)?), Vec::new()))
+            Ok((http_result(200, agent_settings::host_settings_update(ctx, &body).await?), Vec::new()))
         }
         ("POST", ["v1", "admin", "agents", "defaults"]) => {
             Ok((http_result(200, agent_settings::agent_defaults_read(ctx)), Vec::new()))
         }
         ("POST", ["v1", "admin", "agents", "defaults", "update"]) => {
-            Ok((http_result(200, agent_settings::agent_defaults_update(ctx, &body)?), Vec::new()))
+            Ok((http_result(200, agent_settings::agent_defaults_update(ctx, &body).await?), Vec::new()))
         }
         ("POST", ["v1", "admin", "agents", "defaults", "choice"]) => {
-            Ok((http_result(200, agent_settings::agent_defaults_choice(ctx, &body)?), Vec::new()))
+            Ok((http_result(200, agent_settings::agent_defaults_choice(ctx, &body).await?), Vec::new()))
         }
         // Host timezone (host-timezone-v1): POST read in the app, GET
         // accepted as well; updates rewrite /etc/localtime only when the

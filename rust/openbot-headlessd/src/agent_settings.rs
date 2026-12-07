@@ -50,8 +50,12 @@ fn store(ctx: &Ctx) -> Value {
     settings::load(ctx, SECTION)
 }
 
-fn persist(ctx: &Ctx, value: &Value) -> Result<(), RpcError> {
-    settings::save(ctx, SECTION, value)
+/// Serialised read-modify-write over the section file (see `settings::mutate`).
+async fn mutate_store<F>(ctx: &Ctx, f: F) -> Result<Value, RpcError>
+where
+    F: FnOnce(&mut Value) -> Result<(), RpcError>,
+{
+    settings::mutate(ctx, SECTION, f).await
 }
 
 /// One agent's settings block under `agents.<id>` (empty object when absent).
@@ -183,21 +187,23 @@ pub(super) fn agent_settings_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     Ok(admin_snapshot(&store(ctx), &agent_id))
 }
 
-pub(super) fn agent_settings_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+pub(super) async fn agent_settings_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = required_agent_id(body)?;
     let access = opt_access(body)?;
     let auto_approve = opt_bool(body, "autoApprove")?;
     if access.is_none() && auto_approve.is_none() {
         return Err(invalid_request("invalid agent settings update"));
     }
-    let mut doc = store(ctx);
-    if let Some(access) = access {
-        set_agent_key(&mut doc, &agent_id, "admin", "access", json!(access));
-    }
-    if let Some(auto_approve) = auto_approve {
-        set_agent_key(&mut doc, &agent_id, "admin", "autoApprove", json!(auto_approve));
-    }
-    persist(ctx, &doc)?;
+    let doc = mutate_store(ctx, |doc| {
+        if let Some(access) = &access {
+            set_agent_key(doc, &agent_id, "admin", "access", json!(access));
+        }
+        if let Some(auto_approve) = auto_approve {
+            set_agent_key(doc, &agent_id, "admin", "autoApprove", json!(auto_approve));
+        }
+        Ok(())
+    })
+    .await?;
     Ok(admin_snapshot(&doc, &agent_id))
 }
 
@@ -225,7 +231,7 @@ pub(super) fn host_settings_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcEr
     Ok(host_settings_snapshot(&store(ctx), &agent_id))
 }
 
-pub(super) fn host_settings_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+pub(super) async fn host_settings_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = required_agent_id(body)?;
     let computer_use = opt_bool(body, "computerUse")?;
     let allow_automation = opt_bool(body, "allowAutomation")?;
@@ -233,17 +239,19 @@ pub(super) fn host_settings_update(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
     if computer_use.is_none() && allow_automation.is_none() && busy_mode.is_none() {
         return Err(invalid_request("invalid agent settings update"));
     }
-    let mut doc = store(ctx);
-    if let Some(value) = computer_use {
-        set_agent_key(&mut doc, &agent_id, "host", "computerUse", json!(value));
-    }
-    if let Some(value) = allow_automation {
-        set_agent_key(&mut doc, &agent_id, "host", "allowAutomation", json!(value));
-    }
-    if let Some(value) = busy_mode {
-        set_agent_key(&mut doc, &agent_id, "host", "busyMessageMode", value);
-    }
-    persist(ctx, &doc)?;
+    let doc = mutate_store(ctx, |doc| {
+        if let Some(value) = computer_use {
+            set_agent_key(doc, &agent_id, "host", "computerUse", json!(value));
+        }
+        if let Some(value) = allow_automation {
+            set_agent_key(doc, &agent_id, "host", "allowAutomation", json!(value));
+        }
+        if let Some(value) = busy_mode {
+            set_agent_key(doc, &agent_id, "host", "busyMessageMode", value);
+        }
+        Ok(())
+    })
+    .await?;
     Ok(host_settings_snapshot(&doc, &agent_id))
 }
 
@@ -314,7 +322,7 @@ fn valid_runs_per_hour(value: &Value) -> Result<u64, RpcError> {
     }
 }
 
-pub(super) fn agent_defaults_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+pub(super) async fn agent_defaults_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     if !body.is_object() {
         return Err(invalid_request("invalid agent defaults"));
     }
@@ -339,33 +347,35 @@ pub(super) fn agent_defaults_update(ctx: &Ctx, body: &Value) -> Result<Value, Rp
         None => None,
     };
 
-    let mut doc = store(ctx);
-    let root = doc.as_object_mut().ok_or_else(|| invalid_request("invalid agent defaults"))?;
-    let defaults = root.entry("defaults".to_string()).or_insert_with(|| json!({}));
-    if !defaults.is_object() {
-        *defaults = json!({});
-    }
-    let defaults = defaults.as_object_mut().expect("defaults is an object");
-    for (key, value) in flag_updates {
-        defaults.insert(key.to_string(), json!(value));
-    }
-    if let Some(value) = plan_start.flatten() {
-        defaults.insert("planStartAfterMs".to_string(), value);
-    }
-    if let Some(runs) = runs {
-        defaults.insert("automationRunsPerHour".to_string(), json!(runs));
-    }
-    if let Some(commit) = commit {
-        defaults.insert("commitCoAuthor".to_string(), json!(commit));
-    }
-    if let Some(mode) = busy {
-        root.insert("busyMessageMode".to_string(), json!(mode));
-    }
-    persist(ctx, &doc)?;
+    let doc = mutate_store(ctx, |doc| {
+        let root = doc.as_object_mut().ok_or_else(|| invalid_request("invalid agent defaults"))?;
+        let defaults = root.entry("defaults".to_string()).or_insert_with(|| json!({}));
+        if !defaults.is_object() {
+            *defaults = json!({});
+        }
+        let defaults = defaults.as_object_mut().expect("defaults is an object");
+        for (key, value) in flag_updates {
+            defaults.insert(key.to_string(), json!(value));
+        }
+        if let Some(value) = plan_start.flatten() {
+            defaults.insert("planStartAfterMs".to_string(), value);
+        }
+        if let Some(runs) = runs {
+            defaults.insert("automationRunsPerHour".to_string(), json!(runs));
+        }
+        if let Some(commit) = commit {
+            defaults.insert("commitCoAuthor".to_string(), json!(commit));
+        }
+        if let Some(mode) = busy {
+            root.insert("busyMessageMode".to_string(), json!(mode));
+        }
+        Ok(())
+    })
+    .await?;
     Ok(defaults_overview(&doc))
 }
 
-pub(super) fn agent_defaults_choice(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+pub(super) async fn agent_defaults_choice(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let ids = body
         .get("agentIds")
         .and_then(Value::as_array)
@@ -407,11 +417,13 @@ pub(super) fn agent_defaults_choice(ctx: &Ctx, body: &Value) -> Result<Value, Rp
         }
     };
 
-    let mut doc = store(ctx);
-    for agent_id in &agent_ids {
-        set_agent_key(&mut doc, agent_id, "own", &setting, value.clone());
-    }
-    persist(ctx, &doc)?;
+    let doc = mutate_store(ctx, |doc| {
+        for agent_id in &agent_ids {
+            set_agent_key(doc, agent_id, "own", &setting, value.clone());
+        }
+        Ok(())
+    })
+    .await?;
     Ok(defaults_overview(&doc))
 }
 

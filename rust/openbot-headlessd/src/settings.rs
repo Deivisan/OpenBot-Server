@@ -43,6 +43,38 @@ pub(super) fn load(ctx: &Ctx, section: &str) -> Value {
     }
 }
 
+/// Per-section async lock registry (one lock per section name, process-wide).
+/// The registry mutex is only held long enough to clone the section's `Arc`.
+fn section_lock(section: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(section.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Serialised read-modify-write for one section: takes the section lock,
+/// loads the current document, hands it to `f`, and saves it back — all
+/// while holding the lock, so concurrent updates cannot lose each other's
+/// writes (the `load` -> mutate -> `save` sequence is not atomic on its
+/// own). If `f` returns an error the file is left untouched. Returns the
+/// saved document.
+pub(super) async fn mutate<F>(ctx: &Ctx, section: &str, f: F) -> Result<Value, RpcError>
+where
+    F: FnOnce(&mut Value) -> Result<(), RpcError>,
+{
+    let lock = section_lock(section);
+    let _guard = lock.lock().await;
+    let mut doc = load(ctx, section);
+    f(&mut doc)?;
+    save(ctx, section, &doc)?;
+    Ok(doc)
+}
+
 /// Atomic save: create `<userData>/settings`, write a 0600 temp file in the
 /// same directory, fsync, rename over the target.
 pub(super) fn save(ctx: &Ctx, section: &str, value: &Value) -> Result<(), RpcError> {
@@ -132,6 +164,52 @@ mod tests {
         }
         std::fs::write(section_path(&ctx, "agent-settings"), b"{ not json").unwrap();
         assert_eq!(load(&ctx, "agent-settings"), json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mutate_serialises_concurrent_increments() {
+        let dir = scratch("settings-mutate-concurrent");
+        let ctx = Arc::new(ctx_for(&dir));
+        let mut handles = Vec::new();
+        for _ in 0..50 {
+            let ctx = Arc::clone(&ctx);
+            handles.push(tokio::spawn(async move {
+                mutate(&ctx, "mutate-counter", |doc| {
+                    let root = doc.as_object_mut().expect("settings doc is an object");
+                    let entry = root.entry("count".to_string()).or_insert_with(|| json!(0));
+                    let n = entry.as_u64().unwrap_or(0);
+                    *entry = json!(n + 1);
+                    Ok(())
+                })
+                .await
+                .expect("mutate succeeds");
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("increment task panicked");
+        }
+        assert_eq!(load(&ctx, "mutate-counter"), json!({"count": 50}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mutate_error_leaves_file_untouched() {
+        let dir = scratch("settings-mutate-error");
+        let ctx = ctx_for(&dir);
+        save(&ctx, "mutate-error", &json!({"keep": true})).map_err(|e| e.code).unwrap();
+        let path = section_path(&ctx, "mutate-error");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let result = mutate(&ctx, "mutate-error", |doc| {
+            doc.as_object_mut()
+                .expect("settings doc is an object")
+                .insert("keep".to_string(), json!(false));
+            Err(RpcError::host_error("boom"))
+        })
+        .await;
+        assert!(result.is_err(), "mutate must propagate the closure error");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(load(&ctx, "mutate-error"), json!({"keep": true}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
