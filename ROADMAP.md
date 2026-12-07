@@ -122,7 +122,7 @@ mirrored in `Banco-Api/config-templates/opencode/`.
 | `agent-backup-models-v1` | `/v1/admin/agents/backup-models[/update]` |
 | `background-processes-v1` | `/v1/admin/background-processes/{list,stop}` |
 | `agent-usage-limit-v1`, `agent-memory-limit-v1`, `agent-task-limit-v1`, `agent-speed-v1`, `agent-fast-mode-v1` | per-agent limits and speed |
-| storage quotas (`storage-channel-v1`) | per-channel size caps |
+| storage channel files (`storage-channel-v1`) | listing of the files a channel owns (the codec has no quota route) |
 
 Expected effect: **Server config 45 % → ~85 %**, **every screen 58 % → ~75 %**.
 
