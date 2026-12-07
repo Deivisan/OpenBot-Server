@@ -60,11 +60,6 @@
   h1{margin:0;font-size:16px;font-weight:750;letter-spacing:.15px;line-height:1.2;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   h1 em{font-style:normal;color:var(--lav)}
-  .rust-seal{display:inline-flex;align-items:center;margin-left:8px;vertical-align:2px;
-    font-size:9px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:#67e8f9;
-    padding:3px 8px;border-radius:99px;border:1px solid rgba(103,232,249,.45);
-    background:rgba(34,211,238,.12);
-    box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 0 14px -4px rgba(34,211,238,.55)}
   .sub{margin:2px 0 0;font-size:10.5px;color:var(--dim);font-family:ui-monospace,monospace;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .icon-btn{width:40px;height:40px;border-radius:14px;display:grid;place-items:center;
@@ -253,7 +248,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   <div class="head">
     <div class="logo"><img src="icon.png" alt="OpenBot"></div>
     <div class="titles">
-      <h1>OpenBot <em>Server</em><span class="rust-seal">Rust</span></h1>
+      <h1>OpenBot <em>Server</em></h1>
       <p class="sub" id="sub">carregando…</p>
     </div>
     <span class="lang-switch" role="group" aria-label="Idioma"><button type="button" data-lang="pt-BR" aria-pressed="true" title="Português">🇧🇷</button><button type="button" data-lang="en" aria-pressed="false" title="English">🇬🇧</button><button type="button" data-lang="zh" aria-pressed="false" title="中文">🇨🇳</button></span>
@@ -290,7 +285,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   </section>
 
   <section class="card">
-    <div class="card-head"><span class="t">host</span><span class="r" id="host-mode">Rust</span></div>
+    <div class="card-head"><span class="t">host</span></div>
     <div class="grid">
       <div class="tile">
         <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg>host rss</span>
@@ -307,15 +302,11 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       </div>
     </div>
     <div class="kv"><span class="k">modelo do agente</span><span class="v" id="a-model">—</span></div>
+    <div class="kv"><span class="k">servidor</span><span class="v" id="a-server">—</span></div>
+    <div class="kv"><span class="k">email</span><span class="v acc-email" id="a-email">—</span></div>
+    <div class="kv"><span class="k">agentes simultâneos</span><span class="v" id="a-agents">—</span></div>
   </section>
 
-  <section class="card">
-    <div class="card-head"><span class="t">conta e servidor</span><span class="r" id="acc-state"></span></div>
-    <div class="kv"><span class="k">email</span><span class="v acc-email" id="a-email">—</span></div>
-    <div class="kv"><span class="k">servidor</span><span class="v" id="a-server">—</span></div>
-    <div class="kv"><span class="k">remoto</span><span class="v" id="a-remote">—</span></div>
-    <div class="kv"><span class="k">mensagem</span><span class="v" id="a-message">—</span></div>
-  </section>
 
   <div class="row">
     <button class="primary" id="btn-restart">
@@ -385,8 +376,6 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'toque em ligar para subir o host': 'tap Start to start the host',
       'parado': 'stopped',
       'online': 'online',
-      'chroot fora': 'chroot down',
-      'Arch chroot ok': 'Arch chroot ok',
       'atualizando…': 'updating…',
       'ligando': 'starting',
       'desligando': 'stopping',
@@ -408,16 +397,14 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'host': 'host',
       'host rss': 'host RSS',
       'modelo do agente': 'agent model',
-      'conta e servidor': 'account and server',
       'email': 'email',
       'servidor': 'server',
-      'remoto': 'remote',
-      'mensagem': 'message',
       'Sobe sozinho no boot': 'Start automatically at boot',
       'Fechar': 'Close',
       'Idioma': 'Language',
       'ksu.exec indisponível': 'ksu.exec unavailable',
-      'sem resposta do host (timeout)': 'no response from host (timeout)'
+      'sem resposta do host (timeout)': 'no response from host (timeout)',
+      'agentes simultâneos': 'simultaneous agents'
     },
     zh: {
       'carregando…': '加载中…',
@@ -446,8 +433,6 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'toque em ligar para subir o host': '点“启动”以运行主机',
       'parado': '已停止',
       'online': '在线',
-      'chroot fora': 'chroot 未运行',
-      'Arch chroot ok': 'Arch chroot 正常',
       'atualizando…': '更新中…',
       'ligando': '正在启动',
       'desligando': '正在停止',
@@ -469,16 +454,14 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'host': '主机',
       'host rss': '主机内存',
       'modelo do agente': '代理模型',
-      'conta e servidor': '账号与服务器',
       'email': '邮箱',
       'servidor': '服务器',
-      'remoto': '远程',
-      'mensagem': '消息',
       'Sobe sozinho no boot': '开机自动启动',
       'Fechar': '关闭',
       'Idioma': '语言',
       'ksu.exec indisponível': 'ksu.exec 不可用',
-      'sem resposta do host (timeout)': '主机无响应（超时）'
+      'sem resposta do host (timeout)': '主机无响应（超时）',
+      'agentes simultâneos': '同时代理数'
     }
   };
 
@@ -643,6 +626,13 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       "mv " + STATE + "/.wl " + STATE + "/webui.log 2>/dev/null", 5000);
   }
 
+  function maskEmail(e) {
+    var s = String(e || '');
+    var i = s.indexOf('@');
+    if (i < 1) return s || '—';
+    return s.charAt(0) + '***@' + s.slice(i + 1);
+  }
+
   function render(next) {
     if (next) last = next;
     var p = last;
@@ -671,7 +661,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     } else {
       title = phase === 'online' ? t('Online') : (running ? t('Iniciando…') : t('Desligado'));
       sub = phase === 'online'
-        ? ((p.server || 'OpenBot') + ' · ' + (p.account === 'signed_in' ? t('conta ativa') : (p.account || t('conta ?'))))
+        ? (p.server || 'OpenBot')
         : (running ? (p.message || t('host subindo'))
           : (p.manual_stop === '1' ? t('parado pelo botão Desligar') : t('toque em ligar para subir o host')));
     }
@@ -700,27 +690,15 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     $('#m-cpu-bar').style.width = cpuKnown ? Math.max(2, cpu) + '%' : '0%';
     text($('#m-threads'), (p.threads === undefined || p.threads === '') ? '—' : p.threads);
     text($('#a-model'), p.model || '—');
-    text($('#host-mode'), p.host_impl === 'rust' ? 'Rust' : (p.host_impl || '—'));
-
-    text($('#a-email'), p.email || (p.account === 'signed_in' ? t('conta ativa') : p.account || '—'));
     text($('#a-server'), p.server || '—');
-    var remState = p.remote_signal || p.remote || '';
-    var rem = $('#a-remote');
-    var remText = (remState === 'online' || remState === 'ready') ? t('online') : (remState || '—');
-    if (p.remote_peers && p.remote_peers !== '0') {
-      remText += ' · ' + p.remote_peers + (p.remote_peers === '1' ? ' peer' : ' peers');
-    }
-    text(rem, remText);
-    rem.className = 'v' + ((remState === 'online' || remState === 'ready') ? ' ok' : '');
-    text($('#a-message'), p.message || '—');
-    text($('#acc-state'), p.chroot === 'down' ? t('chroot fora') : (p.account === 'signed_in' ? 'ok' : ''));
+    text($('#a-email'), maskEmail(p.email));
+    text($('#a-agents'), (p.turn_limit === undefined || p.turn_limit === '') ? '—' : p.turn_limit);
+
 
     $('#boot-txt').textContent = t('Auto: {state}', { state: t(p.autostart === '1' ? 'on' : 'off') });
     $('#btn-boot').dataset.on = p.autostart === '1' ? '1' : '0';
 
     var subParts = [];
-    if (p.host_impl) subParts.push(p.host_impl === 'rust' ? 'Rust' : p.host_impl);
-    subParts.push(p.chroot === 'down' ? t('chroot fora') : t('Arch chroot ok'));
     if (p._stale) subParts.push(t('atualizando…'));
     $('#sub').textContent = subParts.join(' · ');
 
