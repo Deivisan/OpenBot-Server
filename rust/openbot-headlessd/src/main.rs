@@ -19,6 +19,7 @@ mod remote;
 mod routines;
 mod rpc;
 mod signal;
+mod storage;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;

@@ -717,6 +717,8 @@ async fn dispatch_http(
                         "context-reset-v1",
                         "agent-memories-v1",
                         "agent-routines-v1",
+                        "storage-v1",
+                        "storage-disk-v1",
                         "message-pins-v1",
                         "agent-threads-v1",
                         "agent-thread-reads-v1",
@@ -1248,6 +1250,27 @@ async fn dispatch_http(
                 RpcError::new(&error.code, &error.message, error.status)
             })?;
             Ok((http_result(200, snapshot), Vec::new()))
+        }
+        // Storage (storage-v1 + storage-disk-v1): usage/clear/delete-file
+        // live in `storage.rs`; only host-created staging/drafts/logs are
+        // ever removed there, never the database.
+        ("POST", ["v1", "storage", "usage"]) => {
+            let usage = crate::storage::usage(ctx, &body)
+                .map_err(|e| RpcError::new(e.code.as_str(), &e.message, e.status))?;
+            Ok((http_result(200, usage), Vec::new()))
+        }
+        ("POST", ["v1", "storage", "delete-file"]) => {
+            crate::storage::delete_file(ctx, &body)
+                .map_err(|e| RpcError::new(e.code.as_str(), &e.message, e.status))?;
+            Ok((http_result(200, json!({})), Vec::new()))
+        }
+        ("POST", ["v1", "storage", "clear"]) => {
+            crate::storage::clear(ctx, &body)
+                .map_err(|e| RpcError::new(e.code.as_str(), &e.message, e.status))?;
+            Ok((http_result(200, json!({})), Vec::new()))
+        }
+        ("GET" | "POST", ["v1", "storage", "disk"]) => {
+            Ok((http_result(200, crate::storage::disk(ctx)), Vec::new()))
         }
         _ => Err(RpcError::unsupported("route not supported by the Rust host yet")),
     }
