@@ -655,6 +655,145 @@ stop working. Option (b) is a product decision, not a protocol necessity;
 new phones (v9/v10) pass bodies through nearly unchanged. This is the largest
 compatibility surface in the whole protocol (see §6).
 
+### 4.5 Rust host: supported RPC routes (as implemented in `rpc.rs`)
+
+Unlike the bridge in §5 (a loopback proxy to a Bun team API), the Rust host
+serves these routes natively: the dispatch in `rust/openbot-headlessd/src/rpc.rs`
+answers over the `rpc` channel from the ACP agent plus the agent's SQLite
+projection tables (`projection_*`, via the `sqlite3` CLI). Bodies are the
+current team-API shapes; there are no v4–v8 down-conversion adapters (§4.4) —
+peers below protocol 9 are rejected with `client_update_required` (426).
+Any route not listed returns an `unsupported_operation` error frame.
+
+**Compatibility / probe**
+
+| Method + route | Behaviour |
+|---|---|
+| `GET /v1/compatibility` | `{appVersion, protocol:{minimum:9, maximum:10}, capabilities, absent:[]}`; capabilities advertise only what the host serves |
+| `GET /v1/health`, `GET /v1/status` | `{ok:true, status:"ok"}` |
+
+**Agents**
+
+| Method + route | Behaviour |
+|---|---|
+| `GET /v1/agents` | agent summaries from `projection_agents` |
+| `GET /v1/agents/status` | phase `ready`/`starting`, chat `ready`/`setup-required`, browser/computerUse `unavailable`, `fullAccess:true`, `providers:[]` |
+| `POST /v1/agents` | 201; "new agent" flow (thread + agent projection rows) |
+| `PATCH /v1/agents/<id>` | 200; profile/runtime edit |
+| `DELETE /v1/agents/<id>` | 204; deletes agent + thread rows, emits `agents-changed` |
+
+**Conversation**
+
+| Method + route | Behaviour |
+|---|---|
+| `GET /v1/agents/<id>/conversation` | latest-messages snapshot for the agent's thread |
+| `GET /v1/agents/<id>/conversation-page?before=&around=&limit=` | anchored page with `references`/`pageInfo` (Bun `pageAnchor`/`pageLimit`) |
+| `POST /v1/agents/<id>/messages` | persists the user message, runs the ACP turn synchronously, persists the assistant reply, answers 202 with the queued receipt `{messageId, deliveries}` only; the reply arrives via `events` + the persisted page |
+| `POST /v1/agents/<id>/interrupt` | ACP `session/cancel`; `{ok:true, cancelled:bool}` |
+| `POST /v1/agents/<id>/retry-turn` | re-runs the last user message (events carry the reply); 404 `not_found` when there is none |
+| `POST /v1/agents/<id>/retry-turn/model` | same, applying `{model, reasoningEffort?}` to the agent row first |
+| `POST /v1/agent-context/clear` | `{agentId}`; "new chat" — rotates the thread and resets the ACP session |
+
+Streaming: while a turn runs, the `events` channel carries `turn-started`, one
+`conversation-delta` per agent chunk, then `turn-completed` +
+`conversation-invalidated`; a failed turn emits an `error` event. Sequences are
+contiguous from 1 per process; the delta `revision` is the thread's persisted
+`last_event_sequence`.
+
+**Attachments** (upload/download bytes over the `files` channel, §3.5)
+
+| Method + route | Behaviour |
+|---|---|
+| `POST /v1/attachments?name=…` | consumes a staged `files`-channel upload (`bodyTransferId` required, 400 otherwise); 201 with the attachment summary |
+| `GET /v1/attachments/<id>`, `GET /v1/attachments/<id>/preview` | result `{status:200, body:null, file:{transferId, name, mimeType, size}}`; bytes streamed over `files` (§4.1) |
+| `DELETE /v1/attachments/<id>` | 204; 404 when unknown |
+
+**Search / reactions / delete**
+
+| Method + route | Behaviour |
+|---|---|
+| `GET /v1/messages/search?q=&limit=&cursor=offset:<n>` | `{results:[{agentId, message}], total, nextCursor}` over persisted message text |
+| `POST /v1/agents/<id>/reactions` | `{messageId, emoji}` — one emoji per message, `emoji:null` clears |
+| `POST /v1/messages/delete` | `{messageId}` — deletes the message |
+
+**Read state**
+
+| Method + route | Behaviour |
+|---|---|
+| `GET /v1/agents/conversation-reads` | read states from `projection_thread_reads` joined to agents |
+| `POST /v1/agents/<id>/conversation/read` | `{throughMessageId?}`; returns the resulting state |
+| `POST /v1/agents/<id>/conversation/unread` | marks unread; returns the resulting state |
+
+**Memories** — `GET|POST /v1/agents/<id>/memories`,
+`PATCH|DELETE /v1/agents/<id>/memories/<memory-id>` (text ≤ 4000 chars; emits
+`memories-changed`).
+
+**Routines** — per-agent CRUD plus a scheduler:
+
+| Method + route | Behaviour |
+|---|---|
+| `GET /v1/agents/<id>/routines` | routine list |
+| `POST /v1/agents/<id>/routines` | create; emits `routines-changed` |
+| `PATCH /v1/agents/<id>/routines/<routine-id>` | update; emits `routines-changed` |
+| `DELETE /v1/agents/<id>/routines/<routine-id>` | 204; emits `routines-changed` |
+| `POST /v1/agents/<id>/routines/<routine-id>/test` | runs the routine now, returns the run |
+| `GET /v1/agents/<id>/routines/<routine-id>/runs?limit=` | run history (default limit 50) |
+
+A background scheduler loop (30 s tick, spawned with the remote host) fires due
+routines even with no app connected. Schedules are evaluated in the routine's
+own timezone: hourly/daily/weekdays/weekly/monthly/advanced/custom five-field
+cron, `interval` from its anchor, and `once` — see `src/routines.rs`.
+
+**Pins**
+
+| Method + route | Behaviour |
+|---|---|
+| `POST /v1/message-pins/list` | `{agentId}` → pinned-message snapshot for the agent's thread |
+| `POST /v1/message-pins/set` | `{agentId, messageId, pinned}` → snapshot; emits `message-pins-changed` |
+
+Sidebar pins are UI state, below (`/v1/sidebar-pins`).
+
+**Sidebar / UI state** (persisted in `openbot-rust-ui-state.json`; reads accept
+GET or POST, mutations are the `/set`, `/actions`, `/seed`, `/server` subroutes)
+
+| Method + route | Behaviour |
+|---|---|
+| `GET\|POST /v1/sidebar-folders` | layout snapshot |
+| `POST /v1/sidebar-folders/actions` | create/rename/delete/move/assign/move-agent/nest |
+| `GET\|POST /v1/hidden-agents`, `POST /v1/hidden-agents/set` | hidden-agent state |
+| `GET\|POST /v1/agent-colors`, `POST /v1/agent-colors/set` | per-agent colours |
+| `GET\|POST /v1/sidebar-pins`, `POST /v1/sidebar-pins/set\|seed` | sidebar pins |
+| `GET\|POST /v1/agent-notification-levels`, `POST …/set`, `POST …/server` | notification levels |
+
+**Model**
+
+| Method + route | Behaviour |
+|---|---|
+| `GET /v1/agents/models` | ACP model list as agent model options (provider, `defaultReasoningEffort:"medium"`, `supportedReasoningEfforts:["medium"]`) |
+| `GET\|POST /v1/agent-speed/models` | `{models:[{provider, id, fastServiceTier:"standard"}]}` |
+| `GET\|POST /v1/model-steering/list` | `{models:[{provider, id}]}` |
+| `POST /v1/agent-pending-runtime/update` | `{agentId, provider, model, reasoningEffort?}` — persists the per-agent runtime and applies it to the live ACP session |
+
+**Other served routes** (honest stubs, not full surfaces)
+
+| Method + route | Behaviour |
+|---|---|
+| `GET /v1/channels` | `projection_channels` rows with zero counters |
+| `GET /v1/browser/tabs` | `[]` (no browser in headless mode) |
+| `GET /v1/remote-screen/capabilities` | `{ready:false, platform:"linux", runtime:"sunshine-moonlight", protocolVersion:2, displays:[], activeSessions:0, maxSessions:1}` |
+| `GET\|POST /v1/admin/host/update/status` | up-to-date snapshot with remote updates disabled (the only admin-shaped route; there is no host admin) |
+
+On the `events` channel, `runtime-snapshot-request` is answered with a full
+`runtime-snapshot` event built from the database; `event-ack` is advisory and
+ignored. The `desktop` channel is **not** proxied: frames get a per-stream
+`error` control (`unsupported`) or an unsupported-operation error.
+
+**Explicitly not implemented** (→ `unsupported_operation`): the `desktop`
+channel/streams, `agent-tasks`/`agent-threads`, queue controls
+(`queue/cancel`, `steer`, `reorder`), direct member threads (`/v1/direct/*`),
+identity routes (`/v1/identity`, `/v1/me`), providers/MCP admin, storage and
+host-admin screens, and the protocol 4–8 wire adapters (§4.4).
+
 ---
 
 ## 5. What the host proxy does with frames today
@@ -762,6 +901,67 @@ of the team API (ACP/DB) is invisible to the phone.
 
 ---
 
+## 7. Offline end-to-end harness (Rust host)
+
+`rust/openbot-headlessd/tests/remote-e2e.sh` proves the remote path with no
+internet, no real account and no phone: pairing → auth → RPC → streaming chat →
+attachment → interrupt, against the Rust host alone. `scripts/verify-headless.sh`
+runs it together with `cargo test`. Two examples make it possible:
+
+### 7.1 `examples/fake_account_signal.rs` — fake account API + Signal gateway
+
+A local stand-in for the account API and the Signal server (loopback only,
+test-only keys). HTTP endpoints:
+
+| Endpoint | Behaviour |
+|---|---|
+| `POST /v1/auth/access-token` | `{accessToken}` (simulated bearer) |
+| `POST /v2/remote/hosts/register` | `{machineToken}` |
+| `POST /v2/remote/hosts/{id}/ticket` | `{ticket, signalUrl, hostId}` — the host ticket |
+| `GET /.well-known/jwks.json` | JWKS for the ES256 ticket-signing key (`kid: "sim-key-1"`, P-256; the host verifies client tickets against it) |
+| `GET /sim/ticket` | client ticket + identity for `app_sim` (`ticket`, `signalUrl`, `hostId`, `sessionId`, `userId`, `membershipId`, `role`, `sessionExpiresAt`, `clientPublicKey`, `clientSeed`) |
+| `GET /health/ready` | `{ok:true}` |
+
+Tickets are ES256 JWTs (`aud:"openbot-remote"`, protocol 1 claims per §1.7,
+`clientPublicKey` on client tickets). The Signal gateway is a raw WebSocket on
+`/signal` in single-host/single-client mode: it accepts the host `hello` and
+answers `ready` (`connectionId:null`, resume token, loopback STUN server), and
+on the first client `offer` it sends `peer-ready` to the host and then relays
+`offer`/`answer`/`ice-candidate`/`disconnect` between the two sockets keyed by
+the offer's `connectionId`.
+
+Run modes: `--host-id <id> --info <json path>` serves HTTP + Signal on
+ephemeral loopback ports and writes `{httpPort, wsUrl, hostId}` to the info
+file. `--write-session <userData> <token>` writes the `openbot-central-auth-v1.bin`
+blob the host decrypts at startup (`obk1` + AES-256-GCM under the existing
+`secret-storage.key`), so the orchestrator shell never handles crypto.
+
+### 7.2 `examples/app_sim.rs` — app simulator, harness mode
+
+`app_sim` acts as a real client: Signal hello, WebRTC offerer, Ed25519
+auth handshake (§3.3), then `http.request` probes (compatibility → agents →
+sidebar layout → a chat round-trip whose reply must contain a marker word),
+exiting 0 only if every step passes.
+
+In **harness mode** it skips the real account entirely — no desktop-app
+identity, no internet:
+
+| Env var | Meaning |
+|---|---|
+| `OPENBOT_SIM_TICKET` | client ticket JWT (from `GET /sim/ticket`) |
+| `OPENBOT_SIM_SIGNAL_URL` | Signal WebSocket URL of the fake gateway |
+| `OPENBOT_SIM_SESSION_ID` | session id the ticket was issued for (required in harness mode) |
+| `OPENBOT_SIM_CLIENT_SEED` | optional base64url Ed25519 seed (32 bytes) for the client key; random when unset |
+
+Harness mode is active when ticket **and** signal URL are both set. The host
+id and host public key still come from the local identity file
+(`openbot-team-server-v2.json` under `OPENBOT_USER_DATA`), which is what lets
+the simulator verify the host's `auth-ready` signature. Without the harness
+envs, `app_sim` runs against a real account (session token →
+`POST /v2/remote/sessions/` → ticket → Signal), as before.
+
+---
+
 ## Appendix: source map
 
 | Topic | Source |
@@ -778,3 +978,7 @@ of the team API (ACP/DB) is invisible to the phone.
 | Client offer/hello behaviour | `packages/team-client/src/remote-peer.ts` |
 | Team API paths | `packages/contracts/src/team-api-routes.ts` |
 | Host publishing flow | `packages/server-headless/src/headless-remote-host.ts` |
+| Rust host RPC dispatch (§4.5) | `rust/openbot-headlessd/src/rpc.rs` |
+| Offline fake account + Signal (§7.1) | `rust/openbot-headlessd/examples/fake_account_signal.rs` |
+| App simulator / harness mode (§7.2) | `rust/openbot-headlessd/examples/app_sim.rs` |
+| Offline remote e2e (§7) | `rust/openbot-headlessd/tests/remote-e2e.sh` |

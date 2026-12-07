@@ -33,7 +33,7 @@ Troca: `openbot-host-mode rust|bun`. Release só vale com os dois verdes.
 bun/openbot-headless        controller (bash), contrato start/stop/status/metrics
 bun/install.sh              instala o controller no chroot (/usr/local/bin)
 module/                     módulo KernelSU: service.sh, watchdog, painel, openbotctl
-rust/openbot-headlessd/     host Rust (axum + ACP), tests/{smoke,acp,e2e-agent}.sh
+rust/openbot-headlessd/     host Rust (axum + ACP), tests/{smoke,acp,e2e-agent,remote-e2e}.sh
 scripts/verify-headless.sh  todos os gates de PC num comando
 scripts/check-host-sync.sh  overlay aditivo + atraso do fork
 docs/                       arquitetura, medições, auditoria, test-gates, releases
@@ -82,13 +82,23 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 
 - Fork sincronizado com `upstream/main` (94 commits sobre v0.85.0); 12/12 quality gates,
   BRIDGE PASS, REMOTE HOST PASS, 921 checks de Team API, transporte nativo do app 7/7.
+- Gates de PC num comando: `scripts/verify-headless.sh` roda, entre outros,
+  `cargo build --release`, `cargo test` e o e2e remoto offline
+  (`rust/openbot-headlessd/tests/remote-e2e.sh`, com conta/Signal falsos em
+  `examples/fake_account_signal.rs` e o simulador `examples/app_sim.rs` em modo
+  harness — envs `OPENBOT_SIM_TICKET`, `OPENBOT_SIM_SIGNAL_URL`,
+  `OPENBOT_SIM_SESSION_ID`, `OPENBOT_SIM_CLIENT_SEED`; ver
+  `docs/rust-remote-protocol.md` §7).
 - Rust: ACP responde requisição agente→cliente, filtra `agent_message_chunk`, limite de
   turno, `/v1/logs` com tail, pidfile com PID reciclado, `host_impl=rust`. O caminho
-  remoto do app está implementado (Signal/WebRTC/auth/RPC/events/files): pareamento,
-  chat com streaming, interrupt/retry, anexos, criar/editar/apagar agente, modelo por
-  agente, busca, reações, memórias e "novo chat". Falta: canal desktop, tasks/threads,
-  fila, rotinas, telas de admin e adapters de protocolo 4–8 (ver
-  `rust/openbot-headlessd/README.md`).
+  remoto do app está implementado (Signal/WebRTC/auth/RPC/events/files) e validado
+  offline de ponta a ponta (pareamento → auth → rpc → chat com streaming → anexo →
+  interrupt): pareamento, chat com streaming, interrupt/retry, anexos,
+  criar/editar/apagar agente, modelo por agente, busca, reações, memórias, pins de
+  mensagem e "novo chat". Rotinas têm CRUD e agendador próprio (30 s, no timezone
+  da rotina, dispara sem app conectado). Falta: canal desktop, tasks/threads,
+  fila, providers/MCP admin, storage, host admin e adapters de protocolo 4–8 (ver
+  `rust/openbot-headlessd/README.md` e o placar em `docs/rust-vs-bun.md`).
 - Controller: modelo não é mais forçado; status com `stale`/`remote_signal`/`remote_peers`/`loopback`;
   painel não pinta "Desligado" sem prova; `openbotctl` acha o host Rust no fallback.
 - Aberto: P0 da ponte (backpressure, `resumed`, `permission_denied`/`desktop` fatais),

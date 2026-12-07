@@ -314,9 +314,47 @@ Release: <https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.0.4-rust>
 The transport milestone landed: Signal + WebRTC + the Ed25519 auth handshake + the
 `http.request` RPC surface, the `events` channel with live streaming, and the
 `files` channel for attachments (`src/{signal,rpc,remote}.rs`). The app can pair,
-chat, stream, stop, retry, attach and manage agents against the Rust host alone.
-The remaining gaps are listed in `rust/openbot-headlessd/README.md` (desktop
-channel, tasks/threads, queue, routines, admin screens, protocol 4–8 adapters).
+chat, stream, stop, retry, attach and manage agents against the Rust host alone —
+and since then: search/reactions/message delete, read state, memories, message
+pins, and routines with a real scheduler. The path is validated offline end to end
+(`tests/remote-e2e.sh`: pairing → auth → RPC → streaming chat → attachment →
+interrupt; see `docs/rust-remote-protocol.md` §7). The remaining gaps are listed in
+`rust/openbot-headlessd/README.md` (desktop channel, tasks/threads, queue, admin
+screens, protocol 4–8 adapters).
+
+### Parity scoreboard (2026-12-07)
+
+Area → Rust (`openbot-headlessd`) vs Bun (fork `packages/server-headless`).
+"Yes" means the surface works against that host alone; the Rust column is the
+native dispatch in `src/rpc.rs`, not a loopback proxy.
+
+| Area | Rust | Bun |
+|---|---|---|
+| Local control socket (`/v1/status`, `health`, `metrics`, `models`, `model`, `chat`, `cancel`, `logs`) | Yes | Yes |
+| ACP agent (any `OPENBOT_HEADLESS_ACP_BIN`) | Yes (pluggable, measured with `ocd`) | Yes |
+| Signal publish + WebRTC answerer | Yes | Yes |
+| Ed25519 auth handshake (ticket/JWKS, fingerprints) | Yes | Yes |
+| Compatibility probe + protocol floor | Yes (min 9; 426 below) | Yes (9/10, adapters below) |
+| Agents: list/status/create/edit/delete | Yes | Yes |
+| Conversation + pagination, send/interrupt/retry-turn | Yes (202 receipt + `events`) | Yes |
+| Streaming events (`turn-started`, deltas, `runtime-snapshot`) | Yes | Yes |
+| Files channel + attachments (upload/preview/delete) | Yes | Yes |
+| Search, reactions, message delete | Yes | Yes |
+| Read state (read/unread, conversation-reads) | Yes | Yes |
+| Agent memories | Yes | Yes |
+| Message pins + sidebar pins | Yes | Yes |
+| Sidebar/UI state (folders, hidden, colours, notification levels) | Yes | Yes |
+| Model picker (per-agent model, model lists, steering) | Yes | Yes |
+| Routines (CRUD, test run, history) | Yes, with a 30 s scheduler | Yes |
+| "New chat" (context reset) | Yes | Yes |
+| Channels list | Partial (rows, zero counters) | Yes |
+| Host update status | Stub snapshot only | Yes |
+| Desktop channel (remote screen/browser) | No (per-stream `unsupported`) | Yes |
+| Tasks/threads (`agent-tasks`/`agent-threads`) and queue controls | No | Yes |
+| Direct member threads, identity routes | No | Yes |
+| Providers/MCP admin, storage, host admin screens | No | Yes |
+| Protocol 4–8 wire adapters | No (426 below protocol 9) | Yes |
+| Home moves (`go-away`/`resumeToken` backoff) | No (fresh ticket, 5 s) | Yes |
 
 ## Decision (2026-12-06, revised): Rust is the server-mode host
 
@@ -325,8 +363,9 @@ channel, tasks/threads, queue, routines, admin screens, protocol 4–8 adapters)
 - **Bun stays the reference implementation** while the remaining routes are ported.
   Rollback/switch is one config line plus `restart`.
 - **Porting the transport is closed by measurement**: 5 MB idle / 23 MB connected,
-  below the 40 MB bar. Porting the team API is a separate project (4,926 files /
-  1.02 M lines in the graph) and is not started.
+  below the 40 MB bar. Porting the *whole* Bun team API stays a separate project
+  (4,926 files / 1.02 M lines in the graph) and is not started; the Rust host
+  instead serves the subset in the scoreboard above natively.
 - **Open cheap item**: warm-up off / idle timeout in `openbot-headlessd`, then the
   Rust tree falls from ~503 MB to ~1 MB when no turn is running.
 
@@ -342,6 +381,7 @@ sed -i '/^OPENBOT_HEADLESS_HOST_BIN=/d' /etc/openbot-headless.conf
 /usr/local/bin/openbot-headless restart
 ```
 
-The app only reconnects with the Bun host. The Rust host reports `server=online`
-from the stored account state, but it opens no WebRTC endpoint and serves no team
-API, so the app has nothing to connect to.
+With the Rust host selected, the app pairs and chats over Signal/WebRTC as it
+does against Bun (scoreboard above); the gaps are the "No" rows — desktop
+channel, tasks/threads, queue, admin screens and protocol 4–8 adapters — where
+an older phone or a missing screen still needs the Bun host.

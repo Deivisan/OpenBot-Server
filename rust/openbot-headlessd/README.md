@@ -46,15 +46,137 @@ protocol the Bun host does, implemented in `remote.rs`, `signal.rs` and `rpc.rs`
 - Ed25519 auth handshake on the `rpc` channel (ticket verified against the
   account's JWKS, claims cross-checked with `peer-ready`, `auth-ready` signed by
   the host key in `openbot-team-server-v2.json`);
-- `http.request` RPC — compatibility, agents, conversation/page, messages,
-  interrupt, retry-turn, sidebar/hidden/colors/pins/notification state, model
-  lists, `runtime-snapshot`;
+- `http.request` RPC — the routes below, dispatched in `src/rpc.rs` against the
+  current team-API shapes (no listening port: the dispatch is internal, over the
+  WebRTC `rpc` channel);
 - `events` channel with contiguous sequencing, live `turn-started` +
-  `conversation-delta` streaming while the ACP agent produces text;
+  `conversation-delta` streaming while the ACP agent produces text, then
+  `turn-completed` / `conversation-invalidated` (or an `error` event on a failed
+  turn);
 - request idempotency for non-GET calls (replayed within 1000 entries / 4 Mi chars
   instead of re-running a turn).
 
-`docs/rust-remote-protocol.md` is the wire specification this follows.
+`docs/rust-remote-protocol.md` is the wire specification this follows, including
+the supported-route table (§4.5) and the offline end-to-end harness (§7).
+
+#### RPC routes implemented today
+
+Grouped by area (`<id>` = agent id unless noted otherwise). Anything not listed
+here returns an `unsupported_operation` error frame — see "What it does not do
+yet" below for the gaps that matter to the app.
+
+**Compatibility / probe**
+
+- `GET /v1/compatibility` → `{appVersion, protocol:{minimum:9, maximum:10},
+  capabilities, absent:[]}`; capabilities advertise only what this host serves
+  (attachments, turn retry, pagination, runtime snapshots, sidebar state,
+  models, message delete, context reset, memories, routines, message pins).
+  Peers below protocol 9 get `client_update_required` (426).
+- `GET /v1/health`, `GET /v1/status` → `{ok:true, status:"ok"}` (RPC aliases,
+  distinct from the local control socket).
+
+**Agents**
+
+- `GET /v1/agents` → agent summaries from `projection_agents`.
+- `GET /v1/agents/status` → phase (`ready`/`starting`), chat capability
+  (`ready`/`setup-required`), browser/computer use `unavailable`,
+  `fullAccess:true`, `providers:[]`.
+- `POST /v1/agents` → 201, the app's "new agent" flow (thread + agent rows).
+- `PATCH /v1/agents/<id>` → 200, profile/runtime edit (name, model, …).
+- `DELETE /v1/agents/<id>` → 204 (agent + thread rows; emits `agents-changed`).
+
+**Conversation**
+
+- `GET /v1/agents/<id>/conversation` → latest-messages snapshot.
+- `GET /v1/agents/<id>/conversation-page?before=&around=&limit=` → anchored
+  page with `references`/`pageInfo`.
+- `POST /v1/agents/<id>/messages` `{text, …}` → persists the user message, runs
+  the ACP turn, persists the assistant reply, answers 202 with the queued
+  receipt `{messageId, deliveries}` only — the reply itself travels on the
+  `events` channel and the persisted page.
+- `POST /v1/agents/<id>/interrupt` → ACP `session/cancel`,
+  `{ok:true, cancelled:bool}`.
+- `POST /v1/agents/<id>/retry-turn` and `…/retry-turn/model`
+  `{model, reasoningEffort?}` → re-runs the last user message (the `/model`
+  variant first applies that model to the agent row); 404 when there is none.
+- `POST /v1/agent-context/clear` `{agentId}` → "new chat": rotates the thread
+  and drops the ACP session/context.
+
+**Attachments** (bytes over the `files` channel: 100 MiB per file, 250 MiB per
+set, sha256 verified)
+
+- `POST /v1/attachments?name=…` with `bodyTransferId` (required) → 201 summary.
+- `GET /v1/attachments/<attachment-id>` and `…/preview` → `{status, body:null,
+  file:{transferId, name, mimeType, size}}` with the bytes streamed over `files`.
+- `DELETE /v1/attachments/<attachment-id>` → 204 (404 when unknown).
+
+**Search / reactions / delete**
+
+- `GET /v1/messages/search?q=&limit=&cursor=offset:<n>` →
+  `{results:[{agentId, message}], total, nextCursor}`.
+- `POST /v1/agents/<id>/reactions` `{messageId, emoji}` → one emoji per message;
+  `emoji:null` clears it.
+- `POST /v1/messages/delete` `{messageId}` → deletes the message.
+
+**Read state**
+
+- `GET /v1/agents/conversation-reads` → read states by agent.
+- `POST /v1/agents/<id>/conversation/read` `{throughMessageId?}` and
+  `…/unread` → the resulting read state.
+
+**Memories**
+
+- `GET|POST /v1/agents/<id>/memories`, `PATCH|DELETE
+  /v1/agents/<id>/memories/<memory-id>` (text ≤ 4000 chars; emits
+  `memories-changed`).
+
+**Routines** (with a scheduler)
+
+- `GET|POST /v1/agents/<id>/routines`,
+  `PATCH|DELETE /v1/agents/<id>/routines/<routine-id>` (emits
+  `routines-changed`).
+- `POST /v1/agents/<id>/routines/<routine-id>/test` → runs it now, returns the run.
+- `GET /v1/agents/<id>/routines/<routine-id>/runs?limit=` → run history.
+- A background scheduler (`scheduler_loop`, 30 s tick, spawned with the remote
+  host) fires due routines even with no app connected; schedules are evaluated
+  in the routine's own timezone (`src/routines.rs`: hourly, daily, weekdays,
+  weekly, monthly, advanced/custom cron, interval anchor, once).
+
+**Pins**
+
+- Message pins: `POST /v1/message-pins/list` `{agentId}` and
+  `POST /v1/message-pins/set` `{agentId, messageId, pinned}` (emits
+  `message-pins-changed`).
+- Sidebar pins are part of the UI state below (`/v1/sidebar-pins`).
+
+**Sidebar / UI state** (persisted in `openbot-rust-ui-state.json`)
+
+- `GET|POST /v1/sidebar-folders` (layout snapshot) and
+  `POST /v1/sidebar-folders/actions` (create/rename/delete/move/assign/
+  move-agent/nest).
+- `GET|POST /v1/hidden-agents` and `POST /v1/hidden-agents/set`.
+- `GET|POST /v1/agent-colors` and `POST /v1/agent-colors/set`.
+- `GET|POST /v1/sidebar-pins` and `POST /v1/sidebar-pins/set|seed`.
+- `GET|POST /v1/agent-notification-levels`, `POST …/set` and `POST …/server`.
+
+**Model**
+
+- `GET /v1/agents/models`, `GET|POST /v1/agent-speed/models`,
+  `GET|POST /v1/model-steering/list` → the ACP model list in each route's shape.
+- `POST /v1/agent-pending-runtime/update`
+  `{agentId, provider, model, reasoningEffort?}` → persists the per-agent
+  runtime and applies it to the live ACP session. (Locally, the control socket
+  keeps `GET /v1/models` / `POST /v1/model`.)
+
+**Other served routes** (mostly honest stubs, not full surfaces)
+
+- `GET /v1/channels` → `projection_channels` rows with zero counters.
+- `GET /v1/browser/tabs` → `[]` (no browser headless).
+- `GET /v1/remote-screen/capabilities` → `{ready:false, displays:[], …}`.
+- `GET|POST /v1/admin/host/update/status` → an up-to-date / remote-updates-
+  disabled snapshot only (not host admin).
+- `events` channel: `runtime-snapshot-request` is answered with a full
+  `runtime-snapshot` event; `event-ack` is advisory and ignored.
 
 `/v1/status` answers **without** the agent, without the chroot and without a
 database: if the agent is dead or still starting, the socket still answers. That is
@@ -183,10 +305,12 @@ Nothing. The daemon keeps no database and no state directory of its own:
 | `$OPENBOT_HEADLESS_WORKDIR` | passed to the agent as cwd | no |
 | `/var/lib/openbot/.config/OpenBot`, `/var/lib/openbot/OpenBot`, `/data/adb/openbot` | no | no |
 
-That is deliberate: **the SQLite state (agents, threads, messages, memories) and the
-agent workspaces are not migrated or touched**. The ACP agent keeps using its own
-userData exactly as it does today. The catch is the mirror image: the host does not
-serve that state either — it is the WebRTC/team API milestone that reads it.
+That is deliberate: **the host keeps no database of its own, but the remote (RPC)
+surface reads and writes the agent's existing projection tables** (`projection_*`
+in the agent's `openbot.db`, via the `sqlite3` CLI) — agents, threads, messages,
+reads, attachments, memories, routines/runs, pins and reactions. UI state lives
+in its own `openbot-rust-ui-state.json`. The ACP agent keeps using its own
+userData exactly as it does today; nothing is migrated.
 
 ## Testing on a phone without replacing the working host
 
@@ -217,9 +341,12 @@ Everything below is served by the host itself, no Bun process involved:
   delete them later; images preview inline;
 - create, rename, re-model and delete agents; "new chat" rotates the thread and
   drops the ACP context;
-- read conversation pages, search messages, react to and delete messages,
-  read/unread state, sidebar folders/pins, hidden agents, colours, notification
-  levels, agent memories.
+- read conversation pages, search messages, react to and delete messages, pin
+  messages, read/unread state, sidebar folders/pins, hidden agents, colours,
+  notification levels, agent memories;
+- create and edit agent routines and run them on schedule (the host's own
+  scheduler fires them in the routine's timezone, app connected or not) or on
+  demand, with a run history.
 
 ## What it does not do yet
 
@@ -227,18 +354,26 @@ Everything below is served by the host itself, no Bun process involved:
   not advertised, so the app hides those screens.
 - **`agent-tasks` / `agent-threads`** (the task-based surface) and queue controls
   (`queue/cancel`, `steer`, `reorder`); the per-agent conversation works.
-- **Routines, providers/MCP admin, storage and host admin screens** — routes not
-  implemented; capabilities are not advertised.
+- **Providers/MCP admin, storage and host admin screens** — routes not
+  implemented; capabilities are not advertised. The only admin-shaped route
+  served is the `…/admin/host/update/status` snapshot above.
+- **Direct member-to-member threads and identity routes** (`/v1/direct/*`,
+  `/v1/identity`, `/v1/me`) — not implemented.
 - **Wire adapters for protocol 4–8**: peers below protocol 9 get
   `client_update_required` (426) by design.
 - **Home moves (`go-away`) and `resumeToken`** — a Signal blip reconnects with a
   fresh ticket and a fixed 5 s wait instead of the bridge's backoff/resume.
 - **Mailbox store writes** — the host writes only the projection tables it owns
-  (agents, threads, messages, reads, attachments, memories, UI state).
+  (agents, threads, messages, reads, attachments, memories, routines, pins,
+  reactions, UI state).
 
 Everything else the module needs is here and tested: `sh tests/smoke.sh` starts the
 host with a nonexistent agent, checks the socket contract and asserts a fast
-SIGTERM. CI runs it on every push.
+SIGTERM. `sh tests/remote-e2e.sh` exercises the whole remote path offline
+(pairing → auth → RPC → streaming chat → attachment → interrupt) against a fake
+account/Signal gateway (`examples/fake_account_signal.rs`) and the app simulator
+(`examples/app_sim.rs`); see `docs/rust-remote-protocol.md` §7. CI runs it on
+every push.
 
 ## Design notes
 
