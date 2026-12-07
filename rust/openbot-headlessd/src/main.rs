@@ -14,6 +14,7 @@
 mod acp;
 mod files;
 mod hostinfo;
+mod limits;
 mod monitor;
 mod procs;
 mod queue;

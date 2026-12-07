@@ -178,14 +178,15 @@ fn channel_kind(channel: &str) -> ChannelKind {
     }
 }
 
-struct RpcError {
-    code: String,
-    message: String,
-    status: u16,
+#[derive(Debug)]
+pub(super) struct RpcError {
+    pub(super) code: String,
+    pub(super) message: String,
+    pub(super) status: u16,
 }
 
 impl RpcError {
-    fn new(code: &str, message: &str, status: u16) -> Self {
+    pub(super) fn new(code: &str, message: &str, status: u16) -> Self {
         Self {
             code: code.to_string(),
             message: truncate_chars(message, 512),
@@ -195,7 +196,7 @@ impl RpcError {
     fn unsupported(message: &str) -> Self {
         Self::new("unsupported_operation", message, 400)
     }
-    fn host_error(message: &str) -> Self {
+    pub(super) fn host_error(message: &str) -> Self {
         // Spec SS4.1: host-generated `host_error` maps to HTTP 500.
         Self::new("host_error", message, 500)
     }
@@ -206,7 +207,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 }
 
 /// `requestId`/`transferId` identifier: `[A-Za-z0-9:_-]{1,128}`.
-fn is_identifier(value: &str) -> bool {
+pub(super) fn is_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -737,6 +738,11 @@ async fn dispatch_http(
                         "host-timezone-v1",
                         "agent-instructions-v1",
                         "background-processes-v1",
+                        "agent-usage-limit-v1",
+                        "agent-memory-limit-v1",
+                        "agent-task-limit-v1",
+                        "agent-fast-mode-v1",
+                        "agent-speed-v1",
                     ],
                     "absent": [],
                 }),
@@ -1036,6 +1042,41 @@ async fn dispatch_http(
             };
             set_reaction(ctx, message_id, emoji.as_deref()).await?;
             Ok((http_result(200, json!({})), Vec::new()))
+        }
+        // Per-agent limits the app edits (agent-usage-limit-v1,
+        // agent-memory-limit-v1, agent-task-limit-v1, agent-fast-mode-v1,
+        // agent-speed-v1 settings): handlers and the shared
+        // `<userData>/settings/limits.json` store live in `limits.rs`. The
+        // speed models list above stays on the ACP cache.
+        ("POST", ["v1", "admin", "host", "agent-memory-limit"]) => {
+            Ok((http_result(200, crate::limits::memory_limit_get(&ctx.user_data)), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "host", "agent-memory-limit", "update"]) => {
+            Ok((http_result(200, crate::limits::memory_limit_update(&ctx.user_data, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "task-limit"]) => {
+            Ok((http_result(200, crate::limits::task_limit_get(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "task-limit", "update"]) => {
+            Ok((http_result(200, crate::limits::task_limit_update(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-fast-mode"]) => {
+            Ok((http_result(200, crate::limits::fast_mode_get(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-fast-mode", "update"]) => {
+            Ok((http_result(200, crate::limits::fast_mode_update(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-speed"]) => {
+            Ok((http_result(200, crate::limits::speed_get(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-speed", "update"]) => {
+            Ok((http_result(200, crate::limits::speed_update(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-usage-limit", "list"]) => {
+            Ok((http_result(200, crate::limits::usage_limit_snapshot(&ctx.user_data)), Vec::new()))
+        }
+        ("POST", ["v1", "agent-usage-limit", "switch"]) => {
+            Ok((http_result(200, crate::limits::usage_limit_switch(ctx, &body).await?), Vec::new()))
         }
         // Delete one message (the app gates this on message-delete-v1).
         ("POST", ["v1", "messages", "delete"]) => {
@@ -2838,7 +2879,7 @@ async fn persist_turn_assistant(
 
 /// True when the agent exists in the projection (checked before queueing work,
 /// so a post for an unknown agent is a 404 instead of a doomed queued turn).
-async fn agent_exists(ctx: &Ctx, agent_id: &str) -> bool {
+pub(super) async fn agent_exists(ctx: &Ctx, agent_id: &str) -> bool {
     sqlite_json_rows(
         ctx,
         &format!(
@@ -4191,7 +4232,7 @@ const PAGE_COLUMNS: &str =
     "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json";
 
 /// Persists the model/provider/effort picked in the app on the agent row.
-async fn update_agent_runtime(
+pub(super) async fn update_agent_runtime(
     ctx: &Ctx,
     agent_id: &str,
     provider: &str,
@@ -4804,7 +4845,7 @@ const UI_STATE_FILE: &str = "openbot-rust-ui-state.json";
 const UI_STATE_LIST_CAP: usize = 1000;
 const NOTIFICATION_LEVELS: [&str; 3] = ["all", "needs-me", "nothing"];
 
-fn invalid_request(message: &str) -> RpcError {
+pub(super) fn invalid_request(message: &str) -> RpcError {
     RpcError::new("invalid_request", message, 400)
 }
 
