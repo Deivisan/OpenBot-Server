@@ -100,6 +100,9 @@ mod models;
 #[path = "backup_models.rs"]
 mod backup_models;
 
+#[path = "cache_settings.rs"]
+mod cache_settings;
+
 #[derive(Clone)]
 pub struct Ctx {
     pub acp: Arc<crate::acp::Acp>,
@@ -762,6 +765,11 @@ async fn dispatch_http(
                         // (agent-backup-model-effort-v1) ships together.
                         "agent-backup-models-v1",
                         "agent-backup-model-effort-v1",
+                        "prompt-cache-ttl-v1",
+                        "prompt-cache-ttl-pi-v1",
+                        "context-compaction-sizes-v1",
+                        "claude-compact-window-v1",
+                        "cache-expiry-compaction-v1",
                     ],
                     "absent": [],
                 }),
@@ -1410,6 +1418,52 @@ async fn dispatch_http(
         ("POST", ["v1", "agent-threads", "read-older"]) => {
             Ok((http_result(200, threads::read_older(ctx, &body).await?), Vec::new()))
         }
+        // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
+        // prompt-cache-ttl-pi-v1 alias, context-compaction-sizes-v1,
+        // claude-compact-window-v1, cache-expiry-compaction-v1): shared file
+        // under <userData>/settings/; reads are POST like the Bun admin
+        // routes, updates validate against the codecs (400 invalid_request).
+        ("POST", ["v1", "admin", "host", "prompt-cache-ttl"]) => Ok((
+            http_result(200, cache_settings::prompt_cache_ttl(ctx)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "prompt-cache-ttl", "update"]) => Ok((
+            http_result(200, cache_settings::update_prompt_cache_ttl(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "context-compaction-sizes"]) => Ok((
+            http_result(200, cache_settings::context_compaction_sizes(ctx)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "context-compaction-sizes", "update"]) => Ok((
+            http_result(
+                200,
+                cache_settings::update_context_compaction_size(ctx, &body)?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "claude-compact-window"]) => Ok((
+            http_result(200, cache_settings::claude_compact_window(ctx)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "claude-compact-window", "update"]) => Ok((
+            http_result(
+                200,
+                cache_settings::update_claude_compact_window(ctx, &body)?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "cache-expiry-compaction"]) => Ok((
+            http_result(200, cache_settings::cache_expiry_compaction(ctx)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "cache-expiry-compaction", "update"]) => Ok((
+            http_result(
+                200,
+                cache_settings::update_cache_expiry_compaction(ctx, &body)?,
+            ),
+            Vec::new(),
+        )),
         // Account usage (`isV1AccountUsage` in v1.ts): this host has no
         // subscription plan, so the limits list is legitimately empty.
         // The scoped per-agent route exists in the current contract
@@ -8340,6 +8394,132 @@ mod tests {
             );
             assert_eq!(frame["error"]["status"], 501);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cache_settings_routes_round_trip_and_reject_bad_values() {
+        let dir = scratch("rpc-cache-settings");
+        let ctx = ctx_for(&dir);
+        let post = |ctx: &Ctx, rid: &str, path: &str, body: Value| {
+            let ctx = ctx.clone();
+            let request = http_request(rid, "POST", path, body);
+            async move { handle_text(&ctx, "rpc", &request).await }
+        };
+
+        // Compatibility announces the four blocks (+ the pi alias of the TTL).
+        let frame = only_rpc_frame(
+            &handle_text(&ctx, "rpc", &http_request("cs-cap", "GET", "/v1/compatibility", Value::Null)).await,
+        );
+        let caps = frame["result"]["body"]["capabilities"].as_array().expect("capabilities");
+        for cap in [
+            "prompt-cache-ttl-v1",
+            "prompt-cache-ttl-pi-v1",
+            "context-compaction-sizes-v1",
+            "claude-compact-window-v1",
+            "cache-expiry-compaction-v1",
+        ] {
+            assert!(caps.iter().any(|c| c == cap), "missing capability {cap}");
+        }
+
+        // Defaults on read.
+        let frame = only_rpc_frame(&post(&ctx, "cs-1", "/v1/admin/host/prompt-cache-ttl", json!({})).await);
+        assert_eq!(frame["result"]["status"], 200);
+        assert_eq!(frame["result"]["body"], json!({"ttl": "5m"}));
+        let frame = only_rpc_frame(
+            &post(&ctx, "cs-2", "/v1/admin/host/claude-compact-window", json!({})).await,
+        );
+        assert_eq!(frame["result"]["body"], json!({"tokens": 200_000}));
+        let frame = only_rpc_frame(
+            &post(&ctx, "cs-3", "/v1/admin/host/cache-expiry-compaction", json!({})).await,
+        );
+        assert_eq!(frame["result"]["body"], json!({"enabled": true}));
+
+        // Update + read back each block.
+        let frame = only_rpc_frame(
+            &post(
+                &ctx,
+                "cs-4",
+                "/v1/admin/host/prompt-cache-ttl/update",
+                json!({"ttl": "1h"}),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["body"], json!({"ttl": "1h"}));
+        let frame = only_rpc_frame(&post(&ctx, "cs-5", "/v1/admin/host/prompt-cache-ttl", json!({})).await);
+        assert_eq!(frame["result"]["body"], json!({"ttl": "1h"}));
+
+        let frame = only_rpc_frame(
+            &post(
+                &ctx,
+                "cs-6",
+                "/v1/admin/host/claude-compact-window/update",
+                json!({"tokens": 600_000}),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["body"], json!({"tokens": 600_000}));
+        let frame = only_rpc_frame(
+            &post(
+                &ctx,
+                "cs-7",
+                "/v1/admin/host/cache-expiry-compaction/update",
+                json!({"enabled": false}),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["body"], json!({"enabled": false}));
+
+        let frame = only_rpc_frame(
+            &post(
+                &ctx,
+                "cs-8",
+                "/v1/admin/host/context-compaction-sizes/update",
+                json!({"provider": "opencode", "tokens": null}),
+            )
+            .await,
+        );
+        let body = &frame["result"]["body"];
+        let opencode = body["sizes"]
+            .as_array()
+            .expect("sizes")
+            .iter()
+            .find(|entry| entry["provider"] == "opencode")
+            .expect("opencode size");
+        assert_eq!(opencode["tokens"], Value::Null);
+        // The sizes snapshot mirrors the stored claude window.
+        let claude = body["sizes"]
+            .as_array()
+            .expect("sizes")
+            .iter()
+            .find(|entry| entry["provider"] == "claude")
+            .expect("claude size");
+        assert_eq!(claude["tokens"], 600_000);
+
+        // Values outside the codecs are 400 invalid_request.
+        for (rid, path, body) in [
+            ("cs-bad-ttl", "/v1/admin/host/prompt-cache-ttl/update", json!({"ttl": "30m"})),
+            (
+                "cs-bad-size",
+                "/v1/admin/host/context-compaction-sizes/update",
+                json!({"provider": "bogus", "tokens": 200_000}),
+            ),
+            (
+                "cs-bad-window",
+                "/v1/admin/host/claude-compact-window/update",
+                json!({"tokens": 1000}),
+            ),
+            (
+                "cs-bad-expiry",
+                "/v1/admin/host/cache-expiry-compaction/update",
+                json!({"enabled": "true"}),
+            ),
+        ] {
+            let frame = only_rpc_frame(&post(&ctx, rid, path, body).await);
+            assert_eq!(frame["error"]["code"], "invalid_request", "{path}");
+            assert_eq!(frame["error"]["status"], 400, "{path}");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
