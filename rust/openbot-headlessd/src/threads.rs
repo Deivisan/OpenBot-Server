@@ -44,17 +44,36 @@ fn thread_title(body: &Value) -> Result<String, RpcError> {
     Ok(title.to_string())
 }
 
-async fn table_exists(ctx: &Ctx, name: &str) -> bool {
+/// Which of `names` exist as tables, resolved in ONE `sqlite3` spawn.
+/// Callers compute their flags once per operation through this instead of
+/// probing per query (the older DBs may lack the registry table, and that
+/// must neither block nor cost a process per call site). Best-effort: any
+/// failure reads as "[table] absent", matching the previous behaviour.
+async fn existing_tables(ctx: &Ctx, names: &[&str]) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let list = names
+        .iter()
+        .map(|name| sql_lit(name))
+        .collect::<Vec<_>>()
+        .join(", ");
     sqlite_json_rows(
         ctx,
         &format!(
-            "SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = {} LIMIT 1;",
-            sql_lit(name)
+            "SELECT name AS t FROM sqlite_master WHERE type = 'table' AND name IN ({list});"
         ),
     )
     .await
-    .map(|rows| !rows.is_empty())
-    .unwrap_or(false)
+    .unwrap_or_default()
+    .iter()
+    .filter_map(|row| row.get("t").and_then(Value::as_str).map(str::to_string))
+    .collect()
+}
+
+/// Whether `name` was reported by [`existing_tables`].
+fn has_table(existing: &[String], name: &str) -> bool {
+    existing.iter().any(|found| found == name)
 }
 
 /// 404 when the agent is not listed at all (mirrors `requireListedAgent`).
@@ -69,7 +88,14 @@ async fn require_agent(ctx: &Ctx, agent_id: &str) -> Result<Option<String>, RpcE
 /// Resolves a public `taskId` to its `projection_threads.thread_id` for one
 /// agent: direct thread id first, then the `projection_agent_threads`
 /// registry (`legacy_task_id`, or thread id when the legacy id is null).
-async fn resolve_task_thread(ctx: &Ctx, agent_id: &str, task_id: &str) -> Result<String, RpcError> {
+/// `has_registry` is the caller's one-shot table flag (see
+/// [`existing_tables`]); `None` resolves the flag when the direct hit misses.
+async fn resolve_task_thread(
+    ctx: &Ctx,
+    agent_id: &str,
+    task_id: &str,
+    has_registry: Option<bool>,
+) -> Result<String, RpcError> {
     require_agent(ctx, agent_id).await?;
     let rows = sqlite_json_rows(
         ctx,
@@ -90,7 +116,11 @@ async fn resolve_task_thread(ctx: &Ctx, agent_id: &str, task_id: &str) -> Result
     {
         return Ok(thread_id.to_string());
     }
-    if table_exists(ctx, "projection_agent_threads").await {
+    let has_registry = match has_registry {
+        Some(flag) => flag,
+        None => has_table(&existing_tables(ctx, &["projection_agent_threads"]).await, "projection_agent_threads"),
+    };
+    if has_registry {
         let rows = sqlite_json_rows(
             ctx,
             &format!(
@@ -118,9 +148,20 @@ async fn resolve_task_thread(ctx: &Ctx, agent_id: &str, task_id: &str) -> Result
 }
 
 /// The canonical public `taskId` for a thread (`legacy_task_id` when the
-/// registry knows one, otherwise the thread id itself).
-async fn canonical_task_id(ctx: &Ctx, thread_id: &str, fallback: &str) -> String {
-    if table_exists(ctx, "projection_agent_threads").await {
+/// registry knows one, otherwise the thread id itself recorded by the
+/// caller). `has_registry` is the caller's one-shot table flag (see
+/// [`existing_tables`]); `None` resolves the flag here.
+async fn canonical_task_id(
+    ctx: &Ctx,
+    thread_id: &str,
+    fallback: &str,
+    has_registry: Option<bool>,
+) -> String {
+    let has_registry = match has_registry {
+        Some(flag) => flag,
+        None => has_table(&existing_tables(ctx, &["projection_agent_threads"]).await, "projection_agent_threads"),
+    };
+    if has_registry {
         let rows = sqlite_json_rows(
             ctx,
             &format!(
@@ -147,12 +188,25 @@ async fn canonical_task_id(ctx: &Ctx, thread_id: &str, fallback: &str) -> String
     }
 }
 
-/// Live (unarchived) thread ids of an agent, newest first. Threads known
-/// only to `projection_threads` (created by `rotate_thread`) count as live.
-async fn live_thread_ids(ctx: &Ctx, agent_id: &str) -> Result<Vec<String>, RpcError> {
-    let query = if table_exists(ctx, "projection_agent_threads").await {
+/// Live (unarchived) threads of an agent, newest first, with their
+/// canonical public `taskId`s. Threads known only to `projection_threads`
+/// (created by `rotate_thread`) count as live. The registry join and the
+/// task-id mapping ride one query, so listing many threads costs a single
+/// `sqlite3` spawn instead of one probe plus one read per thread.
+async fn live_threads(
+    ctx: &Ctx,
+    agent_id: &str,
+    has_registry: Option<bool>,
+) -> Result<Vec<(String, String)>, RpcError> {
+    let has_registry = match has_registry {
+        Some(flag) => flag,
+        None => has_table(&existing_tables(ctx, &["projection_agent_threads"]).await, "projection_agent_threads"),
+    };
+    let query = if has_registry {
         format!(
-            "SELECT t.thread_id FROM projection_threads t \
+            "SELECT t.thread_id AS thread_id, \
+             COALESCE(at.legacy_task_id, t.thread_id) AS task_id \
+             FROM projection_threads t \
              LEFT JOIN projection_agent_threads at ON at.thread_id = t.thread_id \
              WHERE t.agent_id = {} AND (at.thread_id IS NULL OR at.archived_at IS NULL) \
              ORDER BY t.updated_at DESC, t.thread_id ASC LIMIT 1000;",
@@ -160,7 +214,8 @@ async fn live_thread_ids(ctx: &Ctx, agent_id: &str) -> Result<Vec<String>, RpcEr
         )
     } else {
         format!(
-            "SELECT thread_id FROM projection_threads WHERE agent_id = {} \
+            "SELECT thread_id AS thread_id, thread_id AS task_id \
+             FROM projection_threads WHERE agent_id = {} \
              ORDER BY updated_at DESC, thread_id ASC LIMIT 1000;",
             sql_lit(agent_id)
         )
@@ -168,9 +223,19 @@ async fn live_thread_ids(ctx: &Ctx, agent_id: &str) -> Result<Vec<String>, RpcEr
     let rows = sqlite_json_rows(ctx, &query).await?;
     Ok(rows
         .iter()
-        .filter_map(|row| row.get("thread_id").and_then(Value::as_str))
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+        .filter_map(|row| {
+            let thread_id = row.get("thread_id").and_then(Value::as_str)?;
+            if thread_id.is_empty() {
+                return None;
+            }
+            let task_id = row
+                .get("task_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| thread_id.to_string());
+            Some((thread_id.to_string(), task_id))
+        })
         .collect())
 }
 
@@ -179,11 +244,14 @@ pub(super) async fn rename_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     let agent_id = body_id(body, "agentId")?;
     let task_id = body_id(body, "taskId")?;
     let title = thread_title(body)?;
-    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id).await?;
+    // Table flags are resolved once for the whole operation.
+    let existing = existing_tables(ctx, &["projection_agent_threads"]).await;
+    let has_registry = has_table(&existing, "projection_agent_threads");
+    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id, Some(has_registry)).await?;
     let now = now_rfc3339_millis();
     // The Bun host keeps the canonical title in `projection_agent_threads`;
     // mirror the rename there when the registry row exists.
-    let registry = if table_exists(ctx, "projection_agent_threads").await {
+    let registry = if has_registry {
         format!(
             "UPDATE projection_agent_threads \
              SET title = {title}, title_source = 'user', updated_at = {now} \
@@ -243,19 +311,23 @@ async fn repoint_agent_thread(ctx: &Ctx, agent_id: &str, thread_id: &str) -> Res
 pub(super) async fn delete_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_id(body, "agentId")?;
     let task_id = body_id(body, "taskId")?;
-    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id).await?;
+    // Table flags are resolved once for the whole operation (one spawn).
+    let existing = existing_tables(ctx, &["projection_agent_threads", "projection_attachments"]).await;
+    let has_registry = has_table(&existing, "projection_agent_threads");
+    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id, Some(has_registry)).await?;
     let current = require_agent(ctx, &agent_id).await?;
     if current.as_deref() == Some(thread_id.as_str()) {
-        let live = live_thread_ids(ctx, &agent_id).await?;
+        let live = live_threads(ctx, &agent_id, Some(has_registry)).await?;
         if live.len() <= 1 {
             rotate_thread(ctx, &agent_id).await?;
-        } else if let Some(other) = live.iter().find(|id| **id != thread_id) {
+        } else if let Some((other, _)) = live.iter().find(|(id, _)| *id != thread_id) {
             repoint_agent_thread(ctx, &agent_id, other).await?;
         }
     }
     // Attachment rows first, best-effort (an older DB may not have the
-    // table and that must not block deleting the thread itself).
-    if table_exists(ctx, "projection_attachments").await {
+    // table and that must not block deleting the thread itself). The flag
+    // was resolved with the others above; a failed delete stays ignored.
+    if has_table(&existing, "projection_attachments") {
         let _ = sqlite_exec(
             ctx,
             &format!(
@@ -267,7 +339,7 @@ pub(super) async fn delete_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
         )
         .await;
     }
-    let registry = if table_exists(ctx, "projection_agent_threads").await {
+    let registry = if has_registry {
         format!(
             "DELETE FROM projection_agent_threads WHERE thread_id = {};\n",
             sql_lit(&thread_id)
@@ -331,37 +403,19 @@ async fn latest_message_id(ctx: &Ctx, thread_id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Comparable order key of one raw message row (the `row_key_tuple` values
-/// as a Rust tuple, for the monotonic mark-read guard).
-fn order_key_of(row: &Value) -> (String, i64, String, i64, String, i64, String) {
-    let created = row
-        .get("created_at")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let group_start = row
-        .get("group_start")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&created)
-        .to_string();
-    let ordinal = row.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
-    let group_first = row
-        .get("group_first")
-        .and_then(Value::as_i64)
-        .unwrap_or(ordinal);
-    let group_id = row
-        .get("group_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let turn_rank = row.get("turn_rank").and_then(Value::as_i64).unwrap_or(0);
-    let message_id = row
-        .get("message_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    (group_start, group_first, group_id, turn_rank, created, ordinal, message_id)
+/// Tuple-literal fragment comparing the stored cursor against the
+/// requested boundary inside the mark-read UPSERT. Both sides are derived
+/// from `projection_thread_messages` rows with the shared `PAGE_ORDER_KEY`
+/// (group_start, group_first, group_id, turn_rank, created_at, ordinal,
+/// message_id — the same order the old in-memory `order_key_of` compared),
+/// evaluated atomically in SQL while the write transaction is held.
+fn mark_read_key_sql(thread_id: &str, message_id_column: &str) -> String {
+    format!(
+        "(SELECT {PAGE_ORDER_KEY} FROM projection_thread_messages \
+         WHERE thread_id = {tid} AND message_id = {column})",
+        tid = sql_lit(thread_id),
+        column = message_id_column,
+    )
 }
 
 /// Read state of one thread: `{taskId, unreadCount, firstUnreadMessageId,
@@ -423,8 +477,7 @@ pub(super) async fn list_thread_reads(ctx: &Ctx, body: &Value) -> Result<Value, 
     let agent_id = body_id(body, "agentId")?;
     require_agent(ctx, &agent_id).await?;
     let mut reads = Vec::new();
-    for thread_id in live_thread_ids(ctx, &agent_id).await?.into_iter().take(1000) {
-        let task_id = canonical_task_id(ctx, &thread_id, &thread_id).await;
+    for (thread_id, task_id) in live_threads(ctx, &agent_id, None).await?.into_iter().take(1000) {
         reads.push(thread_read_state(ctx, &task_id, &thread_id).await);
     }
     Ok(json!({"reads": reads}))
@@ -455,48 +508,77 @@ async fn member_for_thread(ctx: &Ctx, thread_id: &str) -> String {
         .unwrap_or_else(|| "local".to_string())
 }
 
+/// Changes reported by a write script whose last statement is
+/// `SELECT changes() AS changed;` (the row count of the statement just
+/// before it). The cursor advance is one UPSERT guarded in SQL — when the
+/// guard declines (unknown boundary, or no forward move) the insert
+/// affects zero rows and this reads 0.
+fn script_changed(output: &str) -> bool {
+    output
+        .lines()
+        .filter_map(|line| line.trim().parse::<i64>().ok())
+        .next_back()
+        .is_some_and(|count| count > 0)
+}
+
 /// `POST /v1/agent-threads/read` `{agentId, taskId, throughMessageId}` ->
 /// the resulting read state. The cursor never moves backwards, and an
 /// unknown boundary message leaves the state unchanged (Bun
-/// `markReadForThread` semantics).
+/// `markReadForThread` semantics). The monotonic comparison runs inside
+/// the write transaction (single UPSERT under `BEGIN IMMEDIATE`): the
+/// insert is suppressed when the boundary message does not exist or its
+/// order key is not strictly after the stored cursor's, so concurrent
+/// calls cannot rewind it. `changes()` afterwards reports whether the
+/// cursor actually moved, and only then is the change announced.
 pub(super) async fn mark_thread_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_id(body, "agentId")?;
     let task_id = body_id(body, "taskId")?;
     let through_id = body_id(body, "throughMessageId")?;
-    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id).await?;
-    let canonical = canonical_task_id(ctx, &thread_id, &task_id).await;
-    let Some(requested_row) = fetch_message_row(ctx, &thread_id, &through_id).await? else {
+    // Table flag and canonical id are resolved once per operation.
+    let existing = existing_tables(ctx, &["projection_agent_threads"]).await;
+    let has_registry = has_table(&existing, "projection_agent_threads");
+    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id, Some(has_registry)).await?;
+    let canonical = canonical_task_id(ctx, &thread_id, &task_id, Some(has_registry)).await;
+    if fetch_message_row(ctx, &thread_id, &through_id).await?.is_none() {
         return Ok(thread_read_state(ctx, &canonical, &thread_id).await);
-    };
-    let previous = stored_through(ctx, &thread_id).await;
-    let mut effective = through_id;
-    if let Some(stored) = previous.as_deref() {
-        if let Ok(Some(stored_row)) = fetch_message_row(ctx, &thread_id, stored).await {
-            if order_key_of(&stored_row) > order_key_of(&requested_row) {
-                effective = stored.to_string();
-            }
-        }
     }
     let member = member_for_thread(ctx, &thread_id).await;
     let tid = sql_lit(&thread_id);
+    let requested_key = mark_read_key_sql(&thread_id, &sql_lit(&through_id));
     let script = format!(
         "BEGIN IMMEDIATE;\n\
          INSERT INTO projection_thread_reads (thread_id, member_id, through_message_id, updated_at) \
          SELECT {tid}, {member}, {through}, {now} \
          WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid}) \
+         AND EXISTS (SELECT 1 FROM projection_thread_messages \
+                      WHERE thread_id = {tid} AND message_id = {through}) \
+         AND NOT EXISTS ( \
+               SELECT 1 FROM projection_thread_reads r \
+               JOIN projection_thread_messages cur \
+                 ON cur.thread_id = r.thread_id AND cur.message_id = r.through_message_id \
+               WHERE r.thread_id = {tid} AND r.member_id = {member} \
+                 AND {requested} <= (SELECT {PAGE_ORDER_KEY} FROM projection_thread_messages cur2 \
+                      WHERE cur2.thread_id = r.thread_id \
+                        AND cur2.message_id = r.through_message_id)) \
          ON CONFLICT(thread_id, member_id) DO UPDATE SET \
-           through_message_id = excluded.through_message_id, updated_at = excluded.updated_at;\n\
+           through_message_id = excluded.through_message_id, updated_at = excluded.updated_at \
+           WHERE projection_thread_reads.through_message_id IS NOT excluded.through_message_id;\n\
+         SELECT changes() AS changed;\n\
          COMMIT;\n",
         tid = tid,
         member = sql_lit(&member),
-        through = sql_lit(&effective),
+        through = sql_lit(&through_id),
         now = sql_lit(&now_rfc3339_millis()),
+        requested = requested_key,
     );
-    if sqlite_exec(ctx, &script).await.is_err() {
-        eprintln!("rpc: thread read write failed");
-        return Err(RpcError::host_error("cannot mark the thread read"));
-    }
-    if previous.as_deref() != Some(effective.as_str()) {
+    let output = match sqlite_exec(ctx, &script).await {
+        Ok(output) => output,
+        Err(()) => {
+            eprintln!("rpc: thread read write failed");
+            return Err(RpcError::host_error("cannot mark the thread read"));
+        }
+    };
+    if script_changed(&output) {
         notify_agent(ctx, "agent-thread-reads-changed", &agent_id).await;
     }
     Ok(thread_read_state(ctx, &canonical, &thread_id).await)
@@ -534,7 +616,7 @@ pub(super) async fn read_older(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
     let task_id = body_id(body, "taskId")?;
     let before_id = body_id(body, "beforeMessageId")?;
     let limit = thread_page_limit(body)?;
-    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id).await?;
+    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id, None).await?;
     let empty_page = |has_older: bool| {
         json!({
             "conversation": {
