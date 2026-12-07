@@ -61,12 +61,29 @@ pub struct AuthContext {
     pub api_url: String,
 }
 
+/// One logical payload on a data channel: JSON text, or a reassembled binary
+/// frame (file chunks, desktop streams).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl Payload {
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Payload::Text(text) => Some(text),
+            Payload::Binary(_) => None,
+        }
+    }
+}
+
 /// App-facing transport endpoints handed to [`run`].
 pub struct Transport {
-    /// Text received from the phone: `(channel, text)`.
-    pub to_app: tokio::sync::mpsc::Sender<(String, String)>,
-    /// Text the app wants sent to the phone: `(channel, text)`.
-    pub from_app: tokio::sync::mpsc::Receiver<(String, String)>,
+    /// Payloads received from the phone: `(channel, payload)`.
+    pub to_app: tokio::sync::mpsc::Sender<(String, Payload)>,
+    /// Payloads the app wants sent to the phone: `(channel, payload)`.
+    pub from_app: tokio::sync::mpsc::Receiver<(String, Payload)>,
 }
 
 const CHANNEL_KINDS: [&str; 4] = ["rpc", "events", "files", "desktop"];
@@ -103,7 +120,7 @@ fn channel_kind(label: &str) -> Option<&'static str> {
 #[derive(Clone)]
 struct Shared {
     signal_tx: mpsc::UnboundedSender<String>,
-    to_app: mpsc::Sender<(String, String)>,
+    to_app: mpsc::Sender<(String, Payload)>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
     auth_host_id: String,
     auth_secret_pem: String,
@@ -181,7 +198,7 @@ struct LoopState {
 
 enum Decoded {
     Text(String),
-    Binary(usize),
+    Binary(Vec<u8>),
 }
 
 struct Assembly {
@@ -279,7 +296,7 @@ impl FrameDecoder {
                 .map(|s| Some(Decoded::Text(s)))
                 .map_err(|_| ())
         } else {
-            Ok(Some(Decoded::Binary(assembly.buf.len())))
+            Ok(Some(Decoded::Binary(assembly.buf)))
         }
     }
 }
@@ -539,6 +556,36 @@ async fn send_app_text(dc: &Arc<RTCDataChannel>, text: &str) -> Result<(), SendF
     Ok(())
 }
 
+/// Send one logical binary payload: OBW2 binary frames sliced at 64 KiB − 17
+/// bytes, exactly like the TS bridge's `encodeTeamWebRtcPayload(bytes, 64 * 1024)`.
+async fn send_app_binary(dc: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<(), SendFail> {
+    let total = bytes.len();
+    if total > MAX_PAYLOAD_BYTES {
+        return Err(SendFail::TooLarge);
+    }
+    let message_id = next_message_id();
+    let mut offset = 0usize;
+    loop {
+        let end = std::cmp::min(offset + OBW2_CHUNK_BYTES, total);
+        let chunk = &bytes[offset..end];
+        let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + chunk.len());
+        frame.extend_from_slice(&FRAME_MAGIC.to_be_bytes());
+        frame.extend_from_slice(&message_id.to_be_bytes());
+        frame.extend_from_slice(&(total as u32).to_be_bytes());
+        frame.extend_from_slice(&(offset as u32).to_be_bytes());
+        frame.push(FRAME_TYPE_BINARY);
+        frame.extend_from_slice(chunk);
+        dc.send(&Bytes::from(frame))
+            .await
+            .map_err(|_| SendFail::Io)?;
+        offset = end;
+        if offset >= total {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// ICE trickle towards the Signal server, in the bridge's wire format.
 fn send_ice_candidate_signal(shared: &Shared, connection_id: &str, init: &RTCIceCandidateInit) {
     // webrtc 0.11 reports sdpMid as "" — send null with the m-line index
@@ -762,10 +809,10 @@ async fn get_or_create_connection(
     Ok(state)
 }
 
-async fn deliver_to_app(shared: &Shared, kind: &str, text: String) {
+async fn deliver_to_app(shared: &Shared, kind: &str, payload: Payload) {
     if shared
         .to_app
-        .send((kind.to_string(), text))
+        .send((kind.to_string(), payload))
         .await
         .is_err()
     {
@@ -982,7 +1029,7 @@ async fn handle_rpc_text(
             ) {
                 auth_fail(&state, &shared, "unexpected-frame").await;
             } else {
-                deliver_to_app(&shared, "rpc", text).await;
+                deliver_to_app(&shared, "rpc", Payload::Text(text)).await;
             }
         }
         AuthPhase::Failed => {}
@@ -1021,7 +1068,7 @@ async fn route_text(
         "events" | "files" | "desktop" => {
             let phase = state.auth.lock().await.phase;
             if phase == AuthPhase::Authenticated {
-                deliver_to_app(&shared, &kind, text).await;
+                deliver_to_app(&shared, &kind, Payload::Text(text)).await;
             } else {
                 eprintln!(
                     "[signal] pre-auth frame dropped kind={} len={}",
@@ -1030,8 +1077,23 @@ async fn route_text(
                 );
             }
         }
-        _ => deliver_to_app(&shared, &kind, text).await,
+        _ => deliver_to_app(&shared, &kind, Payload::Text(text)).await,
     }
+}
+
+/// Binary payloads (reassembled OBW2 frames) are file chunks today, so they
+/// only flow after the auth handshake — same gate as `files` text controls.
+async fn route_binary(kind: String, bytes: Vec<u8>, state: Arc<ConnState>, shared: Shared) {
+    let phase = state.auth.lock().await.phase;
+    if phase != AuthPhase::Authenticated {
+        eprintln!(
+            "[signal] pre-auth binary dropped kind={} len={}",
+            kind,
+            bytes.len()
+        );
+        return;
+    }
+    deliver_to_app(&shared, &kind, Payload::Binary(bytes)).await;
 }
 
 async fn deliver_incoming(
@@ -1058,13 +1120,14 @@ async fn deliver_incoming(
     }
     match decoder.lock().await.push(&msg.data) {
         Ok(Some(Decoded::Text(text))) => route_text(kind, text, dc, state, shared).await,
-        Ok(Some(Decoded::Binary(decoded_len))) => {
+        Ok(Some(Decoded::Binary(bytes))) => {
             if matches!(kind.as_str(), "rpc" | "events") {
                 auth_fail(&state, &shared, "binary-payload").await;
             } else {
-                eprintln!(
-                    "[signal] incoming binary payload dropped kind={kind} len={len} decoded={decoded_len}"
-                );
+                let decoded_len = bytes.len();
+                let _ = len;
+                route_binary(kind, bytes, state, shared).await;
+                let _ = decoded_len;
             }
         }
         Ok(None) => {}
@@ -1660,12 +1723,16 @@ pub async fn run(
                 }
             }
             maybe_app = from_app.recv() => {
-                let Some((kind, text)) = maybe_app else {
+                let Some((kind, payload)) = maybe_app else {
                     eprintln!("[signal] app channel closed");
                     break 'outer;
                 };
+                let len = match &payload {
+                    Payload::Text(text) => text.len(),
+                    Payload::Binary(bytes) => bytes.len(),
+                };
                 if !CHANNEL_KINDS.contains(&kind.as_str()) {
-                    eprintln!("[signal] app message unknown kind len={}", text.len());
+                    eprintln!("[signal] app message unknown kind len={len}");
                     continue;
                 }
                 let gated = !ls.authenticated && matches!(kind.as_str(), "rpc" | "events");
@@ -1677,26 +1744,35 @@ pub async fn run(
                 let mut handled = false;
                 if let Some(dc) = &dc {
                     if dc.ready_state() == RTCDataChannelState::Open {
-                        match send_app_text(dc, &text).await {
-                            Ok(()) => {
-                                handled = true;
-                            }
+                        let sent = match &payload {
+                            Payload::Text(text) => send_app_text(dc, text).await,
+                            Payload::Binary(bytes) => send_app_binary(dc, bytes).await,
+                        };
+                        match sent {
+                            Ok(()) => handled = true,
                             Err(SendFail::TooLarge) => {
+                                // The caller already reported the protocol
+                                // size error; never queue it for later.
                                 handled = true;
-                                eprintln!(
-                                    "[signal] app message too large kind={kind} len={}",
-                                    text.len()
-                                );
+                                eprintln!("[signal] app message too large kind={kind} len={len}");
                             }
                             Err(SendFail::Io) => {
-                                eprintln!(
-                                    "[signal] channel send failed kind={kind} len={}",
-                                    text.len()
-                                );
+                                eprintln!("[signal] channel send failed kind={kind} len={len}");
                             }
                         }
                     }
                 }
+                let text = match payload {
+                    Payload::Text(text) => text,
+                    // Binary frames only exist after auth (channels open), so
+                    // a failed send is final: the client retries the transfer.
+                    Payload::Binary(_) => {
+                        if !handled {
+                            eprintln!("[signal] binary frame dropped kind={kind} len={len}");
+                        }
+                        continue;
+                    }
+                };
                 if !handled {
                     while !pending.is_empty()
                         && (pending.len() >= MAX_PENDING_MESSAGES
@@ -1848,7 +1924,7 @@ mod tests {
     fn binary_payload_reports_its_size() {
         let mut decoder = FrameDecoder::default();
         match decoder.push(&frame(9, 4, 0, FRAME_TYPE_BINARY, b"bin!")) {
-            Ok(Some(Decoded::Binary(len))) => assert_eq!(len, 4),
+            Ok(Some(Decoded::Binary(bytes))) => assert_eq!(bytes, b"bin!"),
             _ => panic!("expected binary"),
         }
     }

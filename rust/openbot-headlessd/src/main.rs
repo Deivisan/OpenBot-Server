@@ -5,12 +5,14 @@
 //!   * the agent is spawned over ACP and stays the TypeScript process it is
 //!   * `status` answers without the chroot, without the agent and without a DB
 //!
-//! Remote publish (account register, Signal ticket and presence) lives in
-//! `remote.rs`. The WebRTC peer/RPC transport for app chat is not implemented
-//! yet. The panel, `openbotctl`, the watchdog and the module only need the
+//! Remote publish, the Signal/WebRTC peer and the app RPC surface live in
+//! `remote.rs`, `signal.rs` and `rpc.rs`: with `OPENBOT_HEADLESS_PUBLISH=1`
+//! the phone app pairs, chats and streams over the same protocol the Bun host
+//! serves. The panel, `openbotctl`, the watchdog and the module only need the
 //! control socket, so they work unchanged.
 
 mod acp;
+mod files;
 mod monitor;
 mod remote;
 mod rpc;

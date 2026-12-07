@@ -94,6 +94,8 @@ pub struct Ctx {
     /// It is a broadcast sender so the context survives Signal reconnects:
     /// each connection subscribes and forwards to its own rpc channel.
     pub events: Option<tokio::sync::broadcast::Sender<(String, String)>>,
+    /// Upload staging, attachment drafts and download sources.
+    pub files: Arc<crate::files::Store>,
 }
 
 /// Largest logical JSON frame the protocol allows (2 MiB).
@@ -278,19 +280,40 @@ fn error_response(request_id: &str, error: &RpcError) -> Vec<(String, String)> {
 /// zero or more `(channel, text)` frames out. Channels are the short kinds
 /// (`rpc`/`events`/`files`/`desktop`); full DataChannel labels are also
 /// accepted on input.
-pub async fn handle(ctx: &Ctx, channel: &str, payload: &str) -> Vec<(String, String)> {
+pub async fn handle(
+    ctx: &Ctx,
+    channel: &str,
+    payload: crate::signal::Payload,
+) -> Vec<(String, crate::signal::Payload)> {
+    use crate::signal::Payload;
+    let text = match payload {
+        Payload::Text(text) => text,
+        Payload::Binary(bytes) => {
+            if channel_kind(channel) == ChannelKind::Files {
+                return handle_file_chunk(ctx, &bytes);
+            }
+            // Binary is only meaningful on `files` today; desktop streams are
+            // not implemented and rpc/events are JSON-only by protocol.
+            eprintln!(
+                "rpc: unexpected binary frame channel_len={} len={}",
+                channel.len(),
+                bytes.len()
+            );
+            return Vec::new();
+        }
+    };
     match channel_kind(channel) {
-        ChannelKind::Rpc => handle_rpc(ctx, payload).await,
-        ChannelKind::Events => handle_events(ctx, payload).await,
-        ChannelKind::Files => handle_files(payload),
-        ChannelKind::Desktop => handle_desktop(payload),
+        ChannelKind::Rpc => handle_rpc(ctx, &text).await,
+        ChannelKind::Events => text_frames(handle_events(ctx, &text).await),
+        ChannelKind::Files => handle_files(ctx, &text),
+        ChannelKind::Desktop => text_frames(handle_desktop(&text)),
         ChannelKind::Unknown => {
             eprintln!("rpc: unknown channel result=ignored");
-            match serde_json::from_str::<Value>(payload) {
+            match serde_json::from_str::<Value>(&text) {
                 Ok(frame) => match valid_request_id(&frame) {
                     Some(request_id) => {
                         let error = RpcError::unsupported("unsupported channel");
-                        vec![(channel.to_string(), error_frame(&request_id, &error))]
+                        vec![(channel.to_string(), Payload::Text(error_frame(&request_id, &error)))]
                     }
                     None => Vec::new(),
                 },
@@ -298,6 +321,54 @@ pub async fn handle(ctx: &Ctx, channel: &str, payload: &str) -> Vec<(String, Str
             }
         }
     }
+}
+
+fn text_frames(frames: Vec<(String, String)>) -> Vec<(String, crate::signal::Payload)> {
+    frames
+        .into_iter()
+        .map(|(kind, text)| (kind, crate::signal::Payload::Text(text)))
+        .collect()
+}
+
+/// `files` channel control frames (`file-open`, `file-ack`, `file-complete`,
+/// `file-cancel`) handled by the staging store.
+fn handle_files(ctx: &Ctx, payload: &str) -> Vec<(String, crate::signal::Payload)> {
+    let Ok(frame) = serde_json::from_str::<Value>(payload) else {
+        eprintln!("rpc: files invalid_json result=error");
+        return Vec::new();
+    };
+    let replies = ctx.files.control(&frame);
+    let mut out = Vec::new();
+    for reply in replies {
+        match serde_json::to_string(&reply) {
+            Ok(text) => out.push(("files".to_string(), crate::signal::Payload::Text(text))),
+            Err(_) => eprintln!("rpc: files reply encode failed"),
+        }
+    }
+    out
+}
+
+/// One binary file chunk: replies with an ack every megabyte or a cancel.
+fn handle_file_chunk(ctx: &Ctx, bytes: &[u8]) -> Vec<(String, crate::signal::Payload)> {
+    let replies = ctx.files.chunk(bytes);
+    let mut out = Vec::new();
+    for reply in replies {
+        match serde_json::to_string(&reply) {
+            Ok(text) => out.push(("files".to_string(), crate::signal::Payload::Text(text))),
+            Err(_) => eprintln!("rpc: files reply encode failed"),
+        }
+    }
+    out
+}
+
+/// Text-only convenience wrapper (tests).
+#[cfg(test)]
+pub async fn handle_text(ctx: &Ctx, channel: &str, payload: &str) -> Vec<(String, String)> {
+    handle(ctx, channel, crate::signal::Payload::Text(payload.to_string()))
+        .await
+        .into_iter()
+        .filter_map(|(kind, payload)| payload.text().map(|text| (kind, text.to_string())))
+        .collect()
 }
 
 /// One in-flight request: waiters subscribe and receive the same response
@@ -401,7 +472,7 @@ fn cacheable_write(payload: &Value) -> bool {
         .unwrap_or(false)
 }
 
-async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
+async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, crate::signal::Payload)> {
     let frame: Value = match serde_json::from_str(payload) {
         Ok(frame) => frame,
         Err(_) => {
@@ -417,13 +488,13 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
     };
     if payload.len() > MAX_JSON_FRAME_BYTES {
         let error = RpcError::new("response_too_large", "JSON frame too large", 413);
-        return error_response(&request_id, &error);
+        return text_frames(error_response(&request_id, &error));
     }
     let version_ok = frame.get("version").and_then(Value::as_u64) == Some(2);
     let type_ok = frame.get("type").and_then(Value::as_str) == Some("request");
     if !version_ok || !type_ok {
         let error = RpcError::new("protocol_error", "RPC frame is not a v2 request", 400);
-        return error_response(&request_id, &error);
+        return text_frames(error_response(&request_id, &error));
     }
     let Some(operation) = frame
         .get("operation")
@@ -434,7 +505,7 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
         // Spec SS4.1: anything that is not a valid `http.request` operation
         // is an unsupported operation (400).
         let error = RpcError::unsupported("operation not supported");
-        return error_response(&request_id, &error);
+        return text_frames(error_response(&request_id, &error));
     };
     let rpc_payload = frame.get("payload").cloned().unwrap_or(Value::Null);
 
@@ -451,14 +522,19 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
         match idempotency_begin(key) {
             IdempotencyStart::Cached(frame) => {
                 eprintln!("rpc: op={operation} result=cached");
-                return vec![("rpc".to_string(), frame)];
+                return vec![(
+                    "rpc".to_string(),
+                    crate::signal::Payload::Text(frame),
+                )];
             }
             IdempotencyStart::Wait(slot) => {
                 eprintln!("rpc: op={operation} result=joined");
                 return slot
                     .wait()
                     .await
-                    .map(|frame| vec![("rpc".to_string(), frame)])
+                    .map(|frame| {
+                        text_frames(vec![("rpc".to_string(), frame)])
+                    })
                     .unwrap_or_default();
             }
             IdempotencyStart::Run(slot) => run_slot = Some(slot),
@@ -483,26 +559,29 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
             if frame.len() > MAX_JSON_FRAME_BYTES {
                 let error =
                     RpcError::new("response_too_large", "response frame exceeds the JSON limit", 413);
-                error_response(&request_id, &error)
+                text_frames(error_response(&request_id, &error))
             } else {
-                // Same bound for event frames produced alongside the response.
-                frames.retain(|(_, text)| {
-                    if text.len() > MAX_JSON_FRAME_BYTES {
+                // Same bound for text frames produced alongside the response;
+                // binary frames are already chunked below the message limit.
+                frames.retain(|(_, payload)| match payload.text() {
+                    Some(text) if text.len() > MAX_JSON_FRAME_BYTES => {
                         eprintln!("rpc: op=event result=dropped_too_large");
                         false
-                    } else {
-                        true
                     }
+                    _ => true,
                 });
                 cacheable = true;
-                frames.push(("rpc".to_string(), frame));
+                frames.push((
+                    "rpc".to_string(),
+                    crate::signal::Payload::Text(frame),
+                ));
                 frames
             }
         }
         Err(error) => {
             // 5xx are transient: they must be retried, not replayed.
             cacheable = error.status < 500;
-            error_response(&request_id, &error)
+            text_frames(error_response(&request_id, &error))
         }
     };
 
@@ -510,7 +589,8 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
         let frame = frames
             .iter()
             .find(|(kind, _)| kind == "rpc")
-            .map(|(_, text)| text.clone());
+            .and_then(|(_, payload)| payload.text())
+            .map(str::to_string);
         match frame {
             Some(frame) => idempotency_finish(key, slot, frame, cacheable),
             None => slot.finish(None),
@@ -525,7 +605,7 @@ async fn dispatch_http(
     ctx: &Ctx,
     request_id: &str,
     payload: &Value,
-) -> Result<(Value, Vec<(String, String)>), RpcError> {
+) -> Result<(Value, Vec<(String, crate::signal::Payload)>), RpcError> {
     let Some(object) = payload.as_object() else {
         return Err(RpcError::unsupported("http.request payload is not an object"));
     };
@@ -545,13 +625,12 @@ async fn dispatch_http(
             400,
         ));
     }
-    if object
+    // A staged upload used as this request's body (`POST /v1/attachments`).
+    let body_transfer: Option<String> = object
         .get("bodyTransferId")
         .and_then(Value::as_str)
-        .is_some_and(|id| !id.is_empty())
-    {
-        return Err(RpcError::unsupported("file uploads are not supported yet"));
-    }
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
     // The validator requires the `body` key; be lenient and treat a missing
     // key as null (GETs from minimal clients often omit it).
     let body = object.get("body").cloned().unwrap_or(Value::Null);
@@ -605,7 +684,22 @@ async fn dispatch_http(
                 json!({
                     "appVersion": env!("CARGO_PKG_VERSION"),
                     "protocol": {"minimum": 9, "maximum": 10},
-                    "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"],
+                    // Only what this host actually serves: attachments go
+                    // through the files channel, turn retry through the
+                    // retry-turn route. Announcing a capability that has no
+                    // handler is worse than omitting it (the app shows a
+                    // button that fails).
+                    "capabilities": [
+                        "capability-baseline-v1",
+                        "long-capability-lists-v1",
+                        "media-attachments",
+                        "eml-attachments",
+                        "zip-attachments",
+                        "mp4-attachments",
+                        "svg-attachments",
+                        "any-file-attachments",
+                        "agent-turn-retry-v1",
+                    ],
                     "absent": [],
                 }),
             ),
@@ -670,7 +764,7 @@ async fn dispatch_http(
                     "position": 1,
                 }],
             });
-            Ok((http_result(202, result_body), sent.event_frames))
+            Ok((http_result(202, result_body), text_frames(sent.event_frames)))
         }
         ("POST", ["v1", "agents", _agent_id, "interrupt"]) => {
             // `session/cancel` to the agent. The client ignores this body
@@ -702,9 +796,96 @@ async fn dispatch_http(
             match last_user {
                 Some(text) => {
                     let sent = send_chat(ctx, request_id, agent_id, &json!({"text": text})).await?;
-                    Ok((http_result(200, json!({"ok": true})), sent.event_frames))
+                    Ok((http_result(200, json!({"ok": true})), text_frames(sent.event_frames)))
                 }
                 None => Err(RpcError::new("not_found", "no user message to retry", 404)),
+            }
+        }
+        // Read state: the app marks a conversation read/unread and expects the
+        // resulting state back (badges).
+        ("POST", ["v1", "agents", agent_id, "conversation", "read"])
+        | ("POST", ["v1", "agents", agent_id, "conversation", "unread"]) => {
+            let read = normalized.ends_with("/read");
+            let through = body
+                .get("throughMessageId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .map(str::to_string);
+            match mark_conversation_read(ctx, agent_id, if read { through.as_deref() } else { None }, read)
+                .await
+            {
+                Ok(state) => Ok((http_result(200, state), Vec::new())),
+                Err(_) => Ok((http_result(200, empty_read_state(Value::String(agent_id.to_string()))), Vec::new())),
+            }
+        }
+        // Attachments. The app streams the bytes over the `files` channel
+        // first and then calls this route with `bodyTransferId`.
+        ("POST", ["v1", "attachments"]) => {
+            let Some(transfer_id) = body_transfer.as_deref() else {
+                return Err(RpcError::new(
+                    "invalid_request",
+                    "bodyTransferId is required",
+                    400,
+                ));
+            };
+            let Some(staged) = ctx.files.take_staged(transfer_id) else {
+                return Err(RpcError::new(
+                    "invalid_request",
+                    "upload not found or incomplete",
+                    400,
+                ));
+            };
+            let name = query_get(&query, "name");
+            let mime = object.get("contentType").and_then(Value::as_str);
+            match ctx.files.save_attachment(&staged, name.as_deref(), mime) {
+                Ok(summary) => Ok((http_result(201, summary), Vec::new())),
+                Err(fault) => {
+                    eprintln!("rpc: attachment save failed code={}", fault.code);
+                    Err(RpcError::new("invalid_attachment", &fault.message, 400))
+                }
+            }
+        }
+        // A non-JSON response is streamed over `files` and referenced from the
+        // RPC result (`{status, body: null, file}`), per spec §4.1.
+        ("GET", ["v1", "attachments", attachment_id])
+        | ("GET", ["v1", "attachments", attachment_id, "preview"]) => {
+            let Some(staged) = ctx.files.attachment(attachment_id) else {
+                return Err(RpcError::new("not_found", "attachment not found", 404));
+            };
+            let transfer_id = new_uuid();
+            let (open, chunks, complete) =
+                crate::files::Store::download_frames(&staged, &transfer_id, Some(request_id));
+            let mut frames = Vec::with_capacity(chunks.len() + 2);
+            frames.push((
+                "files".to_string(),
+                crate::signal::Payload::Text(open.to_string()),
+            ));
+            for chunk in chunks {
+                frames.push(("files".to_string(), crate::signal::Payload::Binary(chunk)));
+            }
+            frames.push((
+                "files".to_string(),
+                crate::signal::Payload::Text(complete.to_string()),
+            ));
+            Ok((
+                json!({
+                    "status": 200,
+                    "body": Value::Null,
+                    "file": {
+                        "transferId": transfer_id,
+                        "name": staged.name,
+                        "mimeType": staged.mime,
+                        "size": staged.size,
+                    },
+                }),
+                frames,
+            ))
+        }
+        ("DELETE", ["v1", "attachments", attachment_id]) => {
+            if ctx.files.delete_attachment(attachment_id) {
+                Ok((http_result(204, json!({})), Vec::new()))
+            } else {
+                Err(RpcError::new("not_found", "attachment not found", 404))
             }
         }
         // UI-state routes. The Bun handlers are POST-only reads (empty body);
@@ -777,6 +958,22 @@ fn http_result(status: u64, body: Value) -> Value {
     json!({"status": status, "body": body})
 }
 
+/// One attachment resolved from a draft id: the wire summary, the stored
+/// path and its sha256 (for `projection_attachments`).
+struct AttachmentRow {
+    summary: Value,
+    path: String,
+    sha256: String,
+}
+
+fn query_get(query: &[(String, String)], key: &str) -> Option<String> {
+    query
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
+}
+
 struct SentChat {
     /// User message id (the turn uuid; Bun receipts carry the user message).
     message_id: String,
@@ -807,13 +1004,52 @@ async fn send_chat(
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(RpcError::new("invalid_request", "text is too long", 400));
     }
-    if body
-        .get("attachmentDraftIds")
-        .and_then(Value::as_array)
-        .is_some_and(|list| !list.is_empty())
-    {
-        return Err(RpcError::unsupported("attachments are not supported yet"));
+    // Attachment drafts: each id must resolve to a stored file. The summary
+    // is persisted with the message and the paths go to the agent as a text
+    // block (the ACP agent reads them from the local filesystem).
+    let mut attachments: Vec<AttachmentRow> = Vec::new();
+    if let Some(ids) = body.get("attachmentDraftIds").and_then(Value::as_array) {
+        for id in ids.iter().filter_map(Value::as_str) {
+            let Some(staged) = ctx.files.attachment(id) else {
+                return Err(RpcError::new(
+                    "invalid_request",
+                    "attachment draft not found",
+                    400,
+                ));
+            };
+            let Some(summary) = ctx.files.summary(id) else {
+                return Err(RpcError::new(
+                    "invalid_request",
+                    "attachment draft is unreadable",
+                    400,
+                ));
+            };
+            attachments.push(AttachmentRow {
+                summary,
+                path: staged.path.to_string_lossy().to_string(),
+                sha256: crate::files::sha256_file(&staged.path).unwrap_or_default(),
+            });
+        }
     }
+    let prompt_text = if attachments.is_empty() {
+        text.clone()
+    } else {
+        let mut listing = String::new();
+        for attachment in &attachments {
+            let name = attachment
+                .summary
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("file");
+            let mime = attachment
+                .summary
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            listing.push_str(&format!("- {name} ({mime}): {}\n", attachment.path));
+        }
+        format!("{text}\n\n[Anexos]\n{listing}")
+    };
 
     let timeout_s = body
         .get("timeout_s")
@@ -885,6 +1121,7 @@ async fn send_chat(
             &user_created_at,
             reply_to.as_deref(),
             prep.sender_member.as_ref(),
+            &attachments,
         )
         .await;
     }
@@ -938,7 +1175,7 @@ async fn send_chat(
         None
     };
 
-    let (reply, stop_reason) = match ctx.acp.prompt(&text, &cwd, timeout_s).await {
+    let (reply, stop_reason) = match ctx.acp.prompt(&prompt_text, &cwd, timeout_s).await {
         Ok(pair) => pair,
         Err(_) => {
             // Deliberately generic: agent errors can embed paths/prompts.
@@ -1292,6 +1529,52 @@ async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<String, ()> {
 /// NULL, status completed, delivery completed). Best-effort: failures are
 /// logged generically and reported as `false`, never blocking chat.
 #[allow(clippy::too_many_arguments)]
+/// One `projection_attachments` row per attachment, linked to the message and
+/// carrying the row's `last_event_sequence` — the same shape the desktop app
+/// writes (`owner_kind = 'thread-message'`, `owner_id = message_id`).
+fn attachment_rows_sql(
+    thread_id: &str,
+    message_id: &str,
+    created_at: &str,
+    attachments: &[AttachmentRow],
+) -> String {
+    let tid = sql_lit(thread_id);
+    let mid = sql_lit(message_id);
+    let created = sql_lit(created_at);
+    let mut out = String::new();
+    for attachment in attachments {
+        let Some(id) = attachment.summary.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let name = attachment
+            .summary
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("file");
+        let mut meta = attachment.summary.clone();
+        if let Some(map) = meta.as_object_mut() {
+            map.insert("path".to_string(), json!(attachment.path));
+            map.insert("sha256".to_string(), json!(attachment.sha256));
+            map.insert("createdAt".to_string(), json!(created_at));
+        }
+        let meta_text = meta.to_string();
+        out.push_str(&format!(
+            "INSERT INTO projection_attachments                (attachment_id, owner_kind, owner_id, name, path, metadata_json, created_at, last_event_sequence)              SELECT {aid}, 'thread-message', {mid}, {name}, {path}, {meta}, {created},                (SELECT last_event_sequence FROM projection_thread_messages                  WHERE thread_id = {tid} AND message_id = {mid})              WHERE EXISTS (SELECT 1 FROM projection_thread_messages                  WHERE thread_id = {tid} AND message_id = {mid});\n",
+            aid = sql_lit(id),
+            mid = mid,
+            name = sql_lit(name),
+            path = sql_lit(&attachment.path),
+            meta = sql_lit(&meta_text),
+            created = created,
+            tid = tid,
+        ));
+    }
+    out
+}
+
 async fn persist_turn_user(
     ctx: &Ctx,
     thread_id: &str,
@@ -1302,13 +1585,15 @@ async fn persist_turn_user(
     created_at: &str,
     reply_to: Option<&str>,
     sender_member: Option<&Value>,
+    attachments: &[AttachmentRow],
 ) -> bool {
+    let summaries: Vec<Value> = attachments.iter().map(|a| a.summary.clone()).collect();
     let mut message = json!({
         "id": message_id,
         "author": "user",
         "source": "user",
         "text": text,
-        "attachments": [],
+        "attachments": summaries,
         "replyToMessageId": reply_to,
         "delivery": {"id": delivery_id, "status": "completed", "position": Value::Null},
         "createdAt": created_at,
@@ -1348,6 +1633,7 @@ async fn persist_turn_user(
            (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid}), \
            {group}, 0 \
          WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid});\n\
+         {attachment_rows}\
          COMMIT;\n",
         tid = tid,
         mid = sql_lit(message_id),
@@ -1356,6 +1642,7 @@ async fn persist_turn_user(
         body = sql_lit(&message_json),
         seq = next_seq,
         group = sql_lit(&format!("turn:{turn_id}")),
+        attachment_rows = attachment_rows_sql(thread_id, message_id, created_at, attachments),
     );
     match sqlite_exec(ctx, &script).await {
         Ok(_) => true,
@@ -1560,6 +1847,86 @@ const PAGE_ORDER_KEY_DESC: &str = "COALESCE(group_start, created_at) DESC, COALE
 const PAGE_VISIBLE_FILTER: &str = "author IN ('user', 'assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> ''";
 const PAGE_COLUMNS: &str =
     "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json";
+
+/// Marks the conversation read up to `through` (latest message when absent)
+/// or clears the read state. Single-user host: any member id in the row works
+/// for our own `conversation-reads` projection.
+async fn mark_conversation_read(
+    ctx: &Ctx,
+    agent_id: &str,
+    through: Option<&str>,
+    read: bool,
+) -> Result<Value, RpcError> {
+    let Some(thread_id) = resolve_thread(ctx, agent_id).await? else {
+        return Ok(empty_read_state(Value::Null));
+    };
+    let tid = sql_lit(&thread_id);
+    if !read {
+        let _ = sqlite_exec(
+            ctx,
+            &format!("DELETE FROM projection_thread_reads WHERE thread_id = {tid};"),
+        )
+        .await;
+        return Ok(empty_read_state(Value::Null));
+    }
+    let through_id = match through {
+        Some(id) => id.to_string(),
+        None => {
+            let rows = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT message_id FROM projection_thread_messages                      WHERE thread_id = {tid} ORDER BY ordinal DESC LIMIT 1;"
+                ),
+            )
+            .await
+            .unwrap_or_default();
+            rows.first()
+                .and_then(|row| row.get("message_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let member = {
+        let rows = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT COALESCE(                   (SELECT member_id FROM projection_thread_reads WHERE thread_id = {tid} LIMIT 1),                   (SELECT json_extract(message_json, '$.senderMember.id') FROM projection_thread_messages                      WHERE thread_id = {tid} AND json_extract(message_json, '$.senderMember.id') IS NOT NULL                      ORDER BY ordinal DESC LIMIT 1),                   'local') AS member;"
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        rows.first()
+            .and_then(|row| row.get("member"))
+            .and_then(Value::as_str)
+            .unwrap_or("local")
+            .to_string()
+    };
+    if through_id.is_empty() {
+        return Ok(empty_read_state(Value::Null));
+    }
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_thread_reads (thread_id, member_id, through_message_id, updated_at) \n\
+         SELECT {tid}, {member}, {through}, {now} \n\
+         WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid}) \n\
+         ON CONFLICT(thread_id, member_id) DO UPDATE SET \n\
+           through_message_id = excluded.through_message_id, updated_at = excluded.updated_at;\n\
+         COMMIT;\n",
+        tid = tid,
+        member = sql_lit(&member),
+        through = sql_lit(&through_id),
+        now = sql_lit(&now_rfc3339()),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: conversation read write failed");
+    }
+    Ok(json!({
+        "unreadCount": 0,
+        "firstUnreadMessageId": Value::Null,
+        "throughMessageId": through_id,
+    }))
+}
 
 fn empty_read_state(through: Value) -> Value {
     json!({
@@ -3351,38 +3718,6 @@ async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
     event_frame(payload)
 }
 
-/// Files channel: no transfer support yet. Answer with the protocol
-/// `file-cancel` for a `file-open`, else an rpc-style unsupported error when
-/// a request id is present.
-fn handle_files(payload: &str) -> Vec<(String, String)> {
-    let Ok(frame) = serde_json::from_str::<Value>(payload) else {
-        eprintln!("rpc: files invalid_json result=error");
-        return Vec::new();
-    };
-    if let Some(transfer_id) = frame
-        .get("transferId")
-        .and_then(Value::as_str)
-        .filter(|id| is_identifier(id))
-    {
-        let cancel = json!({
-            "version": 2,
-            "type": "file-cancel",
-            "transferId": transfer_id,
-            "reason": "unsupported",
-        });
-        if let Ok(text) = serde_json::to_string(&cancel) {
-            eprintln!("rpc: files unsupported result=error");
-            return vec![("files".to_string(), text)];
-        }
-    }
-    if let Some(request_id) = valid_request_id(&frame) {
-        let error = RpcError::unsupported("files channel not supported yet");
-        return vec![("files".to_string(), error_frame(&request_id, &error))];
-    }
-    eprintln!("rpc: files unsupported result=ignored");
-    Vec::new()
-}
-
 /// Desktop channel: a stream proxy in the full protocol. MVP answers the
 /// per-stream `error` control when a `streamId` is present, and an rpc-style
 /// unsupported error when a request id is present.
@@ -3562,6 +3897,7 @@ mod tests {
             user_data: dir.to_path_buf(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             events: None,
+            files: Arc::new(crate::files::Store::new(dir)),
         }
     }
 
@@ -3653,9 +3989,9 @@ mod tests {
     async fn invalid_json_and_bad_request_ids_produce_no_frames() {
         let dir = scratch("rpc-json");
         let ctx = ctx_for(&dir);
-        assert!(handle(&ctx, "rpc", "{not json").await.is_empty());
+        assert!(handle_text(&ctx, "rpc", "{not json").await.is_empty());
         let no_id = json!({"version": 2, "type": "request", "operation": "http.request"});
-        assert!(handle(&ctx, "rpc", &no_id.to_string()).await.is_empty());
+        assert!(handle_text(&ctx, "rpc", &no_id.to_string()).await.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3665,13 +4001,13 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         let v1 = json!({"version": 1, "type": "request", "requestId": "r1", "operation": "http.request"});
-        let frame = only_rpc_frame(&handle(&ctx, "rpc", &v1.to_string()).await);
+        let frame = only_rpc_frame(&handle_text(&ctx, "rpc", &v1.to_string()).await);
         assert_eq!(frame["requestId"], "r1");
         assert_eq!(frame["error"]["code"], "protocol_error");
         assert_eq!(frame["error"]["status"], 400);
 
         let bad_op = json!({"version": 2, "type": "request", "requestId": "r2", "operation": "UPPER"});
-        let frame = only_rpc_frame(&handle(&ctx, "rpc", &bad_op.to_string()).await);
+        let frame = only_rpc_frame(&handle_text(&ctx, "rpc", &bad_op.to_string()).await);
         assert_eq!(frame["error"]["code"], "unsupported_operation");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3687,7 +4023,7 @@ mod tests {
             "operation": "http.request",
             "payload": {"method": "GET", "path": "/v1/agents", "body": null, "capabilities": ["opencode"]},
         });
-        let frame = only_rpc_frame(&handle(&ctx, "rpc", &old.to_string()).await);
+        let frame = only_rpc_frame(&handle_text(&ctx, "rpc", &old.to_string()).await);
         assert_eq!(frame["requestId"], "old-1");
         assert_eq!(frame["error"]["code"], "client_update_required");
         assert_eq!(frame["error"]["status"], 426);
@@ -3700,7 +4036,7 @@ mod tests {
         let dir = scratch("rpc-compat");
         let ctx = ctx_for(&dir);
         let frame = only_rpc_frame(
-            &handle(&ctx, "rpc", &http_request("c1", "GET", "/v1/compatibility", Value::Null)).await,
+            &handle_text(&ctx, "rpc", &http_request("c1", "GET", "/v1/compatibility", Value::Null)).await,
         );
         assert_eq!(frame["type"], "response");
         assert_eq!(frame["result"]["status"], 200);
@@ -3715,18 +4051,18 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         let frame = only_rpc_frame(
-            &handle(&ctx, "rpc", &http_request("u1", "GET", "/v1/nope", Value::Null)).await,
+            &handle_text(&ctx, "rpc", &http_request("u1", "GET", "/v1/nope", Value::Null)).await,
         );
         assert_eq!(frame["error"]["code"], "unsupported_operation");
         assert_eq!(frame["error"]["status"], 400);
 
         let outside = only_rpc_frame(
-            &handle(&ctx, "rpc", &http_request("u2", "GET", "/etc/passwd", Value::Null)).await,
+            &handle_text(&ctx, "rpc", &http_request("u2", "GET", "/etc/passwd", Value::Null)).await,
         );
         assert_eq!(outside["error"]["code"], "invalid_operation_path");
 
         let upload = only_rpc_frame(
-            &handle(
+            &handle_text(
                 &ctx,
                 "rpc",
                 &json!({
@@ -3736,9 +4072,9 @@ mod tests {
                     "operation": "http.request",
                     "payload": {
                         "method": "POST",
-                        "path": "/v1/agents/a/messages",
-                        "body": {"text": "hi"},
-                        "bodyTransferId": "t1",
+                        "path": "/v1/attachments?name=x.txt",
+                        "body": null,
+                        "bodyTransferId": "never-staged",
                         "capabilities": ["capability-baseline-v1"],
                     },
                 })
@@ -3746,7 +4082,9 @@ mod tests {
             )
             .await,
         );
-        assert_eq!(upload["error"]["code"], "unsupported_operation");
+        // An upload id that was never staged is a bad request, not a crash.
+        assert_eq!(upload["error"]["code"], "invalid_request");
+        assert_eq!(upload["error"]["status"], 400);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3756,13 +4094,13 @@ mod tests {
         let ctx = ctx_for(&dir);
         for path in ["/v1/health", "/v1/status"] {
             let frame = only_rpc_frame(
-                &handle(&ctx, "rpc", &http_request("h1", "GET", path, Value::Null)).await,
+                &handle_text(&ctx, "rpc", &http_request("h1", "GET", path, Value::Null)).await,
             );
             assert_eq!(frame["result"]["status"], 200, "{path}");
             assert_eq!(frame["result"]["body"]["ok"], true, "{path}");
         }
         let caps = only_rpc_frame(
-            &handle(
+            &handle_text(
                 &ctx,
                 "rpc",
                 &http_request("h2", "GET", "/v1/remote-screen/capabilities", Value::Null),
@@ -3865,7 +4203,7 @@ mod tests {
         let ctx = ctx_for(&dir);
         // The first set hides "a".
         let first = only_rpc_frame(
-            &handle(
+            &handle_text(
                 &ctx,
                 "rpc",
                 &json!({
@@ -3888,7 +4226,7 @@ mod tests {
         // The retry carries a different body but the same requestId: the cached
         // frame wins and "b" must not be hidden.
         let retry = only_rpc_frame(
-            &handle(
+            &handle_text(
                 &ctx,
                 "rpc",
                 &json!({
@@ -3909,7 +4247,7 @@ mod tests {
         );
         assert_eq!(retry, first, "replay must return the cached frame");
         let state = only_rpc_frame(
-            &handle(
+            &handle_text(
                 &ctx,
                 "rpc",
                 &http_request("idem-read-1", "GET", "/v1/hidden-agents", Value::Null),
@@ -3926,6 +4264,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_upload_and_download_roundtrip() {
+        use crate::signal::Payload;
+        use sha2::{Digest, Sha256};
+
+        let dir = scratch("rpc-attach");
+        let ctx = ctx_for(&dir);
+        let payload = b"anexo de teste";
+        let sha = format!("{:x}", Sha256::digest(payload));
+
+        // The app streams the file over the `files` channel first.
+        let replies = ctx.files.control(&json!({
+            "version": 2,
+            "type": "file-open",
+            "transferId": "att-1",
+            "name": "nota.txt",
+            "size": payload.len(),
+            "mimeType": "text/plain",
+            "sha256": sha,
+        }));
+        assert_eq!(replies[0]["type"], "file-ack");
+        let mut chunk = vec![2u8, 5u8];
+        chunk.extend_from_slice(b"att-1");
+        chunk.extend_from_slice(&0u64.to_be_bytes());
+        chunk.extend_from_slice(payload);
+        assert!(ctx.files.chunk(&chunk).is_empty());
+        assert!(ctx
+            .files
+            .control(&json!({"version": 2, "type": "file-complete", "transferId": "att-1"}))
+            .is_empty());
+
+        // Then the RPC that turns the upload into an attachment draft.
+        let upload = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "att-upload",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/attachments?name=nota.txt",
+                        "body": null,
+                        "bodyTransferId": "att-1",
+                        "contentType": "text/plain",
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(upload["result"]["status"], 201);
+        assert_eq!(upload["result"]["body"]["name"], "nota.txt");
+        assert_eq!(upload["result"]["body"]["previewKind"], "text");
+        let attachment_id = upload["result"]["body"]["id"].as_str().unwrap().to_string();
+
+        // Download: the file comes back over `files`, the result points at it.
+        let frames = handle(
+            &ctx,
+            "rpc",
+            Payload::Text(
+                json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "att-download",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "GET",
+                        "path": format!("/v1/attachments/{attachment_id}"),
+                        "body": null,
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        let rpc = frames
+            .iter()
+            .find(|(kind, _)| kind == "rpc")
+            .and_then(|(_, payload)| payload.text())
+            .expect("rpc frame");
+        let rpc: Value = serde_json::from_str(rpc).unwrap();
+        assert_eq!(rpc["result"]["status"], 200);
+        assert!(rpc["result"]["body"].is_null());
+        assert_eq!(rpc["result"]["file"]["size"], payload.len() as u64);
+        let mut opens = 0;
+        let mut binaries = 0;
+        for (kind, payload) in &frames {
+            if kind != "files" {
+                continue;
+            }
+            match payload {
+                Payload::Text(text) if text.contains("file-open") => opens += 1,
+                Payload::Binary(_) => binaries += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(opens, 1, "file-open must precede the chunks");
+        assert_eq!(binaries, 1, "the whole file fits in one chunk here");
+
+        // Delete removes the draft.
+        let delete = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "att-delete",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "DELETE",
+                        "path": format!("/v1/attachments/{attachment_id}"),
+                        "body": null,
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(delete["result"]["status"], 204);
+        assert!(ctx.files.attachment(&attachment_id).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn events_and_files_channels_never_panic() {
         let dir = scratch("rpc-channels");
         let ctx = ctx_for(&dir);
@@ -3935,15 +4403,15 @@ mod tests {
             "type": "event-control",
             "control": {"type": "runtime-snapshot-request"},
         });
-        let _ = handle(&ctx, "events", &control.to_string()).await;
-        let _ = handle(&ctx, "events", "garbage").await;
+        let _ = handle_text(&ctx, "events", &control.to_string()).await;
+        let _ = handle_text(&ctx, "events", "garbage").await;
         // files: open/ack/complete controls, then a bogus type.
         let open = json!({"version": 2, "type": "file-open", "transferId": "t1", "name": "a.txt", "size": 3, "mimeType": "text/plain", "sha256": "0".repeat(64)});
-        let frames = handle(&ctx, "files", &open.to_string()).await;
+        let frames = handle_text(&ctx, "files", &open.to_string()).await;
         assert!(frames.iter().all(|(kind, _)| kind == "files"));
-        let _ = handle(&ctx, "files", "garbage").await;
+        let _ = handle_text(&ctx, "files", "garbage").await;
         // desktop: unsupported close is answered only when a stream id exists.
-        let _ = handle(&ctx, "desktop", "garbage").await;
+        let _ = handle_text(&ctx, "desktop", "garbage").await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

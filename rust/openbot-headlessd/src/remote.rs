@@ -357,6 +357,7 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
         user_data: dir.clone(),
         turn: turn.clone(),
         events: Some(event_tx.clone()),
+        files: std::sync::Arc::new(crate::files::Store::new(&dir)),
     };
     loop {
         let bearer = fetch_bearer(&client, &session).await;
@@ -377,8 +378,8 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
             eprintln!("[remote] signal held off by OPENBOT_HEADLESS_SIGNAL");
             return;
         }
-        let (app_tx, mut app_rx) = mpsc::channel::<(String, String)>(64);
-        let (rpc_tx, rpc_rx) = mpsc::channel::<(String, String)>(64);
+        let (app_tx, mut app_rx) = mpsc::channel::<(String, crate::signal::Payload)>(64);
+        let (rpc_tx, rpc_rx) = mpsc::channel::<(String, crate::signal::Payload)>(64);
         {
             // Live events (streaming deltas) from the Ctx bus into this
             // connection's rpc pump. Exits when the connection stops reading.
@@ -387,8 +388,12 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
             tokio::spawn(async move {
                 loop {
                     match live_rx.recv().await {
-                        Ok(frame) => {
-                            if live_tx.send(frame).await.is_err() {
+                        Ok((kind, text)) => {
+                            if live_tx
+                                .send((kind, crate::signal::Payload::Text(text)))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -426,7 +431,7 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
         loop {
             tokio::select! {
                 maybe = app_rx.recv() => {
-                    let Some((channel, text)) = maybe else { break; };
+                    let Some((channel, payload)) = maybe else { break; };
                     if !announced {
                         announced = true;
                         if let Ok(mut st) = state.lock() {
@@ -438,7 +443,7 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
                     let ctx2 = ctx.clone();
                     let tx2 = rpc_tx.clone();
                     tokio::spawn(async move {
-                        let replies = crate::rpc::handle(&ctx2, &channel, &text).await;
+                        let replies = crate::rpc::handle(&ctx2, &channel, payload).await;
                         for pair in replies {
                             if tx2.send(pair).await.is_err() {
                                 break;

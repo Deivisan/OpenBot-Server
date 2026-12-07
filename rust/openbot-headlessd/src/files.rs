@@ -168,7 +168,10 @@ impl Store {
             .get("size")
             .and_then(Value::as_u64)
             .ok_or_else(|| Fault::new("invalid_size", "invalid file size"))?;
-        if size == 0 || size > MAX_FILE_BYTES {
+        if size == 0 {
+            return Err(Fault::new("invalid_size", "empty file"));
+        }
+        if size > MAX_FILE_BYTES {
             return Err(Fault::new("file_too_large", "file is over the 100 MiB limit"));
         }
         let sha256 = value
@@ -337,7 +340,8 @@ impl Store {
         })
     }
 
-    /// Peeks at a staged upload without consuming it.
+    /// Peeks at a staged upload without consuming it (tests and diagnostics).
+    #[cfg(test)]
     pub fn staged(&self, transfer_id: &str) -> Option<Staged> {
         let uploads = self.guard();
         let upload = uploads.get(transfer_id)?;
@@ -472,11 +476,15 @@ impl Store {
         removed_dir || removed_meta
     }
 
-    /// Chunk a file for a download (`file-open` + N binary frames + `complete`).
-    /// Returns the control frames and the binary payloads in order.
-    pub fn download_frames(staged: &Staged, transfer_id: &str, request_id: Option<&str>) -> (Vec<Value>, Vec<Vec<u8>>) {
+    /// Chunk a file for a download: `file-open`, the binary chunks, then
+    /// `file-complete` — in that order on the wire.
+    pub fn download_frames(
+        staged: &Staged,
+        transfer_id: &str,
+        request_id: Option<&str>,
+    ) -> (Value, Vec<Vec<u8>>, Value) {
         let sha256 = sha256_file(&staged.path).unwrap_or_default();
-        let mut controls = vec![json!({
+        let open = json!({
             "version": 2,
             "type": "file-open",
             "transferId": transfer_id,
@@ -485,7 +493,7 @@ impl Store {
             "mimeType": staged.mime,
             "sha256": sha256,
             "requestId": request_id,
-        })];
+        });
         let mut chunks = Vec::new();
         if let Ok(mut file) = fs::File::open(&staged.path) {
             let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
@@ -501,12 +509,12 @@ impl Store {
                 }
             }
         }
-        controls.push(json!({
+        let complete = json!({
             "version": 2,
             "type": "file-complete",
             "transferId": transfer_id,
-        }));
-        (controls, chunks)
+        });
+        (open, chunks, complete)
     }
 }
 
@@ -837,11 +845,11 @@ mod tests {
         assert!(store.chunk(&chunk_frame("t5", 0, &payload)).is_empty());
         let _ = store.control(&json!({"type": "file-complete", "transferId": "t5"}));
         let staged = store.staged("t5").unwrap();
-        let (controls, chunks) = Store::download_frames(&staged, "dl-1", Some("req-1"));
-        assert_eq!(controls[0]["type"], "file-open");
-        assert_eq!(controls[0]["size"], payload.len() as u64);
-        assert_eq!(controls[0]["sha256"].as_str().unwrap().len(), 64);
-        assert_eq!(controls.last().unwrap()["type"], "file-complete");
+        let (open, chunks, complete) = Store::download_frames(&staged, "dl-1", Some("req-1"));
+        assert_eq!(open["type"], "file-open");
+        assert_eq!(open["size"], payload.len() as u64);
+        assert_eq!(open["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(complete["type"], "file-complete");
         assert_eq!(chunks.len(), 2);
         // decode the first chunk back
         let first = &chunks[0];
