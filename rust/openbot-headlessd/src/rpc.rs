@@ -100,6 +100,8 @@ mod thread_requests;
 mod waits;
 #[path = "thread_send.rs"]
 mod thread_send;
+#[path = "plan_card.rs"]
+mod plan_card;
 
 #[path = "instructions.rs"]
 mod instructions;
@@ -788,6 +790,7 @@ async fn dispatch_http(
                         "agent-waits-v1",
                         "agent-thread-replies-v1",
                         "agent-thread-files-v1",
+                        "agent-plan-card-v1",
                     ],
                     "absent": [],
                 }),
@@ -1653,6 +1656,17 @@ async fn dispatch_http(
             let (receipt, frames) = thread_send::send_with_files(ctx, &body).await?;
             Ok((http_result(202, receipt), frames))
         }
+        // agent-plan-card-v1: the agent's plan-card preference (effective
+        // value: own setting, else the host default). Unknown agent 404s,
+        // a missing non-boolean 400s; both routes answer the same snapshot.
+        ("POST", ["v1", "admin", "agents", "plan-card"]) => Ok((
+            http_result(200, plan_card::read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "plan-card", "update"]) => Ok((
+            http_result(200, plan_card::update(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
         // prompt-cache-ttl-pi-v1 alias, context-compaction-sizes-v1,
         // claude-compact-window-v1, cache-expiry-compaction-v1): shared file
