@@ -362,7 +362,7 @@ cmd_status_short() {
 }
 
 status_pairs() {
-  local pid phase=offline account= email= server= remote= remote_signal= remote_peers= message= version= started= rss= threads= cpu= host_kb= host_impl= model= turn_limit= stale=0
+  local pid phase=offline account= email= server= remote= remote_signal= remote_peers= message= version= started= rss= threads= cpu= host_kb= host_impl= model= turn_limit= agent_state= bun_rss= total_rss= stale=0
   if pid=$(bun_pid); then
     phase=running
     local stats rss_kb cpu_pct host_kb
@@ -401,6 +401,7 @@ status_pairs() {
       host_impl=$(printf '%s\n' "$raw" | awk -F= '$1=="host_impl"{print $2}')
       model=$(printf '%s\n' "$raw" | awk -F= '$1=="model"{print substr($0, index($0,"=")+1)}')
       turn_limit=$(printf '%s\n' "$raw" | awk -F= '$1=="turn_limit"{print $2}')
+      agent_state=$(printf '%s\n' "$raw" | awk -F= '$1=="agent_state"{print $2}')
       # The host is moving from "server is the loopback API" to an explicit remote
       # state; read the new fields when they exist and keep `remote` as the alias the
       # panel already consumes. `loopback` is the honest name for the old value.
@@ -414,6 +415,20 @@ status_pairs() {
   if [ -z "$email" ] && [ -r "$USER_DATA/openbot-team-server-v2.json" ]; then
     email=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["hosts"][0]["members"][0].get("email",""))' "$USER_DATA/openbot-team-server-v2.json" 2>/dev/null)
   fi
+  local legacy_kb=0 lpid lkb anc in_tree
+  for lpid in $(pgrep -f 'agenthub/server.ts|server-headless/src/main.ts' 2>/dev/null); do
+    [ "$lpid" = "${pid:-}" ] && continue
+    in_tree=0; anc=$lpid
+    while [ -n "$anc" ] && [ "$anc" -gt 1 ] 2>/dev/null; do
+      [ "$anc" = "${pid:-}" ] && { in_tree=1; break; }
+      anc=$(awk '{print $4}' "/proc/$anc/stat" 2>/dev/null || echo 0)
+    done
+    [ "$in_tree" = 1 ] && continue
+    lkb=$(awk '/VmRSS/{print $2; exit}' "/proc/$lpid/status" 2>/dev/null || echo 0)
+    legacy_kb=$((legacy_kb + ${lkb:-0}))
+  done
+  bun_rss=$((legacy_kb / 1024))
+  total_rss=$(( ${rss:-0} + bun_rss ))
   [ -n "$host_impl" ] || host_impl=$([ -n "${HOST_BIN:-}" ] && echo rust || echo bun)
   printf 'running=%s\n' "$([ -n "${pid:-}" ] && echo 1 || echo 0)"
   printf 'pid=%s\n' "${pid:-}"
@@ -438,6 +453,9 @@ status_pairs() {
   printf 'host_impl=%s\n' "$host_impl"
   printf 'model=%s\n' "$model"
   printf 'turn_limit=%s\n' "$turn_limit"
+  printf 'agent_state=%s\n' "$agent_state"
+  printf 'bun_rss_mb=%s\n' "$bun_rss"
+  printf 'total_rss_mb=%s\n' "$total_rss"
 }
 
 cmd_status() {
