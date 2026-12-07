@@ -721,6 +721,8 @@ async fn dispatch_http(
                         "agent-threads-v1",
                         "agent-thread-reads-v1",
                         "agent-thread-pages-v1",
+                        "machine-resources-v1",
+                        "host-timezone-v1",
                     ],
                     "absent": [],
                 }),
@@ -1214,6 +1216,38 @@ async fn dispatch_http(
         }
         ("POST", ["v1", "agent-threads", "read-older"]) => {
             Ok((http_result(200, threads::read_older(ctx, &body).await?), Vec::new()))
+        }
+        // Account usage (`isV1AccountUsage` in v1.ts): this host has no
+        // subscription plan, so the limits list is legitimately empty.
+        // The scoped per-agent route exists in the current contract
+        // (`scopedUsageRoute`) with the same shape.
+        ("GET", ["v1", "agents", "usage"]) | ("GET", ["v1", "agents", _, "usage"]) => {
+            Ok((http_result(200, crate::hostinfo::account_usage()), Vec::new()))
+        }
+        // Machine metrics (machine-resources-v1): the app reads with POST;
+        // GET is accepted like the other admin reads.
+        ("GET" | "POST", ["v1", "admin", "host", "machine", "metrics"]) => {
+            let disk_path = if ctx.user_data.exists() {
+                ctx.user_data.clone()
+            } else {
+                ctx.workdir.clone()
+            };
+            Ok((
+                http_result(200, crate::hostinfo::machine_metrics(&disk_path).await),
+                Vec::new(),
+            ))
+        }
+        // Host timezone (host-timezone-v1): POST read in the app, GET
+        // accepted as well; updates rewrite /etc/localtime only when the
+        // host opted in with OPENBOT_HEADLESS_ALLOW_HOST_WRITES=1.
+        ("GET" | "POST", ["v1", "admin", "host", "timezone"]) => {
+            Ok((http_result(200, crate::hostinfo::host_timezone()), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "host", "timezone", "update"]) => {
+            let snapshot = crate::hostinfo::update_host_timezone(&body).map_err(|error| {
+                RpcError::new(&error.code, &error.message, error.status)
+            })?;
+            Ok((http_result(200, snapshot), Vec::new()))
         }
         _ => Err(RpcError::unsupported("route not supported by the Rust host yet")),
     }
@@ -6760,6 +6794,184 @@ mod tests {
         let _ = handle_text(&ctx, "files", "garbage").await;
         // desktop: unsupported close is answered only when a stream id exists.
         let _ = handle_text(&ctx, "desktop", "garbage").await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agents_usage_answers_empty_limits() {
+        let dir = scratch("rpc-usage");
+        let ctx = ctx_for(&dir);
+
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("usage-1", "GET", "/v1/agents/usage", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200);
+        assert_eq!(frame["result"]["body"]["limits"], json!([]));
+
+        // Scoped per-agent usage exists in the current contract
+        // (`scopedUsageRoute`) with the same shape.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("usage-2", "GET", "/v1/agents/agent-1/usage", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200);
+        assert_eq!(frame["result"]["body"]["limits"], json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn machine_metrics_are_counts_with_percent_in_range() {
+        let dir = scratch("rpc-metrics");
+        let ctx = ctx_for(&dir);
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "metrics-1",
+                    "POST",
+                    "/v1/admin/host/machine/metrics",
+                    json!({}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200);
+        let body = &frame["result"]["body"];
+        // Exact machine-resources-v1 codec keys, no extras (serde_json
+        // without preserve_order sorts object keys, so compare sorted).
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .expect("metrics body is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "checkedAt",
+                "cpuMillicores",
+                "cpuPercent",
+                "diskFreeBytes",
+                "diskTotalBytes",
+                "diskUsedBytes",
+                "memoryAvailableBytes",
+                "memoryTotalBytes",
+            ]
+        );
+
+        // Nullable counts: null or a non-negative integer.
+        for key in [
+            "diskUsedBytes",
+            "diskFreeBytes",
+            "diskTotalBytes",
+            "memoryAvailableBytes",
+            "memoryTotalBytes",
+        ] {
+            let value = &body[key];
+            assert!(
+                value.is_null() || value.as_u64().is_some(),
+                "{key} must be null or a count, got {value}"
+            );
+        }
+        // CPU percent is an integer count within 0..=100 (or null).
+        if let Some(percent) = body["cpuPercent"].as_u64() {
+            assert!(percent <= 100, "cpuPercent out of range: {percent}");
+        } else {
+            assert!(body["cpuPercent"].is_null());
+        }
+        // cpuMillicores is the core capacity: a positive multiple of 1000.
+        let millicores = body["cpuMillicores"].as_u64().expect("cpuMillicores count");
+        assert!(millicores >= 1000 && millicores % 1000 == 0);
+
+        // Memory/disk usage percents derived the way the app derives them
+        // (`machineMetricRatio`) must stay within 0..=100.
+        if let (Some(total), Some(available)) = (
+            body["memoryTotalBytes"].as_u64(),
+            body["memoryAvailableBytes"].as_u64(),
+        ) {
+            assert!(total > 0 && available <= total);
+            let percent = (total - available) * 100 / total;
+            assert!(percent <= 100);
+        }
+        if let (Some(used), Some(free)) = (body["diskUsedBytes"].as_u64(), body["diskFreeBytes"].as_u64()) {
+            assert!(used + free > 0);
+            assert!(used * 100 / (used + free) <= 100);
+        }
+
+        let checked_at = body["checkedAt"].as_str().expect("checkedAt string");
+        assert!(!checked_at.is_empty() && checked_at.len() <= 64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_timezone_reads_and_refuses_writes_without_opt_in() {
+        let dir = scratch("rpc-timezone");
+        let ctx = ctx_for(&dir);
+
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("tz-1", "GET", "/v1/admin/host/timezone", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200);
+        let body = &frame["result"]["body"];
+        let system = body["systemTimezone"].as_str().expect("systemTimezone string");
+        assert!(!system.is_empty() && system.len() <= 128);
+        assert!(
+            body["timezone"].is_null() || body["timezone"].as_str().is_some(),
+            "timezone must be null or a zone name"
+        );
+
+        // An unknown zone is invalid regardless of the write opt-in.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "tz-2",
+                    "POST",
+                    "/v1/admin/host/timezone/update",
+                    json!({"timezone": "Mars/Olympus_Mons"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["error"]["code"], "invalid_request");
+        assert_eq!(frame["error"]["status"], 400);
+
+        // A valid zone needs OPENBOT_HEADLESS_ALLOW_HOST_WRITES=1; without
+        // it the system must not be touched (501). Skipped when opted in,
+        // because then the handler would really rewrite the symlink.
+        if std::env::var("OPENBOT_HEADLESS_ALLOW_HOST_WRITES").ok().as_deref() != Some("1") {
+            let frame = only_rpc_frame(
+                &handle_text(
+                    &ctx,
+                    "rpc",
+                    &http_request(
+                        "tz-3",
+                        "POST",
+                        "/v1/admin/host/timezone/update",
+                        json!({"timezone": "UTC"}),
+                    ),
+                )
+                .await,
+            );
+            assert_eq!(frame["error"]["status"], 501);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

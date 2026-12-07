@@ -13,6 +13,7 @@
 
 mod acp;
 mod files;
+mod hostinfo;
 mod monitor;
 mod remote;
 mod routines;
