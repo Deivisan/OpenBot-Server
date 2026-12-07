@@ -102,6 +102,8 @@ mod waits;
 mod thread_send;
 #[path = "plan_card.rs"]
 mod plan_card;
+#[path = "routine_recovery.rs"]
+mod routine_recovery;
 
 #[path = "instructions.rs"]
 mod instructions;
@@ -791,6 +793,7 @@ async fn dispatch_http(
                         "agent-thread-replies-v1",
                         "agent-thread-files-v1",
                         "agent-plan-card-v1",
+                        "routine-recovery-v1",
                     ],
                     "absent": [],
                 }),
@@ -1665,6 +1668,21 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "admin", "agents", "plan-card", "update"]) => Ok((
             http_result(200, plan_card::update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Routine recovery (routine-recovery-v1): the missed-run-aware
+        // routine list/save and the run history, over the same projections
+        // the scheduler uses (src/routine_recovery.rs).
+        ("POST", ["v1", "admin", "routine-recovery", "routines", "list"]) => Ok((
+            http_result(200, routine_recovery::list_routines(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "routine-recovery", "routines", "save"]) => Ok((
+            http_result(200, routine_recovery::save_routine(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "routine-recovery", "runs"]) => Ok((
+            http_result(200, routine_recovery::list_runs(ctx, &body).await?),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
