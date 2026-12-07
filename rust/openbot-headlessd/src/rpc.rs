@@ -714,6 +714,7 @@ async fn dispatch_http(
                         "context-reset-v1",
                         "agent-memories-v1",
                         "agent-routines-v1",
+                        "message-pins-v1",
                     ],
                     "absent": [],
                 }),
@@ -750,6 +751,7 @@ async fn dispatch_http(
                 eprintln!("rpc: delete agent failed");
                 return Err(RpcError::host_error("cannot delete the agent"));
             }
+            notify_agents_changed(ctx).await;
             Ok((http_result(204, json!({})), Vec::new()))
         }
         ("GET", ["v1", "agents", "status"]) => {
@@ -918,6 +920,7 @@ async fn dispatch_http(
                 .filter(|text| !text.is_empty() && text.chars().count() <= 4_000)
                 .ok_or_else(|| invalid_request("text is required"))?;
             let memory = save_memory(ctx, agent_id, None, text).await?;
+            notify_agent(ctx, "memories-changed", agent_id).await;
             Ok((http_result(200, memory), Vec::new()))
         }
         ("PATCH", ["v1", "agents", agent_id, "memories", memory_id]) => {
@@ -928,6 +931,7 @@ async fn dispatch_http(
                 .filter(|text| !text.is_empty() && text.chars().count() <= 4_000)
                 .ok_or_else(|| invalid_request("text is required"))?;
             let memory = save_memory(ctx, agent_id, Some(memory_id), text).await?;
+            notify_agent(ctx, "memories-changed", agent_id).await;
             Ok((http_result(200, memory), Vec::new()))
         }
         ("DELETE", ["v1", "agents", agent_id, "memories", memory_id]) => {
@@ -940,6 +944,7 @@ async fn dispatch_http(
                 ),
             )
             .await;
+            notify_agent(ctx, "memories-changed", agent_id).await;
             Ok((http_result(204, json!({})), Vec::new()))
         }
         // New chat: rotate the agent's thread and drop the ACP session so the
@@ -1126,6 +1131,34 @@ async fn dispatch_http(
         }
         ("GET" | "POST", ["v1", "model-steering", "list"]) => {
             Ok((http_result(200, model_steering(ctx).await), Vec::new()))
+        }
+        // Message pins (message-pins-v1): list + set for the agent's thread.
+        ("POST", ["v1", "message-pins", "list"]) => {
+            let agent_id = body
+                .get("agentId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("agentId is required"))?;
+            Ok((http_result(200, pinned_snapshot(ctx, agent_id).await), Vec::new()))
+        }
+        ("POST", ["v1", "message-pins", "set"]) => {
+            let agent_id = body
+                .get("agentId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("agentId is required"))?;
+            let message_id = body
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("messageId is required"))?;
+            let pinned = body
+                .get("pinned")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| invalid_request("pinned is required"))?;
+            set_message_pin(ctx, agent_id, message_id, pinned).await?;
+            notify_agent(ctx, "message-pins-changed", agent_id).await;
+            Ok((http_result(200, pinned_snapshot(ctx, agent_id).await), Vec::new()))
         }
         // Agent routines: CRUD, manual test and run history. The scheduler in
         // `scheduler_loop` fires the due ones even with no app connected.
@@ -1967,6 +2000,160 @@ async fn persist_turn_assistant(
     }
 }
 
+// ---- message pins -----------------------------------------------------------
+
+/// The agent's current thread id, or `None` when the agent has no thread yet.
+async fn agent_thread_id(ctx: &Ctx, agent_id: &str) -> Option<String> {
+    sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT thread_id FROM projection_agents WHERE agent_id = {agent} LIMIT 1;",
+            agent = sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default()
+    .first()
+    .and_then(|row| row.get("thread_id"))
+    .and_then(Value::as_str)
+    .filter(|id| !id.is_empty())
+    .map(str::to_string)
+}
+
+/// `{agentId, pins}` — the shape of `PinnedMessagesSnapshot`.
+async fn pinned_snapshot(ctx: &Ctx, agent_id: &str) -> Value {
+    let mut pins = Vec::new();
+    if let Some(thread_id) = agent_thread_id(ctx, agent_id).await {
+        let rows = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT p.message_id, p.pinned_at, p.pinned_by_kind, p.pinned_by_id, \
+                        m.author, m.message_json, m.created_at, t.title \
+                 FROM projection_pinned_thread_messages p \
+                 LEFT JOIN projection_thread_messages m \
+                   ON m.message_id = p.message_id AND m.thread_id = p.thread_id \
+                 LEFT JOIN projection_threads t ON t.thread_id = p.thread_id \
+                 WHERE p.thread_id = {thread} \
+                 ORDER BY p.pinned_at DESC, p.message_id DESC LIMIT 200;",
+                thread = sql_lit(&thread_id)
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        for row in rows {
+            let Some(message_id) = row.get("message_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let text = row
+                .get("message_json")
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .and_then(|message| message.get("text").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default();
+            if text.is_empty() {
+                continue;
+            }
+            let author = match row.get("author").and_then(Value::as_str) {
+                Some("user") => "user",
+                _ => "agent",
+            };
+            let pinned_by = match row.get("pinned_by_kind").and_then(Value::as_str) {
+                Some("agent") => json!({
+                    "kind": "agent",
+                    "agentId": row.get("pinned_by_id").cloned().unwrap_or(Value::Null),
+                }),
+                _ => json!({"kind": "person", "sender": Value::Null}),
+            };
+            pins.push(json!({
+                "messageId": message_id,
+                "taskId": Value::Null,
+                "threadTitle": row.get("title").cloned().filter(|v| !v.is_null()),
+                "pinnedAt": row.get("pinned_at").cloned().unwrap_or(Value::Null),
+                "pinnedBy": pinned_by,
+                "author": author,
+                "sender": Value::Null,
+                "senderAgentId": Value::Null,
+                "createdAt": row.get("created_at").cloned().unwrap_or(Value::Null),
+                "text": text.chars().take(1_000).collect::<String>(),
+            }));
+        }
+    }
+    json!({"agentId": agent_id, "pins": pins})
+}
+
+/// Pins or unpins one message of the agent's current thread.
+async fn set_message_pin(
+    ctx: &Ctx,
+    agent_id: &str,
+    message_id: &str,
+    pinned: bool,
+) -> Result<(), RpcError> {
+    let thread_id = agent_thread_id(ctx, agent_id)
+        .await
+        .ok_or_else(|| RpcError::new("not_found", "the agent has no conversation yet", 404))?;
+    if pinned {
+        let exists = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT COUNT(*) AS found FROM projection_thread_messages \
+                 WHERE message_id = {message} AND thread_id = {thread};",
+                message = sql_lit(message_id),
+                thread = sql_lit(&thread_id)
+            ),
+        )
+        .await
+        .unwrap_or_default()
+        .first()
+        .and_then(|row| row.get("found"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+        if exists == 0 {
+            return Err(RpcError::new("not_found", "message not found", 404));
+        }
+        let count = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT COUNT(*) AS pinned FROM projection_pinned_thread_messages \
+                 WHERE thread_id = {thread};",
+                thread = sql_lit(&thread_id)
+            ),
+        )
+        .await
+        .unwrap_or_default()
+        .first()
+        .and_then(|row| row.get("pinned"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+        if count >= 50 {
+            return Err(invalid_request("too many pinned messages"));
+        }
+        let script = format!(
+            "INSERT OR REPLACE INTO projection_pinned_thread_messages \
+               (thread_id, message_id, pinned_at, pinned_by_kind, pinned_by_id, pinned_by_name) \
+             VALUES ({thread}, {message}, {now}, 'person', NULL, NULL);",
+            thread = sql_lit(&thread_id),
+            message = sql_lit(message_id),
+            now = sql_lit(&now_rfc3339()),
+        );
+        if sqlite_exec(ctx, &script).await.is_err() {
+            eprintln!("rpc: pin write failed");
+            return Err(RpcError::host_error("cannot pin the message"));
+        }
+    } else {
+        let script = format!(
+            "DELETE FROM projection_pinned_thread_messages \
+             WHERE thread_id = {thread} AND message_id = {message};",
+            thread = sql_lit(&thread_id),
+            message = sql_lit(message_id),
+        );
+        if sqlite_exec(ctx, &script).await.is_err() {
+            eprintln!("rpc: pin delete failed");
+            return Err(RpcError::host_error("cannot unpin the message"));
+        }
+    }
+    Ok(())
+}
+
 // ---- routines ---------------------------------------------------------------
 
 /// `Routine[]` for one agent, joined with its trigger row.
@@ -2506,6 +2693,19 @@ pub async fn scheduler_loop(ctx: Arc<Ctx>) {
         scheduler_tick(&ctx).await;
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     }
+}
+
+/// `agents-changed` carries the whole list, which is what the app's decoder
+/// expects (`{type:"agents-changed", agents: ClientAgentSummary[]}`).
+async fn notify_agents_changed(ctx: &Ctx) {
+    let Some(events) = ctx.events.as_ref() else {
+        return;
+    };
+    let agents = load_agents(ctx)
+        .await
+        .map(|rows| rows.iter().map(|row| row.bot.clone()).collect::<Vec<Value>>())
+        .unwrap_or_default();
+    let _ = emit_event(events, json!({"type": "agents-changed", "agents": agents})).await;
 }
 
 /// Emits one of the app's per-agent change events (`routines-changed`,
@@ -5605,6 +5805,134 @@ mod tests {
             .status()
             .expect("sqlite3");
         assert!(status.success(), "agent fixture");
+    }
+
+    #[tokio::test]
+    async fn message_pins_list_set_and_unpin() {
+        let dir = scratch("rpc-pins");
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT, \
+                 title TEXT, active_turn_id TEXT, created_at TEXT, updated_at TEXT, \
+                 last_event_sequence INTEGER);\
+                 CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, \
+                 author TEXT, status TEXT, created_at TEXT, ordinal INTEGER, \
+                 message_json TEXT NOT NULL);\
+                 CREATE TABLE projection_pinned_thread_messages (thread_id TEXT NOT NULL, \
+                 message_id TEXT NOT NULL, pinned_at TEXT NOT NULL, pinned_by_kind TEXT NOT NULL, \
+                 pinned_by_id TEXT, pinned_by_name TEXT, PRIMARY KEY(thread_id, message_id));\
+                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
+                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);\
+                 INSERT INTO projection_threads VALUES ('t-1','agent-1','Conversa',NULL, \
+                 '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',3);\
+                 INSERT INTO projection_thread_messages VALUES ('t-1','m-1','user','completed', \
+                 '2026-01-02T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"fixar isto\"}');",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "pins fixture");
+        let ctx = ctx_for(&dir);
+
+        let empty = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "pins-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/message-pins/list",
+                        "body": {"agentId": "agent-1"},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(empty["result"]["status"], 200, "{empty}");
+        assert_eq!(empty["result"]["body"]["agentId"], "agent-1");
+        assert_eq!(empty["result"]["body"]["pins"].as_array().unwrap().len(), 0);
+
+        let pinned = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "pins-2",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/message-pins/set",
+                        "body": {"agentId": "agent-1", "messageId": "m-1", "pinned": true},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        let pins = pinned["result"]["body"]["pins"].as_array().cloned().unwrap_or_default();
+        assert_eq!(pins.len(), 1, "{pinned}");
+        assert_eq!(pins[0]["messageId"], "m-1");
+        assert_eq!(pins[0]["text"], "fixar isto");
+        assert_eq!(pins[0]["author"], "user");
+        assert_eq!(pins[0]["pinnedBy"]["kind"], "person");
+        assert_eq!(pins[0]["threadTitle"], "Conversa");
+
+        let missing = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "pins-3",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/message-pins/set",
+                        "body": {"agentId": "agent-1", "messageId": "nope", "pinned": true},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(missing["error"]["code"], "not_found", "{missing}");
+
+        let unpinned = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "pins-4",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/message-pins/set",
+                        "body": {"agentId": "agent-1", "messageId": "m-1", "pinned": false},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(unpinned["result"]["body"]["pins"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
