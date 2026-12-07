@@ -104,7 +104,7 @@ host_metrics() {
   echo "battery_pct=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)"
   echo "charging=$(cat /sys/class/power_supply/battery/status 2>/dev/null)"
   echo "temp_c=$(awk '{printf "%.1f", $1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
-  echo "model=$(getprop ro.product.model 2>/dev/null)"
+  echo "device_model=$(getprop ro.product.model 2>/dev/null)"
   echo "abi=$(getprop ro.product.cpu.abi 2>/dev/null)"
 }
 
@@ -159,6 +159,8 @@ cmd_status_pairs() {
     echo "account=unknown"
     echo "server=OpenBot"
     echo "version=?"
+    echo "host_impl=$(readlink "$ARCH/etc/openbot-headless.conf" 2>/dev/null | grep -q rust && echo rust || echo bun)"
+    echo "model=" 
   else
     echo "running=0"
     echo "pid="
@@ -166,6 +168,8 @@ cmd_status_pairs() {
     echo "account="
     echo "server="
     echo "version="
+    echo "host_impl=$(readlink "$ARCH/etc/openbot-headless.conf" 2>/dev/null | grep -q rust && echo rust || echo bun)"
+    echo "model=" 
   fi
 }
 
