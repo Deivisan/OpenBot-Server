@@ -88,6 +88,8 @@ mod tasks;
 mod agent_settings;
 #[path = "settings.rs"]
 mod settings;
+#[path = "agent_folders.rs"]
+mod agent_folders;
 #[path = "threads.rs"]
 mod threads;
 #[path = "thread_archive.rs"]
@@ -775,7 +777,7 @@ async fn dispatch_http(
                         "claude-compact-window-v1",
                         "cache-expiry-compaction-v1",
                         "agent-session-settings-v1",
-
+                        "agent-folders-v1",
                     ],
                     "absent": [],
                 }),
@@ -1405,6 +1407,26 @@ async fn dispatch_http(
         ("GET" | "POST", ["v1", "hidden-agents"]) => {
             let state = load_ui_state(ctx);
             Ok((http_result(200, state_hidden_snapshot(&state)), Vec::new()))
+        }
+        // Agent folders (agent-folders-v1): per-agent extra folders and
+        // folder exclusions, browsing included (`agent_folders.rs`).
+        ("POST", ["v1", "admin", "agents", "folders"]) => {
+            Ok((http_result(200, agent_folders::agent_folders_list(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "folders", "add"]) => {
+            Ok((http_result(200, agent_folders::agent_folders_add(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "folders", "remove"]) => {
+            Ok((http_result(200, agent_folders::agent_folders_remove(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "folders", "exclude"]) => {
+            Ok((http_result(200, agent_folders::agent_folders_exclude(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "folders", "include"]) => {
+            Ok((http_result(200, agent_folders::agent_folders_include(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "folders", "browse"]) => {
+            Ok((http_result(200, agent_folders::agent_folders_browse(ctx, &body)?), Vec::new()))
         }
         ("POST", ["v1", "hidden-agents", "set"]) => {
             Ok((http_result(200, route_hidden_set(ctx, &body)?), Vec::new()))
