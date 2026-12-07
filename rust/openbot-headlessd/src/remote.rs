@@ -416,6 +416,9 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
             host_secret_pem: identity.secret_pem.clone(),
             api_url: session.api_url.clone(),
         };
+        if let Ok(mut st) = state.lock() {
+            st.message = "the host is published; waiting for the app".to_string();
+        }
         let signal_task = tokio::spawn(crate::signal::run(
             signal_url,
             ticket,

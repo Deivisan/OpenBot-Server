@@ -207,20 +207,34 @@ Do **not** point the controller at it while the Bun host owns `/run/openbot-head
 two hosts on one socket directory is the only way to break the module. Switching is
 one variable (`OPENBOT_HEADLESS_HOST_BIN`) and switching back is removing it.
 
+## What the app can do today (server mode)
+
+Everything below is served by the host itself, no Bun process involved:
+
+- pair over Signal/WebRTC and stream chat turns (deltas while the agent writes);
+- interrupt a turn, retry it (also on a chosen model), send again on a new model;
+- attach files (100 MiB each / 250 MiB per set, sha256 verified) and open or
+  delete them later; images preview inline;
+- create, rename, re-model and delete agents; "new chat" rotates the thread and
+  drops the ACP context;
+- read conversation pages, search messages, react to and delete messages,
+  read/unread state, sidebar folders/pins, hidden agents, colours, notification
+  levels, agent memories.
+
 ## What it does not do yet
 
-- **`files` channel** (attachments and downloads) and the `desktop` channel
-  (remote screen). Both answer a protocol-consistent "unsupported" today; the app
-  hides them when the corresponding capability is not advertised.
-- **`agent-tasks` / `agent-threads` routes** (the task-based chat surface) and the
-  queue controls (`queue/cancel`, `steer`, `reorder`). The legacy per-agent
-  conversation works.
+- **`desktop` channel** (remote screen) and browser control: the capabilities are
+  not advertised, so the app hides those screens.
+- **`agent-tasks` / `agent-threads`** (the task-based surface) and queue controls
+  (`queue/cancel`, `steer`, `reorder`); the per-agent conversation works.
+- **Routines, providers/MCP admin, storage and host admin screens** — routes not
+  implemented; capabilities are not advertised.
 - **Wire adapters for protocol 4–8**: peers below protocol 9 get
   `client_update_required` (426) by design.
 - **Home moves (`go-away`) and `resumeToken`** — a Signal blip reconnects with a
   fresh ticket and a fixed 5 s wait instead of the bridge's backoff/resume.
-- **SQLite stores** (agents, mailbox, teams) — chat works through the ACP session
-  and the read-only projections; the Rust host never writes mailbox state.
+- **Mailbox store writes** — the host writes only the projection tables it owns
+  (agents, threads, messages, reads, attachments, memories, UI state).
 
 Everything else the module needs is here and tested: `sh tests/smoke.sh` starts the
 host with a nonexistent agent, checks the socket contract and asserts a fast

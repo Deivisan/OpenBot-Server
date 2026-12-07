@@ -83,7 +83,12 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 - Fork sincronizado com `upstream/main` (94 commits sobre v0.85.0); 12/12 quality gates,
   BRIDGE PASS, REMOTE HOST PASS, 921 checks de Team API, transporte nativo do app 7/7.
 - Rust: ACP responde requisição agente→cliente, filtra `agent_message_chunk`, limite de
-  turno, `/v1/logs` com tail, pidfile com PID reciclado, `host_impl=rust`.
+  turno, `/v1/logs` com tail, pidfile com PID reciclado, `host_impl=rust`. O caminho
+  remoto do app está implementado (Signal/WebRTC/auth/RPC/events/files): pareamento,
+  chat com streaming, interrupt/retry, anexos, criar/editar/apagar agente, modelo por
+  agente, busca, reações, memórias e "novo chat". Falta: canal desktop, tasks/threads,
+  fila, rotinas, telas de admin e adapters de protocolo 4–8 (ver
+  `rust/openbot-headlessd/README.md`).
 - Controller: modelo não é mais forçado; status com `stale`/`remote_signal`/`remote_peers`/`loopback`;
   painel não pinta "Desligado" sem prova; `openbotctl` acha o host Rust no fallback.
 - Aberto: P0 da ponte (backpressure, `resumed`, `permission_denied`/`desktop` fatais),

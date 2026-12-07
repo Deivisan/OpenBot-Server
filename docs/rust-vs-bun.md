@@ -309,15 +309,21 @@ Release: <https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.0.4-rust>
   /usr/local/bin/openbot-headless status`), otherwise `curl` is not found and the
   status shows `phase=starting` with empty account. The module sets `PATH` itself.
 
-## Decision (2026-12-06): keep the branch, Bun stays the default
+## Update (2026-12-07): the Rust host now pairs and chats
 
-- **The Rust branch stays.** `rust/openbot-headlessd` is a working host with the same
-  control contract, ~1 MB of host RSS and ~50× faster start. It is the reference for
-  future work (CPU in ICE/DTLS, a host without the TS product, or an emergency host
-  when the Bun one cannot start).
-- **The phone runs the Bun host**, because pairing/agents need WebRTC + team API that
-  the Rust host does not implement. Rollback/switch is one config line plus
-  `restart`; the install, the 0.0.4 controller and the backups stay in place.
+The transport milestone landed: Signal + WebRTC + the Ed25519 auth handshake + the
+`http.request` RPC surface, the `events` channel with live streaming, and the
+`files` channel for attachments (`src/{signal,rpc,remote}.rs`). The app can pair,
+chat, stream, stop, retry, attach and manage agents against the Rust host alone.
+The remaining gaps are listed in `rust/openbot-headlessd/README.md` (desktop
+channel, tasks/threads, queue, routines, admin screens, protocol 4–8 adapters).
+
+## Decision (2026-12-06, revised): Rust is the server-mode host
+
+- **The Rust host is the target for server mode.** Same control contract, ~1 MB of
+  host RSS, ~50× faster start, and now the app-facing protocol too.
+- **Bun stays the reference implementation** while the remaining routes are ported.
+  Rollback/switch is one config line plus `restart`.
 - **Porting the transport is closed by measurement**: 5 MB idle / 23 MB connected,
   below the 40 MB bar. Porting the team API is a separate project (4,926 files /
   1.02 M lines in the graph) and is not started.
