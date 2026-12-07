@@ -121,6 +121,9 @@ locked in:
 | **Model** | the agent's provider config | any provider/model |
 | **Clients** | OpenBot protocol (v9/v10) | official mobile app, desktop app, another phone, CLI |
 
+The Rust host is the default; Bun stays as the protocol reference and rollback
+(`openbot-host-mode bun`).
+
 Running more than one bot: give each instance its own config
 (`OPENBOT_HEADLESS_CONFIG`), runtime dir and userData — they do not share state.
 
