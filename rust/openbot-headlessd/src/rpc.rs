@@ -104,6 +104,8 @@ mod thread_send;
 mod plan_card;
 #[path = "routine_recovery.rs"]
 mod routine_recovery;
+#[path = "routine_actions.rs"]
+mod routine_actions;
 
 // `queue-hold-v1` projection, compiled and unit-tested but deliberately not
 // called and not announced: this host has no provider-restart/sign-in hold
@@ -800,6 +802,10 @@ async fn dispatch_http(
                         "agent-thread-files-v1",
                         "agent-plan-card-v1",
                         "routine-recovery-v1",
+                        "routine-flow-stop-v1",
+                        "routine-run-command-v1",
+                        "routine-pause-reasons-v1",
+                        "routine-run-place-v1",
                     ],
                     "absent": [],
                 }),
@@ -1689,6 +1695,39 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "admin", "routine-recovery", "runs"]) => Ok((
             http_result(200, routine_recovery::list_runs(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Routine run surfaces (routine-flow-stop-v1,
+        // routine-run-command-v1, routine-pause-reasons-v1,
+        // routine-run-place-v1): stop a run in flight, the automation run
+        // command, the deferred-run pause reasons and the per-routine run
+        // place. The list routes answer POST with a JSON body (Bun's shape)
+        // and GET with `?agentId=` so a plain shell reader gets the same
+        // snapshot.
+        ("POST", ["v1", "routine-flows", "runs", "stop"]) => Ok((
+            http_result(200, routine_actions::stop(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "routines", "run-command"]) => Ok((
+            http_result(200, routine_actions::run_command(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "routine-pause-reasons"]) | ("GET", ["v1", "routine-pause-reasons"]) => {
+            let agent_id = routine_actions::request_agent_id(&body, &query)?;
+            Ok((
+                http_result(200, routine_actions::pause_reasons(ctx, &agent_id).await?),
+                Vec::new(),
+            ))
+        }
+        ("POST", ["v1", "routine-run-places"]) | ("GET", ["v1", "routine-run-places"]) => {
+            let agent_id = routine_actions::request_agent_id(&body, &query)?;
+            Ok((
+                http_result(200, routine_actions::list_run_places(ctx, &agent_id).await?),
+                Vec::new(),
+            ))
+        }
+        ("POST", ["v1", "routine-run-places", "set"]) => Ok((
+            http_result(200, routine_actions::set_run_place(ctx, &body).await?),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
