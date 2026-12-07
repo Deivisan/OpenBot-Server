@@ -365,6 +365,28 @@ Everything below is served by the host itself, no Bun process involved:
   scheduler fires them in the routine's timezone, app connected or not) or on
   demand, with a run history.
 
+## Known rough edges
+
+Found in review, not blocking (none of these loses a message or exposes data):
+
+- `storage::usage` walks the workdir and runs `df` on the async runtime; a huge
+  workdir holds a worker thread. Move to `spawn_blocking`.
+- `threads` state does one `sqlite3` process per query (N+1 for many threads);
+  cache `table_exists` and batch the reads.
+- read-state monotonicity is read-then-write in Rust; two concurrent
+  `agent-threads/read` calls can move the cursor backwards. Do the comparison
+  in the SQL `WHERE`.
+- the `sqlite3` CLI runs without `PRAGMA foreign_keys=ON`, so `ON DELETE CASCADE`
+  does not fire: deleting a thread can leave rows in `projection_turns`,
+  `projection_thread_activities`, `projection_thread_read_baselines` and
+  `projection_provider_sessions`.
+- a queued turn that fails is removed from the queue without telling the app
+  (the sync path emits an `error` event; the queued path does not yet).
+- a queue entry stuck in `running` (worker task died) has no timeout or
+  reconciliation; only a restart clears it.
+- `storage`'s attachment `path` check is lexical (`starts_with` + parent name);
+  canonicalising both sides would close the remaining case.
+
 ## What it does not do yet
 
 - **`desktop` channel** (remote screen) and browser control: the capabilities are
