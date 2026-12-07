@@ -84,6 +84,10 @@ use serde_json::{json, Value};
 
 #[path = "tasks.rs"]
 mod tasks;
+#[path = "agent_settings.rs"]
+mod agent_settings;
+#[path = "settings.rs"]
+mod settings;
 #[path = "threads.rs"]
 mod threads;
 
@@ -743,6 +747,9 @@ async fn dispatch_http(
                         "agent-task-limit-v1",
                         "agent-fast-mode-v1",
                         "agent-speed-v1",
+                        "agent-admin-v1",
+                        "agent-host-settings-v1",
+                        "agent-defaults-v1",
                     ],
                     "absent": [],
                 }),
@@ -1402,6 +1409,30 @@ async fn dispatch_http(
             let snapshot = crate::hostinfo::update_alerts(&body)
                 .map_err(|error| RpcError::new(&error.code, &error.message, error.status))?;
             Ok((http_result(200, snapshot), Vec::new()))
+        }
+        // Agent admin/host settings + agent defaults (agent-admin-v1,
+        // agent-host-settings-v1, agent-defaults-v1): POST admin reads and
+        // updates over one own settings file (`agent_settings.rs`).
+        ("POST", ["v1", "admin", "agents", "settings"]) => {
+            Ok((http_result(200, agent_settings::agent_settings_read(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "settings", "update"]) => {
+            Ok((http_result(200, agent_settings::agent_settings_update(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "host-settings"]) => {
+            Ok((http_result(200, agent_settings::host_settings_read(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "host-settings", "update"]) => {
+            Ok((http_result(200, agent_settings::host_settings_update(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "defaults"]) => {
+            Ok((http_result(200, agent_settings::agent_defaults_read(ctx)), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "defaults", "update"]) => {
+            Ok((http_result(200, agent_settings::agent_defaults_update(ctx, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "defaults", "choice"]) => {
+            Ok((http_result(200, agent_settings::agent_defaults_choice(ctx, &body)?), Vec::new()))
         }
         // Host timezone (host-timezone-v1): POST read in the app, GET
         // accepted as well; updates rewrite /etc/localtime only when the
