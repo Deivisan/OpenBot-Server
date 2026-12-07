@@ -44,7 +44,7 @@ if [ -f "$live" ] && [ ! -L "$live" ]; then
     printf '%s\n' 'OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd' >>"$rust_conf"
   fi
   if [ -x "$root/usr/local/bin/openbot-headlessd" ] || [ -x /usr/local/bin/openbot-headlessd ]; then
-    ln -sf /etc/openbot-headless-rust.conf "$live"
+    ln -sf "$rust_conf" "$live"
     mode="rust"
   else
     mode="bun até instalar /usr/local/bin/openbot-headlessd"
@@ -53,5 +53,7 @@ fi
 
 echo "openbot-headless ${version:-?} instalado em $root/usr/local/bin/openbot-headless"
 echo "config: $root/etc/openbot-headless.conf (opcional)"
-[ -n "$mode" ] && echo "host:   $mode"
+# `set -e`: a failing `[ -n ] && echo` would abort the install on the second run,
+# when the live conf is already a symlink and no mode is computed.
+if [ -n "${mode:-}" ]; then echo "host:   $mode"; fi
 echo "teste:  openbot-headless status --json"

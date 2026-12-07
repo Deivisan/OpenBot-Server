@@ -30,7 +30,7 @@ ok() { printf 'PASS %s\n' "$*"; }
 no() { printf 'FAIL %s\n' "$*"; fail=1; }
 
 step "shell syntax"
-for f in "$ROOT/bun/openbot-headless" "$ROOT"/module/bin/* "$ROOT"/module/*.sh "$ROOT"/scripts/*; do
+for f in "$ROOT/bun/openbot-headless" "$ROOT"/bun/*.sh "$ROOT"/module/bin/* "$ROOT"/module/*.sh "$ROOT"/scripts/*; do
   [ -f "$f" ] || continue
   case "$f" in
     *openbot-headless|*.sh) ;;
