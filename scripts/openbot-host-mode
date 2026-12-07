@@ -5,25 +5,68 @@
 #   bun : packages/server-headless da branch 0850 — referencia de protocolo e rollback
 #
 # Funciona dentro do chroot Arch e tambem do lado Android (detecta /data/arch).
+# OPENBOT_ROOT=<dir> troca a raiz (usado pelo gate no PC); OPENBOT_HOST_MODE_NO_RESTART=1
+# cria/escolhe o conf sem reiniciar o host.
 
-if [ -d /data/arch ]; then R=/data/arch; else R=""; fi
+if [ -n "${OPENBOT_ROOT:-}" ]; then
+  R="$OPENBOT_ROOT"
+  # A test/container root has no chroot to enter: run the entry directly.
+  ENTRY="openbot-headless"
+elif [ -d /data/arch ]; then
+  R=/data/arch
+  ENTRY="chroot $R /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin /usr/local/bin/openbot-headless"
+else
+  R=""
+  ENTRY="openbot-headless"
+fi
 CONF="$R/etc/openbot-headless.conf"
-ENTRY="openbot-headless"
-[ -n "$R" ] && ENTRY="chroot $R /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin /usr/local/bin/openbot-headless"
+
+RUST_LINE='OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd'
+
+# A mode conf is derived from the live one (or the shipped example) so the user's
+# settings survive: rust adds the host line, bun removes it. Both are created on
+# demand — before this, `openbot-host-mode rust` failed with "sem rust.conf" on a
+# fresh install because the repo shipped neither file.
+ensure_confs() {
+  live="$R/etc/openbot-headless.conf"
+  seed="$live"
+  [ -f "$seed" ] || seed="$R/etc/openbot-headless.conf.example"
+  # Both files are seeded on either call: switching modes must leave the other
+  # one ready, and filtering the host line first keeps a rust->rust derivation
+  # from duplicating it (the live conf is a symlink to one of them).
+  for m in rust bun; do
+    target="$R/etc/openbot-headless-$m.conf"
+    [ -f "$target" ] && continue
+    { [ -f "$seed" ] && grep -v '^OPENBOT_HEADLESS_HOST_BIN=' "$seed"; } >"$target" 2>/dev/null || : >"$target"
+    [ "$m" = rust ] && printf '%s\n' "$RUST_LINE" >>"$target"
+  done
+  return 0
+}
 
 MODE="$1"
 case "$MODE" in
   rust|bun)
-    [ -f "$R/etc/openbot-headless-$MODE.conf" ] || { echo "sem $MODE.conf"; exit 1; }
-    ln -sf "/etc/openbot-headless-$MODE.conf" "$CONF"
-    $ENTRY restart 2>&1 | tail -4
+    mkdir -p "$R/etc" 2>/dev/null || true
+    ensure_confs || { echo "nao consegui criar /etc/openbot-headless-$MODE.conf"; exit 1; }
+    # Absolute target under the same root: with /data/arch (Android side) a
+    # plain /etc/... target would dangle.
+    ln -sf "$R/etc/openbot-headless-$MODE.conf" "$CONF"
     echo "modo: $MODE"
+    if [ "${OPENBOT_HOST_MODE_NO_RESTART:-0}" = 1 ]; then exit 0; fi
+    $ENTRY restart 2>&1 | tail -4
     $ENTRY status 2>&1 | head -8
     ;;
   status)
     echo "conf -> $(readlink "$CONF" 2>/dev/null || echo 'arquivo regular')"
     echo "padrao: rust (host entregue); bun = referencia de protocolo + rollback"
-    $ENTRY status 2>&1 | head -4
+    for mode in rust bun; do
+      [ -f "$R/etc/openbot-headless-$mode.conf" ] || echo "aviso: falta /etc/openbot-headless-$mode.conf (crie com: openbot-host-mode $mode)"
+    done
+    if command -v openbot-headless >/dev/null 2>&1; then
+      $ENTRY status 2>&1 | head -4
+    else
+      echo "openbot-headless não está no PATH desta raiz: status do host não lido"
+    fi
     ;;
   *)
     echo "uso: openbot-host-mode {rust|bun|status}"; exit 2 ;;

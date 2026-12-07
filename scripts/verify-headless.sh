@@ -70,6 +70,28 @@ else
   no "status --json: $json"
 fi
 
+step "host mode (rust é o padrão)"
+hm=$(mktemp -d)
+mkdir -p "$hm/etc"
+printf '%s\n' '# base' 'OPENBOT_HEADLESS_WORKDIR=/opt/openbot' >"$hm/etc/openbot-headless.conf"
+if OPENBOT_ROOT="$hm" OPENBOT_HOST_MODE_NO_RESTART=1 sh "$ROOT/scripts/openbot-host-mode" rust >/dev/null 2>&1 \
+  && [ "$(readlink "$hm/etc/openbot-headless.conf")" = "$hm/etc/openbot-headless-rust.conf" ] \
+  && grep -q '^OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd$' "$hm/etc/openbot-headless-rust.conf" \
+  && ! grep -q '^OPENBOT_HEADLESS_HOST_BIN=' "$hm/etc/openbot-headless-bun.conf" \
+  && grep -q '^OPENBOT_HEADLESS_WORKDIR=/opt/openbot$' "$hm/etc/openbot-headless-rust.conf"; then
+  ok "rust cria os dois confs e aponta o vivo para rust"
+else
+  no "host mode rust não produziu o estado esperado"
+fi
+if OPENBOT_ROOT="$hm" OPENBOT_HOST_MODE_NO_RESTART=1 sh "$ROOT/scripts/openbot-host-mode" bun >/dev/null 2>&1 \
+  && [ "$(readlink "$hm/etc/openbot-headless.conf")" = "$hm/etc/openbot-headless-bun.conf" ] \
+  && grep -q '^OPENBOT_HEADLESS_HOST_BIN=' "$hm/etc/openbot-headless-rust.conf"; then
+  ok "bun troca só o symlink (rust.conf preservado)"
+else
+  no "host mode bun não trocou o symlink"
+fi
+rm -rf "$hm"
+
 step "rust build"
 if (cd "$RUST" && cargo build --release --bins --examples >/dev/null 2>&1); then ok "cargo build --release --bins --examples"; else no "cargo build --release --bins --examples"; fi
 
