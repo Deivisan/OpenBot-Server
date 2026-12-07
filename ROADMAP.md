@@ -1,12 +1,11 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at `27a8db5` (audited against the code on 2026-12-07): the remote path is complete
+State at `43bed4d` (audited against the code on 2026-12-07): the remote path is complete
 and validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
 queue), the gate is green, and the host answers **85 % of daily use / 63 % of every
-screen**, advertising **59 capabilities** in `GET /v1/compatibility` (`src/rpc.rs:717`).
-The four P1-remainder capabilities (task/thread replies, with-files, requests, waits) are
-**not** in that array yet — they are in flight and must not be counted until their routes
-land.
+screen**, advertising **63 capabilities** in `GET /v1/compatibility` (`src/rpc.rs:717`).
+The four P1-remainder capabilities (task/thread replies, with-files, requests, waits)
+landed on 2026-12-07, each with a unit test and a `remote-e2e` step.
 
 This file is the queue of what is left, ordered by what a person notices first. It is
 not a wish list: every item names the route or the file it touches.
@@ -60,10 +59,9 @@ behaviour.
 
 ## P1 — the task/thread surface (L)
 
-**Slices 1 and 3 are served** (2026-12-07): the task object, the seven task routes,
-the archive listing, branches and queue→task. What remains from slice 2 is replies,
-with-files and the request/wait records — the four capabilities listed below that are
-still not advertised. The fork has **only the contracts** for this
+**All three slices are served** (2026-12-07): the task object, the seven task routes,
+the archive listing, branches, queue→task, replies, with-files, the request list and the
+wait records. The fork has **only the contracts** for this
 (`packages/contracts/src/team-protocol/`), no reference implementation, so it was
 design + build, not a port.
 
@@ -87,13 +85,16 @@ design + build, not a port.
    `branch_source_*`, `routine_id`), not a new schema. Seven routes in `src/tasks.rs`;
    `start` opens the thread, writes the row and runs the turn, `send` posts into it,
    `stop` interrupts, `close`/`reopen` move the state.
-2. **Files, replies, archive — archive done, the rest open.** `list-archived` pages
-   closed tasks; `agent-thread-replies-v1`, `agent-thread-files-v1`,
-   `agent-thread-requests-v1` and `agent-waits-v1` are not advertised yet.
-3. **Branches, requests, waits, queue→task — branches and queue→task done.** Branch
-   links carry `sourceTaskId`/`sourceMessageId`/`throughMessageId` and copy history;
+2. **Files, replies, archive — done.** `list-archived` pages closed tasks;
+   `agent-thread-replies-v1`, `agent-thread-files-v1`, `agent-thread-requests-v1`
+   and `agent-waits-v1` are advertised, validated in `src/thread_send.rs` /
+   `src/thread_requests.rs` / `src/waits.rs` and exercised by the remote e2e.
+3. **Branches, requests, waits, queue→task — done.** Branch links carry
+   `sourceTaskId`/`sourceMessageId`/`throughMessageId` and copy history;
    `/v1/agent-tasks/from-queued-message` promotes a delivery and removes it from the
-   queue. The request and wait records are the two open items.
+   queue. Requests are derived from the live queue; waits persist in
+   `projection_agent_waits` (no producer opens one yet, so the list is honestly empty
+   and `cancel` answers 404 for an unknown id).
 
 Each slice advertises its capabilities only when its routes are in and covered by a
 test (unit + `tests/remote-e2e.sh` where the transport is crossed).
