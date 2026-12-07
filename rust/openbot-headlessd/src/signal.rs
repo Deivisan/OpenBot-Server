@@ -165,7 +165,9 @@ impl AuthInner {
 
 struct ConnState {
     pc: RTCPeerConnection,
-    id: String,
+    /// Current Signal connection id. Behind a lock because a resumed
+    /// `peer-ready` re-keys this live connection under the new id.
+    id: Mutex<String>,
     session_id: Option<String>,
     peer_user_id: Option<String>,
     peer_membership_id: Option<String>,
@@ -652,7 +654,8 @@ async fn close_and_forget(
     ls.authenticated = false;
     let kinds: Vec<String> = state.channels.lock().await.keys().cloned().collect();
     close_connection(state, shared).await;
-    connections.lock().await.remove(&state.id);
+    let current_id = state.id.lock().await.clone();
+    connections.lock().await.remove(&current_id);
     for kind in kinds {
         ls.bound_kinds.remove(&kind);
     }
@@ -676,6 +679,34 @@ async fn find_connection(
     id: &str,
 ) -> Option<Arc<ConnState>> {
     connections.lock().await.get(id).cloned()
+}
+
+/// Moves the connection bound to `session_id` from its current map key to
+/// `new_connection_id` and updates its stored id, so later Signal frames
+/// (offer/ice/answer) route to the same live peer connection. Returns the
+/// re-keyed connection plus any different connection that held the new key
+/// (the caller tears that one down), or `None` when no live connection
+/// matches the session. The resumed connection is neither closed nor
+/// recreated: its peer connection and auth state carry over.
+async fn rekey_connection_by_session(
+    connections: &Arc<Mutex<HashMap<String, Arc<ConnState>>>>,
+    session_id: &str,
+    new_connection_id: &str,
+) -> Option<(Arc<ConnState>, Option<Arc<ConnState>>)> {
+    let mut guard = connections.lock().await;
+    let old_key = guard
+        .iter()
+        .find(|(_, state)| state.session_id.as_deref() == Some(session_id))
+        .map(|(key, _)| key.clone())?;
+    if old_key == new_connection_id {
+        let state = guard.get(&old_key)?.clone();
+        return Some((state, None));
+    }
+    let state = guard.remove(&old_key)?;
+    let displaced = guard.remove(new_connection_id);
+    *state.id.lock().await = new_connection_id.to_string();
+    guard.insert(new_connection_id.to_string(), Arc::clone(&state));
+    Some((state, displaced))
 }
 
 // ---------------------------------------------------------------------------
@@ -716,7 +747,7 @@ async fn get_or_create_connection(
     };
     let state = Arc::new(ConnState {
         pc,
-        id: connection_id.to_string(),
+        id: Mutex::new(connection_id.to_string()),
         session_id,
         peer_user_id,
         peer_membership_id,
@@ -745,7 +776,8 @@ async fn get_or_create_connection(
                         match candidate.to_json() {
                             Ok(init) => {
                                 if state.answer_sent.load(Ordering::SeqCst) {
-                                    send_ice_candidate_signal(&shared, &state.id, &init);
+                                    let current_id = state.id.lock().await.clone();
+                                    send_ice_candidate_signal(&shared, &current_id, &init);
                                 } else {
                                     state.pending_local.lock().await.push(init);
                                 }
@@ -762,12 +794,12 @@ async fn get_or_create_connection(
 
     {
         let shared = shared.clone();
-        let id = state.id.clone();
+        let state_cb = Arc::clone(&state);
         state
             .pc
             .on_peer_connection_state_change(Box::new(move |phase| {
                 let internal_tx = shared.internal_tx.clone();
-                let id = id.clone();
+                let state = Arc::clone(&state_cb);
                 Box::pin(async move {
                     let name = match phase {
                         RTCPeerConnectionState::New => "new",
@@ -783,7 +815,8 @@ async fn get_or_create_connection(
                         phase,
                         RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
                     ) {
-                        let _ = internal_tx.send(InternalEvent::ConnectionGone(id));
+                        let current_id = state.id.lock().await.clone();
+                        let _ = internal_tx.send(InternalEvent::ConnectionGone(current_id));
                     }
                 })
             }));
@@ -1214,7 +1247,9 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
                 // connection (the peer connection is rebuilt on the next
                 // peer-ready). Closing our own channels during teardown does
                 // not reach here: they are already out of `state.channels`.
-                let _ = shared.internal_tx.send(InternalEvent::ConnectionGone(state.id.clone()));
+                let current_id = state.id.lock().await.clone();
+                let _ =
+                    shared.internal_tx.send(InternalEvent::ConnectionGone(current_id));
             })
         }));
     }
@@ -1292,12 +1327,13 @@ async fn handle_offer(state: &Arc<ConnState>, shared: &Shared, sdp: &str) {
         .unwrap_or(answer_sdp);
     *state.local_fp.lock().await = sdp_fingerprint(&applied);
     let answer_len = applied.len();
+    let current_id = state.id.lock().await.clone();
     send_signal(
         shared,
         json!({
             "type": "answer",
             "version": 1,
-            "connectionId": state.id,
+            "connectionId": current_id,
             "channel": "team",
             "sdp": applied,
         }),
@@ -1308,7 +1344,7 @@ async fn handle_offer(state: &Arc<ConnState>, shared: &Shared, sdp: &str) {
         std::mem::take(&mut *guard)
     };
     for init in &held {
-        send_ice_candidate_signal(shared, &state.id, init);
+        send_ice_candidate_signal(shared, &current_id, init);
     }
     eprintln!("[signal] answer sent offer_len={} answer_len={answer_len}", sdp.len());
 }
@@ -1417,10 +1453,33 @@ async fn handle_signal(
                 return false;
             };
             let connection_id = connection_id.to_string();
+            let resumed = value.get("resumed").and_then(Value::as_bool).unwrap_or(false);
+            let session_id = get_str(&value, "sessionId").map(|s| s.to_string());
+            // A resumed re-attach (the client's Signal socket blipped, same
+            // session) keeps the live peer connection: re-key it under the
+            // new connection id instead of tearing it down and opening a
+            // second one. An authenticated peer keeps its session; one that
+            // has not finished the auth handshake simply continues it on
+            // this same connection (there is no `incoming` frame to resend).
+            if resumed {
+                if let Some(sid) = session_id.as_deref() {
+                    if let Some((state, displaced)) =
+                        rekey_connection_by_session(connections, sid, &connection_id).await
+                    {
+                        if let Some(stale) = displaced {
+                            close_and_forget(&stale, shared, connections, ls).await;
+                        }
+                        ls.authenticated =
+                            state.auth.lock().await.phase == AuthPhase::Authenticated;
+                        eprintln!("[signal] signal type=peer-ready resumed=1");
+                        return false;
+                    }
+                }
+                eprintln!("[signal] peer-ready resumed without live session");
+            }
             if let Some(existing) = take_connection(connections, &connection_id).await {
                 close_and_forget(&existing, shared, connections, ls).await;
             }
-            let session_id = get_str(&value, "sessionId").map(|s| s.to_string());
             let peer_user_id = get_str(&value, "userId").map(|s| s.to_string());
             let peer_membership_id = get_str(&value, "membershipId").map(|s| s.to_string());
             let peer_role = get_str(&value, "role").map(|s| s.to_string());
@@ -2186,5 +2245,114 @@ mod tests {
         assert!(!signal_error_is_terminal("host_busy"));
         assert!(!signal_error_is_terminal("rate_limited"));
         assert!(!signal_error_is_terminal("unknown"));
+    }
+    async fn test_shared() -> (Shared, mpsc::Receiver<(String, Payload)>) {
+        let (signal_tx, _signal_rx) = mpsc::unbounded_channel::<String>();
+        let (to_app, to_app_rx) = mpsc::channel(4);
+        let (internal_tx, _internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+        let shared = Shared {
+            signal_tx,
+            to_app,
+            internal_tx,
+            auth_host_id: "host-1".to_string(),
+            auth_secret_pem: String::new(),
+            auth_api_url: String::new(),
+            channels: Arc::new(Mutex::new(HashMap::new())),
+        };
+        (shared, to_app_rx)
+    }
+
+    async fn registry_with_connection(
+        shared: &Shared,
+        connection_id: &str,
+        session_id: &str,
+    ) -> (
+        API,
+        Arc<Mutex<HashMap<String, Arc<ConnState>>>>,
+        Arc<ConnState>,
+    ) {
+        let api = APIBuilder::new().build();
+        let connections: Arc<Mutex<HashMap<String, Arc<ConnState>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let state = get_or_create_connection(
+            &api,
+            &connections,
+            shared,
+            &[],
+            connection_id,
+            Some(session_id.to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create connection");
+        (api, connections, state)
+    }
+
+    #[tokio::test]
+    async fn resumed_peer_ready_rekeys_connection_by_session() {
+        let (shared, _to_app_rx) = test_shared().await;
+        let (_api, connections, original) =
+            registry_with_connection(&shared, "conn-old", "sess-1").await;
+        assert_eq!(connections.lock().await.len(), 1);
+
+        let (rekeyed, displaced) =
+            rekey_connection_by_session(&connections, "sess-1", "conn-new")
+                .await
+                .expect("live session re-keys");
+        assert!(displaced.is_none(), "nothing else held the new id");
+        assert!(Arc::ptr_eq(&rekeyed, &original), "same live connection");
+
+        let guard = connections.lock().await;
+        assert_eq!(guard.len(), 1, "resume must not duplicate the connection");
+        assert!(guard.contains_key("conn-new"), "stored under the new id");
+        assert!(!guard.contains_key("conn-old"), "old key is gone");
+        assert_eq!(rekeyed.id.lock().await.as_str(), "conn-new");
+        assert_eq!(rekeyed.session_id.as_deref(), Some("sess-1"));
+    }
+
+    #[tokio::test]
+    async fn peer_ready_without_resume_creates_a_new_connection() {
+        let (shared, _to_app_rx) = test_shared().await;
+        let (api, connections, first) =
+            registry_with_connection(&shared, "conn-1", "sess-1").await;
+
+        // Non-resumed `peer-ready` for a new attach: the branch closes the
+        // displaced same-id connection and `get_or_create_connection`
+        // always builds a fresh `ConnState` (never reuses by session).
+        let second = get_or_create_connection(
+            &api,
+            &connections,
+            &shared,
+            &[],
+            "conn-2",
+            Some("sess-1".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create second connection");
+        assert!(!Arc::ptr_eq(&second, &first), "a new connection object");
+        assert_eq!(second.id.lock().await.as_str(), "conn-2");
+        assert!(connections.lock().await.contains_key("conn-2"));
+    }
+
+    #[tokio::test]
+    async fn rekey_without_live_session_is_a_noop() {
+        let (shared, _to_app_rx) = test_shared().await;
+        let (_api, connections, _state) =
+            registry_with_connection(&shared, "conn-1", "sess-1").await;
+        assert!(
+            rekey_connection_by_session(&connections, "sess-other", "conn-2")
+                .await
+                .is_none()
+        );
+        let guard = connections.lock().await;
+        assert_eq!(guard.len(), 1);
+        assert!(guard.contains_key("conn-1"));
     }
 }
