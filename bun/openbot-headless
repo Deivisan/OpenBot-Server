@@ -9,6 +9,7 @@
 #   openbot-headless start|stop|restart|status [--json]|metrics [--json]
 #   openbot-headless is-active        (0 = rodando, 3 = parado)
 #   openbot-headless logs [linhas]
+#   openbot-headless update [--check] (puxa o WORKDIR, reinicia e reverte se não subir)
 #   openbot-headless enable|disable   (marca/limpa o stop manual persistente)
 #   openbot-headless config           (mostra a configuração efetiva)
 #
@@ -496,6 +497,81 @@ cmd_config() {
   printf 'serviço    : %s\n' "$SERVICE_USER"
 }
 
+# update [--check] — puxa o host do WORKDIR (fast-forward só), reinicia e confere.
+# Se o host não voltar, desfaz o merge e reinicia a versão anterior. Nunca mexe em
+# WORKDIR sujo: um pull por cima de alteração local é como se perde trabalho.
+cmd_update() {
+  local check=0 reset=0 arg branch before upstream behind ahead dirty i up=0
+  for arg in "$@"; do
+    case "$arg" in
+      --check) check=1 ;;
+      --reset) reset=1 ;;
+      *) echo "uso: openbot-headless update [--check] [--reset]" >&2; return 2 ;;
+    esac
+  done
+  command -v git >/dev/null 2>&1 || { echo "git não encontrado" >&2; return 1; }
+  [ -d "$WORKDIR/.git" ] || { echo "WORKDIR não é repositório git: $WORKDIR" >&2; return 1; }
+  dirty=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l)
+  if [ "$dirty" -ne 0 ]; then
+    echo "há $dirty alteração(ões) local(is) em $WORKDIR — commite ou guarde antes de atualizar" >&2
+    return 1
+  fi
+  branch=$(git -C "$WORKDIR" rev-parse --abbrev-ref HEAD 2>/dev/null)
+  before=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null)
+  upstream=$(git -C "$WORKDIR" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null) || {
+    echo "a branch $branch não tem upstream configurado" >&2; return 1; }
+  printf 'branch   : %s -> %s\n' "$branch" "$upstream"
+  printf 'antes    : %s\n' "$before"
+  git -C "$WORKDIR" fetch --prune origin >/dev/null 2>&1 || {
+    echo "fetch falhou (rede?) — nada foi alterado" >&2; return 1; }
+  ahead=$(git -C "$WORKDIR" rev-list --count "@{upstream}..HEAD" 2>/dev/null)
+  behind=$(git -C "$WORKDIR" rev-list --count "HEAD..@{upstream}" 2>/dev/null)
+  printf 'à frente : %s commit(s)\n' "${ahead:-0}"
+  printf 'atrás    : %s commit(s)\n' "${behind:-0}"
+  if [ "${behind:-0}" -eq 0 ]; then
+    echo "já está na última versão de $upstream"
+    return 0
+  fi
+  if [ "$check" = 1 ]; then
+    echo "--check: nada foi alterado"
+    return 0
+  fi
+  # 2 "à frente" costuma significar que o remoto foi rebaseado, não trabalho novo.
+  # --reset aceita perder esses commits locais (a árvore precisa estar limpa).
+  if [ "${ahead:-0}" -ne 0 ] && [ "$reset" != 1 ]; then
+    echo "a branch local tem ${ahead} commit(s) fora do remoto; use --reset para descartá-los" >&2
+    return 1
+  fi
+  if [ "${ahead:-0}" -ne 0 ]; then
+    git -C "$WORKDIR" reset --hard '@{upstream}' >/dev/null 2>&1 || {
+      echo "reset falhou — nada foi alterado" >&2; return 1; }
+  else
+    git -C "$WORKDIR" merge --ff-only '@{upstream}' >/dev/null 2>&1 || {
+      echo "fast-forward falhou — nada foi alterado" >&2; return 1; }
+  fi
+  printf 'depois   : %s\n' "$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null)"
+  cmd_restart >/dev/null 2>&1 || true
+  # `is-active` só pergunta "o processo vive" — rápido mesmo com o socket mudo.
+  # Esperar a socket depois, separado: um host ocupado demora, mas está no ar.
+  for i in $(seq 1 30); do
+    sleep 1
+    if bun_pid >/dev/null 2>&1; then up=1; break; fi
+  done
+  if [ "$up" = 1 ]; then
+    for i in $(seq 1 60); do
+      socket_status >/dev/null 2>&1 && break
+      sleep 1
+    done
+    echo "host no ar com a versão nova"
+    return 0
+  fi
+  echo "o host não voltou; desfazendo para $before" >&2
+  git -C "$WORKDIR" reset --hard "$before" >/dev/null 2>&1
+  cmd_restart >/dev/null 2>&1 || true
+  echo "revertido; confira com: openbot-headless status" >&2
+  return 1
+}
+
 case "${1:-status}" in
   start) cmd_start ;;
   stop) cmd_stop ;;
@@ -503,6 +579,7 @@ case "${1:-status}" in
   is-active)
     if bun_pid >/dev/null; then exit 0; else exit 3; fi ;;
   status) shift || true; cmd_status "${1:-}" ;;
+  update) shift || true; cmd_update "$@" ;;
   metrics) shift || true; cmd_metrics "${1:-}" ;;
   logs) shift || true; cmd_logs "${1:-40}" ;;
   enable) require_root; clear_manual_stop; echo "stop manual removido" ;;
