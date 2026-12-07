@@ -28,7 +28,7 @@ gate instead of passing silently.
 ## P0 — solid ground (audited 2026-12-07)
 
 Found in review. None of these loses a message today, but each one is a real trap.
-**Audit result: P0.1–P0.10 are done. P0.11 is contradictory in the code — see below.**
+**Audit result: P0.1–P0.11 are done — see below.**
 
 | # | Problem | Where | Fix | Effort | Status (evidence) |
 |---|---|---|---|---|---|
@@ -43,20 +43,20 @@ Found in review. None of these loses a message today, but each one is a real tra
 ### P0.8 group — bridge parity with the 2026-12-06 audit
 
 The audit's P0 list was written against the Bun bridge. Verified against
-`src/signal.rs` on 2026-12-07: P0.8, P0.9 and P0.10 are done. P0.11 does **not** match
-its roadmap line — the code, its tests and `docs/rust-remote-protocol.md` §1.5 all treat
-`permission_denied` as terminal, while the comments at `signal.rs:1625` and
-`signal.rs:1653` still claim it is deliberately non-terminal. One of the two must give:
-either drop `permission_denied` from `signal_error_is_terminal` (`signal.rs:1658`) or fix
-the comments and this line to say terminal. Until then P0.11 stays open as a
-code/comment contradiction, not as missing behaviour.
+`src/signal.rs` on 2026-12-07: P0.8, P0.9 and P0.10 are done. P0.11 was closed the
+same day: the original line was stale — it claimed `permission_denied` must be
+non-terminal for the host, but the code, its test and `docs/rust-remote-protocol.md`
+§1.5 all pin it as terminal, and the only non-terminal case in that section is
+`permission_denied` during a home move (§1.6), not the bridge handler. The
+comments at `signal.rs:1625` and `signal.rs:1656` now say terminal, matching the
+behaviour.
 
 | # | Item | Check | Effort | Status (evidence) |
 |---|---|---|---|---|
 | P0.8 | `peer-ready` with `resumed: true` re-keys the connection by `sessionId` instead of opening a second one | `src/signal.rs` | M | **done** — the `peer-ready` arm re-keys the live connection by `sessionId` (`signal.rs:1464`, via `rekey_connection_by_session`, `signal.rs:691`), covered by tests (`signal.rs:2295`) |
 | P0.9 | `hello.goAway = true`; backoff + jitter; 60 s hold on `rate_limited`/1008 | `src/signal.rs` reconnect loop | M | **done** — hello declares `"goAway": true` (`signal.rs:1761`); exponential backoff 1 s→30 s with ±20 % jitter (`signal.rs:1643`, `signal.rs:1673`); fixed 60 s hold for `rate_limited`/1008 (`signal.rs:1645`, `signal.rs:1667`) |
 | P0.10 | `ready` deadline (30 s) and periodic `turn-refresh` (4 min) | `src/signal.rs` (`remote.rs` holds no such loop; the socket lives here) | M | **done** — 30 s `READY_DEADLINE` armed at hello and enforced in the 1 s tick (`signal.rs:1648`, `signal.rs:1987`); `turn-refresh` probe every 240 s once ready (`signal.rs:1650`, `signal.rs:1996`) |
-| P0.11 | `permission_denied` is not terminal for the host; `host_busy` is | `src/signal.rs` | S | **open — code/comment contradiction:** the handler comment says non-terminal (`signal.rs:1625`) and the doc comment repeats it (`signal.rs:1653`), but `signal_error_is_terminal` lists `permission_denied` (`signal.rs:1661`), the test pins terminal (`signal.rs:2241`) and non-terminal `host_busy` (`signal.rs:2245`), and `docs/rust-remote-protocol.md` §1.5 agrees with the code. Decide which behaviour is intended, then align the losing side (code+test or comments+doc). Note the roadmap line itself may be the stale side: §1.5 documents only the home-move case as non-terminal |
+| P0.11 | ~~`permission_denied` is not terminal for the host; `host_busy` is~~ — **the line was wrong**: `permission_denied` is terminal, `host_busy` is not | `src/signal.rs` | S | **done** — the comments now match the code: the handler (`signal.rs:1625`) and the doc comment (`signal.rs:1653`) list `permission_denied` as terminal alongside `session_revoked`/`authentication_required` (`signal.rs:1660`), and the test pins terminal (`signal.rs:2243`) with non-terminal `host_busy` (`signal.rs:2247`); `docs/rust-remote-protocol.md` §1.5 agrees and reserves the non-terminal case for a home move (§1.6). No behaviour change: comments and this line only |
 
 ## P1 — the task/thread surface (L)
 

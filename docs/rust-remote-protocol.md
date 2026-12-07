@@ -194,9 +194,11 @@ Bridge-level (socket drops, non-terminal errors):
 - Close code **4000** is terminal: the host closes all connections and does
   **not** reconnect.
 - Signal `error` codes `session_revoked`, `authentication_required`,
-  `permission_denied` are terminal for the socket (host tears down).
-  `permission_denied` during a home move is treated as non-terminal (peers are
-  kept) — see §1.6.
+  `permission_denied` are terminal for the socket (the bridge handler tears it
+  down and the gateway reconnects with the backoff above). The single
+  exception is `permission_denied` received during a home move: the
+  gateway-level move policy treats it as non-terminal and keeps peers — see
+  §1.6.
 - Undecodable server message → `protocol_error`, socket closed, reconnect.
 
 Gateway-level (above the bridge; the Rust host needs the equivalent policy):

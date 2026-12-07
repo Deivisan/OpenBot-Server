@@ -1622,10 +1622,11 @@ async fn handle_signal(
                 .collect();
             let msg_len = get_str(&value, "message").map(|m| m.len()).unwrap_or(0);
             eprintln!("[signal] signal error code={code} msg_len={msg_len}");
-            // permission_denied is an operation error, not a session error:
-            // the socket stays up (a retried operation may succeed). Session
-            // loss stays fatal; host_busy stays fatal because the server has
-            // told this host to stop asking for now.
+            // Terminal codes end the socket: the gateway revoked the
+            // session, demands authentication, or refused this host
+            // (`permission_denied`, e.g. a stale relay). `host_busy` and
+            // `rate_limited` are transient — they only change the reconnect
+            // delay, they do not end the socket.
             signal_error_is_terminal(&code)
         }
         _ => {
@@ -1649,12 +1650,13 @@ const READY_DEADLINE: Duration = Duration::from_secs(30);
 /// Outbound liveness/TURN probe cadence once `ready` has arrived.
 const TURN_REFRESH_INTERVAL: Duration = Duration::from_secs(240);
 
-/// Terminal Signal `error` codes: ending the connection is the only sane
-/// reaction. `permission_denied` is deliberately absent (operation error).
 /// Terminal Signal `error` codes, exactly as `docs/rust-remote-protocol.md`
-/// §1.5 documents them: these three end the socket (the gateway then
-/// reconnects with pacing). `host_busy` and `rate_limited` are transient —
-/// they only change the delay, not whether the host comes back.
+/// §1.5 documents them: `session_revoked`, `authentication_required` and
+/// `permission_denied` end the socket (the gateway then reconnects with
+/// pacing). The only non-terminal `permission_denied` case is a home move
+/// (§1.6), which the gateway-level move policy handles before it reaches this
+/// handler. `host_busy` and `rate_limited` are transient — they only change
+/// the delay, not whether the host comes back.
 fn signal_error_is_terminal(code: &str) -> bool {
     matches!(
         code,
