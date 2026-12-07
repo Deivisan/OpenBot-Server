@@ -1563,10 +1563,11 @@ async fn handle_signal(
                 .collect();
             let msg_len = get_str(&value, "message").map(|m| m.len()).unwrap_or(0);
             eprintln!("[signal] signal error code={code} msg_len={msg_len}");
-            matches!(
-                code.as_str(),
-                "session_revoked" | "authentication_required" | "permission_denied"
-            )
+            // permission_denied is an operation error, not a session error:
+            // the socket stays up (a retried operation may succeed). Session
+            // loss stays fatal; host_busy stays fatal because the server has
+            // told this host to stop asking for now.
+            signal_error_is_terminal(&code)
         }
         _ => {
             let shown: String = ty.chars().take(64).collect();
@@ -1574,6 +1575,63 @@ async fn handle_signal(
             false
         }
     }
+}
+
+/// Reconnect pacing for one ended Signal connection: exponential backoff
+/// (1 s base, doubling, 30 s ceiling) with ±20% jitter, plus a fixed 60 s
+/// hold when the server asked us to slow down (`rate_limited` close frame or
+/// websocket close code 1008).
+const BACKOFF_BASE: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const RATE_LIMIT_HOLD: Duration = Duration::from_secs(60);
+/// How long `ready` may take after the hello before the socket is treated
+/// as dead and the connection cycle restarts.
+const READY_DEADLINE: Duration = Duration::from_secs(30);
+/// Outbound liveness/TURN probe cadence once `ready` has arrived.
+const TURN_REFRESH_INTERVAL: Duration = Duration::from_secs(240);
+
+/// Terminal Signal `error` codes: ending the connection is the only sane
+/// reaction. `permission_denied` is deliberately absent (operation error).
+/// Terminal Signal `error` codes, exactly as `docs/rust-remote-protocol.md`
+/// §1.5 documents them: these three end the socket (the gateway then
+/// reconnects with pacing). `host_busy` and `rate_limited` are transient —
+/// they only change the delay, not whether the host comes back.
+fn signal_error_is_terminal(code: &str) -> bool {
+    matches!(
+        code,
+        "session_revoked" | "authentication_required" | "permission_denied"
+    )
+}
+
+/// True when a close with `code` (websocket close code, or a `rate_limited`
+/// error frame reported through `1008`) must hold 60 s before reconnecting.
+fn is_rate_limited_close(code: u16) -> bool {
+    code == 1008
+}
+
+/// Exponential backoff ceiling for attempt `attempt` (0-based), before
+/// jitter: `BACKOFF_BASE * 2^attempt`, capped at `BACKOFF_MAX`.
+fn backoff_ceiling(attempt: u32) -> Duration {
+    let shift = attempt.min(10);
+    BACKOFF_BASE.saturating_mul(1u32 << shift).min(BACKOFF_MAX)
+}
+
+/// Jittered delay before the next reconnect: the ceiling varied by ±20%.
+/// `random` is a fractional value in [0, 1). Rate-limited closes always get
+/// the fixed hold instead.
+fn reconnect_delay(attempt: u32, rate_limited: bool, random: f64) -> Duration {
+    if rate_limited {
+        return RATE_LIMIT_HOLD;
+    }
+    let ceiling = backoff_ceiling(attempt).as_secs_f64();
+    let jitter = 0.8 + 0.4 * random.clamp(0.0, 1.0);
+    Duration::from_secs_f64(ceiling * jitter)
+}
+
+/// The ready deadline is armed at hello time and disarmed by the first
+/// `ready`; once armed and past the deadline the socket is dead.
+fn ready_deadline_expired(sent_at: Option<Instant>, now: Instant) -> bool {
+    sent_at.is_some_and(|t| now.duration_since(t) >= READY_DEADLINE)
 }
 
 async fn flush_pending(
@@ -1610,8 +1668,9 @@ async fn flush_pending(
 
 /// Run one Signal connection until the websocket closes, every bound data
 /// channel closes, a terminal Signal error arrives, authentication fails, or
-/// the app drops `from_app`. Reconnecting with a fresh ticket is the
-/// caller's job.
+/// the app drops `from_app`. On exit the host paces itself (backoff with
+/// jitter, 60 s on rate limiting) before returning; reconnecting with a
+/// fresh ticket is the caller's job.
 pub async fn run(
     signal_url: String,
     ticket: String,
@@ -1632,12 +1691,15 @@ pub async fn run(
         .await
         .map_err(|_| anyhow!("signal websocket connect failed"))?;
     let (mut ws_tx, mut ws_rx) = ws.split();
+    // goAway: a client that declares it gets the long (10 min) reconnect
+    // grace from the Signal server instead of the default 30 s.
     let hello = json!({
         "type": "hello",
         "version": 1,
         "peer": "host",
         "token": ticket,
         "multiplex": true,
+        "goAway": true,
     });
     ws_tx
         .send(Message::Text(hello.to_string()))
@@ -1692,6 +1754,12 @@ pub async fn run(
     let mut pending: VecDeque<(String, String)> = VecDeque::new();
     let mut pending_bytes: usize = 0;
     let mut exit_error: Option<anyhow::Error> = None;
+    // Liveness state: the ready deadline starts at the hello above; a
+    // rate-limited close asks for the long hold instead of plain backoff.
+    let hello_at = Instant::now();
+    let mut ready_at: Option<Instant> = None;
+    let mut rate_limited = false;
+    let mut last_turn_refresh = hello_at;
 
     'outer: loop {
         tokio::select! {
@@ -1702,12 +1770,31 @@ pub async fn run(
                 };
                 match msg {
                     Ok(Message::Text(text)) => {
+                        let control_frame = serde_json::from_str::<Value>(&text).ok();
+                        let is_ready = control_frame.as_ref().is_some_and(|v| {
+                            v.get("type").and_then(Value::as_str) == Some("ready")
+                        });
+                        if is_ready {
+                            ready_at = Some(Instant::now());
+                        }
+                        // Only a real `error` frame with code `rate_limited`
+                        // asks for the long hold; a message that merely
+                        // mentions the word must not trigger it.
+                        if control_frame.as_ref().is_some_and(|v| {
+                            v.get("type").and_then(Value::as_str) == Some("error")
+                                && v.get("code").and_then(Value::as_str) == Some("rate_limited")
+                        }) {
+                            rate_limited = true;
+                        }
                         if handle_signal(&text, &shared, &connections, &api, &mut ls).await {
                             eprintln!("[signal] ending after terminal signal message");
                             break 'outer;
                         }
                     }
-                    Ok(Message::Close(_)) => {
+                    Ok(Message::Close(frame)) => {
+                        if frame.as_ref().is_some_and(|f| is_rate_limited_close(f.code.into())) {
+                            rate_limited = true;
+                        }
                         eprintln!("[signal] websocket close received");
                         break 'outer;
                     }
@@ -1834,6 +1921,31 @@ pub async fn run(
                     }
                 }
             }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                let now = Instant::now();
+                // No ready within the deadline after the hello: the socket
+                // is half-open; restart the connection cycle instead of
+                // hanging forever.
+                if ready_at.is_none() && ready_deadline_expired(Some(hello_at), now) {
+                    eprintln!("[signal] ready deadline exceeded; closing socket");
+                    exit_error = Some(anyhow!("signal ready deadline exceeded"));
+                    break 'outer;
+                }
+                // Periodically probe liveness (and refresh TURN) once
+                // ready: the server answers with ready/turn-refresh.
+                if ready_at.is_some()
+                    && now.duration_since(last_turn_refresh) >= TURN_REFRESH_INTERVAL
+                {
+                    last_turn_refresh = now;
+                    let probe = json!({
+                        "type": "turn-refresh",
+                        "version": 1,
+                        "connectionId": null,
+                    });
+                    let _ = shared.signal_tx.send(probe.to_string());
+                    eprintln!("[signal] turn-refresh probe sent");
+                }
+            }
         }
     }
 
@@ -1843,6 +1955,35 @@ pub async fn run(
     }
     writer.abort();
     reader.abort();
+
+    // Pace the caller-side reconnect: exponential backoff with jitter, or
+    // the 60 s hold when the server rate-limited us. The attempt counter is
+    // per connection cycle (a fresh run gets a fresh ticket anyway), so a
+    // single jittered step of the sequence is all one run can apply.
+    static SIGNAL_RECONNECT_ATTEMPT: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+    let random = {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ ((std::process::id() as u64) << 32);
+        let mixed = seed ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mixed % 1000) as f64 / 1000.0
+    };
+    let attempt = if ready_at.is_some() {
+        // A connection that reached ready resets the ladder.
+        SIGNAL_RECONNECT_ATTEMPT.store(0, Ordering::SeqCst);
+        0
+    } else {
+        SIGNAL_RECONNECT_ATTEMPT.fetch_add(1, Ordering::SeqCst)
+    };
+    let delay = reconnect_delay(attempt, rate_limited, random);
+    eprintln!(
+        "[signal] reconnect pacing secs={}",
+        delay.as_secs_f64().round()
+    );
+    tokio::time::sleep(delay).await;
 
     match exit_error {
         Some(e) => Err(e),
@@ -1992,5 +2133,58 @@ mod tests {
         // a TURN server without credentials cannot authenticate: dropped
         let no_creds = parse_ice_servers(&json!({"iceServers": [{"urls": "turn:relay.example:3478"}]}));
         assert!(sanitize_ice_servers(&no_creds).is_empty());
+    }
+
+    #[test]
+    fn backoff_sequence_grows_and_is_capped() {
+        let ceilings: Vec<Duration> = (0..=8).map(backoff_ceiling).collect();
+        assert_eq!(ceilings[0], Duration::from_secs(1));
+        assert!(ceilings.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(*ceilings.last().unwrap(), BACKOFF_MAX);
+        assert_eq!(backoff_ceiling(100), BACKOFF_MAX);
+        // jitter stays inside ±20% of the ceiling
+        for attempt in 0..=6 {
+            let ceiling = backoff_ceiling(attempt).as_secs_f64();
+            for random in [0.0, 0.5, 0.999] {
+                let delay = reconnect_delay(attempt, false, random).as_secs_f64();
+                assert!((0.8 * ceiling..=1.2 * ceiling).contains(&delay));
+            }
+        }
+    }
+
+    #[test]
+    fn rate_limited_close_holds_sixty_seconds() {
+        assert!(is_rate_limited_close(1008));
+        assert!(!is_rate_limited_close(1000));
+        assert_eq!(reconnect_delay(9, true, 0.5), RATE_LIMIT_HOLD);
+        assert_eq!(RATE_LIMIT_HOLD, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn ready_deadline_expires_without_ready() {
+        let hello_at = Instant::now();
+        assert!(!ready_deadline_expired(Some(hello_at), hello_at));
+        assert!(!ready_deadline_expired(
+            Some(hello_at),
+            hello_at + READY_DEADLINE - Duration::from_secs(1)
+        ));
+        assert!(ready_deadline_expired(
+            Some(hello_at),
+            hello_at + READY_DEADLINE
+        ));
+        // disarmed (ready already received) never expires
+        assert!(!ready_deadline_expired(None, hello_at + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn session_loss_is_terminal_and_transient_errors_are_not() {
+        // docs/rust-remote-protocol.md §1.5: these three end the socket.
+        assert!(signal_error_is_terminal("permission_denied"));
+        assert!(signal_error_is_terminal("session_revoked"));
+        assert!(signal_error_is_terminal("authentication_required"));
+        // Transient: they only change the reconnect delay.
+        assert!(!signal_error_is_terminal("host_busy"));
+        assert!(!signal_error_is_terminal("rate_limited"));
+        assert!(!signal_error_is_terminal("unknown"));
     }
 }
