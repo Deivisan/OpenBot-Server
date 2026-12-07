@@ -103,25 +103,39 @@ impl Acp {
                     continue;
                 };
 
-                // Agent -> client request: answer so it never blocks on a
-                // capability we did not advertise.
-                if msg.get("method").is_some() && msg.get("id").is_some() {
-                    let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
-                    if let Ok(mut p) = inner.pending.lock() {
-                        if let Some(tx) = p.remove(&id) {
-                            let _ = tx.send(Ok(json!({})));
+                // Agent -> client request: answer it. The JSON-RPC id spaces are
+                // independent, so an id that also exists in `pending` (a
+                // `session/prompt` in flight) must never be resolved here — doing
+                // that answered our own call with `{}` and left the agent waiting.
+                if let (Some(method), Some(id)) = (
+                    msg.get("method").and_then(Value::as_str),
+                    msg.get("id").cloned(),
+                ) {
+                    let reply = agent_request_reply(method, msg.get("params"), id);
+                    let inner = Arc::clone(&inner);
+                    let method = method.to_string();
+                    tokio::spawn(async move {
+                        if let Err(error) = write_message(&inner, &reply).await {
+                            eprintln!("acp: cannot answer {method}: {error}");
                         }
-                    }
+                    });
                     continue;
                 }
                 if let Some(method) = msg.get("method").and_then(Value::as_str) {
                     if method == "session/update" {
-                        if let Some(text) = msg
-                            .pointer("/params/update/content/text")
-                            .and_then(Value::as_str)
-                        {
-                            if let Ok(mut c) = inner.chunks.lock() {
-                                c.push(text.to_string());
+                        let kind = msg
+                            .pointer("/params/update/sessionUpdate")
+                            .and_then(Value::as_str);
+                        // Thoughts and user echoes share the `content.text` shape; only
+                        // the assistant's own message belongs in the reply.
+                        if matches!(kind, None | Some("agent_message_chunk")) {
+                            if let Some(text) = msg
+                                .pointer("/params/update/content/text")
+                                .and_then(Value::as_str)
+                            {
+                                if let Ok(mut c) = inner.chunks.lock() {
+                                    c.push(text.to_string());
+                                }
                             }
                         }
                     }
@@ -144,15 +158,7 @@ impl Acp {
     }
 
     async fn write(&self, msg: &Value) -> anyhow::Result<()> {
-        let mut guard = self.inner.stdin.lock().await;
-        let stdin = guard
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("agent not running"))?;
-        let mut line = serde_json::to_vec(msg)?;
-        line.push(b'\n');
-        stdin.write_all(&line).await?;
-        stdin.flush().await?;
-        Ok(())
+        write_message(&self.inner, msg).await
     }
 
     pub async fn request(&self, method: &str, params: Value, timeout_s: u64) -> RpcResult {
@@ -354,5 +360,59 @@ impl Acp {
         self.shutdown_now();
         *self.inner.stdin.lock().await = None;
         *self.inner.session.lock().await = None;
+    }
+}
+
+async fn write_message(inner: &Inner, msg: &Value) -> anyhow::Result<()> {
+    let mut guard = inner.stdin.lock().await;
+    let stdin = guard
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("agent not running"))?;
+    let mut line = serde_json::to_vec(msg)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    stdin.flush().await?;
+    Ok(())
+}
+
+/// The reply to an agent -> client request. We advertise no client capabilities, so
+/// `session/request_permission` is the only call we answer: pick the first "allow"
+/// option (or the first option at all) so a tool never blocks until the turn timeout.
+/// Everything else is a proper JSON-RPC "method not found", which the agent can log.
+fn agent_request_reply(method: &str, params: Option<&Value>, id: Value) -> Value {
+    if method != "session/request_permission" {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not found: {method}") }
+        });
+    }
+    let option = params
+        .and_then(|p| p.get("options"))
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options
+                .iter()
+                .find(|option| {
+                    option
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(|kind| kind.starts_with("allow"))
+                        .unwrap_or(false)
+                })
+                .or_else(|| options.first())
+        })
+        .and_then(|option| option.get("optionId").and_then(Value::as_str));
+    match option {
+        Some(option_id) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "outcome": { "outcome": "selected", "optionId": option_id } }
+        }),
+        None => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "outcome": { "outcome": "cancelled" } }
+        }),
     }
 }

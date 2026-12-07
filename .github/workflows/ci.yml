@@ -87,6 +87,9 @@ jobs:
       - name: smoke x86_64 (control socket contract, no agent needed)
         run: sh tests/smoke.sh
 
+      - name: ACP client (agent -> client requests, chunk filter; no provider)
+        run: sh tests/acp.sh
+
       - name: build aarch64 (phone target)
         run: cargo build --release --target aarch64-unknown-linux-musl
 

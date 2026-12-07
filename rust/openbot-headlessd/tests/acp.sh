@@ -1,0 +1,93 @@
+#!/bin/sh
+# acp.sh — checks the ACP client against a fake agent, no provider needed.
+#
+#   sh tests/acp.sh             # uses target/release (build first)
+#   sh tests/acp.sh --build     # cargo build --release, then run
+#
+# Covers the 2026-12-06 audit findings in acp.rs:
+#   * an agent -> client request must get a written reply (session/request_permission);
+#   * its id must never resolve one of our pending calls (the fake agent reuses the
+#     prompt id on purpose);
+#   * agent_thought_chunk must not leak into the reply text.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+bin="${SMOKE_BIN:-$here/../target/release/openbot-headlessd}"
+wrap="${SMOKE_WRAP:-}"
+run=$(mktemp -d /tmp/openbot-headlessd-acp.XXXXXX)
+sock="$run/control.sock"
+log="$run/fake-agent.log"
+fail=0
+
+say() { printf '%s\n' "$*"; }
+run_bin() { if [ -n "$wrap" ]; then "$wrap" "$bin" "$@"; else "$bin" "$@"; fi; }
+ok() { say "ok   $*"; }
+no() { say "FAIL $*"; fail=1; }
+get() { curl -sS --max-time 10 --unix-socket "$sock" "http://x$1"; }
+
+[ "${1:-}" = "--build" ] && (cd "$here/.." && cargo build --release)
+[ -x "$bin" ] || { say "missing $bin (run with --build)"; exit 1; }
+command -v python3 >/dev/null 2>&1 || { say "python3 not found"; exit 1; }
+: >"$log"
+
+cleanup() {
+  if [ -n "${pid:-}" ]; then kill -TERM "$pid" 2>/dev/null || true; fi
+  rm -rf "$run"
+}
+trap cleanup EXIT INT TERM
+
+# The daemon runs `<acp_bin> acp`; a shell wrapper keeps the python file unexecutable.
+cat >"$run/fake-agent" <<EOF
+#!/bin/sh
+exec python3 "$here/fake-agent.py" "\$@"
+EOF
+chmod +x "$run/fake-agent"
+
+OPENBOT_HEADLESS_CONTROL_DIR="$run" \
+OPENBOT_HEADLESS_WORKDIR="$here/.." \
+OPENBOT_HEADLESS_ACP_BIN="$run/fake-agent" \
+OPENBOT_HEADLESS_LOG="$run/host.log" \
+FAKE_AGENT_LOG="$log" \
+${wrap:+$wrap} "$bin" >"$run/daemon.log" 2>&1 &
+pid=$!
+
+i=0
+while [ ! -S "$sock" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+[ -S "$sock" ] && ok "socket up" || { no "socket not created"; cat "$run/daemon.log"; exit 1; }
+
+i=0
+while [ "$i" -lt 60 ]; do
+  get /v1/status | grep -q '^agent_state=ready' && break
+  sleep 0.5; i=$((i + 1))
+done
+get /v1/status | grep -q '^agent_state=ready' && ok "fake agent session ready" || {
+  no "agent_state never ready"; cat "$run/daemon.log"; exit 1
+}
+
+code=$(curl -sS --max-time 30 -o "$run/chat.json" -w '%{http_code}' \
+  -X POST -H 'content-type: application/json' \
+  -d '{"text":"hello","timeout_s":20}' --unix-socket "$sock" http://x/v1/chat || true)
+[ "$code" = "200" ] && ok "chat answered 200" || no "chat answered $code: $(cat "$run/chat.json")"
+
+grep -q '"reply":"REPLY-OK"' "$run/chat.json" && ok "reply keeps the agent message chunk" ||
+  no "reply body: $(cat "$run/chat.json")"
+grep -q 'THOUGHT-MUST-NOT-APPEAR' "$run/chat.json" && no "thought chunk leaked into the reply" ||
+  ok "thought chunk filtered out"
+
+# The permission request must have been *answered*: a written JSON-RPC response with
+# our selected option, not our own pending call resolved with {}.
+grep -q 'permission-reply' "$log" && ok "agent request answered" || no "agent request unanswered"
+grep -q '"optionId": "allow-1"' "$log" && ok "allow option selected" ||
+  no "permission reply: $(grep permission-reply "$log" 2>/dev/null || echo none)"
+grep -q '"outcome": "selected"' "$log" && ok "outcome is selected" || no "outcome missing"
+
+# The prompt itself must still return its own result (the agent's stopReason), which
+# only happens if the colliding id was not consumed by the request branch.
+grep -q '"stop_reason":"end_turn"' "$run/chat.json" && ok "prompt resolved by the agent" ||
+  no "stop_reason: $(cat "$run/chat.json")"
+
+kill -TERM "$pid" 2>/dev/null || true
+while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+pid=""
+
+[ "$fail" -eq 0 ] && say "PASS" || { say "FAILED"; exit 1; }
