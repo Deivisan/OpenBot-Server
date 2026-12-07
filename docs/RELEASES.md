@@ -22,6 +22,15 @@ colada não conta.
 
 ## 2. Gates de PC (obrigatórios, sem LLM, sem rede)
 
+Um comando roda tudo:
+
+```sh
+scripts/verify-headless.sh --fork /caminho/do/worktree-0850
+```
+
+Ele executa a tabela abaixo (shell, painel, controller, Rust e, com `--fork`, os gates
+do host Bun). `--with-agent` é opt-in e usa provider real — não faz parte do gate.
+
 | Gate | Comando | Cobre |
 |---|---|---|
 | Bash | `bash -n bun/openbot-headless module/bin/*` | sintaxe do controller/ctl |

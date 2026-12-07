@@ -1,0 +1,118 @@
+#!/bin/bash
+# verify-headless — everything that can be proven on this machine, in one command.
+#
+#   scripts/verify-headless.sh                 # all deterministic gates
+#   scripts/verify-headless.sh --with-agent    # also e2e with a real provider (opt-in)
+#   scripts/verify-headless.sh --fork DIR      # also the Bun host gates (worktree of the fork)
+#
+# What runs here is provider-free and network-free. Anything that needs the phone
+# (chroot, KSU, battery, LMK, network switch) is in docs/test-gates/01-device-inventory.md.
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+RUST="$ROOT/rust/openbot-headlessd"
+WITH_AGENT=0
+FORK=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --with-agent) WITH_AGENT=1 ;;
+    --fork) shift; FORK=${1:-} ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "verify-headless: argumento inválido: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+fail=0
+step() { printf '\n== %s\n' "$*"; }
+ok() { printf 'PASS %s\n' "$*"; }
+no() { printf 'FAIL %s\n' "$*"; fail=1; }
+
+step "shell syntax"
+for f in "$ROOT/bun/openbot-headless" "$ROOT"/module/bin/* "$ROOT"/module/*.sh "$ROOT"/scripts/*; do
+  [ -f "$f" ] || continue
+  case "$f" in
+    *openbot-headless|*.sh) ;;
+    *) continue ;;
+  esac
+  case "$f" in
+    */openbot-headless) bash -n "$f" || { no "bash -n $f"; continue; } ;;
+    *) sh -n "$f" || { no "sh -n $f"; continue; } ;;
+  esac
+done
+[ "$fail" = 0 ] && ok "scripts parseiam"
+
+step "painel (sintaxe do JS inline)"
+panel_out=$(mktemp)
+python3 - "$ROOT/module/webroot/index.html" "$panel_out" <<'PY'
+import re, sys
+html = open(sys.argv[1], encoding="utf-8").read()
+blocks = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+open(sys.argv[2], "w", encoding="utf-8").write("\n;\n".join(blocks))
+PY
+if command -v bun >/dev/null 2>&1; then
+  if bun build --no-bundle "$panel_out" --outfile=/dev/null >/dev/null 2>&1; then
+    ok "painel transpila"
+  else
+    no "painel não transpila"
+  fi
+else
+  echo "skip bun não encontrado"
+fi
+rm -f "$panel_out"
+
+step "controller (status --json)"
+json=$(bash "$ROOT/bun/openbot-headless" status --json 2>/dev/null)
+if printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "running" in d and "stale" in d' 2>/dev/null; then
+  ok "status --json é JSON válido com os campos novos"
+else
+  no "status --json: $json"
+fi
+
+step "rust build"
+if (cd "$RUST" && cargo build --release >/dev/null 2>&1); then ok "cargo build --release"; else no "cargo build --release"; fi
+
+[ -x "$RUST/target/release/openbot-headlessd" ] || { echo "sem binário; e2e e smoke não rodam" >&2; exit 1; }
+
+step "rust contrato (smoke.sh)"
+smoke_log=$(mktemp)
+if ( cd "$RUST" && sh tests/smoke.sh >"$smoke_log" 2>&1 ); then
+  ok "smoke.sh ($(grep -c '^ok' "$smoke_log") checks)"
+else
+  no "smoke.sh"; tail -n 15 "$smoke_log"
+fi
+rm -f "$smoke_log"
+
+step "rust ACP (acp.sh, agente falso)"
+( cd "$RUST" && sh tests/acp.sh >/dev/null 2>&1 ) && ok "acp.sh" || no "acp.sh"
+
+if [ "$WITH_AGENT" = 1 ]; then
+  step "rust e2e com provider real (opt-in)"
+  e2e_log=$(mktemp)
+  if ( cd "$RUST" && sh tests/e2e-agent.sh >"$e2e_log" 2>&1 ); then
+    ok "e2e-agent.sh"; tail -n 3 "$e2e_log"
+  else
+    no "e2e-agent.sh"; tail -n 15 "$e2e_log"
+  fi
+  rm -f "$e2e_log"
+fi
+
+if [ -n "$FORK" ]; then
+  step "Bun host gates ($FORK)"
+  for gate in quality-gates webrtc-bridge-check headless-remote-host-check; do
+    if ( cd "$FORK" && bun "packages/server-headless/scripts/$gate.ts" >/dev/null 2>&1 ); then
+      ok "$gate"
+    else
+      no "$gate"
+    fi
+  done
+fi
+
+printf '\n'
+if [ "$fail" = 0 ]; then
+  echo "VERIFY PASS"
+else
+  echo "VERIFY FAILED"
+  exit 1
+fi
