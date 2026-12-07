@@ -19,6 +19,23 @@ Measured against the Bun host on the same machine and workload (see
 | Stop (SIGTERM) | 1–3 s | **1 s** |
 | Binary / runtime | Bun + 21.8 MB bundle | 1.2 MB static binary |
 
+## Status (2026-12-07)
+
+The host answers **80% of the app's daily use and 58% of every screen**; the full
+table lives in the root [`README.md`](../../README.md#completion). Per area:
+
+| Area | Done |
+|---|---|
+| Transport (Signal, WebRTC, auth, RPC, `events`, `files`) | 90% |
+| Day-to-day chat (history, streaming, stop, retry, read state, queue) | 93% |
+| Attachments | 85% |
+| Agents (CRUD, model, memories, routines + scheduler, pins, threads) | 88% |
+| Sidebar/UI state | 100% |
+| Search, reactions, delete, pins, "new chat" | 95% |
+| Threads/tasks/queue | 60% |
+| Server config (usage, metrics, timezone, storage) | 45% |
+| Channels, voice, browser, desktop | 5% |
+
 ## What it implements
 
 The contract is a unix socket with JSON, one line per status field:

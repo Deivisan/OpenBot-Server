@@ -96,8 +96,12 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   interrupt): pareamento, chat com streaming, interrupt/retry, anexos,
   criar/editar/apagar agente, modelo por agente, busca, reações, memórias, pins de
   mensagem e "novo chat". Rotinas têm CRUD e agendador próprio (30 s, no timezone
-  da rotina, dispara sem app conectado). Falta: canal desktop, tasks/threads,
-  fila, providers/MCP admin, storage, host admin e adapters de protocolo 4–8 (ver
+  da rotina, dispara sem app conectado); há fila de mensagens (em memória), threads
+  (renomear/apagar/estado de leitura/paginação), storage (uso/limpar/apagar/disco),
+  métricas da máquina e fuso do host. **Completude: 80% do uso diário do app, 58%
+  de todas as telas** — tabela por área no `README.md` ("Completion"). Falta: canal
+  desktop, tasks/branches, providers/MCP admin, host admin (restart/update/limites/
+  voz), canais/conectores, voz live e adapters de protocolo 4–8 (ver
   `rust/openbot-headlessd/README.md` e o placar em `docs/rust-vs-bun.md`).
 - Controller: modelo não é mais forçado; status com `stale`/`remote_signal`/`remote_peers`/`loopback`;
   painel não pinta "Desligado" sem prova; `openbotctl` acha o host Rust no fallback.

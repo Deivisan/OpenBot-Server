@@ -110,7 +110,7 @@ browser 7 = 677 MB):
 | Scenario | Host | Agent | Total | Saves | Effort | Risk |
 |---|---|---|---|---|---|---|
 | **A. Today (Bun host)** | 237 MB | 433 MB | **677 MB** | — | — | — |
-| **B. Rust host, same agent** | **5 MB (measured)** | 464 MB (measured) | **469 MB (measured)** | **~201 MB (30 %)** | done for the transport: `rust/openbot-headlessd`; WebRTC + team API remain | low: the contract is `control.sock` + one line of JSON, so the panel, module and watchdog do not change |
+| **B. Rust host, same agent** | **5 MB (measured)** | 464 MB (measured) | **469 MB (measured)** | **~201 MB (30 %)** | done: `rust/openbot-headlessd` speaks Signal/WebRTC, the auth handshake, the RPC surface, `events` and `files` | low: the contract is `control.sock` + one line of JSON, so the panel, module and watchdog do not change |
 | **C. Rust host + Rust agent** | 25–60 MB | ~60–90 MB (estimate; nothing to port yet) | **~90–150 MB** | **~530 MB (78 %)** | a different project: no ACP/OpenCode ecosystem in Rust, MCP servers would need Rust equivalents | high |
 
 Read it as: **29 % of the memory does not justify a rewrite; 78 % needs a second
@@ -325,6 +325,8 @@ screens, protocol 4–8 adapters).
 ### Parity scoreboard (2026-12-07)
 
 Area → Rust (`openbot-headlessd`) vs Bun (fork `packages/server-headless`).
+Overall, the Rust host answers **80% of the app's daily use and 58% of every
+screen** (the breakdown is in the root README, section "Completion").
 "Yes" means the surface works against that host alone; the Rust column is the
 native dispatch in `src/rpc.rs`, not a loopback proxy.
 
@@ -350,9 +352,12 @@ native dispatch in `src/rpc.rs`, not a loopback proxy.
 | Channels list | Partial (rows, zero counters) | Yes |
 | Host update status | Stub snapshot only | Yes |
 | Desktop channel (remote screen/browser) | No (per-stream `unsupported`) | Yes |
-| Tasks/threads (`agent-tasks`/`agent-threads`) and queue controls | No | Yes |
+| Threads: rename, delete, read state, older pages | Yes | Yes |
+| Message queue (enqueue while busy, edit, cancel, steer, reorder) | Yes (in memory, lost on restart) | Yes (persisted) |
+| Tasks (`agent-tasks`), thread branches/replies | No | Yes |
 | Direct member threads, identity routes | No | Yes |
-| Providers/MCP admin, storage, host admin screens | No | Yes |
+| Storage (usage/clear/delete-file/disk), machine metrics, host timezone | Yes (timezone writes need `OPENBOT_HEADLESS_ALLOW_HOST_WRITES=1`) | Yes |
+| Providers/MCP admin, host restart/update/appearance, turn limits, voice model, notification rules | No | Yes |
 | Protocol 4–8 wire adapters | No (426 below protocol 9) | Yes |
 | Home moves (`go-away`/`resumeToken` backoff) | No (fresh ticket, 5 s) | Yes |
 

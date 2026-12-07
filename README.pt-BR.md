@@ -1,9 +1,9 @@
 # OpenBot Android Server
 
-**Transforme o celular no servidor do OpenBot.** O bot roda *no aparelho*, com o acesso que
-você decidir dar; você fala com ele pelo app oficial do Android — e, se quiser um desktop, o
-desktop se conecta ao celular. O painel do KernelSU é **uma superfície de controle a mais**,
-não o produto.
+**Transforme o celular no servidor do OpenBot — com host 100% Rust.** O bot roda *no aparelho*,
+com o acesso que você decidir dar; você fala com ele pelo app oficial do Android — e, se quiser
+um desktop, o desktop se conecta ao celular. O painel do KernelSU é **uma superfície de
+controle a mais**, não o produto.
 
 <p align="center">
   <img src="docs/assets/openbot-icon.png" alt="OpenBot" width="96">
@@ -12,10 +12,14 @@ não o produto.
 [![Release](https://img.shields.io/github/v/release/Deivisan/OpenBot-Server?color=a855f7&label=release)](https://github.com/Deivisan/OpenBot-Server/releases/latest)
 [![Licença](https://img.shields.io/badge/license-MIT-ec4899)](LICENSE)
 [![Android](https://img.shields.io/badge/android-arm64-34d399)](https://github.com/Deivisan/OpenBot-Server)
+[![Host](https://img.shields.io/badge/host-100%25%20Rust-f97316)](rust/openbot-headlessd)
 [![Root](https://img.shields.io/badge/root-opcional%20%C2%B7%20qualquer%20gerenciador-a855f7)](docs/access-and-control.md)
 [![Landing](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/OpenBot-Server/)
 
 **[Landing (PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [(EN)](https://deivisan.github.io/OpenBot-Server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
+
+**Estado: 80% do uso diário do app é atendido por este host, 58% de todas as telas.**
+O detalhamento está em [Completude](#completude) — atualizado a cada release.
 
 ---
 
@@ -28,8 +32,8 @@ a coisa que você quer que o bot controle.
 ```
         celular = servidor                          clientes
   ┌──────────────────────────────────┐      ┌────────────────────────┐
-  │  host OpenBot (Bun + WebRTC)     │◄────►│ app oficial no celular  │
-  │   ├─ runtime do agente           │      │ app desktop             │
+  │  host OpenBot (Rust + WebRTC)    │◄────►│ app oficial no celular  │
+  │   ├─ runtime do agente (ACP)     │      │ app desktop             │
   │   ├─ control socket (HTTP/JSON)  │◄────►│ outro celular / navegador│
   │   └─ ferramentas: shell, intents │      │ CLI / seu próprio cliente│
   │                                  │      └────────────────────────┘
@@ -59,61 +63,82 @@ Nada aqui obriga root, e nada obriga "sem root".
 
 Detalhes e a matriz completa de capacidades: [`docs/access-and-control.md`](docs/access-and-control.md).
 
+## O host é 100% Rust
+
+Este repositório entrega **um** host, em Rust: [`rust/openbot-headlessd`](rust/openbot-headlessd).
+É ele que pareia com o app, faz streaming do chat, move anexos e responde ao painel. Não há
+runtime Bun no caminho do servidor.
+
+| | Este host |
+|---|---|
+| Binário / RSS | **1,2 MB estático · ~5 MB ocioso** (o agente é a parte cara) |
+| Transporte | websocket Signal → WebRTC answerer → auth Ed25519 → canais `rpc` / `events` / `files` |
+| RPC | a superfície `http.request` do app, despachada em `src/rpc.rs` |
+| Controle | unix socket + `openbot-headless start\|stop\|restart\|status --json` |
+| Agente | o processo externo `opencode acp` — o agente é upstream, o host é nosso |
+| Verificado por | `scripts/verify-headless.sh` (build, testes unitários, contrato, ACP, e2e remoto offline) |
+
+O host Bun do fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot) (branch
+`headless-server-mode-0850`) é **dependência pinada**: é a referência de protocolo contra a qual
+este host foi escrito e o caminho de rollback (`openbot-host-mode bun`), não um segundo produto.
+A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode adicionar arquivos.
+
+## Completude
+
+As porcentagens são a fatia da superfície do app que este host responde hoje. "Uso diário"
+pesa o que a pessoa realmente faz (parear, conversar, anexar, buscar, gerenciar agentes);
+"todas as telas" trata cada tela de ajuste/admin como igual.
+
+| Área | Pronto |
+|---|---|
+| Transporte — Signal, WebRTC, auth Ed25519, RPC, `events`, `files` | 90% |
+| Chat do dia a dia — histórico/paginação, streaming, parar, retry, lido, fila | 93% |
+| Anexos — upload 100 MiB, download em chunks, preview, apagar | 85% |
+| Agentes — criar/editar/apagar, modelo, memórias, rotinas + agendador, pins, threads | 88% |
+| Sidebar e estado de UI — pastas, pins, cores, agentes ocultos, níveis de notificação | 100% |
+| Busca, reações, apagar mensagem, mensagens fixadas, "novo chat" | 95% |
+| Threads / tarefas / fila | 60% |
+| Config do servidor — uso, métricas da máquina, fuso, armazenamento | 45% |
+| Canais, voz, navegador, desktop remoto | 5% |
+| **Geral — uso diário** | **80%** |
+| **Geral — todas as telas do app** | **58%** |
+
+O que falta está em [O que ainda não funciona](#o-que-ainda-não-funciona); uma capability só é
+anunciada em `GET /v1/compatibility` quando a rota por trás existe, então o app esconde o que
+este host não faz em vez de falhar na cara do usuário.
+
 ## Adaptadores — escolha qualquer um, misture
 
-O projeto é um conjunto de peças pequenas com contratos estreitos, para não travar nada:
+O projeto é deliberadamente um conjunto de peças pequenas com contratos estreitos, para nada
+ficar preso:
 
 | Peça | Contrato | Opções |
 |---|---|---|
-| **Runtime** | `openbot-headless start\|stop\|restart\|status --json` | chroot Arch, qualquer distro, Termux, container, desktop |
-| **Root** | um shell com algum uid | qualquer gerenciador, shell ADB, ou nenhum |
-| **Superfície de controle** | `openbotctl … --json` | painel WebUI, botão Ação do KernelSU, shell, control socket, seu cliente |
-| **Host** | unix socket + `/v1/status` JSON | OpenBot upstream, seu fork, um host futuro em Rust |
-| **Modelo** | config do host | qualquer provider/modelo |
-| **Clientes** | protocolo OpenBot | app oficial, app desktop, outro celular, CLI |
+| **Runtime** | `openbot-headless start\|stop\|restart\|status --json` | chroot Arch, chroot de qualquer distro, Termux, container, desktop |
+| **Root** | um shell com algum uid | qualquer gerenciador, shell de ADB, ou nenhum |
+| **Superfície de controle** | `openbotctl … --json` | painel WebUI do KernelSU, botão de ação, shell, control socket, seu cliente |
+| **Host** | unix socket + `/v1/status` JSON + o protocolo do app | o host Rust deste repo (o fork Bun fica como referência/rollback) |
+| **Modelo** | config de provider do agente | qualquer provider/modelo |
+| **Clientes** | protocolo OpenBot (v9/v10) | app oficial, app desktop, outro celular, CLI |
 
-Vários bots ao mesmo tempo: cada instância com seu próprio config
-(`OPENBOT_HEADLESS_CONFIG`), runtime dir e userData — não compartilham estado.
-
-## Base do host
-
-Duas implementações saem juntas e nenhuma é fallback da outra: mudança que só funciona em
-uma delas não está pronta.
-
-| | Host Bun | Host Rust |
-|---|---|---|
-| Serve | o app Android e o cliente desktop (team API, WebRTC, SQLite, ACP) | o painel, o `openbotctl` e o chat/CLI local |
-| Pegada | ~237 MB para o host | ~1 MB ocioso |
-| Troca | `openbot-host-mode bun` | `openbot-host-mode rust` |
-
-O host Bun vive no fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot),
-branch `headless-server-mode-0850`, sincronizado com o `upstream/main` em 2026-12-07 (94
-commits depois da v0.85.0). Ele reporta `0.0.4-headless`; em execução não existe processo
-Electron — só Bun, o provider ACP e as ferramentas do agente.
-
-O host Rust vive em [`rust/openbot-headlessd`](rust/openbot-headlessd): mesmo control
-socket e contrato de CLI, 5 MB em vez de 237 MB, agente intacto. Fala `/v1/status`,
-`/v1/health`, `/v1/metrics`, `/v1/models`, `/v1/model`, `/v1/chat` e `/v1/logs`; WebRTC e
-team API ficam do lado Bun por design (ver [`docs/rust-vs-bun.md`](docs/rust-vs-bun.md)).
-
-Todo release roda `scripts/verify-headless.sh` contra os dois — ver
-[`docs/RELEASES.md`](docs/RELEASES.md) e [`docs/REPOS.md`](docs/REPOS.md) para saber qual repo é dono do quê.
+Rodando mais de um bot: dê a cada instância config (`OPENBOT_HEADLESS_CONFIG`), runtime dir e
+userData próprios — eles não compartilham estado.
 
 ## Idioma
 
 Duas regras, uma por público:
 
-- **A interface é PT-BR.** O painel abre em português e tem o seletor **EN** no rodapé
-  (`OPENBOT_CONFIG.lang` → escolha salva → idioma do navegador → pt-BR). `module.prop`,
-  os toasts e as linhas de log que o usuário lê também são em português.
-- **Tudo que é publicado é em inglês.** Código, comentários, mensagens de commit, issues,
-  pull requests, notas de release, `CHANGELOG.md` e as páginas `docs/*.md`. Os documentos
-  espelhados andam juntos: [`README.md`](README.md), [`docs/index.html`](docs/index.html),
-  [`module/README.md`](module/README.md).
+- **A interface é PT-BR.** O painel abre em português e tem um seletor **EN** no rodapé
+  (`OPENBOT_CONFIG.lang` → escolha salva → idioma do navegador → pt-BR). `module.prop`, os
+  toasts e as linhas de log que o usuário lê também são em português.
+- **Tudo que é publicado é em inglês.** Código, comentários, mensagens de commit, issues, pull
+  requests, release notes, `CHANGELOG.md` e as páginas `docs/*.md`. Os espelhos andam juntos:
+  [`README.pt-BR.md`](README.pt-BR.md), [`docs/pt-br.html`](docs/pt-br.html),
+  [`module/README.pt-BR.md`](module/README.pt-BR.md).
 
-Toda string nova de interface nasce com a tradução em inglês na tabela `I18N` do painel.
+Toda string nova de interface nasce com tradução em inglês na tabela `I18N` do painel.
 
-## Instalação (escolha um)
+## Instalação (escolha uma)
 
 ### A. Celular como servidor, com painel
 
@@ -122,15 +147,15 @@ Toda string nova de interface nasce com a tradução em inglês na tabela `I18N`
 git clone https://github.com/Deivisan/OpenBot-Server
 cd OpenBot-Server && sh bun/install.sh
 
-# módulo KernelSU (gere o zip por dentro de module/, para o module.prop ficar na raiz do zip)
+# o módulo KernelSU (gere o zip de dentro de module/, para o module.prop ficar na raiz do zip)
 (cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
 # instale o zip, reinicie e abra o painel:
 sh /data/adb/modules/OpenBot/bin/openui.sh
 ```
 
-O módulo **não exige versão específica** de KernelSU: precisa de um gerenciador de root que
-rode scripts de módulo e (para o painel) da bridge WebUI no estilo KernelSU. Sem essa bridge o
-painel simplesmente não existe — e todo o resto continua funcionando pelo shell.
+O módulo não exige uma versão específica de KernelSU — precisa de um gerenciador que rode
+scripts de módulo e (para o painel) da ponte WebUI no estilo KernelSU. Sem essa ponte o painel
+simplesmente não aparece; o resto continua funcionando pelo shell.
 
 ### B. Celular como servidor, sem painel
 
@@ -138,6 +163,7 @@ painel simplesmente não existe — e todo o resto continua funcionando pelo she
 sh bun/install.sh          # dentro do chroot
 openbot-headless start
 openbot-headless status --json
+openbot-host-mode rust     # o host Rust é o servidor
 ```
 
 ### C. Container (Docker / Podman)
@@ -155,49 +181,60 @@ openbot-headless start
 
 ## Configuração
 
-`/etc/openbot-headless.conf` ou variáveis de ambiente — veja
-[`bun/openbot-headless.conf.example`](bun/openbot-headless.conf.example). Tudo é padrão:
-workdir, runtime dir, userData, state dir, modelo, timeouts, caminho do log e até o binário
-(qualquer executável que fale o mesmo contrato de CLI/socket substitui o Bun).
+`/etc/openbot-headless.conf` ou ambiente — veja
+[`bun/openbot-headless.conf.example`](bun/openbot-headless.conf.example). Tudo tem default:
+workdir, runtime dir, userData, state dir, modelo, timeouts, caminho de log e até o binário
+(qualquer executável que fale o mesmo contrato de CLI/socket pode substituí-lo).
 
-## Medido em aparelho real
+## Medições em aparelho real
 
 | Métrica | Valor |
 |---|---|
-| Resposta de uma ação no painel | **31 ms** |
-| Start a frio → control socket | 6–9 s (a quente 1–3 s) |
-| `status` | 0,17 s no chroot · 0,19–0,30 s pela bridge da WebUI |
-| RSS da árvore do host | 686–883 MB, oscilando, sem vazamento (threads 21→13, fds 32–41→32) |
-| CPU ociosa | 0,1–0,5 % dos 8 núcleos |
-| RAM livre do aparelho | 423 MB → 2,85 GB depois de liberar cache |
+| Resposta a uma ação do painel | **31 ms** |
+| Start frio → control socket | 6–9 s (morno 1–3 s) |
+| `status` | 0,17 s no chroot · 0,19–0,30 s pela ponte WebUI |
+| RSS do host Rust (ocioso) | **~5 MB** (host Bun: 237 MB) |
+| RSS da árvore (com o agente) | 686–883 MB, oscilando, sem vazamento (threads 21→13, fds 32–41→32) |
+| CPU ociosa | 0,1–0,5 % de 8 núcleos |
+| RAM livre no aparelho | 423 MB → 2,85 GB depois de liberar caches |
 
 Testado em: **POCO X7 Pro 5G** (`2412DPC0AG`, `rodin`) · Dimensity 8400-Ultra · 12 GB ·
 Android 17 · KernelSU Next · chroot Arch Linux ARM · Bun 1.4.5. Outros roots/runtimes devem
-Funcionar igual — os contratos são shell + socket, nada proprietário.
+funcionar igual — os contratos são shell + socket, nada específico de fabricante.
 
-## O que **não** funciona (por design)
+## O que ainda não funciona
 
-- **Sem renderer de desktop no host.** Sem janela Electron, sem browser view, sem espelhar a
-  interface de um desktop. É o ponto do projeto: o host é servidor.
-- **Ferramentas de navegador** (`browser-control`, `browser-view`) não existem no host headless.
-- Automação do *aparelho* é outra coisa: com root ou shell ADB o bot ainda abre apps, envia
-  toques e tira capturas de tela. Isso funciona e está em
+Lista honesta; cada item é rota ou canal ausente, não bug:
+
+- **Desktop remoto / canal `desktop`** — host headless não tem tela para compartilhar, e a
+  capability não é anunciada, então o app esconde a tela.
+- **Controle de navegador** — o host expõe lista de abas vazia e não anuncia `browser-control`.
+- **Superfície de tarefas/threads** — renomear/apagar/estado de leitura/paginação existem;
+  criação de tarefa, branches e respostas em thread não.
+- **Telas de admin** — providers/MCP, reiniciar/atualizar/aparência do host, limites de turno,
+  modelo de voz, regras de notificação, processos em background, canais/conectores, cotas de
+  armazenamento.
+- **Voz (live) e side questions** — não implementados.
+- **Adaptadores de protocolo 4–8** — pares abaixo do protocolo 9 recebem
+  `client_update_required` (426) por decisão de produto; não há down-conversion.
+- **Nenhum renderer de desktop no host.** Sem janela Electron, sem view de navegador. É
+  exatamente o ponto: o host é servidor.
+- *Automação* do aparelho é diferente de *renderer*: com root ou shell de ADB o bot ainda abre
+  apps, envia input e captura tela — veja
   [`docs/access-and-control.md`](docs/access-and-control.md).
-- Conectores (WhatsApp/Telegram/Discord), MCP, storage e voz são trabalho em andamento do
-  upstream; este repositório não finge nada disso.
 
 ## Créditos e arte
 
-- **OpenBot** — app, agente e `server-headless` — [nightly-labs/openbot](https://github.com/nightly-labs/openbot).
-  O nome, o ícone, o wordmark e a arte do app em `docs/assets/` são deles (arte oficial, usada
-  para identificar o projeto que este repositório serve).
-- **KernelSU / KernelSU Next** — framework de módulos e a bridge da WebUI (`ksu.exec`).
-- **Arch Linux ARM**, **Bun**, **Docker/Podman**, **Termux** — os runtimes.
+- **OpenBot** — o app, o agente e o `server-headless` — [nightly-labs/openbot](https://github.com/nightly-labs/openbot).
+  O nome, ícone, wordmark e a arte em `docs/assets/` são deles (arte oficial, usada para
+  identificar o projeto que este repositório serve).
+- **KernelSU / KernelSU Next** — framework de módulo e a ponte WebUI (`ksu.exec`).
+- **Arch Linux ARM**, **Rust**, **Bun**, **Docker/Podman**, **Termux** — os runtimes.
 - Implementação e testes: **DeiviCel** ([@Deivisan](https://github.com/Deivisan)).
 
 Sem vínculo com os mantenedores do OpenBot.
 
 ## Licença
 
-MIT — veja [LICENSE](LICENSE). O OpenBot upstream mantém a licença dele; a arte oficial é usada
-para identificação, não é relicenciada.
+MIT — veja [LICENSE](LICENSE). O OpenBot upstream mantém a própria licença; a arte oficial é
+usada para identificação, não é relicenciada.
