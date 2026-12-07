@@ -19,6 +19,9 @@ colada não conta.
    (`agent_version`), porque o host escolhe a build mais nova sozinho.
 4. **Sem tag sem gate.** Tag só depois de todos os gates PC verdes e do relatório do
    aparelho anexado ao release.
+5. **Nenhum release é de um host só.** `scripts/verify-headless.sh --fork <worktree>`
+   roda os gates dos dois; as versões de ambos sobem juntas, e a troca
+   (`openbot-host-mode rust|bun`) tem que funcionar no aparelho com o mesmo módulo.
 
 ## 2. Gates de PC (obrigatórios, sem LLM, sem rede)
 
@@ -65,7 +68,7 @@ só leitura.
 
 ## 4. Fluxo de um release
 
-1. `git status` limpo; branch `rust` (server) e `headless-server-mode-0850` (fork).
+1. `git status` limpo; branch `master` (server) e `headless-server-mode-0850` (fork).
 2. Rodar a tabela §2 inteira e colar a saída no PR/commit do release.
 3. Subir a versão nos pontos do §1, rodar `CHANGELOG` com **dados medidos** e a lista
    **"o que mudou para quem usa"**.

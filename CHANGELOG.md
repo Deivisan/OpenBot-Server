@@ -1,5 +1,14 @@
 # Changelog
 
+## Repository rename — OpenBot-Server (2026-12-07)
+
+- GitHub repository renamed from `openbot-android-server` to **`OpenBot-Server`**; the
+  old URL redirects.
+- One branch only: **`master`**. `main`, `rust` and `pr5` were removed — `main` was an
+  ancestor of the tree, so nothing was lost.
+- Both hosts stay first-class: `openbot-host-mode rust|bun`, and
+  `scripts/verify-headless.sh --fork` runs the gates of both in one command.
+
 ## Unreleased — controller: no forced model, honest status
 
 Both changes come from the 2026-12-06 audit (`docs/audit-2026-12-06.md`, verified in

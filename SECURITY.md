@@ -8,7 +8,7 @@ on your phone.
 
 ## Reporting a vulnerability
 
-Open a **private** security advisory: <https://github.com/Deivisan/openbot-android-server/security/advisories/new>
+Open a **private** security advisory: <https://github.com/Deivisan/OpenBot-Server/security/advisories/new>
 
 Please do not open a public issue for: command injection through the control socket, escape
 from the module's state dir, privilege escalation beyond the granted level, or secrets leaking

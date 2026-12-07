@@ -21,8 +21,8 @@ You do not need a phone to work on most of it.
 
 ```sh
 # shell side (any Linux)
-git clone https://github.com/Deivisan/openbot-android-server
-cd openbot-android-server
+git clone https://github.com/Deivisan/OpenBot-Server
+cd OpenBot-Server
 for f in $(git ls-files '*.sh' 'module/bin/*'); do
   case "$f" in *openbot-headless) bash -n "$f" ;; *) sh -n "$f" ;; esac
 done

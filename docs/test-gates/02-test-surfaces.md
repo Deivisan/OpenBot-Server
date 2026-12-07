@@ -22,7 +22,7 @@ um gate de status precisa separar "core comum", "extensões Rust" e "extensões 
 
 ## 1. Inventário (o que já existe e não usa LLM)
 
-### Repo A — `openbot-android-server`
+### Repo A — `OpenBot-Server`
 
 | Harness | Cobre | LLM |
 |---|---|---|

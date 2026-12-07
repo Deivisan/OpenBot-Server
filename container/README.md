@@ -3,8 +3,8 @@
 Mesmo host, sem Android. Duas formas suportadas (o `compose.yaml` é o mesmo arquivo):
 
 ```sh
-docker build -t openbot-android-server . && docker compose up -d
-podman build -t openbot-android-server . && podman-compose up -d   # ou: podman compose
+docker build -t openbot-server . && docker compose up -d
+podman build -t openbot-server . && podman-compose up -d   # ou: podman compose
 ```
 
 O build clona `OPENBOT_REPO` no ref `OPENBOT_REF` (padrão: o fork com
@@ -14,7 +14,7 @@ O build clona `OPENBOT_REPO` no ref `OPENBOT_REF` (padrão: o fork com
 docker build \
   --build-arg OPENBOT_REPO=https://github.com/seu-usuario/openbot \
   --build-arg OPENBOT_REF=sua-branch \
-  -t openbot-android-server .
+  -t openbot-server .
 ```
 
 Notas:

@@ -1,10 +1,10 @@
 blank_issues_enabled: true
 contact_links:
   - name: Question / how-to
-    url: https://github.com/Deivisan/openbot-android-server/discussions
+    url: https://github.com/Deivisan/OpenBot-Server/discussions
     about: Ask anything about installs, roots, devices or usage.
   - name: Security report
-    url: https://github.com/Deivisan/openbot-android-server/security/advisories/new
+    url: https://github.com/Deivisan/OpenBot-Server/security/advisories/new
     about: Please report vulnerabilities privately.
   - name: Upstream OpenBot
     url: https://github.com/nightly-labs/openbot/issues

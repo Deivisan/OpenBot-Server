@@ -9,13 +9,13 @@ não o produto.
   <img src="docs/assets/openbot-icon.png" alt="OpenBot" width="96">
 </p>
 
-[![Release](https://img.shields.io/github/v/release/Deivisan/openbot-android-server?color=a855f7&label=release)](https://github.com/Deivisan/openbot-android-server/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Deivisan/OpenBot-Server?color=a855f7&label=release)](https://github.com/Deivisan/OpenBot-Server/releases/latest)
 [![Licença](https://img.shields.io/badge/license-MIT-ec4899)](LICENSE)
-[![Android](https://img.shields.io/badge/android-arm64-34d399)](https://github.com/Deivisan/openbot-android-server)
+[![Android](https://img.shields.io/badge/android-arm64-34d399)](https://github.com/Deivisan/OpenBot-Server)
 [![Root](https://img.shields.io/badge/root-opcional%20%C2%B7%20qualquer%20gerenciador-a855f7)](docs/access-and-control.md)
-[![Landing](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/openbot-android-server/)
+[![Landing](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/OpenBot-Server/)
 
-**[Landing (PT-BR)](https://deivisan.github.io/openbot-android-server/pt-br.html) · [(EN)](https://deivisan.github.io/openbot-android-server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
+**[Landing (PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [(EN)](https://deivisan.github.io/OpenBot-Server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
 
 ---
 
@@ -77,12 +77,27 @@ Vários bots ao mesmo tempo: cada instância com seu próprio config
 
 ## Base do host
 
-O código do host vive no fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot),
-branch `headless-server-mode-0850`, sobre o upstream **v0.85.0**. O host reporta
-`0.0.4-headless`; em execução não existe processo Electron — só Bun, o provider ACP
-e as ferramentas do agente.
+Duas implementações saem juntas e nenhuma é fallback da outra: mudança que só funciona em
+uma delas não está pronta.
 
-Uma segunda implementação do host vive em [`rust/openbot-headlessd`](rust/openbot-headlessd): mesmo control socket, mesmo contrato de CLI, 5 MB em vez de 237 MB, agente intacto. Fala `/v1/status`, `/v1/health`, `/v1/metrics`, `/v1/models`, `/v1/model`, `/v1/chat` e `/v1/logs`; WebRTC/team API são o próximo marco. Aponte `OPENBOT_HEADLESS_HOST_BIN` para ele e o controlador, o painel e o módulo continuam funcionando.
+| | Host Bun | Host Rust |
+|---|---|---|
+| Serve | o app Android e o cliente desktop (team API, WebRTC, SQLite, ACP) | o painel, o `openbotctl` e o chat/CLI local |
+| Pegada | ~237 MB para o host | ~1 MB ocioso |
+| Troca | `openbot-host-mode bun` | `openbot-host-mode rust` |
+
+O host Bun vive no fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot),
+branch `headless-server-mode-0850`, sincronizado com o `upstream/main` em 2026-12-07 (94
+commits depois da v0.85.0). Ele reporta `0.0.4-headless`; em execução não existe processo
+Electron — só Bun, o provider ACP e as ferramentas do agente.
+
+O host Rust vive em [`rust/openbot-headlessd`](rust/openbot-headlessd): mesmo control
+socket e contrato de CLI, 5 MB em vez de 237 MB, agente intacto. Fala `/v1/status`,
+`/v1/health`, `/v1/metrics`, `/v1/models`, `/v1/model`, `/v1/chat` e `/v1/logs`; WebRTC e
+team API ficam do lado Bun por design (ver [`docs/rust-vs-bun.md`](docs/rust-vs-bun.md)).
+
+Todo release roda `scripts/verify-headless.sh` contra os dois — ver
+[`docs/RELEASES.md`](docs/RELEASES.md).
 
 ## Idioma
 
@@ -104,8 +119,8 @@ Toda string nova de interface nasce com a tradução em inglês na tabela `I18N`
 
 ```sh
 # dentro do chroot/distro que você usa (como root)
-git clone https://github.com/Deivisan/openbot-android-server
-cd openbot-android-server && sh bun/install.sh
+git clone https://github.com/Deivisan/OpenBot-Server
+cd OpenBot-Server && sh bun/install.sh
 
 # módulo KernelSU (gere o zip por dentro de module/, para o module.prop ficar na raiz do zip)
 (cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')

@@ -293,7 +293,7 @@ product state (database, stores, model list, JSC heap), not configuration.
 
 ### Controller 0.0.4 (official, replaces the phone patch)
 
-Release: <https://github.com/Deivisan/openbot-android-server/releases/tag/v0.0.4-rust>
+Release: <https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.0.4-rust>
 
 - `start` now passes `OPENBOT_HEADLESS_ACP_BIN` (conditional), `OPENBOT_HEADLESS_WORKDIR`
   and `OPENBOT_HEADLESS_LOG` to **both** env blocks (`runuser` and unprivileged).

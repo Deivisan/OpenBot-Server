@@ -6,7 +6,7 @@ services:
       args:
         OPENBOT_REPO: ${OPENBOT_REPO:-https://github.com/Deivisan/openbot}
         OPENBOT_REF: ${OPENBOT_REF:-headless-server-mode}
-    image: openbot-android-server:0.0.2
+    image: openbot-server:0.0.2
     container_name: openbot-headless
     restart: unless-stopped
     environment:

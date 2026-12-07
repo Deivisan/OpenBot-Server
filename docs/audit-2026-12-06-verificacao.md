@@ -12,7 +12,7 @@ sem execução no aparelho. Legenda:
 
 | Repo | Ref | Método |
 |---|---|---|
-| `openbot-android-server` (este) | `rust` @ `895e912` | leitura direta de `bun/openbot-headless`, `rust/openbot-headlessd/src/*.rs`, `module/bin/*`, `module/webroot/index.html`, `docs/*` |
+| `OpenBot-Server` (então `openbot-android-server`) | `rust` @ `895e912` | leitura direta de `bun/openbot-headless`, `rust/openbot-headlessd/src/*.rs`, `module/bin/*`, `module/webroot/index.html`, `docs/*` |
 | `Deivisan/openbot` (fork) | `origin/headless-server-mode-0850` | leitura sem checkout: `git show <ref>:packages/server-headless/src/{main,headless-remote-host,headless-webrtc-bridge}.ts` |
 
 O fork **não** foi alterado nesta verificação.
