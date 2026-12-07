@@ -118,9 +118,9 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   with-files, requests, waits, ui-blocks, 6), extras de rotina (flows/results/
   run-command, 12). Fora de escopo por decisão: canais/conectores, push/live-activity,
   browser, voz live, desktop remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
-- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **144 testes** e 8
-  blocos (shell, painel, controller, build release, `cargo test`, `smoke.sh`, `acp.sh`,
-  `remote-e2e.sh`). O HEAD de referência é o último commit de `master`, que fica à
+- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **144 testes** e 9
+  blocos (shell, painel, controller, host mode, build release, `cargo test`, `smoke.sh`,
+  `acp.sh`, `remote-e2e.sh`). O HEAD de referência é o último commit de `master`, que fica à
   frente de `origin/master` até o dono autorizar o push.
 - Aberto, registrado e não esquecido: stores de settings fazem read-modify-write sem
   lock por arquivo (lost update sob concorrência — conserto é `mutate` no
