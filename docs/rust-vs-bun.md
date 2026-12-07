@@ -6,7 +6,7 @@ TypeScript and would stay TypeScript. The measured part: the same server needs
 **6.6 MB in Rust and 39.3 MB in Bun** — and the numbers below are what we actually
 ran, with the projections labelled as projections.
 
-## Status: the host port exists (`rust/openbot-headlessd`)
+## Status: the Rust host is the shipped server (`rust/openbot-headlessd`)
 
 The scenario B below is no longer a projection — it is implemented and measured on
 the same desktop, same agent, same workload:
@@ -20,11 +20,23 @@ the same desktop, same agent, same workload:
 | Artifact | Bun + 21.8 MB bundle | **1.2 MB binary** |
 
 The Rust host keeps `opencode acp` exactly as it is, so the agent's 464 MB stays.
-It implements `/v1/status` (key=value), `/v1/health`, `/v1/metrics`, `/v1/models`,
-`/v1/model`, `/v1/chat` and `/v1/logs`, and the existing controller drives it with
-one variable (`OPENBOT_HEADLESS_HOST_BIN`). WebRTC signalling and the team API are
-the next milestone. On the phone the projection is 686–883 MB → **~305–505 MB**,
-using the measured 380 MB host delta.
+It serves the local control socket (`/v1/status` key=value, `/v1/health`,
+`/v1/metrics`, `/v1/models`, `/v1/model`, `/v1/chat`, `/v1/logs`) **and** the app's
+remote path — Signal/WebRTC pairing, the Ed25519 auth handshake, the `http.request`
+RPC surface the app calls, the `events` channel and the `files` channel — and the
+existing controller drives it with one variable (`OPENBOT_HEADLESS_HOST_BIN`).
+The remote path is implemented natively in `src/{signal,rpc,remote}.rs` (not a proxy
+to the Bun host) and validated offline end to end (`tests/remote-e2e.sh`: pairing →
+auth → RPC → streaming chat → attachment → interrupt). The Bun host in the fork
+(`Deivisan/openbot`, branch `headless-server-mode-0850`) is the protocol reference this
+host was written against and the rollback path (`openbot-host-mode bun`), not a second
+product. On the phone the projection recorded with the first measurements below was
+686–883 MB → **~305–505 MB**, using the measured 380 MB host delta; the measured
+Rust-only tree on the phone is **~503 MB** (see "On the phone" below) — the difference
+is the agent, which is the same TypeScript runtime in both trees. For what the host
+answers today and what is still missing, see the "Completion" table in the root
+`README.md` and the prioritised queue in `ROADMAP.md`; this document keeps the
+measurements, not a percentage that changes with every release.
 
 ## What we measured
 
@@ -110,14 +122,16 @@ browser 7 = 677 MB):
 | Scenario | Host | Agent | Total | Saves | Effort | Risk |
 |---|---|---|---|---|---|---|
 | **A. Today (Bun host)** | 237 MB | 433 MB | **677 MB** | — | — | — |
-| **B. Rust host, same agent** | **5 MB (measured)** | 464 MB (measured) | **469 MB (measured)** | **~201 MB (30 %)** | done: `rust/openbot-headlessd` speaks Signal/WebRTC, the auth handshake, the RPC surface, `events` and `files` | low: the contract is `control.sock` + one line of JSON, so the panel, module and watchdog do not change |
+| **B. Rust host, same agent** | **5 MB (measured)** | 464 MB (measured) | **469 MB (measured)** | **~201 MB (30 %)** | done and shipping: `rust/openbot-headlessd` speaks Signal/WebRTC, the auth handshake, the RPC surface, `events` and `files`; it is the host this repository ships | low: the contract is `control.sock` + one line of JSON, so the panel, module and watchdog do not change |
 | **C. Rust host + Rust agent** | 25–60 MB | ~60–90 MB (estimate; nothing to port yet) | **~90–150 MB** | **~530 MB (78 %)** | a different project: no ACP/OpenCode ecosystem in Rust, MCP servers would need Rust equivalents | high |
 
-Read it as: **29 % of the memory does not justify a rewrite; 78 % needs a second
-project.** C's precondition is still worth doing (do not start MCP servers the host
-never calls — that alone was 330 MB on the desktop). The "trim Bun with `--smol`"
-idea from this first draft was **measured on the phone and refuted** (it made the
-host 5 MB heavier, see below).
+Read it as: **B is the shipped host, and it buys ~200 MB — not 78 %.** The dominant
+cost stays the agent runtime (~430 MB, TypeScript), so scenario C is still a
+different project: only a Rust agent (or another native agent) would take the
+78 % line, and there is nothing to port to yet. C's precondition is still worth
+doing (do not start MCP servers the host never calls — that alone was 330 MB on
+the desktop). The "trim Bun with `--smol`" idea from this first draft was
+**measured on the phone and refuted** (it made the host 5 MB heavier, see below).
 
 If the goal is "minimum RAM on the phone", the honest ranking after the phone
 measurements:
@@ -126,9 +140,11 @@ measurements:
    the OpenCode/ACP ecosystem, MCP servers and the model tooling.
 2. **Do not keep host + agent alive when idle** (~350–720 MB) — no code; needs the
    app or a timer to start the host on demand.
-3. **Swap the host for the Rust one** (already built) — saves ~220 MB while the
-   agent is warm (722 → 503 MB tree), but the app does not pair and the team API
-   is missing, so it is kept as a reference branch, not as the default.
+3. **Swap the host for the Rust one** (already built and shipped) — saves ~220 MB
+   while the agent is warm (722 → 503 MB tree), and the app pairs and chats against
+   it today (see the update and scoreboard below). The remaining gaps are enumerated
+   in the root `README.md` ("What does not work yet") and ordered in `ROADMAP.md`;
+   the Bun host stays as the protocol reference and rollback, not as the default.
 4. **Port only the WebRTC transport** — **5 MB idle / 23 MB connected**, measured;
    rejected (below the 40 MB bar).
 5. **`--smol` and Bun flags** — **0, and 5 MB worse** measured; rejected.
@@ -142,18 +158,33 @@ We measured the host being killed repeatedly while the device had 122 MB free an
 first target of Android's reclaim. A 40 MB process with a stable working set would
 not have been killed. That is a *reliability* argument, not just a footprint one.
 
-## Why we did not do it (yet)
+## Why we did it, and what it cost
 
-- `werift` is mature and pure TypeScript; `webrtc-rs` is good but a different
-  maturity curve, and WebRTC interop bugs cost days.
-- The control contract is already socket+JSON, so the port is contained — it is a
-  *good* future project, not a rewrite of the product.
-- The panel, the module, the watchdog and the container are runtime-agnostic: they
-  talk to `openbot-headless`, not to Bun. Swapping the host for a Rust binary is a
-  drop-in change of one config value (`OPENBOT_HEADLESS_BUN` → any executable that
-  speaks the same CLI + socket contract).
+We did it. The Rust host (`rust/openbot-headlessd`) is the shipped server: it pairs
+with the app over Signal/WebRTC, answers the `http.request` RPC surface natively,
+streams over `events` and moves attachments over `files` — the whole remote path the
+Bun host used to own, reimplemented in `src/{signal,rpc,remote}.rs`. That is a
+rewrite of the *host*, contained by the contract that made it possible:
 
-## What a Rust port would look like
+- `werift` is mature and pure TypeScript; `webrtc-rs` is a different maturity curve,
+  and the interop work (ticket/JWKS verification, Ed25519 handshake, channel caps)
+  is what the notes under "Porting the WebRTC transport" and
+  `docs/rust-remote-protocol.md` record. It cost days, measured against a 40 MB bar
+  for the transport alone — the full-host numbers above are what justified it.
+- The control contract was already socket+JSON, so the port never touched the
+  Android side: panel, module, watchdog and container are runtime-agnostic and talk
+  to `openbot-headless`, not to a runtime. Swapping hosts is one config value
+  (`OPENBOT_HEADLESS_HOST_BIN` → any executable that speaks the same CLI + socket
+  contract), which is also the rollback (`openbot-host-mode bun`).
+- The Bun host in the fork (`Deivisan/openbot`, branch `headless-server-mode-0850`)
+  stays first-class as the protocol reference and the rollback path — it is a pinned
+  dependency (`scripts/check-host-sync.sh` enforces the additive overlay), not a
+  second product, and a release is only green with both hosts passing. What is true
+  and unchanged: the Rust gain is the host's ~200 MB. The agent runtime (~430 MB,
+  TypeScript) is the dominant cost in both trees, and scenario C — a Rust agent —
+  remains a separate project.
+
+## What the Rust port looks like (as built)
 
 ```
 openbot-headlessd (Rust)
@@ -167,7 +198,8 @@ openbot-headlessd (Rust)
 CLI compatibility matters more than the language: `start|stop|restart|status --json|
 metrics|logs` and the `control.sock` contract are what the module, the watchdog and
 the panel depend on. Anything that implements them can replace `bun run main.ts`
-without touching a single line of the Android side.
+without touching a single line of the Android side — which is how the Rust host
+took over: same controller, same panel, same watchdog, one config value.
 
 ## The agent is pluggable: measured with `ocd` (opencode in Rust)
 
@@ -215,7 +247,7 @@ that would justify a second WebRTC implementation. The 350 MB that matters is th
 process. (If the phone's complaint becomes CPU in ICE/DTLS rather than RAM, that is a
 different measurement.)
 
-### Protocol map, for whoever ports it later
+### Protocol map (as implemented in the Rust host)
 
 - Host ticket: `POST /v2/remote/hosts/{hostId}/ticket` with the account bearer and
   `{ machineToken, signalHome: false }` → `{ signalUrl, ticket }`.
@@ -273,13 +305,14 @@ Go**, against a 350 MB Bun host, a ~430 MB agent and a ~900 MB app.
 | Whole tree (host + `opencode acp` + `serve`) | **722–728 MB** | **~503 MB** |
 | Start until control socket | 6–9 s cold, 1–3 s warm | **1.2 s** by the controller |
 | `/v1/status` latency | tens of ms (controller) | **~1 ms** |
-| App pairing / agents in the app | **yes** | **no** (no WebRTC, no team API) |
+| App pairing / agents in the app | **yes** | **no at measurement time (2026-12-06)** — since implemented; see the 2026-12-07 update below |
 | Agent warm at boot | no (starts on first turn) | **yes, always** |
 
 The Rust tree is smaller only because the agent is warm; the Bun tree with the agent
 not yet started is 351 MB. The warm-up is not optional in the current binary: the
 only env names it reads are `CONTROL_DIR`, `WORKDIR`, `ACP_BIN`, `LOG` and `VERSION`.
-An `OPENBOT_HEADLESS_WARMUP=0` (or an idle timeout) is the one cheap item still open.
+An `OPENBOT_HEADLESS_WARMUP=0` (or an idle timeout) is the one cheap item still open
+(recorded 2026-12-06; the live queue is in `ROADMAP.md`).
 
 ### `--smol` on the phone (refuted)
 
@@ -309,24 +342,29 @@ Release: <https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.0.4-rust>
   /usr/local/bin/openbot-headless status`), otherwise `curl` is not found and the
   status shows `phase=starting` with empty account. The module sets `PATH` itself.
 
-## Update (2026-12-07): the Rust host now pairs and chats
+## Update (2026-12-07): the Rust host pairs, chats, and is the shipped server
 
-The transport milestone landed: Signal + WebRTC + the Ed25519 auth handshake + the
-`http.request` RPC surface, the `events` channel with live streaming, and the
-`files` channel for attachments (`src/{signal,rpc,remote}.rs`). The app can pair,
-chat, stream, stop, retry, attach and manage agents against the Rust host alone —
-and since then: search/reactions/message delete, read state, memories, message
-pins, and routines with a real scheduler. The path is validated offline end to end
-(`tests/remote-e2e.sh`: pairing → auth → RPC → streaming chat → attachment →
-interrupt; see `docs/rust-remote-protocol.md` §7). The remaining gaps are listed in
-`rust/openbot-headlessd/README.md` (desktop channel, tasks/threads, queue, admin
-screens, protocol 4–8 adapters).
+The transport milestone landed and then some: Signal + WebRTC + the Ed25519 auth
+handshake + the `http.request` RPC surface, the `events` channel with live streaming,
+and the `files` channel for attachments (`src/{signal,rpc,remote}.rs`). The app can
+pair, chat, stream, stop, retry, attach and manage agents against the Rust host
+alone — and since then: search/reactions/message delete, read state, memories,
+message pins, threads (rename/delete/read state/paging), an in-memory message queue,
+storage/machine metrics/host timezone, and routines with a real scheduler. The path
+is validated offline end to end (`tests/remote-e2e.sh`: pairing → auth → RPC →
+streaming chat → attachment → interrupt; see `docs/rust-remote-protocol.md` §7).
+The Rust host is what this repository ships; the Bun host in the fork is the
+protocol reference and the rollback path. What is still missing is tracked where
+it moves: the "Completion" table and "What does not work yet" in the root
+`README.md`, the prioritised queue in `ROADMAP.md`, and
+`rust/openbot-headlessd/README.md`.
 
 ### Parity scoreboard (2026-12-07)
 
 Area → Rust (`openbot-headlessd`) vs Bun (fork `packages/server-headless`).
-Overall, the Rust host answers **80% of the app's daily use and 58% of every
-screen** (the breakdown is in the root README, section "Completion").
+The percentages move with every release, so they are not restated here: the
+breakdown lives in the root `README.md` (section "Completion") and the queue of
+what closes the gaps in `ROADMAP.md`.
 "Yes" means the surface works against that host alone; the Rust column is the
 native dispatch in `src/rpc.rs`, not a loopback proxy.
 
@@ -361,18 +399,23 @@ native dispatch in `src/rpc.rs`, not a loopback proxy.
 | Protocol 4–8 wire adapters | No (426 below protocol 9) | Yes |
 | Home moves (`go-away`/`resumeToken` backoff) | No (fresh ticket, 5 s) | Yes |
 
-## Decision (2026-12-06, revised): Rust is the server-mode host
+## Decision (2026-12-06, revised): Rust is the shipped host
 
-- **The Rust host is the target for server mode.** Same control contract, ~1 MB of
-  host RSS, ~50× faster start, and now the app-facing protocol too.
-- **Bun stays the reference implementation** while the remaining routes are ported.
-  Rollback/switch is one config line plus `restart`.
+- **The Rust host is the server.** Same control contract, **5 MB of host RSS
+  (measured)** and the start the tables above measure at 1 s against 2 s, plus the
+  app-facing protocol — pairing, chat, attachments and agent management run against
+  it alone (scoreboard above).
+- **Bun stays the reference implementation and the rollback path.** Switch is one
+  config line plus `restart` (`openbot-host-mode rust|bun`); a release is green
+  only with both hosts passing.
 - **Porting the transport is closed by measurement**: 5 MB idle / 23 MB connected,
   below the 40 MB bar. Porting the *whole* Bun team API stays a separate project
   (4,926 files / 1.02 M lines in the graph) and is not started; the Rust host
-  instead serves the subset in the scoreboard above natively.
-- **Open cheap item**: warm-up off / idle timeout in `openbot-headlessd`, then the
-  Rust tree falls from ~503 MB to ~1 MB when no turn is running.
+  instead serves the subset in the scoreboard above natively. What remains is
+  tracked in `ROADMAP.md` (P0 → P1 → P2), not here.
+- **Open cheap item** (recorded 2026-12-06): warm-up off / idle timeout in
+  `openbot-headlessd`, then the Rust tree falls from ~503 MB to ~5 MB (the host
+  alone) when no turn is running.
 
 ### Switch and rollback on the device
 
@@ -387,6 +430,9 @@ sed -i '/^OPENBOT_HEADLESS_HOST_BIN=/d' /etc/openbot-headless.conf
 ```
 
 With the Rust host selected, the app pairs and chats over Signal/WebRTC as it
-does against Bun (scoreboard above); the gaps are the "No" rows — desktop
-channel, tasks/threads, queue, admin screens and protocol 4–8 adapters — where
-an older phone or a missing screen still needs the Bun host.
+does against Bun (scoreboard above). The gaps are the current-state lists in the
+root `README.md` ("What does not work yet") and `ROADMAP.md` — desktop channel,
+tasks/branches, providers/MCP admin, host admin, voice, channels/connectors and
+protocol 4–8 adapters — where an unimplemented screen still needs the Bun host.
+The percentages above are a snapshot; they are maintained in the root `README.md`
+("Completion"), not here.
