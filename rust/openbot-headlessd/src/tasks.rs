@@ -421,6 +421,49 @@ pub(super) async fn start(
     Ok((task, frames))
 }
 
+/// `POST /v1/agent-tasks/from-queued-message` `{agentId, deliveryId}`
+/// (agent-queue-task-v1) -> the `start` task object. Looks up the
+/// delivery in the per-agent in-memory queue, creates the task first
+/// (inheriting persistence, streaming and `agent-tasks-changed` from
+/// `start`) and only then cancels the queued delivery so it cannot run
+/// twice. A failed cancel is logged but does not fail the request: the
+/// task already exists at that point.
+pub(super) async fn from_queued_message(
+    ctx: &Ctx,
+    body: &Value,
+) -> Result<(Value, Vec<(String, crate::signal::Payload)>), RpcError> {
+    let agent_id = body_id(body, "agentId")?;
+    let delivery_id = body_id(body, "deliveryId")?;
+    let entry = crate::queue::get(&agent_id, &delivery_id)
+        .await
+        .ok_or_else(|| RpcError::new("not_found", "delivery not found", 404))?;
+    let mut start_body = json!({
+        "agentId": agent_id,
+        "text": entry.text,
+    });
+    if let Some(client_message_id) = entry.client_message_id.as_deref() {
+        start_body["clientMessageId"] = json!(client_message_id);
+    }
+    // `start` dispatches through the per-agent queue worker, which would
+    // otherwise pick up this very delivery and run the turn twice. Take
+    // it out of the line first, and put it back if the task cannot be
+    // created. Once `start` returns the task exists, so a cancel that
+    // no longer finds the delivery is not an error.
+    if !crate::queue::cancel(&agent_id, &delivery_id).await {
+        eprintln!(
+            "rpc: queued delivery cancel failed agent={agent_id} delivery={delivery_id}"
+        );
+    }
+    let (task, frames) = match start(ctx, &start_body).await {
+        Ok(result) => result,
+        Err(error) => {
+            crate::queue::enqueue(&agent_id, entry).await;
+            return Err(error);
+        }
+    };
+    Ok((task, frames))
+}
+
 /// Re-reads one task as the wire object (the `start` response): registry
 /// row + thread meta + queue flag through the same projection `list`
 /// uses. Falls back to a minimal idle object when the row vanished
@@ -829,6 +872,108 @@ mod tests {
             "POST",
             "/v1/agent-tasks/start",
             json!({"agentId": "nope", "text": "oi"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "SELECT COUNT(*) FROM projection_agent_threads WHERE agent_id = '{agent}';"
+                )
+            ),
+            "1"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `agent-queue-task-v1`: a queued delivery becomes a full task
+    /// (15 `start` fields), leaves the queue and is listed; an unknown
+    /// delivery id is a 404 and creates no task.
+    #[tokio::test]
+    async fn queue_task_from_queued_message() {
+        let dir = scratch("tasks-queue-task");
+        task_fixture_db(&dir);
+        let ctx = ctx_with_fake_agent(&dir);
+        let agent = format!("agent-queue-task-{}", new_uuid());
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "INSERT INTO projection_agents VALUES \
+                     ('{agent}',NULL,'opencode/x','2026-01-03T00:00:00.000Z',1,\
+                     '{{\"id\":\"{agent}\"}}',0);"
+                )
+            ),
+            ""
+        );
+        let delivery_id = new_uuid();
+        let entry = build_queued_entry(
+            &ctx,
+            &agent,
+            &json!({"text": "Mensagem enfileirada", "clientMessageId": "client-1"}),
+        )
+        .expect("queued entry");
+        let entry = crate::queue::QueuedMessage {
+            id: delivery_id.clone(),
+            client_message_id: Some("client-1".to_string()),
+            ..entry
+        };
+        let position = crate::queue::enqueue(&agent, entry.clone()).await;
+        assert_eq!(position, 1);
+        assert_eq!(crate::queue::get(&agent, &delivery_id).await.unwrap().id, delivery_id);
+
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/from-queued-message",
+            json!({"agentId": &agent, "deliveryId": &delivery_id}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let task = &frame["result"]["body"];
+        let mut keys: Vec<&str> = task
+            .as_object()
+            .expect("task object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "activeTurnId", "agentId", "closedAt", "createdAt", "error", "hold", "id",
+                "origin", "outcome", "progress", "queuedMessages", "state", "threadId", "title",
+                "updatedAt",
+            ],
+            "{frame}"
+        );
+        assert_eq!(task["agentId"], agent, "{frame}");
+        assert_eq!(task["title"], "Mensagem enfileirada", "{frame}");
+        let task_id = task["id"].as_str().expect("task id").to_string();
+        // The delivery is gone from the queue right after the task exists.
+        assert!(crate::queue::get(&agent, &delivery_id).await.is_none());
+        let snapshot = crate::queue::snapshot(&agent).await;
+        assert_eq!(snapshot["deliveries"], json!([]), "{snapshot}");
+
+        // The new task is listed and its thread holds the queued text.
+        let frame = rpc_frame(&ctx, "POST", "/v1/agent-tasks/list", json!({"agentId": &agent})).await;
+        let listed = frame["result"]["body"]["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .find(|task| task["id"] == task_id)
+            .expect("queued task listed")
+            .clone();
+        assert_eq!(listed["title"], "Mensagem enfileirada", "{frame}");
+
+        // Unknown delivery: 404 and no extra registry row.
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/from-queued-message",
+            json!({"agentId": &agent, "deliveryId": new_uuid()}),
         )
         .await;
         assert_eq!(frame["error"]["status"], 404, "{frame}");

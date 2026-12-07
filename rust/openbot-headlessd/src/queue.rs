@@ -128,6 +128,14 @@ pub async fn enqueue(agent_id: &str, entry: QueuedMessage) -> usize {
     state.entries.len()
 }
 
+/// Looks up one delivery by id in an agent's queue. Used by the
+/// `agent-queue-task-v1` route to turn a queued message into a task
+/// (unknown ids are a 404).
+pub async fn get(agent_id: &str, delivery_id: &str) -> Option<QueuedMessage> {
+    let guard = queues().lock().await;
+    guard.get(agent_id)?.entries.iter().find(|entry| entry.id == delivery_id).cloned()
+}
+
 /// True while a worker is draining or any entry is waiting for the agent.
 pub async fn is_busy(agent_id: &str) -> bool {
     let guard = queues().lock().await;

@@ -748,6 +748,7 @@ async fn dispatch_http(
                         "agent-archived-threads-v1",
                         "agent-thread-branches-v1",
                         "agent-tasks-v1",
+                        "agent-queue-task-v1",
                         "machine-resources-v1",
                         "host-timezone-v1",
                         "agent-instructions-v1",
@@ -1190,6 +1191,13 @@ async fn dispatch_http(
         ("POST", ["v1", "agent-tasks", "send"]) => {
             let (receipt, frames) = tasks::send(ctx, &body).await?;
             Ok((http_result(202, receipt), frames))
+        }
+        // agent-queue-task-v1: turn a queued delivery into a task (the
+        // `start` shape). The task is created before the delivery is
+        // cancelled so a turn can never be run twice.
+        ("POST", ["v1", "agent-tasks", "from-queued-message"]) => {
+            let (task, frames) = tasks::from_queued_message(ctx, &body).await?;
+            Ok((http_result(200, task), frames))
         }
         // Attachments. The app streams the bytes over the `files` channel
         // first and then calls this route with `bodyTransferId`.
