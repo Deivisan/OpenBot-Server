@@ -402,6 +402,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'reiniciando': 'restarting',
       'ação': 'action',
       'Sem resposta': 'No response',
+      'sem resposta — último estado conhecido': 'no response — last known state',
       'status vazio (bridge: {bytes} bytes)': 'empty status (bridge: {bytes} bytes)',
       'última ação · {kind}': 'last action · {kind}',
       '{label} concluído': '{label} completed',
@@ -666,9 +667,14 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
 
     text($('#a-email'), p.email || (p.account === 'signed_in' ? t('conta ativa') : p.account || '—'));
     text($('#a-server'), p.server || '—');
+    var remState = p.remote_signal || p.remote || '';
     var rem = $('#a-remote');
-    text(rem, p.remote === 'online' ? t('online') : (p.remote || '—'));
-    rem.className = 'v' + (p.remote === 'online' ? ' ok' : '');
+    var remText = (remState === 'online' || remState === 'ready') ? t('online') : (remState || '—');
+    if (p.remote_peers && p.remote_peers !== '0') {
+      remText += ' · ' + p.remote_peers + (p.remote_peers === '1' ? ' peer' : ' peers');
+    }
+    text(rem, remText);
+    rem.className = 'v' + ((remState === 'online' || remState === 'ready') ? ' ok' : '');
     text($('#a-message'), p.message || '—');
     text($('#acc-state'), p.chroot === 'down' ? t('chroot fora') : (p.account === 'signed_in' ? 'ok' : ''));
 
@@ -709,12 +715,22 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       var r = await fetchStatus();
       if (r.p) { saveCache(r.p); render(r.p); }
       else {
-        var p = Object.assign({ running: '0', phase: 'offline' }, parseStatus(r.res.stdout) || {});
-        $('#sub').textContent = r.res.stderr
-          ? String(r.res.stderr).slice(0, 80)
-          : t('status vazio (bridge: {bytes} bytes)', { bytes: String(r.res.stdout || '').length });
+        // An empty answer is not a dead host: the controller retries and caches, and a
+        // dead pid already reports running=0. Keep the last good state instead of
+        // painting "Desligado" over a running host.
+        var cached = loadCache();
+        if (cached) {
+          cached._stale = 1;
+          render(cached);
+          $('#sub').textContent = t('sem resposta — último estado conhecido');
+        } else {
+          var p = Object.assign({ running: '0', phase: 'offline' }, parseStatus(r.res.stdout) || {});
+          $('#sub').textContent = r.res.stderr
+            ? String(r.res.stderr).slice(0, 80)
+            : t('status vazio (bridge: {bytes} bytes)', { bytes: String(r.res.stdout || '').length });
+          render(p);
+        }
         logLine('status vazio rc=' + r.res.errno + ' err=' + String(r.res.stderr || '').slice(0, 60));
-        render(p);
       }
     } catch (e) {
       $('#orb').className = 'orb bad';
