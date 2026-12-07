@@ -1,0 +1,31 @@
+name: host-sync
+
+# The Bun host lives in the fork (Deivisan/openbot) because it imports ~12k files of
+# upstream. docs/REPOS.md states the rule: the fork may only ADD files. This job checks
+# it daily: every file the overlay touches must be ours, and the fork must not fall
+# further behind upstream/main than the budget below.
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: fork is an additive overlay on upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Clone the host fork (no blobs)
+        run: |
+          git clone --quiet --filter=blob:none --no-checkout \
+            https://github.com/Deivisan/openbot.git "$RUNNER_TEMP/openbot"
+          git -C "$RUNNER_TEMP/openbot" remote add upstream https://github.com/nightly-labs/openbot.git
+
+      - name: Check the overlay and the lag
+        run: scripts/check-host-sync.sh --repo "$RUNNER_TEMP/openbot" --max-behind 500

@@ -99,6 +99,14 @@ if [ "$WITH_AGENT" = 1 ]; then
 fi
 
 if [ -n "$FORK" ]; then
+  step "fork é overlay aditivo ($FORK)"
+  if "$ROOT/scripts/check-host-sync.sh" --repo "$FORK" --no-fetch >/dev/null 2>&1; then
+    ok "overlay aditivo, sem arquivos do upstream modificados"
+  else
+    no "o fork modifica arquivos do upstream"
+    "$ROOT/scripts/check-host-sync.sh" --repo "$FORK" --no-fetch | tail -n 8
+  fi
+
   step "Bun host gates ($FORK)"
   for gate in quality-gates webrtc-bridge-check headless-remote-host-check; do
     if ( cd "$FORK" && bun "packages/server-headless/scripts/$gate.ts" >/dev/null 2>&1 ); then

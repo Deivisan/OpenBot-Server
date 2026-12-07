@@ -27,9 +27,28 @@ contêm código de servidor.
 
 - `OpenBot-Server`: **uma branch**, `master` (default). Tags `v0.0.2-rust` … `v0.0.4-rust`.
 - Fork: branch de trabalho `headless-server-mode-0850` @ `7ca17a9b41`, sincronizada com
-  `upstream/main`. As branches `headless-server-mode` e `headless-server-mode-0813` são
-  histórico antigo (a `-0813` é ancestral da atual; a sem sufixo **não** é — tem commits
-  próprios).
+  `upstream/main` @ `f0e05f8ef1` (2026-12-07). As branches `headless-server-mode` e
+  `headless-server-mode-0813` são histórico antigo (a `-0813` é ancestral da atual; a sem
+  sufixo **não** é — tem commits próprios).
+
+## Pin e verificação
+
+O fork é **pinado por commit**, não por "última versão": `7ca17a9b41` (2026-12-07). Para
+subir o pin:
+
+```sh
+scripts/check-host-sync.sh --json          # estado atual (ahead/behind, overlay, drift)
+git -C ~/Projetos/openbot merge upstream/main
+scripts/check-host-sync.sh --repo ~/Projetos/openbot
+```
+
+O script falha (exit 1) se o fork tocar **qualquer arquivo do upstream** — só
+`packages/server-headless/`, `.github/workflows/headless.yml`, `bun.lock` e `docs/` podem
+aparecer no diff. `--max-behind N` transforma o atraso em falha; o workflow
+[`.github/workflows/host-sync.yml`](../.github/workflows/host-sync.yml) roda isso todo dia
+às 06:00 UTC com orçamento de 500 commits.
+
+O logo do resultado: `ahead=12, behind=0, overlay=18 arquivos, foreign=0`.
 
 ## Se você procurar "openbot" no GitHub
 
