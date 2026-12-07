@@ -91,18 +91,19 @@ pub fn delivery_value(agent_id: &str, entry: &QueuedMessage, position: Option<us
 
 /// `QueueSnapshot` wire object for one agent's entries, in queue order.
 pub fn snapshot_value(agent_id: &str, entries: &[QueuedMessage]) -> Value {
-    let deliveries = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let position = if entry.status == "running" {
-                None
-            } else {
-                Some(index + 1)
-            };
-            delivery_value(agent_id, entry, position)
-        })
-        .collect::<Vec<Value>>();
+    // Positions number the waiting line only: the running entry has no
+    // position and does not consume a slot (Bun `mailbox-store` does the same).
+    let mut position = 0usize;
+    let mut deliveries = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let slot = if entry.status == "running" {
+            None
+        } else {
+            position += 1;
+            Some(position)
+        };
+        deliveries.push(delivery_value(agent_id, entry, slot));
+    }
     json!({
         "agentId": agent_id,
         "botId": agent_id,

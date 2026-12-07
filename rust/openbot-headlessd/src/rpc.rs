@@ -712,7 +712,6 @@ async fn dispatch_http(
                         "agent-colors-v1",
                         "agent-hidden-v1",
                         "agent-notification-levels-v1",
-                        "model-visibility-v1",
                         "message-delete-v1",
                         "context-reset-v1",
                         "agent-memories-v1",
@@ -830,6 +829,11 @@ async fn dispatch_http(
                 });
                 Ok((http_result(202, result_body), text_frames(sent.event_frames)))
             } else {
+                // A queued post for an agent that does not exist would 202 and
+                // then die inside the worker; reject it here.
+                if !agent_exists(ctx, agent_id).await {
+                    return Err(RpcError::new("not_found", "agent not found", 404));
+                }
                 let entry = build_queued_entry(ctx, agent_id, &body)?;
                 let position = crate::queue::enqueue(agent_id, entry.clone()).await;
                 ensure_queue_worker(ctx, agent_id).await;
@@ -1271,6 +1275,17 @@ async fn dispatch_http(
                 Vec::new(),
             ))
         }
+        // Machine alert thresholds (machine-resources-v1). The host stores the
+        // settings the app edits; it does not run an alert engine yet, so no
+        // `machine-alert` events are emitted.
+        ("GET" | "POST", ["v1", "admin", "host", "machine", "alerts"]) => {
+            Ok((http_result(200, crate::hostinfo::alerts()), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "host", "machine", "alerts", "update"]) => {
+            let snapshot = crate::hostinfo::update_alerts(&body)
+                .map_err(|error| RpcError::new(&error.code, &error.message, error.status))?;
+            Ok((http_result(200, snapshot), Vec::new()))
+        }
         // Host timezone (host-timezone-v1): POST read in the app, GET
         // accepted as well; updates rewrite /etc/localtime only when the
         // host opted in with OPENBOT_HEADLESS_ALLOW_HOST_WRITES=1.
@@ -1318,6 +1333,9 @@ async fn dispatch_http(
             if !crate::queue::cancel(agent_id, &delivery_id).await {
                 return Err(RpcError::new("not_found", "queued message not found", 404));
             }
+            // Cancelling the head can unblock the line; the worker may have
+            // exited while that entry was held.
+            ensure_queue_worker(ctx, agent_id).await;
             let frames = queue_changed_frames(ctx, agent_id).await;
             Ok((http_result(200, json!({})), frames))
         }
@@ -1334,6 +1352,7 @@ async fn dispatch_http(
             if !crate::queue::steer(agent_id, &delivery_id).await {
                 return Err(RpcError::new("not_found", "queued message not found", 404));
             }
+            ensure_queue_worker(ctx, agent_id).await;
             let frames = queue_changed_frames(ctx, agent_id).await;
             Ok((http_result(200, json!({})), frames))
         }
@@ -1414,6 +1433,7 @@ async fn dispatch_http(
         ("POST", ["v1", "agents", agent_id, "queue", "reorder"]) => {
             let delivery_ids = queue_id_list(&body, "deliveryIds", 100)?;
             crate::queue::reorder(agent_id, &delivery_ids).await;
+            ensure_queue_worker(ctx, agent_id).await;
             let frames = queue_changed_frames(ctx, agent_id).await;
             Ok((http_result(200, json!({})), frames))
         }
@@ -2508,6 +2528,25 @@ async fn persist_turn_assistant(
 }
 
 // ---- message pins -----------------------------------------------------------
+
+/// True when the agent exists in the projection (checked before queueing work,
+/// so a post for an unknown agent is a 404 instead of a doomed queued turn).
+async fn agent_exists(ctx: &Ctx, agent_id: &str) -> bool {
+    sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT COUNT(*) AS found FROM projection_agents WHERE agent_id = {agent};",
+            agent = sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default()
+    .first()
+    .and_then(|row| row.get("found"))
+    .and_then(Value::as_i64)
+    .unwrap_or(0)
+        > 0
+}
 
 /// The agent's current thread id, or `None` when the agent has no thread yet.
 async fn agent_thread_id(ctx: &Ctx, agent_id: &str) -> Option<String> {
@@ -6443,6 +6482,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn machine_alerts_round_trip_and_validate() {
+        let dir = scratch("rpc-alerts");
+        let ctx = ctx_for(&dir);
+
+        let updated = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "alerts-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/admin/host/machine/alerts/update",
+                        "body": {
+                            "diskPercent": 85,
+                            "memoryPercent": 90,
+                            "cpuPercent": 95,
+                            "responsibleMemberId": null
+                        },
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(updated["result"]["status"], 200, "{updated}");
+        assert_eq!(updated["result"]["body"]["diskPercent"], 85);
+        assert_eq!(updated["result"]["body"]["cpuPercent"], 95);
+        assert_eq!(updated["result"]["body"]["responsibleMemberId"], Value::Null);
+
+        let read = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("alerts-2", "GET", "/v1/admin/host/machine/alerts", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(read["result"]["body"]["memoryPercent"], 90);
+
+        let invalid = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "alerts-3",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/admin/host/machine/alerts/update",
+                        "body": {
+                            "diskPercent": 101,
+                            "memoryPercent": 90,
+                            "cpuPercent": 95,
+                            "responsibleMemberId": null
+                        },
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(invalid["error"]["code"], "invalid_request", "{invalid}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn routines_create_update_delete_with_a_next_run() {
         let dir = scratch("rpc-routines");
         let status = std::process::Command::new("sqlite3")
@@ -7210,9 +7323,21 @@ mod tests {
         // (and keeps the worker parked before it can mark anything
         // running), so every assertion below is deterministic.
         let dir = scratch("rpc-queue");
+        let agent = format!("agent-{}", new_uuid());
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(format!(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 INSERT INTO projection_agents VALUES ('{agent}', NULL, 'opencode/x', NULL, 0, \
+                 '{{\"id\":\"{agent}\"}}', 0);"
+            ))
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "queue fixture");
         let ctx = ctx_for(&dir);
         let _held_turn = ctx.turn.lock().await;
-        let agent = format!("agent-{}", new_uuid());
         let rid = |label: &str| format!("queue-{label}-{}", new_uuid());
         let queue_path = format!("/v1/agents/{agent}/queue");
 

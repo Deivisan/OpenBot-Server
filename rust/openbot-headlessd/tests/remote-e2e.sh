@@ -246,7 +246,9 @@ check_step() {
   if grep -q "^\[sim\] PASS $1 " "$run/sim.log"; then
     ok "$1"
   elif grep -q "^\[sim\] SKIP $1 " "$run/sim.log"; then
-    say "SKIP $1 (route not implemented by host yet)"
+    # A route that used to answer and now returns `unsupported` is a
+    # regression, not a skip.
+    no "$1 (route regressed to unsupported)"
   else
     no "$1"
   fi

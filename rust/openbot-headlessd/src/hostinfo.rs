@@ -353,6 +353,63 @@ pub fn update_host_timezone(body: &Value) -> Result<Value, HostInfoError> {
     Ok(timezone_snapshot())
 }
 
+/// Alert thresholds the app edits in the machine panel
+/// (`machine-resources-v1`). They round-trip here; the host does not run an
+/// alert engine yet, so no `machine-alert` events are emitted.
+#[derive(Clone, Default)]
+struct Alerts {
+    disk_percent: u64,
+    memory_percent: u64,
+    cpu_percent: u64,
+    responsible_member_id: Option<String>,
+}
+
+static ALERTS: std::sync::OnceLock<std::sync::Mutex<Alerts>> = std::sync::OnceLock::new();
+
+fn alerts_state() -> &'static std::sync::Mutex<Alerts> {
+    ALERTS.get_or_init(|| std::sync::Mutex::new(Alerts::default()))
+}
+
+fn alerts_value(alerts: &Alerts) -> Value {
+    json!({
+        "diskPercent": alerts.disk_percent,
+        "memoryPercent": alerts.memory_percent,
+        "cpuPercent": alerts.cpu_percent,
+        "responsibleMemberId": alerts.responsible_member_id,
+    })
+}
+
+pub fn alerts() -> Value {
+    let guard = alerts_state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    alerts_value(&guard)
+}
+
+fn alert_percent(body: &Value, key: &str) -> Result<u64, HostInfoError> {
+    body.get(key)
+        .and_then(Value::as_u64)
+        .filter(|value| *value <= 100)
+        .ok_or_else(|| HostInfoError::invalid(&format!("{key} must be 0-100")))
+}
+
+pub fn update_alerts(body: &Value) -> Result<Value, HostInfoError> {
+    let disk = alert_percent(body, "diskPercent")?;
+    let memory = alert_percent(body, "memoryPercent")?;
+    let cpu = alert_percent(body, "cpuPercent")?;
+    let responsible = match body.get("responsibleMemberId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() && id.len() <= 128 => Some(id.clone()),
+        _ => return Err(HostInfoError::invalid("responsibleMemberId is invalid")),
+    };
+    let mut guard = alerts_state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Alerts {
+        disk_percent: disk,
+        memory_percent: memory,
+        cpu_percent: cpu,
+        responsible_member_id: responsible,
+    };
+    Ok(alerts_value(&guard))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
