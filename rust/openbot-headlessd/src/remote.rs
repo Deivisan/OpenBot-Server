@@ -348,11 +348,15 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
         identity.host_id, identity.name
     );
     let signal_enabled = std::env::var("OPENBOT_HEADLESS_SIGNAL").ok().as_deref() == Some("1");
+    // One broadcast bus for live events; each Signal connection forwards it
+    // into its own rpc pump, so a reconnect does not need a new Ctx.
+    let (event_tx, _) = tokio::sync::broadcast::channel::<(String, String)>(256);
     let ctx = crate::rpc::Ctx {
         acp: acp.clone(),
         workdir: workdir.clone(),
         user_data: dir.clone(),
         turn: turn.clone(),
+        events: Some(event_tx.clone()),
     };
     loop {
         let bearer = fetch_bearer(&client, &session).await;
@@ -375,6 +379,27 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
         }
         let (app_tx, mut app_rx) = mpsc::channel::<(String, String)>(64);
         let (rpc_tx, rpc_rx) = mpsc::channel::<(String, String)>(64);
+        {
+            // Live events (streaming deltas) from the Ctx bus into this
+            // connection's rpc pump. Exits when the connection stops reading.
+            let mut live_rx = event_tx.subscribe();
+            let live_tx = rpc_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match live_rx.recv().await {
+                        Ok(frame) => {
+                            if live_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            eprintln!("[remote] live events lagged skipped={skipped}");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
         let auth = AuthContext {
             host_id: identity.host_id.clone(),
             host_secret_pem: identity.secret_pem.clone(),

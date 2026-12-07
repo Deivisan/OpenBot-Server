@@ -52,6 +52,7 @@ def chunk(kind, text):
 
 def main():
     pending_prompt = None
+    hang = os.environ.get("FAKE_AGENT_HANG") == "1"
     for raw in sys.stdin:
         raw = raw.strip()
         if not raw:
@@ -97,6 +98,10 @@ def main():
         elif method == "session/prompt":
             chunk("agent_thought_chunk", "THOUGHT-MUST-NOT-APPEAR")
             chunk("agent_message_chunk", "REPLY-OK")
+            if hang:
+                # Hold the turn until session/cancel: exercises interrupt paths.
+                pending_prompt = message["id"]
+                continue
             emit(
                 {
                     "jsonrpc": "2.0",
@@ -121,6 +126,18 @@ def main():
                 }
             )
             pending_prompt = message["id"]
+        elif method == "session/cancel":
+            note("cancel " + json.dumps(message.get("params"), sort_keys=True))
+            if pending_prompt is not None:
+                chunk("agent_message_chunk", "CANCELLED-OK")
+                emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": pending_prompt,
+                        "result": {"stopReason": "cancelled"},
+                    }
+                )
+                pending_prompt = None
         elif method is None and "id" in message:
             note("permission-reply " + json.dumps(message, sort_keys=True))
             if pending_prompt is not None:

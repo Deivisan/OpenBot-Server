@@ -48,7 +48,7 @@ Environment:
   OPENBOT_HEADLESS_VERSION      version reported        (0.0.4-headless)
   OPENBOT_HEADLESS_WARMUP       0 = no agent at boot   (unset = warm)
 
-Routes: /v1/status /v1/health /v1/metrics /v1/models /v1/model /v1/chat /v1/logs";
+Routes: /v1/status /v1/health /v1/metrics /v1/models /v1/model /v1/chat /v1/cancel /v1/logs";
 
 struct App {
     acp: Arc<Acp>,
@@ -159,6 +159,13 @@ async fn v1_metrics(State(app): State<Arc<App>>) -> Json<Value> {
 
 async fn v1_models(State(app): State<Arc<App>>) -> Json<Value> {
     Json(app.acp.models())
+}
+
+/// Local control for the running turn: `session/cancel` to the agent. The app
+/// reaches the same behaviour through `POST /v1/agents/<id>/interrupt`.
+async fn v1_cancel(State(app): State<Arc<App>>) -> Json<Value> {
+    let cancelled = app.acp.cancel().await;
+    Json(json!({"cancelled": cancelled}))
 }
 
 #[derive(Deserialize)]
@@ -365,6 +372,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/v1/models", get(v1_models))
         .route("/v1/logs", get(v1_logs))
         .route("/v1/chat", post(v1_chat))
+        .route("/v1/cancel", post(v1_cancel))
         .route("/v1/model", post(v1_model))
         .with_state(Arc::clone(&app));
 

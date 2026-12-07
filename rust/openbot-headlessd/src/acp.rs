@@ -24,6 +24,9 @@ struct Inner {
     session: AsyncMutex<Option<String>>,
     models: Mutex<Value>,
     last_error: Mutex<Option<String>>,
+    /// Live assistant text, forwarded per chunk while a turn runs (remote
+    /// streaming). `None` means the text is only collected for the reply.
+    chunk_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
 }
 
 pub struct Acp {
@@ -43,6 +46,7 @@ impl Acp {
                 session: AsyncMutex::new(None),
                 models: Mutex::new(json!([])),
                 last_error: Mutex::new(None),
+                chunk_sink: Mutex::new(None),
             }),
             command,
         }
@@ -55,6 +59,14 @@ impl Acp {
             .try_lock()
             .map(|g| g.is_some())
             .unwrap_or(false)
+    }
+
+    /// Installs (or clears, with `None`) the live chunk sink. The sink gets the
+    /// same text that goes into the final reply, one ACP chunk at a time.
+    pub fn set_chunk_sink(&self, sink: Option<tokio::sync::mpsc::UnboundedSender<String>>) {
+        if let Ok(mut guard) = self.inner.chunk_sink.lock() {
+            *guard = sink;
+        }
     }
 
     pub fn set_error(&self, message: Option<String>) {
@@ -136,6 +148,11 @@ impl Acp {
                                 if let Ok(mut c) = inner.chunks.lock() {
                                     c.push(text.to_string());
                                 }
+                                if let Ok(sink) = inner.chunk_sink.lock() {
+                                    if let Some(tx) = sink.as_ref() {
+                                        let _ = tx.send(text.to_string());
+                                    }
+                                }
                             }
                         }
                     }
@@ -181,6 +198,28 @@ impl Acp {
                     p.remove(&id);
                 }
                 Err(format!("{method} timed out after {timeout_s}s"))
+            }
+        }
+    }
+
+    /// Ask the agent to stop the running turn (`session/cancel` notification,
+    /// ACP v1). Returns false when no session is known yet or the notice could
+    /// not be written — the caller must not treat that as "turn stopped".
+    pub async fn cancel(&self) -> bool {
+        let session = self.inner.session.lock().await.clone();
+        let Some(session) = session else {
+            return false;
+        };
+        let notice = json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session },
+        });
+        match self.write(&notice).await {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("acp: session/cancel write failed: {e}");
+                false
             }
         }
     }

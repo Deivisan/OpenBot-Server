@@ -87,6 +87,13 @@ pub struct Ctx {
     pub workdir: PathBuf,
     pub user_data: PathBuf,
     pub turn: Arc<tokio::sync::Mutex<()>>,
+    /// Live events channel (the remote pump). When present, a chat turn
+    /// streams `turn-started` + `conversation-delta` frames as the agent
+    /// produces text instead of one delta at the end. Tests pass `None`.
+    ///
+    /// It is a broadcast sender so the context survives Signal reconnects:
+    /// each connection subscribes and forwards to its own rpc channel.
+    pub events: Option<tokio::sync::broadcast::Sender<(String, String)>>,
 }
 
 /// Largest logical JSON frame the protocol allows (2 MiB).
@@ -98,6 +105,34 @@ const DEFAULT_TIMEOUT_S: u64 = 180;
 const MAX_TIMEOUT_S: u64 = 600;
 
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// Orders sequence allocation with the actual channel send: two tasks that
+/// allocate concurrently could otherwise put frame N+1 on the wire before N,
+/// which the client treats as a fatal stream gap.
+static EVENT_SEND_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn event_send_lock() -> &'static tokio::sync::Mutex<()> {
+    EVENT_SEND_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Allocates a sequence and pushes one `events` frame. Returns false when the
+/// payload is too large (no sequence burned) or the channel is gone.
+async fn emit_event(tx: &tokio::sync::broadcast::Sender<(String, String)>, payload: Value) -> bool {
+    let payload_len = serde_json::to_string(&payload)
+        .map(|t| t.len())
+        .unwrap_or(usize::MAX);
+    if payload_len.saturating_add(256) > MAX_JSON_FRAME_BYTES {
+        eprintln!("rpc: op=event result=dropped_too_large");
+        return false;
+    }
+    let _guard = event_send_lock().lock().await;
+    let Some(frame) = event_frame(payload) else {
+        return false;
+    };
+    // Err means "no subscriber right now" (Signal disconnected): the turn
+    // still returns its frames in the RPC response, so nothing is lost.
+    tx.send(("events".to_string(), frame)).is_ok()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum ChannelKind {
@@ -265,6 +300,107 @@ pub async fn handle(ctx: &Ctx, channel: &str, payload: &str) -> Vec<(String, Str
     }
 }
 
+/// One in-flight request: waiters subscribe and receive the same response
+/// frame the executor produced (spec §4.1 idempotency).
+struct IdempotencySlot {
+    result: tokio::sync::watch::Sender<Option<String>>,
+    /// Anchor receiver: `watch::Sender::send` fails (and drops the value)
+    /// when no receiver exists, which would leave a late waiter waiting
+    /// forever. Keeping one alive makes the final value always observable.
+    _anchor: tokio::sync::watch::Receiver<Option<String>>,
+}
+
+impl IdempotencySlot {
+    fn new() -> Self {
+        let (result, anchor) = tokio::sync::watch::channel(None);
+        Self {
+            result,
+            _anchor: anchor,
+        }
+    }
+
+    fn finish(&self, frame: Option<String>) {
+        let _ = self.result.send(frame);
+    }
+
+    async fn wait(&self) -> Option<String> {
+        let mut rx = self.result.subscribe();
+        if rx.borrow().is_none() {
+            let _ = rx.changed().await;
+        }
+        let current = rx.borrow().clone();
+        current
+    }
+}
+
+#[derive(Default)]
+struct Idempotency {
+    /// Completed non-GET responses, oldest first (LRU by insertion).
+    entries: std::collections::VecDeque<(String, String)>,
+    chars: usize,
+    in_flight: std::collections::HashMap<String, Arc<IdempotencySlot>>,
+}
+
+enum IdempotencyStart {
+    Cached(String),
+    Wait(Arc<IdempotencySlot>),
+    Run(Arc<IdempotencySlot>),
+}
+
+/// Spec §4.1: ≤1000 entries / 4 Mi characters, non-GET only.
+const KEPT_RESPONSES: usize = 1000;
+const KEPT_RESPONSE_CHARS: usize = 4 * 1024 * 1024;
+
+fn idempotency() -> &'static std::sync::Mutex<Idempotency> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Idempotency>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Idempotency::default()))
+}
+
+/// Locks the cache without ever propagating a poisoned lock (a poisoned cache
+/// is still usable data, and this host must not abort over it).
+fn idempotency_guard() -> std::sync::MutexGuard<'static, Idempotency> {
+    idempotency().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn idempotency_begin(request_id: &str) -> IdempotencyStart {
+    let mut guard = idempotency_guard();
+    if let Some((_, frame)) = guard.entries.iter().find(|(id, _)| id == request_id) {
+        return IdempotencyStart::Cached(frame.clone());
+    }
+    if let Some(slot) = guard.in_flight.get(request_id) {
+        return IdempotencyStart::Wait(Arc::clone(slot));
+    }
+    let slot = Arc::new(IdempotencySlot::new());
+    guard.in_flight.insert(request_id.to_string(), Arc::clone(&slot));
+    IdempotencyStart::Run(slot)
+}
+
+fn idempotency_finish(request_id: &str, slot: &Arc<IdempotencySlot>, frame: String, cache: bool) {
+    slot.finish(Some(frame.clone()));
+    let mut guard = idempotency_guard();
+    guard.in_flight.remove(request_id);
+    if !cache {
+        return;
+    }
+    guard.entries.push_back((request_id.to_string(), frame.clone()));
+    guard.chars = guard.chars.saturating_add(frame.len());
+    while guard.entries.len() > KEPT_RESPONSES || guard.chars > KEPT_RESPONSE_CHARS {
+        let Some((_, old)) = guard.entries.pop_front() else {
+            break;
+        };
+        guard.chars = guard.chars.saturating_sub(old.len());
+    }
+}
+
+/// Only non-GET `http.request` calls are cached (spec §4.1).
+fn cacheable_write(payload: &Value) -> bool {
+    payload
+        .get("method")
+        .and_then(Value::as_str)
+        .map(|method| !method.eq_ignore_ascii_case("GET"))
+        .unwrap_or(false)
+}
+
 async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
     let frame: Value = match serde_json::from_str(payload) {
         Ok(frame) => frame,
@@ -302,6 +438,33 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
     };
     let rpc_payload = frame.get("payload").cloned().unwrap_or(Value::Null);
 
+    // Idempotency (spec §4.1): a retried non-GET request returns the cached
+    // frame instead of re-running the turn; a concurrent duplicate joins the
+    // in-flight operation.
+    let cache_key = if operation == "http.request" && cacheable_write(&rpc_payload) {
+        Some(request_id.clone())
+    } else {
+        None
+    };
+    let mut run_slot: Option<Arc<IdempotencySlot>> = None;
+    if let Some(key) = cache_key.as_deref() {
+        match idempotency_begin(key) {
+            IdempotencyStart::Cached(frame) => {
+                eprintln!("rpc: op={operation} result=cached");
+                return vec![("rpc".to_string(), frame)];
+            }
+            IdempotencyStart::Wait(slot) => {
+                eprintln!("rpc: op={operation} result=joined");
+                return slot
+                    .wait()
+                    .await
+                    .map(|frame| vec![("rpc".to_string(), frame)])
+                    .unwrap_or_default();
+            }
+            IdempotencyStart::Run(slot) => run_slot = Some(slot),
+        }
+    }
+
     // The protocol has exactly one RPC operation; anything else is
     // unsupported (mirrors the Bun peer's behaviour).
     let outcome = if operation == "http.request" {
@@ -310,7 +473,8 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
         Err(RpcError::unsupported("operation not supported"))
     };
 
-    match outcome {
+    let mut cacheable = false;
+    let frames = match outcome {
         Ok((result, mut frames)) => {
             eprintln!("rpc: op={operation} result=ok");
             let frame = result_frame(&request_id, result);
@@ -319,22 +483,40 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, String)> {
             if frame.len() > MAX_JSON_FRAME_BYTES {
                 let error =
                     RpcError::new("response_too_large", "response frame exceeds the JSON limit", 413);
-                return error_response(&request_id, &error);
+                error_response(&request_id, &error)
+            } else {
+                // Same bound for event frames produced alongside the response.
+                frames.retain(|(_, text)| {
+                    if text.len() > MAX_JSON_FRAME_BYTES {
+                        eprintln!("rpc: op=event result=dropped_too_large");
+                        false
+                    } else {
+                        true
+                    }
+                });
+                cacheable = true;
+                frames.push(("rpc".to_string(), frame));
+                frames
             }
-            // Same bound for event frames produced alongside the response.
-            frames.retain(|(_, text)| {
-                if text.len() > MAX_JSON_FRAME_BYTES {
-                    eprintln!("rpc: op=event result=dropped_too_large");
-                    false
-                } else {
-                    true
-                }
-            });
-            frames.push(("rpc".to_string(), frame));
-            frames
         }
-        Err(error) => error_response(&request_id, &error),
+        Err(error) => {
+            // 5xx are transient: they must be retried, not replayed.
+            cacheable = error.status < 500;
+            error_response(&request_id, &error)
+        }
+    };
+
+    if let (Some(key), Some(slot)) = (cache_key.as_deref(), run_slot.as_ref()) {
+        let frame = frames
+            .iter()
+            .find(|(kind, _)| kind == "rpc")
+            .map(|(_, text)| text.clone());
+        match frame {
+            Some(frame) => idempotency_finish(key, slot, frame, cacheable),
+            None => slot.finish(None),
+        }
     }
+    frames
 }
 
 /// `http.request` dispatch. Returns `(result, event_frames)` where result is
@@ -489,6 +671,41 @@ async fn dispatch_http(
                 }],
             });
             Ok((http_result(202, result_body), sent.event_frames))
+        }
+        ("POST", ["v1", "agents", _agent_id, "interrupt"]) => {
+            // `session/cancel` to the agent. The client ignores this body
+            // (`ignoreResponse`), so a plain ok is enough; `cancelled=false`
+            // means no session was warm (nothing to stop).
+            let cancelled = ctx.acp.cancel().await;
+            eprintln!("rpc: interrupt cancelled={cancelled}");
+            Ok((http_result(200, json!({"ok": true, "cancelled": cancelled})), Vec::new()))
+        }
+        ("POST", ["v1", "agents", agent_id, "retry-turn"])
+        | ("POST", ["v1", "agents", agent_id, "retry-turn", "model"]) => {
+            // Re-run the last user message of the thread. The reply reaches
+            // the client through the events channel, not the response.
+            let snapshot = load_conversation(ctx, agent_id).await?;
+            let last_user = snapshot
+                .get("messages")
+                .and_then(Value::as_array)
+                .and_then(|messages| {
+                    messages.iter().rev().find(|message| {
+                        matches!(
+                            message.get("author").and_then(Value::as_str),
+                            Some("user") | Some("agent")
+                        )
+                    })
+                })
+                .and_then(|message| message.get("text"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match last_user {
+                Some(text) => {
+                    let sent = send_chat(ctx, request_id, agent_id, &json!({"text": text})).await?;
+                    Ok((http_result(200, json!({"ok": true})), sent.event_frames))
+                }
+                None => Err(RpcError::new("not_found", "no user message to retry", 404)),
+            }
         }
         // UI-state routes. The Bun handlers are POST-only reads (empty body);
         // GET is accepted too so a method variance cannot re-open the polling
@@ -672,18 +889,96 @@ async fn send_chat(
         .await;
     }
 
+    // Live streaming: turn-started plus one delta per agent chunk, emitted
+    // while the turn runs. Without a sink (local/test contexts) the reply is
+    // emitted as a single delta after the turn, as before.
+    let base_seq = prep.base_seq;
+    let delta_task = if let Some(events) = ctx.events.clone() {
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        ctx.acp.set_chunk_sink(Some(chunk_tx));
+        let _ = emit_event(
+            &events,
+            json!({
+                "type": "turn-started",
+                "botId": resolved_agent,
+                "threadId": thread_id,
+                "turnId": turn_id,
+            }),
+        )
+        .await;
+        let agent = resolved_agent.clone();
+        let thread = thread_id.clone();
+        let turn = turn_id.clone();
+        let message = assistant_message_id.clone();
+        let created = user_created_at.clone();
+        Some(tokio::spawn(async move {
+            let mut count: u64 = 0;
+            while let Some(chunk) = chunk_rx.recv().await {
+                if chunk.is_empty() {
+                    continue;
+                }
+                count += 1;
+                let payload = json!({
+                    "type": "conversation-delta",
+                    "botId": agent,
+                    "threadId": thread,
+                    "turnId": turn,
+                    "messageId": message,
+                    "delta": chunk,
+                    "createdAt": created,
+                    "revision": base_seq.saturating_add(2).saturating_add(count),
+                });
+                if !emit_event(&events, payload).await {
+                    break;
+                }
+            }
+            count
+        }))
+    } else {
+        None
+    };
+
     let (reply, stop_reason) = match ctx.acp.prompt(&text, &cwd, timeout_s).await {
         Ok(pair) => pair,
         Err(_) => {
             // Deliberately generic: agent errors can embed paths/prompts.
             eprintln!("rpc: op=chat.send result=error");
+            ctx.acp.set_chunk_sink(None);
+            if let Some(task) = delta_task {
+                let _ = task.await;
+            }
+            if let Some(events) = ctx.events.as_ref() {
+                let _ = emit_event(
+                    events,
+                    json!({
+                        "type": "turn-completed",
+                        "botId": resolved_agent,
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "status": "failed",
+                    }),
+                )
+                .await;
+            }
             return Err(RpcError::host_error("agent prompt failed"));
         }
     };
 
+    ctx.acp.set_chunk_sink(None);
+    let streamed = match delta_task {
+        Some(task) => task.await.unwrap_or(0),
+        None => 0,
+    };
+    let streamed_revision = if streamed > 0 {
+        base_seq.saturating_add(2).saturating_add(streamed)
+    } else {
+        0
+    };
+
     // Persist the assistant answer AFTER the turn, in its own transaction,
     // bumping the thread revision (`projection_threads.last_event_sequence`)
-    // so snapshot/page revisions and the delta revision stay coherent.
+    // so snapshot/page revisions and the delta revision stay coherent. The
+    // row's sequence must land above every streamed delta revision.
     let assistant_created_at = now_rfc3339_millis();
     let persisted_seq: Option<u64> = if prep.thread_exists && !reply.is_empty() {
         persist_turn_assistant(
@@ -695,6 +990,7 @@ async fn send_chat(
             &reply,
             &assistant_created_at,
             &user_created_at,
+            streamed_revision,
         )
         .await
     } else {
@@ -719,7 +1015,7 @@ async fn send_chat(
             frames.push(("events".to_string(), frame));
         }
     };
-    if !reply.is_empty() {
+    if streamed == 0 && !reply.is_empty() {
         let revision = persisted_seq.unwrap_or_else(|| prep.base_seq.saturating_add(2));
         push_event(
             json!({
@@ -1087,6 +1383,7 @@ async fn persist_turn_assistant(
     text: &str,
     created_at: &str,
     user_created_at: &str,
+    min_seq: u64,
 ) -> Option<u64> {
     let message = json!({
         "id": message_id,
@@ -1101,7 +1398,9 @@ async fn persist_turn_assistant(
     });
     let message_json = serde_json::to_string(&message).ok()?;
     let tid = sql_lit(thread_id);
-    let next_seq = "(SELECT COALESCE(MAX(s), 0) + 1 FROM (SELECT MAX(last_event_sequence) AS s FROM projection_threads UNION ALL SELECT MAX(last_event_sequence) FROM projection_thread_messages))";
+    let next_seq = format!(
+        "(SELECT COALESCE(MAX(s), 0) + 1 FROM (SELECT MAX(last_event_sequence) AS s FROM projection_threads UNION ALL SELECT MAX(last_event_sequence) FROM projection_thread_messages UNION ALL SELECT {min_seq}))"
+    );
     let script = format!(
         "BEGIN IMMEDIATE;\n\
          INSERT INTO projection_thread_messages \
@@ -3262,6 +3561,7 @@ mod tests {
             workdir: dir.to_path_buf(),
             user_data: dir.to_path_buf(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
         }
     }
 
@@ -3470,6 +3770,158 @@ mod tests {
             .await,
         );
         assert_eq!(caps["result"]["status"], 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_event_emission_stays_contiguous() {
+        // The client treats any sequence gap as fatal: allocation and send
+        // must be ordered under load, even across spawned tasks.
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<(String, String)>(512);
+        let mut tasks = Vec::new();
+        for i in 0..200u64 {
+            let tx = tx.clone();
+            tasks.push(tokio::spawn(async move {
+                emit_event(&tx, json!({"type": "test", "i": i})).await
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.unwrap());
+        }
+        let mut sequences = Vec::new();
+        while let Ok((kind, text)) = rx.try_recv() {
+            assert_eq!(kind, "events");
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            sequences.push(frame["sequence"].as_u64().unwrap());
+        }
+        sequences.sort_unstable();
+        assert_eq!(sequences.len(), 200);
+        for pair in sequences.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1, "gap between {} and {}", pair[0], pair[1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_event_is_dropped_without_burning_a_sequence() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<(String, String)>(8);
+        let big = "x".repeat(MAX_JSON_FRAME_BYTES);
+        assert!(!emit_event(&tx, json!({"type": "test", "delta": big})).await);
+        assert!(rx.try_recv().is_err(), "nothing may be sent for an oversized frame");
+        assert!(emit_event(&tx, json!({"type": "small"})).await);
+        let (_, text) = rx.try_recv().unwrap();
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        let _ = frame["sequence"].as_u64().unwrap();
+    }
+
+    #[tokio::test]
+    async fn idempotency_replays_joins_and_evicts() {
+        let key = format!("idem-{}", new_uuid());
+        let slot = match idempotency_begin(&key) {
+            IdempotencyStart::Run(slot) => slot,
+            _ => panic!("first call must run"),
+        };
+        // A concurrent duplicate joins instead of executing again.
+        let joined = match idempotency_begin(&key) {
+            IdempotencyStart::Wait(slot) => slot,
+            _ => panic!("duplicate must join"),
+        };
+        let waiter = tokio::spawn(async move { joined.wait().await });
+        idempotency_finish(&key, &slot, "{\"type\":\"response\"}".to_string(), true);
+        assert_eq!(
+            waiter.await.unwrap().as_deref(),
+            Some("{\"type\":\"response\"}")
+        );
+        // The completed response is replayed without running again.
+        match idempotency_begin(&key) {
+            IdempotencyStart::Cached(frame) => assert_eq!(frame, "{\"type\":\"response\"}"),
+            _ => panic!("third call must be cached"),
+        }
+        // Non-cacheable results (5xx) are not kept.
+        let transient = format!("idem-{}", new_uuid());
+        let slot = match idempotency_begin(&transient) {
+            IdempotencyStart::Run(slot) => slot,
+            _ => panic!("must run"),
+        };
+        idempotency_finish(&transient, &slot, "{}".to_string(), false);
+        assert!(matches!(
+            idempotency_begin(&transient),
+            IdempotencyStart::Run(_)
+        ));
+        // The cache stays bounded.
+        for i in 0..(KEPT_RESPONSES + 50) {
+            let id = format!("idem-bulk-{i}");
+            let slot = match idempotency_begin(&id) {
+                IdempotencyStart::Run(slot) => slot,
+                _ => panic!("must run"),
+            };
+            idempotency_finish(&id, &slot, "{}".to_string(), true);
+        }
+        assert!(idempotency_guard().entries.len() <= KEPT_RESPONSES);
+    }
+
+    #[tokio::test]
+    async fn retried_message_post_is_replayed_instead_of_rerun() {
+        let dir = scratch("rpc-idem");
+        let ctx = ctx_for(&dir);
+        // The first set hides "a".
+        let first = only_rpc_frame(
+            &handle(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "idem-set-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/hidden-agents/set",
+                        "body": {"agentId": "a", "hidden": true},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(first["result"]["status"], 200);
+        // The retry carries a different body but the same requestId: the cached
+        // frame wins and "b" must not be hidden.
+        let retry = only_rpc_frame(
+            &handle(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "idem-set-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/hidden-agents/set",
+                        "body": {"agentId": "b", "hidden": true},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(retry, first, "replay must return the cached frame");
+        let state = only_rpc_frame(
+            &handle(
+                &ctx,
+                "rpc",
+                &http_request("idem-read-1", "GET", "/v1/hidden-agents", Value::Null),
+            )
+            .await,
+        );
+        let hidden = state["result"]["body"]["agents"].as_array().cloned().unwrap_or_default();
+        let ids: Vec<Option<&str>> = hidden
+            .iter()
+            .map(|entry| entry.get("agentId").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec![Some("a")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

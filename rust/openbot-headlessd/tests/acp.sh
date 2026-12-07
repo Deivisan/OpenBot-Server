@@ -32,7 +32,8 @@ command -v python3 >/dev/null 2>&1 || { say "python3 not found"; exit 1; }
 
 cleanup() {
   if [ -n "${pid:-}" ]; then kill -TERM "$pid" 2>/dev/null || true; fi
-  rm -rf "$run"
+  if [ -n "${pid2:-}" ]; then kill -TERM "$pid2" 2>/dev/null || true; fi
+  rm -rf "$run" "${run2:-}"
 }
 trap cleanup EXIT INT TERM
 
@@ -89,5 +90,46 @@ grep -q '"stop_reason":"end_turn"' "$run/chat.json" && ok "prompt resolved by th
 kill -TERM "$pid" 2>/dev/null || true
 while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
 pid=""
+
+# --- interrupt: session/cancel ends the running turn (POST /v1/cancel) -------
+run2=$(mktemp -d /tmp/openbot-headlessd-cancel.XXXXXX)
+sock2="$run2/control.sock"
+cat >"$run2/fake-agent" <<EOF
+#!/bin/sh
+exec env FAKE_AGENT_HANG=1 python3 "$here/fake-agent.py" "\$@"
+EOF
+chmod +x "$run2/fake-agent"
+
+OPENBOT_HEADLESS_CONTROL_DIR="$run2" \
+OPENBOT_HEADLESS_WORKDIR="$here/.." \
+OPENBOT_HEADLESS_ACP_BIN="$run2/fake-agent" \
+OPENBOT_HEADLESS_LOG="$run2/host.log" \
+${wrap:+$wrap} "$bin" >"$run2/daemon.log" 2>&1 &
+pid2=$!
+i=0
+while [ ! -S "$sock2" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+i=0
+while [ "$i" -lt 60 ]; do
+  curl -sS --max-time 5 --unix-socket "$sock2" http://x/v1/status | grep -q '^agent_state=ready' && break
+  sleep 0.5; i=$((i + 1))
+done
+
+# start a turn that the fake agent holds until cancelled
+curl -sS --max-time 30 -o "$run2/chat.json" -w '%{http_code}' \
+  -X POST -H 'content-type: application/json' \
+  -d '{"text":"hold","timeout_s":20}' --unix-socket "$sock2" http://x/v1/chat >"$run2/code" &
+chat_pid=$!
+sleep 1
+cancel_body=$(curl -sS --max-time 5 -X POST --unix-socket "$sock2" http://x/v1/cancel || true)
+printf '%s' "$cancel_body" | grep -q '"cancelled":true' && ok "cancel sent to the agent" ||
+  no "cancel body: $cancel_body"
+wait "$chat_pid" 2>/dev/null || true
+code=$(cat "$run2/code")
+[ "$code" = "200" ] && ok "cancelled chat answered 200" || no "cancelled chat answered $code: $(cat "$run2/chat.json")"
+grep -q '"stop_reason":"cancelled"' "$run2/chat.json" && ok "stop reason is cancelled" ||
+  no "cancelled body: $(cat "$run2/chat.json")"
+kill -TERM "$pid2" 2>/dev/null || true
+while kill -0 "$pid2" 2>/dev/null; do sleep 0.1; done
+pid2=""
 
 [ "$fail" -eq 0 ] && say "PASS" || { say "FAILED"; exit 1; }

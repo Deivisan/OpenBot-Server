@@ -5,7 +5,7 @@ project depends on. The **agent stays TypeScript** (`opencode acp`): only the ho
 process changed.
 
 ```
-openbot-headlessd 0.0.2  ·  1.2 MB binary  ·  5 MB RSS  ·  17 threads (16 cores)
+openbot-headlessd 0.0.4  ·  1.2 MB binary  ·  5 MB RSS idle  ·  17 threads (16 cores)
 ```
 
 Measured against the Bun host on the same machine and workload (see
@@ -23,6 +23,8 @@ Measured against the Bun host on the same machine and workload (see
 
 The contract is a unix socket with JSON, one line per status field:
 
+### Local control socket
+
 | Route | Returns |
 |---|---|
 | `GET /v1/status` | `key=value` lines — what `openbot-headless status` and the panel read |
@@ -31,7 +33,28 @@ The contract is a unix socket with JSON, one line per status field:
 | `GET /v1/models` | the agent's model list (`availableModels`, `currentModelId`) |
 | `POST /v1/model` | `{"value":"provider/model"}` — switches the model for the session |
 | `POST /v1/chat` | `{"text":"…","timeout_s":180}` → `{"reply","stop_reason","ms"}` |
+| `POST /v1/cancel` | `{"cancelled":bool}` — `session/cancel` to the running turn |
 | `GET /v1/logs?n=60` | tail of the host log |
+
+### Remote transport (the phone)
+
+`OPENBOT_HEADLESS_PUBLISH=1` publishes the host and serves the app over the same
+protocol the Bun host does, implemented in `remote.rs`, `signal.rs` and `rpc.rs`:
+
+- account session decrypt + host register + Signal ticket + Signal websocket;
+- WebRTC answerer (the phone always offers), ICE trickle with pre-answer buffering;
+- Ed25519 auth handshake on the `rpc` channel (ticket verified against the
+  account's JWKS, claims cross-checked with `peer-ready`, `auth-ready` signed by
+  the host key in `openbot-team-server-v2.json`);
+- `http.request` RPC — compatibility, agents, conversation/page, messages,
+  interrupt, retry-turn, sidebar/hidden/colors/pins/notification state, model
+  lists, `runtime-snapshot`;
+- `events` channel with contiguous sequencing, live `turn-started` +
+  `conversation-delta` streaming while the ACP agent produces text;
+- request idempotency for non-GET calls (replayed within 1000 entries / 4 Mi chars
+  instead of re-running a turn).
+
+`docs/rust-remote-protocol.md` is the wire specification this follows.
 
 `/v1/status` answers **without** the agent, without the chroot and without a
 database: if the agent is dead or still starting, the socket still answers. That is
@@ -186,13 +209,18 @@ one variable (`OPENBOT_HEADLESS_HOST_BIN`) and switching back is removing it.
 
 ## What it does not do yet
 
-- **WebRTC signalling and the team API** (the official app's transport). The panel,
-  `openbotctl`, the watchdog and the module never touch them; the phone app does.
-  This is the next milestone, and it is why `/v1/status` says
-  `server_message=the remote host is not published`.
-- **Central auth / login** — `account=signed_out` is reported, not negotiated.
+- **`files` channel** (attachments and downloads) and the `desktop` channel
+  (remote screen). Both answer a protocol-consistent "unsupported" today; the app
+  hides them when the corresponding capability is not advertised.
+- **`agent-tasks` / `agent-threads` routes** (the task-based chat surface) and the
+  queue controls (`queue/cancel`, `steer`, `reorder`). The legacy per-agent
+  conversation works.
+- **Wire adapters for protocol 4–8**: peers below protocol 9 get
+  `client_update_required` (426) by design.
+- **Home moves (`go-away`) and `resumeToken`** — a Signal blip reconnects with a
+  fresh ticket and a fixed 5 s wait instead of the bridge's backoff/resume.
 - **SQLite stores** (agents, mailbox, teams) — chat works through the ACP session
-  without them; persistence is a separate port.
+  and the read-only projections; the Rust host never writes mailbox state.
 
 Everything else the module needs is here and tested: `sh tests/smoke.sh` starts the
 host with a nonexistent agent, checks the socket contract and asserts a fast
