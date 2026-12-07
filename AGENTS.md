@@ -36,6 +36,7 @@ module/                     módulo KernelSU: service.sh, watchdog, painel, open
 rust/openbot-headlessd/     host Rust (axum + ACP), tests/{smoke,acp,e2e-agent,remote-e2e}.sh
 scripts/verify-headless.sh  todos os gates de PC num comando
 scripts/check-host-sync.sh  overlay aditivo + atraso do fork
+ROADMAP.md                  fila priorizada do host Rust (P0–P3, rotas, esforço)
 docs/                       arquitetura, medições, auditoria, test-gates, releases
 container/, termux/         execução sem root (Docker/termux)
 ```

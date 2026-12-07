@@ -204,7 +204,8 @@ expected to work the same — the contracts are shell + socket, nothing vendor-s
 
 ## What does not work yet
 
-Honest list; each item is a missing route or channel, not a bug:
+Honest list; each item is a missing route or channel, not a bug. The prioritised queue,
+with the routes and the effort behind each item, is in [ROADMAP.md](ROADMAP.md).
 
 - **Remote desktop / `desktop` channel** — a headless host has no screen to share, and the
   capability is not advertised, so the app hides the screen.

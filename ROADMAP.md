@@ -1,0 +1,182 @@
+# Roadmap — Rust host (`rust/openbot-headlessd`)
+
+State at `bcc528d` (2026-12-07): the remote path is complete and validated offline
+(pairing → auth → RPC → streaming chat → attachments → interrupt → queue), the gate is
+green (`cargo build`, 70 unit tests, smoke 26, acp, remote-e2e, `VERIFY PASS`), and the
+host answers **80 % of daily use / 58 % of every screen**.
+
+This file is the queue of what is left, ordered by what a person notices first. It is
+not a wish list: every item names the route or the file it touches.
+
+## How to read this
+
+- **P0** — correctness of what already ships. Small, no new surface.
+- **P1** — the biggest daily-use hole: the task/thread surface.
+- **P2** — the config/admin screens, split in two slices.
+- **P3** — optional; decide when the rest is done.
+- **Out of scope** — refused on purpose, with the reason.
+- **S** ≤ 2 h · **M** ≤ 1 day · **L** several days.
+
+Rule that already holds and must keep holding: **a capability is advertised in
+`GET /v1/compatibility` only when every route behind it exists.** The remote e2e now
+treats a `SKIP` as a failure, so a route that regresses to `unsupported` breaks the
+gate instead of passing silently.
+
+## P0 — solid ground
+
+Found in review. None of these loses a message today, but each one is a real trap.
+
+| # | Problem | Where | Fix | Effort |
+|---|---|---|---|---|
+| P0.1 | `storage::usage` walks the workdir and runs `df` on the async runtime; a huge workdir pins a worker thread | `src/storage.rs` | `spawn_blocking` for the walk and `df` | S |
+| P0.2 | `threads` runs one `sqlite3` process per query (N+1 on many threads) | `src/threads.rs` | cache `table_exists`, batch the reads into one query | S |
+| P0.3 | read-state monotonicity is read-then-write in Rust; two concurrent `agent-threads/read` can move the cursor backwards | `src/threads.rs` | put the comparison in the SQL `WHERE` (`last_read_at < ?`) | S |
+| P0.4 | `sqlite3` CLI runs without `PRAGMA foreign_keys=ON`, so `ON DELETE CASCADE` never fires: deleting a thread leaves rows in `projection_turns`, `projection_thread_activities`, `projection_thread_read_baselines`, `projection_provider_sessions` | every `sqlite3` call | one helper that always prefixes the pragma; a test that deletes a thread and asserts the child rows are gone | M |
+| P0.5 | a queued turn that fails is dropped from the queue without telling the app (the sync path emits `error`) | `src/queue.rs` + `src/rpc.rs` | emit the same `error` frame with `retry` from the worker | S |
+| P0.6 | an entry stuck in `running` (worker task died) has no timeout or reconciliation; only a restart clears it | `src/queue.rs` | reap `running` entries on boot and when the worker exits, then re-arm the worker | M |
+| P0.7 | `storage`'s attachment `path` check is lexical (`starts_with` + parent name) | `src/storage.rs` | canonicalise both sides before comparing | S |
+
+### P0.8 group — bridge parity with the 2026-12-06 audit
+
+The audit's P0 list was written against the Bun bridge. Verify each one in
+`src/remote.rs` / `src/signal.rs` before assuming it is done; `resumed` is **not**
+handled today (`grep resumed src/` is empty), so at least that one is open.
+
+| # | Item | Check | Effort |
+|---|---|---|---|
+| P0.8 | `peer-ready` with `resumed: true` re-keys the connection by `sessionId` instead of opening a second one | absent in `remote.rs` | M |
+| P0.9 | `hello.goAway = true`; backoff + jitter; 60 s hold on `rate_limited`/1008 | `src/signal.rs` reconnect loop | M |
+| P0.10 | `ready` deadline (30 s) and periodic `turn-refresh` (4 min) | `src/remote.rs` | M |
+| P0.11 | `permission_denied` is not terminal for the host; `host_busy` is | `src/signal.rs:1568` treats it as fatal today | S |
+
+## P1 — the task/thread surface (L)
+
+This is the one screen a daily user misses: the app's **Tasks** tab. Threads already
+rename/delete/page and carry read state; what does not exist is the task object on top
+of them. The fork has **only the contracts** for this (`packages/contracts/src/team-protocol/`),
+no reference implementation, so it is design + build, not a port.
+
+### What the contract asks for
+
+| Capability | Routes |
+|---|---|
+| `agent-tasks-v1` | `/v1/agent-tasks/{list,read,start,send,stop,close,reopen}` |
+| `agent-thread-replies-v1` | `/v1/agent-threads/send-reply` |
+| `agent-thread-files-v1` | `/v1/agent-threads/{start-with-files,send-with-files}` |
+| `agent-archived-threads-v1` | `/v1/agent-threads/list-archived` |
+| `agent-thread-branches-v1` | `/v1/agent-threads/{branch,branches}` |
+| `agent-thread-requests-v1` | `/v1/agent-thread-requests/list` |
+| `agent-waits-v1` | `/v1/agent-waits/{list,cancel}` |
+| `agent-queue-task-v1` | `/v1/agent-tasks/from-queued-message` |
+
+### Slices
+
+1. **Task core** — `projection_tasks` (id, agent, thread, title, state
+   `idle|queued|running|closed`, timestamps, last message), the seven routes, a
+   `tasks-changed` event. A task owns one thread; `start` opens a thread and a turn,
+   `send` posts into it through the existing queue, `stop` interrupts, `close`/`reopen`
+   move the state and feed the archive listing.
+2. **Files, replies, archive** — `start-with-files`/`send-with-files` reuse the
+   attachment draft path already in `src/files.rs`; `send-reply` maps `replyToMessageId`
+   onto the existing message shape; `list-archived` pages closed tasks.
+3. **Branches, requests, waits, queue→task** — branch links
+   (`sourceTaskId`, `sourceMessageId`, `throughMessageId`), cross-agent request list,
+   wait records for routines, and promoting a queued delivery into a task.
+
+Each slice advertises its capabilities only when its routes are in and covered by
+`tests/remote-e2e.sh` extras.
+
+Expected effect: **Threads/tasks 60 % → ~95 %**, and the Tasks tab stops being empty.
+
+## P2 — providers and admin
+
+The app gates **31 capabilities this host does not advertise**, 16 of them `provider-*`.
+The domestic filter removes the enterprise ones; what is left is genuinely useful at
+home, because the providers and the agent defaults are configured on this host.
+
+### Slice A — providers and models (M)
+
+| Capability | Why it matters here |
+|---|---|
+| `providers-v2` … `providers-v8` | API-key state/set/clear, code-login start/submit/cancel, runtime status/download/cancel/check-updates |
+| `provider-accounts-v1`, `provider-account-keys-v1`, `provider-account-code-v1`, `provider-account-api-keys-v1`, `provider-account-pool-v1`, `provider-account-pool-strategy-v1`, `provider-use-v1`, `provider-default-v1`, `provider-environment-v1`, `provider-sign-out-v1`, `provider-usage-reset-v1` | account switching and usage on the phone |
+| `agent-model-inputs-v1` | which models take image/PDF |
+| `model-visibility-v1` | which models appear in the picker |
+| `prompt-cache-ttl-v1`, `prompt-cache-ttl-pi-v1` | cache lifetime per provider |
+| `context-compaction-sizes-v1`, `claude-compact-window-v1`, `cache-expiry-compaction-v1` | compaction sizes |
+| `acp-registry-v1` | install/remove ACP agents |
+| `custom-agents-v1`, `custom-provider-harness-v1`, `custom-provider-edit-v1` | hand-written agent/provider definitions |
+
+Keys never enter git: they live in `userData` with `0600`, and only the shape is
+mirrored in `Banco-Api/config-templates/opencode/`.
+
+### Slice B — agent and host settings (M)
+
+| Capability | Routes |
+|---|---|
+| `agent-admin-v1` | `/v1/admin/agents/settings[/update]` (access, autoApprove) |
+| `agent-host-settings-v1` | `/v1/admin/agents/host-settings[/update]` (computerUse, allowAutomation, busyMessageMode) |
+| `agent-defaults-v1` | `/v1/admin/agents/defaults[/update,/choice]` |
+| `agent-instructions-v1` | `/v1/admin/agents/instructions[/save]` (AGENTS.md / CLAUDE.md, expected-hash) |
+| `agent-session-settings-v1` | `/v1/admin/agents/session-settings[/set,/reset]` |
+| `agent-backup-models-v1` | `/v1/admin/agents/backup-models[/update]` |
+| `background-processes-v1` | `/v1/admin/background-processes/{list,stop}` |
+| `agent-usage-limit-v1`, `agent-memory-limit-v1`, `agent-task-limit-v1`, `agent-speed-v1`, `agent-fast-mode-v1` | per-agent limits and speed |
+| storage quotas (`storage-channel-v1`) | per-channel size caps |
+
+Expected effect: **Server config 45 % → ~85 %**, **every screen 58 % → ~75 %**.
+
+## P3 — optional
+
+- **Voice** — `agent-voices-v1` (voice model per agent), live voice and side questions.
+  Read the routes first: most of live voice is a client-side audio path, so the host
+  may only need the settings half. Estimate after that reading, not before.
+- **Channels / connectors** — `GET /v1/channels` already answers from
+  `projection_channels`, but nothing populates it. A Telegram/WhatsApp bridge is a
+  separate project (the fork ships `packages/whatsapp`), not a route to add here.
+- **`attention-queue-v1`** — nice for a phone that runs many agents; depends on P1.
+
+## Out of scope (refused on purpose)
+
+| Item | Reason |
+|---|---|
+| `desktop` channel, remote screen | a headless host has no screen to share; the capability stays unadvertised |
+| `browser-control`, `browser-view` | no engine on the host; a visible page is the opposite of headless |
+| protocol 4–8 adapters | peers below protocol 9 get `client_update_required` (426) by design |
+| teams, invites, `/v1/direct/*`, `/v1/identity`, `/v1/me` | single-user host; identity is the paired phone |
+| CRM, email, vault, analytics, workflows/credits | enterprise surface; nothing here uses it |
+| mailbox store writes beyond the projections | the host owns agents, threads, messages, reads, attachments, memories, routines, pins, reactions, UI state — and nothing else |
+
+## Infra, deploy, release
+
+| # | Item | Detail |
+|---|---|---|
+| I.1 | **Rust as the shipped default** | `bun/openbot-headless.conf.example` still has no `OPENBOT_HEADLESS_HOST_BIN` line; add a rust example conf and make `openbot-host-mode rust` the documented default, Bun as the rollback |
+| I.2 | **`module/bin/selftest.sh`** | still missing (open since the 2026-12-06 audit); it is the check the module runs after an update |
+| I.3 | **Release** | bump version, tag, and run `scripts/verify-headless.sh --fork` so both hosts are green before publishing |
+| I.4 | **Doc mirrors** | `README.md`/`README.pt-BR.md` and `docs/index.html`/`pt-br.html` move together; this roadmap stays single-language unless a PT-BR mirror is asked for |
+| I.5 | **`docs/rust-vs-bun.md`** | the "Status" and "Why we did not do it (yet)" sections still describe the host as a reference branch; rewrite them for the Rust-only reality |
+
+## Tracking
+
+Order of work: **P0 → P0.8 group → P1 → P2A → P2B → I.1/I.2 → release**, with P3 and I.5
+folded in when they are cheap. Each slice is its own branch/worktree, one atomic
+`feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
+before the merge — the same rule that produced `bcc528d`.
+
+| Area | Now | After P1 | After P2 |
+|---|---|---|---|
+| Transport | 90 % | 90 % | 90 % |
+| Day-to-day chat | 93 % | 95 % | 95 % |
+| Attachments | 85 % | 90 % | 90 % |
+| Agents | 88 % | 95 % | 98 % |
+| Sidebar & UI state | 100 % | 100 % | 100 % |
+| Search, reactions, pins | 95 % | 95 % | 95 % |
+| Threads / tasks / queue | 60 % | ~95 % | ~95 % |
+| Server config | 45 % | 45 % | ~85 % |
+| Channels, voice, browser, desktop | 5 % | 5 % | 5 % |
+| **Daily use** | **80 %** | **~88 %** | **~95 %** |
+| **Every screen** | **58 %** | **~65 %** | **~75 %** |
+
+The last two columns are estimates with a stated basis (routes in the contract, screens
+that gate on them); the "Now" column is measured against the app.

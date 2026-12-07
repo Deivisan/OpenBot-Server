@@ -204,7 +204,8 @@ funcionar igual — os contratos são shell + socket, nada específico de fabric
 
 ## O que ainda não funciona
 
-Lista honesta; cada item é rota ou canal ausente, não bug:
+Lista honesta; cada item é rota ou canal ausente, não bug. A fila priorizada, com as rotas
+e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md).
 
 - **Desktop remoto / canal `desktop`** — host headless não tem tela para compartilhar, e a
   capability não é anunciada, então o app esconde a tela.
