@@ -91,49 +91,35 @@ test (unit + `tests/remote-e2e.sh` where the transport is crossed).
 
 Measured effect: **Threads/tasks/queue 60 % → 74 %**, and the Tasks tab is populated.
 
-## P2 — providers and admin
+## P2 — providers and host admin — REFUSED (2026-12-07)
 
-The app gates **31 capabilities this host does not advertise**, 16 of them `provider-*`.
-The domestic filter removes the enterprise ones; what is left is genuinely useful at
-home, because the providers and the agent defaults are configured on this host.
+**Decision: the agent backend is `opencode` and nothing else, and the phone is managed
+through the KernelSU panel, `openbotctl` and the module updater.** That removes the two
+blocks this section used to plan, without writing a route:
 
-### Slice A — providers and models (M)
+- **providers/MCP/skills (45 codecs)** — `provider-accounts-v1` is sign-in/pool/usage of
+  *other* backends (Claude, Codex, Mistral, Antigravity), `custom-provider-*` writes
+  hand-made provider definitions, `mcp-v1` edits the agent's MCP servers, `skills-*` and
+  `library-folders-*` are the skills marketplace. With one ACP agent those screens have
+  nothing to manage: the agent's own config (`opencode.json`) is the source of truth, and
+  keys never need to travel to the app.
+- **host admin (30 codecs)** — `host-restart`, `host-update`/`release`, `host-appearance`,
+  `host-personality`, `host-turn-limits`, `host-voice-model`, `host-key-rotation`,
+  `host-signal-home`, `workspace-directory`, `local-servers`, `mac-apps-limit`. The panel
+  already does restart/stop/logs/metrics and the module updater does releases; these
+  screens would duplicate a surface that exists and is tested on the device.
 
-| Capability | Why it matters here |
-|---|---|
-| `providers-v2` … `providers-v8` | API-key state/set/clear, code-login start/submit/cancel, runtime status/download/cancel/check-updates |
-| `provider-accounts-v1`, `provider-account-keys-v1`, `provider-account-code-v1`, `provider-account-api-keys-v1`, `provider-account-pool-v1`, `provider-account-pool-strategy-v1`, `provider-use-v1`, `provider-default-v1`, `provider-environment-v1`, `provider-sign-out-v1`, `provider-usage-reset-v1` | account switching and usage on the phone |
-| `agent-model-inputs-v1` | which models take image/PDF |
-| `model-visibility-v1` | which models appear in the picker |
-| `prompt-cache-ttl-v1`, `prompt-cache-ttl-pi-v1` | cache lifetime per provider |
-| `context-compaction-sizes-v1`, `claude-compact-window-v1`, `cache-expiry-compaction-v1` | compaction sizes |
-| `acp-registry-v1` | install/remove ACP agents |
-| `custom-agents-v1`, `custom-provider-harness-v1`, `custom-provider-edit-v1` | hand-written agent/provider definitions |
+Kept from the old slice B because they are served and useful: `agent-admin-v1`,
+`agent-host-settings-v1`, `agent-defaults-v1`, `agent-instructions-v1`,
+`agent-session-settings-v1`, `agent-backup-models-v1`, `agent-folders-v1`, the per-agent
+limits, `background-processes-v1`, `storage-channel-v1` and the cache/compaction windows.
 
-Keys never enter git: they live in `userData` with `0600`, and only the shape is
-mirrored in `Banco-Api/config-templates/opencode/`.
-
-### Slice B — agent and host settings (M)
-
-| Capability | Routes |
-|---|---|
-| `agent-admin-v1` | `/v1/admin/agents/settings[/update]` (access, autoApprove) |
-| `agent-host-settings-v1` | `/v1/admin/agents/host-settings[/update]` (computerUse, allowAutomation, busyMessageMode) |
-| `agent-defaults-v1` | `/v1/admin/agents/defaults[/update,/choice]` |
-| `agent-instructions-v1` | `/v1/admin/agents/instructions[/save]` (AGENTS.md / CLAUDE.md, expected-hash) |
-| `agent-session-settings-v1` | `/v1/admin/agents/session-settings[/set,/reset]` |
-| `agent-backup-models-v1` | `/v1/admin/agents/backup-models[/update]` |
-| `background-processes-v1` | `/v1/admin/background-processes/{list,stop}` |
-| `agent-usage-limit-v1`, `agent-memory-limit-v1`, `agent-task-limit-v1`, `agent-speed-v1`, `agent-fast-mode-v1` | per-agent limits and speed |
-| storage channel files (`storage-channel-v1`) | listing of the files a channel owns (the codec has no quota route) |
-
-Everything above is served. Measured after the batch: **Server config 45 % → 62 %**,
-**every screen 58 % → 63 %** (the remaining share is Slice A and the screens P3 lists).
-
-Known gap, recorded because it is invisible on the wire: the settings stores
-(`session-settings.json`, `agent-settings.json`, `limits.json`, …) load, mutate and save
-without a per-file lock, so two concurrent `set` calls can lose one write. The fix belongs in
-`settings.rs` as a serialised `mutate`, not as a lock in every route.
+What this does to the remaining work: the in-scope queue drops from 140 codecs to **~65**
+(routine extras 12, task/thread extras 6, and ~47 small UI/chat ones of which roughly half
+are marketplace/app-side and go too). The missing screens drop from ~9 to **2–3**: the
+Tasks tab remainder, the routine extras, and chat niceties (notification rules, queue UI,
+plan cards). The percentages in `README.md` still measure the app, not this scope, so they
+do not move — the *target* does.
 
 ## P3 — optional
 
@@ -154,6 +140,8 @@ without a per-file lock, so two concurrent `set` calls can lose one write. The f
 | protocol 4–8 adapters | peers below protocol 9 get `client_update_required` (426) by design |
 | teams, invites, `/v1/direct/*`, `/v1/identity`, `/v1/me` | single-user host; identity is the paired phone |
 | CRM, email, vault, analytics, workflows/credits | enterprise surface; nothing here uses it |
+| provider/MCP/skills admin (45 codecs) | `opencode` is the only agent backend; its config is the source of truth and keys never travel to the app (P2, 2026-12-07) |
+| host restart/update/appearance/personality/turn-limits/voice/key-rotation (30 codecs) | the panel, `openbotctl` and the module updater already own that surface on the device |
 | mailbox store writes beyond the projections | the host owns agents, threads, messages, reads, attachments, memories, routines, pins, reactions, UI state — and nothing else |
 
 ## Infra, deploy, release
@@ -168,7 +156,7 @@ without a per-file lock, so two concurrent `set` calls can lose one write. The f
 
 ## Tracking
 
-Order of work: **P2A (providers/MCP admin) → P1 remainder (replies/files/requests/waits) → host admin → release**, with P3 and I.5
+Order of work: **P1 remainder (replies/with-files/requests/waits) → routine extras → chat/notification niceties → release**, with P3 and I.5
 folded in when they are cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
 before the merge — the same rule that produced `bcc528d`.

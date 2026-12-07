@@ -212,13 +212,16 @@ e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md).
 - **Desktop remoto / canal `desktop`** — host headless não tem tela para compartilhar, e a
   capability não é anunciada, então o app esconde a tela.
 - **Controle de navegador** — o host expõe lista de abas vazia e não anuncia `browser-control`.
-- **Superfície de tarefas/threads** — renomear/apagar/estado de leitura/paginação,
-  branches e tarefa iniciar/enviar/parar/fechar/reabrir existem; respostas em thread,
-  edição de tarefa e paginação do histórico de tarefas não.
-- **Telas de admin** — providers e MCP, reiniciar/atualizar/aparência do host, limites de
-  turno, modelo de voz, regras de notificação e canais/conectores ainda não existem (pastas
-  de agente, session settings, limites por agente, modelos de backup, cache/compactação e
-  processos em background existem).
+- **Respostas e arquivos em thread** — renomear/apagar/estado de leitura/paginação,
+  branches, tarefa iniciar/enviar/parar/fechar/reabrir e fila→tarefa existem; respostas em
+  thread, iniciar/enviar com arquivos, requests entre agentes e waits não.
+- **Extras de rotina e miúdos de chat** — flows/results/run-command de rotina, regras de
+  notificação, detalhes de UI da fila e plan cards ainda faltam.
+- **Providers/MCP/skills admin e reiniciar/atualizar/aparência do host — fora de escopo por
+  decisão.** O backend é o `opencode`, cujo próprio config é a fonte de verdade e onde as
+  chaves ficam, e o aparelho é gerenciado pelo painel, `openbotctl` e o updater do módulo.
+  Essas telas ficam escondidas; ~183 dos 248 codecs que este host não serve estão fora de
+  escopo por isso e pelos motivos enterprise abaixo.
 - **Voz (live) e side questions** — não implementados.
 - **Adaptadores de protocolo 4–8** — pares abaixo do protocolo 9 recebem
   `client_update_required` (426) por decisão de produto; não há down-conversion.

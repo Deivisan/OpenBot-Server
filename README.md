@@ -216,13 +216,16 @@ with the routes and the effort behind each item, is in [ROADMAP.md](ROADMAP.md).
   capability is not advertised, so the app hides the screen.
 - **Browser control** — the host exposes an empty tab list and does not advertise
   `browser-control`.
-- **Tasks/threads surface** — rename/delete/read state/paging, branches and task
-  start/send/stop/close/reopen exist; thread replies, task editing and task history paging do
-  not.
-- **Admin screens** — provider and MCP management, host restart/update/appearance, turn
-  limits, voice model, notification rules and channels/connectors do not exist yet (agent
-  folders, session settings, per-agent limits, backup models, cache/compaction and background
-  processes do).
+- **Thread replies and files** — rename/delete/read state/paging, branches, task
+  start/send/stop/close/reopen and queue→task exist; thread replies, start/send with files,
+  cross-agent thread requests and waits do not.
+- **Routine extras and chat niceties** — routine flows/results/run-command, notification
+  rules, queue UI details and plan cards are still missing.
+- **Providers/MCP/skills admin and host restart/update/appearance — refused by decision.**
+  The agent backend is `opencode`, whose own config is the source of truth and where keys
+  stay, and the phone is managed through the panel, `openbotctl` and the module updater.
+  Those screens stay hidden; ~183 of the 248 app codecs this host does not serve are out of
+  scope for that and for the enterprise reasons below.
 - **Voice (live) and side questions** — not implemented.
 - **Protocol 4–8 adapters** — peers below protocol 9 get `client_update_required` (426) by
   design; there is no down-conversion.

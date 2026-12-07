@@ -113,11 +113,15 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 - Rust — **51 capabilities anunciadas** (46 antes da leva de 2026-12-07), de 294 codecs
   v1 do app. **Completude: 85% do uso diário, 63% de todas as telas** — tabela por área
   no `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
-- Rust — falta, em ordem de valor: providers/MCP/skills admin (45 codecs), host admin
-  (restart/update/appearance/limites/voz/chaves, 30), extras de task/thread (replies,
-  with-files, requests, waits, ui-blocks, 6), extras de rotina (flows/results/
-  run-command, 12). Fora de escopo por decisão: canais/conectores, push/live-activity,
-  browser, voz live, desktop remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
+- Rust — **escopo fechado em 2026-12-07**: o backend é só `opencode` e o aparelho é
+  gerenciado pelo painel/`openbotctl`/updater do módulo, então **providers/MCP/skills
+  admin (45 codecs) e host admin (30) saem de escopo por decisão** (ROADMAP P2). Falta de
+  verdade, em ordem: extras de task/thread (replies, with-files, requests, waits — 6),
+  extras de rotina (flows/results/run-command — 12) e ~22 miúdos de chat/notificação
+  (notification rules, queue-hold, plan cards, ui-blocks, context-usage). Dos 248 codecs
+  ausentes, ~183 são fora de escopo; o alvo em escopo caiu de 140 para ~65.
+  Fora de escopo também: canais/conectores, push/live-activity, browser, voz live, desktop
+  remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
 - Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **144 testes** e 9
   blocos (shell, painel, controller, host mode, build release, `cargo test`, `smoke.sh`,
   `acp.sh`, `remote-e2e.sh`). O HEAD de referência é o último commit de `master`, que fica à
