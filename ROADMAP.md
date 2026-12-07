@@ -124,7 +124,13 @@ mirrored in `Banco-Api/config-templates/opencode/`.
 | `agent-usage-limit-v1`, `agent-memory-limit-v1`, `agent-task-limit-v1`, `agent-speed-v1`, `agent-fast-mode-v1` | per-agent limits and speed |
 | storage channel files (`storage-channel-v1`) | listing of the files a channel owns (the codec has no quota route) |
 
-Expected effect: **Server config 45 % → ~85 %**, **every screen 58 % → ~75 %**.
+Everything above is served. Measured after the batch: **Server config 45 % → 62 %**,
+**every screen 58 % → 63 %** (the remaining share is Slice A and the screens P3 lists).
+
+Known gap, recorded because it is invisible on the wire: the settings stores
+(`session-settings.json`, `agent-settings.json`, `limits.json`, …) load, mutate and save
+without a per-file lock, so two concurrent `set` calls can lose one write. The fix belongs in
+`settings.rs` as a serialised `mutate`, not as a lock in every route.
 
 ## P3 — optional
 
