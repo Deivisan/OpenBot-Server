@@ -49,7 +49,7 @@ fn thread_title(body: &Value) -> Result<String, RpcError> {
 /// probing per query (the older DBs may lack the registry table, and that
 /// must neither block nor cost a process per call site). Best-effort: any
 /// failure reads as "[table] absent", matching the previous behaviour.
-async fn existing_tables(ctx: &Ctx, names: &[&str]) -> Vec<String> {
+pub(super) async fn existing_tables(ctx: &Ctx, names: &[&str]) -> Vec<String> {
     if names.is_empty() {
         return Vec::new();
     }
@@ -77,7 +77,7 @@ fn has_table(existing: &[String], name: &str) -> bool {
 }
 
 /// 404 when the agent is not listed at all (mirrors `requireListedAgent`).
-async fn require_agent(ctx: &Ctx, agent_id: &str) -> Result<Option<String>, RpcError> {
+pub(super) async fn require_agent(ctx: &Ctx, agent_id: &str) -> Result<Option<String>, RpcError> {
     let agents = load_agents(ctx).await?;
     match agents.iter().find(|row| row.id == agent_id) {
         Some(agent) => Ok(agent.thread_id.clone()),

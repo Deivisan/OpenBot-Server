@@ -82,6 +82,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+#[path = "tasks.rs"]
+mod tasks;
 #[path = "threads.rs"]
 mod threads;
 
@@ -1053,6 +1055,24 @@ async fn dispatch_http(
                 .unwrap_or(0);
             let page = search_messages(ctx, &query_text, limit, offset).await?;
             Ok((http_result(200, page), Vec::new()))
+        }
+        // Agent tasks (agent-tasks-v1, slice 1): list/read/stop/close/
+        // reopen over the thread registry. start/send are not served
+        // yet, so `agent-tasks-v1` is not announced in compatibility.
+        ("POST", ["v1", "agent-tasks", "list"]) => {
+            Ok((http_result(200, tasks::list(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-tasks", "read"]) => {
+            Ok((http_result(200, tasks::read(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-tasks", "stop"]) => {
+            Ok((http_result(200, tasks::stop(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-tasks", "close"]) => {
+            Ok((http_result(200, tasks::close(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-tasks", "reopen"]) => {
+            Ok((http_result(200, tasks::reopen(ctx, &body).await?), Vec::new()))
         }
         // Attachments. The app streams the bytes over the `files` channel
         // first and then calls this route with `bodyTransferId`.
@@ -4361,7 +4381,17 @@ async fn load_conversation(ctx: &Ctx, agent_id: &str) -> Result<Value, RpcError>
             "readState": empty_read_state(Value::Null),
         }));
     };
-    let meta = load_thread_meta(ctx, agent_id, &thread_id).await;
+    load_conversation_for_thread(ctx, agent_id, &thread_id).await
+}
+
+/// Conversation snapshot of one specific thread of an agent (the body
+/// of `load_conversation` once the thread is resolved).
+async fn load_conversation_for_thread(
+    ctx: &Ctx,
+    agent_id: &str,
+    thread_id: &str,
+) -> Result<Value, RpcError> {
+    let meta = load_thread_meta(ctx, agent_id, thread_id).await;
     let query = format!(
         "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
          WHERE thread_id = {} AND {PAGE_VISIBLE_FILTER} \
