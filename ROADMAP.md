@@ -160,15 +160,15 @@ without a per-file lock, so two concurrent `set` calls can lose one write. The f
 
 | # | Item | Detail |
 |---|---|---|
-| I.1 | **Rust as the shipped default** | `bun/openbot-headless.conf.example` still has no `OPENBOT_HEADLESS_HOST_BIN` line; add a rust example conf and make `openbot-host-mode rust` the documented default, Bun as the rollback |
-| I.2 | **`module/bin/selftest.sh`** | still missing (open since the 2026-12-06 audit); it is the check the module runs after an update |
-| I.3 | **Release** | bump version, tag, and run `scripts/verify-headless.sh --fork` so both hosts are green before publishing |
+| I.1 | **Rust as the shipped default** | `openbot-host-mode` requires `/etc/openbot-headless-rust.conf` and `-bun.conf` and symlinks `openbot-headless.conf` to the chosen one, but the repo ships **neither file** — on a fresh device `openbot-host-mode rust` answers "sem rust.conf". Add both templates (rust = the `HOST_BIN` line, bun = without it) and have the installer default to rust. Docs already say Rust is the default; the install path does not yet make it true. |
+| I.2 | ~~`module/bin/selftest.sh`~~ | **done**: `module/bin/selftest.sh` runs read-only checks after an update (host answers, socket, agent state) and exits non-zero on the first failure |
+| I.3 | **Release** | bump version, tag, and run `scripts/verify-headless.sh --fork` so both hosts are green before publishing. Not done on purpose: the batch is local until the owner approves the push |
 | I.4 | **Doc mirrors** | `README.md`/`README.pt-BR.md` and `docs/index.html`/`pt-br.html` move together; this roadmap stays single-language unless a PT-BR mirror is asked for |
-| I.5 | **`docs/rust-vs-bun.md`** | the "Status" and "Why we did not do it (yet)" sections still describe the host as a reference branch; rewrite them for the Rust-only reality |
+| I.5 | ~~`docs/rust-vs-bun.md` "Status"/"Why we did not do it"~~ | **done**: the file opens with "Status: the Rust host is the shipped server" and the scoreboard is current |
 
 ## Tracking
 
-Order of work: **P0 → P0.8 group → P1 → P2A → P2B → I.1/I.2 → release**, with P3 and I.5
+Order of work: **I.1 → P2A (providers/MCP admin) → P1 remainder (replies/files/requests/waits) → host admin → release**, with P3 and I.5
 folded in when they are cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
 before the merge — the same rule that produced `bcc528d`.
