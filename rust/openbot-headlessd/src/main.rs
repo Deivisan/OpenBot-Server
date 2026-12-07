@@ -106,7 +106,7 @@ fn status_text(app: &App) -> String {
         format!("memory_level={}", monitor::memory_level(total, available)),
         format!("memory_limit={total}"),
         format!("memory_available={available}"),
-        "turn_limit=16".to_string(),
+        format!("turn_limit={}", monitor::turn_limit(total)),
         format!("agent={}", app.acp.command),
         format!("agent_state={agent_state}"),
         format!("config_loaded={}", u8::from(ready)),

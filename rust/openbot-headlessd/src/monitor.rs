@@ -23,6 +23,17 @@ fn first_kb(s: &str) -> u64 {
         .unwrap_or(0)
 }
 
+pub fn turn_limit(total_bytes: u64) -> u32 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if total_bytes <= 5 * GIB {
+        2
+    } else if total_bytes <= 10 * GIB {
+        8
+    } else {
+        16
+    }
+}
+
 pub fn memory_level(total: u64, available: u64) -> &'static str {
     let mib = 1024 * 1024;
     let critical = (256 * mib).max(total / 16);
