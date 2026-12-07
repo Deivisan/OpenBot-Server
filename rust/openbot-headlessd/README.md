@@ -389,19 +389,25 @@ Found in review, not blocking (none of these loses a message or exposes data):
 
 ## What it does not do yet
 
+The prioritised queue, with the routes and the effort behind each item, lives in
+[`ROADMAP.md`](../../ROADMAP.md). In short:
+
+- **Tasks** (`agent-tasks-v1` and the replies/files/branches/archive routes around
+  it): the per-agent conversation, threads, read state and the message queue work;
+  the task object on top of them does not exist yet.
+- **Providers and admin screens** — the provider/model admin routes and the
+  agent/host settings routes are not implemented, so their capabilities are not
+  advertised and the app hides those screens. The admin-shaped routes served are
+  host update status, machine metrics/alerts, timezone and storage.
 - **`desktop` channel** (remote screen) and browser control: the capabilities are
   not advertised, so the app hides those screens.
-- **`agent-tasks` / `agent-threads`** (the task-based surface) and queue controls
-  (`queue/cancel`, `steer`, `reorder`); the per-agent conversation works.
-- **Providers/MCP admin, storage and host admin screens** — routes not
-  implemented; capabilities are not advertised. The only admin-shaped route
-  served is the `…/admin/host/update/status` snapshot above.
 - **Direct member-to-member threads and identity routes** (`/v1/direct/*`,
   `/v1/identity`, `/v1/me`) — not implemented.
 - **Wire adapters for protocol 4–8**: peers below protocol 9 get
   `client_update_required` (426) by design.
 - **Home moves (`go-away`) and `resumeToken`** — a Signal blip reconnects with a
-  fresh ticket and a fixed 5 s wait instead of the bridge's backoff/resume.
+  fresh ticket and a fixed 5 s wait instead of the bridge's backoff/resume, and a
+  `peer-ready` carrying `resumed` is not handled yet.
 - **Mailbox store writes** — the host writes only the projection tables it owns
   (agents, threads, messages, reads, attachments, memories, routines, pins,
   reactions, UI state).
