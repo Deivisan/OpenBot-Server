@@ -7,8 +7,8 @@
 //!   3. Signal websocket: send the `hello` frame and stay connected
 //!
 //! No session token, machine token or Signal ticket is ever logged. The
-//! WebRTC peer/RPC transport for app chat is intentionally not here yet;
-//! this module only makes the host present (signed in, signal connected).
+//! WebRTC peer and the app RPC surface live in `signal.rs`/`rpc.rs`; this
+//! module only keeps the host present (signed in, Signal connected).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -242,7 +242,10 @@ async fn register(
         .await
         .context("register request failed")?;
     if !resp.status().is_success() {
-        bail!("register failed: HTTP {}", resp.status().as_u16());
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let body: String = body.chars().take(200).collect();
+        bail!("register failed: HTTP {status} {body}");
     }
     let value: Value = resp.json().await.context("register response is not JSON")?;
     if let Some(mt) = value.get("machineToken").and_then(Value::as_str) {
@@ -286,7 +289,10 @@ async fn ticket(
         .await
         .context("ticket request failed")?;
     if !resp.status().is_success() {
-        bail!("ticket failed: HTTP {}", resp.status().as_u16());
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let body: String = body.chars().take(200).collect();
+        bail!("ticket failed: HTTP {status} {body}");
     }
     let value: Value = resp.json().await.context("ticket response is not JSON")?;
     let ticket = value

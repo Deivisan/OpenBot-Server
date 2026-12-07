@@ -23,7 +23,12 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-const USER_DATA: &str = "/var/lib/openbot/.config/OpenBot";
+fn user_data() -> String {
+    std::env::var("OPENBOT_USER_DATA")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/var/lib/openbot/.config/OpenBot".to_string())
+}
 
 fn step(name: &str, ok: bool, detail: &str) {
     println!("[sim] {} {} {}", if ok { "PASS" } else { "FAIL" }, name, detail);
@@ -31,12 +36,13 @@ fn step(name: &str, ok: bool, detail: &str) {
 
 fn load_session_token() -> Result<(String, String)> {
     // returns (session_token, api_url)
-    let key_text = std::fs::read_to_string(format!("{USER_DATA}/secret-storage.key"))?;
+    let user_data = user_data();
+    let key_text = std::fs::read_to_string(format!("{user_data}/secret-storage.key"))?;
     let key_bytes = B64.decode(key_text.trim())?;
     if key_bytes.len() != 32 {
         bail!("bad key file length");
     }
-    let blob_text = std::fs::read_to_string(format!("{USER_DATA}/openbot-central-auth-v1.bin"))?;
+    let blob_text = std::fs::read_to_string(format!("{user_data}/openbot-central-auth-v1.bin"))?;
     let blob = B64.decode(blob_text.trim())?;
     if blob.len() < 32 || &blob[0..4] != b"obk1" {
         bail!("session blob is not obk1");
@@ -66,7 +72,7 @@ fn load_session_token() -> Result<(String, String)> {
 
 fn team_host() -> Result<(String, String, String)> {
     // (host_id, host_name, host_public_key_pem)
-    let text = std::fs::read_to_string(format!("{USER_DATA}/openbot-team-server-v2.json"))?;
+    let text = std::fs::read_to_string(format!("{}/openbot-team-server-v2.json", user_data()))?;
     let value: Value = serde_json::from_str(&text)?;
     let active = value.get("activeAccountId").and_then(Value::as_str).unwrap_or("");
     let hosts = value

@@ -700,6 +700,15 @@ async fn dispatch_http(
                         "any-file-attachments",
                         "agent-turn-retry-v1",
                         "agent-pending-runtime-v1",
+                        "conversation-pagination",
+                        "agent-runtime-snapshots",
+                        "attachment-preview-v1",
+                        "sidebar-folders-v1",
+                        "sidebar-pins-v1",
+                        "agent-colors-v1",
+                        "agent-hidden-v1",
+                        "agent-notification-levels-v1",
+                        "model-visibility-v1",
                     ],
                     "absent": [],
                 }),
@@ -723,6 +732,20 @@ async fn dispatch_http(
                 rows.iter().map(|row| row.bot.clone()).collect::<Vec<Value>>()
             })?;
             Ok((http_result(200, Value::Array(agents)), Vec::new()))
+        }
+        ("DELETE", ["v1", "agents", agent_id]) => {
+            let script = format!(
+                "BEGIN IMMEDIATE;\n\
+                 DELETE FROM projection_agents WHERE agent_id = {agent};\n\
+                 DELETE FROM projection_threads WHERE agent_id = {agent};\n\
+                 COMMIT;\n",
+                agent = sql_lit(agent_id),
+            );
+            if sqlite_exec(ctx, &script).await.is_err() {
+                eprintln!("rpc: delete agent failed");
+                return Err(RpcError::host_error("cannot delete the agent"));
+            }
+            Ok((http_result(204, json!({})), Vec::new()))
         }
         ("GET", ["v1", "agents", "status"]) => {
             // Minimal v1 agent-status shape (SS4.2). `fullAccess` is asserted
@@ -804,6 +827,23 @@ async fn dispatch_http(
                 .map(str::to_string);
             match last_user {
                 Some(text) => {
+                    // `retry-turn/model` carries the model to retry on; apply
+                    // it to the agent row first so send_chat picks it up.
+                    if normalized.ends_with("/model") {
+                        if let Some(model) = body.get("model").and_then(Value::as_str) {
+                            let provider = model.split('/').next().unwrap_or("");
+                            if !provider.is_empty() && model.len() <= 160 {
+                                let _ = update_agent_runtime(
+                                    ctx,
+                                    agent_id,
+                                    provider,
+                                    model,
+                                    body.get("reasoningEffort").and_then(Value::as_str),
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     let sent = send_chat(ctx, request_id, agent_id, &json!({"text": text})).await?;
                     Ok((http_result(200, json!({"ok": true})), text_frames(sent.event_frames)))
                 }
@@ -4697,6 +4737,38 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim(),
             "opencode/new-model|Pesquisador 2"
         );
+
+        // Delete removes both projection rows.
+        let deleted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "delete-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "DELETE",
+                        "path": format!("/v1/agents/{id}"),
+                        "body": null,
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(deleted["result"]["status"], 204, "{deleted}");
+        let left = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(format!(
+                "SELECT (SELECT COUNT(*) FROM projection_agents WHERE agent_id = '{id}') || '|' || \
+                 (SELECT COUNT(*) FROM projection_threads WHERE agent_id = '{id}');"
+            ))
+            .output()
+            .expect("sqlite3 read");
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "0|0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
