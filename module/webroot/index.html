@@ -6,15 +6,20 @@
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#07040d">
 <link rel="icon" href="icon.png">
-<title>OpenBot Android Server</title>
+<title>OpenBot Server</title>
 <style>
   :root{
-    --bg:#07040d; --bg2:#0f0918; --panel:#140d20; --panel2:#1b1230;
-    --line:#271a3c; --line2:#3b2759;
-    --fg:#f4eefb; --dim:#a794bd; --dimmer:#77638f;
+    --bg:#07040f; --bg2:#17102a;
+    --glass:rgba(255,255,255,.07);
+    --glass-hi:rgba(255,255,255,.13);
+    --glass-solid:rgba(22,16,36,.82);
+    --line:rgba(255,255,255,.13);
+    --line-soft:rgba(255,255,255,.08);
+    --line2:rgba(255,255,255,.22);
+    --fg:#f6f1ff; --dim:#b3a3cc; --dimmer:#8b76ad;
     --accent:#a855f7; --accent2:#ec4899; --accent3:#22d3ee; --lav:#d8b4fe;
     --ok:#34d399; --warn:#fbbf24; --bad:#fb7185;
-    --r:20px; --r2:16px;
+    --r:26px; --r2:22px;
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{margin:0;padding:0}
@@ -24,9 +29,11 @@
     font-size:15px;line-height:1.45;
     padding-bottom:calc(22px + env(safe-area-inset-bottom));
     background:
-      radial-gradient(115% 55% at 50% -12%, #35124f 0%, rgba(15,9,24,0) 58%),
-      radial-gradient(80% 45% at 100% 8%, rgba(236,72,153,.15) 0%, rgba(15,9,24,0) 60%),
-      linear-gradient(180deg,var(--bg2),var(--bg) 46%);
+      radial-gradient(60% 38% at 12% -4%, rgba(236,72,153,.30) 0%, rgba(236,72,153,0) 62%),
+      radial-gradient(55% 36% at 90% 3%, rgba(34,211,238,.20) 0%, rgba(34,211,238,0) 62%),
+      radial-gradient(85% 50% at 50% 110%, rgba(109,40,217,.32) 0%, rgba(109,40,217,0) 65%),
+      linear-gradient(180deg,var(--bg2),var(--bg) 58%);
+    background-attachment:fixed;
     -webkit-font-smoothing:antialiased;
   }
   .wrap{max-width:560px;margin:0 auto;padding:0 15px}
@@ -34,50 +41,61 @@
   .wrap > section:nth-of-type(1){animation-delay:.02s}
   .wrap > section:nth-of-type(2){animation-delay:.07s}
   .wrap > section:nth-of-type(3){animation-delay:.12s}
-  .wrap > section:nth-of-type(4){animation-delay:.17s}
-  .wrap > .row{animation-delay:.22s}
+  .wrap > .row{animation-delay:.17s}
   @keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
-
-  .pixels{height:8px;margin:10px 0 0;border-radius:99px;opacity:.9;
-    background:repeating-linear-gradient(90deg,#ec4899 0 9px,#a855f7 9px 18px,#6d28d9 18px 27px,#241436 27px 36px);
-    box-shadow:0 0 22px rgba(168,85,247,.35)}
 
   header{position:sticky;top:0;z-index:20;
     padding:calc(12px + env(safe-area-inset-top)) 15px 10px;
-    background:linear-gradient(180deg,rgba(7,4,13,.97) 55%,rgba(7,4,13,.7));
-    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+    background:linear-gradient(180deg,rgba(14,10,26,.74),rgba(14,10,26,.52));
+    border-bottom:1px solid var(--line-soft);
+    box-shadow:inset 0 -1px 0 rgba(255,255,255,.04),0 14px 34px -24px rgba(0,0,0,.8);
+    backdrop-filter:blur(22px) saturate(170%);-webkit-backdrop-filter:blur(22px) saturate(170%)}
   .head{display:flex;align-items:center;gap:12px;max-width:560px;margin:0 auto}
-  .logo{width:44px;height:44px;border-radius:14px;flex:0 0 auto;position:relative;
-    background:linear-gradient(150deg,#2a1240,#180c26);
-    box-shadow:0 0 0 1px var(--line2),0 10px 24px rgba(168,85,247,.22)}
-  .logo img{width:100%;height:100%;display:block;border-radius:14px}
+  .logo{width:44px;height:44px;border-radius:15px;flex:0 0 auto;position:relative;overflow:hidden;
+    background:linear-gradient(150deg,rgba(255,255,255,.14),rgba(255,255,255,.03));
+    border:1px solid var(--line);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 10px 24px -12px rgba(168,85,247,.55)}
+  .logo img{width:100%;height:100%;display:block;border-radius:15px}
   .titles{flex:1;min-width:0}
-  h1{margin:0;font-size:15.5px;font-weight:750;letter-spacing:.15px;line-height:1.2;
+  h1{margin:0;font-size:16px;font-weight:750;letter-spacing:.15px;line-height:1.2;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   h1 em{font-style:normal;color:var(--lav)}
+  .rust-seal{display:inline-flex;align-items:center;margin-left:8px;vertical-align:2px;
+    font-size:9px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:#67e8f9;
+    padding:3px 8px;border-radius:99px;border:1px solid rgba(103,232,249,.45);
+    background:rgba(34,211,238,.12);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 0 14px -4px rgba(34,211,238,.55)}
   .sub{margin:2px 0 0;font-size:10.5px;color:var(--dim);font-family:ui-monospace,monospace;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .icon-btn{width:40px;height:40px;border-radius:13px;display:grid;place-items:center;
-    background:var(--panel);border:1px solid var(--line);color:var(--dim);
+  .icon-btn{width:40px;height:40px;border-radius:14px;display:grid;place-items:center;
+    background:linear-gradient(160deg,var(--glass-hi),var(--glass)),var(--glass-solid);
+    border:1px solid var(--line);color:var(--dim);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 10px 22px -14px rgba(0,0,0,.7);
+    backdrop-filter:blur(16px) saturate(160%);-webkit-backdrop-filter:blur(16px) saturate(160%);
     transition:transform .12s ease,background .2s,color .2s}
-  .icon-btn:active{transform:scale(.92);background:var(--panel2);color:var(--fg)}
+  .icon-btn:active{transform:scale(.92);color:var(--fg)}
   .icon-btn svg{width:17px;height:17px}
   .icon-btn.spin svg{animation:spin 1s linear infinite}
   @keyframes spin{to{transform:rotate(360deg)}}
 
+  /* superfícies de vidro: fundo translúcido legível mesmo sem backdrop-filter */
+  .hero,.card,.tile,.row button,.logs{
+    background:linear-gradient(160deg,rgba(255,255,255,.10),rgba(255,255,255,.035)),rgba(20,14,34,.74);
+    border:1px solid var(--line);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.16),inset 0 -1px 0 rgba(255,255,255,.03),0 20px 44px -24px rgba(0,0,0,.75);
+    backdrop-filter:blur(20px) saturate(165%);-webkit-backdrop-filter:blur(20px) saturate(165%)}
+
   /* ---- herói ---- */
-  .hero{position:relative;margin-top:14px;border-radius:var(--r);padding:20px 17px 16px;
-    background:linear-gradient(165deg,#1d1330,#120c1e 65%);
-    border:1px solid var(--line2);overflow:hidden;
-    box-shadow:0 22px 50px -30px rgba(168,85,247,.65);
+  .hero{position:relative;margin-top:14px;border-radius:var(--r);padding:20px 17px 16px;overflow:hidden;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 24px 54px -28px rgba(168,85,247,.75);
     transition:box-shadow .35s ease,border-color .35s ease}
   .hero::before{content:"";position:absolute;inset:-1px;border-radius:inherit;padding:1px;
     background:linear-gradient(130deg,var(--accent2),var(--accent) 45%,transparent 72%);
     -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
-    -webkit-mask-composite:xor;mask-composite:exclude;opacity:.85;pointer-events:none}
-  .hero.off{box-shadow:none}
-  .hero.off::before{opacity:.3;background:linear-gradient(130deg,#4a3a5e,#241436)}
-  .hero.busy{box-shadow:0 24px 60px -28px rgba(236,72,153,.7)}
+    -webkit-mask-composite:xor;mask-composite:exclude;opacity:.8;pointer-events:none}
+  .hero.off{box-shadow:inset 0 1px 0 rgba(255,255,255,.12),0 16px 36px -26px rgba(0,0,0,.8)}
+  .hero.off::before{opacity:.25;background:linear-gradient(130deg,#6b5a85,#241436)}
+  .hero.busy{box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 24px 60px -26px rgba(236,72,153,.8)}
   .hero-top{display:flex;align-items:center;gap:14px}
   .orb{width:40px;height:40px;flex:0 0 auto;border-radius:50%;display:grid;place-items:center;
     background:radial-gradient(circle at 50% 50%,rgba(52,211,153,.28),rgba(52,211,153,0) 70%)}
@@ -91,33 +109,35 @@
   @keyframes pulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.3);opacity:.7}}
   @keyframes blink{0%,100%{opacity:1}50%{opacity:.25}}
   .hero-txt{flex:1;min-width:0}
-  .hero-txt strong{display:block;font-size:23px;font-weight:780;letter-spacing:.1px;line-height:1.15}
+  .hero-txt strong{display:block;font-size:24px;font-weight:780;letter-spacing:.1px;line-height:1.15}
   .hero-txt span{display:block;margin-top:2px;font-size:12px;color:var(--dim);
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .pill{flex:0 0 auto;font-size:9.5px;letter-spacing:.9px;text-transform:uppercase;
-    padding:5px 9px;border-radius:99px;border:1px solid var(--line2);color:var(--lav);
-    background:rgba(168,85,247,.08);white-space:nowrap}
+    padding:5px 10px;border-radius:99px;border:1px solid var(--line2);color:var(--lav);
+    background:linear-gradient(160deg,var(--glass-hi),var(--glass));
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.16);white-space:nowrap}
 
-  .toggle{width:100%;margin-top:16px;padding:15px;border:0;border-radius:15px;
+  .toggle{width:100%;margin-top:16px;padding:15px;border:1px solid rgba(255,255,255,.18);border-radius:18px;
     font:inherit;font-size:13.5px;font-weight:780;letter-spacing:.9px;text-transform:uppercase;
     display:flex;align-items:center;justify-content:center;gap:9px;position:relative;overflow:hidden;
-    background:linear-gradient(120deg,var(--accent2),var(--accent));color:#160a22;
-    box-shadow:0 14px 30px -14px rgba(236,72,153,.85),inset 0 1px 0 rgba(255,255,255,.28);
+    background:linear-gradient(120deg,rgba(236,72,153,.94),rgba(168,85,247,.94));color:#1c0b28;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 16px 32px -16px rgba(236,72,153,.85);
     transition:transform .12s ease,box-shadow .2s,background .25s}
   .toggle:active{transform:scale(.985)}
   .toggle svg{width:16px;height:16px}
-  .toggle.off{background:rgba(255,255,255,.03);border:1px solid var(--line2);color:var(--lav);box-shadow:none}
+  .toggle.off{background:linear-gradient(160deg,var(--glass-hi),var(--glass));color:var(--lav);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
   .toggle.confirm{background:linear-gradient(120deg,#fb7185,#be123c);color:#fff;
-    box-shadow:0 14px 30px -16px rgba(251,113,133,.9)}
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.3),0 14px 30px -16px rgba(251,113,133,.9)}
   .toggle:disabled{opacity:.9}
-  .toggle.busy{background:linear-gradient(120deg,#3b2759,#241436);color:var(--lav);box-shadow:none}
+  .toggle.busy{background:linear-gradient(160deg,rgba(255,255,255,.10),rgba(255,255,255,.04)),rgba(30,22,48,.9);color:var(--lav);box-shadow:inset 0 1px 0 rgba(255,255,255,.14)}
   .toggle.busy::after{content:"";position:absolute;inset:0;
     background:linear-gradient(100deg,transparent 20%,rgba(216,180,254,.18) 45%,transparent 70%);
     animation:sweep 1.2s linear infinite}
   @keyframes sweep{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
 
   /* barra indeterminada de "em andamento" */
-  .progress{height:3px;margin:12px -17px -6px;background:rgba(255,255,255,.04);overflow:hidden;opacity:0;
+  .progress{height:3px;margin:12px -17px -6px;background:rgba(255,255,255,.05);overflow:hidden;opacity:0;
     transition:opacity .25s}
   .hero.busy .progress{opacity:1}
   .progress i{display:block;height:100%;width:34%;border-radius:99px;
@@ -127,7 +147,8 @@
 
   .chips{display:flex;gap:7px;margin-top:13px;flex-wrap:wrap}
   .chip{font-family:ui-monospace,monospace;font-size:10.5px;color:var(--dim);
-    background:rgba(255,255,255,.035);border:1px solid var(--line);border-radius:9px;padding:4px 8px;
+    background:rgba(255,255,255,.055);border:1px solid var(--line-soft);border-radius:99px;padding:5px 10px;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.12);
     display:inline-flex;align-items:center;gap:5px}
   .chip b{color:var(--fg);font-weight:650}
   .chip[hidden]{display:none}
@@ -135,46 +156,33 @@
   .chip.act .dot{width:6px;height:6px;border-radius:50%;background:var(--accent2);
     animation:blink 1s ease-in-out infinite}
 
-  /* ---- cartões ---- */
-  .card{margin-top:11px;background:var(--panel);border:1px solid var(--line);
-    border-radius:var(--r2);padding:14px 15px}
+  /* ---- cartões e métricas do host ---- */
+  .card{margin-top:11px;border-radius:var(--r2);padding:15px 16px}
   .card-head{display:flex;align-items:center;gap:8px;margin-bottom:10px}
   .card-head .t{font-size:10px;letter-spacing:1.1px;text-transform:uppercase;color:var(--dimmer);font-weight:650}
   .card-head .r{margin-left:auto;font-family:ui-monospace,monospace;font-size:11px;color:var(--lav)}
-  .ram-line{display:flex;align-items:baseline;gap:7px}
-  .ram-line b{font-size:26px;font-weight:760;letter-spacing:-.4px}
-  .ram-line .u{font-size:12px;color:var(--dim)}
-  .ram-line .pct{margin-left:auto;font-family:ui-monospace,monospace;font-size:12.5px;color:var(--lav)}
-  .bar{height:9px;border-radius:99px;background:#0b0713;border:1px solid var(--line);
-    margin-top:10px;overflow:hidden}
-  .bar i{display:block;height:100%;width:0;border-radius:99px;
-    background:linear-gradient(90deg,var(--accent),var(--accent2));
-    box-shadow:0 0 12px rgba(236,72,153,.45);transition:width .6s cubic-bezier(.2,.8,.2,1)}
-  .bar i.hot{background:linear-gradient(90deg,var(--warn),var(--bad));box-shadow:0 0 12px rgba(251,113,133,.45)}
 
-  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
-  .tile{background:var(--panel);border:1px solid var(--line);border-radius:14px;
-    padding:10px 11px 11px;min-width:0;position:relative;overflow:hidden;
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:2px}
+  .tile{border-radius:18px;padding:11px 12px 12px;min-width:0;position:relative;overflow:hidden;
     transition:border-color .3s,background .3s}
   .tile .k{display:flex;align-items:center;gap:5px;font-size:9px;letter-spacing:.8px;
     text-transform:uppercase;color:var(--dimmer);font-weight:650}
   .tile .k svg{width:11px;height:11px;flex:0 0 auto;opacity:.8}
-  .tile b{display:block;font-size:15.5px;font-weight:700;margin-top:4px;letter-spacing:-.2px;
+  .tile b{display:block;font-size:16px;font-weight:700;margin-top:4px;letter-spacing:-.2px;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .tile b.bump{animation:bump .5s cubic-bezier(.2,.8,.2,1)}
   @keyframes bump{0%{transform:translateY(0)}35%{transform:translateY(-2px);color:#fff}100%{transform:none}}
-  .mini{height:3px;border-radius:99px;background:#0b0713;margin-top:6px;overflow:hidden}
+  .mini{height:4px;border-radius:99px;background:rgba(0,0,0,.35);margin-top:7px;overflow:hidden}
   .mini i{display:block;height:100%;width:0;border-radius:99px;
     background:linear-gradient(90deg,var(--accent3),var(--accent));transition:width .6s ease}
   /* esqueleto enquanto não há dado nenhum */
-  body.blank .tile b,body.blank .ram-line b,body.blank .ram-line .pct{color:transparent;
-    background:linear-gradient(90deg,#1b1230,#2a1b45,#1b1230);background-size:200% 100%;
+  body.blank .tile b{color:transparent;
+    background:linear-gradient(90deg,rgba(255,255,255,.06),rgba(255,255,255,.16),rgba(255,255,255,.06));background-size:200% 100%;
     border-radius:6px;animation:shimmer 1.3s linear infinite}
   @keyframes shimmer{to{background-position:-200% 0}}
 
   .kv{display:flex;justify-content:space-between;align-items:center;gap:12px;
-    padding:7px 0;font-size:12.5px;border-top:1px solid rgba(59,39,89,.42)}
-  .kv:first-of-type{border-top:0;padding-top:0}
+    padding:8px 0 2px;font-size:12.5px;border-top:1px solid rgba(255,255,255,.09)}
   .kv .k{color:var(--dim);flex:0 0 auto}
   .kv .v{font-family:ui-monospace,monospace;color:var(--fg);text-align:right;
     overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:64%}
@@ -183,21 +191,23 @@
 
   .row{display:flex;gap:8px;margin-top:9px}
   .row button{flex:1;display:flex;align-items:center;justify-content:center;gap:7px;
-    padding:13px 8px;border-radius:14px;border:1px solid var(--line2);
-    background:var(--panel);color:var(--fg);font:inherit;font-size:12px;font-weight:650;
+    padding:13px 8px;border-radius:17px;
+    color:var(--fg);font:inherit;font-size:12px;font-weight:650;
     transition:transform .12s ease,background .2s,opacity .2s;position:relative;overflow:hidden}
-  .row button:active{transform:scale(.972);background:var(--panel2)}
+  .row button:active{transform:scale(.972)}
   .row button svg{width:14px;height:14px;opacity:.85}
-  .row button.primary{background:linear-gradient(120deg,var(--accent),var(--accent2));
-    border:0;color:#160a22;box-shadow:0 12px 26px -16px rgba(168,85,247,.9)}
+  .row button.primary{background:linear-gradient(120deg,rgba(168,85,247,.92),rgba(236,72,153,.92));
+    border-color:rgba(255,255,255,.2);color:#1c0b28;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.3),0 14px 28px -18px rgba(168,85,247,.9)}
   .row button.busy{opacity:.75}
   .row button.busy svg{animation:spin 1s linear infinite}
 
-  .logs{margin-top:9px;border:1px solid var(--line);border-radius:14px;overflow:hidden;
-    background:#08050e;animation:rise .3s ease both}
+  .logs{margin-top:9px;border-radius:18px;overflow:hidden;
+    background:linear-gradient(160deg,rgba(255,255,255,.06),rgba(255,255,255,.02)),rgba(10,7,18,.88);
+    animation:rise .3s ease both}
   .logs[hidden]{display:none}
   .logs-head{display:flex;align-items:center;gap:8px;padding:9px 12px;
-    border-bottom:1px solid var(--line);background:#0d0817}
+    border-bottom:1px solid var(--line-soft);background:rgba(255,255,255,.04)}
   .logs-head .t{font-family:ui-monospace,monospace;font-size:10.5px;color:var(--dim)}
   .logs-head button{margin-left:auto;background:none;border:0;color:var(--dimmer);
     font:inherit;font-size:17px;line-height:1;padding:2px 6px}
@@ -205,20 +215,28 @@
     font-family:ui-monospace,monospace;font-size:10.5px;line-height:1.6;
     color:#cdbde4;white-space:pre-wrap;word-break:break-word}
 
-  footer{padding:17px 4px 2px;text-align:center;color:#4b3b60;font-size:10.5px;
+  footer{padding:17px 4px 2px;text-align:center;color:#6a5889;font-size:10.5px;
     font-family:ui-monospace,monospace}
   .lang-switch{display:inline-flex;gap:4px;align-items:center;margin-left:6px}
   .lang-switch button{border:0;background:none;color:inherit;font:inherit;padding:2px 3px;cursor:pointer}
   .lang-switch button[aria-pressed="true"]{color:var(--lav);text-decoration:underline}
 
   .toast{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));
-    transform:translate(-50%,24px);background:#1e1330;border:1px solid var(--line2);
-    color:var(--fg);padding:10px 15px;border-radius:13px;font-size:12px;
+    transform:translate(-50%,24px);
+    background:linear-gradient(160deg,rgba(255,255,255,.12),rgba(255,255,255,.05)),var(--glass-solid);
+    border:1px solid var(--line2);color:var(--fg);padding:10px 15px;border-radius:16px;font-size:12px;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 18px 42px -20px rgba(0,0,0,.85);
+    backdrop-filter:blur(18px) saturate(160%);-webkit-backdrop-filter:blur(18px) saturate(160%);
     opacity:0;pointer-events:none;transition:opacity .22s,transform .22s;z-index:50;
-    max-width:88vw;text-align:center;box-shadow:0 16px 40px -20px #000}
+    max-width:88vw;text-align:center}
   .toast.show{opacity:1;transform:translate(-50%,0)}
   .toast.ok{border-color:rgba(52,211,153,.55)}
   .toast.bad{border-color:rgba(251,113,133,.6)}
+  /* WebView sem backdrop-filter: mantém o vidro legível com fundo quase opaco */
+  @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+    .hero,.card,.tile,.row button,.icon-btn,.logs,.toast{background:var(--glass-solid)}
+    header{background:rgba(14,10,26,.96)}
+  }
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -234,8 +252,8 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   <div class="head">
     <div class="logo"><img src="icon.png" alt="OpenBot"></div>
     <div class="titles">
-      <h1>OpenBot <em>Android Server</em></h1>
-      <p class="sub" id="sub">rodin · carregando…</p>
+      <h1>OpenBot <em>Server</em><span class="rust-seal">Rust</span></h1>
+      <p class="sub" id="sub">carregando…</p>
     </div>
     <button class="icon-btn" id="btn-refresh" aria-label="Atualizar">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
@@ -244,8 +262,6 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
 </header>
 
 <div class="wrap">
-  <div class="pixels" aria-hidden="true"></div>
-
   <section class="hero off" id="power">
     <div class="hero-top">
       <div class="orb" id="orb"><i></i></div>
@@ -272,48 +288,23 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   </section>
 
   <section class="card">
-    <div class="card-head"><span class="t">memória do aparelho</span><span class="r" id="m-ram-pct">—</span></div>
-    <div class="ram-line">
-      <b id="m-ram">—</b><span class="u" id="m-ram-total">/ —</span>
-      <span class="pct" id="m-ram-left">livre —</span>
+    <div class="card-head"><span class="t">host</span><span class="r" id="host-mode">Rust</span></div>
+    <div class="grid">
+      <div class="tile">
+        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg>host rss</span>
+        <b id="m-rss">—</b>
+      </div>
+      <div class="tile">
+        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>cpu</span>
+        <b id="m-cpu">—</b>
+        <div class="mini"><i id="m-cpu-bar"></i></div>
+      </div>
+      <div class="tile">
+        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>threads</span>
+        <b id="m-threads">—</b>
+      </div>
     </div>
-    <div class="bar"><i id="m-bar"></i></div>
-  </section>
-
-  <section class="grid">
-    <div class="tile">
-      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg>host rss</span>
-      <b id="m-rss">—</b>
-    </div>
-    <div class="tile">
-      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>cpu</span>
-      <b id="m-cpu">—</b>
-      <div class="mini"><i id="m-cpu-bar"></i></div>
-    </div>
-    <div class="tile">
-      <span class="k" title="loadavg conta threads de kernel MediaTek em D-state; não é uso de CPU"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 18V9M10 18V5M16 18v-6M22 18v-9"/></svg>carga</span>
-      <b id="m-load">—</b>
-    </div>
-    <div class="tile">
-      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>threads</span>
-      <b id="m-threads">—</b>
-    </div>
-    <div class="tile">
-      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 8h10M7 12h10M7 16h6"/></svg>swap</span>
-      <b id="m-swap">—</b>
-    </div>
-    <div class="tile">
-      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="16" height="10" rx="2"/><path d="M22 11v2"/></svg>bateria</span>
-      <b id="m-bat">—</b>
-    </div>
-    <div class="tile">
-      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 14V4a2 2 0 1 0-4 0v10a4 4 0 1 0 4 0z"/></svg>temp</span>
-      <b id="m-temp">—</b>
-    </div>
-    <div class="tile">
-      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>núcleos</span>
-      <b id="m-cores">—</b>
-    </div>
+    <div class="kv"><span class="k">modelo do agente</span><span class="v" id="a-model">—</span></div>
   </section>
 
   <section class="card">
@@ -347,7 +338,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     <pre id="out"></pre>
   </section>
 
-  <footer>OpenBot Android Server · DeiviCel · KernelSU Next<span id="f-lat"></span><span class="lang-switch" role="group" aria-label="Idioma"><button type="button" data-lang="pt-BR" aria-pressed="true">PT</button><span aria-hidden="true">|</span><button type="button" data-lang="en" aria-pressed="false">EN</button></span></footer>
+  <footer>OpenBot Server · KernelSU Next<span class="lang-switch" role="group" aria-label="Idioma"><button type="button" data-lang="pt-BR" aria-pressed="true">PT</button><span aria-hidden="true">|</span><button type="button" data-lang="en" aria-pressed="false">EN</button></span></footer>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -366,7 +357,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   var I18N = {
     'pt-BR': {},
     en: {
-      'rodin · carregando…': 'rodin · loading…',
+      'carregando…': 'loading…',
       'Atualizar': 'Refresh',
       'Verificando…': 'Checking…',
       'lendo o host': 'reading host',
@@ -391,8 +382,6 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'parado pelo botão Desligar': 'stopped by the Stop button',
       'toque em ligar para subir o host': 'tap Start to start the host',
       'parado': 'stopped',
-      '{pct}% usado': '{pct}% used',
-      'livre {value}G': 'free {value}G',
       'online': 'online',
       'chroot fora': 'chroot down',
       'Arch chroot ok': 'Arch chroot ok',
@@ -414,13 +403,9 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'on': 'on',
       'off': 'off',
       'uptime': 'uptime',
-      'memória do aparelho': 'device memory',
-      'livre —': 'free —',
+      'host': 'host',
       'host rss': 'host RSS',
-      'carga': 'load',
-      'loadavg conta threads de kernel MediaTek em D-state; não é uso de CPU': 'loadavg counts MediaTek kernel threads in D-state; it is not CPU usage',
-      'bateria': 'battery',
-      'núcleos': 'cores',
+      'modelo do agente': 'agent model',
       'conta e servidor': 'account and server',
       'email': 'email',
       'servidor': 'server',
@@ -505,7 +490,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     // id, que applyStaticText pula — sem isso o painel em EN abre em português.
     text($('#state'), t('Verificando…'));
     text($('#state-sub'), t('lendo o host'));
-    text($('#sub'), t('rodin · carregando…'));
+    text($('#sub'), t('carregando…'));
     $('#toggle-txt').textContent = t('Ligar');
   }
 
@@ -644,26 +629,13 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     text($('#f-pid'), running ? p.pid : '—');
     text($('#f-ver'), (p.version || '').replace('-headless', ''));
 
-    var total = Number(p.ram_total_mb || 0), used = Number(p.ram_used_mb || 0);
-    var pct = Number(p.ram_pct || (total ? used * 100 / total : 0));
-    text($('#m-ram'), (used / 1024).toFixed(1) + 'G');
-    text($('#m-ram-total'), '/ ' + (total / 1024).toFixed(1) + 'G');
-    text($('#m-ram-pct'), t('{pct}% usado', { pct: Math.min(100, pct).toFixed(0) }));
-    text($('#m-ram-left'), t('livre {value}G', { value: (Math.max(0, total - used) / 1024).toFixed(1) }));
-    var bar = $('#m-bar');
-    bar.style.width = Math.min(100, Math.max(2, pct)) + '%';
-    bar.className = pct >= 85 ? 'hot' : '';
-
     text($('#m-rss'), p.rss_mb ? p.rss_mb + 'M' : '0M', true);
     var cpu = Math.min(100, Math.max(0, Number(p.cpu_pct || 0)));
     text($('#m-cpu'), (cpu < 10 ? cpu.toFixed(1).replace('.', ',') : cpu.toFixed(0)) + '%', true);
     $('#m-cpu-bar').style.width = Math.max(2, cpu) + '%';
-    text($('#m-load'), p.load1 || '—');
     text($('#m-threads'), p.threads || '0');
-    text($('#m-swap'), p.swap_used_mb ? (Number(p.swap_used_mb) / 1024).toFixed(1) + 'G' : '0G');
-    text($('#m-bat'), p.battery_pct ? p.battery_pct + '%' + (p.charging === 'Charging' ? ' ⚡' : '') : '—');
-    text($('#m-temp'), p.temp_c ? p.temp_c + '°' : '—');
-    text($('#m-cores'), p.cores || '—');
+    text($('#a-model'), p.model || '—');
+    text($('#host-mode'), p.host_impl === 'rust' ? 'Rust' : (p.host_impl || '—'));
 
     text($('#a-email'), p.email || (p.account === 'signed_in' ? t('conta ativa') : p.account || '—'));
     text($('#a-server'), p.server || '—');
@@ -681,10 +653,11 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     $('#boot-txt').textContent = t('Auto: {state}', { state: t(p.autostart === '1' ? 'on' : 'off') });
     $('#btn-boot').dataset.on = p.autostart === '1' ? '1' : '0';
 
-    $('#sub').textContent = (p.model || 'POCO X7 Pro') + ' · ' +
-      (p.chroot === 'down' ? t('chroot fora') : t('Arch chroot ok')) +
-      (p._stale ? ' · ' + t('atualizando…') : '');
-    $('#f-lat').textContent = p._ms ? ' · ' + (p._ms / 1000).toFixed(1).replace('.', ',') + ' s' : '';
+    var subParts = [];
+    if (p.host_impl) subParts.push(p.host_impl === 'rust' ? 'Rust' : p.host_impl);
+    subParts.push(p.chroot === 'down' ? t('chroot fora') : t('Arch chroot ok'));
+    if (p._stale) subParts.push(t('atualizando…'));
+    $('#sub').textContent = subParts.join(' · ');
 
     var act = $('#f-action');
     if (acting) {
