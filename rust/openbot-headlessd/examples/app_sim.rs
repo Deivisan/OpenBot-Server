@@ -291,6 +291,7 @@ async fn run() -> Result<()> {
     let client_pub_pem = spki_pem(signing.verifying_key().as_bytes());
     let client_nonce = B64URL.encode(random_bytes(16));
 
+    let sim_state_path = "/tmp/opencode/app-sim-state.json";
     let (session_id, ticket, signal_url, saved_resume) = if let (Some(ticket), Some(signal_url)) =
         (harness_ticket, harness_signal)
     {
@@ -326,7 +327,6 @@ async fn run() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("start session: no sessionId"))?
             .to_string();
         step("session", true, &format!("session={}", &session_id[..8.min(session_id.len())]));
-        let sim_state_path = "/tmp/opencode/app-sim-state.json";
         let saved_resume: Option<String> = std::fs::read_to_string(sim_state_path)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())

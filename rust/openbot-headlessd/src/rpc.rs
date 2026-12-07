@@ -719,6 +719,8 @@ async fn dispatch_http(
                         "agent-routines-v1",
                         "storage-v1",
                         "storage-disk-v1",
+                        "queue-edit-v1",
+                        "agent-thread-queue-v1",
                         "message-pins-v1",
                         "agent-threads-v1",
                         "agent-thread-reads-v1",
@@ -798,22 +800,52 @@ async fn dispatch_http(
             Ok((http_result(200, page), Vec::new()))
         }
         ("POST", ["v1", "agents", agent_id, "messages"]) => {
-            let sent = send_chat(ctx, request_id, agent_id, &body).await?;
-            // Bun `route-agent-conversation` answers 202 with the queued
-            // receipt only: `{messageId, deliveries:[{id, recipientBotId,
-            // status, position}]}` (wire keys, client converts
-            // `recipientBotId`). No reply/text extras — the persisted page
-            // and the events frames carry the answer.
-            let result_body = json!({
-                "messageId": sent.message_id,
-                "deliveries": [{
-                    "id": sent.delivery_id,
-                    "recipientBotId": sent.agent_id,
-                    "status": "completed",
-                    "position": 1,
-                }],
-            });
-            Ok((http_result(202, result_body), text_frames(sent.event_frames)))
+            // Fast path unchanged: an idle agent with a free turn lock runs
+            // synchronously and answers after the turn, as before. When a
+            // turn is already running (or this agent still has queued work,
+            // e.g. an entry held by an edit session), the message joins the
+            // agent's queue instead of blocking: the caller gets the same
+            // 202 receipt shape with status "queued" at once, a
+            // `queue-changed` event announces the new snapshot, and the
+            // per-agent worker drains the queue in order through the same
+            // `send_chat` path.
+            let idle = !crate::queue::is_busy(agent_id).await
+                && matches!(ctx.turn.try_lock(), Ok(_guard));
+            if idle {
+                let sent = send_chat(ctx, request_id, agent_id, &body).await?;
+                // Bun `route-agent-conversation` answers 202 with the queued
+                // receipt only: `{messageId, deliveries:[{id, recipientBotId,
+                // status, position}]}` (wire keys, client converts
+                // `recipientBotId`). No reply/text extras — the persisted page
+                // and the events frames carry the answer.
+                let result_body = json!({
+                    "messageId": sent.message_id,
+                    "deliveries": [{
+                        "id": sent.delivery_id,
+                        "recipientBotId": sent.agent_id,
+                        "recipientAgentId": sent.agent_id.clone(),
+                        "status": "completed",
+                        "position": 1,
+                    }],
+                });
+                Ok((http_result(202, result_body), text_frames(sent.event_frames)))
+            } else {
+                let entry = build_queued_entry(ctx, agent_id, &body)?;
+                let position = crate::queue::enqueue(agent_id, entry.clone()).await;
+                ensure_queue_worker(ctx, agent_id).await;
+                let frames = queue_changed_frames(ctx, agent_id).await;
+                let result_body = json!({
+                    "messageId": entry.message_id,
+                    "deliveries": [{
+                        "id": entry.id,
+                        "recipientBotId": agent_id,
+                        "recipientAgentId": agent_id,
+                        "status": "queued",
+                        "position": position,
+                    }],
+                });
+                Ok((http_result(202, result_body), frames))
+            }
         }
         ("POST", ["v1", "agents", _agent_id, "interrupt"]) => {
             // `session/cancel` to the agent. The client ignores this body
@@ -1272,12 +1304,386 @@ async fn dispatch_http(
         ("GET" | "POST", ["v1", "storage", "disk"]) => {
             Ok((http_result(200, crate::storage::disk(ctx)), Vec::new()))
         }
+        // Message queue (queue-edit-v1 + agent-thread-queue-v1): the
+        // per-agent queue filled by busy `messages` posts. Mutations answer
+        // the shapes the app decodes (ignoreResponse for cancel/steer/
+        // update/reorder, the snapshot for queue/edit) and announce the new
+        // snapshot on the events channel as `queue-changed`.
+        ("GET", ["v1", "agents", agent_id, "queue"]) => {
+            let snapshot = crate::queue::snapshot(agent_id).await;
+            Ok((http_result(200, snapshot), Vec::new()))
+        }
+        ("POST", ["v1", "agents", agent_id, "queue", "cancel"]) => {
+            let delivery_id = queue_delivery_id(&body)?;
+            if !crate::queue::cancel(agent_id, &delivery_id).await {
+                return Err(RpcError::new("not_found", "queued message not found", 404));
+            }
+            let frames = queue_changed_frames(ctx, agent_id).await;
+            Ok((http_result(200, json!({})), frames))
+        }
+        ("POST", ["v1", "agents", agent_id, "queue", "steer"]) => {
+            let delivery_id = queue_delivery_id(&body)?;
+            let _expected_turn = body
+                .get("expectedTurnId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("expectedTurnId is required"))?;
+            // The running turn id is generated inside `send_chat`, so the
+            // expected turn cannot be matched here; steer accepts the
+            // delivery and moves it to the front of the queued line.
+            if !crate::queue::steer(agent_id, &delivery_id).await {
+                return Err(RpcError::new("not_found", "queued message not found", 404));
+            }
+            let frames = queue_changed_frames(ctx, agent_id).await;
+            Ok((http_result(200, json!({})), frames))
+        }
+        ("POST", ["v1", "agents", agent_id, "queue", "update"]) => {
+            let delivery_id = queue_delivery_id(&body)?;
+            let text = queue_required_text(&body)?;
+            let keep = queue_id_list(&body, "keepAttachmentIds", 10)?;
+            let drafts = queue_id_list(&body, "attachmentDraftIds", 10)?;
+            let (summaries, draft_ids) = resolve_draft_summaries(ctx, &drafts)?;
+            if !crate::queue::update(
+                agent_id,
+                &delivery_id,
+                Some(&text),
+                Some(&keep),
+                summaries,
+                draft_ids,
+            )
+            .await
+            {
+                return Err(RpcError::new("not_found", "queued message not found", 404));
+            }
+            let frames = queue_changed_frames(ctx, agent_id).await;
+            Ok((http_result(200, json!({})), frames))
+        }
+        ("POST", ["v1", "agents", agent_id, "queue", "edit"]) => {
+            let delivery_id = queue_delivery_id(&body)?;
+            let edit_id = body
+                .get("editId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("editId is required"))?;
+            let action = body
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let applied = match action {
+                "begin" => crate::queue::edit_begin(agent_id, &delivery_id, edit_id).await,
+                "cancel" => crate::queue::edit_cancel(agent_id, &delivery_id, edit_id).await,
+                "retain-attachments" => {
+                    let drafts = queue_id_list(&body, "attachmentDraftIds", 10)?;
+                    let (summaries, draft_ids) = resolve_draft_summaries(ctx, &drafts)?;
+                    crate::queue::edit_retain(
+                        agent_id,
+                        &delivery_id,
+                        edit_id,
+                        summaries,
+                        draft_ids,
+                    )
+                    .await
+                }
+                "save" => {
+                    let text = queue_required_text(&body)?;
+                    let keep = queue_id_list(&body, "keepAttachmentIds", 10)?;
+                    let drafts = queue_id_list(&body, "attachmentDraftIds", 10)?;
+                    let (summaries, draft_ids) = resolve_draft_summaries(ctx, &drafts)?;
+                    crate::queue::edit_save(
+                        agent_id,
+                        &delivery_id,
+                        edit_id,
+                        &text,
+                        &keep,
+                        summaries,
+                        draft_ids,
+                    )
+                    .await
+                }
+                _ => return Err(invalid_request("action is invalid")),
+            };
+            if !applied {
+                return Err(RpcError::new("not_found", "queued message not found", 404));
+            }
+            // Saving/cancelling an edit can unblock a held head entry.
+            ensure_queue_worker(ctx, agent_id).await;
+            let snapshot = crate::queue::snapshot(agent_id).await;
+            let frames = queue_changed_frames(ctx, agent_id).await;
+            Ok((http_result(200, snapshot), frames))
+        }
+        ("POST", ["v1", "agents", agent_id, "queue", "reorder"]) => {
+            let delivery_ids = queue_id_list(&body, "deliveryIds", 100)?;
+            crate::queue::reorder(agent_id, &delivery_ids).await;
+            let frames = queue_changed_frames(ctx, agent_id).await;
+            Ok((http_result(200, json!({})), frames))
+        }
+        // Thread queue projection (`agent-thread-queue-v1`): this host has
+        // one conversation thread per agent, so the agent's queue is the
+        // single thread entry (taskId = its thread id when known).
+        ("POST", ["v1", "agent-thread-queue", "list"]) => {
+            let list_agent = body
+                .get("agentId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("agentId is required"))?;
+            let snapshot = crate::queue::snapshot(list_agent).await;
+            let deliveries = snapshot
+                .get("deliveries")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let task_id = agent_thread_id(ctx, list_agent)
+                .await
+                .unwrap_or_else(|| list_agent.to_string());
+            Ok((
+                http_result(
+                    200,
+                    json!({
+                        "agentId": list_agent,
+                        "threads": [{"taskId": task_id, "deliveries": deliveries}],
+                    }),
+                ),
+                Vec::new(),
+            ))
+        }
+        ("POST", ["v1", "agent-thread-queue", "reorder"]) => {
+            let list_agent = body
+                .get("agentId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("agentId is required"))?;
+            let delivery_ids = queue_id_list(&body, "deliveryIds", 100)?;
+            crate::queue::reorder(list_agent, &delivery_ids).await;
+            let frames = queue_changed_frames(ctx, list_agent).await;
+            Ok((http_result(200, json!({})), frames))
+        }
         _ => Err(RpcError::unsupported("route not supported by the Rust host yet")),
     }
 }
 
 fn http_result(status: u64, body: Value) -> Value {
     json!({"status": status, "body": body})
+}
+
+/// Builds the queue entry for a busy `messages` post, validating like
+/// `send_chat` does before its turn (text bound, attachment drafts must
+/// resolve) so an invalid message is rejected here instead of failing
+/// later inside the worker.
+fn build_queued_entry(
+    ctx: &Ctx,
+    _agent_id: &str,
+    body: &Value,
+) -> Result<crate::queue::QueuedMessage, RpcError> {
+    let text = body
+        .get("text")
+        .or_else(|| body.get("message"))
+        .or_else(|| body.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return Err(RpcError::new("invalid_request", "text is required", 400));
+    }
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(RpcError::new("invalid_request", "text is too long", 400));
+    }
+    let mut draft_ids = Vec::new();
+    let mut summaries = Vec::new();
+    if let Some(ids) = body.get("attachmentDraftIds").and_then(Value::as_array) {
+        for id in ids.iter().filter_map(Value::as_str) {
+            if ctx.files.attachment(id).is_none() {
+                return Err(invalid_request("attachment draft not found"));
+            }
+            match ctx.files.summary(id) {
+                Some(summary) => {
+                    summaries.push(summary);
+                    draft_ids.push(id.to_string());
+                }
+                None => return Err(invalid_request("attachment draft is unreadable")),
+            }
+        }
+    }
+    Ok(crate::queue::QueuedMessage {
+        id: new_uuid(),
+        message_id: new_uuid(),
+        client_message_id: body
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .filter(|id| is_identifier(id))
+            .map(str::to_string),
+        text,
+        attachments: summaries,
+        attachment_draft_ids: draft_ids,
+        reply_to_message_id: body
+            .get("replyToMessageId")
+            .and_then(Value::as_str)
+            .filter(|value| is_identifier(value))
+            .map(str::to_string),
+        status: "queued".to_string(),
+        editing: false,
+        edit_id: None,
+        turn_id: None,
+        created_at: now_rfc3339_millis(),
+        body: body.clone(),
+    })
+}
+
+/// `queue-changed` event frames for a dispatch response: broadcast live
+/// when an events sink exists, otherwise returned inline like the
+/// synchronous turn frames `send_chat` collects. The payload carries
+/// `botId` (wire key) at the top and the full snapshot (which itself
+/// carries `botId`/`agentId` plus both recipient keys per delivery).
+async fn queue_changed_frames(
+    ctx: &Ctx,
+    agent_id: &str,
+) -> Vec<(String, crate::signal::Payload)> {
+    let snapshot = crate::queue::snapshot(agent_id).await;
+    let payload = json!({
+        "type": "queue-changed",
+        "botId": agent_id,
+        "agentId": agent_id,
+        "snapshot": snapshot,
+    });
+    if let Some(events) = ctx.events.as_ref() {
+        let _ = emit_event(events, payload).await;
+        Vec::new()
+    } else {
+        match event_frame(payload) {
+            Some(frame) => vec![("events".to_string(), crate::signal::Payload::Text(frame))],
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Spawns the per-agent drain worker when the queue has runnable work and
+/// none is running yet. The worker replays each entry through `send_chat`
+/// in FIFO order, forwards the collected event frames to the live channel
+/// (streamed deltas already went there during the turn), and announces
+/// `queue-changed` after every step.
+async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
+    if !crate::queue::claim_worker(agent_id).await {
+        return;
+    }
+    let ctx = ctx.clone();
+    let agent = agent_id.to_string();
+    tokio::spawn(async move {
+        loop {
+            let Some(entry) = crate::queue::peek_head(&agent).await else {
+                if crate::queue::release_worker(&agent).await {
+                    continue;
+                }
+                break;
+            };
+            // Wait for the turn lock before marking the entry running so
+            // the snapshot never shows `running` for a turn still queued
+            // behind another agent's. `send_chat` re-acquires the same
+            // lock itself; the brief release here is safe because new
+            // posts see the busy queue and enqueue behind this worker.
+            {
+                let _guard = ctx.turn.lock().await;
+            }
+            if !crate::queue::mark_running(&agent, &entry.id).await {
+                continue;
+            }
+            match send_chat(&ctx, "", &agent, &entry.body).await {
+                Ok(sent) => {
+                    if let Some(events) = ctx.events.as_ref() {
+                        for (kind, payload) in text_frames(sent.event_frames) {
+                            if kind == "events" {
+                                if let Some(text) = payload.text() {
+                                    let _ = events.send((kind, text.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "rpc: queued turn failed code={} status={}",
+                        error.code, error.status
+                    );
+                }
+            }
+            crate::queue::finish(&agent, &entry.id).await;
+            if let Some(events) = ctx.events.as_ref() {
+                let snapshot = crate::queue::snapshot(&agent).await;
+                let _ = emit_event(
+                    events,
+                    json!({
+                        "type": "queue-changed",
+                        "botId": agent,
+                        "agentId": agent,
+                        "snapshot": snapshot,
+                    }),
+                )
+                .await;
+            }
+        }
+    });
+}
+
+fn queue_delivery_id(body: &Value) -> Result<String, RpcError> {
+    body.get("deliveryId")
+        .and_then(Value::as_str)
+        .filter(|id| is_identifier(id))
+        .map(str::to_string)
+        .ok_or_else(|| invalid_request("deliveryId is required"))
+}
+
+fn queue_required_text(body: &Value) -> Result<String, RpcError> {
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.chars().count() <= MAX_TEXT_CHARS)
+        .ok_or_else(|| invalid_request("text is required"))?;
+    Ok(text.to_string())
+}
+
+/// Identifier list from a queue request body (missing key = empty list),
+/// capped at `cap` entries like the app's validators.
+fn queue_id_list(body: &Value, key: &str, cap: usize) -> Result<Vec<String>, RpcError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            if items.len() > cap {
+                return Err(invalid_request("list is too long"));
+            }
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .filter(|id| is_identifier(id))
+                        .map(str::to_string)
+                        .ok_or_else(|| invalid_request("identifier list is invalid"))
+                })
+                .collect()
+        }
+        Some(_) => Err(invalid_request("identifier list is invalid")),
+    }
+}
+
+/// Resolves attachment draft ids to summaries + ids, failing like
+/// `send_chat` when a draft is unknown or unreadable.
+fn resolve_draft_summaries(
+    ctx: &Ctx,
+    ids: &[String],
+) -> Result<(Vec<Value>, Vec<String>), RpcError> {
+    let mut summaries = Vec::new();
+    let mut draft_ids = Vec::new();
+    for id in ids {
+        if ctx.files.attachment(id).is_none() {
+            return Err(invalid_request("attachment draft not found"));
+        }
+        match ctx.files.summary(id) {
+            Some(summary) => {
+                summaries.push(summary);
+                draft_ids.push(id.clone());
+            }
+            None => return Err(invalid_request("attachment draft is unreadable")),
+        }
+    }
+    Ok((summaries, draft_ids))
 }
 
 /// One attachment resolved from a draft id: the wire summary, the stored
@@ -6795,6 +7201,232 @@ mod tests {
         );
         assert_eq!(delete["result"]["status"], 204);
         assert!(ctx.files.attachment(&attachment_id).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queue_routes_enqueue_edit_steer_reorder_and_cancel() {
+        // Holding the turn lock forces `messages` posts onto the queue
+        // (and keeps the worker parked before it can mark anything
+        // running), so every assertion below is deterministic.
+        let dir = scratch("rpc-queue");
+        let ctx = ctx_for(&dir);
+        let _held_turn = ctx.turn.lock().await;
+        let agent = format!("agent-{}", new_uuid());
+        let rid = |label: &str| format!("queue-{label}-{}", new_uuid());
+        let queue_path = format!("/v1/agents/{agent}/queue");
+
+        // Busy turn: the post answers 202 queued at once, not after a turn.
+        let posted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("post-a"),
+                    "POST",
+                    &format!("/v1/agents/{agent}/messages"),
+                    json!({"text": "first queued", "clientMessageId": "client-a"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(posted["result"]["status"], 202);
+        assert_eq!(posted["result"]["body"]["deliveries"][0]["status"], "queued");
+        assert_eq!(posted["result"]["body"]["deliveries"][0]["position"], 1);
+        let first_id = posted["result"]["body"]["deliveries"][0]["id"]
+            .as_str()
+            .expect("delivery id")
+            .to_string();
+
+        let snapshot = only_rpc_frame(
+            &handle_text(&ctx, "rpc", &http_request(&rid("get"), "GET", &queue_path, Value::Null))
+                .await,
+        );
+        assert_eq!(snapshot["result"]["status"], 200);
+        assert_eq!(snapshot["result"]["body"]["agentId"], agent);
+        assert_eq!(snapshot["result"]["body"]["botId"], agent);
+        let deliveries = snapshot["result"]["body"]["deliveries"]
+            .as_array()
+            .expect("deliveries array");
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0]["id"], first_id);
+        assert_eq!(deliveries[0]["text"], "first queued");
+        assert_eq!(deliveries[0]["status"], "queued");
+        assert_eq!(deliveries[0]["recipientAgentId"], agent);
+        assert_eq!(deliveries[0]["recipientBotId"], agent);
+        assert_eq!(deliveries[0]["sender"], json!({"kind": "user"}));
+
+        // queue/update rewrites the text.
+        let updated = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("update"),
+                    "POST",
+                    &format!("{queue_path}/update"),
+                    json!({"deliveryId": first_id, "text": "edited text", "keepAttachmentIds": [], "attachmentDraftIds": []}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(updated["result"]["status"], 200, "{updated}");
+
+        // queue/edit: begin holds the entry, a stale editId is refused,
+        // save applies the text and closes the session.
+        let begun = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("begin"),
+                    "POST",
+                    &format!("{queue_path}/edit"),
+                    json!({"action": "begin", "deliveryId": first_id, "editId": "edit-1"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(begun["result"]["status"], 200, "{begun}");
+        assert_eq!(begun["result"]["body"]["deliveries"][0]["editing"], true);
+        assert_eq!(begun["result"]["body"]["deliveries"][0]["text"], "edited text");
+
+        let stale = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("stale"),
+                    "POST",
+                    &format!("{queue_path}/edit"),
+                    json!({"action": "save", "deliveryId": first_id, "editId": "edit-other", "text": "nope", "keepAttachmentIds": [], "attachmentDraftIds": []}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(stale["error"]["status"], 404, "{stale}");
+
+        let saved = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("save"),
+                    "POST",
+                    &format!("{queue_path}/edit"),
+                    json!({"action": "save", "deliveryId": first_id, "editId": "edit-1", "text": "saved text", "keepAttachmentIds": [], "attachmentDraftIds": []}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(saved["result"]["status"], 200, "{saved}");
+        assert_eq!(saved["result"]["body"]["deliveries"][0]["text"], "saved text");
+        assert_eq!(saved["result"]["body"]["deliveries"][0].get("editing"), None);
+
+        // A second message queues behind the first.
+        let posted_b = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("post-b"),
+                    "POST",
+                    &format!("/v1/agents/{agent}/messages"),
+                    json!({"text": "second queued"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(posted_b["result"]["body"]["deliveries"][0]["position"], 2);
+        let second_id = posted_b["result"]["body"]["deliveries"][0]["id"]
+            .as_str()
+            .expect("delivery id")
+            .to_string();
+
+        // Steer pulls the second message to the front; reorder puts the
+        // first back on top.
+        let steered = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("steer"),
+                    "POST",
+                    &format!("{queue_path}/steer"),
+                    json!({"deliveryId": second_id, "expectedTurnId": "turn-1"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(steered["result"]["status"], 200, "{steered}");
+        let after_steer = crate::queue::snapshot(&agent).await;
+        assert_eq!(after_steer["deliveries"][0]["id"], second_id);
+
+        let reordered = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("reorder"),
+                    "POST",
+                    &format!("{queue_path}/reorder"),
+                    json!({"deliveryIds": [first_id, second_id]}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(reordered["result"]["status"], 200, "{reordered}");
+        let after_reorder = crate::queue::snapshot(&agent).await;
+        assert_eq!(after_reorder["deliveries"][0]["id"], first_id);
+        assert_eq!(after_reorder["deliveries"][1]["id"], second_id);
+
+        // Cancel removes the second; unknown ids are a 404, not a panic.
+        let cancelled = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("cancel"),
+                    "POST",
+                    &format!("{queue_path}/cancel"),
+                    json!({"deliveryId": second_id}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(cancelled["result"]["status"], 200, "{cancelled}");
+        let missing = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("cancel-missing"),
+                    "POST",
+                    &format!("{queue_path}/cancel"),
+                    json!({"deliveryId": "no-such-delivery"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(missing["error"]["status"], 404, "{missing}");
+
+        // The thread-queue projection lists the same delivery.
+        let listed = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("thread-list"),
+                    "POST",
+                    "/v1/agent-thread-queue/list",
+                    json!({"agentId": agent}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(listed["result"]["status"], 200, "{listed}");
+        assert_eq!(listed["result"]["body"]["threads"][0]["deliveries"].as_array().unwrap().len(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
