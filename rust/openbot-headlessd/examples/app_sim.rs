@@ -291,7 +291,6 @@ async fn run() -> Result<()> {
     let client_pub_pem = spki_pem(signing.verifying_key().as_bytes());
     let client_nonce = B64URL.encode(random_bytes(16));
 
-    let sim_state_path = "/tmp/opencode/app-sim-state.json";
     let (session_id, ticket, signal_url, saved_resume) = if let (Some(ticket), Some(signal_url)) =
         (harness_ticket, harness_signal)
     {
@@ -327,6 +326,7 @@ async fn run() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("start session: no sessionId"))?
             .to_string();
         step("session", true, &format!("session={}", &session_id[..8.min(session_id.len())]));
+        let sim_state_path = "/tmp/opencode/app-sim-state.json";
         let saved_resume: Option<String> = std::fs::read_to_string(sim_state_path)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -790,6 +790,13 @@ async fn run() -> Result<()> {
 
     if harness_mode && std::env::var("OPENBOT_SIM_INTERRUPT").ok().as_deref() == Some("1") {
         interrupt_and_check(&rpc_dc, &mut app_rx, &agent_id).await?;
+    }
+
+    // CRUD extras over the same rpc channel (memories, routines, pins,
+    // search, reactions, delete, context clear). Runs after chat/interrupt
+    // and before the final RESULT; any FAIL fails the whole sim.
+    if harness_mode {
+        harness_crud_extras(&rpc_dc, &mut app_rx, &agent_id).await?;
     }
 
     let _ = ws_task.abort();
@@ -1257,6 +1264,639 @@ async fn interrupt_and_check(
     );
     if !(cancelled && interrupted) {
         bail!("interrupt did not stop the running turn");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Harness CRUD extras: conversation-page shape, memories, routines, message
+// pins, search, reactions, message delete and context clear, all over the
+// real rpc channel (`http.request`). Each step prints PASS/FAIL (SKIP when
+// the host answers `unsupported_operation`, i.e. the route does not exist
+// yet); any FAIL makes the sim exit non-zero via the returned error.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum XResp {
+    /// The rpc result (`{status, body}`), whatever the HTTP status was.
+    Result(Value),
+    /// Route not implemented by the host yet: SKIP, not a failure.
+    Skip(String),
+    /// Transport/protocol failure talking to the host.
+    Fail(String),
+}
+
+fn short_json(value: &Value) -> String {
+    let text = value.to_string();
+    text.chars().take(240).collect()
+}
+
+fn xstatus(resp: &XResp) -> Option<u64> {
+    match resp {
+        XResp::Result(result) => result.get("status").and_then(Value::as_u64),
+        _ => None,
+    }
+}
+
+fn xbody(resp: &XResp) -> Value {
+    match resp {
+        XResp::Result(result) => result.get("body").cloned().unwrap_or(Value::Null),
+        XResp::Skip(_) | XResp::Fail(_) => Value::Null,
+    }
+}
+
+/// Print one extras verdict. SKIP (unsupported route) never counts as a
+/// failure; a Result with `ok == false` and any transport Fail do.
+fn xverdict(failures: &mut u32, name: &str, resp: &XResp, ok: bool, detail: String) {
+    match resp {
+        XResp::Skip(reason) => println!("[sim] SKIP {name} {reason}"),
+        XResp::Fail(reason) => {
+            *failures += 1;
+            println!("[sim] FAIL {name} {reason}");
+        }
+        XResp::Result(_) => {
+            step(name, ok, &detail);
+            if !ok {
+                *failures += 1;
+            }
+        }
+    }
+}
+
+/// Verdict for a step whose prerequisite already failed or was skipped:
+/// inherit the prerequisite's classification without sending a request
+/// with a bogus id.
+fn xcascade(failures: &mut u32, name: &str, prev: &XResp) {
+    match prev {
+        XResp::Result(_) => {
+            *failures += 1;
+            println!("[sim] FAIL {name} prerequisite step failed");
+        }
+        XResp::Skip(_) | XResp::Fail(_) => xverdict(failures, name, prev, false, String::new()),
+    }
+}
+
+async fn xreq(
+    dc: &Arc<webrtc::data_channel::RTCDataChannel>,
+    rx: &mut mpsc::Receiver<Incoming>,
+    request_id: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> XResp {
+    let payload = json!({
+        "method": method,
+        "path": path,
+        "body": body,
+        "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"],
+    });
+    match rpc_frame(dc, rx, request_id, payload).await {
+        Ok(frame) => {
+            if let Some(result) = frame.get("result") {
+                return XResp::Result(result.clone());
+            }
+            let error = frame.get("error").cloned().unwrap_or(Value::Null);
+            let code = error.get("code").and_then(Value::as_str).unwrap_or("");
+            if code == "unsupported_operation" {
+                XResp::Skip(format!("route not implemented by host: {}", short_json(&error)))
+            } else {
+                XResp::Fail(format!("rpc error: {}", short_json(&error)))
+            }
+        }
+        Err(e) => XResp::Fail(format!("{e:#}")),
+    }
+}
+
+async fn harness_crud_extras(
+    rpc: &Arc<webrtc::data_channel::RTCDataChannel>,
+    rx: &mut mpsc::Receiver<Incoming>,
+    agent_id: &str,
+) -> Result<()> {
+    let mut failures = 0u32;
+
+    // --- conversation page shape (limit + pageInfo) -------------------------
+    let page = xreq(
+        rpc,
+        rx,
+        "sim-x-page",
+        "GET",
+        &format!("/v1/agents/{agent_id}/conversation-page?limit=10"),
+        json!(null),
+    )
+    .await;
+    let page_body = xbody(&page);
+    let page_messages = page_body
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let page_ok = xstatus(&page) == Some(200)
+        && !page_messages.is_empty()
+        && page_messages
+            .iter()
+            .all(|m| m.get("id").and_then(Value::as_str).is_some())
+        && page_body.get("botId").and_then(Value::as_str) == Some(agent_id)
+        && page_body
+            .get("threadId")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty())
+        && page_body
+            .pointer("/pageInfo/hasOlder")
+            .and_then(Value::as_bool)
+            .is_some()
+        && page_body.pointer("/pageInfo/olderCursor").is_some();
+    xverdict(
+        &mut failures,
+        "extras-conversation-page",
+        &page,
+        page_ok,
+        format!(
+            "status={:?} messages={} pageInfo={}",
+            xstatus(&page),
+            page_messages.len(),
+            page_body.get("pageInfo").map(short_json).unwrap_or_default()
+        ),
+    );
+    // A real message of this thread for pins/reactions/delete below. The
+    // remote-e2e fixture seeds `seed-user-1`; fall back to it.
+    let target_message = page_messages
+        .iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some("seed-user-1"))
+        .or_else(|| page_messages.first())
+        .and_then(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "seed-user-1".to_string());
+    let old_thread_id = page_body
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    // --- memories: create, list, patch, delete ------------------------------
+    let mem_create = xreq(
+        rpc,
+        rx,
+        "sim-x-mem-create",
+        "POST",
+        &format!("/v1/agents/{agent_id}/memories"),
+        json!({"text": "gosta de café (e2e)"}),
+    )
+    .await;
+    let mem_body = xbody(&mem_create);
+    let memory_id = mem_body.get("id").and_then(Value::as_str).map(str::to_string);
+    let mem_ok = xstatus(&mem_create) == Some(200)
+        && memory_id.is_some()
+        && mem_body.get("text").and_then(Value::as_str) == Some("gosta de café (e2e)")
+        && mem_body.get("origin").and_then(Value::as_str) == Some("manual")
+        && mem_body.get("agentId").and_then(Value::as_str) == Some(agent_id);
+    xverdict(
+        &mut failures,
+        "extras-memories-create",
+        &mem_create,
+        mem_ok,
+        format!("status={:?} body={}", xstatus(&mem_create), short_json(&mem_body)),
+    );
+
+    if let Some(memory_id) = memory_id.clone() {
+        let mem_list = xreq(
+            rpc,
+            rx,
+            "sim-x-mem-list",
+            "GET",
+            &format!("/v1/agents/{agent_id}/memories"),
+            json!(null),
+        )
+        .await;
+        let mem_list_body = xbody(&mem_list);
+        let listed = mem_list_body
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .any(|m| m.get("id").and_then(Value::as_str) == Some(memory_id.as_str()))
+            })
+            .unwrap_or(false);
+        let ok = xstatus(&mem_list) == Some(200) && listed;
+        xverdict(
+            &mut failures,
+            "extras-memories-list",
+            &mem_list,
+            ok,
+            format!("status={:?} found={listed}", xstatus(&mem_list)),
+        );
+
+        let mem_patch = xreq(
+            rpc,
+            rx,
+            "sim-x-mem-patch",
+            "PATCH",
+            &format!("/v1/agents/{agent_id}/memories/{memory_id}"),
+            json!({"text": "gosta de chá (e2e)"}),
+        )
+        .await;
+        let ok = xstatus(&mem_patch) == Some(200)
+            && xbody(&mem_patch).get("text").and_then(Value::as_str)
+                == Some("gosta de chá (e2e)");
+        xverdict(
+            &mut failures,
+            "extras-memories-patch",
+            &mem_patch,
+            ok,
+            format!(
+                "status={:?} body={}",
+                xstatus(&mem_patch),
+                short_json(&xbody(&mem_patch))
+            ),
+        );
+
+        let mem_delete = xreq(
+            rpc,
+            rx,
+            "sim-x-mem-delete",
+            "DELETE",
+            &format!("/v1/agents/{agent_id}/memories/{memory_id}"),
+            json!(null),
+        )
+        .await;
+        let mut ok = xstatus(&mem_delete) == Some(204);
+        if ok {
+            // Confirm the row is gone in a follow-up list.
+            let after = xreq(
+                rpc,
+                rx,
+                "sim-x-mem-after",
+                "GET",
+                &format!("/v1/agents/{agent_id}/memories"),
+                json!(null),
+            )
+            .await;
+            let still_there = xbody(&after).as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|m| m.get("id").and_then(Value::as_str) == Some(memory_id.as_str()))
+            });
+            ok = xstatus(&after) == Some(200) && !still_there;
+        }
+        xverdict(
+            &mut failures,
+            "extras-memories-delete",
+            &mem_delete,
+            ok,
+            format!("status={:?}", xstatus(&mem_delete)),
+        );
+    } else {
+        xcascade(&mut failures, "extras-memories-list", &mem_create);
+        xcascade(&mut failures, "extras-memories-patch", &mem_create);
+        xcascade(&mut failures, "extras-memories-delete", &mem_create);
+    }
+
+    // --- routines: create (daily), list, patch, delete ----------------------
+    let routine_create = xreq(
+        rpc,
+        rx,
+        "sim-x-routine-create",
+        "POST",
+        &format!("/v1/agents/{agent_id}/routines"),
+        json!({
+            "name": "E2E briefing",
+            "instruction": "Resuma o dia (e2e)",
+            "active": true,
+            "timezone": "America/Sao_Paulo",
+            "schedule": {"kind": "daily", "time": "08:00"},
+            "runIn": "chat",
+        }),
+    )
+    .await;
+    let routine_body = xbody(&routine_create);
+    let routine_id = routine_body.get("id").and_then(Value::as_str).map(str::to_string);
+    let next_run = routine_body
+        .pointer("/trigger/nextRunAt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let routine_ok = xstatus(&routine_create) == Some(200)
+        && routine_id.is_some()
+        && next_run.is_some()
+        && routine_body.pointer("/trigger/schedule/kind").and_then(Value::as_str)
+            == Some("daily")
+        && routine_body.get("agentId").and_then(Value::as_str) == Some(agent_id);
+    xverdict(
+        &mut failures,
+        "extras-routines-create",
+        &routine_create,
+        routine_ok,
+        format!(
+            "status={:?} nextRunAt={}",
+            xstatus(&routine_create),
+            next_run.clone().unwrap_or_else(|| "null".to_string())
+        ),
+    );
+
+    if let Some(routine_id) = routine_id.clone() {
+        let routine_list = xreq(
+            rpc,
+            rx,
+            "sim-x-routine-list",
+            "GET",
+            &format!("/v1/agents/{agent_id}/routines"),
+            json!(null),
+        )
+        .await;
+        let listed = xbody(&routine_list).as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|r| r.get("id").and_then(Value::as_str) == Some(routine_id.as_str()))
+        });
+        let ok = xstatus(&routine_list) == Some(200) && listed;
+        xverdict(
+            &mut failures,
+            "extras-routines-list",
+            &routine_list,
+            ok,
+            format!("status={:?} found={listed}", xstatus(&routine_list)),
+        );
+
+        let routine_patch = xreq(
+            rpc,
+            rx,
+            "sim-x-routine-patch",
+            "PATCH",
+            &format!("/v1/agents/{agent_id}/routines/{routine_id}"),
+            json!({
+                "name": "E2E briefing editado",
+                "schedule": {"kind": "daily", "time": "09:30"},
+            }),
+        )
+        .await;
+        let patched_body = xbody(&routine_patch);
+        let patched_next = patched_body
+            .pointer("/trigger/nextRunAt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let ok = xstatus(&routine_patch) == Some(200)
+            && patched_body.get("name").and_then(Value::as_str)
+                == Some("E2E briefing editado")
+            && patched_next.is_some()
+            && patched_body.pointer("/trigger/schedule/time").and_then(Value::as_str)
+                == Some("09:30");
+        xverdict(
+            &mut failures,
+            "extras-routines-patch",
+            &routine_patch,
+            ok,
+            format!(
+                "status={:?} nextRunAt={}",
+                xstatus(&routine_patch),
+                patched_next.unwrap_or("null")
+            ),
+        );
+
+        let routine_delete = xreq(
+            rpc,
+            rx,
+            "sim-x-routine-delete",
+            "DELETE",
+            &format!("/v1/agents/{agent_id}/routines/{routine_id}"),
+            json!(null),
+        )
+        .await;
+        let mut ok = xstatus(&routine_delete) == Some(204);
+        if ok {
+            let after = xreq(
+                rpc,
+                rx,
+                "sim-x-routine-after",
+                "GET",
+                &format!("/v1/agents/{agent_id}/routines"),
+                json!(null),
+            )
+            .await;
+            let still_there = xbody(&after).as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|r| r.get("id").and_then(Value::as_str) == Some(routine_id.as_str()))
+            });
+            ok = xstatus(&after) == Some(200) && !still_there;
+        }
+        xverdict(
+            &mut failures,
+            "extras-routines-delete",
+            &routine_delete,
+            ok,
+            format!("status={:?}", xstatus(&routine_delete)),
+        );
+    } else {
+        xcascade(&mut failures, "extras-routines-list", &routine_create);
+        xcascade(&mut failures, "extras-routines-patch", &routine_create);
+        xcascade(&mut failures, "extras-routines-delete", &routine_create);
+    }
+
+    // --- message pins: list, set (pin), set (unpin) --------------------------
+    let pins_list = xreq(
+        rpc,
+        rx,
+        "sim-x-pins-list",
+        "POST",
+        "/v1/message-pins/list",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let pins_body = xbody(&pins_list);
+    let ok = xstatus(&pins_list) == Some(200)
+        && pins_body.get("agentId").and_then(Value::as_str) == Some(agent_id)
+        && pins_body.get("pins").and_then(Value::as_array).is_some();
+    xverdict(
+        &mut failures,
+        "extras-pins-list",
+        &pins_list,
+        ok,
+        format!(
+            "status={:?} pins={}",
+            xstatus(&pins_list),
+            pins_body
+                .get("pins")
+                .and_then(Value::as_array)
+                .map(|p| p.len())
+                .unwrap_or(0)
+        ),
+    );
+
+    let pin_set = xreq(
+        rpc,
+        rx,
+        "sim-x-pins-set",
+        "POST",
+        "/v1/message-pins/set",
+        json!({"agentId": agent_id, "messageId": target_message, "pinned": true}),
+    )
+    .await;
+    let pin_body = xbody(&pin_set);
+    let has_pin = pin_body.get("pins").and_then(Value::as_array).is_some_and(|pins| {
+        pins.iter().any(|p| {
+            p.get("messageId").and_then(Value::as_str) == Some(target_message.as_str())
+        })
+    });
+    let ok = xstatus(&pin_set) == Some(200) && has_pin;
+    xverdict(
+        &mut failures,
+        "extras-pins-set",
+        &pin_set,
+        ok,
+        format!("status={:?} pinned={has_pin}", xstatus(&pin_set)),
+    );
+
+    let pin_unset = xreq(
+        rpc,
+        rx,
+        "sim-x-pins-unset",
+        "POST",
+        "/v1/message-pins/set",
+        json!({"agentId": agent_id, "messageId": target_message, "pinned": false}),
+    )
+    .await;
+    let still_pinned = xbody(&pin_unset)
+        .get("pins")
+        .and_then(Value::as_array)
+        .is_some_and(|pins| {
+            pins.iter().any(|p| {
+                p.get("messageId").and_then(Value::as_str) == Some(target_message.as_str())
+            })
+        });
+    let ok = xstatus(&pin_unset) == Some(200) && !still_pinned;
+    xverdict(
+        &mut failures,
+        "extras-pins-unset",
+        &pin_unset,
+        ok,
+        format!("status={:?} still_pinned={still_pinned}", xstatus(&pin_unset)),
+    );
+
+    // --- message search -------------------------------------------------------
+    let search = xreq(
+        rpc,
+        rx,
+        "sim-x-search",
+        "GET",
+        "/v1/messages/search?q=seed&limit=10",
+        json!(null),
+    )
+    .await;
+    let search_body = xbody(&search);
+    let hit = search_body.get("results").and_then(Value::as_array).is_some_and(|results| {
+        results.iter().any(|r| {
+            r.pointer("/message/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("seed"))
+                && r.get("agentId").and_then(Value::as_str) == Some(agent_id)
+        })
+    });
+    let ok = xstatus(&search) == Some(200)
+        && hit
+        && search_body.get("total").and_then(Value::as_u64).is_some();
+    xverdict(
+        &mut failures,
+        "extras-search",
+        &search,
+        ok,
+        format!(
+            "status={:?} total={} body={}",
+            xstatus(&search),
+            search_body.get("total").map(short_json).unwrap_or_default(),
+            short_json(&search_body)
+        ),
+    );
+
+    // --- reactions ------------------------------------------------------------
+    let reaction = xreq(
+        rpc,
+        rx,
+        "sim-x-reaction",
+        "POST",
+        &format!("/v1/agents/{agent_id}/reactions"),
+        json!({"messageId": target_message, "emoji": "❤"}),
+    )
+    .await;
+    let ok = xstatus(&reaction) == Some(200);
+    xverdict(
+        &mut failures,
+        "extras-reactions",
+        &reaction,
+        ok,
+        format!("status={:?}", xstatus(&reaction)),
+    );
+
+    // --- message delete ---------------------------------------------------------
+    let delete_msg = xreq(
+        rpc,
+        rx,
+        "sim-x-delete-msg",
+        "POST",
+        "/v1/messages/delete",
+        json!({"agentId": agent_id, "messageId": target_message}),
+    )
+    .await;
+    let mut ok = xstatus(&delete_msg) == Some(200);
+    if ok {
+        let after = xreq(
+            rpc,
+            rx,
+            "sim-x-delete-after",
+            "GET",
+            &format!("/v1/agents/{agent_id}/conversation-page?limit=50"),
+            json!(null),
+        )
+        .await;
+        let still_there = xbody(&after)
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().any(|m| {
+                    m.get("id").and_then(Value::as_str) == Some(target_message.as_str())
+                })
+            });
+        ok = xstatus(&after) == Some(200) && !still_there;
+    }
+    xverdict(
+        &mut failures,
+        "extras-message-delete",
+        &delete_msg,
+        ok,
+        format!("status={:?}", xstatus(&delete_msg)),
+    );
+
+    // --- context clear (new chat) — last: it rotates the thread ---------------
+    let clear = xreq(
+        rpc,
+        rx,
+        "sim-x-clear",
+        "POST",
+        "/v1/agent-context/clear",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let mut ok = xstatus(&clear) == Some(200);
+    if ok {
+        if let Some(old_thread) = old_thread_id.clone() {
+            let agents = xreq(rpc, rx, "sim-x-clear-agents", "GET", "/v1/agents", json!(null)).await;
+            let new_thread = xbody(&agents).as_array().and_then(|items| {
+                items
+                    .iter()
+                    .find(|a| a.get("id").and_then(Value::as_str) == Some(agent_id))
+                    .and_then(|a| a.get("threadId").and_then(Value::as_str).map(str::to_string))
+            });
+            ok = xstatus(&agents) == Some(200)
+                && new_thread.is_some()
+                && new_thread.as_deref() != Some(old_thread.as_str());
+        }
+    }
+    xverdict(
+        &mut failures,
+        "extras-context-clear",
+        &clear,
+        ok,
+        format!("status={:?}", xstatus(&clear)),
+    );
+
+    if failures > 0 {
+        bail!("extras failed: {failures} step(s)");
     }
     Ok(())
 }

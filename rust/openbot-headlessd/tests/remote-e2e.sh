@@ -10,7 +10,8 @@
 #
 #   register -> ticket -> Signal hello -> peer-ready -> offer/answer ->
 #   Ed25519 auth -> rpc http.request -> compatibility/agents/conversation-page
-#   -> chat with streaming -> attachment upload+download -> interrupt.
+#   -> chat with streaming -> attachment upload+download -> interrupt
+#   -> CRUD extras (memories, routines, pins, search, reactions, delete).
 #
 # PASS/FAIL per stage, exit code 0 only if every stage passed.
 set -eu
@@ -21,7 +22,7 @@ bin="${SMOKE_BIN:-$root/target/release/openbot-headlessd}"
 fake="$root/target/release/examples/fake_account_signal"
 sim="$root/target/release/examples/app_sim"
 
-[ "${1:-}" = "--build" ] && (cd "$root" && cargo build --release --examples)
+[ "${1:-}" = "--build" ] && (cd "$root" && cargo build --release --bins --examples)
 [ -x "$bin" ] || { echo "missing $bin (run with --build)" >&2; exit 1; }
 [ -x "$fake" ] || { echo "missing $fake (run with --build)" >&2; exit 1; }
 [ -x "$sim" ] || { echo "missing $sim (run with --build)" >&2; exit 1; }
@@ -120,6 +121,41 @@ CREATE TABLE projection_thread_reads (
   UNIQUE(thread_id, member_id)
 );
 CREATE TABLE projection_channels (channel_id TEXT PRIMARY KEY, channel_json TEXT);
+CREATE TABLE projection_pinned_thread_messages (
+  thread_id TEXT NOT NULL, message_id TEXT NOT NULL, pinned_at TEXT NOT NULL,
+  pinned_by_kind TEXT NOT NULL, pinned_by_id TEXT, pinned_by_name TEXT,
+  PRIMARY KEY(thread_id, message_id)
+);
+CREATE TABLE projection_agent_memories (
+  memory_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, text TEXT NOT NULL,
+  normalized_text TEXT NOT NULL, origin TEXT NOT NULL, source_turn_id TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  last_event_sequence INTEGER NOT NULL, site TEXT,
+  UNIQUE(agent_id, normalized_text)
+);
+CREATE TABLE projection_agent_routines (
+  routine_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, name TEXT NOT NULL,
+  instruction TEXT NOT NULL, active INTEGER NOT NULL, timezone TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  last_event_sequence INTEGER NOT NULL,
+  limit_policy TEXT NOT NULL DEFAULT 'wait',
+  missed_policy TEXT NOT NULL DEFAULT 'skip',
+  run_in TEXT NOT NULL DEFAULT 'chat'
+);
+CREATE TABLE projection_routine_triggers (
+  trigger_id TEXT PRIMARY KEY, routine_id TEXT NOT NULL,
+  schedule_json TEXT NOT NULL, next_run_at TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  last_event_sequence INTEGER NOT NULL, UNIQUE(routine_id)
+);
+CREATE TABLE projection_routine_runs (
+  run_id TEXT PRIMARY KEY, routine_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+  trigger_id TEXT, run_kind TEXT NOT NULL, scheduled_for TEXT NOT NULL,
+  routine_name TEXT NOT NULL, instruction TEXT NOT NULL, delivery_id TEXT,
+  status TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL,
+  missed_count INTEGER, missed_until TEXT, run_source TEXT
+);
 INSERT INTO projection_threads VALUES
   ('openbot-thread-agent-sim','agent-sim','Sim Agent',NULL,
    '2026-12-07T00:00:00.000Z','2026-12-07T00:00:00.000Z',0);
@@ -207,7 +243,13 @@ say "--- app_sim ---"
 cat "$run/sim.log"
 
 check_step() {
-  if grep -q "^\[sim\] PASS $1 " "$run/sim.log"; then ok "$1"; else no "$1"; fi
+  if grep -q "^\[sim\] PASS $1 " "$run/sim.log"; then
+    ok "$1"
+  elif grep -q "^\[sim\] SKIP $1 " "$run/sim.log"; then
+    say "SKIP $1 (route not implemented by host yet)"
+  else
+    no "$1"
+  fi
 }
 check_step compatibility
 check_step agents
@@ -216,6 +258,29 @@ check_step chat-reply
 check_step attachment-upload
 check_step attachment-download
 check_step interrupt
+check_step extras-conversation-page
+check_step extras-memories-create
+check_step extras-memories-list
+check_step extras-memories-patch
+check_step extras-memories-delete
+check_step extras-routines-create
+check_step extras-routines-list
+check_step extras-routines-patch
+check_step extras-routines-delete
+check_step extras-pins-list
+check_step extras-pins-set
+check_step extras-pins-unset
+check_step extras-search
+check_step extras-reactions
+check_step extras-message-delete
+check_step extras-context-clear
+
+say "--- extras summary ---"
+grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true
+extras_pass=$(grep -c '^\[sim\] PASS extras-' "$run/sim.log" || true)
+extras_skip=$(grep -c '^\[sim\] SKIP extras-' "$run/sim.log" || true)
+extras_fail=$(grep -c '^\[sim\] FAIL extras-' "$run/sim.log" || true)
+say "extras: PASS=${extras_pass:-0} SKIP=${extras_skip:-0} FAIL=${extras_fail:-0}"
 
 [ "$sim_ok" = 1 ] && grep -q '^\[sim\] RESULT PASS' "$run/sim.log" && ok "app_sim RESULT PASS" ||
   no "app_sim did not finish cleanly"
