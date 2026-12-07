@@ -85,6 +85,9 @@ use serde_json::{json, Value};
 #[path = "threads.rs"]
 mod threads;
 
+#[path = "instructions.rs"]
+mod instructions;
+
 #[derive(Clone)]
 pub struct Ctx {
     pub acp: Arc<crate::acp::Acp>,
@@ -726,6 +729,7 @@ async fn dispatch_http(
                         "agent-thread-pages-v1",
                         "machine-resources-v1",
                         "host-timezone-v1",
+                        "agent-instructions-v1",
                     ],
                     "absent": [],
                 }),
@@ -757,6 +761,17 @@ async fn dispatch_http(
             threads::delete_agent(ctx, agent_id).await?;
             notify_agents_changed(ctx).await;
             Ok((http_result(204, json!({})), Vec::new()))
+        }
+        // Agent instruction files (agent-instructions-v1): read/save the
+        // AGENTS.md / CLAUDE.md of the agent's working directory; saves
+        // carry optimistic-concurrency `expected` (409 on mismatch).
+        ("POST", ["v1", "admin", "agents", "instructions"]) => {
+            let snapshot = instructions::read_instructions(ctx, &body)?;
+            Ok((http_result(200, snapshot), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "instructions", "save"]) => {
+            let snapshot = instructions::save_instructions(ctx, &body)?;
+            Ok((http_result(200, snapshot), Vec::new()))
         }
         ("GET", ["v1", "agents", "status"]) => {
             // Minimal v1 agent-status shape (SS4.2). `fullAccess` is asserted
