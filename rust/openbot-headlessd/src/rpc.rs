@@ -2006,26 +2006,31 @@ fn frame_turn_id(frame: &str) -> Option<String> {
 }
 
 /// Guard held for the whole drain loop: on ANY exit path (normal break,
-/// early return, panic unwinding through the task) it releases the
-/// worker slot and puts a `running` entry back to `queued`, so a dead
-/// worker can never wedge the agent's queue with `worker_running`
-/// claimed and the head stuck `running` forever (P0.6). Drop cannot
-/// await, so the cleanup runs on a detached blocking task — the store
-/// lock is a tokio mutex and the reset is one short critical section.
-/// The normal loop exit disarms the guard (`forget`) after releasing
-/// through the async path; the guard only fires when the loop did not
-/// reach that point.
+/// early return, panic unwinding through the task) it releases the worker
+/// slot and puts a `running` entry back to `queued`, so a dead worker can
+/// never wedge the agent's queue with `worker_running` claimed and the head
+/// stuck `running` forever (P0.6). Drop cannot await and must not build a
+/// runtime, so it only records the cleanup (agent + claimed epoch +
+/// delivery) in the queue's stale list; the next `claim_worker_epoch`
+/// applies it under the queue lock — and only while the recorded epoch is
+/// still the current one, so a dead worker never clears its replacement's
+/// slot. The normal loop exit disarms the guard (`forget`) after releasing
+/// through the async path; the guard only fires when the loop did not reach
+/// that point.
 struct QueueWorkerGuard {
     agent: String,
+    /// Epoch claimed by this loop; identifies the slot it owns.
+    epoch: u64,
     /// Delivery currently marked running by this loop, if any. Cleared
     /// once the entry is finished, so Drop never resurrects a done row.
     running_delivery: Option<String>,
 }
 
 impl QueueWorkerGuard {
-    fn new(agent: &str) -> Self {
+    fn new(agent: &str, epoch: u64) -> Self {
         Self {
             agent: agent.to_string(),
+            epoch,
             running_delivery: None,
         }
     }
@@ -2041,27 +2046,11 @@ impl QueueWorkerGuard {
 
 impl Drop for QueueWorkerGuard {
     fn drop(&mut self) {
-        let agent = self.agent.clone();
-        let delivery = self.running_delivery.take();
-        // Detached cleanup: Drop runs on panic unwinding too, where an
-        // await is impossible. spawn_blocking drives the async reset on
-        // its own runtime leg; if the runtime is already gone there is
-        // nothing left to protect (the process is dying with its store).
-        // `forget` on the normal-exit path means Drop only ever fires
-        // when the loop died without reaching it (panic/cancellation).
-        let _ = tokio::task::spawn_blocking(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            if let Ok(runtime) = runtime {
-                runtime.block_on(async move {
-                    if let Some(delivery_id) = delivery.as_deref() {
-                        crate::queue::reset_running(&agent, delivery_id).await;
-                    }
-                    crate::queue::force_release_worker(&agent).await;
-                });
-            }
-        });
+        crate::queue::note_stale_worker(
+            &self.agent,
+            self.epoch,
+            self.running_delivery.take().as_deref(),
+        );
     }
 }
 
@@ -2137,16 +2126,16 @@ fn drain_reported_turn_id(
 /// per-turn deadline plus a Drop guard keep a hung or panicking worker
 /// from wedging the queue forever (P0.6).
 async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
-    if !crate::queue::claim_worker(agent_id).await {
+    let Some(epoch) = crate::queue::claim_worker_epoch(agent_id).await else {
         return;
-    }
+    };
     let ctx = ctx.clone();
     let agent = agent_id.to_string();
     tokio::spawn(async move {
         // Armed from the first loop iteration: any exit that skips the
         // normal release (panic, future cancellation) drops the guard,
-        // which resets the running entry and frees the worker slot.
-        let mut guard = QueueWorkerGuard::new(&agent);
+        // which records the cleanup for the next claim to apply.
+        let mut guard = QueueWorkerGuard::new(&agent, epoch);
         loop {
             let Some(entry) = crate::queue::peek_head(&agent).await else {
                 if crate::queue::release_worker(&agent).await {

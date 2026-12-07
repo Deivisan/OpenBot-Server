@@ -49,6 +49,71 @@ pub struct QueuedMessage {
 pub struct QueueState {
     pub entries: Vec<QueuedMessage>,
     pub worker_running: bool,
+    /// Bumped every time a worker claims the slot. A worker records the
+    /// epoch it claimed and hands it back when it dies; the reclaim path
+    /// only touches the slot when the epoch still matches, so a dead
+    /// worker can never clear the slot of the live worker that replaced it.
+    pub worker_epoch: u64,
+}
+
+/// A dead worker's pending cleanup: which agent, which epoch it owned, and
+/// the delivery it had marked running. Recorded by `QueueWorkerGuard::drop`
+/// (which cannot await) and applied by the next `claim_worker_epoch` —
+/// lazy reclaim instead of spawning a runtime from inside `Drop`.
+struct StaleWorker {
+    agent_id: String,
+    epoch: u64,
+    delivery_id: Option<String>,
+}
+
+static STALE_WORKERS: std::sync::OnceLock<std::sync::Mutex<Vec<StaleWorker>>> =
+    std::sync::OnceLock::new();
+
+fn stale_workers() -> &'static std::sync::Mutex<Vec<StaleWorker>> {
+    STALE_WORKERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Records that a worker died without running its async cleanup. Safe to
+/// call from `Drop` during panic unwinding: it only pushes onto a std
+/// mutex (no runtime, no await, no allocation panic path beyond the Vec).
+pub fn note_stale_worker(agent_id: &str, epoch: u64, delivery_id: Option<&str>) {
+    if let Ok(mut pending) = stale_workers().lock() {
+        pending.push(StaleWorker {
+            agent_id: agent_id.to_string(),
+            epoch,
+            delivery_id: delivery_id.map(str::to_string),
+        });
+    }
+}
+
+/// Applies every pending stale note for the queues currently held. Called
+/// with the queue lock already taken, so the reset is one critical section
+/// and cannot race a live worker of the same epoch.
+fn reclaim_stale(guard: &mut HashMap<String, QueueState>) {
+    let Ok(mut pending) = stale_workers().lock() else {
+        return;
+    };
+    for note in pending.drain(..) {
+        let Some(state) = guard.get_mut(&note.agent_id) else {
+            continue;
+        };
+        // A newer worker already owns the slot: its cleanup is not ours.
+        if state.worker_epoch != note.epoch {
+            continue;
+        }
+        if let Some(delivery_id) = note.delivery_id.as_deref() {
+            if let Some(entry) = state
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id == delivery_id && entry.status == "running")
+            {
+                entry.status = "queued".to_string();
+            }
+        }
+        state.worker_running = false;
+        // Invalidate the dead epoch so a duplicated note is a no-op.
+        state.worker_epoch = state.worker_epoch.wrapping_add(1);
+    }
 }
 
 static QUEUES: std::sync::OnceLock<Mutex<HashMap<String, QueueState>>> =
@@ -156,19 +221,23 @@ fn runnable_head(state: &QueueState) -> Option<&QueuedMessage> {
     }
 }
 
-/// Claims the worker slot for an agent with runnable work. Returns false
-/// when a worker is already running or nothing can run yet; the caller
-/// spawns the drain loop only on true.
-pub async fn claim_worker(agent_id: &str) -> bool {
+/// Claims the worker slot for an agent with runnable work. Returns the epoch
+/// the caller now owns, or `None` when a worker is already running or
+/// nothing can run yet; the caller spawns the drain loop only on `Some`.
+/// Also applies cleanup left behind by workers that died without awaiting
+/// (see `note_stale_worker`).
+pub async fn claim_worker_epoch(agent_id: &str) -> Option<u64> {
     let mut guard = queues().lock().await;
+    reclaim_stale(&mut guard);
     let Some(state) = guard.get_mut(agent_id) else {
-        return false;
+        return None;
     };
     if state.worker_running || runnable_head(state).is_none() {
-        return false;
+        return None;
     }
     state.worker_running = true;
-    true
+    state.worker_epoch = state.worker_epoch.wrapping_add(1);
+    Some(state.worker_epoch)
 }
 
 /// Releases the worker slot after the drain loop found no runnable head.
@@ -194,7 +263,10 @@ pub async fn peek_head(agent_id: &str) -> Option<QueuedMessage> {
     guard.get(agent_id).and_then(runnable_head).cloned()
 }
 
-/// Marks a queued entry running (after the turn lock was taken).
+/// Marks a queued entry running (after the turn lock was taken). An entry
+/// held by an open `queue/edit` session is refused: the app owns it until
+/// the session ends, and flipping it to `running` would make `edit_save`
+/// answer 404 for an edit the user already made.
 pub async fn mark_running(agent_id: &str, delivery_id: &str) -> bool {
     let mut guard = queues().lock().await;
     let Some(state) = guard.get_mut(agent_id) else {
@@ -203,7 +275,7 @@ pub async fn mark_running(agent_id: &str, delivery_id: &str) -> bool {
     match state
         .entries
         .iter_mut()
-        .find(|entry| entry.id == delivery_id && entry.status == "queued")
+        .find(|entry| entry.id == delivery_id && entry.status == "queued" && !entry.editing)
     {
         Some(entry) => {
             entry.status = "running".to_string();
@@ -219,54 +291,6 @@ pub async fn finish(agent_id: &str, delivery_id: &str) {
     if let Some(state) = guard.get_mut(agent_id) {
         state.entries.retain(|entry| entry.id != delivery_id);
     }
-}
-
-/// Drops a `running` head back to `queued` without removing it, so a
-/// worker that died mid-turn (panic, cancelled task) leaves the entry
-/// runnable again instead of wedging the line forever. Returns true when
-/// an entry was actually reset; unknown agents/ids and already-queued
-/// entries are a plain false.
-pub async fn reset_running(agent_id: &str, delivery_id: &str) -> bool {
-    let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return false;
-    };
-    match state
-        .entries
-        .iter_mut()
-        .find(|entry| entry.id == delivery_id && entry.status == "running")
-    {
-        Some(entry) => {
-            entry.status = "queued".to_string();
-            true
-        }
-        None => false,
-    }
-}
-
-/// Unconditionally releases the worker slot (unlike `release_worker`,
-/// which keeps it claimed while runnable work remains). This is the
-/// escape hatch for a worker task that is exiting for a bad reason
-/// (panic, abort): the slot must be freed even when the head still looks
-/// runnable, or no later `ensure_queue_worker` call can ever claim it.
-/// Returns true when anything was reset — the slot was held, or a
-/// `running` entry was put back to `queued` (via `reset_running` in the
-/// same critical section).
-pub async fn force_release_worker(agent_id: &str) -> bool {
-    let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return false;
-    };
-    let mut reset = false;
-    for entry in state.entries.iter_mut() {
-        if entry.status == "running" {
-            entry.status = "queued".to_string();
-            reset = true;
-        }
-    }
-    let was_running = state.worker_running;
-    state.worker_running = false;
-    was_running || reset
 }
 
 /// Cancels one queued (not running) entry.
@@ -529,4 +553,85 @@ fn apply_update(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fresh agent id per test: the queue store is process-wide, so tests
+    /// must never share an agent or they would observe each other's slot.
+    fn unique(tag: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{tag}-{nanos}-{}", SEQ.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn entry(id: &str) -> QueuedMessage {
+        QueuedMessage {
+            id: id.to_string(),
+            message_id: format!("m-{id}"),
+            client_message_id: None,
+            text: "hi".to_string(),
+            attachments: Vec::new(),
+            attachment_draft_ids: Vec::new(),
+            reply_to_message_id: None,
+            status: "queued".to_string(),
+            editing: false,
+            edit_id: None,
+            turn_id: None,
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            body: json!({ "text": "hi" }),
+        }
+    }
+
+    /// The worker peeks the head, then the app opens an edit session before
+    /// the worker marks it running. `mark_running` must refuse, otherwise the
+    /// entry turns `running` under the app's edit and `edit_save` answers 404
+    /// for an edit the user already made.
+    #[tokio::test]
+    async fn an_open_edit_session_blocks_marking_the_entry_running() {
+        let agent = unique("q-edit");
+        enqueue(&agent, entry("d1")).await;
+        assert!(edit_begin(&agent, "d1", "e1").await);
+
+        assert!(!mark_running(&agent, "d1").await, "edited entry must not run");
+        assert_eq!(snapshot(&agent).await["deliveries"][0]["status"], "queued");
+
+        // The edit completes, then the entry is runnable again.
+        assert!(edit_save(&agent, "d1", "e1", "edited", &[], Vec::new(), Vec::new()).await);
+        assert!(mark_running(&agent, "d1").await);
+        finish(&agent, "d1").await;
+        release_worker(&agent).await;
+    }
+
+    /// A worker that died without awaiting leaves a stale note. Only the note
+    /// carrying the epoch that still owns the slot may reset it; an older
+    /// epoch must not clear the slot of the worker that replaced it.
+    #[tokio::test]
+    async fn a_dead_worker_is_reclaimed_only_for_its_own_epoch() {
+        let agent = unique("q-stale");
+        enqueue(&agent, entry("d1")).await;
+        let epoch = claim_worker_epoch(&agent).await.expect("first claim");
+        assert!(mark_running(&agent, "d1").await);
+
+        // Stale note from a *previous* worker: the slot stays with us.
+        note_stale_worker(&agent, epoch.wrapping_sub(1), Some("d1"));
+        assert!(claim_worker_epoch(&agent).await.is_none(), "slot still held");
+        assert_eq!(snapshot(&agent).await["deliveries"][0]["status"], "running");
+
+        // Our own note: the running entry goes back to queued and the next
+        // claim gets a new epoch.
+        note_stale_worker(&agent, epoch, Some("d1"));
+        let next = claim_worker_epoch(&agent).await.expect("reclaimed slot");
+        assert_ne!(next, epoch, "a reclaim must mint a new epoch");
+        assert_eq!(snapshot(&agent).await["deliveries"][0]["status"], "queued");
+
+        finish(&agent, "d1").await;
+        release_worker(&agent).await;
+    }
 }
