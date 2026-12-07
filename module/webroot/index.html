@@ -24,7 +24,7 @@
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{margin:0;padding:0}
   body{
-    min-height:100vh;color:var(--fg);
+    min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;color:var(--fg);
     font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
     font-size:15px;line-height:1.45;
     padding-bottom:calc(22px + env(safe-area-inset-bottom));
@@ -36,7 +36,7 @@
     background-attachment:fixed;
     -webkit-font-smoothing:antialiased;
   }
-  .wrap{max-width:560px;margin:0 auto;padding:0 15px}
+  .wrap{width:100%;max-width:560px;margin:0 auto;padding:0 15px 14px;flex:1;display:flex;flex-direction:column}
   .wrap > section,.wrap > .row{animation:rise .5s cubic-bezier(.2,.8,.2,1) both}
   .wrap > section:nth-of-type(1){animation-delay:.02s}
   .wrap > section:nth-of-type(2){animation-delay:.07s}
@@ -152,14 +152,15 @@
     animation:blink 1s ease-in-out infinite}
 
   /* ---- cartões e métricas do host ---- */
-  .card{margin-top:11px;border-radius:var(--r2);padding:15px 16px}
+  .card{margin-top:11px;border-radius:var(--r2);padding:15px 16px;flex:1;display:flex;flex-direction:column}
   .card-head{display:flex;align-items:center;gap:8px;margin-bottom:10px}
   .card-head .t{font-size:10px;letter-spacing:1.1px;text-transform:uppercase;color:var(--dimmer);font-weight:650}
   .card-head .r{margin-left:auto;font-family:ui-monospace,monospace;font-size:11px;color:var(--lav)}
 
-  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:2px}
-  .tile{border-radius:18px;padding:11px 12px 12px;min-width:0;position:relative;overflow:hidden;
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:2px;flex:1;align-content:stretch}
+  .tile{border-radius:18px;padding:11px 12px 12px;min-width:0;position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:center;
     transition:border-color .3s,background .3s}
+  .tile .sub{margin-top:3px;font-size:9.5px;color:var(--dim);font-family:ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .tile .k{display:flex;align-items:center;gap:5px;font-size:9px;letter-spacing:.8px;
     text-transform:uppercase;color:var(--dimmer);font-weight:650}
   .tile .k svg{width:11px;height:11px;flex:0 0 auto;opacity:.8}
@@ -288,8 +289,9 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     <div class="card-head"><span class="t">host</span></div>
     <div class="grid">
       <div class="tile">
-        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg>host rss</span>
+        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg>ram total</span>
         <b id="m-rss">—</b>
+        <span class="sub" id="m-ram-sub"></span>
       </div>
       <div class="tile">
         <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>cpu</span>
@@ -395,7 +397,6 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'off': 'off',
       'uptime': 'uptime',
       'host': 'host',
-      'host rss': 'host RSS',
       'modelo do agente': 'agent model',
       'email': 'email',
       'servidor': 'server',
@@ -404,7 +405,10 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'Idioma': 'Language',
       'ksu.exec indisponível': 'ksu.exec unavailable',
       'sem resposta do host (timeout)': 'no response from host (timeout)',
-      'agentes simultâneos': 'simultaneous agents'
+      'agentes simultâneos': 'simultaneous agents',
+      'ram total': 'total ram',
+      'Agente falhou': 'Agent failed',
+      'host {h}M · agentes {a}M · bun {b}M': 'host {h}M · agents {a}M · bun {b}M'
     },
     zh: {
       'carregando…': '加载中…',
@@ -452,7 +456,6 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'off': '关',
       'uptime': '运行时长',
       'host': '主机',
-      'host rss': '主机内存',
       'modelo do agente': '代理模型',
       'email': '邮箱',
       'servidor': '服务器',
@@ -461,7 +464,10 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'Idioma': '语言',
       'ksu.exec indisponível': 'ksu.exec 不可用',
       'sem resposta do host (timeout)': '主机无响应（超时）',
-      'agentes simultâneos': '同时代理数'
+      'agentes simultâneos': '同时代理数',
+      'ram total': '总内存',
+      'Agente falhou': '代理失败',
+      'host {h}M · agentes {a}M · bun {b}M': '主机 {h}M · 代理 {a}M · Bun {b}M'
     }
   };
 
@@ -647,8 +653,11 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     $('#power').classList.toggle('off', !running);
     $('#power').classList.toggle('busy', acting);
 
+    var agentBad = p.agent_state === 'failed';
+    var agentBusy = p.agent_state === 'starting';
+    var unknown = !!p._stale;
     var orb = $('#orb');
-    orb.className = 'orb' + (acting ? ' warn' : (phase === 'online' ? ' on' : (running ? ' warn' : ' bad')));
+    orb.className = 'orb' + (acting || unknown || agentBad || agentBusy ? ' warn' : (phase === 'online' ? ' on' : (running ? ' warn' : ' bad')));
 
     var title, sub;
     if (acting) {
@@ -659,11 +668,15 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
         ? ((state.sawDown ? t('subindo de novo…') : t('parando o host…'))) + ' ' + el + 's'
         : (state.action === 'on' ? t('abrindo a control socket… ') : t('fechando o host… ')) + el + 's';
     } else {
-      title = phase === 'online' ? t('Online') : (running ? t('Iniciando…') : t('Desligado'));
-      sub = phase === 'online'
-        ? (p.server || 'OpenBot')
-        : (running ? (p.message || t('host subindo'))
-          : (p.manual_stop === '1' ? t('parado pelo botão Desligar') : t('toque em ligar para subir o host')));
+      title = unknown ? t('Sem resposta') : agentBad ? t('Agente falhou') : (phase === 'online' && !agentBusy ? t('Online') : (running ? t('Iniciando…') : t('Desligado')));
+      sub = unknown
+        ? t('sem resposta — último estado conhecido')
+        : agentBad
+          ? (p.message || t('Agente falhou'))
+          : phase === 'online'
+            ? (p.server || 'OpenBot')
+            : (running ? (p.message || t('host subindo'))
+              : (p.manual_stop === '1' ? t('parado pelo botão Desligar') : t('toque em ligar para subir o host')));
     }
     text($('#state'), title);
     text($('#state-sub'), sub);
@@ -679,20 +692,26 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       label.textContent = running ? (confirming ? t('Confirmar?') : t('Desligar')) : t('Ligar');
     }
 
-    text($('#f-uptime'), running ? uptime(p.uptime_s) : t('parado'));
-    text($('#f-pid'), running ? p.pid : '—');
+    text($('#f-uptime'), unknown ? '—' : (running ? uptime(p.uptime_s) : t('parado')));
+    text($('#f-pid'), unknown ? '—' : (running ? p.pid : '—'));
     text($('#f-ver'), (p.version || '').replace('-headless', ''));
 
-    text($('#m-rss'), (p.host_rss_mb || p.rss_mb) ? (p.host_rss_mb || p.rss_mb) + 'M' : '—', true);
-    var cpuKnown = p.cpu_pct !== undefined && p.cpu_pct !== '';
+    var totalMb = p.total_rss_mb || p.rss_mb;
+    text($('#m-rss'), unknown || !totalMb ? '—' : totalMb + 'M', true);
+    text($('#m-ram-sub'), unknown ? '' : t('host {h}M · agentes {a}M · bun {b}M', {
+      h: p.host_rss_mb || 0,
+      a: Math.max(0, (p.tree_rss_mb || p.rss_mb || 0) - (p.host_rss_mb || 0)),
+      b: p.bun_rss_mb || 0
+    }));
+    var cpuKnown = !unknown && p.cpu_pct !== undefined && p.cpu_pct !== '';
     var cpu = Math.min(100, Math.max(0, Number(p.cpu_pct || 0)));
     text($('#m-cpu'), cpuKnown ? (cpu < 10 ? cpu.toFixed(1).replace('.', ',') : cpu.toFixed(0)) + '%' : '—', true);
     $('#m-cpu-bar').style.width = cpuKnown ? Math.max(2, cpu) + '%' : '0%';
-    text($('#m-threads'), (p.threads === undefined || p.threads === '') ? '—' : p.threads);
-    text($('#a-model'), p.model || '—');
+    text($('#m-threads'), (unknown || p.threads === undefined || p.threads === '') ? '—' : p.threads);
+    text($('#a-model'), unknown ? '—' : (p.model || '—'));
     text($('#a-server'), p.server || '—');
     text($('#a-email'), maskEmail(p.email));
-    text($('#a-agents'), (p.turn_limit === undefined || p.turn_limit === '') ? '—' : p.turn_limit);
+    text($('#a-agents'), (unknown || p.turn_limit === undefined || p.turn_limit === '') ? '—' : p.turn_limit);
 
 
     $('#boot-txt').textContent = t('Auto: {state}', { state: t(p.autostart === '1' ? 'on' : 'off') });
