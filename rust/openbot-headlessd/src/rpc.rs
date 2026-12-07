@@ -95,6 +95,8 @@ mod threads;
 mod instructions;
 #[path = "models.rs"]
 mod models;
+#[path = "backup_models.rs"]
+mod backup_models;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -750,6 +752,12 @@ async fn dispatch_http(
                         "agent-admin-v1",
                         "agent-host-settings-v1",
                         "agent-defaults-v1",
+                        // Backup model order (agent-backup-models-v1): the
+                        // optional per-choice `reasoningEffort` is part of
+                        // the same route, so the effort capability
+                        // (agent-backup-model-effort-v1) ships together.
+                        "agent-backup-models-v1",
+                        "agent-backup-model-effort-v1",
                     ],
                     "absent": [],
                 }),
@@ -1020,6 +1028,16 @@ async fn dispatch_http(
             .await;
             notify_agent(ctx, "memories-changed", agent_id).await;
             Ok((http_result(204, json!({})), Vec::new()))
+        }
+        // Per-agent backup model order (agent-backup-models-v1): read the
+        // configured fallback chain, or replace/clear it. The settings
+        // shape is `{backupModels, usageLimitReturn}`; `backupModels` is
+        // `null` until configured (the codec marks it nullable).
+        ("POST", ["v1", "admin", "agents", "backup-models"]) => {
+            Ok((http_result(200, backup_models::backup_models_settings(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "backup-models", "update"]) => {
+            Ok((http_result(200, backup_models::backup_models_update(ctx, &body).await?), Vec::new()))
         }
         // New chat: rotate the agent's thread and drop the ACP session so the
         // next turn starts with an empty context (context-reset-v1).
