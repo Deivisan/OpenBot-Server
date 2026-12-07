@@ -51,6 +51,13 @@ impl StorageError {
             status: 404,
         }
     }
+    fn host_error(message: &str) -> Self {
+        Self {
+            code: "host_error".to_string(),
+            message: message.to_string(),
+            status: 500,
+        }
+    }
 }
 
 /// Same identifier pattern as `rpc.rs` (`is_identifier`): no separators, no
@@ -370,13 +377,9 @@ fn list_files(base: &Path) -> Vec<Value> {
             .filter(|s| !s.is_empty() && s.len() <= 64)
             .unwrap_or(EPOCH_AT);
         let meta_path = meta.get("path").and_then(Value::as_str).map(PathBuf::from);
-        let inside = meta_path.as_ref().is_some_and(|path| {
-            path.starts_with(&drafts)
-                && path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .is_some_and(|n| n == id)
-        });
+        let inside = meta_path
+            .as_ref()
+            .is_some_and(|path| is_deletable_attachment(path, &drafts, id));
         let (size, status, deletable) = match (inside, &meta_path) {
             (true, Some(path)) if path.is_file() => (
                 fs::metadata(path).map(|md| md.len()).unwrap_or(0),
@@ -408,6 +411,23 @@ fn nearest_existing(path: &Path) -> PathBuf {
             None => return PathBuf::from("/"),
         }
     }
+}
+
+/// True only when `path` canonicalises to a real file directly under
+/// `<drafts>/<id>/`. A symlink pointing outside the drafts dir, or any
+/// canonicalisation failure, reports "not deletable" (`false`): never
+/// treated as allowed.
+fn is_deletable_attachment(path: &Path, drafts: &Path, id: &str) -> bool {
+    let (Ok(real_path), Ok(real_drafts)) =
+        (fs::canonicalize(path), fs::canonicalize(drafts))
+    else {
+        return false;
+    };
+    let parent = real_path.parent();
+    parent.is_some_and(|p| {
+        p.starts_with(&real_drafts)
+            && p.file_name().is_some_and(|n| n == id)
+    })
 }
 
 /// Parses `df -k -P` output: `Filesystem 1K-blocks Used Available ...`.
@@ -456,7 +476,16 @@ fn optional_id(body: &Value, key: &str) -> Result<Option<String>, StorageError> 
     }
 }
 
-pub fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
+/// `usage` validate phase: the only part that runs on the async runtime.
+/// Everything below (workdir scan, draft listing, the `df` probe) is moved
+/// to a blocking thread by `usage` — a huge workdir must not pin a worker.
+struct UsageRequest {
+    scope: String,
+    agent_id: Option<String>,
+    conversation_id: Option<String>,
+}
+
+fn parse_usage_request(body: &Value) -> Result<UsageRequest, StorageError> {
     if body.as_object().is_none() {
         return Err(StorageError::invalid("storage usage request must be an object"));
     }
@@ -479,13 +508,29 @@ pub fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
     if scope == "conversation" && conversation_id.is_none() {
         return Err(StorageError::invalid("conversationId is required"));
     }
+    Ok(UsageRequest {
+        scope,
+        agent_id,
+        conversation_id,
+    })
+}
 
-    let base = base_dir(&ctx.user_data);
-    let workdir = ctx.workdir.clone();
-    let db = db_file(&base, &ctx.user_data);
-    let (free_bytes, _total) = disk_usage(&base);
-
-    let all_files = list_files(&base);
+/// Blocking half of `usage` (P0.1): recursive scans, draft listing and the
+/// `df` probe — filesystem and subprocess work that must never run on the
+/// async runtime.
+fn usage_blocking(
+    base: &Path,
+    workdir: &Path,
+    db: &Path,
+    request: &UsageRequest,
+) -> Value {
+    let UsageRequest {
+        scope,
+        agent_id,
+        conversation_id,
+    } = request;
+    let (free_bytes, _total) = disk_usage(base);
+    let all_files = list_files(base);
     let mut truncated = all_files.len() > MAX_FILES;
     let files: Vec<Value> = match scope.as_str() {
         "host" => all_files.clone(),
@@ -518,7 +563,7 @@ pub fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
     let (breakdown, agents) = match scope.as_str() {
         "agent" => {
             let id = agent_id.as_deref().unwrap_or_default();
-            let scan = agent_scan(&base, &workdir, &db, id);
+            let scan = agent_scan(base, workdir, db, id);
             (
                 vec![
                     breakdown_row("workspaces", scan.bytes, false),
@@ -530,12 +575,12 @@ pub fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
                     breakdown_row("runtimes", 0, false),
                     breakdown_row("logs", 0, true),
                 ],
-                vec![agent_row(&base, &workdir, &db, id)],
+                vec![agent_row(base, workdir, db, id)],
             )
         }
         "conversation" => {
             let agents = match agent_id.as_deref() {
-                Some(id) => vec![agent_row(&base, &workdir, &db, id)],
+                Some(id) => vec![agent_row(base, workdir, db, id)],
                 None => Vec::new(),
             };
             (
@@ -553,9 +598,9 @@ pub fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
             )
         }
         _ => {
-            let mut agents: Vec<Value> = discover_agents(&base)
+            let mut agents: Vec<Value> = discover_agents(base)
                 .iter()
-                .map(|id| agent_row(&base, &workdir, &db, id))
+                .map(|id| agent_row(base, workdir, db, id))
                 .collect();
             if agents.len() > MAX_AGENTS {
                 truncated = true;
@@ -563,10 +608,10 @@ pub fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
             }
             (
                 vec![
-                    breakdown_row("workspaces", workspace_scan(&workdir, &base, &db).bytes, false),
+                    breakdown_row("workspaces", workspace_scan(workdir, base, db).bytes, false),
                     breakdown_row("attachments", scan_dir(&base.join("attachment-drafts")).bytes, false),
                     breakdown_row("generated", scan_dir(&base.join("generated")).bytes, false),
-                    breakdown_row("chats", db_bytes(&db), false),
+                    breakdown_row("chats", db_bytes(db), false),
                     breakdown_row("downloads", scan_dir(&base.join("downloads")).bytes, false),
                     breakdown_row("caches", scan_dir(&base.join("file-transfers")).bytes, true),
                     breakdown_row("runtimes", scan_dir(&base.join("runtimes")).bytes, false),
@@ -577,7 +622,7 @@ pub fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
         }
     };
 
-    Ok(json!({
+    json!({
         "scope": scope,
         "agentId": agent_id,
         "conversationId": conversation_id,
@@ -588,7 +633,17 @@ pub fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
         "conversations": [],
         "files": files,
         "truncated": truncated,
-    }))
+    })
+}
+
+pub async fn usage(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
+    let request = parse_usage_request(body)?;
+    let base = base_dir(&ctx.user_data);
+    let workdir = ctx.workdir.clone();
+    let db = db_file(&base, &ctx.user_data);
+    tokio::task::spawn_blocking(move || usage_blocking(&base, &workdir, &db, &request))
+        .await
+        .map_err(|_| StorageError::host_error("storage usage task failed"))
 }
 
 pub fn disk(ctx: &Ctx) -> Value {
@@ -930,5 +985,145 @@ mod tests {
         assert!(!is_identifier(".."));
         assert!(!is_identifier("a/b"));
         assert!(!is_identifier(""));
+    }
+
+    #[tokio::test]
+    async fn usage_after_spawn_blocking_keeps_the_same_json_shape() {
+        let dir = scratch("storage-shape");
+        let ctx = ctx_for(&dir);
+        write(&dir.join("openbot.db"), 100);
+        write(&dir.join("attachment-drafts/att1/note.txt"), 10);
+
+        // Called directly (not via rpc) so this guards the async entry point
+        // itself; the shape assertions below pin every contract field.
+        let body = match usage(&ctx, &json!({"scope": "host"})).await {
+            Ok(body) => body,
+            Err(error) => panic!("usage answers: {} ({})", error.message, error.status),
+        };
+        let mut keys: Vec<&str> = body.as_object().expect("object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "agentId",
+                "agents",
+                "breakdown",
+                "conversationId",
+                "conversations",
+                "files",
+                "freeBytes",
+                "scannedAt",
+                "scope",
+                "truncated",
+            ],
+            "top-level keys unchanged: {body}"
+        );
+        assert_eq!(body["scope"], "host");
+        assert!(body["agentId"].is_null());
+        assert!(body["conversationId"].is_null());
+        assert!(body["scannedAt"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(body["freeBytes"].as_u64().is_some_and(|n| n > 0));
+        assert!(body["conversations"].as_array().is_some_and(|c| c.is_empty()));
+        assert_eq!(body["truncated"], false);
+        let categories: Vec<&str> = body["breakdown"]
+            .as_array()
+            .expect("breakdown array")
+            .iter()
+            .map(|row| row["category"].as_str().expect("category"))
+            .collect();
+        assert_eq!(
+            categories,
+            [
+                "workspaces",
+                "attachments",
+                "generated",
+                "chats",
+                "downloads",
+                "caches",
+                "runtimes",
+                "logs",
+            ]
+        );
+        for row in body["breakdown"].as_array().expect("breakdown array") {
+            assert!(row["bytes"].is_number(), "{row}");
+            assert!(row["removable"].is_boolean(), "{row}");
+        }
+        assert_eq!(body["agents"].as_array().expect("agents array").len(), 0);
+        let files = body["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 1, "{body}");
+        let mut file_keys: Vec<&str> = files[0].as_object().expect("file object").keys().map(String::as_str).collect();
+        file_keys.sort_unstable();
+        assert_eq!(
+            file_keys,
+            [
+                "agentId",
+                "conversation",
+                "createdAt",
+                "deletable",
+                "id",
+                "kind",
+                "messageId",
+                "mimeType",
+                "name",
+                "previewKind",
+                "previewUrl",
+                "size",
+                "source",
+                "status",
+            ],
+            "file row keys unchanged: {body}"
+        );
+        assert_eq!(breakdown_bytes(&body, "chats"), 100);
+        assert_eq!(breakdown_bytes(&body, "attachments"), 10);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn usage_symlink_draft_pointing_outside_is_not_deletable() {
+        let dir = scratch("storage-symlink");
+        let ctx = ctx_for(&dir);
+        let drafts = dir.join("attachment-drafts");
+        write(&dir.join("outside/secret.txt"), 9);
+        // `drafts/att9/note.txt` lexically satisfies the old check
+        // (starts_with drafts + parent id att9) but resolves outside.
+        fs::create_dir_all(drafts.join("att9")).expect("draft dir");
+        std::os::unix::fs::symlink(dir.join("outside/secret.txt"), drafts.join("att9/note.txt"))
+            .expect("symlink outside");
+        let meta = json!({
+            "id": "att9",
+            "name": "note.txt",
+            "size": 9,
+            "mimeType": "text/plain",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "path": drafts.join("att9/note.txt").to_string_lossy(),
+        });
+        write(&drafts.join("att9.json"), meta.to_string().len());
+        fs::write(drafts.join("att9.json"), meta.to_string()).expect("metadata");
+
+        // The helper is the exact gate `list_files` uses for metadata rows.
+        assert!(!is_deletable_attachment(
+            &drafts.join("att9/note.txt"),
+            &drafts,
+            "att9",
+        ));
+        write(&drafts.join("att9/real.txt"), 4);
+        assert!(is_deletable_attachment(&drafts.join("att9/real.txt"), &drafts, "att9"));
+        assert!(!is_deletable_attachment(
+            &drafts.join("att9/missing.txt"),
+            &drafts,
+            "att9",
+        ));
+
+        let frame = rpc(&ctx, "l1", "POST", "/v1/storage/usage", json!({"scope": "host"})).await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let body = &frame["result"]["body"];
+        let files = body["files"].as_array().expect("files array");
+        let row = files
+            .iter()
+            .find(|f| f["id"] == "att9")
+            .unwrap_or_else(|| panic!("att9 listed: {body}"));
+        assert_eq!(row["status"], "missing", "{row}");
+        assert_eq!(row["deletable"], false, "{row}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

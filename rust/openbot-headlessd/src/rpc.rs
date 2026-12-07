@@ -1295,7 +1295,7 @@ async fn dispatch_http(
         // live in `storage.rs`; only host-created staging/drafts/logs are
         // ever removed there, never the database.
         ("POST", ["v1", "storage", "usage"]) => {
-            let usage = crate::storage::usage(ctx, &body)
+            let usage = crate::storage::usage(ctx, &body).await
                 .map_err(|e| RpcError::new(e.code.as_str(), &e.message, e.status))?;
             Ok((http_result(200, usage), Vec::new()))
         }
