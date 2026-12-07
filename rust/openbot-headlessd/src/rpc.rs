@@ -105,6 +105,12 @@ mod plan_card;
 #[path = "routine_recovery.rs"]
 mod routine_recovery;
 
+// `queue-hold-v1` projection, compiled and unit-tested but deliberately not
+// called and not announced: this host has no provider-restart/sign-in hold
+// source, so the field would never appear. See the module header.
+#[path = "queue_hold.rs"]
+mod queue_hold;
+
 #[path = "instructions.rs"]
 mod instructions;
 #[path = "models.rs"]
