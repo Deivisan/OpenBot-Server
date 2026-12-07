@@ -110,9 +110,11 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **51 capabilities anunciadas** (46 antes da leva de 2026-12-07), de 294 codecs
-  v1 do app. **Completude: 85% do uso diário, 63% de todas as telas** — tabela por área
-  no `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
+- Rust — **59 capabilities anunciadas** (51 antes da leva de 2026-12-07; array em
+  `src/rpc.rs:717`), de 294 codecs v1 do app. A leva em curso de task/thread (replies,
+  with-files, requests, waits) ainda não está no array — não antecipar na contagem.
+  **Completude: 85% do uso diário, 63% de todas as telas** — tabela por área no
+  `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
 - Rust — **escopo fechado em 2026-12-07**: o backend é só `opencode` e o aparelho é
   gerenciado pelo painel/`openbotctl`/updater do módulo, então **providers/MCP/skills
   admin (45 codecs) e host admin (30) saem de escopo por decisão** (ROADMAP P2). Falta de

@@ -87,9 +87,10 @@ overlay rule is checked by `scripts/check-host-sync.sh` — it may only add file
 
 Percentages are the share of the app's surface this host answers today. "Daily use" weights
 what a person actually does (pair, chat, attach, search, manage agents); "every screen" counts
-each settings/admin screen as equal. The hard number behind them: **51 capabilities are
-advertised in `GET /v1/compatibility`** (46 before this batch), and a capability is only
-listed when every route behind it exists.
+each settings/admin screen as equal. The hard number behind them: **59 capabilities are
+advertised in `GET /v1/compatibility`** (51 before the 2026-12-07 batch), and a capability
+is only listed when every route behind it exists. The task/thread batch now in flight
+(replies, with-files, requests, waits) is **not** advertised yet and is not counted above.
 
 | Area | Done |
 |---|---|

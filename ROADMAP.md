@@ -1,9 +1,12 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at `bcc528d` (2026-12-07): the remote path is complete and validated offline
-(pairing → auth → RPC → streaming chat → attachments → interrupt → queue), the gate is
-green (`cargo build`, 70 unit tests, smoke 26, acp, remote-e2e, `VERIFY PASS`), and the
-host answers **80 % of daily use / 58 % of every screen**.
+State at `27a8db5` (audited against the code on 2026-12-07): the remote path is complete
+and validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
+queue), the gate is green, and the host answers **85 % of daily use / 63 % of every
+screen**, advertising **59 capabilities** in `GET /v1/compatibility` (`src/rpc.rs:717`).
+The four P1-remainder capabilities (task/thread replies, with-files, requests, waits) are
+**not** in that array yet — they are in flight and must not be counted until their routes
+land.
 
 This file is the queue of what is left, ordered by what a person notices first. It is
 not a wish list: every item names the route or the file it touches.
@@ -22,32 +25,38 @@ Rule that already holds and must keep holding: **a capability is advertised in
 treats a `SKIP` as a failure, so a route that regresses to `unsupported` breaks the
 gate instead of passing silently.
 
-## P0 — solid ground
+## P0 — solid ground (audited 2026-12-07)
 
 Found in review. None of these loses a message today, but each one is a real trap.
+**Audit result: P0.1–P0.10 are done. P0.11 is contradictory in the code — see below.**
 
-| # | Problem | Where | Fix | Effort |
-|---|---|---|---|---|
-| P0.1 | `storage::usage` walks the workdir and runs `df` on the async runtime; a huge workdir pins a worker thread | `src/storage.rs` | `spawn_blocking` for the walk and `df` | S |
-| P0.2 | `threads` runs one `sqlite3` process per query (N+1 on many threads) | `src/threads.rs` | cache `table_exists`, batch the reads into one query | S |
-| P0.3 | read-state monotonicity is read-then-write in Rust; two concurrent `agent-threads/read` can move the cursor backwards | `src/threads.rs` | put the comparison in the SQL `WHERE` (`last_read_at < ?`) | S |
-| P0.4 | deleting an **agent** leaks its threads: `DELETE /v1/agents/<id>` removes only `projection_agents` and `projection_threads`, leaving `projection_thread_messages`, `projection_thread_reads`, `projection_pinned_thread_messages` and `projection_agent_threads` orphaned. `threads::delete_thread` already cleans children for one thread — the agent route does not. A `PRAGMA foreign_keys=ON` is a dead end here: the fixtures (`threads.rs:707`, `rpc.rs:6339`) declare no `REFERENCES`, so the pragma would be a no-op | `src/rpc.rs:753` (agent DELETE) | reuse the single-thread cleanup for every thread of the agent inside one `BEGIN IMMEDIATE`; test that deleting an agent leaves zero child rows | M |
-| P0.5 | a queued turn that fails is dropped from the queue without telling the app; the sync path emits `error` with `turn_failed` + `retry` (`rpc.rs:1960`), the worker only logs (`rpc.rs:1620`) | `src/rpc.rs` worker arm | emit the same frame from the worker, reusing the sync shape | S |
-| P0.6 | if the worker task panics or `send_chat` never returns, `worker_running` stays claimed and the head stays `running` forever — that agent's queue is stuck. The store is in-memory (`queue.rs:52`), so a restart is not the cure and "reap on boot" is meaningless | `src/rpc.rs` `ensure_queue_worker` + `src/queue.rs` | drop guard that releases the worker and resets the entry, plus a per-turn deadline | M |
-| P0.7 | `storage`'s attachment `path` check is lexical (`starts_with` + parent name) | `src/storage.rs` | canonicalise both sides before comparing | S |
+| # | Problem | Where | Fix | Effort | Status (evidence) |
+|---|---|---|---|---|---|
+| P0.1 | `storage::usage` walks the workdir and runs `df` on the async runtime; a huge workdir pins a worker thread | `src/storage.rs` | `spawn_blocking` for the walk and `df` | S | **done** — `usage` hands the walk to `spawn_blocking` (`storage.rs:644`); `disk` runs its `df` probe the same way (`storage.rs:653`) |
+| P0.2 | `threads` runs one `sqlite3` process per query (N+1 on many threads) | `src/threads.rs` | cache `table_exists`, batch the reads into one query | S | **done (probe half)** — `existing_tables_checked` resolves every table in one `sqlite3` spawn (`threads.rs:52`) and callers resolve the flag once per operation (e.g. `threads.rs:329`, `threads.rs:552`); the listing joins the registry in a single query (`live_threads`, `threads.rs:209`). **Open remainder:** `list_thread_reads` still loops per thread (`threads.rs:494`) and `thread_read_state` spawns up to three queries per thread (`threads.rs:440`) — batch those into one query with a `LEFT JOIN` if thread counts grow |
+| P0.3 | read-state monotonicity is read-then-write in Rust; two concurrent `agent-threads/read` can move the cursor backwards | `src/threads.rs` | put the comparison in the SQL `WHERE` (`last_read_at < ?`) | S | **done** — one UPSERT under `BEGIN IMMEDIATE` (`threads.rs:563`) whose `NOT EXISTS` guard compares the requested order key against the stored cursor in SQL (`threads.rs:573`); `changes()` gates the announcement |
+| P0.4 | deleting an **agent** leaks its threads: `DELETE /v1/agents/<id>` removes only `projection_agents` and `projection_threads`, leaving `projection_thread_messages`, `projection_thread_reads`, `projection_pinned_thread_messages` and `projection_agent_threads` orphaned. `threads::delete_thread` already cleans children for one thread — the agent route does not. A `PRAGMA foreign_keys=ON` is a dead end here: the fixtures (`threads.rs:707`, `rpc.rs:6339`) declare no `REFERENCES`, so the pragma would be a no-op | `src/rpc.rs:753` (agent DELETE) | reuse the single-thread cleanup for every thread of the agent inside one `BEGIN IMMEDIATE`; test that deleting an agent leaves zero child rows | M | **done** — the agent route calls `threads::delete_agent` (`rpc.rs:809`); it deletes attachments, pins, reads, messages and registry rows for every thread of the agent inside one `BEGIN IMMEDIATE` (`threads.rs:1122`, script at `threads.rs:1170`), probed in a single spawn (`threads.rs:1128`) |
+| P0.5 | a queued turn that fails is dropped from the queue without telling the app; the sync path emits `error` with `turn_failed` + `retry` (`rpc.rs:1960`), the worker only logs (`rpc.rs:1620`) | `src/rpc.rs` worker arm | emit the same frame from the worker, reusing the sync shape | S | **done** — `emit_queued_turn_failure` (`rpc.rs:2357`) emits the sync `error`/`turn_failed` + `retry` shape (and the matching `turn-completed`); the worker calls it on `Failed` when the turn did not already emit one (`rpc.rs:2312`) and on `TimedOut` (`rpc.rs:2325`) |
+| P0.6 | if the worker task panics or `send_chat` never returns, `worker_running` stays claimed and the head stays `running` forever — that agent's queue is stuck. The store is in-memory (`queue.rs:52`), so a restart is not the cure and "reap on boot" is meaningless | `src/rpc.rs` `ensure_queue_worker` + `src/queue.rs` | drop guard that releases the worker and resets the entry, plus a per-turn deadline | M | **done (both halves)** — `QueueWorkerGuard` (`rpc.rs:2042`) records cleanup in `Drop` (`rpc.rs:2069`) for the next claim to apply; the per-turn deadline comes from `queued_turn_timeout_s` (`rpc.rs:2086`) and is enforced by `run_queued_turn` (`rpc.rs:2168`) |
+| P0.7 | `storage`'s attachment `path` check is lexical (`starts_with` + parent name) | `src/storage.rs` | canonicalise both sides before comparing | S | **done** — `is_deletable_attachment` canonicalises both sides and refuses on any failure (`storage.rs:420`, canonicalise at `storage.rs:422`) |
 
 ### P0.8 group — bridge parity with the 2026-12-06 audit
 
-The audit's P0 list was written against the Bun bridge. Verify each one in
-`src/remote.rs` / `src/signal.rs` before assuming it is done; `resumed` is **not**
-handled today (`grep resumed src/` is empty), so at least that one is open.
+The audit's P0 list was written against the Bun bridge. Verified against
+`src/signal.rs` on 2026-12-07: P0.8, P0.9 and P0.10 are done. P0.11 does **not** match
+its roadmap line — the code, its tests and `docs/rust-remote-protocol.md` §1.5 all treat
+`permission_denied` as terminal, while the comments at `signal.rs:1625` and
+`signal.rs:1653` still claim it is deliberately non-terminal. One of the two must give:
+either drop `permission_denied` from `signal_error_is_terminal` (`signal.rs:1658`) or fix
+the comments and this line to say terminal. Until then P0.11 stays open as a
+code/comment contradiction, not as missing behaviour.
 
-| # | Item | Check | Effort |
-|---|---|---|---|
-| P0.8 | `peer-ready` with `resumed: true` re-keys the connection by `sessionId` instead of opening a second one | absent in `remote.rs` | M |
-| P0.9 | `hello.goAway = true`; backoff + jitter; 60 s hold on `rate_limited`/1008 | `src/signal.rs` reconnect loop | M |
-| P0.10 | `ready` deadline (30 s) and periodic `turn-refresh` (4 min) | `src/remote.rs` | M |
-| P0.11 | `permission_denied` is not terminal for the host; `host_busy` is | `src/signal.rs:1568` treats it as fatal today | S |
+| # | Item | Check | Effort | Status (evidence) |
+|---|---|---|---|---|
+| P0.8 | `peer-ready` with `resumed: true` re-keys the connection by `sessionId` instead of opening a second one | `src/signal.rs` | M | **done** — the `peer-ready` arm re-keys the live connection by `sessionId` (`signal.rs:1464`, via `rekey_connection_by_session`, `signal.rs:691`), covered by tests (`signal.rs:2295`) |
+| P0.9 | `hello.goAway = true`; backoff + jitter; 60 s hold on `rate_limited`/1008 | `src/signal.rs` reconnect loop | M | **done** — hello declares `"goAway": true` (`signal.rs:1761`); exponential backoff 1 s→30 s with ±20 % jitter (`signal.rs:1643`, `signal.rs:1673`); fixed 60 s hold for `rate_limited`/1008 (`signal.rs:1645`, `signal.rs:1667`) |
+| P0.10 | `ready` deadline (30 s) and periodic `turn-refresh` (4 min) | `src/signal.rs` (`remote.rs` holds no such loop; the socket lives here) | M | **done** — 30 s `READY_DEADLINE` armed at hello and enforced in the 1 s tick (`signal.rs:1648`, `signal.rs:1987`); `turn-refresh` probe every 240 s once ready (`signal.rs:1650`, `signal.rs:1996`) |
+| P0.11 | `permission_denied` is not terminal for the host; `host_busy` is | `src/signal.rs` | S | **open — code/comment contradiction:** the handler comment says non-terminal (`signal.rs:1625`) and the doc comment repeats it (`signal.rs:1653`), but `signal_error_is_terminal` lists `permission_denied` (`signal.rs:1661`), the test pins terminal (`signal.rs:2241`) and non-terminal `host_busy` (`signal.rs:2245`), and `docs/rust-remote-protocol.md` §1.5 agrees with the code. Decide which behaviour is intended, then align the losing side (code+test or comments+doc). Note the roadmap line itself may be the stale side: §1.5 documents only the home-move case as non-terminal |
 
 ## P1 — the task/thread surface (L)
 
@@ -159,7 +168,7 @@ do not move — the *target* does.
 Order of work: **P1 remainder (replies/with-files/requests/waits) → routine extras → chat/notification niceties → release**, with P3 and I.5
 folded in when they are cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
-before the merge — the same rule that produced `bcc528d`.
+before the merge — the same rule that produced `27a8db5`.
 
 | Area | Now | After P1 | After P2 |
 |---|---|---|---|
