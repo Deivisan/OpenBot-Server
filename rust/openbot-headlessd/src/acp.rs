@@ -23,6 +23,10 @@ struct Inner {
     next_id: AtomicU64,
     session: AsyncMutex<Option<String>>,
     models: Mutex<Value>,
+    /// Raw `configOptions` from the live session (`session/new` response,
+    /// refreshed by every `session/set_config_option` reply). The full ACP
+    /// list, model included; the session-settings snapshot filters it.
+    config_options: Mutex<Value>,
     last_error: Mutex<Option<String>>,
     /// Live assistant text, forwarded per chunk while a turn runs (remote
     /// streaming). `None` means the text is only collected for the reply.
@@ -45,6 +49,7 @@ impl Acp {
                 next_id: AtomicU64::new(1),
                 session: AsyncMutex::new(None),
                 models: Mutex::new(json!([])),
+                config_options: Mutex::new(json!([])),
                 last_error: Mutex::new(None),
                 chunk_sink: Mutex::new(None),
             }),
@@ -85,6 +90,24 @@ impl Acp {
             .lock()
             .map(|m| m.clone())
             .unwrap_or(json!([]))
+    }
+
+    /// Raw `configOptions` array of the live session (`[]` when no session
+    /// was created yet). Feed it to [`session_settings_snapshot`].
+    pub fn config_options(&self) -> Value {
+        self.inner
+            .config_options
+            .lock()
+            .map(|options| options.clone())
+            .unwrap_or_else(|_| json!([]))
+    }
+
+    fn store_config_options(&self, created_or_reply: &Value) {
+        if let Some(opts) = created_or_reply.get("configOptions").and_then(Value::as_array) {
+            if let Ok(mut slot) = self.inner.config_options.lock() {
+                *slot = Value::Array(opts.clone());
+            }
+        }
     }
 
     pub async fn ensure_started(&self) -> anyhow::Result<()> {
@@ -262,6 +285,9 @@ impl Acp {
         if id.is_empty() {
             anyhow::bail!("session/new returned no sessionId: {created}");
         }
+        // Keep the full config-option list: the session-settings routes read
+        // their snapshot from it and `set_config_option` refreshes it.
+        self.store_config_options(&created);
         // The Bun host exposes `models`; the ACP agent we run reports the model
         // list as the `model` config option instead. Normalise both shapes.
         let mut models = created.get("models").cloned();
@@ -314,6 +340,25 @@ impl Acp {
                 obj.insert("currentModelId".into(), json!(value));
             }
         }
+        self.store_config_options(&result);
+        Ok(result)
+    }
+
+    /// Apply one session config option (`session/set_config_option`) and
+    /// refresh the cached raw list from the reply. Boolean options carry an
+    /// explicit `"type": "boolean"` marker, mirroring the Bun host.
+    pub async fn set_config_option(&self, config_id: &str, value: &Value, cwd: &str) -> anyhow::Result<Value> {
+        let session = self.ensure_session(cwd).await?;
+        let params = if value.is_boolean() {
+            json!({ "sessionId": session, "configId": config_id, "value": value, "type": "boolean" })
+        } else {
+            json!({ "sessionId": session, "configId": config_id, "value": value })
+        };
+        let result = self
+            .request("session/set_config_option", params, 60)
+            .await
+            .map_err(|e| anyhow::anyhow!("set_config_option {config_id} failed: {e}"))?;
+        self.store_config_options(&result);
         Ok(result)
     }
 
@@ -461,4 +506,220 @@ fn agent_request_reply(method: &str, params: Option<&Value>, id: Value) -> Value
             "result": { "outcome": { "outcome": "cancelled" } }
         }),
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_settings_snapshot_filters_model_effort_mode_and_flattens_groups() {
+        let raw = json!([
+            { "id": "model", "name": "Model", "type": "select", "currentValue": "a/b",
+              "options": [{ "value": "a/b", "name": "B" }] },
+            { "id": "thought_level", "name": "Effort", "type": "select",
+              "category": "thought_level", "currentValue": "high",
+              "options": [{ "value": "low", "name": "Low" }, { "value": "high", "name": "High" }] },
+            { "id": "approval_mode", "name": "Approval mode", "type": "select", "currentValue": "ask",
+              "options": [{ "value": "ask", "name": "Ask" }] },
+            { "id": "verbose", "name": "Verbose", "type": "boolean", "currentValue": true },
+            { "id": "theme", "name": "Theme", "type": "select", "category": "ui",
+              "description": "UI theme", "currentValue": "dark",
+              "options": [
+                { "name": "Dark family", "options": [
+                    { "value": "dark", "name": "Dark" },
+                    { "value": "darker", "name": "Darker", "description": "Near black" },
+                ] },
+                { "value": "light", "name": "Light" },
+              ] },
+        ]);
+        let snapshot = session_settings_snapshot(&raw);
+        let ids: Vec<&str> = snapshot
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["verbose", "theme"], "{snapshot:?}");
+
+        let verbose = &snapshot[0];
+        assert_eq!(verbose["type"], "boolean");
+        assert_eq!(verbose["currentValue"], true);
+
+        let theme = &snapshot[1];
+        assert_eq!(theme["type"], "select");
+        assert_eq!(theme["currentValue"], "dark");
+        assert_eq!(theme["description"], "UI theme");
+        assert_eq!(theme["category"], "ui");
+        let choices = theme["options"].as_array().expect("choices");
+        assert_eq!(choices.len(), 3, "{choices:?}");
+        assert_eq!(choices[0]["value"], "dark");
+        assert_eq!(choices[0]["group"], "Dark family");
+        assert_eq!(choices[1]["description"], "Near black");
+        assert!(choices[2].get("group").is_none());
+
+        // Not an array / empty input never panics.
+        assert!(session_settings_snapshot(&json!(null)).is_empty());
+        assert!(session_settings_snapshot(&json!([])).is_empty());
+    }
+}
+
+/// True for effort options the session-settings surface must not expose
+/// (reasoning effort has its own per-agent field): a `select` whose category
+/// is `thought_level`, or whose every choice value reads as an effort level.
+fn is_effort_option(option: &Value) -> bool {
+    if option.get("type").and_then(Value::as_str) != Some("select") {
+        return false;
+    }
+    let category = option.get("category").and_then(Value::as_str).unwrap_or("");
+    if category == "thought_level" {
+        return true;
+    }
+    if category.is_empty() {
+        return false;
+    }
+    let values: Vec<&str> = option
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| entry.get("value").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    !values.is_empty() && values.iter().all(|value| is_effort_value(value))
+}
+
+fn is_effort_value(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "low" | "medium" | "high" | "xhigh" | "max" | "minimal" | "none"
+    )
+}
+
+/// Mirrors the Bun `isAdditionalSetting` guard: never surface model/effort/
+/// mode switches, and keep permission/security-flavoured options hidden (the
+/// host must not offer to loosen its own sandbox over the wire).
+fn is_additional_setting(option: &Value) -> bool {
+    if is_effort_option(option) {
+        return false;
+    }
+    let id = option.get("id").and_then(Value::as_str).unwrap_or("");
+    let category = option.get("category").and_then(Value::as_str).unwrap_or("");
+    for marker in [category.to_ascii_lowercase(), id.to_ascii_lowercase()] {
+        if matches!(marker.as_str(), "model" | "thought_level" | "mode") {
+            return false;
+        }
+    }
+    let name = option.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let lowered = format!("{id} {category} {name}").to_ascii_lowercase();
+    const RESTRICTED: [&str; 20] = [
+        "permission",
+        "approv",
+        "access",
+        "sandbox",
+        "security",
+        "credential",
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "api-key",
+        "apikey",
+        "auth",
+        "bypass",
+        "unrestricted",
+        "yolo",
+        "trust",
+        "autoexec",
+        "auto-exec",
+        "allowall",
+    ];
+    if RESTRICTED.iter().any(|needle| lowered.contains(needle)) {
+        return false;
+    }
+    // `\bmode\b` in the Bun regex: a standalone "mode" token in id/category.
+    // Everything else is an additional setting; the check above already
+    // rejected the model/effort/security knobs.
+    if [id, category]
+        .iter()
+        .any(|text| text.split(['_', '-', ' ']).any(|word| word.eq_ignore_ascii_case("mode")))
+    {
+        return false;
+    }
+    true
+}
+
+/// The `agent-session-settings-v1` snapshot: the ACP `configOptions` list
+/// minus the model/effort/mode/security knobs, normalised to the codec shape
+/// (`{id, name, description?, category?, type, currentValue, options?}`),
+/// flattening grouped select choices (`{name, options:[...]}` entries become
+/// one choice each, tagged with `group`). Pure: reused by the routes and
+/// unit-tested directly.
+pub fn session_settings_snapshot(config_options: &Value) -> Vec<Value> {
+    let Some(list) = config_options.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for option in list.iter().take(64) {
+        if !is_additional_setting(option) {
+            continue;
+        }
+        let Some(id) = option.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = option.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = option.get("type").and_then(Value::as_str).unwrap_or("");
+        let mut entry = json!({ "id": id, "name": name });
+        if let Some(description) = option.get("description").and_then(Value::as_str) {
+            entry["description"] = json!(description);
+        }
+        if let Some(category) = option.get("category").and_then(Value::as_str) {
+            if !category.is_empty() {
+                entry["category"] = json!(category);
+            }
+        }
+        let current = option.get("currentValue").cloned().unwrap_or(Value::Null);
+        if kind == "boolean" {
+            entry["type"] = json!("boolean");
+            entry["currentValue"] = json!(current.is_boolean() && current.as_bool() == Some(true));
+        } else if kind == "select" {
+            entry["type"] = json!("select");
+            entry["currentValue"] = json!(current.as_str().unwrap_or(""));
+            let mut choices: Vec<Value> = Vec::new();
+            if let Some(raw) = option.get("options").and_then(Value::as_array) {
+                for item in raw {
+                    let group = item.get("options");
+                    let leaves: Vec<&Value> = match group {
+                        Some(Value::Array(nested)) => nested.iter().collect(),
+                        _ => vec![item],
+                    };
+                    let group_name = item.get("name").and_then(Value::as_str);
+                    for leaf in leaves {
+                        let (Some(value), Some(choice_name)) = (
+                            leaf.get("value").and_then(Value::as_str),
+                            leaf.get("name").and_then(Value::as_str),
+                        ) else {
+                            continue;
+                        };
+                        let mut choice = json!({ "value": value, "name": choice_name });
+                        if let Some(description) = leaf.get("description").and_then(Value::as_str) {
+                            choice["description"] = json!(description);
+                        }
+                        if group.is_some() {
+                            if let Some(group_name) = group_name {
+                                choice["group"] = json!(group_name);
+                            }
+                        }
+                        choices.push(choice);
+                    }
+                }
+            }
+            entry["options"] = Value::Array(choices);
+        } else {
+            continue;
+        }
+        out.push(entry);
+    }
+    out
 }

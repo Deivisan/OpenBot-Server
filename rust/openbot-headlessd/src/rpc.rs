@@ -771,6 +771,8 @@ async fn dispatch_http(
                         "context-compaction-sizes-v1",
                         "claude-compact-window-v1",
                         "cache-expiry-compaction-v1",
+                        "agent-session-settings-v1",
+
                     ],
                     "absent": [],
                 }),
@@ -1051,6 +1053,29 @@ async fn dispatch_http(
         }
         ("POST", ["v1", "admin", "agents", "backup-models", "update"]) => {
             Ok((http_result(200, backup_models::backup_models_update(ctx, &body).await?), Vec::new()))
+        }
+        // Agent session settings (agent-session-settings-v1): the ACP
+        // `configOptions` snapshot plus this agent's persisted overrides.
+        ("POST", ["v1", "admin", "agents", "session-settings"]) => {
+            let agent_id = session_settings_agent_id(ctx, &body).await?;
+            Ok((http_result(200, session_settings_body(ctx, &agent_id).await), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "session-settings", "set"]) => {
+            let agent_id = session_settings_agent_id(ctx, &body).await?;
+            let setting_id = session_setting_id(&body)?;
+            let value = match body.get("value") {
+                Some(Value::Bool(flag)) => Value::Bool(*flag),
+                Some(Value::String(text)) if text.chars().count() <= 4096 => Value::String(text.clone()),
+                _ => return Err(invalid_request("value is invalid")),
+            };
+            set_session_setting(ctx, &agent_id, &setting_id, &value).await?;
+            Ok((http_result(200, session_settings_body(ctx, &agent_id).await), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "agents", "session-settings", "reset"]) => {
+            let agent_id = session_settings_agent_id(ctx, &body).await?;
+            let setting_id = session_setting_id(&body)?;
+            reset_session_setting(ctx, &agent_id, &setting_id).await?;
+            Ok((http_result(200, session_settings_body(ctx, &agent_id).await), Vec::new()))
         }
         // New chat: rotate the agent's thread and drop the ACP session so the
         // next turn starts with an empty context (context-reset-v1).
@@ -5124,6 +5149,248 @@ fn save_ui_state(ctx: &Ctx, state: &Value) -> Result<(), RpcError> {
     })
 }
 
+// ---- agent session settings (agent-session-settings-v1) --------------------
+//
+// The Bun host reads the ACP `configOptions` of the live session, persists a
+// per-agent override on `set`, applies it with `session/set_config_option`
+// and drops the override on `reset` (backend/agent/session-settings.ts). This
+// host keeps the same contract: options come from the cached ACP snapshot
+// (`Acp::config_options`), overrides live in
+// `<userData>/settings/session-settings.json` (atomic tmp+rename, 0600;
+// corrupt/missing yields `{}`), and `set` applies through
+// `Acp::set_config_option`. The codec (`agent-session-settings-v1.ts`) caps
+// overrides at 64 entries and option lists at 64.
+
+fn session_settings_path(ctx: &Ctx) -> PathBuf {
+    let dir = if ctx.user_data.is_file() {
+        ctx.user_data
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| ctx.user_data.clone())
+    } else {
+        ctx.user_data.clone()
+    };
+    dir.join("settings").join("session-settings.json")
+}
+
+/// All persisted overrides: `{agentId: {settingId: bool|string}}`. A missing
+/// or corrupt file reads as empty (never an error, mirroring `load_ui_state`).
+fn load_session_setting_overrides(ctx: &Ctx) -> serde_json::Map<String, Value> {
+    let text = match std::fs::read_to_string(session_settings_path(ctx)) {
+        Ok(text) => text,
+        Err(_) => return serde_json::Map::new(),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// Atomic save (tmp+rename in the same dir, 0600), like `save_ui_state`.
+fn save_session_setting_overrides(
+    ctx: &Ctx,
+    overrides: &serde_json::Map<String, Value>,
+) -> Result<(), RpcError> {
+    let path = session_settings_path(ctx);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string(&Value::Object(overrides.clone()))
+        .map_err(|_| RpcError::host_error("session settings unavailable"))?;
+    let _ = std::fs::remove_file(&tmp);
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        eprintln!("rpc: session settings save failed");
+        return Err(RpcError::host_error("session settings unavailable"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|_| {
+        eprintln!("rpc: session settings save failed");
+        RpcError::host_error("session settings unavailable")
+    })
+}
+
+/// The persisted overrides of one agent (empty object when none).
+fn agent_session_setting_overrides(ctx: &Ctx, agent_id: &str) -> Value {
+    load_session_setting_overrides(ctx)
+        .get(agent_id)
+        .cloned()
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| json!({}))
+}
+
+/// The `agentId` of a session-settings request: required codec identifier,
+/// and the agent must exist in the projection (404 otherwise, Bun parity).
+async fn session_settings_agent_id(ctx: &Ctx, body: &Value) -> Result<String, RpcError> {
+    let agent_id = body
+        .get("agentId")
+        .and_then(Value::as_str)
+        .filter(|id| is_identifier(id))
+        .ok_or_else(|| invalid_request("agentId is required"))?
+        .to_string();
+    if !agent_exists(ctx, &agent_id).await {
+        return Err(RpcError::new("agent_not_found", "agent not found", 404));
+    }
+    Ok(agent_id)
+}
+
+/// The `settingId` of a set/reset request (codec: non-empty, <= 256 chars).
+fn session_setting_id(body: &Value) -> Result<String, RpcError> {
+    body.get("settingId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.chars().count() <= 256)
+        .map(str::to_string)
+        .ok_or_else(|| invalid_request("settingId is invalid"))
+}
+
+/// The response body shared by read/set/reset:
+/// `{agentId, providerIdentity, pending, overrides, options}`.
+async fn session_settings_body(ctx: &Ctx, agent_id: &str) -> Value {
+    let overrides = agent_session_setting_overrides(ctx, agent_id);
+    let mut options = crate::acp::session_settings_snapshot(&ctx.acp.config_options());
+    if options.is_empty() {
+        // No live ACP session yet (agent not started): return the persisted
+        // overrides as a boolean-free empty surface instead of erroring, so
+        // the settings screen renders with whatever was saved locally.
+        options = Vec::new();
+    }
+    let pending = overrides.as_object().map(|map| {
+        map.iter().any(|(id, value)| {
+            options
+                .iter()
+                .find(|option| option.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                .and_then(|option| option.get("currentValue"))
+                .map(|current| current != value)
+                .unwrap_or(true)
+        })
+    });
+    json!({
+        "agentId": agent_id,
+        "providerIdentity": session_settings_provider_identity(ctx, agent_id).await,
+        "pending": pending.unwrap_or(false),
+        "overrides": overrides,
+        "options": options,
+    })
+}
+
+/// `acp:<customAgentId>` for acp-provider agents, else the provider — the
+/// same identity the Bun `sessionSettingsIdentity` derives. This host runs a
+/// single ACP agent, so anything not explicitly another provider is `acp:`.
+async fn session_settings_provider_identity(ctx: &Ctx, agent_id: &str) -> String {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT model FROM projection_agents WHERE agent_id = {agent} LIMIT 1;",
+            agent = sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    let model = rows
+        .first()
+        .and_then(|row| row.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let provider = model.split('/').next().unwrap_or("");
+    if provider.is_empty() || provider == "acp" {
+        let custom = model.split('/').nth(1).unwrap_or("");
+        format!("acp:{custom}")
+    } else {
+        provider.to_string()
+    }
+}
+
+/// Validate + persist + apply one override. Unknown setting → 400 (Bun
+/// `sessionSettingUnavailable`); wrong-typed/out-of-list value → 400 (Bun
+/// `sessionSettingInvalid`). Applying goes through the ACP
+/// `session/set_config_option`; a transport failure keeps the persisted
+/// override (it re-applies on the next session, `pending` stays true).
+async fn set_session_setting(
+    ctx: &Ctx,
+    agent_id: &str,
+    setting_id: &str,
+    value: &Value,
+) -> Result<(), RpcError> {
+    let options = crate::acp::session_settings_snapshot(&ctx.acp.config_options());
+    let option = options
+        .iter()
+        .find(|candidate| candidate.get("id").and_then(Value::as_str) == Some(setting_id));
+    let Some(option) = option else {
+        return Err(invalid_request("session setting is unavailable"));
+    };
+    let valid = match option.get("type").and_then(Value::as_str) {
+        Some("boolean") => value.is_boolean(),
+        Some("select") => value
+            .as_str()
+            .map(|text| {
+                option
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|choices| choices.iter().any(|c| c.get("value").and_then(Value::as_str) == Some(text)))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false),
+        _ => false,
+    };
+    if !valid {
+        return Err(invalid_request("session setting value is invalid"));
+    }
+    let mut all = load_session_setting_overrides(ctx);
+    let mut mine = all
+        .get(agent_id)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if mine.len() >= 64 && !mine.contains_key(setting_id) {
+        return Err(invalid_request("session setting overrides are full"));
+    }
+    mine.insert(setting_id.to_string(), value.clone());
+    all.insert(agent_id.to_string(), Value::Object(mine));
+    save_session_setting_overrides(ctx, &all)?;
+    let cwd = ctx.workdir.to_string_lossy().to_string();
+    if let Err(error) = ctx.acp.set_config_option(setting_id, value, &cwd).await {
+        eprintln!("rpc: session setting {setting_id} not applied live: {error}");
+    }
+    Ok(())
+}
+
+/// Drop one override. Unknown setting ids are a no-op success (Bun deletes
+/// unconditionally); the response re-reads the snapshot so `currentValue`
+/// falls back to the session default on the next `read`.
+async fn reset_session_setting(ctx: &Ctx, agent_id: &str, setting_id: &str) -> Result<(), RpcError> {
+    let mut all = load_session_setting_overrides(ctx);
+    let mut mine = all
+        .get(agent_id)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    mine.remove(setting_id);
+    if mine.is_empty() {
+        all.remove(agent_id);
+    } else {
+        all.insert(agent_id.to_string(), Value::Object(mine));
+    }
+    save_session_setting_overrides(ctx, &all)
+}
+
 /// Codec identifier: non-empty, <= 128 chars, no whitespace/control chars.
 fn valid_state_id(value: &str) -> bool {
     !value.is_empty()
@@ -8590,6 +8857,150 @@ mod tests {
             assert_eq!(frame["error"]["code"], "invalid_request", "{path}");
             assert_eq!(frame["error"]["status"], 400, "{path}");
         }
+
+    }
+
+    fn session_settings_fixture_db(dir: &Path) {
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
+                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "session settings fixture");
+    }
+
+    #[tokio::test]
+    async fn session_settings_routes_read_set_reset() {
+        let dir = scratch("rpc-session-settings");
+        session_settings_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        let read = |id: &str, body: Value| http_request(id, "POST", "/v1/admin/agents/session-settings", body);
+
+        // Read returns the codec response shape (no live ACP session here, so
+        // the options snapshot is empty and there are no overrides yet).
+        let frame = only_rpc_frame(&handle_text(&ctx, "rpc", &read("ss-1", json!({"agentId": "agent-1"}))).await);
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let body = &frame["result"]["body"];
+        assert_eq!(body["agentId"], "agent-1");
+        assert_eq!(body["providerIdentity"], "opencode");
+        assert_eq!(body["pending"], false);
+        assert_eq!(body["overrides"], json!({}));
+        assert_eq!(body["options"], json!([]));
+
+        // Unknown agent is a 404.
+        let frame = only_rpc_frame(&handle_text(&ctx, "rpc", &read("ss-2", json!({"agentId": "ghost"}))).await);
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+
+        // Set of an unknown setting id is a 400 (codec/Bun
+        // sessionSettingUnavailable); the value is not persisted.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "ss-3",
+                    "POST",
+                    "/v1/admin/agents/session-settings/set",
+                    json!({"agentId": "agent-1", "settingId": "nope", "value": true}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        assert!(agent_session_setting_overrides(&ctx, "agent-1").as_object().unwrap().is_empty());
+
+        // Bad value shapes are rejected before touching storage.
+        for bad in [json!(null), json!(42), json!([true])] {
+            let frame = only_rpc_frame(
+                &handle_text(
+                    &ctx,
+                    "rpc",
+                    &http_request(
+                        "ss-4",
+                        "POST",
+                        "/v1/admin/agents/session-settings/set",
+                        json!({"agentId": "agent-1", "settingId": "verbose", "value": bad}),
+                    ),
+                )
+                .await,
+            );
+            assert_eq!(frame["error"]["status"], 400, "{frame}");
+        }
+
+        // Reset of an unknown id is a no-op success (Bun deletes blindly) and
+        // the answer re-reads the (still empty) snapshot.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "ss-5",
+                    "POST",
+                    "/v1/admin/agents/session-settings/reset",
+                    json!({"agentId": "agent-1", "settingId": "nope"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        assert_eq!(frame["result"]["body"]["pending"], false);
+
+        // Compatibility now advertises the capability.
+        let compat = only_rpc_frame(
+            &handle_text(&ctx, "rpc", &http_request("ss-6", "GET", "/v1/compatibility", Value::Null)).await,
+        );
+        let caps: Vec<&str> = compat["result"]["body"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(caps.contains(&"agent-session-settings-v1"), "{caps:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_settings_overrides_persist_and_corrupt_defaults() {
+        let dir = scratch("rpc-session-overrides");
+        let ctx = ctx_for(&dir);
+
+        // Missing file reads as empty overrides.
+        assert_eq!(agent_session_setting_overrides(&ctx, "agent-1"), json!({}));
+
+        let mut all = serde_json::Map::new();
+        all.insert(
+            "agent-1".to_string(),
+            json!({"verbose": true, "theme": "dark"}),
+        );
+        if save_session_setting_overrides(&ctx, &all).is_err() {
+            panic!("save overrides failed");
+        }
+        assert_eq!(
+            agent_session_setting_overrides(&ctx, "agent-1"),
+            json!({"verbose": true, "theme": "dark"})
+        );
+        assert_eq!(agent_session_setting_overrides(&ctx, "other"), json!({}));
+
+        // The file lives under settings/ and is owner-only.
+        let path = session_settings_path(&ctx);
+        assert!(path.ends_with("session-settings.json"), "{path:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "session-settings.json must be 0600");
+        }
+
+        // A corrupt file falls back to defaults instead of erroring.
+        std::fs::write(&path, "{not json").expect("corrupt fixture");
+        assert_eq!(agent_session_setting_overrides(&ctx, "agent-1"), json!({}));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
