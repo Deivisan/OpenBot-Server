@@ -49,26 +49,39 @@ fn thread_title(body: &Value) -> Result<String, RpcError> {
 /// probing per query (the older DBs may lack the registry table, and that
 /// must neither block nor cost a process per call site). Best-effort: any
 /// failure reads as "[table] absent", matching the previous behaviour.
-pub(super) async fn existing_tables(ctx: &Ctx, names: &[&str]) -> Vec<String> {
+pub(super) async fn existing_tables_checked(
+    ctx: &Ctx,
+    names: &[&str],
+) -> Result<Vec<String>, RpcError> {
     if names.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let list = names
         .iter()
         .map(|name| sql_lit(name))
         .collect::<Vec<_>>()
         .join(", ");
-    sqlite_json_rows(
+    let rows = sqlite_json_rows(
         ctx,
         &format!(
             "SELECT name AS t FROM sqlite_master WHERE type = 'table' AND name IN ({list});"
         ),
     )
-    .await
-    .unwrap_or_default()
-    .iter()
-    .filter_map(|row| row.get("t").and_then(Value::as_str).map(str::to_string))
-    .collect()
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.get("t").and_then(Value::as_str).map(str::to_string))
+        .collect())
+}
+
+/// Best-effort variant for read paths: a sqlite failure reads as "no
+/// tables", which only widens what the caller tolerates.
+///
+/// Destructive paths must NOT use this: `delete_agent`/`delete_thread` need
+/// [`existing_tables_checked`], because treating a failed probe as "table
+/// absent" skips the child deletes and leaves orphan rows behind.
+pub(super) async fn existing_tables(ctx: &Ctx, names: &[&str]) -> Vec<String> {
+    existing_tables_checked(ctx, names).await.unwrap_or_default()
 }
 
 /// Whether `name` was reported by [`existing_tables`].
@@ -311,8 +324,9 @@ async fn repoint_agent_thread(ctx: &Ctx, agent_id: &str, thread_id: &str) -> Res
 pub(super) async fn delete_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_id(body, "agentId")?;
     let task_id = body_id(body, "taskId")?;
-    // Table flags are resolved once for the whole operation (one spawn).
-    let existing = existing_tables(ctx, &["projection_agent_threads", "projection_attachments"]).await;
+    // Destructive path: a failed probe must abort, not silently skip the
+    // child deletes (that is how orphan rows happen).
+    let existing = existing_tables_checked(ctx, &["projection_agent_threads", "projection_attachments"]).await?;
     let has_registry = has_table(&existing, "projection_agent_threads");
     let thread_id = resolve_task_thread(ctx, &agent_id, &task_id, Some(has_registry)).await?;
     let current = require_agent(ctx, &agent_id).await?;
@@ -1111,7 +1125,7 @@ pub(super) async fn delete_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcErr
         format!("(SELECT thread_id FROM projection_threads WHERE agent_id = {agent})");
     // ONE probe for every optional table: the old per-call `table_exists`
     // spawned a process for each name and no longer exists (P0.2).
-    let existing = existing_tables(
+    let existing = existing_tables_checked(
         ctx,
         &[
             "projection_attachments",
@@ -1121,7 +1135,7 @@ pub(super) async fn delete_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcErr
             "projection_agent_threads",
         ],
     )
-    .await;
+    .await?;
     let mut deletes = String::new();
     if has_table(&existing, "projection_attachments")
         && has_table(&existing, "projection_thread_messages")

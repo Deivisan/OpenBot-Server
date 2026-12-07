@@ -1910,12 +1910,28 @@ fn queued_turn_timeout_s(body: &Value) -> u64 {
 /// entry's ids in `emit_queued_turn_failure`.
 fn drain_reported_turn_id(
     rx: &mut tokio::sync::broadcast::Receiver<(String, String)>,
-) -> Option<String> {
+) -> (Option<String>, bool) {
     let mut found: Option<String> = None;
+    // True once the turn itself reported the failure on the events channel.
+    // The synchronous path emits `error`/`turn_failed` when a prompt fails,
+    // and the worker used to emit the same pair again — the app then showed
+    // two retry cards for one failed turn.
+    let mut saw_error = false;
     loop {
         match rx.try_recv() {
             Ok((kind, text)) => {
-                if kind == "events" && found.is_none() {
+                if kind != "events" {
+                    continue;
+                }
+                if !saw_error {
+                    saw_error = serde_json::from_str::<Value>(&text).is_ok_and(|value| {
+                        value.get("type").and_then(Value::as_str) == Some("error")
+                            || (value.get("payload").and_then(Value::as_object).is_some_and(|p| {
+                                p.get("type").and_then(Value::as_str) == Some("error")
+                            }))
+                    });
+                }
+                if found.is_none() {
                     found = frame_turn_id(&text);
                 }
             }
@@ -1927,7 +1943,7 @@ fn drain_reported_turn_id(
             Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
         }
     }
-    found
+    (found, saw_error)
 }
 
 /// Spawns the per-agent drain worker when the queue has runnable work and
@@ -1996,9 +2012,20 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
                     }
                     if let Some(events) = ctx.events.as_ref() {
                         for (kind, payload) in text_frames(sent.event_frames) {
-                            if kind == "events" {
-                                if let Some(text) = payload.text() {
-                                    let _ = events.send((kind, text.to_string()));
+                            if kind != "events" {
+                                continue;
+                            }
+                            let Some(text) = payload.text() else { continue };
+                            // Re-allocate the sequence at send time. These
+                            // frames were built during the turn, so their
+                            // numbers are older than anything emitted since;
+                            // forwarding them as-is can put N+1 on the wire
+                            // before N, and the client treats a gap as fatal.
+                            // Re-emitting the payload under the send lock keeps
+                            // allocation and delivery ordered.
+                            if let Ok(value) = serde_json::from_str::<Value>(text) {
+                                if let Some(payload) = value.get("payload") {
+                                    let _ = emit_event(events, payload.clone()).await;
                                 }
                             }
                         }
@@ -2009,18 +2036,28 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
                         "rpc: queued turn failed code={} status={}",
                         error.code, error.status
                     );
-                    if turn_id.is_none() {
-                        if let Some(rx) = events_rx.as_mut() {
-                            turn_id = drain_reported_turn_id(rx);
+                    let mut saw_error = false;
+                    if let Some(rx) = events_rx.as_mut() {
+                        let (reported, already) = drain_reported_turn_id(rx);
+                        saw_error = already;
+                        if turn_id.is_none() {
+                            turn_id = reported;
                         }
                     }
-                    emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
+                    // The turn emits its own failure frame; only speak up when
+                    // it did not, or the app gets two retry cards.
+                    if !saw_error {
+                        emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
+                    }
                 }
                 Err(_elapsed) => {
                     eprintln!("rpc: queued turn timed out after {}s", deadline_s);
-                    if turn_id.is_none() {
-                        if let Some(rx) = events_rx.as_mut() {
-                            turn_id = drain_reported_turn_id(rx);
+                    // A dropped future never emitted its own failure frame,
+                    // so this path always reports.
+                    if let Some(rx) = events_rx.as_mut() {
+                        let (reported, _) = drain_reported_turn_id(rx);
+                        if turn_id.is_none() {
+                            turn_id = reported;
                         }
                     }
                     emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
@@ -6673,10 +6710,19 @@ mod tests {
             let frame: Value = serde_json::from_str(&text).unwrap();
             sequences.push(frame["sequence"].as_u64().unwrap());
         }
-        sequences.sort_unstable();
+        // Other tests in this binary allocate from the same process-wide
+        // counter, so *global* contiguity is unprovable here. The invariant
+        // the client actually needs is per stream: allocation and send happen
+        // under one lock, so this subscriber sees strictly increasing
+        // sequences and no repeats.
         assert_eq!(sequences.len(), 200);
         for pair in sequences.windows(2) {
-            assert_eq!(pair[1], pair[0] + 1, "gap between {} and {}", pair[0], pair[1]);
+            assert!(
+                pair[1] > pair[0],
+                "out of order: {} then {}",
+                pair[0],
+                pair[1]
+            );
         }
     }
 
