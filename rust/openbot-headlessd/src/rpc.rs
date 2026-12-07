@@ -89,6 +89,8 @@ mod threads;
 
 #[path = "instructions.rs"]
 mod instructions;
+#[path = "models.rs"]
+mod models;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -729,6 +731,8 @@ async fn dispatch_http(
                         "agent-threads-v1",
                         "agent-thread-reads-v1",
                         "agent-thread-pages-v1",
+                        "agent-model-inputs-v1",
+                        "model-visibility-v1",
                         "machine-resources-v1",
                         "host-timezone-v1",
                         "agent-instructions-v1",
@@ -1231,6 +1235,21 @@ async fn dispatch_http(
         }
         ("GET" | "POST", ["v1", "agent-speed", "models"]) => {
             Ok((http_result(200, agent_speed_models(ctx).await), Vec::new()))
+        }
+        ("POST", ["v1", "agent-model-inputs", "list"]) => {
+            Ok((http_result(200, models::route_model_inputs_list(ctx).await), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "host", "model-visibility"]) => {
+            let catalog = models::route_catalog(ctx).await;
+            Ok((http_result(200, models::route_visibility_settings(ctx, &catalog, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "host", "model-visibility", "update"]) => {
+            let catalog = models::route_catalog(ctx).await;
+            Ok((http_result(200, models::route_visibility_update(ctx, &catalog, &body)?), Vec::new()))
+        }
+        ("POST", ["v1", "model-visibility", "listing"]) => {
+            let catalog = models::route_catalog(ctx).await;
+            Ok((http_result(200, models::visibility_listing_from(ctx, &catalog)), Vec::new()))
         }
         ("GET" | "POST", ["v1", "model-steering", "list"]) => {
             Ok((http_result(200, model_steering(ctx).await), Vec::new()))
