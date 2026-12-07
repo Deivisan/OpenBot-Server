@@ -97,7 +97,7 @@ socket e contrato de CLI, 5 MB em vez de 237 MB, agente intacto. Fala `/v1/statu
 team API ficam do lado Bun por design (ver [`docs/rust-vs-bun.md`](docs/rust-vs-bun.md)).
 
 Todo release roda `scripts/verify-headless.sh` contra os dois — ver
-[`docs/RELEASES.md`](docs/RELEASES.md).
+[`docs/RELEASES.md`](docs/RELEASES.md) e [`docs/REPOS.md`](docs/REPOS.md) para saber qual repo é dono do quê.
 
 ## Idioma
 

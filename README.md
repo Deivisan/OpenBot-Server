@@ -98,7 +98,7 @@ socket and CLI contract, 5 MB instead of 237 MB, agent untouched. It speaks `/v1
 WebRTC/team API stay on the Bun side by design (see [`docs/rust-vs-bun.md`](docs/rust-vs-bun.md)).
 
 Every release runs `scripts/verify-headless.sh` against both — see
-[`docs/RELEASES.md`](docs/RELEASES.md).
+[`docs/RELEASES.md`](docs/RELEASES.md) and [`docs/REPOS.md`](docs/REPOS.md) for which repo owns what.
 
 ## Language
 
