@@ -90,6 +90,8 @@ mod agent_settings;
 mod settings;
 #[path = "threads.rs"]
 mod threads;
+#[path = "thread_archive.rs"]
+mod thread_archive;
 
 #[path = "instructions.rs"]
 mod instructions;
@@ -740,6 +742,8 @@ async fn dispatch_http(
                         "agent-thread-pages-v1",
                         "agent-model-inputs-v1",
                         "model-visibility-v1",
+                        "agent-archived-threads-v1",
+                        "agent-thread-branches-v1",
                         "machine-resources-v1",
                         "host-timezone-v1",
                         "agent-instructions-v1",
@@ -1382,6 +1386,15 @@ async fn dispatch_http(
         }
         // Agent threads (agent-threads-v1 / agent-thread-reads-v1 /
         // agent-thread-pages-v1): rename/delete, read state, older pages.
+        ("POST", ["v1", "agent-threads", "list-archived"]) => {
+            Ok((http_result(200, thread_archive::list_archived_threads(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-threads", "branches"]) => {
+            Ok((http_result(200, thread_archive::list_thread_branches(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-threads", "branch"]) => {
+            Ok((http_result(200, thread_archive::branch_thread(ctx, &body).await?), Vec::new()))
+        }
         ("POST", ["v1", "agent-threads", "rename"]) => {
             Ok((http_result(200, threads::rename_thread(ctx, &body).await?), Vec::new()))
         }

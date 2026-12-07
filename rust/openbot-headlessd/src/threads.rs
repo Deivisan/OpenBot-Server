@@ -17,7 +17,7 @@ use super::*;
 
 /// Reads one required identifier field from a request body (400 when absent
 /// or outside the wire identifier pattern).
-fn body_id(body: &Value, key: &str) -> Result<String, RpcError> {
+pub(super) fn body_id(body: &Value, key: &str) -> Result<String, RpcError> {
     body.get(key)
         .and_then(Value::as_str)
         .filter(|value| is_identifier(value))
@@ -72,7 +72,7 @@ pub(super) async fn existing_tables(ctx: &Ctx, names: &[&str]) -> Vec<String> {
 }
 
 /// Whether `name` was reported by [`existing_tables`].
-fn has_table(existing: &[String], name: &str) -> bool {
+pub(super) fn has_table(existing: &[String], name: &str) -> bool {
     existing.iter().any(|found| found == name)
 }
 
@@ -90,7 +90,7 @@ pub(super) async fn require_agent(ctx: &Ctx, agent_id: &str) -> Result<Option<St
 /// registry (`legacy_task_id`, or thread id when the legacy id is null).
 /// `has_registry` is the caller's one-shot table flag (see
 /// [`existing_tables`]); `None` resolves the flag when the direct hit misses.
-async fn resolve_task_thread(
+pub(super) async fn resolve_task_thread(
     ctx: &Ctx,
     agent_id: &str,
     task_id: &str,
@@ -151,7 +151,7 @@ async fn resolve_task_thread(
 /// registry knows one, otherwise the thread id itself recorded by the
 /// caller). `has_registry` is the caller's one-shot table flag (see
 /// [`existing_tables`]); `None` resolves the flag here.
-async fn canonical_task_id(
+pub(super) async fn canonical_task_id(
     ctx: &Ctx,
     thread_id: &str,
     fallback: &str,
