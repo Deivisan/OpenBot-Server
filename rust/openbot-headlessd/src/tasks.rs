@@ -294,6 +294,45 @@ fn body_text(body: &Value) -> Result<String, RpcError> {
     Ok(text.to_string())
 }
 
+/// Text for a task message that may carry attachments only: the trimmed
+/// `text` when present, otherwise the name of the first attachment draft
+/// (the app sends files with an empty text and expects the first file name
+/// as the title, the same rule the Bun host applies).
+fn body_text_or_draft_title(ctx: &Ctx, body: &Value) -> Result<String, RpcError> {
+    let has_text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|text| !text.is_empty());
+    if has_text {
+        return body_text(body);
+    }
+    let ids = body.get("attachmentDraftIds").and_then(Value::as_array);
+    for id in ids.into_iter().flatten().filter_map(Value::as_str) {
+        let name = ctx
+            .files
+            .summary(id)
+            .and_then(|summary| summary.get("name").and_then(Value::as_str).map(str::to_string));
+        if let Some(name) = name {
+            let name = name.trim();
+            if !name.is_empty() {
+                return Ok(truncate_chars(name, MAX_TEXT_CHARS));
+            }
+        }
+    }
+    Err(invalid_request("text is required"))
+}
+
+/// Copies the message extras the thread files/replies routes accept
+/// (`attachmentDraftIds`, `replyToMessageId`) onto the delegated body.
+fn forward_message_extras(body: &Value, message_body: &mut Value) {
+    for key in ["attachmentDraftIds", "replyToMessageId"] {
+        if let Some(value) = body.get(key) {
+            message_body[key] = value.clone();
+        }
+    }
+}
+
 /// Optional client message id (the contract identifier); an absent or
 /// malformed value simply drops the key, like the Bun route does.
 fn body_client_message_id(body: &Value) -> Option<String> {
@@ -364,7 +403,7 @@ pub(super) async fn start(
     body: &Value,
 ) -> Result<(Value, Vec<(String, crate::signal::Payload)>), RpcError> {
     let agent_id = body_id(body, "agentId")?;
-    let text = body_text(body)?;
+    let text = body_text_or_draft_title(ctx, body)?;
     threads::require_agent(ctx, &agent_id).await?;
     // Strict probe: without the registry the start cannot be recorded, so a
     // failed read must not be read as "no such table".
@@ -405,6 +444,7 @@ pub(super) async fn start(
     if let Some(client_id) = body_client_message_id(body) {
         message_body["clientMessageId"] = json!(client_id);
     }
+    forward_message_extras(body, &mut message_body);
     // A failed turn (host error) still leaves a created, idle task
     // behind; the frame is whatever the registry says now.
     let frames = match dispatch_task_message(ctx, &agent_id, &message_body).await {
@@ -509,13 +549,14 @@ pub(super) async fn send(
 ) -> Result<(Value, Vec<(String, crate::signal::Payload)>), RpcError> {
     let agent_id = body_id(body, "agentId")?;
     let task_id = body_id(body, "taskId")?;
-    let text = body_text(body)?;
+    let text = body_text_or_draft_title(ctx, body)?;
     let thread_id = threads::resolve_task_thread(ctx, &agent_id, &task_id, None).await?;
     threads::repoint_agent_thread(ctx, &agent_id, &thread_id).await?;
     let mut message_body = json!({"text": text});
     if let Some(client_id) = body_client_message_id(body) {
         message_body["clientMessageId"] = json!(client_id);
     }
+    forward_message_extras(body, &mut message_body);
     let (receipt, frames) = dispatch_task_message(ctx, &agent_id, &message_body).await?;
     emit_tasks_changed(ctx, &agent_id).await;
     Ok((receipt, frames))

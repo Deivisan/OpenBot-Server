@@ -98,6 +98,8 @@ mod thread_archive;
 mod thread_requests;
 #[path = "waits.rs"]
 mod waits;
+#[path = "thread_send.rs"]
+mod thread_send;
 
 #[path = "instructions.rs"]
 mod instructions;
@@ -784,6 +786,8 @@ async fn dispatch_http(
                         "agent-folders-v1",
                         "agent-thread-requests-v1",
                         "agent-waits-v1",
+                        "agent-thread-replies-v1",
+                        "agent-thread-files-v1",
                     ],
                     "absent": [],
                 }),
@@ -1632,6 +1636,22 @@ async fn dispatch_http(
         }
         ("POST", ["v1", "agent-waits", "cancel"]) => {
             Ok((http_result(200, waits::cancel(ctx, &body).await?), Vec::new()))
+        }
+        // agent-thread-replies-v1 / agent-thread-files-v1: send into a
+        // thread with attachment drafts and an optional reply target.
+        // They validate and delegate to the one task turn (`tasks::start`
+        // / `tasks::send`), so the receipt matches agent-tasks-v1.
+        ("POST", ["v1", "agent-threads", "send-reply"]) => {
+            let (receipt, frames) = thread_send::send_reply(ctx, &body).await?;
+            Ok((http_result(202, receipt), frames))
+        }
+        ("POST", ["v1", "agent-threads", "start-with-files"]) => {
+            let (task, frames) = thread_send::start_with_files(ctx, &body).await?;
+            Ok((http_result(200, task), frames))
+        }
+        ("POST", ["v1", "agent-threads", "send-with-files"]) => {
+            let (receipt, frames) = thread_send::send_with_files(ctx, &body).await?;
+            Ok((http_result(202, receipt), frames))
         }
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
         // prompt-cache-ttl-pi-v1 alias, context-compaction-sizes-v1,
