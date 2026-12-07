@@ -709,6 +709,7 @@ async fn dispatch_http(
                         "agent-hidden-v1",
                         "agent-notification-levels-v1",
                         "model-visibility-v1",
+                        "message-delete-v1",
                     ],
                     "absent": [],
                 }),
@@ -899,6 +900,47 @@ async fn dispatch_http(
                 Ok(state) => Ok((http_result(200, state), Vec::new())),
                 Err(_) => Ok((http_result(200, empty_read_state(Value::String(agent_id.to_string()))), Vec::new())),
             }
+        }
+        // Reactions: one emoji per message (`emoji: null` clears it).
+        ("POST", ["v1", "agents", _agent_id, "reactions"]) => {
+            let message_id = body
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("messageId is required"))?;
+            let emoji = match body.get("emoji") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) if !text.is_empty() && text.chars().count() <= 32 => {
+                    Some(text.clone())
+                }
+                _ => return Err(invalid_request("emoji is invalid")),
+            };
+            set_reaction(ctx, message_id, emoji.as_deref()).await?;
+            Ok((http_result(200, json!({})), Vec::new()))
+        }
+        // Delete one message (the app gates this on message-delete-v1).
+        ("POST", ["v1", "messages", "delete"]) => {
+            let message_id = body
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("messageId is required"))?;
+            delete_message(ctx, message_id).await?;
+            Ok((http_result(200, json!({})), Vec::new()))
+        }
+        // Message search: the app's search screen (no capability gate).
+        ("GET", ["v1", "messages", "search"]) => {
+            let query_text = query_get(&query, "q").unwrap_or_default();
+            let limit = query_get(&query, "limit")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 100);
+            let offset = query_get(&query, "cursor")
+                .and_then(|cursor| cursor.strip_prefix("offset:").map(str::to_string))
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let page = search_messages(ctx, &query_text, limit, offset).await?;
+            Ok((http_result(200, page), Vec::new()))
         }
         // Attachments. The app streams the bytes over the `files` channel
         // first and then calls this route with `bodyTransferId`.
@@ -1734,7 +1776,6 @@ async fn persist_turn_user(
            (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid}), \
            {group}, 0 \
          WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid});\n\
-         {attachment_rows}\
          COMMIT;\n",
         tid = tid,
         mid = sql_lit(message_id),
@@ -1743,15 +1784,21 @@ async fn persist_turn_user(
         body = sql_lit(&message_json),
         seq = next_seq,
         group = sql_lit(&format!("turn:{turn_id}")),
-        attachment_rows = attachment_rows_sql(thread_id, message_id, created_at, attachments),
     );
-    match sqlite_exec(ctx, &script).await {
-        Ok(_) => true,
-        Err(_) => {
-            eprintln!("rpc: persist user message failed");
-            false
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: persist user message failed");
+        return false;
+    }
+    // Attachment rows in their own statements: a projection without the
+    // attachments table still keeps the message.
+    let rows_sql = attachment_rows_sql(thread_id, message_id, created_at, attachments);
+    if !rows_sql.is_empty() {
+        let script = format!("BEGIN IMMEDIATE;\n{rows_sql}COMMIT;\n");
+        if sqlite_exec(ctx, &script).await.is_err() {
+            eprintln!("rpc: persist attachments failed");
         }
     }
+    true
 }
 
 /// Persist the assistant answer AFTER the prompt completes, in one
@@ -1833,6 +1880,123 @@ async fn persist_turn_assistant(
             None
         }
     }
+}
+
+/// One reaction per message, stored in the message JSON (`reaction` key) the
+/// same way the desktop projection does.
+async fn set_reaction(ctx: &Ctx, message_id: &str, emoji: Option<&str>) -> Result<(), RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT message_json FROM projection_thread_messages WHERE message_id = {} LIMIT 1;",
+            sql_lit(message_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    let Some(row) = rows.first() else {
+        return Err(RpcError::new("not_found", "message not found", 404));
+    };
+    let mut message: Value = row
+        .get("message_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or(Value::Null);
+    let Some(map) = message.as_object_mut() else {
+        return Err(RpcError::new("not_found", "message not found", 404));
+    };
+    map.insert(
+        "reaction".to_string(),
+        match emoji {
+            Some(emoji) => json!({"emoji": emoji}),
+            None => Value::Null,
+        },
+    );
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         UPDATE projection_thread_messages SET message_json = {json} WHERE message_id = {id};\n\
+         COMMIT;\n",
+        json = sql_lit(&message.to_string()),
+        id = sql_lit(message_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: reaction write failed");
+        return Err(RpcError::host_error("cannot store the reaction"));
+    }
+    Ok(())
+}
+
+/// Removes one message and its attachment rows.
+async fn delete_message(ctx: &Ctx, message_id: &str) -> Result<(), RpcError> {
+    // Attachment rows first, best-effort: an older DB may not have the table
+    // and that must not block deleting the message itself.
+    let _ = sqlite_exec(
+        ctx,
+        &format!(
+            "DELETE FROM projection_attachments WHERE owner_kind = 'thread-message' AND owner_id = {id};",
+            id = sql_lit(message_id)
+        ),
+    )
+    .await;
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         DELETE FROM projection_thread_messages WHERE message_id = {id};\n\
+         COMMIT;\n",
+        id = sql_lit(message_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: delete message failed");
+        return Err(RpcError::host_error("cannot delete the message"));
+    }
+    Ok(())
+}
+
+/// `GET /v1/messages/search?q=&limit=&cursor=` — `{results, total, nextCursor}`.
+/// Cursor is a plain offset (`offset:<n>`), enough for the app's paging.
+async fn search_messages(
+    ctx: &Ctx,
+    query_text: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<Value, RpcError> {
+    let needle = query_text.trim();
+    if needle.is_empty() {
+        return Ok(json!({"results": [], "total": 0, "nextCursor": null}));
+    }
+    let escaped = needle
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let sql = format!(
+        "SELECT m.thread_id, m.message_id, m.author, m.status, m.created_at, m.ordinal, \
+                m.message_json, a.agent_id \
+         FROM projection_thread_messages m \
+         JOIN projection_agents a ON a.thread_id = m.thread_id \
+         WHERE json_extract(m.message_json, '$.text') LIKE {like} ESCAPE '\\' \
+         ORDER BY m.created_at DESC, m.ordinal DESC LIMIT {fetch} OFFSET {offset};",
+        like = sql_lit(&format!("%{escaped}%")),
+        fetch = limit + 1,
+        offset = offset,
+    );
+    let rows = sqlite_json_rows(ctx, &sql).await.unwrap_or_default();
+    let mut results = Vec::new();
+    for row in rows.iter().take(limit) {
+        let Some((message, _)) = project_message_row(row) else {
+            continue;
+        };
+        let agent_id = row.get("agent_id").and_then(Value::as_str).unwrap_or("");
+        results.push(json!({"agentId": agent_id, "message": message}));
+    }
+    let next_cursor = if rows.len() > limit {
+        Some(format!("offset:{}", offset + limit))
+    } else {
+        None
+    };
+    Ok(json!({
+        "results": results,
+        "total": offset + results.len(),
+        "nextCursor": next_cursor,
+    }))
 }
 
 /// Default model for a new agent: the most recently touched agent's model,
@@ -4649,6 +4813,144 @@ mod tests {
             .status()
             .expect("sqlite3");
         assert!(status.success(), "agent fixture");
+    }
+
+    #[tokio::test]
+    async fn reactions_and_message_delete_write_the_projection() {
+        let dir = scratch("rpc-react");
+        let db = dir.join("openbot.db");
+        let status = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(
+                "CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, \
+                 author TEXT, status TEXT, created_at TEXT, ordinal INTEGER, \
+                 message_json TEXT NOT NULL);\
+                 INSERT INTO projection_thread_messages VALUES ('t-1','m-1','user','completed',\
+                 '2026-01-01T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"oi\",\"reactions\":[],\"reaction\":null}');",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "reaction fixture");
+
+        let ctx = ctx_for(&dir);
+        let reacted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "react-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/agents/agent-1/reactions",
+                        "body": {"messageId": "m-1", "emoji": "❤"},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(reacted["result"]["status"], 200, "{reacted}");
+        let read = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg("SELECT json_extract(message_json,'$.reaction.emoji') FROM projection_thread_messages WHERE message_id='m-1';")
+            .output()
+            .expect("sqlite3 read");
+        assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "❤");
+
+        let deleted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "delete-msg-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/messages/delete",
+                        "body": {"agentId": "agent-1", "messageId": "m-1"},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(deleted["result"]["status"], 200, "{deleted}");
+        let left = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg("SELECT COUNT(*) FROM projection_thread_messages;")
+            .output()
+            .expect("sqlite3 read");
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn message_search_finds_text_and_pages() {
+        let dir = scratch("rpc-search");
+        let db = dir.join("openbot.db");
+        let status = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, \
+                 author TEXT, status TEXT, created_at TEXT, ordinal INTEGER, \
+                 message_json TEXT NOT NULL);\
+                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);\
+                 INSERT INTO projection_thread_messages VALUES ('t-1','m-1','user','completed',\
+                 '2026-01-02T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"preciso do orçamento\"}');\
+                 INSERT INTO projection_thread_messages VALUES ('t-1','m-2','assistant','completed',\
+                 '2026-01-03T00:00:00.000Z',2,'{\"id\":\"m-2\",\"text\":\"segue o orçamento\"}');\
+                 INSERT INTO projection_thread_messages VALUES ('t-1','m-3','user','completed',\
+                 '2026-01-04T00:00:00.000Z',3,'{\"id\":\"m-3\",\"text\":\"outra coisa\"}');",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "search fixture");
+
+        let ctx = ctx_for(&dir);
+        let page = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "search-1",
+                    "GET",
+                    "/v1/messages/search?q=or%C3%A7amento&limit=1",
+                    Value::Null,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(page["result"]["status"], 200);
+        let results = page["result"]["body"]["results"].as_array().cloned().unwrap_or_default();
+        assert_eq!(results.len(), 1, "limit honoured");
+        assert_eq!(results[0]["agentId"], "agent-1");
+        assert!(results[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("orçamento"));
+        assert_eq!(page["result"]["body"]["nextCursor"], "offset:1");
+
+        let empty = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("search-2", "GET", "/v1/messages/search?q=", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(empty["result"]["body"]["results"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
