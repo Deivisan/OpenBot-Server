@@ -1,0 +1,1010 @@
+//! Agent threads surface — `agent-threads-v1` (rename/delete),
+//! `agent-thread-reads-v1` (list/mark per-thread read state) and
+//! `agent-thread-pages-v1` (older pages). Wire shapes follow the codecs in
+//! `packages/contracts/src/team-protocol/agent-threads-v1.ts`,
+//! `agent-thread-reads-v1.ts` and `agent-thread-pages-v1.ts`; the public
+//! `taskId` is the Bun task id (`legacy_task_id` when present, otherwise the
+//! `projection_threads.thread_id`). Read state lives in the real
+//! `projection_thread_reads` table (latest row per thread wins, the same
+//! projection `GET /v1/agents/conversation-reads` reads).
+//!
+//! This file is declared as a submodule of `rpc` (see the `#[path]` on the
+//! `mod threads` in rpc.rs) so it can reuse the dispatch helpers
+//! (`sqlite_json_rows`, `sql_lit`, `project_message_row`, ...) without
+//! widening their visibility.
+
+use super::*;
+
+/// Reads one required identifier field from a request body (400 when absent
+/// or outside the wire identifier pattern).
+fn body_id(body: &Value, key: &str) -> Result<String, RpcError> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+        .map(str::to_string)
+        .ok_or_else(|| invalid_request(&format!("{key} is required")))
+}
+
+/// The rename title codec: trimmed, non-empty, at most 120 chars and no
+/// control / line-separator characters.
+fn thread_title(body: &Value) -> Result<String, RpcError> {
+    let raw = body
+        .get("title")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request("title is required"))?;
+    let title = raw.trim();
+    let invalid = title.is_empty()
+        || title.chars().count() > 120
+        || title
+            .chars()
+            .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}');
+    if invalid {
+        return Err(invalid_request("title is invalid"));
+    }
+    Ok(title.to_string())
+}
+
+async fn table_exists(ctx: &Ctx, name: &str) -> bool {
+    sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = {} LIMIT 1;",
+            sql_lit(name)
+        ),
+    )
+    .await
+    .map(|rows| !rows.is_empty())
+    .unwrap_or(false)
+}
+
+/// 404 when the agent is not listed at all (mirrors `requireListedAgent`).
+async fn require_agent(ctx: &Ctx, agent_id: &str) -> Result<Option<String>, RpcError> {
+    let agents = load_agents(ctx).await?;
+    match agents.iter().find(|row| row.id == agent_id) {
+        Some(agent) => Ok(agent.thread_id.clone()),
+        None => Err(RpcError::new("agent_not_found", "agent not found", 404)),
+    }
+}
+
+/// Resolves a public `taskId` to its `projection_threads.thread_id` for one
+/// agent: direct thread id first, then the `projection_agent_threads`
+/// registry (`legacy_task_id`, or thread id when the legacy id is null).
+async fn resolve_task_thread(ctx: &Ctx, agent_id: &str, task_id: &str) -> Result<String, RpcError> {
+    require_agent(ctx, agent_id).await?;
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT thread_id FROM projection_threads \
+             WHERE thread_id = {} AND agent_id = {} LIMIT 1;",
+            sql_lit(task_id),
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    if let Some(thread_id) = rows
+        .first()
+        .and_then(|row| row.get("thread_id"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(thread_id.to_string());
+    }
+    if table_exists(ctx, "projection_agent_threads").await {
+        let rows = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT thread_id FROM projection_agent_threads \
+                 WHERE agent_id = {} \
+                 AND (legacy_task_id = {} OR (legacy_task_id IS NULL AND thread_id = {})) \
+                 LIMIT 1;",
+                sql_lit(agent_id),
+                sql_lit(task_id),
+                sql_lit(task_id)
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        if let Some(thread_id) = rows
+            .first()
+            .and_then(|row| row.get("thread_id"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(thread_id.to_string());
+        }
+    }
+    Err(RpcError::new("not_found", "thread not found", 404))
+}
+
+/// The canonical public `taskId` for a thread (`legacy_task_id` when the
+/// registry knows one, otherwise the thread id itself).
+async fn canonical_task_id(ctx: &Ctx, thread_id: &str, fallback: &str) -> String {
+    if table_exists(ctx, "projection_agent_threads").await {
+        let rows = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT COALESCE(legacy_task_id, thread_id) AS task_id \
+                 FROM projection_agent_threads WHERE thread_id = {} LIMIT 1;",
+                sql_lit(thread_id)
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        if let Some(task_id) = rows
+            .first()
+            .and_then(|row| row.get("task_id"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            return task_id.to_string();
+        }
+    }
+    if fallback.is_empty() {
+        thread_id.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+/// Live (unarchived) thread ids of an agent, newest first. Threads known
+/// only to `projection_threads` (created by `rotate_thread`) count as live.
+async fn live_thread_ids(ctx: &Ctx, agent_id: &str) -> Result<Vec<String>, RpcError> {
+    let query = if table_exists(ctx, "projection_agent_threads").await {
+        format!(
+            "SELECT t.thread_id FROM projection_threads t \
+             LEFT JOIN projection_agent_threads at ON at.thread_id = t.thread_id \
+             WHERE t.agent_id = {} AND (at.thread_id IS NULL OR at.archived_at IS NULL) \
+             ORDER BY t.updated_at DESC, t.thread_id ASC LIMIT 1000;",
+            sql_lit(agent_id)
+        )
+    } else {
+        format!(
+            "SELECT thread_id FROM projection_threads WHERE agent_id = {} \
+             ORDER BY updated_at DESC, thread_id ASC LIMIT 1000;",
+            sql_lit(agent_id)
+        )
+    };
+    let rows = sqlite_json_rows(ctx, &query).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.get("thread_id").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// `POST /v1/agent-threads/rename` `{agentId, taskId, title}` -> `{}`.
+pub(super) async fn rename_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = body_id(body, "agentId")?;
+    let task_id = body_id(body, "taskId")?;
+    let title = thread_title(body)?;
+    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id).await?;
+    let now = now_rfc3339_millis();
+    // The Bun host keeps the canonical title in `projection_agent_threads`;
+    // mirror the rename there when the registry row exists.
+    let registry = if table_exists(ctx, "projection_agent_threads").await {
+        format!(
+            "UPDATE projection_agent_threads \
+             SET title = {title}, title_source = 'user', updated_at = {now} \
+             WHERE thread_id = {thread};\n",
+            title = sql_lit(&title),
+            now = sql_lit(&now),
+            thread = sql_lit(&thread_id),
+        )
+    } else {
+        String::new()
+    };
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         UPDATE projection_threads SET title = {title}, updated_at = {now} \
+         WHERE thread_id = {thread} AND agent_id = {agent};\n\
+         {registry}\
+         COMMIT;\n",
+        title = sql_lit(&title),
+        now = sql_lit(&now),
+        thread = sql_lit(&thread_id),
+        agent = sql_lit(&agent_id),
+        registry = registry,
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: thread rename failed");
+        return Err(RpcError::host_error("cannot rename the thread"));
+    }
+    Ok(json!({}))
+}
+
+/// Points `projection_agents.thread_id` (and the JSON copy) at another
+/// thread of the same agent.
+async fn repoint_agent_thread(ctx: &Ctx, agent_id: &str, thread_id: &str) -> Result<(), RpcError> {
+    let now = now_rfc3339_millis();
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         UPDATE projection_agents SET thread_id = {thread}, updated_at = {now}, \
+           agent_json = json_set(agent_json, '$.threadId', {thread}, '$.updatedAt', {now}) \
+         WHERE agent_id = {agent};\n\
+         COMMIT;\n",
+        thread = sql_lit(thread_id),
+        now = sql_lit(&now),
+        agent = sql_lit(agent_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: thread repoint failed");
+        return Err(RpcError::host_error("cannot switch the agent thread"));
+    }
+    Ok(())
+}
+
+/// `POST /v1/agent-threads/delete` `{agentId, taskId}` -> `{}`. Deletes the
+/// thread row, its messages, pins and read state. Deleting the agent's
+/// current thread never leaves the agent thread-less: the last live thread
+/// is rotated first, otherwise the agent is repointed at the newest
+/// remaining live thread.
+pub(super) async fn delete_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = body_id(body, "agentId")?;
+    let task_id = body_id(body, "taskId")?;
+    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id).await?;
+    let current = require_agent(ctx, &agent_id).await?;
+    if current.as_deref() == Some(thread_id.as_str()) {
+        let live = live_thread_ids(ctx, &agent_id).await?;
+        if live.len() <= 1 {
+            rotate_thread(ctx, &agent_id).await?;
+        } else if let Some(other) = live.iter().find(|id| **id != thread_id) {
+            repoint_agent_thread(ctx, &agent_id, other).await?;
+        }
+    }
+    // Attachment rows first, best-effort (an older DB may not have the
+    // table and that must not block deleting the thread itself).
+    if table_exists(ctx, "projection_attachments").await {
+        let _ = sqlite_exec(
+            ctx,
+            &format!(
+                "DELETE FROM projection_attachments \
+                 WHERE owner_kind = 'thread-message' AND owner_id IN \
+                   (SELECT message_id FROM projection_thread_messages WHERE thread_id = {});",
+                sql_lit(&thread_id)
+            ),
+        )
+        .await;
+    }
+    let registry = if table_exists(ctx, "projection_agent_threads").await {
+        format!(
+            "DELETE FROM projection_agent_threads WHERE thread_id = {};\n",
+            sql_lit(&thread_id)
+        )
+    } else {
+        String::new()
+    };
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         DELETE FROM projection_pinned_thread_messages WHERE thread_id = {thread};\n\
+         DELETE FROM projection_thread_reads WHERE thread_id = {thread};\n\
+         DELETE FROM projection_thread_messages WHERE thread_id = {thread};\n\
+         {registry}\
+         DELETE FROM projection_threads WHERE thread_id = {thread} AND agent_id = {agent};\n\
+         COMMIT;\n",
+        thread = sql_lit(&thread_id),
+        agent = sql_lit(&agent_id),
+        registry = registry,
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: thread delete failed");
+        return Err(RpcError::host_error("cannot delete the thread"));
+    }
+    Ok(json!({}))
+}
+
+/// Latest stored `through_message_id` of a thread (newest reads row wins).
+async fn stored_through(ctx: &Ctx, thread_id: &str) -> Option<String> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT through_message_id FROM projection_thread_reads \
+             WHERE thread_id = {} ORDER BY updated_at DESC LIMIT 1;",
+            sql_lit(thread_id)
+        ),
+    )
+    .await
+    .ok()?;
+    rows.first()
+        .and_then(|row| row.get("through_message_id"))
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+        .map(str::to_string)
+}
+
+async fn latest_message_id(ctx: &Ctx, thread_id: &str) -> Option<String> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT message_id FROM projection_thread_messages WHERE thread_id = {} \
+             ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT 1;",
+            sql_lit(thread_id)
+        ),
+    )
+    .await
+    .ok()?;
+    rows.first()
+        .and_then(|row| row.get("message_id"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Comparable order key of one raw message row (the `row_key_tuple` values
+/// as a Rust tuple, for the monotonic mark-read guard).
+fn order_key_of(row: &Value) -> (String, i64, String, i64, String, i64, String) {
+    let created = row
+        .get("created_at")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let group_start = row
+        .get("group_start")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&created)
+        .to_string();
+    let ordinal = row.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
+    let group_first = row
+        .get("group_first")
+        .and_then(Value::as_i64)
+        .unwrap_or(ordinal);
+    let group_id = row
+        .get("group_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let turn_rank = row.get("turn_rank").and_then(Value::as_i64).unwrap_or(0);
+    let message_id = row
+        .get("message_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    (group_start, group_first, group_id, turn_rank, created, ordinal, message_id)
+}
+
+/// Read state of one thread: `{taskId, unreadCount, firstUnreadMessageId,
+/// throughMessageId}`. Unread means visible non-user messages after the
+/// stored cursor (thought rows and commentary excluded, mirroring the Bun
+/// unread filter); a cursor pointing at a gone message resets to the
+/// latest message, and no cursor means everything is unread.
+async fn thread_read_state(ctx: &Ctx, task_id: &str, thread_id: &str) -> Value {
+    let through = match stored_through(ctx, thread_id).await {
+        Some(id) => match fetch_message_row(ctx, thread_id, &id).await {
+            Ok(Some(_)) => Some(id),
+            _ => latest_message_id(ctx, thread_id).await,
+        },
+        None => None,
+    };
+    let tid = sql_lit(thread_id);
+    let mut condition = format!(
+        "thread_id = {tid} AND author IN ('assistant', 'agent') \
+         AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' \
+         AND COALESCE(json_extract(message_json, '$.text'), '') <> '' \
+         AND COALESCE(item_type, '') != 'commentary'"
+    );
+    if let Some(through_id) = through.as_deref() {
+        if let Ok(Some(row)) = fetch_message_row(ctx, thread_id, through_id).await {
+            condition.push_str(&format!(" AND ({PAGE_ORDER_KEY}) > ({})", row_key_tuple(&row)));
+        }
+    }
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT \
+               (SELECT COUNT(*) FROM projection_thread_messages WHERE {condition}) AS unread_count, \
+               (SELECT message_id FROM projection_thread_messages WHERE {condition} \
+                ORDER BY {PAGE_ORDER_KEY} ASC LIMIT 1) AS first_unread;"
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    let (unread_count, first_unread) = match rows.first() {
+        Some(row) => (
+            row.get("unread_count").and_then(Value::as_i64).unwrap_or(0),
+            row.get("first_unread")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        ),
+        None => (0, None),
+    };
+    json!({
+        "taskId": task_id,
+        "unreadCount": unread_count,
+        "firstUnreadMessageId": first_unread,
+        "throughMessageId": through,
+    })
+}
+
+/// `POST /v1/agent-threads/reads` `{agentId}` -> `{reads: [...]}`.
+pub(super) async fn list_thread_reads(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = body_id(body, "agentId")?;
+    require_agent(ctx, &agent_id).await?;
+    let mut reads = Vec::new();
+    for thread_id in live_thread_ids(ctx, &agent_id).await?.into_iter().take(1000) {
+        let task_id = canonical_task_id(ctx, &thread_id, &thread_id).await;
+        reads.push(thread_read_state(ctx, &task_id, &thread_id).await);
+    }
+    Ok(json!({"reads": reads}))
+}
+
+/// Member id for the reads row: the thread's existing reads member, else
+/// the latest user message's `senderMember.id`, else `local` (the same
+/// single-user resolution as `mark_conversation_read`).
+async fn member_for_thread(ctx: &Ctx, thread_id: &str) -> String {
+    let tid = sql_lit(thread_id);
+    let query = format!(
+        "SELECT COALESCE( \
+           (SELECT member_id FROM projection_thread_reads WHERE thread_id = {tid} LIMIT 1), \
+           (SELECT json_extract(message_json, '$.senderMember.id') \
+            FROM projection_thread_messages \
+            WHERE thread_id = {tid} AND json_extract(message_json, '$.senderMember.id') IS NOT NULL \
+            ORDER BY ordinal DESC LIMIT 1), \
+           'local') AS member;"
+    );
+    sqlite_json_rows(ctx, &query)
+        .await
+        .unwrap_or_default()
+        .first()
+        .and_then(|row| row.get("member"))
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+        .map(str::to_string)
+        .unwrap_or_else(|| "local".to_string())
+}
+
+/// `POST /v1/agent-threads/read` `{agentId, taskId, throughMessageId}` ->
+/// the resulting read state. The cursor never moves backwards, and an
+/// unknown boundary message leaves the state unchanged (Bun
+/// `markReadForThread` semantics).
+pub(super) async fn mark_thread_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = body_id(body, "agentId")?;
+    let task_id = body_id(body, "taskId")?;
+    let through_id = body_id(body, "throughMessageId")?;
+    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id).await?;
+    let canonical = canonical_task_id(ctx, &thread_id, &task_id).await;
+    let Some(requested_row) = fetch_message_row(ctx, &thread_id, &through_id).await? else {
+        return Ok(thread_read_state(ctx, &canonical, &thread_id).await);
+    };
+    let previous = stored_through(ctx, &thread_id).await;
+    let mut effective = through_id;
+    if let Some(stored) = previous.as_deref() {
+        if let Ok(Some(stored_row)) = fetch_message_row(ctx, &thread_id, stored).await {
+            if order_key_of(&stored_row) > order_key_of(&requested_row) {
+                effective = stored.to_string();
+            }
+        }
+    }
+    let member = member_for_thread(ctx, &thread_id).await;
+    let tid = sql_lit(&thread_id);
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_thread_reads (thread_id, member_id, through_message_id, updated_at) \
+         SELECT {tid}, {member}, {through}, {now} \
+         WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid}) \
+         ON CONFLICT(thread_id, member_id) DO UPDATE SET \
+           through_message_id = excluded.through_message_id, updated_at = excluded.updated_at;\n\
+         COMMIT;\n",
+        tid = tid,
+        member = sql_lit(&member),
+        through = sql_lit(&effective),
+        now = sql_lit(&now_rfc3339_millis()),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: thread read write failed");
+        return Err(RpcError::host_error("cannot mark the thread read"));
+    }
+    if previous.as_deref() != Some(effective.as_str()) {
+        notify_agent(ctx, "agent-thread-reads-changed", &agent_id).await;
+    }
+    Ok(thread_read_state(ctx, &canonical, &thread_id).await)
+}
+
+/// Page limit codec: an integer in `0..=100` (absent means the Bun route
+/// default of 50).
+fn thread_page_limit(body: &Value) -> Result<usize, RpcError> {
+    match body.get("limit") {
+        None => Ok(50),
+        Some(Value::Number(number)) if number.is_u64() => {
+            let limit = number.as_u64().unwrap_or(0);
+            if limit > 100 {
+                return Err(invalid_request("limit is invalid"));
+            }
+            Ok(limit as usize)
+        }
+        Some(Value::Number(number)) if number.is_i64() => {
+            let limit = number.as_i64().unwrap_or(-1);
+            if !(0..=100).contains(&limit) {
+                return Err(invalid_request("limit is invalid"));
+            }
+            Ok(limit as usize)
+        }
+        _ => Err(invalid_request("limit is invalid")),
+    }
+}
+
+/// `POST /v1/agent-threads/read-older`
+/// `{agentId, taskId, beforeMessageId, limit}` ->
+/// `{conversation, hasOlder}`, mirroring the Bun `readTaskPage` shape
+/// (empty page with revision 0 for limit 0 / unknown cursor).
+pub(super) async fn read_older(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = body_id(body, "agentId")?;
+    let task_id = body_id(body, "taskId")?;
+    let before_id = body_id(body, "beforeMessageId")?;
+    let limit = thread_page_limit(body)?;
+    let thread_id = resolve_task_thread(ctx, &agent_id, &task_id).await?;
+    let empty_page = |has_older: bool| {
+        json!({
+            "conversation": {
+                "botId": agent_id,
+                "threadId": thread_id,
+                "activeTurnId": Value::Null,
+                "revision": 0,
+                "messages": [],
+            },
+            "hasOlder": has_older,
+        })
+    };
+    let tid = sql_lit(&thread_id);
+    if limit == 0 {
+        let has_older = match fetch_message_row(ctx, &thread_id, &before_id).await? {
+            Some(row) => {
+                let key = row_key_tuple(&row);
+                sqlite_json_rows(
+                    ctx,
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM projection_thread_messages \
+                         WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                         AND ({PAGE_ORDER_KEY}) < ({key});"
+                    ),
+                )
+                .await
+                .unwrap_or_default()
+                .first()
+                .and_then(|row| row.get("n"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                    > 0
+            }
+            None => false,
+        };
+        return Ok(empty_page(has_older));
+    }
+    let Some(cursor_row) = fetch_message_row(ctx, &thread_id, &before_id).await? else {
+        return Ok(empty_page(false));
+    };
+    let key = row_key_tuple(&cursor_row);
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+             WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+             AND ({PAGE_ORDER_KEY}) < ({key}) \
+             ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT {};",
+            limit + 1
+        ),
+    )
+    .await?;
+    let chrono_rows: Vec<Value> = rows.into_iter().take(limit).rev().collect();
+    let mut projected: Vec<(Value, Value)> = Vec::new();
+    for row in &chrono_rows {
+        if let Some((message, _)) = project_message_row(row) {
+            projected.push((row.clone(), message));
+        }
+    }
+    // Same frame-size guard as `load_conversation_page`: drop the oldest
+    // messages while the page text exceeds ~1.2 M chars.
+    let mut total_chars: usize = projected
+        .iter()
+        .map(|(_, m)| {
+            m.get("text")
+                .and_then(Value::as_str)
+                .map(|t| t.chars().count())
+                .unwrap_or(0)
+        })
+        .sum();
+    while projected.len() > 1 && total_chars > 1_200_000 {
+        let (_, dropped) = projected.remove(0);
+        total_chars = total_chars.saturating_sub(
+            dropped
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|t| t.chars().count())
+                .unwrap_or(0),
+        );
+    }
+    let mut has_older = false;
+    if let Some(anchor_raw) = projected.first().map(|(raw, _)| raw).or_else(|| chrono_rows.first()) {
+        let anchor_key = row_key_tuple(anchor_raw);
+        if let Ok(rows) = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT 1 AS one FROM projection_thread_messages \
+                 WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                 AND ({PAGE_ORDER_KEY}) < ({anchor_key}) LIMIT 1;"
+            ),
+        )
+        .await
+        {
+            has_older = !rows.is_empty();
+        }
+    }
+    let meta = load_thread_meta(ctx, &agent_id, &thread_id).await;
+    let messages: Vec<Value> = projected.into_iter().map(|(_, m)| m).collect();
+    Ok(json!({
+        "conversation": {
+            "botId": agent_id,
+            "threadId": thread_id,
+            "activeTurnId": meta.active_turn_id,
+            "revision": meta.revision,
+            "messages": messages,
+        },
+        "hasOlder": has_older,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::Acp;
+
+    fn scratch(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn ctx_for(dir: &Path) -> Ctx {
+        Ctx {
+            acp: Arc::new(Acp::new("/nonexistent-acp-agent".to_string())),
+            workdir: dir.to_path_buf(),
+            user_data: dir.to_path_buf(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(crate::files::Store::new(dir)),
+        }
+    }
+
+    /// One RPC round-trip with a fresh requestId (the idempotency cache is
+    /// process-wide, so reused ids would replay cached frames).
+    async fn rpc_frame(ctx: &Ctx, method: &str, path: &str, body: Value) -> Value {
+        let request = json!({
+            "version": 2,
+            "type": "request",
+            "requestId": format!("threads-{}", new_uuid()),
+            "operation": "http.request",
+            "payload": {
+                "method": method,
+                "path": path,
+                "body": body,
+                "capabilities": ["capability-baseline-v1"],
+            },
+        });
+        let frames = handle_text(ctx, "rpc", &request.to_string()).await;
+        let rpc: Vec<&(String, String)> = frames.iter().filter(|(k, _)| k == "rpc").collect();
+        assert_eq!(rpc.len(), 1, "exactly one rpc frame, got {frames:?}");
+        serde_json::from_str(&rpc[0].1).expect("rpc frame is JSON")
+    }
+
+    fn db_query(dir: &Path, sql: &str) -> String {
+        let output = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(sql)
+            .output()
+            .expect("sqlite3 query");
+        assert!(output.status.success(), "sqlite3 query failed: {sql}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Two threads for agent-1 (`t-1` current, `t-2` older), messages,
+    /// pins and a read cursor at `m-1` on `t-1`.
+    fn thread_fixture_db(dir: &Path) {
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+                 title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+                 turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, item_type TEXT, \
+                 created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
+                 last_event_sequence INTEGER NOT NULL, group_start TEXT, group_first INTEGER, \
+                 group_id TEXT, turn_rank INTEGER, PRIMARY KEY(thread_id, message_id));\
+                 CREATE TABLE projection_pinned_thread_messages (thread_id TEXT NOT NULL, \
+                 message_id TEXT NOT NULL, pinned_at TEXT NOT NULL, pinned_by_kind TEXT NOT NULL, \
+                 pinned_by_id TEXT, pinned_by_name TEXT, PRIMARY KEY(thread_id, message_id));\
+                 CREATE TABLE projection_thread_reads (thread_id TEXT NOT NULL, member_id TEXT NOT NULL, \
+                 through_message_id TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(thread_id, member_id));\
+                 CREATE TABLE projection_agent_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+                 legacy_task_id TEXT UNIQUE, origin TEXT NOT NULL, title TEXT NOT NULL, \
+                 title_source TEXT NOT NULL, outcome TEXT, error TEXT, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, archived_at TEXT, last_event_sequence INTEGER NOT NULL, \
+                 branch_source_thread_id TEXT, branch_source_message_id TEXT, \
+                 branch_through_message_id TEXT, routine_id TEXT);\
+                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+                 '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);\
+                 INSERT INTO projection_threads VALUES ('t-1','agent-1','Conversa',NULL,\
+                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',3);\
+                 INSERT INTO projection_threads VALUES ('t-2','agent-1','Antiga',NULL,\
+                 '2025-12-01T00:00:00.000Z','2025-12-02T00:00:00.000Z',2);\
+                 INSERT INTO projection_thread_messages VALUES \
+                 ('t-1','m-1',NULL,'user','completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+                 '{\"id\":\"m-1\",\"text\":\"oi\"}',1,NULL,NULL,NULL,NULL),\
+                 ('t-1','m-2',NULL,'assistant','completed','final_answer','2026-01-01T00:01:00.000Z',2,\
+                 '{\"id\":\"m-2\",\"text\":\"ola\"}',2,NULL,NULL,NULL,NULL),\
+                 ('t-1','m-3',NULL,'assistant','completed','final_answer','2026-01-01T00:02:00.000Z',3,\
+                 '{\"id\":\"m-3\",\"text\":\"tudo bem\"}',3,NULL,NULL,NULL,NULL),\
+                 ('t-2','x-1',NULL,'user','completed',NULL,'2025-12-01T00:00:00.000Z',1,\
+                 '{\"id\":\"x-1\",\"text\":\"antes\"}',1,NULL,NULL,NULL,NULL),\
+                 ('t-2','x-2',NULL,'assistant','completed','final_answer','2025-12-01T00:01:00.000Z',2,\
+                 '{\"id\":\"x-2\",\"text\":\"resposta\"}',2,NULL,NULL,NULL,NULL);\
+                 INSERT INTO projection_pinned_thread_messages VALUES \
+                 ('t-1','m-2','2026-01-02T00:00:00.000Z','person',NULL,NULL),\
+                 ('t-2','x-2','2025-12-03T00:00:00.000Z','person',NULL,NULL);\
+                 INSERT INTO projection_thread_reads VALUES \
+                 ('t-1','local','m-1','2026-01-02T00:00:00.000Z');",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "thread fixture");
+    }
+
+    #[tokio::test]
+    async fn rename_thread_updates_the_title() {
+        let dir = scratch("threads-rename");
+        thread_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/rename",
+            json!({"agentId": "agent-1", "taskId": "t-1", "title": "  Novo nome  "}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        assert_eq!(
+            db_query(&dir, "SELECT title FROM projection_threads WHERE thread_id = 't-1';"),
+            "Novo nome"
+        );
+
+        let blank = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/rename",
+            json!({"agentId": "agent-1", "taskId": "t-1", "title": "   "}),
+        )
+        .await;
+        assert_eq!(blank["error"]["status"], 400, "{blank}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unknown_thread_ids_are_refused_with_404() {
+        let dir = scratch("threads-404");
+        thread_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        for (path, body) in [
+            (
+                "/v1/agent-threads/rename",
+                json!({"agentId": "agent-1", "taskId": "nope", "title": "x"}),
+            ),
+            (
+                "/v1/agent-threads/delete",
+                json!({"agentId": "agent-1", "taskId": "nope"}),
+            ),
+            (
+                "/v1/agent-threads/read",
+                json!({"agentId": "agent-1", "taskId": "nope", "throughMessageId": "m-1"}),
+            ),
+            (
+                "/v1/agent-threads/read-older",
+                json!({"agentId": "agent-1", "taskId": "nope", "beforeMessageId": "m-1", "limit": 10}),
+            ),
+            ("/v1/agent-threads/reads", json!({"agentId": "nope"})),
+        ] {
+            let frame = rpc_frame(&ctx, "POST", path, body).await;
+            assert_eq!(frame["error"]["status"], 404, "{path}: {frame}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_thread_removes_messages_and_pins_and_rotates_the_last_thread() {
+        let dir = scratch("threads-delete");
+        thread_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        // Deleting a non-current thread leaves the current one untouched.
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/delete",
+            json!({"agentId": "agent-1", "taskId": "t-2"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        assert_eq!(
+            db_query(&dir, "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-2';"),
+            "0"
+        );
+        assert_eq!(
+            db_query(&dir, "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-2';"),
+            "0"
+        );
+        assert_eq!(
+            db_query(
+                &dir,
+                "SELECT COUNT(*) FROM projection_pinned_thread_messages WHERE thread_id = 't-2';"
+            ),
+            "0"
+        );
+        assert_eq!(
+            db_query(&dir, "SELECT thread_id FROM projection_agents WHERE agent_id = 'agent-1';"),
+            "t-1"
+        );
+
+        // Deleting the last live (and current) thread rotates first: the
+        // agent ends up pointing at a fresh thread instead of a dangling id.
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/delete",
+            json!({"agentId": "agent-1", "taskId": "t-1"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        assert_eq!(
+            db_query(&dir, "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-1';"),
+            "0"
+        );
+        assert_eq!(
+            db_query(&dir, "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-1';"),
+            "0"
+        );
+        assert_eq!(
+            db_query(
+                &dir,
+                "SELECT COUNT(*) FROM projection_pinned_thread_messages WHERE thread_id = 't-1';"
+            ),
+            "0"
+        );
+        let fresh = db_query(
+            &dir,
+            "SELECT thread_id FROM projection_agents WHERE agent_id = 'agent-1';",
+        );
+        assert!(!fresh.is_empty() && fresh != "t-1", "agent rotated to {fresh}");
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!("SELECT COUNT(*) FROM projection_threads WHERE thread_id = '{fresh}';")
+            ),
+            "1"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_reads_list_and_mark() {
+        let dir = scratch("threads-reads");
+        thread_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        let listed = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/reads",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
+        assert_eq!(listed["result"]["status"], 200, "{listed}");
+        let reads = listed["result"]["body"]["reads"].as_array().cloned().unwrap_or_default();
+        let t1 = reads
+            .iter()
+            .find(|read| read["taskId"] == "t-1")
+            .expect("t-1 read state");
+        assert_eq!(t1["unreadCount"], 2, "{t1}");
+        assert_eq!(t1["firstUnreadMessageId"], "m-2");
+        assert_eq!(t1["throughMessageId"], "m-1");
+
+        let marked = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/read",
+            json!({"agentId": "agent-1", "taskId": "t-1", "throughMessageId": "m-3"}),
+        )
+        .await;
+        assert_eq!(marked["result"]["status"], 200, "{marked}");
+        assert_eq!(marked["result"]["body"]["taskId"], "t-1");
+        assert_eq!(marked["result"]["body"]["unreadCount"], 0);
+        assert_eq!(marked["result"]["body"]["firstUnreadMessageId"], Value::Null);
+        assert_eq!(marked["result"]["body"]["throughMessageId"], "m-3");
+
+        // The cursor never moves backwards.
+        let backwards = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/read",
+            json!({"agentId": "agent-1", "taskId": "t-1", "throughMessageId": "m-1"}),
+        )
+        .await;
+        assert_eq!(backwards["result"]["body"]["throughMessageId"], "m-3");
+
+        // An unknown boundary message leaves the state unchanged.
+        let unknown = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/read",
+            json!({"agentId": "agent-1", "taskId": "t-1", "throughMessageId": "nope"}),
+        )
+        .await;
+        assert_eq!(unknown["result"]["status"], 200, "{unknown}");
+        assert_eq!(unknown["result"]["body"]["throughMessageId"], "m-3");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_older_pages_thread_messages() {
+        let dir = scratch("threads-pages");
+        thread_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        let page = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/read-older",
+            json!({"agentId": "agent-1", "taskId": "t-1", "beforeMessageId": "m-3", "limit": 1}),
+        )
+        .await;
+        assert_eq!(page["result"]["status"], 200, "{page}");
+        let body = &page["result"]["body"];
+        assert_eq!(body["conversation"]["botId"], "agent-1");
+        assert_eq!(body["conversation"]["threadId"], "t-1");
+        assert_eq!(body["conversation"]["revision"], 3);
+        let messages = body["conversation"]["messages"].as_array().cloned().unwrap_or_default();
+        assert_eq!(messages.len(), 1, "{body}");
+        assert_eq!(messages[0]["id"], "m-2");
+        assert_eq!(body["hasOlder"], true);
+
+        let zero = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/read-older",
+            json!({"agentId": "agent-1", "taskId": "t-1", "beforeMessageId": "m-2", "limit": 0}),
+        )
+        .await;
+        assert_eq!(zero["result"]["body"]["conversation"]["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(zero["result"]["body"]["hasOlder"], true);
+
+        let missing = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/read-older",
+            json!({"agentId": "agent-1", "taskId": "t-1", "beforeMessageId": "nope", "limit": 10}),
+        )
+        .await;
+        assert_eq!(missing["result"]["body"]["conversation"]["revision"], 0);
+        assert_eq!(missing["result"]["body"]["hasOlder"], false);
+
+        let bad_limit = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/read-older",
+            json!({"agentId": "agent-1", "taskId": "t-1", "beforeMessageId": "m-3", "limit": 101}),
+        )
+        .await;
+        assert_eq!(bad_limit["error"]["status"], 400, "{bad_limit}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

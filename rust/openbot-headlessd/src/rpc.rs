@@ -82,6 +82,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+#[path = "threads.rs"]
+mod threads;
+
 #[derive(Clone)]
 pub struct Ctx {
     pub acp: Arc<crate::acp::Acp>,
@@ -715,6 +718,9 @@ async fn dispatch_http(
                         "agent-memories-v1",
                         "agent-routines-v1",
                         "message-pins-v1",
+                        "agent-threads-v1",
+                        "agent-thread-reads-v1",
+                        "agent-thread-pages-v1",
                     ],
                     "absent": [],
                 }),
@@ -1191,6 +1197,23 @@ async fn dispatch_http(
                 .unwrap_or(50);
             let runs = list_routine_runs(ctx, agent_id, routine_id, limit).await;
             Ok((http_result(200, Value::Array(runs)), Vec::new()))
+        }
+        // Agent threads (agent-threads-v1 / agent-thread-reads-v1 /
+        // agent-thread-pages-v1): rename/delete, read state, older pages.
+        ("POST", ["v1", "agent-threads", "rename"]) => {
+            Ok((http_result(200, threads::rename_thread(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-threads", "delete"]) => {
+            Ok((http_result(200, threads::delete_thread(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-threads", "reads"]) => {
+            Ok((http_result(200, threads::list_thread_reads(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-threads", "read"]) => {
+            Ok((http_result(200, threads::mark_thread_read(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-threads", "read-older"]) => {
+            Ok((http_result(200, threads::read_older(ctx, &body).await?), Vec::new()))
         }
         _ => Err(RpcError::unsupported("route not supported by the Rust host yet")),
     }
@@ -1714,6 +1737,10 @@ async fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcError
     if !output.status.success() {
         eprintln!("rpc: sqlite3 query failed");
         return Err(RpcError::host_error("database unavailable"));
+    }
+    // `sqlite3 -json` prints nothing at all for an empty result set.
+    if output.stdout.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(Vec::new());
     }
     let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
         eprintln!("rpc: sqlite3 output is not JSON");
