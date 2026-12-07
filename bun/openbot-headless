@@ -429,6 +429,12 @@ status_pairs() {
   done
   bun_rss=$((legacy_kb / 1024))
   total_rss=$(( ${rss:-0} + bun_rss ))
+  if [ -z "$model" ] && [ -r "$USER_DATA/openbot.db" ]; then
+    model=$(python3 -c 'import sqlite3,sys; db=sqlite3.connect(f"file:{sys.argv[1]}?mode=ro",uri=True); r=db.execute("SELECT model FROM projection_agents ORDER BY sort_order LIMIT 1").fetchone(); print(r[0] if r and r[0] else "")' "$USER_DATA/openbot.db" 2>/dev/null)
+  fi
+  if [ -z "$turn_limit" ]; then
+    turn_limit=$(awk '/MemTotal/{kb=$2; gib=1024*1024; print (kb<=5*gib)?2:((kb<=10*gib)?8:16); exit}' /proc/meminfo 2>/dev/null)
+  fi
   [ -n "$host_impl" ] || host_impl=$([ -n "${HOST_BIN:-}" ] && echo rust || echo bun)
   printf 'running=%s\n' "$([ -n "${pid:-}" ] && echo 1 || echo 0)"
   printf 'pid=%s\n' "${pid:-}"
