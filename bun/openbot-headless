@@ -29,6 +29,7 @@ RUNDIR=${OPENBOT_HEADLESS_RUNTIME:-/run/openbot-headless}
 SOCKET=$RUNDIR/control.sock
 PIDFILE=$RUNDIR/openbot.pid
 CPU_CACHE=$RUNDIR/cpu.cache
+STATUS_CACHE=$RUNDIR/status.cache
 PERSIST=${OPENBOT_PERSIST_DIR:-/mnt/data-android/adb/openbot}
 MANUAL_STOP=$PERSIST/manual-stop
 LEGACY_MANUAL_STOP=/run/openbot-up.manual-stop
@@ -37,7 +38,10 @@ SERVICE_HOME=/var/lib/$SERVICE_USER
 USER_DATA=${OPENBOT_HEADLESS_USER_DATA:-$SERVICE_HOME/.config/OpenBot}
 LOG=${OPENBOT_HEADLESS_LOG:-$SERVICE_HOME/openbot-headless.log}
 WORKDIR=${OPENBOT_HEADLESS_WORKDIR:-/opt/openbot}
-MODEL=${OPENBOT_HEADLESS_MODEL:-opencode/deepseek-v4.1-flash-free}
+# Empty by default: the host pins a model only when asked. A non-empty default made
+# main.ts call updateAgent() on the first real agent at every boot, silently rewriting
+# the model of the user's agent #1 on each restart/watchdog cycle.
+MODEL=${OPENBOT_HEADLESS_MODEL:-}
 # Host implementation: empty = the Bun host in $WORKDIR; set it to any executable
 # that speaks the same CLI + control socket (e.g. the Rust openbot-headlessd).
 HOST_BIN=${OPENBOT_HEADLESS_HOST_BIN:-}
@@ -171,7 +175,15 @@ uptime_seconds() {
 
 socket_status() { # key=value da control socket
   [ -S "$SOCKET" ] || return 1
-  curl -sS --max-time 4 --unix-socket "$SOCKET" http://openbot/v1/status 2>/dev/null
+  local out
+  # Two short attempts beat one 4 s attempt: a busy event loop (turn, SQLite, burst of
+  # events) usually answers on the second try, and a real hang still costs the same ~4 s.
+  out=$(curl -sS --max-time 2 --unix-socket "$SOCKET" http://openbot/v1/status 2>/dev/null) &&
+    [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+  sleep 0.3
+  out=$(curl -sS --max-time 2 --unix-socket "$SOCKET" http://openbot/v1/status 2>/dev/null) &&
+    [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+  return 1
 }
 
 ensure_dirs() {
@@ -248,40 +260,35 @@ cmd_start() {
 
   local launch
   # The host does not inherit our environment: everything it needs is passed
-  # explicitly. ACP_BIN is conditional so an unset value keeps the host default
-  # ("opencode" from PATH); WORKDIR is always passed because `cd` alone is not
-  # enough — the daemon uses OPENBOT_HEADLESS_WORKDIR as the agent's cwd.
-  local acp_env=""
-  if [ -n "${OPENBOT_HEADLESS_ACP_BIN:-}" ]; then
-    acp_env="OPENBOT_HEADLESS_ACP_BIN=$OPENBOT_HEADLESS_ACP_BIN"
-  fi
+  # explicitly, as an array so a value with spaces can never be split into extra
+  # variables. Only what is set is forwarded — MODEL unset keeps the roster untouched;
+  # ACP_BIN unset keeps the host default ("opencode" from PATH); WORKDIR is always
+  # passed because `cd` alone is not enough (the daemon uses it as the agent's cwd).
+  local host_home="/var/lib/$SERVICE_USER"
+  [ "$UNPRIV" = 1 ] && host_home="$HOME"
+  local -a host_env=(
+    "HOME=$host_home"
+    "XDG_RUNTIME_DIR=$RUNDIR"
+    "OPENBOT_HEADLESS_USER_DATA=$USER_DATA"
+    "OPENBOT_HEADLESS_CONTROL_DIR=$RUNDIR"
+    "OPENBOT_HEADLESS_WORKDIR=$WORKDIR"
+    "OPENBOT_HEADLESS_LOG=$LOG"
+  )
+  [ -n "$MODEL" ] && host_env+=("OPENBOT_HEADLESS_MODEL=$MODEL")
+  [ -n "${OPENBOT_HEADLESS_ACP_BIN:-}" ] && host_env+=("OPENBOT_HEADLESS_ACP_BIN=$OPENBOT_HEADLESS_ACP_BIN")
+  # The fork picks the newest opencode build unless this is set; forward it so a pinned
+  # agent version survives a restart instead of silently upgrading (or breaking).
+  [ -n "${OPENBOT_OPENCODE_PATH:-}" ] && host_env+=("OPENBOT_OPENCODE_PATH=$OPENBOT_OPENCODE_PATH")
+  [ -n "${OPENBOT_HEADLESS_PUBLISH:-}" ] && host_env+=("OPENBOT_HEADLESS_PUBLISH=$OPENBOT_HEADLESS_PUBLISH")
   if [ -n "$HOST_BIN" ]; then
     launch="cd '$WORKDIR' && '$HOST_BIN'; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
   else
     launch="cd '$WORKDIR' && '$bun' run packages/server-headless/src/main.ts; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
   fi
   if [ "$UNPRIV" = 1 ]; then
-    setsid env \
-      HOME="$HOME" \
-      XDG_RUNTIME_DIR="$RUNDIR" \
-      OPENBOT_HEADLESS_USER_DATA="$USER_DATA" \
-      OPENBOT_HEADLESS_CONTROL_DIR="$RUNDIR" \
-      OPENBOT_HEADLESS_WORKDIR="$WORKDIR" \
-      OPENBOT_HEADLESS_LOG="$LOG" \
-      OPENBOT_HEADLESS_MODEL="$MODEL" \
-      $acp_env \
-      /bin/sh -c "$launch" >>"$LOG" 2>&1 &
+    setsid env "${host_env[@]}" /bin/sh -c "$launch" >>"$LOG" 2>&1 &
   else
-    setsid runuser -u "$SERVICE_USER" -- env \
-      HOME="/var/lib/$SERVICE_USER" \
-      XDG_RUNTIME_DIR="$RUNDIR" \
-      OPENBOT_HEADLESS_USER_DATA="$USER_DATA" \
-      OPENBOT_HEADLESS_CONTROL_DIR="$RUNDIR" \
-      OPENBOT_HEADLESS_WORKDIR="$WORKDIR" \
-      OPENBOT_HEADLESS_LOG="$LOG" \
-      OPENBOT_HEADLESS_MODEL="$MODEL" \
-      $acp_env \
-      /bin/sh -c "$launch" >>"$LOG" 2>&1 &
+    setsid runuser -u "$SERVICE_USER" -- env "${host_env[@]}" /bin/sh -c "$launch" >>"$LOG" 2>&1 &
   fi
   local leader=$!
   printf '%s\n' "$leader" >"$RUNDIR/launcher.pid" 2>/dev/null || true
@@ -354,7 +361,7 @@ cmd_status_short() {
 }
 
 status_pairs() {
-  local pid phase=offline account= email= server= remote= message= version= started= rss= threads= cpu= host_kb=
+  local pid phase=offline account= email= server= remote= remote_signal= remote_peers= message= version= started= rss= threads= cpu= host_kb= stale=0
   if pid=$(bun_pid); then
     phase=running
     local stats rss_kb cpu_pct host_kb
@@ -369,6 +376,20 @@ status_pairs() {
     local raw
     raw=$(socket_status 2>/dev/null) || raw=""
     if [ -n "$raw" ]; then
+      printf '%s\n' "$raw" >"$STATUS_CACHE.$$" 2>/dev/null &&
+        mv -f "$STATUS_CACHE.$$" "$STATUS_CACHE" 2>/dev/null
+    elif [ -r "$STATUS_CACHE" ]; then
+      # A busy event loop is not a dead host. Reuse the last good answer for 90 s and
+      # say so (`stale=1`) instead of regressing online -> starting on a single miss.
+      # The process check above still wins: a dead pid reports offline, never stale.
+      local age
+      age=$(( $(date +%s) - $(stat -c %Y "$STATUS_CACHE" 2>/dev/null || echo 0) ))
+      if [ "$age" -le 90 ]; then
+        raw=$(cat "$STATUS_CACHE" 2>/dev/null)
+        stale=1
+      fi
+    fi
+    if [ -n "$raw" ]; then
       phase=$(printf '%s\n' "$raw" | awk -F= '$1=="server"{print ($2=="online"?"online":"starting")}')
       account=$(printf '%s\n' "$raw" | awk -F= '$1=="account"{print $2}')
       email=$(printf '%s\n' "$raw" | awk -F= '$1=="email"{print $2}')
@@ -376,6 +397,11 @@ status_pairs() {
       remote=$(printf '%s\n' "$raw" | awk -F= '$1=="server"{print $2}')
       message=$(printf '%s\n' "$raw" | awk -F= '$1=="server_message"{print substr($0, index($0,"=")+1)}')
       version=$(printf '%s\n' "$raw" | awk -F= '$1=="version"{print $2}')
+      # The host is moving from "server is the loopback API" to an explicit remote
+      # state; read the new fields when they exist and keep `remote` as the alias the
+      # panel already consumes. `loopback` is the honest name for the old value.
+      remote_signal=$(printf '%s\n' "$raw" | awk -F= '$1=="remote_signal"{print $2}')
+      remote_peers=$(printf '%s\n' "$raw" | awk -F= '$1=="remote_peers"{print $2}')
       [ -n "$phase" ] || phase=running
     else
       phase=starting
@@ -388,6 +414,10 @@ status_pairs() {
   printf 'email=%s\n' "$email"
   printf 'server=%s\n' "$server"
   printf 'remote=%s\n' "$remote"
+  printf 'remote_signal=%s\n' "$remote_signal"
+  printf 'remote_peers=%s\n' "$remote_peers"
+  printf 'loopback=%s\n' "$remote"
+  printf 'stale=%s\n' "$stale"
   printf 'message=%s\n' "$message"
   printf 'version=%s\n' "$version"
   printf 'uptime_s=%s\n' "${started:-0}"
@@ -400,8 +430,26 @@ status_pairs() {
 }
 
 cmd_status() {
-  if [ "${1:-}" = "--json" ]; then status_pairs | awk -F= 'BEGIN{printf "{"} {gsub(/"/,"\\\"",$2); printf "%s\"%s\":\"%s\"", (NR>1?",":""), $1, $2} END{print "}"}'
+  if [ "${1:-}" = "--json" ]; then pairs_to_json < <(status_pairs)
   else status_pairs; fi
+}
+
+# key=value -> one-line JSON. Splits on the FIRST `=` only: `server_message` and
+# `message` are free text and used to be truncated at the first `=` by an awk -F=.
+pairs_to_json() {
+  local line k v first=1
+  printf '{'
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    k=${line%%=*}
+    v=${line#*=}
+    v=${v//\\/\\\\}
+    v=${v//\"/\\\"}
+    [ "$first" = 1 ] || printf ','
+    first=0
+    printf '"%s":"%s"' "$k" "$v"
+  done
+  printf '}\n'
 }
 
 host_metrics() {
@@ -429,7 +477,7 @@ host_metrics() {
 }
 
 cmd_metrics() {
-  if [ "${1:-}" = "--json" ]; then host_metrics | awk -F= 'BEGIN{printf "{"} {gsub(/"/,"\\\"",$2); printf "%s\"%s\":\"%s\"", (NR>1?",":""), $1, $2} END{print "}"}'
+  if [ "${1:-}" = "--json" ]; then pairs_to_json < <(host_metrics)
   else host_metrics; fi
 }
 

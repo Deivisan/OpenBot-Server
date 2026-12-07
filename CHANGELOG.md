@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased — controller: no forced model, honest status
+
+Both changes come from the 2026-12-06 audit (`docs/audit-2026-12-06.md`, verified in
+`docs/audit-2026-12-06-verificacao.md`).
+
+- **The model is no longer forced.** `OPENBOT_HEADLESS_MODEL` used to default to
+  `opencode/deepseek-v4.1-flash-free` and was exported on every start, which made the
+  host call `updateAgent()` on the first real agent each boot (11 agents on the
+  reference phone: a silent model rewrite on every restart/watchdog cycle). Empty by
+  default now; the variable is only forwarded when set.
+- **`OPENBOT_OPENCODE_PATH` and `OPENBOT_HEADLESS_PUBLISH` are forwarded.** A pinned
+  agent build survives a restart instead of silently picking the newest one.
+- **The host environment is an array.** A value with spaces can no longer be word-split
+  into extra variables.
+- **Status survives a slow answer.** Two 2 s attempts instead of one 4 s attempt, and the
+  last good answer is cached for 90 s (`stale=1`) instead of regressing
+  `online → starting`. A dead pid still reports `offline` first.
+- **New status fields:** `remote_signal` and `remote_peers` (read from the host when it
+  reports them), `loopback` (the old `remote` value, honestly named) and `stale`.
+  `remote` keeps working as a compatibility alias for the panel.
+- **`status --json` keeps free text.** Values are split on the first `=` only, so
+  `server_message`/`message` no longer truncate at an embedded `=`.
+- **Panel:** an empty answer no longer paints "Desligado" — it shows the cached state and
+  says so; the remote row prefers `remote_signal`/`remote_peers`.
+
 ## 0.0.4-rust — 2026-12-06 · controller passes the host environment (branch `rust`, pre-release)
 
 The daemon was already correct; the controller was not handing it the variables it
