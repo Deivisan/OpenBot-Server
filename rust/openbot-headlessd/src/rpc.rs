@@ -1446,6 +1446,23 @@ async fn send_chat(
                 let _ = task.await;
             }
             if let Some(events) = ctx.events.as_ref() {
+                // The app turns this into the "try again" card on the message,
+                // with `retry-turn` behind it.
+                let _ = emit_event(
+                    events,
+                    json!({
+                        "type": "error",
+                        "botId": resolved_agent,
+                        "code": "turn_failed",
+                        "message": "O agente não conseguiu concluir este turno.",
+                        "retry": {
+                            "turnId": turn_id,
+                            "attempts": 1,
+                            "models": [],
+                        },
+                    }),
+                )
+                .await;
                 let _ = emit_event(
                     events,
                     json!({
