@@ -42,6 +42,7 @@ Environment:
   OPENBOT_HEADLESS_ACP_BIN      agent binary            (opencode)
   OPENBOT_HEADLESS_LOG          log file for /v1/logs   (unset)
   OPENBOT_HEADLESS_VERSION      version reported        (0.0.4-headless)
+  OPENBOT_HEADLESS_WARMUP       0 = no agent at boot   (unset = warm)
 
 Routes: /v1/status /v1/health /v1/metrics /v1/models /v1/model /v1/chat /v1/logs";
 
@@ -56,6 +57,22 @@ struct App {
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+/// Alive AND still a headless host. `/proc/<pid>` existing is not enough: PIDs are
+/// reused, and a pidfile left behind by SIGKILL/LMK must not block the next start.
+fn looks_like_host(pid: u32) -> bool {
+    let dir = format!("/proc/{pid}");
+    if !std::path::Path::new(&dir).exists() {
+        return false;
+    }
+    let comm = std::fs::read_to_string(format!("{dir}/comm")).unwrap_or_default();
+    if comm.trim().starts_with("openbot-headles") {
+        return true;
+    }
+    let cmdline = std::fs::read(format!("{dir}/cmdline")).unwrap_or_default();
+    let cmdline = String::from_utf8_lossy(&cmdline);
+    cmdline.contains("openbot-headlessd") || cmdline.contains("server-headless/src/main.ts")
 }
 
 fn status_text(app: &App) -> String {
@@ -81,6 +98,7 @@ fn status_text(app: &App) -> String {
 
     let lines = [
         format!("version={}", app.version),
+        "host_impl=rust".to_string(),
         "account=signed_out".to_string(),
         "server=online".to_string(),
         format!("server_name={}", monitor::hostname()),
@@ -115,6 +133,7 @@ async fn v1_metrics(State(app): State<Arc<App>>) -> Json<Value> {
     let (total, available) = monitor::meminfo();
     Json(json!({
         "pid": std::process::id(),
+        "host_impl": "rust",
         "rss_mb": monitor::self_rss_kb() / 1024,
         "threads": monitor::self_threads(),
         "uptime_s": app.started.elapsed().as_secs(),
@@ -151,7 +170,9 @@ async fn v1_chat(State(app): State<Arc<App>>, Json(body): Json<ChatIn>) -> Respo
     let _turn = app.turn.lock().await;
     let started = Instant::now();
     let cwd = app.workdir.to_string_lossy().to_string();
-    let timeout = body.timeout_s.unwrap_or(180);
+    // The turn holds the mutex: an unbounded client timeout would block every other
+    // chat and the model endpoint. 10 minutes is the ceiling.
+    let timeout = body.timeout_s.unwrap_or(180).min(600);
     match app.acp.prompt(&text, &cwd, timeout).await {
         Ok((reply, stop)) => Json(json!({
             "reply": reply,
@@ -191,12 +212,32 @@ struct LogsIn {
     n: Option<usize>,
 }
 
+/// The last `max_bytes` of the log, lossily decoded. `/v1/logs` used to read the whole
+/// file: on a phone that is a 100 MB allocation to print 60 lines.
+fn read_tail(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let truncated = length > max_bytes;
+    if truncated {
+        file.seek(SeekFrom::Start(length - max_bytes))?;
+    }
+    let mut buffer = Vec::with_capacity(max_bytes.min(length).min(4 * 1024 * 1024) as usize);
+    file.read_to_end(&mut buffer)?;
+    let text = String::from_utf8_lossy(&buffer).into_owned();
+    // A seek can land mid-line: drop the partial first line so the tail is clean.
+    Ok(match (truncated, text.find('\n')) {
+        (true, Some(index)) => text[index + 1..].to_string(),
+        _ => text,
+    })
+}
+
 async fn v1_logs(State(app): State<Arc<App>>, Query(q): Query<LogsIn>) -> Response {
     let Some(path) = app.log_path.clone() else {
         return (StatusCode::NOT_FOUND, "no log configured").into_response();
     };
     let n = q.n.unwrap_or(60).min(2000);
-    match std::fs::read_to_string(&path) {
+    match read_tail(&path, 256 * 1024) {
         Ok(text) => {
             let tail: Vec<&str> = text
                 .lines()
@@ -266,10 +307,12 @@ async fn run() -> anyhow::Result<()> {
     std::fs::create_dir_all(&control_dir)?;
 
     // Refuse to take a socket from a live host: the pidfile first, then a real
-    // connect. A stale socket (nobody listening) is removed and replaced.
+    // connect. A stale socket (nobody listening) is removed and replaced. The pid is
+    // only trusted while it still looks like a headless host — after SIGKILL/LMK the
+    // kernel reuses PIDs, and `exists(/proc/<pid>)` alone used to block every restart.
     if let Ok(text) = std::fs::read_to_string(&pidfile) {
         if let Ok(pid) = text.trim().parse::<u32>() {
-            if pid != std::process::id() && PathBuf::from(format!("/proc/{pid}")).exists() {
+            if pid != std::process::id() && looks_like_host(pid) {
                 anyhow::bail!(
                     "another host is running (pid {pid}, {}); stop it first",
                     pidfile.display()
@@ -330,8 +373,9 @@ async fn run() -> anyhow::Result<()> {
 
     // Warm the agent in the background: the socket answers first, exactly like
     // the Bun host. Retried so a slow provider does not leave the panel with
-    // "no models" until somebody chats.
-    {
+    // "no models" until somebody chats. OPENBOT_HEADLESS_WARMUP=0 keeps the tree at
+    // ~1 MB until the first turn (the agent is the expensive part).
+    if std::env::var("OPENBOT_HEADLESS_WARMUP").ok().as_deref() != Some("0") {
         let acp = Arc::clone(&app.acp);
         let cwd = app.workdir.to_string_lossy().to_string();
         tokio::spawn(async move {
