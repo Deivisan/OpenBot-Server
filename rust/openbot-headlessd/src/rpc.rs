@@ -77,7 +77,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -98,13 +98,6 @@ const DEFAULT_TIMEOUT_S: u64 = 180;
 const MAX_TIMEOUT_S: u64 = 600;
 
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-
-/// Serialises prompt turns process-wide, mirroring the turn mutex the local
-/// `/v1/chat` handler holds (the ACP layer shares one chunk buffer).
-fn turn_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum ChannelKind {
@@ -182,6 +175,21 @@ fn is_operation(value: &str) -> bool {
     }
     value.len() <= 128
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+/// Spec §4.4 floor: a peer without the v10 baseline marker or the v9
+/// long-capability-lists marker is below protocol 9, which this host does not
+/// serve adapters for.
+fn protocol_supported(caps: &[&str]) -> bool {
+    caps.iter().any(|cap| {
+        matches!(
+            *cap,
+            "capability-baseline-v1"
+                | "team-capability-baseline"
+                | "long-capability-lists-v1"
+                | "long-capability-lists"
+        )
+    })
 }
 
 fn valid_request_id(frame: &Value) -> Option<String> {
@@ -394,16 +402,7 @@ async fn dispatch_http(
         .and_then(Value::as_array)
         .map(|list| list.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let protocol_ok = caps.iter().any(|cap| {
-        matches!(
-            *cap,
-            "capability-baseline-v1"
-                | "team-capability-baseline"
-                | "long-capability-lists-v1"
-                | "long-capability-lists"
-        )
-    });
-    if !protocol_ok {
+    if !protocol_supported(&caps) {
         return Err(RpcError::new(
             "client_update_required",
             "client update required",
@@ -707,7 +706,7 @@ async fn send_chat(
     // sequence + 2 (user+assistant slots), so it stays ahead of the
     // snapshot revision the client loaded before sending.
     let mut event_frames = Vec::new();
-    let mut push_event = |payload: Value, frames: &mut Vec<(String, String)>| {
+    let push_event = |payload: Value, frames: &mut Vec<(String, String)>| {
         // Size-check the payload BEFORE allocating a sequence: the client
         // treats any sequence gap as a fatal stream error, so a dropped
         // oversized frame must not burn a sequence number.
@@ -2109,7 +2108,7 @@ fn layout_parts(
     // people/unassigned plus every section id, exactly once.
     let raw_order = read_ids("order");
     let mut order: Vec<String> = Vec::new();
-    let mut push_complete = |id: &String, out: &mut Vec<String>| {
+    let push_complete = |id: &String, out: &mut Vec<String>| {
         let known = id == "people"
             || id == "unassigned"
             || sections
@@ -3239,5 +3238,260 @@ fn now_rfc3339_millis() -> String {
     match base.strip_suffix('Z') {
         Some(stem) => format!("{stem}.{:03}Z", dur.subsec_millis()),
         None => base,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (no provider, no network, no agent spawned)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::Acp;
+
+    fn scratch(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn ctx_for(dir: &Path) -> Ctx {
+        Ctx {
+            acp: Arc::new(Acp::new("/nonexistent-acp-agent".to_string())),
+            workdir: dir.to_path_buf(),
+            user_data: dir.to_path_buf(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    fn http_request(request_id: &str, method: &str, path: &str, body: Value) -> String {
+        json!({
+            "version": 2,
+            "type": "request",
+            "requestId": request_id,
+            "operation": "http.request",
+            "payload": {
+                "method": method,
+                "path": path,
+                "body": body,
+                "capabilities": ["capability-baseline-v1"],
+            },
+        })
+        .to_string()
+    }
+
+    fn only_rpc_frame(frames: &[(String, String)]) -> Value {
+        let rpc: Vec<&(String, String)> = frames.iter().filter(|(k, _)| k == "rpc").collect();
+        assert_eq!(rpc.len(), 1, "exactly one rpc frame, got {frames:?}");
+        serde_json::from_str(&rpc[0].1).expect("rpc frame is JSON")
+    }
+
+    #[test]
+    fn identifiers_and_operations_follow_the_wire_pattern() {
+        assert!(is_identifier("abc-123_CONTEXT:x"));
+        assert!(is_identifier(&"a".repeat(128)));
+        assert!(!is_identifier(""));
+        assert!(!is_identifier(&"a".repeat(129)));
+        assert!(!is_identifier("bad id"));
+        assert!(!is_identifier("ünïcode"));
+
+        assert!(is_operation("http.request"));
+        assert!(is_operation("a"));
+        assert!(!is_operation(""));
+        assert!(!is_operation("Http.request"));
+        assert!(!is_operation("-leading-dash"));
+        assert!(!is_operation(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn truncate_chars_never_splits_a_codepoint() {
+        assert_eq!(truncate_chars("banana", 3), "ban");
+        assert_eq!(truncate_chars("padrão", 4), "padr");
+        assert_eq!(truncate_chars("🙂🙂", 1), "🙂");
+    }
+
+    #[test]
+    fn query_params_decodes_and_caps() {
+        let params = query_params("/v1/agents/x/conversation-page?before=a%2Fb&limit=20&flag");
+        assert_eq!(
+            params,
+            vec![
+                ("before".to_string(), "a/b".to_string()),
+                ("limit".to_string(), "20".to_string()),
+                ("flag".to_string(), String::new()),
+            ]
+        );
+        assert!(query_params("/v1/agents").is_empty());
+        let many = format!("/v1/x?{}", vec!["k=v"; 100].join("&"));
+        assert_eq!(query_params(&many).len(), 64);
+    }
+
+    #[test]
+    fn event_frames_are_v2_events_with_growing_sequences() {
+        let first: Value = serde_json::from_str(&event_frame(json!({"botId": "a"})).unwrap()).unwrap();
+        let second: Value = serde_json::from_str(&event_frame(json!({"botId": "b"})).unwrap()).unwrap();
+        assert_eq!(first["version"], 2);
+        assert_eq!(first["type"], "event");
+        assert_eq!(first["payload"]["botId"], "a");
+        let s1 = first["sequence"].as_u64().unwrap();
+        let s2 = second["sequence"].as_u64().unwrap();
+        assert!(s2 > s1, "sequence must grow: {s1} -> {s2}");
+    }
+
+    #[test]
+    fn protocol_floor_accepts_only_v9_and_v10_markers() {
+        assert!(protocol_supported(&["capability-baseline-v1"]));
+        assert!(protocol_supported(&["team-capability-baseline"]));
+        assert!(protocol_supported(&["long-capability-lists-v1"]));
+        assert!(protocol_supported(&["long-capability-lists"]));
+        assert!(!protocol_supported(&[]));
+        assert!(!protocol_supported(&["opencode", "other"]));
+    }
+
+    #[tokio::test]
+    async fn invalid_json_and_bad_request_ids_produce_no_frames() {
+        let dir = scratch("rpc-json");
+        let ctx = ctx_for(&dir);
+        assert!(handle(&ctx, "rpc", "{not json").await.is_empty());
+        let no_id = json!({"version": 2, "type": "request", "operation": "http.request"});
+        assert!(handle(&ctx, "rpc", &no_id.to_string()).await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn protocol_errors_keep_the_request_id() {
+        let dir = scratch("rpc-proto");
+        let ctx = ctx_for(&dir);
+
+        let v1 = json!({"version": 1, "type": "request", "requestId": "r1", "operation": "http.request"});
+        let frame = only_rpc_frame(&handle(&ctx, "rpc", &v1.to_string()).await);
+        assert_eq!(frame["requestId"], "r1");
+        assert_eq!(frame["error"]["code"], "protocol_error");
+        assert_eq!(frame["error"]["status"], 400);
+
+        let bad_op = json!({"version": 2, "type": "request", "requestId": "r2", "operation": "UPPER"});
+        let frame = only_rpc_frame(&handle(&ctx, "rpc", &bad_op.to_string()).await);
+        assert_eq!(frame["error"]["code"], "unsupported_operation");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn old_clients_get_426_and_the_message_keeps_the_id() {
+        let dir = scratch("rpc-floor");
+        let ctx = ctx_for(&dir);
+        let old = json!({
+            "version": 2,
+            "type": "request",
+            "requestId": "old-1",
+            "operation": "http.request",
+            "payload": {"method": "GET", "path": "/v1/agents", "body": null, "capabilities": ["opencode"]},
+        });
+        let frame = only_rpc_frame(&handle(&ctx, "rpc", &old.to_string()).await);
+        assert_eq!(frame["requestId"], "old-1");
+        assert_eq!(frame["error"]["code"], "client_update_required");
+        assert_eq!(frame["error"]["status"], 426);
+        assert_eq!(frame["error"]["retryable"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compatibility_advertises_protocol_9_to_10() {
+        let dir = scratch("rpc-compat");
+        let ctx = ctx_for(&dir);
+        let frame = only_rpc_frame(
+            &handle(&ctx, "rpc", &http_request("c1", "GET", "/v1/compatibility", Value::Null)).await,
+        );
+        assert_eq!(frame["type"], "response");
+        assert_eq!(frame["result"]["status"], 200);
+        assert_eq!(frame["result"]["body"]["protocol"]["minimum"], 9);
+        assert_eq!(frame["result"]["body"]["protocol"]["maximum"], 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unknown_routes_and_paths_are_rejected_without_panicking() {
+        let dir = scratch("rpc-routes");
+        let ctx = ctx_for(&dir);
+
+        let frame = only_rpc_frame(
+            &handle(&ctx, "rpc", &http_request("u1", "GET", "/v1/nope", Value::Null)).await,
+        );
+        assert_eq!(frame["error"]["code"], "unsupported_operation");
+        assert_eq!(frame["error"]["status"], 400);
+
+        let outside = only_rpc_frame(
+            &handle(&ctx, "rpc", &http_request("u2", "GET", "/etc/passwd", Value::Null)).await,
+        );
+        assert_eq!(outside["error"]["code"], "invalid_operation_path");
+
+        let upload = only_rpc_frame(
+            &handle(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "u3",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/agents/a/messages",
+                        "body": {"text": "hi"},
+                        "bodyTransferId": "t1",
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(upload["error"]["code"], "unsupported_operation");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn health_status_and_capability_aliases_answer_ok() {
+        let dir = scratch("rpc-health");
+        let ctx = ctx_for(&dir);
+        for path in ["/v1/health", "/v1/status"] {
+            let frame = only_rpc_frame(
+                &handle(&ctx, "rpc", &http_request("h1", "GET", path, Value::Null)).await,
+            );
+            assert_eq!(frame["result"]["status"], 200, "{path}");
+            assert_eq!(frame["result"]["body"]["ok"], true, "{path}");
+        }
+        let caps = only_rpc_frame(
+            &handle(
+                &ctx,
+                "rpc",
+                &http_request("h2", "GET", "/v1/remote-screen/capabilities", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(caps["result"]["status"], 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn events_and_files_channels_never_panic() {
+        let dir = scratch("rpc-channels");
+        let ctx = ctx_for(&dir);
+        // events: a valid control frame is accepted, garbage is ignored.
+        let control = json!({
+            "version": 2,
+            "type": "event-control",
+            "control": {"type": "runtime-snapshot-request"},
+        });
+        let _ = handle(&ctx, "events", &control.to_string()).await;
+        let _ = handle(&ctx, "events", "garbage").await;
+        // files: open/ack/complete controls, then a bogus type.
+        let open = json!({"version": 2, "type": "file-open", "transferId": "t1", "name": "a.txt", "size": 3, "mimeType": "text/plain", "sha256": "0".repeat(64)});
+        let frames = handle(&ctx, "files", &open.to_string()).await;
+        assert!(frames.iter().all(|(kind, _)| kind == "files"));
+        let _ = handle(&ctx, "files", "garbage").await;
+        // desktop: unsupported close is answered only when a stream id exists.
+        let _ = handle(&ctx, "desktop", "garbage").await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

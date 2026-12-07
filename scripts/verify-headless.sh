@@ -73,6 +73,15 @@ fi
 step "rust build"
 if (cd "$RUST" && cargo build --release >/dev/null 2>&1); then ok "cargo build --release"; else no "cargo build --release"; fi
 
+step "rust unit tests (cargo test)"
+if (cd "$RUST" && cargo test --release >/dev/null 2>&1); then
+  count=$(cd "$RUST" && cargo test --release 2>/dev/null | grep -c '^test .* ok$' || true)
+  ok "cargo test (${count} tests)"
+else
+  no "cargo test"
+  (cd "$RUST" && cargo test --release 2>&1 | tail -n 15)
+fi
+
 [ -x "$RUST/target/release/openbot-headlessd" ] || { echo "sem binário; e2e e smoke não rodam" >&2; exit 1; }
 
 step "rust contrato (smoke.sh)"
