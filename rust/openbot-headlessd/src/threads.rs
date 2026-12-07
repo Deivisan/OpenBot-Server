@@ -297,7 +297,7 @@ pub(super) async fn rename_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
 
 /// Points `projection_agents.thread_id` (and the JSON copy) at another
 /// thread of the same agent.
-async fn repoint_agent_thread(ctx: &Ctx, agent_id: &str, thread_id: &str) -> Result<(), RpcError> {
+pub(super) async fn repoint_agent_thread(ctx: &Ctx, agent_id: &str, thread_id: &str) -> Result<(), RpcError> {
     let now = now_rfc3339_millis();
     let script = format!(
         "BEGIN IMMEDIATE;\n\

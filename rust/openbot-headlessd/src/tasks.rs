@@ -1,14 +1,17 @@
-//! Agent tasks surface — `agent-tasks-v1` slice 1: list, read, stop,
-//! close and reopen over the thread registry. Wire shapes follow the
-//! codecs in `packages/contracts/src/team-protocol/agent-tasks-v1.ts`
+//! Agent tasks surface — `agent-tasks-v1` (list, start, send, read,
+//! stop, close, reopen). Wire shapes follow the codecs in
+//! `packages/contracts/src/team-protocol/agent-tasks-v1.ts`
 //! and `packages/contracts/src/ipc-agent-tasks.ts`.
 //!
 //! A task is a thread: the registry table `projection_agent_threads`
 //! (created by the app/Bun host) carries the task metadata and the
-//! public `taskId` is `COALESCE(legacy_task_id, thread_id)`. This module
-//! only reads that table (plus `projection_threads` for the active
-//! turn) and flips `archived_at`/`outcome` on close/reopen; starting a
-//! turn (`start`/`send`) is slice 2 and not served here yet.
+//! public `taskId` is `COALESCE(legacy_task_id, thread_id)`.
+//! `start` creates a thread + registry row and runs the first turn
+//! through the same dispatch as `POST /v1/agents/<id>/messages`
+//! (`send_chat` fast path, per-agent queue when busy); `send`
+//! repoints the agent at the task thread and uses the same dispatch.
+//! list/read project the registry (plus `projection_threads` for the
+//! active turn); close/reopen flip `archived_at`/`outcome`.
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod tasks` in rpc.rs) so it can reuse the dispatch helpers
@@ -279,6 +282,202 @@ pub(super) async fn stop(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     Ok(json!({}))
 }
 
+/// Task text (the contract `string(100_000)` bound): trimmed, non-empty.
+/// sent through `send_chat`, which re-checks the same bound.
+fn body_text(body: &Value) -> Result<String, RpcError> {
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.chars().count() <= MAX_TEXT_CHARS)
+        .ok_or_else(|| invalid_request("text is required"))?;
+    Ok(text.to_string())
+}
+
+/// Optional client message id (the contract identifier); an absent or
+/// malformed value simply drops the key, like the Bun route does.
+fn body_client_message_id(body: &Value) -> Option<String> {
+    body.get("clientMessageId")
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+        .map(str::to_string)
+}
+
+/// Runs the turn through the exact dispatch of
+/// `POST /v1/agents/<id>/messages`: an idle agent with a free turn lock
+/// runs `send_chat` now, otherwise the message joins the agent queue
+/// (202 at once, drained by the per-agent worker). Returns the wire
+/// receipt `{messageId, deliveries:[{id, recipientAgentId, status,
+/// position}]}` plus the event frames to carry in the rpc response.
+/// The caller must already point the agent at the target thread
+/// (`projection_agents.thread_id`), which `send_chat` resolves.
+async fn dispatch_task_message(
+    ctx: &Ctx,
+    agent_id: &str,
+    message_body: &Value,
+) -> Result<(Value, Vec<(String, crate::signal::Payload)>), RpcError> {
+    let idle = !crate::queue::is_busy(agent_id).await && matches!(ctx.turn.try_lock(), Ok(_guard));
+    if idle {
+        let sent = send_chat(ctx, "", agent_id, message_body).await?;
+        let receipt = json!({
+            "messageId": sent.message_id,
+            "deliveries": [{
+                "id": sent.delivery_id,
+                "recipientAgentId": sent.agent_id.clone(),
+                "status": "completed",
+                "position": 1,
+            }],
+        });
+        Ok((receipt, text_frames(sent.event_frames)))
+    } else {
+        // A queued post for an agent that does not exist would 202 and
+        // then die inside the worker; reject it here (same guard as the
+        // messages route).
+        if !agent_exists(ctx, agent_id).await {
+            return Err(RpcError::new("not_found", "agent not found", 404));
+        }
+        let entry = build_queued_entry(ctx, agent_id, message_body)?;
+        let position = crate::queue::enqueue(agent_id, entry.clone()).await;
+        ensure_queue_worker(ctx, agent_id).await;
+        let frames = queue_changed_frames(ctx, agent_id).await;
+        let receipt = json!({
+            "messageId": entry.message_id,
+            "deliveries": [{
+                "id": entry.id,
+                "recipientAgentId": agent_id,
+                "status": "queued",
+                "position": position,
+            }],
+        });
+        Ok((receipt, frames))
+    }
+}
+
+/// `POST /v1/agent-tasks/start` `{agentId, text, clientMessageId?}` ->
+/// the new task object. Creates a thread + registry row, points the
+/// agent at it and runs the first turn through the messages dispatch;
+/// the returned snapshot is re-read from the registry so `state`
+/// reflects the turn (running right after a completed turn the thread
+/// is idle again, Bun parity; queued while the message waits).
+pub(super) async fn start(
+    ctx: &Ctx,
+    body: &Value,
+) -> Result<(Value, Vec<(String, crate::signal::Payload)>), RpcError> {
+    let agent_id = body_id(body, "agentId")?;
+    let text = body_text(body)?;
+    threads::require_agent(ctx, &agent_id).await?;
+    // Strict probe: without the registry the start cannot be recorded, so a
+    // failed read must not be read as "no such table".
+    if threads::existing_tables_checked(ctx, &["projection_agent_threads"])
+        .await?
+        .is_empty()
+    {
+        return Err(RpcError::host_error("cannot start the task"));
+    }
+    let thread_id = format!("openbot-thread-{}", new_uuid());
+    let task_id = new_uuid();
+    let now = now_rfc3339_millis();
+    let title = truncate_chars(text.lines().next().unwrap_or(""), 120);
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_threads \
+           (thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence) \
+         VALUES ({thread}, {agent}, {title}, NULL, {now}, {now}, 0);\n\
+         INSERT INTO projection_agent_threads \
+           (thread_id, agent_id, legacy_task_id, origin, title, title_source, outcome, error, \
+            created_at, updated_at, archived_at, last_event_sequence, branch_source_thread_id, \
+            branch_source_message_id, branch_through_message_id, routine_id) \
+         VALUES ({thread}, {agent}, {task}, 'user', {title}, 'user', NULL, NULL, \
+            {now}, {now}, NULL, 0, NULL, NULL, NULL, NULL);\n\
+         COMMIT;\n",
+        thread = sql_lit(&thread_id),
+        agent = sql_lit(&agent_id),
+        task = sql_lit(&task_id),
+        title = sql_lit(&title),
+        now = sql_lit(&now),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: task start failed");
+        return Err(RpcError::host_error("cannot start the task"));
+    }
+    threads::repoint_agent_thread(ctx, &agent_id, &thread_id).await?;
+    let mut message_body = json!({"text": text});
+    if let Some(client_id) = body_client_message_id(body) {
+        message_body["clientMessageId"] = json!(client_id);
+    }
+    // A failed turn (host error) still leaves a created, idle task
+    // behind; the frame is whatever the registry says now.
+    let frames = match dispatch_task_message(ctx, &agent_id, &message_body).await {
+        Ok((_, frames)) => frames,
+        Err(error) => {
+            eprintln!("rpc: task start turn failed code={} status={}", error.code, error.status);
+            emit_tasks_changed(ctx, &agent_id).await;
+            let task = load_task_value(ctx, &agent_id, &task_id, &thread_id).await;
+            return Ok((task, Vec::new()));
+        }
+    };
+    emit_tasks_changed(ctx, &agent_id).await;
+    let task = load_task_value(ctx, &agent_id, &task_id, &thread_id).await;
+    Ok((task, frames))
+}
+
+/// Re-reads one task as the wire object (the `start` response): registry
+/// row + thread meta + queue flag through the same projection `list`
+/// uses. Falls back to a minimal idle object when the row vanished
+/// between the turn and the read (deleted concurrently).
+async fn load_task_value(ctx: &Ctx, agent_id: &str, task_id: &str, thread_id: &str) -> Value {
+    match load_task_row(ctx, agent_id, task_id).await {
+        Ok(row) => {
+            let meta = load_thread_meta(ctx, agent_id, thread_id).await;
+            let pending = has_pending_delivery(agent_id).await;
+            task_value(agent_id, &row, meta.active_turn_id, pending)
+        }
+        Err(_) => {
+            let now = now_rfc3339_millis();
+            json!({
+                "id": task_id,
+                "agentId": agent_id,
+                "threadId": thread_id,
+                "origin": "user",
+                "title": "",
+                "state": "idle",
+                "outcome": Value::Null,
+                "hold": Value::Null,
+                "activeTurnId": Value::Null,
+                "progress": Value::Null,
+                "error": Value::Null,
+                "queuedMessages": [],
+                "createdAt": now,
+                "updatedAt": now,
+                "closedAt": Value::Null,
+            })
+        }
+    }
+}
+
+/// `POST /v1/agent-tasks/send` `{agentId, taskId, text, clientMessageId?}`
+/// -> the queued receipt. Resolves the task thread (a taskId of
+/// another agent is a 404), points the agent at it and runs the turn
+/// through the messages dispatch; when the message is enqueued the
+/// receipt mirrors the queue snapshot entry.
+pub(super) async fn send(
+    ctx: &Ctx,
+    body: &Value,
+) -> Result<(Value, Vec<(String, crate::signal::Payload)>), RpcError> {
+    let agent_id = body_id(body, "agentId")?;
+    let task_id = body_id(body, "taskId")?;
+    let text = body_text(body)?;
+    let thread_id = threads::resolve_task_thread(ctx, &agent_id, &task_id, None).await?;
+    threads::repoint_agent_thread(ctx, &agent_id, &thread_id).await?;
+    let mut message_body = json!({"text": text});
+    if let Some(client_id) = body_client_message_id(body) {
+        message_body["clientMessageId"] = json!(client_id);
+    }
+    let (receipt, frames) = dispatch_task_message(ctx, &agent_id, &message_body).await?;
+    emit_tasks_changed(ctx, &agent_id).await;
+    Ok((receipt, frames))
+}
+
 /// `POST /v1/agent-tasks/read` `{agentId, taskId}` -> the conversation
 /// snapshot of the task's thread.
 pub(super) async fn read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
@@ -478,6 +677,347 @@ mod tests {
         assert_eq!(tasks[0]["state"], "idle", "{frame}");
         assert_eq!(tasks[0]["closedAt"], Value::Null, "{frame}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Ctx whose ACP binary is the repo's fake agent (python), so a
+    /// `send_chat` turn completes offline with a `REPLY-OK` answer.
+    fn ctx_with_fake_agent(dir: &Path) -> Ctx {
+        let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-agent.py");
+        let script = dir.join("fake-acp-agent");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nexec python3 {} \"$@\"\n", fake.display()),
+        )
+        .expect("write fake acp wrapper");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake acp wrapper");
+        }
+        Ctx {
+            acp: Arc::new(Acp::new(script.to_string_lossy().to_string())),
+            workdir: dir.to_path_buf(),
+            user_data: dir.to_path_buf(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(crate::files::Store::new(dir)),
+        }
+    }
+
+    /// `start` creates the thread + registry row, points the agent at
+    /// it and answers the full 15-field task; empty text is a 400 and
+    /// an unknown agent a 404 (both validated before any write). Each
+    /// test uses its own agent id: the in-memory queue is process-wide
+    /// keyed by agent, so sharing `agent-1` across parallel tests
+    /// would leak queued entries between them.
+    #[tokio::test]
+    async fn start_creates_thread_and_registry_row() {
+        let dir = scratch("tasks-start");
+        task_fixture_db(&dir);
+        let ctx = ctx_with_fake_agent(&dir);
+        let agent = format!("agent-start-{}", new_uuid());
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "INSERT INTO projection_agents VALUES \
+                     ('{agent}',NULL,'opencode/x','2026-01-03T00:00:00.000Z',1,\
+                     '{{\"id\":\"{agent}\"}}',0);"
+                )
+            ),
+            ""
+        );
+
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/start",
+            json!({"agentId": &agent, "text": "Primeira linha do texto\nsegunda linha"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let task = &frame["result"]["body"];
+        let mut keys: Vec<&str> = task
+            .as_object()
+            .expect("task object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "activeTurnId", "agentId", "closedAt", "createdAt", "error", "hold", "id",
+                "origin", "outcome", "progress", "queuedMessages", "state", "threadId", "title",
+                "updatedAt",
+            ],
+            "{frame}"
+        );
+        assert_eq!(task["agentId"], agent, "{frame}");
+        let thread_id = task["threadId"].as_str().expect("thread id").to_string();
+        let task_id = task["id"].as_str().expect("task id").to_string();
+        assert!(thread_id.starts_with("openbot-thread-"), "{frame}");
+        assert!(!task_id.is_empty() && task_id != thread_id, "{frame}");
+        assert_eq!(task["origin"], "user", "{frame}");
+        assert_eq!(task["title"], "Primeira linha do texto", "{frame}");
+        // The fake turn completed inline, so the thread is idle again.
+        assert_eq!(task["state"], "idle", "{frame}");
+        assert_eq!(task["outcome"], Value::Null, "{frame}");
+        assert_eq!(task["hold"], Value::Null, "{frame}");
+        assert_eq!(task["activeTurnId"], Value::Null, "{frame}");
+        assert_eq!(task["queuedMessages"], json!([]), "{frame}");
+        assert_eq!(task["closedAt"], Value::Null, "{frame}");
+
+        // Registry row: own legacy id, user origin, first-line title.
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "SELECT origin || '|' || title || '|' || title_source || '|' || \
+                     (legacy_task_id IS NOT NULL) || '|' || (archived_at IS NULL) \
+                     FROM projection_agent_threads \
+                     WHERE thread_id = '{thread_id}';"
+                )
+            ),
+            "user|Primeira linha do texto|user|1|1"
+        );
+        // The agent now points at the new thread, and the turn
+        // persisted both messages there.
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "SELECT thread_id FROM projection_agents WHERE agent_id = '{agent}';"
+                )
+            ),
+            thread_id
+        );
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = '{thread_id}';"
+                )
+            ),
+            "2"
+        );
+        // The thread is listed with the returned task id.
+        let frame = rpc_frame(&ctx, "POST", "/v1/agent-tasks/list", json!({"agentId": &agent})).await;
+        let listed = frame["result"]["body"]["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .find(|task| task["id"] == task_id)
+            .expect("started task listed")
+            .clone();
+        assert_eq!(listed["threadId"], thread_id, "{frame}");
+
+        // Empty text is a 400 before any thread is created; unknown
+        // agents are a 404 agent_not_found.
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/start",
+            json!({"agentId": &agent, "text": "   "}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/start",
+            json!({"agentId": "nope", "text": "oi"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "SELECT COUNT(*) FROM projection_agent_threads WHERE agent_id = '{agent}';"
+                )
+            ),
+            "1"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `send` to an existing task answers the receipt with a
+    /// `messageId`, repoints the agent at the task thread and appends
+    /// to its conversation; a taskId of another agent is a 404.
+    #[tokio::test]
+    async fn send_to_existing_task_returns_receipt() {
+        let dir = scratch("tasks-send");
+        task_fixture_db(&dir);
+        let ctx = ctx_with_fake_agent(&dir);
+        // Own agent id (see the start test): the queue is keyed by
+        // agent process-wide, so sharing `agent-1` would leak entries
+        // from parallel tests and force this send into the queue.
+        let agent = format!("agent-send-{}", new_uuid());
+
+        // One task of its own (thread t-send, legacy id task-send),
+        // pointed at t-2 so the send repoint is observable; plus a
+        // task of another agent for the cross-agent 404 below.
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "INSERT INTO projection_agents VALUES \
+                     ('{agent}','t-2','opencode/x','2026-01-03T00:00:00.000Z',1,\
+                     '{{\"id\":\"{agent}\",\"threadId\":\"t-2\"}}',0); \
+                     INSERT INTO projection_threads VALUES \
+                     ('t-send','{agent}','Continua',NULL,\
+                     '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',2); \
+                     INSERT INTO projection_agent_threads VALUES \
+                     ('t-send','{agent}','task-send','user','Continua','user',NULL,NULL,\
+                     '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',NULL,2,NULL,NULL,NULL,NULL); \
+                     INSERT INTO projection_agents VALUES \
+                     ('agent-other','t-9','opencode/x','2026-01-03T00:00:00.000Z',2,\
+                     '{{\"id\":\"agent-other\",\"threadId\":\"t-9\"}}',0); \
+                     INSERT INTO projection_agent_threads VALUES \
+                     ('t-9','agent-other','task-other','user','De outro agente','user',NULL,NULL,\
+                     '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',NULL,1,NULL,NULL,NULL,NULL);"
+                )
+            ),
+            ""
+        );
+
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/send",
+            json!({"agentId": &agent, "taskId": "task-send", "text": "continua a conversa"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 202, "{frame}");
+        let receipt = &frame["result"]["body"];
+        let message_id = receipt["messageId"].as_str().expect("messageId").to_string();
+        assert!(!message_id.is_empty(), "{frame}");
+        let deliveries = receipt["deliveries"].as_array().expect("deliveries");
+        assert_eq!(deliveries.len(), 1, "{frame}");
+        assert_eq!(deliveries[0]["recipientAgentId"], agent, "{frame}");
+        assert_eq!(deliveries[0]["status"], "completed", "{frame}");
+        assert_eq!(deliveries[0]["position"], 1, "{frame}");
+        assert!(!deliveries[0]["id"].as_str().unwrap_or("").is_empty(), "{frame}");
+
+        // Repointed at the task thread and the conversation grew.
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "SELECT thread_id FROM projection_agents WHERE agent_id = '{agent}';"
+                )
+            ),
+            "t-send"
+        );
+        assert_eq!(
+            db_query(
+                &dir,
+                "SELECT json_extract(message_json, '$.text') FROM projection_thread_messages \
+                 WHERE thread_id = 't-send' AND author = 'user' ORDER BY ordinal DESC LIMIT 1;"
+            ),
+            "continua a conversa"
+        );
+
+        // A taskId belonging to another agent is a 404, empty text a 400.
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/send",
+            json!({"agentId": &agent, "taskId": "task-other", "text": "invade"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/send",
+            json!({"agentId": &agent, "taskId": "task-send", "text": ""}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the turn lock is held (busy agent), `start` still creates
+    /// the task — state `queued` — and `send` answers the queued
+    /// receipt mirrored from the queue snapshot.
+    #[tokio::test]
+    async fn start_and_send_queue_while_the_turn_is_busy() {
+        let dir = scratch("tasks-queued");
+        task_fixture_db(&dir);
+        let ctx = ctx_with_fake_agent(&dir);
+        let agent = format!("agent-queued-{}", new_uuid());
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "INSERT INTO projection_agents VALUES \
+                     ('{agent}',NULL,'opencode/x','2026-01-03T00:00:00.000Z',1,\
+                     '{{\"id\":\"{agent}\"}}',0);"
+                )
+            ),
+            ""
+        );
+        let _held_turn = ctx.turn.lock().await;
+
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/start",
+            json!({"agentId": &agent, "text": "começa enfileirado"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let task = frame["result"]["body"].clone();
+        assert_eq!(task["state"], "queued", "{frame}");
+        let task_id = task["id"].as_str().expect("task id").to_string();
+
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/send",
+            json!({"agentId": &agent, "taskId": &task_id, "text": "segunda enfileirada"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 202, "{frame}");
+        let receipt = &frame["result"]["body"];
+        assert!(!receipt["messageId"].as_str().unwrap_or("").is_empty(), "{frame}");
+        let deliveries = receipt["deliveries"].as_array().expect("deliveries");
+        assert_eq!(deliveries[0]["status"], "queued", "{frame}");
+        assert_eq!(deliveries[0]["position"], 2, "{frame}");
+        // The receipt mirrors the queue snapshot entry.
+        let snapshot = crate::queue::snapshot(&agent).await;
+        assert_eq!(snapshot["deliveries"][1]["id"], deliveries[0]["id"], "{frame}");
+        assert_eq!(
+            snapshot["deliveries"][1]["messageId"],
+            receipt["messageId"],
+            "{frame}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// All seven routes exist now, so `/v1/compatibility` announces
+    /// `agent-tasks-v1`.
+    #[tokio::test]
+    async fn compatibility_announces_agent_tasks() {
+        let dir = scratch("tasks-compat");
+        task_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        let frame = rpc_frame(&ctx, "GET", "/v1/compatibility", Value::Null).await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let capabilities = frame["result"]["body"]["capabilities"]
+            .as_array()
+            .expect("capabilities array");
+        assert!(
+            capabilities.iter().any(|cap| cap == "agent-tasks-v1"),
+            "{frame}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

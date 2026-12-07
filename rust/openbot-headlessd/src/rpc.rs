@@ -747,6 +747,7 @@ async fn dispatch_http(
                         "model-visibility-v1",
                         "agent-archived-threads-v1",
                         "agent-thread-branches-v1",
+                        "agent-tasks-v1",
                         "machine-resources-v1",
                         "host-timezone-v1",
                         "agent-instructions-v1",
@@ -1139,9 +1140,9 @@ async fn dispatch_http(
             let page = search_messages(ctx, &query_text, limit, offset).await?;
             Ok((http_result(200, page), Vec::new()))
         }
-        // Agent tasks (agent-tasks-v1, slice 1): list/read/stop/close/
-        // reopen over the thread registry. start/send are not served
-        // yet, so `agent-tasks-v1` is not announced in compatibility.
+        // Agent tasks (agent-tasks-v1): list/read/stop/close/reopen
+        // over the thread registry; start/send run the turn through
+        // the same dispatch as the messages route.
         ("POST", ["v1", "agent-tasks", "list"]) => {
             Ok((http_result(200, tasks::list(ctx, &body).await?), Vec::new()))
         }
@@ -1156,6 +1157,14 @@ async fn dispatch_http(
         }
         ("POST", ["v1", "agent-tasks", "reopen"]) => {
             Ok((http_result(200, tasks::reopen(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-tasks", "start"]) => {
+            let (task, frames) = tasks::start(ctx, &body).await?;
+            Ok((http_result(200, task), frames))
+        }
+        ("POST", ["v1", "agent-tasks", "send"]) => {
+            let (receipt, frames) = tasks::send(ctx, &body).await?;
+            Ok((http_result(202, receipt), frames))
         }
         // Attachments. The app streams the bytes over the `files` channel
         // first and then calls this route with `bodyTransferId`.
