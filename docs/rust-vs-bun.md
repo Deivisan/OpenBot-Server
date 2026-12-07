@@ -407,6 +407,14 @@ native dispatch in `src/rpc.rs`, not a loopback proxy.
 | Protocol 4–8 wire adapters | No (426 below protocol 9) | Yes |
 | Home moves (`go-away`), reconnect backoff/jitter, `resumed` peer-ready | Yes | Yes |
 
+**Reading the scoreboard:** 32 areas, Rust completes 24, 2 are partial (channels list,
+host update status) and 6 are not served at all. Against the *chosen* scope — `opencode`
+is the only backend and the phone is managed by the panel/`openbotctl`/module updater —
+25 of those areas are in scope and **24 are served (96%)**; the only in-scope gap is thread
+replies/with-files/requests/waits. The other six (desktop, direct/identity, providers/MCP/
+skills, host admin, protocol 4–8 and the two partials) are refused on purpose in
+[`ROADMAP.md`](../ROADMAP.md).
+
 ## Decision (2026-12-06, revised): Rust is the shipped host
 
 - **The Rust host is the server.** Same control contract, **5 MB of host RSS
