@@ -160,7 +160,7 @@ without a per-file lock, so two concurrent `set` calls can lose one write. The f
 
 | # | Item | Detail |
 |---|---|---|
-| I.1 | **Rust as the shipped default** | `openbot-host-mode` requires `/etc/openbot-headless-rust.conf` and `-bun.conf` and symlinks `openbot-headless.conf` to the chosen one, but the repo ships **neither file** — on a fresh device `openbot-host-mode rust` answers "sem rust.conf". Add both templates (rust = the `HOST_BIN` line, bun = without it) and have the installer default to rust. Docs already say Rust is the default; the install path does not yet make it true. |
+| I.1 | ~~Rust as the shipped default~~ | **done (2026-12-07)**: `bun/install.sh` seeds `/etc/openbot-headless-rust.conf` and `-bun.conf` and points the live conf at rust when the daemon is installed; `openbot-host-mode` seeds both on demand (and honours `OPENBOT_ROOT`). Covered by the `host mode` block in `scripts/verify-headless.sh`. |
 | I.2 | ~~`module/bin/selftest.sh`~~ | **done**: `module/bin/selftest.sh` runs read-only checks after an update (host answers, socket, agent state) and exits non-zero on the first failure |
 | I.3 | **Release** | bump version, tag, and run `scripts/verify-headless.sh --fork` so both hosts are green before publishing. Not done on purpose: the batch is local until the owner approves the push |
 | I.4 | **Doc mirrors** | `README.md`/`README.pt-BR.md` and `docs/index.html`/`pt-br.html` move together; this roadmap stays single-language unless a PT-BR mirror is asked for |
@@ -168,7 +168,7 @@ without a per-file lock, so two concurrent `set` calls can lose one write. The f
 
 ## Tracking
 
-Order of work: **I.1 → P2A (providers/MCP admin) → P1 remainder (replies/files/requests/waits) → host admin → release**, with P3 and I.5
+Order of work: **P2A (providers/MCP admin) → P1 remainder (replies/files/requests/waits) → host admin → release**, with P3 and I.5
 folded in when they are cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
 before the merge — the same rule that produced `bcc528d`.

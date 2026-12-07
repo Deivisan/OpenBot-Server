@@ -127,11 +127,13 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   `settings.rs`); `delete_thread` não limpa tabelas escritas pelo agente (`projection_
   turns`, `_thread_activities`, `_read_baselines`, `_provider_sessions`) porque o
   `sqlite3` roda sem `foreign_keys`; a fila é em memória (restart descarta entregas);
-  Mobile Connect (`getMobileConnectHost: () => null`) no fork; `openbot-host-mode` exige
-  `/etc/openbot-headless-{rust,bun}.conf` e o repo não entrega nenhum dos dois, então
-  "Rust é o padrão" ainda não vale num aparelho novo (ROADMAP I.1).
+  Mobile Connect (`getMobileConnectHost: () => null`) no fork.
 - Controller: modelo não é mais forçado; status com `stale`/`remote_signal`/`remote_peers`/`loopback`;
   painel não pinta "Desligado" sem prova; `openbotctl` acha o host Rust no fallback.
+- Host padrão é o Rust, agora **de fato**: `bun/install.sh` semeia
+  `/etc/openbot-headless-{rust,bun}.conf` e aponta o conf vivo para rust quando
+  `/usr/local/bin/openbot-headlessd` existe; `openbot-host-mode` cria os dois sob demanda
+  (`OPENBOT_ROOT` para teste). Coberto pelo bloco `host mode` do gate.
 - Subagentes (local, fora do repo): combo `omniroute/subagent` → `kg/stealth/tinsel-alpha`
   no kilo-gateway; thinking oculto consome o orçamento de saída (max_tokens ≥ 1024);
   **máximo 5 concorrentes**; commitar assim que `cargo check` passar. Detalhes em

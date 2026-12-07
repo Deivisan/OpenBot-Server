@@ -72,6 +72,11 @@ The default host is the Rust `openbot-headlessd` this repository ships
 `bun` is the rollback — the fork's `packages/server-headless`, kept as the
 protocol reference (see [`../docs/REPOS.md`](../docs/REPOS.md)).
 
+`bun/install.sh` seeds `/etc/openbot-headless-rust.conf` and
+`/etc/openbot-headless-bun.conf` and points the live conf at rust as soon as
+`/usr/local/bin/openbot-headlessd` exists; `openbot-host-mode` creates both on
+demand too, so the switch never answers "sem rust.conf" on a fresh device.
+
 ## State
 
 | Path | Meaning |

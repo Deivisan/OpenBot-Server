@@ -212,11 +212,13 @@ e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md).
 - **Desktop remoto / canal `desktop`** — host headless não tem tela para compartilhar, e a
   capability não é anunciada, então o app esconde a tela.
 - **Controle de navegador** — o host expõe lista de abas vazia e não anuncia `browser-control`.
-- **Superfície de tarefas/threads** — renomear/apagar/estado de leitura/paginação existem;
-  criação de tarefa, branches e respostas em thread não.
-- **Telas de admin** — providers/MCP, reiniciar/atualizar/aparência do host, limites de turno,
-  modelo de voz, regras de notificação, processos em background, canais/conectores, cotas de
-  armazenamento.
+- **Superfície de tarefas/threads** — renomear/apagar/estado de leitura/paginação,
+  branches e tarefa iniciar/enviar/parar/fechar/reabrir existem; respostas em thread,
+  edição de tarefa e paginação do histórico de tarefas não.
+- **Telas de admin** — providers e MCP, reiniciar/atualizar/aparência do host, limites de
+  turno, modelo de voz, regras de notificação e canais/conectores ainda não existem (pastas
+  de agente, session settings, limites por agente, modelos de backup, cache/compactação e
+  processos em background existem).
 - **Voz (live) e side questions** — não implementados.
 - **Adaptadores de protocolo 4–8** — pares abaixo do protocolo 9 recebem
   `client_update_required` (426) por decisão de produto; não há down-conversion.

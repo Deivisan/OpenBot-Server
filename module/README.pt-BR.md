@@ -66,6 +66,19 @@ Tudo é configurável: `OPENBOT_MODULE_STATE` (dir de estado), `ARCH_ROOT` (cami
 `OPENBOT_HEADLESS_ENTRY` (caminho do controlador) e, no painel,
 `window.OPENBOT_CONFIG = { module, ctl, state }` para outro id de módulo.
 
+## Modo de host
+
+O host padrão é o `openbot-headlessd` em Rust que este repositório entrega
+(`OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd` em
+`/etc/openbot-headless.conf`). Troque com `openbot-host-mode rust|bun|status`:
+`bun` é o rollback — o `packages/server-headless` do fork, mantido como
+referência de protocolo (ver [`../docs/REPOS.md`](../docs/REPOS.md)).
+
+O `bun/install.sh` cria `/etc/openbot-headless-rust.conf` e
+`/etc/openbot-headless-bun.conf` e aponta o conf vivo para rust assim que
+`/usr/local/bin/openbot-headlessd` existe; o `openbot-host-mode` também cria os
+dois sob demanda, então a troca nunca responde "sem rust.conf" num aparelho novo.
+
 ## Estado
 
 | Caminho | Significado |
