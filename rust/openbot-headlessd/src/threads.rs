@@ -316,8 +316,23 @@ pub(super) async fn repoint_agent_thread(ctx: &Ctx, agent_id: &str, thread_id: &
     Ok(())
 }
 
+/// Child tables the agent writes and the host only reads. Nothing
+/// cascades from `projection_threads` because the `sqlite3` CLI runs
+/// without `PRAGMA foreign_keys`, so every delete below has to be explicit
+/// or the rows outlive their thread. `projection_thread_read_baselines` is
+/// the name in the released schemas; the older `projection_read_baselines`
+/// spelling is probed too and simply skipped when absent.
+const AGENT_WRITTEN_THREAD_TABLES: [&str; 5] = [
+    "projection_turns",
+    "projection_thread_activities",
+    "projection_thread_read_baselines",
+    "projection_provider_sessions",
+    "projection_read_baselines",
+];
+
 /// `POST /v1/agent-threads/delete` `{agentId, taskId}` -> `{}`. Deletes the
-/// thread row, its messages, pins and read state. Deleting the agent's
+/// thread row, its messages, pins and read state, plus the agent-written
+/// child rows ([`AGENT_WRITTEN_THREAD_TABLES`]). Deleting the agent's
 /// current thread never leaves the agent thread-less: the last live thread
 /// is rotated first, otherwise the agent is repointed at the newest
 /// remaining live thread.
@@ -326,7 +341,9 @@ pub(super) async fn delete_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     let task_id = body_id(body, "taskId")?;
     // Destructive path: a failed probe must abort, not silently skip the
     // child deletes (that is how orphan rows happen).
-    let existing = existing_tables_checked(ctx, &["projection_agent_threads", "projection_attachments"]).await?;
+    let mut probe = vec!["projection_agent_threads", "projection_attachments"];
+    probe.extend(AGENT_WRITTEN_THREAD_TABLES);
+    let existing = existing_tables_checked(ctx, &probe).await?;
     let has_registry = has_table(&existing, "projection_agent_threads");
     let thread_id = resolve_task_thread(ctx, &agent_id, &task_id, Some(has_registry)).await?;
     let current = require_agent(ctx, &agent_id).await?;
@@ -361,16 +378,27 @@ pub(super) async fn delete_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     } else {
         String::new()
     };
+    let mut children = String::new();
+    for table in AGENT_WRITTEN_THREAD_TABLES {
+        if has_table(&existing, table) {
+            children.push_str(&format!(
+                "DELETE FROM {table} WHERE thread_id = {thread};\n",
+                thread = sql_lit(&thread_id)
+            ));
+        }
+    }
     let script = format!(
         "BEGIN IMMEDIATE;\n\
          DELETE FROM projection_pinned_thread_messages WHERE thread_id = {thread};\n\
          DELETE FROM projection_thread_reads WHERE thread_id = {thread};\n\
          DELETE FROM projection_thread_messages WHERE thread_id = {thread};\n\
+         {children}\
          {registry}\
          DELETE FROM projection_threads WHERE thread_id = {thread} AND agent_id = {agent};\n\
          COMMIT;\n",
         thread = sql_lit(&thread_id),
         agent = sql_lit(&agent_id),
+        children = children,
         registry = registry,
     );
     if sqlite_exec(ctx, &script).await.is_err() {
@@ -989,6 +1017,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Adds the four agent-written child tables (`projection_turns`,
+    /// `projection_thread_activities`, `projection_thread_read_baselines`,
+    /// `projection_provider_sessions`) on top of a fixture, with one row per
+    /// entry of `threads`. No `REFERENCES` (like the real projections) and
+    /// the CLI runs without `foreign_keys`, so nothing cascades when the
+    /// thread row goes: the deletes have to be explicit.
+    pub(super) fn agent_written_tables(dir: &Path, threads: &[&str]) {
+        let mut sql = String::from(
+            "CREATE TABLE projection_provider_sessions (id TEXT PRIMARY KEY, \
+             thread_id TEXT NOT NULL, provider TEXT NOT NULL, external_session_id TEXT NOT NULL, \
+             model TEXT NOT NULL, effort TEXT NOT NULL, state TEXT NOT NULL, \
+             created_at TEXT NOT NULL, updated_at TEXT NOT NULL, resume_cursor TEXT, \
+             last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_turns (turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, \
+             provider_session_id TEXT, status TEXT NOT NULL, started_at TEXT NOT NULL, \
+             completed_at TEXT, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_thread_read_baselines (thread_id TEXT PRIMARY KEY, \
+             through_message_id TEXT, initialized_at TEXT NOT NULL);\
+             CREATE TABLE projection_thread_activities (activity_id TEXT PRIMARY KEY, \
+             thread_id TEXT NOT NULL, turn_id TEXT, activity_type TEXT NOT NULL, \
+             payload_json TEXT NOT NULL, created_at TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL);",
+        );
+        for (index, thread) in threads.iter().enumerate() {
+            sql.push_str(&format!(
+                "INSERT INTO projection_provider_sessions VALUES \
+                 ('ps-{index}','{thread}','codex','ext-{index}','gpt','low','active',\
+                 '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',NULL,1);\
+                 INSERT INTO projection_turns VALUES \
+                 ('turn-{index}','{thread}','ps-{index}','completed',\
+                 '2026-01-01T00:00:00.000Z','2026-01-01T00:01:00.000Z',1);\
+                 INSERT INTO projection_thread_read_baselines VALUES \
+                 ('{thread}','m-1','2026-01-01T00:00:00.000Z');\
+                 INSERT INTO projection_thread_activities VALUES \
+                 ('act-{index}','{thread}','turn-{index}','tool','{{}}',\
+                 '2026-01-01T00:00:00.000Z',1);"
+            ));
+        }
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(&sql)
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "agent-written fixture");
+    }
+
+    #[tokio::test]
+    async fn delete_thread_removes_the_agent_written_child_rows() {
+        let dir = scratch("threads-delete-agent-rows");
+        thread_fixture_db(&dir);
+        agent_written_tables(&dir, &["t-1", "t-2"]);
+        let ctx = ctx_for(&dir);
+
+        // t-2 is not the current thread, so nothing is rotated and t-1 must
+        // stay whole: proving the deletes are scoped, not a table wipe.
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/delete",
+            json!({"agentId": "agent-1", "taskId": "t-2"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+
+        for table in [
+            "projection_turns",
+            "projection_thread_activities",
+            "projection_thread_read_baselines",
+            "projection_provider_sessions",
+        ] {
+            assert_eq!(
+                db_query(
+                    &dir,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE thread_id = 't-2';")
+                ),
+                "0",
+                "{table} should be empty for t-2"
+            );
+            assert_eq!(
+                db_query(
+                    &dir,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE thread_id = 't-1';")
+                ),
+                "1",
+                "{table} should keep the t-1 row"
+            );
+        }
+        // And the rows the old code already handled are still gone.
+        for sql in [
+            "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-2';",
+            "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-2';",
+            "SELECT COUNT(*) FROM projection_pinned_thread_messages WHERE thread_id = 't-2';",
+            "SELECT COUNT(*) FROM projection_agent_threads WHERE thread_id = 't-2';",
+        ] {
+            assert_eq!(db_query(&dir, sql), "0", "{sql}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn thread_reads_list_and_mark() {
         let dir = scratch("threads-reads");
@@ -1108,9 +1236,10 @@ mod tests {
 /// Deletes one agent and every child row of its threads in a single
 /// transaction, following the `delete_thread` pattern for each thread of
 /// the agent: attachments (`owner_kind = 'thread-message'`) first (they
-/// link through `projection_thread_messages`), then pins, reads, messages
-/// and the `projection_agent_threads` registry rows, then the thread rows
-/// and finally the agent row.
+/// link through `projection_thread_messages`), then pins, reads, messages,
+/// the `projection_agent_threads` registry rows and the agent-written child
+/// tables ([`AGENT_WRITTEN_THREAD_TABLES`]), then the thread rows and
+/// finally the agent row.
 ///
 /// `PRAGMA foreign_keys = ON` cannot do this cleanup: the schema this
 /// host writes against (see the `thread_fixture_db` / `agent_fixture_db`
@@ -1125,17 +1254,15 @@ pub(super) async fn delete_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcErr
         format!("(SELECT thread_id FROM projection_threads WHERE agent_id = {agent})");
     // ONE probe for every optional table: the old per-call `table_exists`
     // spawned a process for each name and no longer exists (P0.2).
-    let existing = existing_tables_checked(
-        ctx,
-        &[
-            "projection_attachments",
-            "projection_thread_messages",
-            "projection_pinned_thread_messages",
-            "projection_thread_reads",
-            "projection_agent_threads",
-        ],
-    )
-    .await?;
+    let mut probe = vec![
+        "projection_attachments",
+        "projection_thread_messages",
+        "projection_pinned_thread_messages",
+        "projection_thread_reads",
+        "projection_agent_threads",
+    ];
+    probe.extend(AGENT_WRITTEN_THREAD_TABLES);
+    let existing = existing_tables_checked(ctx, &probe).await?;
     let mut deletes = String::new();
     if has_table(&existing, "projection_attachments")
         && has_table(&existing, "projection_thread_messages")
@@ -1165,6 +1292,14 @@ pub(super) async fn delete_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcErr
             "DELETE FROM projection_agent_threads WHERE thread_id IN {threads};\n",
             threads = threads_of_agent,
         ));
+    }
+    for table in AGENT_WRITTEN_THREAD_TABLES {
+        if has_table(&existing, table) {
+            deletes.push_str(&format!(
+                "DELETE FROM {table} WHERE thread_id IN {threads};\n",
+                threads = threads_of_agent,
+            ));
+        }
     }
     let script = format!(
         "BEGIN IMMEDIATE;\n\
@@ -1336,6 +1471,93 @@ mod delete_agent_tests {
             "SELECT COUNT(*) FROM projection_agent_threads WHERE agent_id = 'agent-b';",
             "SELECT COUNT(*) FROM projection_attachments \
              WHERE owner_kind = 'thread-message' AND owner_id = 'm-b';",
+        ] {
+            assert_eq!(db_query(&dir, sql), "1", "{sql}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_agent_removes_the_agent_written_rows_of_every_thread() {
+        let dir = scratch("agent-delete-agent-rows");
+        two_agent_fixture_db(&dir);
+        // A second thread for agent-a, so the per-agent delete has to cover
+        // more than the thread the agent currently points at.
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "INSERT INTO projection_threads VALUES ('t-a2','agent-a','A2',NULL,\
+                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',1);\
+                 INSERT INTO projection_agent_threads VALUES \
+                 ('t-a2','agent-a',NULL,'chat','A2','user',NULL,NULL,\
+                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',NULL,1,\
+                 NULL,NULL,NULL,NULL);",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "second agent-a thread");
+        super::tests::agent_written_tables(&dir, &["t-a", "t-a2", "t-b"]);
+        let ctx = ctx_for(&dir);
+
+        let deleted = rpc_frame(&ctx, "DELETE", "/v1/agents/agent-a", Value::Null).await;
+        assert_eq!(deleted["result"]["status"], 204, "{deleted}");
+
+        // Both threads of agent A are gone from every agent-written table,
+        // and so are the host-written ones plus the parent rows.
+        for thread in ["t-a", "t-a2"] {
+            for table in [
+                "projection_turns",
+                "projection_thread_activities",
+                "projection_thread_read_baselines",
+                "projection_provider_sessions",
+            ] {
+                assert_eq!(
+                    db_query(
+                        &dir,
+                        &format!("SELECT COUNT(*) FROM {table} WHERE thread_id = '{thread}';")
+                    ),
+                    "0",
+                    "{table} should be empty for {thread}"
+                );
+            }
+            for sql in [
+                format!("SELECT COUNT(*) FROM projection_threads WHERE thread_id = '{thread}';"),
+                format!(
+                    "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = '{thread}';"
+                ),
+                format!(
+                    "SELECT COUNT(*) FROM projection_agent_threads WHERE thread_id = '{thread}';"
+                ),
+            ] {
+                assert_eq!(db_query(&dir, &sql), "0", "{sql}");
+            }
+        }
+        assert_eq!(
+            db_query(&dir, "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-a';"),
+            "0"
+        );
+
+        // Agent B keeps its thread and every child row.
+        for table in [
+            "projection_turns",
+            "projection_thread_activities",
+            "projection_thread_read_baselines",
+            "projection_provider_sessions",
+        ] {
+            assert_eq!(
+                db_query(
+                    &dir,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE thread_id = 't-b';")
+                ),
+                "1",
+                "{table} should keep the t-b row"
+            );
+        }
+        for sql in [
+            "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-b';",
+            "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-b';",
+            "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-b';",
         ] {
             assert_eq!(db_query(&dir, sql), "1", "{sql}");
         }
