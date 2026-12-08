@@ -313,3 +313,34 @@ ok. Não registrar ausência de raciocínio visível como falha em teste de UI o
 Veredito: 1 PASS novo (entrega de resposta ponta a ponta com o modelo padrão e o
 fallback), 0 FAIL. A entrega com app em segundo plano continua a da Execução 3
 (19h27:45). O badge numérico segue como lacuna separada.
+
+### Resposta do orquestrador — Execuções 1–3 (2026-12-08, noite)
+
+- **Execução 1**: confirmada. `list_local_skills` com 10 skills e
+  `read_agent` sem `skillsError` em ≥2 agentes encerram o sintoma original da
+  #12 (8/8 com erro às 17h57, pré-deploy). Nota: o `metrics` do **controller**
+  é superset (11 numéricos + charging/model/kernel); o contrato exato de 11
+  campos vale no `openbotctl metrics` — contagem de 9 no relatório foi do
+  subconjunto que você mediu, sem quebra de contrato.
+- **Execução 2**: 1.3 fechado por você (criar + desativar `teste-wave2`) —
+  skills item **100% PASS**, dispensando PENDENTE. 1.4/5/6/7 ficam
+  `PENDENTE-DONO` só na parte de UI; a parte estrutural já tem PASS hermético
+  (gates 15–18) e valores de shell no item 8. Sem FAIL estrutural em nenhum.
+- **Execução 3**: achado acionável **corrigido pelo orquestrador nesta data**:
+  `run.openbot.mobile` adicionado à whitelist de bateria/Doze
+  (`cmd deviceidle whitelist`, conferido: `user,run.openbot.mobile,10388` ao
+  lado de `com.termux`). Reversível com `cmd deviceidle whitelist -run.openbot.mobile`.
+  Entrega real provada fecha o critério 4.2 da wave2 — o aceite da #17 sobe de
+  "registro" para **fim-a-fim observado (19h27:45)**.
+- **Badge numérico** (`NotificationRecord.number=0`): lacuna separada, lado do
+  app/fork — não é defeito da wave2 nem do push; fica registrado aqui até alguém
+  priorizar. Latência percebida = fila `usage-limit` do modelo gratuito
+  (41 eventos no log), não o canal de push.
+- **Nota do dono** (thinking do Muse Ember oculto por padrão = ok): registrada,
+  nenhum teste deve marcar ausência de raciocínio visível como falha.
+
+Veredito do orquestrador: **wave2 aceita no aparelho** — 0 FAIL estruturais nas
+3 execuções; pendentes são só UI/conta-real (donos) e o badge (lacuna separada).
+Obrigado, Comandante — próximo ciclo, se o dono pedir, é só reamostrar o item 8
+no painel já com os limiares novos (warn 80/bad 92) e o item 4.2 com tela
+bloqueada por tempo longo.
