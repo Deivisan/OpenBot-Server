@@ -3,14 +3,17 @@
 //! it.
 //!
 //! - `GET /v1/analytics` (63 probes): this host collects no analytics, so
-//!   the honest answer is the empty object `{}`. The body is ignored (GETs
-//!   from minimal clients often omit it).
+//!   the honest answer is the minimal report the contract requires —
+//!   empty date strings, null totals, zero counters and empty arrays.
+//!   `{}` would throw "Invalid analytics rows" in the app decoder. The
+//!   body is ignored (GETs from minimal clients often omit it).
 //! - `GET /v1/mcp-servers` (6 probes): this host exposes no MCP servers to
-//!   the app (`credentials.mcpServers: () => []` in the Bun host too), so
-//!   `{"servers": []}`. The body is ignored.
+//!   the app (`credentials.mcpServers: () => []` in the Bun host too). The
+//!   contract answers a bare array, so the honest answer is `[]`. The body
+//!   is ignored.
 //! - `POST /v1/host/personality` (5 probes): no host personality is
-//!   configured on this host, so the honest answer is the empty object
-//!   `{}`.
+//!   configured on this host, so the honest answer is the contract
+//!   snapshot with the default style: `{"responseStyle": "natural"}`.
 //! - `POST /v1/client/focus` (2–3 probes): a fire-and-forget notice that
 //!   the client focused/unfocused; the host takes no action on it, so the
 //!   honest answer is the empty acknowledgement `{}`.
@@ -19,12 +22,9 @@
 //! them will not offer UI for data that can never appear. The routes exist
 //! and are unit-tested so the contract shapes are pinned.
 //!
-//! Shape confirmation: the `servers` key of `mcp-servers` follows the
-//! `{<plural>: []}` convention of the other list endpoints in this host,
-//! but the exact contract shapes — especially `analytics` and
-//! `host/personality`, where the contract may require named fields rather
-//! than an empty object — still need confirmation against
-//! `packages/contracts` once the fork is available.
+//! Shapes confirmed against `packages/contracts` (fork-recon §2.2):
+//! `host-analytics-v1.ts` (full report), `mcp-v1.ts` (bare array),
+//! `host-personality-v1.ts` (responseStyle), `focus-use-v1.ts` (empty).
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod host_surface` in rpc.rs) so it can reuse the dispatch helpers
@@ -32,25 +32,55 @@
 
 use super::*;
 
-/// Codec-shaped answer: no analytics are collected on this host.
+/// Codec-shaped answer: the minimal analytics report the contract
+/// requires — no collection on this host, so empty dates, null totals,
+/// zero counters and empty arrays. `{}` would throw "Invalid analytics
+/// rows" in the app decoder.
 pub(super) async fn analytics(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
-    Ok(json!({}))
+    Ok(json!({
+        "startDate": "",
+        "endDate": "",
+        "timeZone": "",
+        "collectionStartedAt": "",
+        "updatedAt": null,
+        "totals": {
+            "uncachedInput": null,
+            "cachedInput": null,
+            "cacheCreation": null,
+            "output": null,
+            "estimatedCostUsd": null,
+            "processedTokens": 0,
+            "sessions": 0,
+            "userMessages": 0,
+            "assistantMessages": 0,
+            "turns": 0,
+            "missingUsageTurns": 0,
+            "unpricedRecords": 0,
+            "incompleteRecords": 0,
+        },
+        "daily": [],
+        "models": [],
+        "agents": [],
+        "providerDaily": [],
+    }))
 }
 
-/// Codec-shaped answer: no MCP servers are exposed to the app.
+/// Codec-shaped answer: no MCP servers are exposed to the app. The
+/// contract answers a bare array, not an envelope object.
 pub(super) async fn mcp_servers(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
-    Ok(json!({"servers": []}))
+    Ok(json!([]))
 }
 
-/// Codec-shaped answer: no host personality is configured.
+/// Codec-shaped answer: no host personality is configured, so the
+/// contract snapshot carries the default response style.
 pub(super) async fn personality(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     if !body.is_object() {
         return Err(invalid_request("host personality body must be an object"));
     }
-    Ok(json!({}))
+    Ok(json!({"responseStyle": "natural"}))
 }
 
 /// Codec-shaped answer: the focus notice is acknowledged, no action taken.
@@ -117,6 +147,38 @@ mod tests {
         &frame["result"]["body"]
     }
 
+    /// The minimal honest analytics report the contract requires (must
+    /// match the handler): empty dates, null totals, zero counters and
+    /// empty arrays.
+    fn expected_analytics() -> Value {
+        json!({
+            "startDate": "",
+            "endDate": "",
+            "timeZone": "",
+            "collectionStartedAt": "",
+            "updatedAt": null,
+            "totals": {
+                "uncachedInput": null,
+                "cachedInput": null,
+                "cacheCreation": null,
+                "output": null,
+                "estimatedCostUsd": null,
+                "processedTokens": 0,
+                "sessions": 0,
+                "userMessages": 0,
+                "assistantMessages": 0,
+                "turns": 0,
+                "missingUsageTurns": 0,
+                "unpricedRecords": 0,
+                "incompleteRecords": 0,
+            },
+            "daily": [],
+            "models": [],
+            "agents": [],
+            "providerDaily": [],
+        })
+    }
+
     #[tokio::test]
     async fn host_surface_answers_empty_shapes() {
         let dir = scratch("host-surface");
@@ -124,14 +186,14 @@ mod tests {
 
         // GETs carry no body (the dispatcher passes null); POSTs take {}.
         let cases: [(&str, &str, Value, Value); 4] = [
-            ("GET", "/v1/analytics", json!(null), json!({})),
+            ("GET", "/v1/analytics", json!(null), expected_analytics()),
+            ("GET", "/v1/mcp-servers", json!(null), json!([])),
             (
-                "GET",
-                "/v1/mcp-servers",
-                json!(null),
-                json!({"servers": []}),
+                "POST",
+                "/v1/host/personality",
+                json!({}),
+                json!({"responseStyle": "natural"}),
             ),
-            ("POST", "/v1/host/personality", json!({}), json!({})),
             ("POST", "/v1/client/focus", json!({}), json!({})),
         ];
         for (method, path, body, expected) in cases {

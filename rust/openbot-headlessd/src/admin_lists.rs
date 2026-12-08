@@ -3,21 +3,24 @@
 //!
 //! - `POST /v1/admin/host/local-servers` (63 probes): the local servers
 //!   this host knows about. It tracks none — this host is the only server
-//!   it serves — so the honest answer is `{"servers": []}`.
+//!   it serves — so the honest answer is `{"servers": [], "limit": 5}`
+//!   (`LOCAL_SERVER_LIMIT = 5`).
 //! - `POST /v1/admin/skills/list` (14 probes): skills admin is out of
-//!   scope by decision (ROADMAP P2); there is no skill store to list, so
-//!   `{"skills": []}`.
+//!   scope by decision (ROADMAP P2); there is no skill store to list. The
+//!   contract answers a bare array, so the honest answer is `[]`.
 //! - `POST /v1/usage-credits/list` (7 probes): this host tracks no usage
-//!   credits, so `{"credits": []}`.
+//!   credits, so `{"accounts": []}`.
 //! - `POST /v1/admin/providers/accounts/list` (7 probes): provider
 //!   accounts live in the service user's `opencode.json` and must never
 //!   travel to the app (keys never leave the host). Listing them would
-//!   leak credentials, so the honest answer is `{"accounts": []}`.
+//!   leak credentials, so the honest answer is the contract shape with
+//!   both lists empty: `{"providers": [], "agents": []}`.
 //! - `POST /v1/admin/providers/accounts/usage` (7 probes): same reason —
-//!   no per-account usage is exposed, so `{"usage": {}}`.
+//!   no per-account usage is exposed, so `{"limits": []}`.
 //! - `POST /v1/admin/connectors/messaging/overview` (2–3 probes):
 //!   channels/connectors are out of scope; there are no messaging
-//!   connectors on this host, so `{"connectors": []}`.
+//!   connectors on this host, so `{"connections": []}`. The request
+//!   carries `platform`; this host only checks the body is an object.
 //! - `POST /v1/admin/password-managers/list` (1 probe): the vault is out
 //!   of scope; there are no password managers on this host, so
 //!   `{"managers": []}`.
@@ -26,12 +29,11 @@
 //! them will not offer admin UI for data that can never appear. The routes
 //! exist and are unit-tested so the contract shapes are pinned.
 //!
-//! Shape confirmation: the list keys follow the `{<plural>: []}`
-//! convention of the other list endpoints in this host
-//! (`pending_prompts.rs`, `agent-fast-mode-v1` `/models`), but the exact
-//! contract field names — especially the `usage` object shape and the
-//! `connectors` key of the messaging overview — still need confirmation
-//! against `packages/contracts` once the fork is available.
+//! Shapes confirmed against `packages/contracts` (fork-recon §2.2):
+//! `local-servers-v1.ts` (limit), `skills-admin-v1.ts` (bare array),
+//! `usage-credits-v1.ts` (accounts), `provider-accounts-v1.ts`
+//! (providers/agents, limits), `connectors-v1.ts` (connections),
+//! `password-managers-v1.ts` (managers).
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod admin_lists` in rpc.rs) so it can reuse the dispatch helpers
@@ -47,33 +49,35 @@ fn require_object(body: &Value, what: &str) -> Result<(), RpcError> {
     }
 }
 
-/// Codec-shaped answer: the local servers this host knows — none.
+/// Codec-shaped answer: the local servers this host knows — none — plus
+/// the contract's `limit` (5).
 pub(super) async fn local_servers(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     require_object(body, "local servers")?;
-    Ok(json!({"servers": []}))
+    Ok(json!({"servers": [], "limit": 5}))
 }
 
 /// Codec-shaped answer: the skills — none (no skill store on this host).
+/// The contract answers a bare array, not an envelope object.
 pub(super) async fn skills_list(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     require_object(body, "skills list")?;
-    Ok(json!({"skills": []}))
+    Ok(json!([]))
 }
 
 /// Codec-shaped answer: the usage credits — none tracked on this host.
 pub(super) async fn usage_credits(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     require_object(body, "usage credits")?;
-    Ok(json!({"credits": []}))
+    Ok(json!({"accounts": []}))
 }
 
 /// Codec-shaped answer: the provider accounts — never exposed to the app
-/// (see the module header).
+/// (see the module header). Both contract lists are empty.
 pub(super) async fn provider_accounts(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     require_object(body, "provider accounts")?;
-    Ok(json!({"accounts": []}))
+    Ok(json!({"providers": [], "agents": []}))
 }
 
 /// Codec-shaped answer: per-account usage — not exposed (see the module
@@ -81,14 +85,14 @@ pub(super) async fn provider_accounts(ctx: &Ctx, body: &Value) -> Result<Value, 
 pub(super) async fn provider_usage(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     require_object(body, "provider usage")?;
-    Ok(json!({"usage": {}}))
+    Ok(json!({"limits": []}))
 }
 
-/// Codec-shaped answer: the messaging connectors — none on this host.
+/// Codec-shaped answer: the messaging connections — none on this host.
 pub(super) async fn messaging_overview(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     require_object(body, "messaging overview")?;
-    Ok(json!({"connectors": []}))
+    Ok(json!({"connections": []}))
 }
 
 /// Codec-shaped answer: the password managers — none on this host.
@@ -155,14 +159,20 @@ mod tests {
 
     /// (route, expected honest-empty body) for every route in this module.
     const CASES: [(&str, &str); 7] = [
-        ("/v1/admin/host/local-servers", r#"{"servers": []}"#),
-        ("/v1/admin/skills/list", r#"{"skills": []}"#),
-        ("/v1/usage-credits/list", r#"{"credits": []}"#),
-        ("/v1/admin/providers/accounts/list", r#"{"accounts": []}"#),
-        ("/v1/admin/providers/accounts/usage", r#"{"usage": {}}"#),
+        (
+            "/v1/admin/host/local-servers",
+            r#"{"servers": [], "limit": 5}"#,
+        ),
+        ("/v1/admin/skills/list", r#"[]"#),
+        ("/v1/usage-credits/list", r#"{"accounts": []}"#),
+        (
+            "/v1/admin/providers/accounts/list",
+            r#"{"providers": [], "agents": []}"#,
+        ),
+        ("/v1/admin/providers/accounts/usage", r#"{"limits": []}"#),
         (
             "/v1/admin/connectors/messaging/overview",
-            r#"{"connectors": []}"#,
+            r#"{"connections": []}"#,
         ),
         ("/v1/admin/password-managers/list", r#"{"managers": []}"#),
     ];
