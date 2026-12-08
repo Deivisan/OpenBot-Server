@@ -26,6 +26,19 @@ chmod 755 "$STATE" 2>/dev/null
   chmod 755 "$MODDIR"/bin/* 2>/dev/null
   chmod 755 "$MODDIR"/service.sh "$MODDIR"/action.sh "$MODDIR"/uninstall.sh \
             "$MODDIR"/post-fs-data.sh 2>/dev/null
+  # opencode.json holds provider apiKeys in plaintext (audit 2026-12-07 §5).
+  # opencode itself writes the file, so this repo cannot set its mode at
+  # creation; tighten it to 600 here at every boot instead. Best-effort:
+  # the file may not exist yet on a fresh install, and a failure here must
+  # never break the boot.
+  _oc_json="${ARCH_ROOT:-/data/arch}/var/lib/openbot/.config/opencode/opencode.json"
+  if [ -f "$_oc_json" ]; then
+    if chmod 600 "$_oc_json" 2>/dev/null; then
+      echo "  [ ok ] opencode.json 600"
+    else
+      echo "  [ aviso ] opencode.json sem 600"
+    fi
+  fi
   echo "=== fim ==="
 } >> "$LOG" 2>&1
 

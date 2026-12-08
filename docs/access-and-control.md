@@ -88,15 +88,48 @@ Full root is convenient, not required. Two patterns that keep the power but boun
 
 ```sh
 #!/system/bin/sh
-# /system/bin/openbot-run
+# openbot-run — allow-list wrapper: the bot calls `su -c openbot-run <verb>`
+# and only the listed verbs run. `open` takes exactly one URL (http/https
+# only) and `tap` takes exactly two integers; anything else is denied.
+deny() { echo "negado: $*" >&2; exit 1; }
+
+is_int() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 case "${1:-}" in
-  tap)      shift; exec input tap "$@" ;;
-  open)     shift; exec am start -a android.intent.action.VIEW -d "$@" ;;
-  shot)     exec screencap -p /data/local/tmp/shot.png ;;
-  battery)  exec dumpsys battery ;;
-  *) echo "negado: $*" >&2; exit 1 ;;
+  tap)
+    [ "$#" -eq 3 ] || deny "tap precisa de x e y"
+    is_int "$2" && is_int "$3" || deny "tap precisa de inteiros"
+    exec input tap "$2" "$3"
+    ;;
+  open)
+    [ "$#" -eq 2 ] || deny "open precisa de uma URL"
+    case "$2" in
+      http://*|https://*) ;;
+      *) deny "open aceita só http(s)" ;;
+    esac
+    exec am start -a android.intent.action.VIEW -d "$2"
+    ;;
+  shot)
+    [ "$#" -eq 1 ] || deny "shot não aceita argumentos"
+    exec screencap -p /data/local/tmp/shot.png
+    ;;
+  battery)
+    [ "$#" -eq 1 ] || deny "battery não aceita argumentos"
+    exec dumpsys battery
+    ;;
+  *) deny "$*" ;;
 esac
 ```
+
+Shipped as `module/bin/openbot-run` (made executable by `post-fs-data.sh`).
+The previous version passed `"$@"` through to `am`/`input`, so extra arguments
+were interpreted as flags (argument injection); the fixed version takes exactly
+one URL / two integers and validates them first.
 
 **2. Per-bot isolation.** Give each bot its own runtime dir + userData
 (`OPENBOT_HEADLESS_CONFIG`, `OPENBOT_HEADLESS_RUNTIME`, `OPENBOT_HEADLESS_USER_DATA`) and its own
@@ -104,6 +137,26 @@ entry point: one with root, one without. They do not see each other's state.
 
 Either way, log what runs: the module already keeps `/data/adb/openbot/module.log` and the host
 log in append mode, and the panel shows the last action.
+
+## Secrets and API keys
+
+Provider API keys live in `/var/lib/openbot/.config/opencode/opencode.json`
+in plaintext (audit 2026-12-07 §5), and the `opencode-go` key is in the host
+environment. All agents run as uid 0, so any agent can read both — treat
+this as defense in depth, not a boundary:
+
+- The module tightens `opencode.json` to mode 600 at every boot
+  (`post-fs-data.sh`, best-effort). opencode itself writes the file, so the
+  mode cannot be set at creation from this repo.
+- The Rust host writes its own settings files with mode 0600
+  (`settings.rs` and the modules that use its save helper).
+- The host and the controller never log keys: the host logs only paths,
+  counts and states, and the opt-in debug frame capture
+  (`OPENBOT_HEADLESS_DEBUG_FRAMES=1`) masks secret-looking JSON fields
+  (`apiKey`, `token`, `password`, `secret`, ...) before printing.
+- Durable fix (follow-up, not implemented here): move the keys out of the
+  JSON into the host keystore and have opencode read them from there, so a
+  plaintext file with live keys stops existing on disk.
 
 ## Running several bots
 
