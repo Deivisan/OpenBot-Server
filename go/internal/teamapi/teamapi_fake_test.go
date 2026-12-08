@@ -90,6 +90,22 @@ func (f *fakeStore) Agent(ctx context.Context, id string) (json.RawMessage, bool
 	return bot, ok, nil
 }
 
+// AgentModel reads the "model" field of the agent's bot JSON ("" when the
+// agent is unknown or the JSON carries no model). Tests that need a model
+// put it in the bot JSON passed to addAgent.
+func (f *fakeStore) AgentModel(ctx context.Context, id string) (string, error) {
+	bot, ok := f.agents[id]
+	if !ok {
+		return "", nil
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(bot, &parsed); err != nil {
+		return "", nil
+	}
+	model, _ := parsed["model"].(string)
+	return model, nil
+}
+
 func (f *fakeStore) ListTasks(ctx context.Context, agentID string) ([]Task, error) {
 	if _, ok := f.agents[agentID]; !ok {
 		return nil, ErrAgentNotFound
