@@ -2323,9 +2323,23 @@ async fn harness_crud_extras(
         json!({"query": "seed"}),
     )
     .await;
+    // An earlier extras step deletes `seed-user-1`, so the seed assistant
+    // message is the one hit left; the unit tests cover multi-row paging.
+    let thread_hit = xbody(&thread_search)
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(|results| {
+            results.iter().any(|result| {
+                result
+                    .get("message")
+                    .and_then(|message| message.get("id"))
+                    .and_then(Value::as_str)
+                    == Some("seed-turn-1:assistant")
+            })
+        });
     let ok = xstatus(&thread_search) == Some(200)
-        && xbody(&thread_search).get("results").and_then(Value::as_array).is_some()
-        && xbody(&thread_search).get("total").and_then(Value::as_u64).is_some_and(|total| total >= 2);
+        && thread_hit
+        && xbody(&thread_search).get("total").and_then(Value::as_u64).is_some_and(|total| total >= 1);
     xverdict(&mut failures, "extras-thread-search", &thread_search, ok,
         format!("status={:?} body={}", xstatus(&thread_search), short_json(&xbody(&thread_search))));
 
