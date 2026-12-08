@@ -1,3 +1,7 @@
+// The compatibility `json!` in rpc.rs nests the whole capabilities array
+// (100+ entries); the default macro recursion limit (128) is too small.
+#![recursion_limit = "256"]
+
 //! openbot-headlessd — the OpenBot headless host in Rust.
 //!
 //! Same contract as `bun run packages/server-headless/src/main.ts`:
