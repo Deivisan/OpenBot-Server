@@ -1862,6 +1862,17 @@ fn is_secret_key(key: &str) -> bool {
 fn redact_value(value: &mut Value) {
     match value {
         Value::Object(map) => {
+            // MCP/env pair arrays carry credentials as {"key","value"}
+            // objects: neither field name looks secret, so mask the value
+            // when the key names a credential.
+            let pair_secret = matches!(
+                (map.get("key").and_then(Value::as_str), map.get("value")),
+                (Some(k), Some(v)) if v.is_string() && is_secret_key(k)
+            );
+            if pair_secret {
+                map.insert("value".to_string(), Value::String("***".to_string()));
+                return;
+            }
             for (key, val) in map.iter_mut() {
                 if is_secret_key(key) && val.is_string() {
                     *val = Value::String("***".to_string());
@@ -2667,6 +2678,16 @@ mod tests {
         assert!(redacted.contains("\"n\":1"));
         assert!(!redacted.contains("sk-live-123"));
         assert!(!redacted.contains("abc"));
+    }
+
+    #[test]
+    fn redact_secrets_masks_mcp_pair_values() {
+        let redacted = redact_secrets(
+            r#"{"env":[{"key":"API_TOKEN","value":"sk-live-123"},{"key":"PLAIN","value":"keep-me"}],"headers":[{"key":"Authorization","value":"Bearer abc"}]}"#,
+        );
+        assert!(!redacted.contains("sk-live-123"), "{redacted}");
+        assert!(!redacted.contains("Bearer abc"), "{redacted}");
+        assert!(redacted.contains("keep-me"), "{redacted}");
     }
 
     #[test]

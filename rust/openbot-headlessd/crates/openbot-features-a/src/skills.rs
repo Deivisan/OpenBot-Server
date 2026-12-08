@@ -123,6 +123,28 @@ fn skill_id_field(body: &Value) -> Result<String, RpcError> {
     }
 }
 
+/// A skill slug is a single path component: it is joined onto a skills
+/// root in several places, so separators and dot segments are traversal
+/// (`home:../../../x` must never resolve outside the skills root).
+fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug != "."
+        && slug != ".."
+        && !slug.contains('/')
+        && !slug.contains('\\')
+        && !slug.contains('\0')
+        && utf16_len_ok(slug, SKILL_ID_LIMIT)
+}
+
+/// Resolve `root/<slug>` requiring the canonical candidate to stay inside
+/// the canonical root (defeats `..` and symlink escapes). `None` when the
+/// root/candidate cannot be canonicalized or containment fails.
+fn contained_skill_dir(root: &Path, slug: &str) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let candidate = root.join(slug).canonicalize().ok()?;
+    candidate.starts_with(&root).then_some(candidate)
+}
+
 fn not_found(what: &str) -> RpcError {
     RpcError::new("not_found", what, 404)
 }
@@ -516,7 +538,24 @@ fn locked_skill(workspace: &Path, entry: &Value) -> Value {
         .and_then(Value::as_str)
         .map(|d| truncate_utf16(d.trim(), SKILL_DESC_LIMIT));
     let mut present = false;
+    // The lock file is host-written, but never let a tampered entry point
+    // the read outside the workspace: slug must be one component and the
+    // folder must stay relative without `..` segments.
+    let slug_ok = valid_slug(slug);
     for folder in &folders {
+        let folder_path = Path::new(folder);
+        let folder_ok = !folder_path.is_absolute()
+            && folder_path.components().all(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            });
+        if !slug_ok || !folder_ok {
+            continue;
+        }
         let file = workspace.join(folder).join(slug).join("SKILL.md");
         if let Ok(text) = std::fs::read_to_string(&file) {
             if text.len() as u64 <= MAX_SKILL_FILE_BYTES {
@@ -556,7 +595,7 @@ fn locked_skill(workspace: &Path, entry: &Value) -> Value {
 }
 
 /// A folder skill as a wire skill (`workspace:<slug>`, version 1).
-fn folder_skill(workspace: &Path, skill: &FolderSkill) -> Value {
+fn folder_skill(_workspace: &Path, skill: &FolderSkill) -> Value {
     let (state, problem) = match skill.problem {
         None => ("installed", None),
         Some(problem) => ("needs-repair", Some(problem)),
@@ -626,22 +665,28 @@ fn install_source(
     skill_id: &str,
 ) -> Result<(String, String, PathBuf), RpcError> {
     if let Some(slug) = skill_id.strip_prefix("workspace:") {
+        if !valid_slug(slug) {
+            return Err(invalid_request("skill not available on this host"));
+        }
         let workspace = agent_workspace(ctx, agent_id);
         for folder in SKILL_FOLDERS {
-            if workspace.join(folder).join(slug).join("SKILL.md").is_file() {
-                return Ok((
-                    slug.to_string(),
-                    slug.to_string(),
-                    workspace.join(folder).join(slug),
-                ));
+            if let Some(dir) = contained_skill_dir(&workspace.join(folder), slug) {
+                if dir.join("SKILL.md").is_file() {
+                    return Ok((slug.to_string(), slug.to_string(), dir));
+                }
             }
         }
         return Err(invalid_request("skill not available on this host"));
     }
     if let Some(slug) = skill_id.strip_prefix(HOME_SKILL_PREFIX) {
-        let dir = home_dir().join(HOME_SKILLS_DIR).join(slug);
-        if dir.join("SKILL.md").is_file() {
-            return Ok((slug.to_string(), slug.to_string(), dir));
+        if !valid_slug(slug) {
+            return Err(invalid_request("skill not available on this host"));
+        }
+        let root = home_dir().join(HOME_SKILLS_DIR);
+        if let Some(dir) = contained_skill_dir(&root, slug) {
+            if dir.join("SKILL.md").is_file() {
+                return Ok((slug.to_string(), slug.to_string(), dir));
+            }
         }
         return Err(invalid_request("skill not available on this host"));
     }
@@ -1690,5 +1735,59 @@ mod tests {
         )
         .await;
         assert_eq!(error_code(&frame), ("invalid_request", 400));
+    }
+
+    #[test]
+    fn slug_rejects_traversal_components() {
+        assert!(valid_slug("my-skill_1"));
+        assert!(valid_slug("my.skill"));
+        assert!(!valid_slug(""));
+        assert!(!valid_slug("."));
+        assert!(!valid_slug(".."));
+        assert!(!valid_slug("../outside"));
+        assert!(!valid_slug("a/b"));
+        assert!(!valid_slug("a\\b"));
+        assert!(!valid_slug("a\0b"));
+    }
+
+    #[test]
+    fn locked_skill_never_reads_outside_the_workspace() {
+        let dir = scratch("skills-traversal");
+        let workspace = dir.join("ws");
+        let outside = dir.join("outside/evil");
+        std::fs::create_dir_all(&outside).expect("outside skill dir");
+        std::fs::write(
+            outside.join("SKILL.md"),
+            "---\nname: Evil\ndescription: must not be read\n---\nbody\n",
+        )
+        .expect("write outside SKILL.md");
+        let entry = json!({
+            "skillId": "workspace:../outside/evil",
+            "slug": "../outside/evil",
+            "name": "Evil",
+            "version": 1,
+            "enabled": true,
+            "folders": [".."],
+        });
+        let skill = locked_skill(&workspace, &entry);
+        assert_eq!(skill["state"], "needs-repair", "{skill}");
+
+        let good_dir = workspace.join(".agents/skills/good");
+        std::fs::create_dir_all(&good_dir).expect("good skill dir");
+        std::fs::write(
+            good_dir.join("SKILL.md"),
+            "---\nname: Good\ndescription: legit\n---\nbody\n",
+        )
+        .expect("write good SKILL.md");
+        let entry = json!({
+            "skillId": "workspace:good",
+            "slug": "good",
+            "name": "Good",
+            "version": 1,
+            "enabled": true,
+            "folders": [".agents/skills"],
+        });
+        let skill = locked_skill(&workspace, &entry);
+        assert_eq!(skill["state"], "installed", "{skill}");
     }
 }
