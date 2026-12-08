@@ -38,9 +38,7 @@ attributed route that does not match an arm of the same method and length
 (literal equal or dynamic segment) is a failure.
 
 Capabilities that have routes and are actually served but are not advertised
-are reported as informational only.  `pending-prompts-v1` is excluded on
-purpose: the host has the route (`{prompts: []}`) but cannot advertise it while
-ACP exposes no pending prompt source (documented in AGENTS.md).
+are reported as informational only.
 
 stdlib only; Python 3.
 """
@@ -53,7 +51,9 @@ from pathlib import Path
 
 DEFAULT_RPC = "rust/openbot-headlessd/src/rpc.rs"
 DEFAULT_PROTOCOL = "packages/contracts/src"
-INFORMATIONAL_EXCEPTIONS = {"pending-prompts-v1"}
+# Served-but-unadvertised capabilities the gate reports as informational
+# only (empty: every served capability is advertised).
+INFORMATIONAL_EXCEPTIONS = set()
 MAX_EXPANSIONS = 64
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
