@@ -1,0 +1,235 @@
+package connectorscheck
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/connectors"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+)
+
+// testRoutesService builds a connectors.Service wired like the host
+// does at startup: a GitHub service on the fake OAuth server, a
+// messaging registry with no drivers, and the WhatsApp service.
+func testRoutesService(t *testing.T) *connectors.Service {
+	t.Helper()
+	s := newGitHubTestServer(t, deviceCodeOK("ABCD-EFGH", "https://github.com/login/device", 5), tokenPendingThenOK(t, 0))
+	reg := connectors.NewRegistry()
+	wa := connectors.NewWhatsAppService()
+	return &connectors.Service{
+		GitHub:    testGitHubService(s),
+		Messaging: reg,
+		WhatsApp:  wa,
+		Channels:  connectors.NewChannelRouter(reg, wa),
+	}
+}
+
+func findRoute(t *testing.T, routes []teamapi.Route, method, pattern string) teamapi.Route {
+	t.Helper()
+	for _, r := range routes {
+		if r.Method == method && r.Pattern == pattern {
+			return r
+		}
+	}
+	t.Fatalf("route %s %s not found", method, pattern)
+	return teamapi.Route{}
+}
+
+// callRoute invokes one route handler with a JSON body.
+func callRoute(t *testing.T, route teamapi.Route, body string) (teamapi.Result, error) {
+	t.Helper()
+	return route.Handler(context.Background(), teamapi.Request{
+		Method: route.Method,
+		Path:   route.Pattern,
+		Body:   json.RawMessage(body),
+	})
+}
+
+func checkRouteError(t *testing.T, err error, code string, status int) {
+	t.Helper()
+	te := asTeamAPIError(t, err)
+	if te.Code != code || te.Status != status {
+		t.Errorf("error = %v (code %q status %d), want code %q status %d", err, te.Code, te.Status, code, status)
+	}
+}
+
+func TestCheckRoutesTable(t *testing.T) {
+	// The route table: 25 POST routes, 12 connectors-v1 + 13
+	// whatsapp-connector-v1, every route with a handler, no duplicate.
+	svc := testRoutesService(t)
+	routes := connectors.Routes(svc)
+	if len(routes) != 25 {
+		t.Fatalf("len(Routes) = %d, want 25", len(routes))
+	}
+	seen := map[string]bool{}
+	counts := map[string]int{}
+	for _, r := range routes {
+		if r.Method != "POST" {
+			t.Errorf("route %s %s: method %q, want POST", r.Method, r.Pattern, r.Method)
+		}
+		if !strings.HasPrefix(r.Pattern, "/v1/admin/connectors/") {
+			t.Errorf("route %s: pattern %q, want it under /v1/admin/connectors/", r.Method, r.Pattern)
+		}
+		if r.Handler == nil {
+			t.Errorf("route %s %s has a nil handler", r.Method, r.Pattern)
+		}
+		key := r.Method + " " + r.Pattern
+		if seen[key] {
+			t.Errorf("duplicate route %s", key)
+		}
+		seen[key] = true
+		counts[r.Capability]++
+	}
+	if counts[connectors.CapabilityConnectors] != 12 {
+		t.Errorf("connectors-v1 routes = %d, want 12", counts[connectors.CapabilityConnectors])
+	}
+	if counts[connectors.CapabilityWhatsApp] != 13 {
+		t.Errorf("whatsapp-connector-v1 routes = %d, want 13", counts[connectors.CapabilityWhatsApp])
+	}
+}
+
+func TestCheckRoutesGitHub(t *testing.T) {
+	svc := testRoutesService(t)
+	routes := connectors.Routes(svc)
+
+	// status: honest disconnected, available, no login, install URL
+	// from the app slug — no network, under 10 s, like the Bun check.
+	res, err := callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/github/status"), "")
+	if err != nil {
+		t.Fatalf("github/status: %v", err)
+	}
+	if res.Status != 200 {
+		t.Fatalf("github/status status = %d, want 200", res.Status)
+	}
+	status, ok := res.Body.(connectors.GitHubStatus)
+	if !ok {
+		t.Fatalf("github/status body = %#v, want GitHubStatus", res.Body)
+	}
+	if !status.Available || status.State != "disconnected" {
+		t.Errorf("status = %+v, want available + disconnected", status)
+	}
+	if status.Login != nil || status.UserCode != nil {
+		t.Errorf("status = %+v, want no login and no user code while disconnected", status)
+	}
+	if status.InstallURL == nil || !strings.Contains(*status.InstallURL, connectors.DefaultGitHubAppSlug) {
+		t.Errorf("install URL = %v, want it built from the app slug %q", status.InstallURL, connectors.DefaultGitHubAppSlug)
+	}
+
+	// status with a body is refused (the route takes an empty body).
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/github/status"), `{"x":1}`)
+	checkRouteError(t, err, "invalid_request", 400)
+
+	// repositories without a token: honest 400 (unsupported), never a 500.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/github/repositories"), "")
+	checkRouteError(t, err, "unsupported", 400)
+
+	// A non-object body is refused.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/github/status"), `[1,2]`)
+	checkRouteError(t, err, "invalid_request", 400)
+}
+
+func TestCheckRoutesMessaging(t *testing.T) {
+	svc := testRoutesService(t)
+	routes := connectors.Routes(svc)
+
+	// overview: 200 with an empty connections list for slack.
+	res, err := callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/overview"), `{"platform":"slack"}`)
+	if err != nil {
+		t.Fatalf("messaging/overview: %v", err)
+	}
+	if res.Status != 200 {
+		t.Fatalf("messaging/overview status = %d, want 200", res.Status)
+	}
+	body, ok := res.Body.(map[string]any)
+	if !ok {
+		t.Fatalf("overview body = %#v, want a map", res.Body)
+	}
+	conns, ok := body["connections"].([]connectors.MessagingConnection)
+	if !ok || conns == nil || len(conns) != 0 {
+		t.Errorf("connections = %#v, want an empty list", body["connections"])
+	}
+
+	// Unknown platform and missing platform are 400s.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/overview"), `{"platform":"irc"}`)
+	checkRouteError(t, err, "invalid_request", 400)
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/overview"), `{}`)
+	checkRouteError(t, err, "invalid_request", 400)
+
+	// connect with no relay: honest unsupported 400.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/connect"), `{"platform":"slack"}`)
+	checkRouteError(t, err, "unsupported", 400)
+
+	// complete with a bad nonce: refused.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/complete"),
+		`{"platform":"slack","nonce":"no-such-nonce","grant":"g"}`)
+	checkRouteError(t, err, "invalid_request", 400)
+
+	// disconnect of an unknown workspace: 404.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/disconnect"),
+		`{"platform":"slack","workspaceId":"ws-unknown"}`)
+	checkRouteError(t, err, "not_found", 404)
+
+	// orchestrator with no assignment: honest unsupported 400.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/orchestrator"),
+		`{"platform":"slack","workspaceId":"ws-1"}`)
+	checkRouteError(t, err, "unsupported", 400)
+}
+
+func TestCheckRoutesWhatsApp(t *testing.T) {
+	svc := testRoutesService(t)
+	routes := connectors.Routes(svc)
+
+	// overview: 200, empty.
+	res, err := callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/whatsapp/overview"), "")
+	if err != nil {
+		t.Fatalf("whatsapp/overview: %v", err)
+	}
+	if res.Status != 200 {
+		t.Fatalf("whatsapp/overview status = %d, want 200", res.Status)
+	}
+	ov, ok := res.Body.(connectors.WhatsAppOverview)
+	if !ok {
+		t.Fatalf("overview body = %#v, want WhatsAppOverview", res.Body)
+	}
+	if len(ov.Connections) != 0 || len(ov.Accounts) != 0 {
+		t.Errorf("overview = %+v, want empty", ov)
+	}
+
+	// link/state: idle.
+	res, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/whatsapp/link/state"), "")
+	if err != nil || res.Status != 200 {
+		t.Fatalf("link/state = (%v, %v), want 200", res, err)
+	}
+	state, ok := res.Body.(connectors.WhatsAppLinkState)
+	if !ok || state.Status != "idle" {
+		t.Errorf("link state = %#v, want idle", res.Body)
+	}
+
+	// link/start qr: no runtime, honest unsupported.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/whatsapp/link/start"),
+		`{"method":"qr","ownNumber":false}`)
+	checkRouteError(t, err, "unsupported", 400)
+	// A bad method is invalid, and ownNumber is required.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/whatsapp/link/start"),
+		`{"method":"smoke-signal","ownNumber":false}`)
+	checkRouteError(t, err, "invalid_request", 400)
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/whatsapp/link/start"),
+		`{"method":"qr"}`)
+	checkRouteError(t, err, "invalid_request", 400)
+
+	// groups/disconnect of an unknown workspace: 404.
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/whatsapp/groups"),
+		`{"workspaceId":"ws-unknown"}`)
+	checkRouteError(t, err, "not_found", 404)
+	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/whatsapp/disconnect"),
+		`{"workspaceId":"ws-unknown"}`)
+	checkRouteError(t, err, "not_found", 404)
+
+	// link/cancel is a no-op 200 with an empty body.
+	res, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/whatsapp/link/cancel"), "")
+	if err != nil || res.Status != 200 {
+		t.Errorf("link/cancel = (%v, %v), want 200", res, err)
+	}
+}
