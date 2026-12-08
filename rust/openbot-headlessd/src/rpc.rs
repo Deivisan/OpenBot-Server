@@ -868,6 +868,7 @@ async fn dispatch_http(
                         "host-timezone-v1",
                         "agent-instructions-v1",
                         "background-processes-v1",
+                        "agent-background-work-v1",
                         "agent-usage-limit-v1",
                         "agent-memory-limit-v1",
                         "agent-task-limit-v1",
@@ -902,6 +903,7 @@ async fn dispatch_http(
                         "conversation-unread",
                         "chat-history-v1",
                         "agent-active-queues-v1",
+                        "agent-activity",
                         "agent-plan-card-v1",
                         "agent-new-chat-v1",
                         "agent-builtin-memory-v1",
@@ -7527,6 +7529,124 @@ fn snapshot_avatar_hue(value: &Value) -> Value {
 /// to the 256 KiB transport budget (AGENT_RUNTIME_SNAPSHOT_BYTES_LIMIT)
 /// before a sequence number is allocated, so the frame sequence stream
 /// never gains a gap from a dropped snapshot.
+/// Queue-derived activity for the runtime snapshot: the host's only live
+/// per-agent turn state is the in-memory queue (the `projection_turns` /
+/// `projection_thread_activities` tables are not written by this host, and
+/// `projection_threads.active_turn_id` is never set to a turn id), so the
+/// snapshot's `activeTurns`, `work` and `backgroundWork` are aggregated
+/// from the queue snapshots instead of the projections.
+///
+/// * `activeTurns`: one `{botId, threadId, turnId}` per running delivery
+///   whose agent has a thread; the turn id is the delivery's `turnId` or,
+///   when the worker has not recorded one yet, its `messageId` (the same
+///   fallback the queue worker uses).
+/// * `work`: one `{id, botId, turnId, status, text, error}` per delivery
+///   (running or queued); queued work reports `status: "starting"` and a
+///   null turn (no turn has started), running work `"running"`. `text` is
+///   the delivery text truncated to 240 UTF-16 units, the runtime
+///   snapshot's text budget.
+/// * `backgroundWork`: one `{botId, taskId: null, since}` per agent with
+///   pending work, `since` = the oldest delivery's creation time as epoch
+///   milliseconds. `taskId` is null because queue deliveries are not tasks
+///   (tasks live in `projection_agent_threads`); the entry exists so the
+///   app can badge an agent that owes work while it is not the active one.
+///
+/// Pure over its inputs so the shape is unit-tested without a live queue.
+fn snapshot_activity(
+    thread_by_agent: &[(String, String)],
+    queue_snapshots: &[Value],
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let mut active_turns = Vec::new();
+    let mut work = Vec::new();
+    let mut background_work = Vec::new();
+    for snap in queue_snapshots {
+        let Some(agent_id) = snap.get("botId").and_then(Value::as_str) else {
+            continue;
+        };
+        if agent_id.is_empty() || !is_identifier(agent_id) {
+            continue;
+        }
+        let Some(deliveries) = snap.get("deliveries").and_then(Value::as_array) else {
+            continue;
+        };
+        if deliveries.is_empty() {
+            continue;
+        }
+        // `since` = when this agent's background work started (oldest
+        // delivery). An agent whose deliveries carry no parseable creation
+        // time gets no background-work entry.
+        let mut since: Option<i64> = None;
+        for delivery in deliveries {
+            if let Some(created) = delivery.get("createdAt").and_then(Value::as_str) {
+                if let Ok(ts) = DateTime::parse_from_rfc3339(created) {
+                    let ms = ts.timestamp_millis();
+                    since = Some(match since {
+                        Some(prev) => prev.min(ms),
+                        None => ms,
+                    });
+                }
+            }
+        }
+        if let Some(ms) = since {
+            background_work.push(json!({
+                "botId": agent_id,
+                "taskId": Value::Null,
+                "since": ms,
+            }));
+        }
+        for delivery in deliveries {
+            let id = delivery.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() || !is_identifier(id) {
+                continue;
+            }
+            let status = delivery.get("status").and_then(Value::as_str).unwrap_or("");
+            let text = delivery.get("text").and_then(Value::as_str).unwrap_or("");
+            let turn_id = delivery
+                .get("turnId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    if status == "running" {
+                        delivery
+                            .get("messageId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                });
+            work.push(json!({
+                "id": id,
+                "botId": agent_id,
+                "turnId": turn_id.clone().map(Value::String).unwrap_or(Value::Null),
+                "status": if status == "running" { "running" } else { "starting" },
+                "text": truncate_utf16(text, 240),
+                "error": Value::Null,
+            }));
+            if status == "running" {
+                if let (Some(thread_id), Some(turn)) = (
+                    thread_by_agent
+                        .iter()
+                        .find(|(a, _)| a == agent_id)
+                        .map(|(_, t)| t.as_str()),
+                    turn_id.as_deref(),
+                ) {
+                    if is_identifier(thread_id) && is_identifier(turn) {
+                        active_turns.push(json!({
+                            "botId": agent_id,
+                            "threadId": thread_id,
+                            "turnId": turn,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    (active_turns, work, background_work)
+}
+
 async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
     let agents = load_agents(ctx).await.unwrap_or_default();
     let mut bots: Vec<Value> = Vec::new();
@@ -7615,10 +7735,25 @@ async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
         }
     }
 
+    // Queue-derived activity: the only live per-agent turn state the host
+    // has (see `snapshot_activity`). One snapshot read per agent with
+    // pending work; agents with an empty queue contribute nothing.
+    let mut queue_snapshots = Vec::new();
+    for agent_id in crate::queue::active_agents().await {
+        queue_snapshots.push(crate::queue::snapshot(&agent_id).await);
+    }
+    let thread_by_agent: Vec<(String, String)> = agents
+        .iter()
+        .filter_map(|a| a.thread_id.as_ref().map(|t| (a.id.clone(), t.clone())))
+        .collect();
+    let (active_turns, work, background_work) =
+        snapshot_activity(&thread_by_agent, &queue_snapshots);
+
     let mut snapshot = json!({
         "bots": bots,
-        "activeTurns": [],
-        "work": [],
+        "activeTurns": active_turns,
+        "work": work,
+        "backgroundWork": background_work,
         "latestMessages": latest_messages,
         "attentionComplete": true,
         "pendingPrompts": [],
@@ -8576,6 +8711,76 @@ mod tests {
         );
         assert_eq!(missing["error"]["status"], 404, "{missing}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Queue snapshots aggregate into the runtime snapshot's activity:
+    /// a running delivery is an active turn and running work, a queued
+    /// one is starting work, and every agent with pending work gets a
+    /// background-work entry dated at its oldest delivery.
+    #[test]
+    fn snapshot_activity_aggregates_queue_deliveries() {
+        let threads = vec![
+            ("agent-1".to_string(), "t-1".to_string()),
+            ("agent-2".to_string(), "t-2".to_string()),
+        ];
+        let snapshots = vec![
+            json!({
+                "botId": "agent-1",
+                "deliveries": [
+                    {"id": "d-1", "messageId": "m-1", "status": "running",
+                     "turnId": "turn-1", "text": "hello",
+                     "createdAt": "2026-01-03T00:00:00.000Z"},
+                    {"id": "d-2", "messageId": "m-2", "status": "queued",
+                     "turnId": null, "text": "second",
+                     "createdAt": "2026-01-03T00:01:00.000Z"},
+                ],
+            }),
+            json!({
+                "botId": "agent-2",
+                "deliveries": [
+                    {"id": "d-3", "messageId": "m-3", "status": "queued",
+                     "turnId": null, "text": "third",
+                     "createdAt": "2026-01-03T00:02:00.000Z"},
+                ],
+            }),
+            // No thread for agent-3: its running delivery is work and
+            // background work, but never an active turn.
+            json!({
+                "botId": "agent-3",
+                "deliveries": [
+                    {"id": "d-4", "messageId": "m-4", "status": "running",
+                     "turnId": "turn-4", "text": "fourth",
+                     "createdAt": "2026-01-03T00:02:00.000Z"},
+                ],
+            }),
+            json!({"botId": "agent-4", "deliveries": []}),
+        ];
+        let (active_turns, work, background_work) = snapshot_activity(&threads, &snapshots);
+        assert_eq!(
+            active_turns,
+            vec![json!({"botId": "agent-1", "threadId": "t-1", "turnId": "turn-1"})]
+        );
+        assert_eq!(
+            work,
+            vec![
+                json!({"id": "d-1", "botId": "agent-1", "turnId": "turn-1",
+                       "status": "running", "text": "hello", "error": null}),
+                json!({"id": "d-2", "botId": "agent-1", "turnId": null,
+                       "status": "starting", "text": "second", "error": null}),
+                json!({"id": "d-3", "botId": "agent-2", "turnId": null,
+                       "status": "starting", "text": "third", "error": null}),
+                json!({"id": "d-4", "botId": "agent-3", "turnId": "turn-4",
+                       "status": "running", "text": "fourth", "error": null}),
+            ]
+        );
+        assert_eq!(
+            background_work,
+            vec![
+                json!({"botId": "agent-1", "taskId": null, "since": 1767398400000_i64}),
+                json!({"botId": "agent-2", "taskId": null, "since": 1767398520000_i64}),
+                json!({"botId": "agent-3", "taskId": null, "since": 1767398520000_i64}),
+            ]
+        );
     }
 
     #[tokio::test]
