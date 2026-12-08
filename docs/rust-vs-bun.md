@@ -299,7 +299,7 @@ Go**, against a 350 MB Bun host, a ~430 MB agent and a ~900 MB app.
 
 ### The full host, same device
 
-| | Bun host (default) | Rust host (`openbot-headlessd` 0.0.4) |
+| | Bun host (default) | Rust host (`openbot-headlessd` 0.0.5) |
 |---|---:|---:|
 | Host process RSS | 341–354 MB | **1.0 MB** |
 | Whole tree (host + `opencode acp` + `serve`) | **722–728 MB** | **~503 MB** |

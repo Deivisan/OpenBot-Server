@@ -66,10 +66,28 @@ Abra o painel e deixe o host ocupado por alguns segundos (um turno). O painel **
 piscar "Desligado" quando a resposta do status atrasar; ele mantém o último estado e
 mostra "sem resposta — último estado conhecido".
 
-## O que ainda não está corrigido (não é regressão)
+## 7. Superfície 0.0.5 (app Android)
 
-- Ponte WebRTC: backpressure no `send`, `resumed` no `peer-ready`, `permission_denied` e
-  canal `desktop` fatais (issue #9).
-- Mobile Connect no host headless: retorna `null` (issue #9).
-- Capabilities ausentes: sidebar pins, context compaction sizes, check scripts se
-  `routineRunPlaces` não estiver no `main.ts` do fork pinado.
+Com o host Rust ativo (`openbot-host-mode status` → `rust`), no app:
+
+1. `openbot-headless status | grep -E 'version|host_impl'` → `0.0.5-headless` e `host_impl=rust`.
+2. Chat: mandar mensagem (streaming), **anexar arquivo**, interromper turno.
+3. Tasks: abrir a aba Tasks, criar task, responder na thread e mandar reply com anexo.
+4. Rotinas: abrir o canvas (flows), salvar posição, conectar link, criar uma rotina
+   "once" e apagar.
+5. Fila: mandar 2 mensagens rápido; com o host ocupado a segunda aparece como `queued`.
+
+Nada disso reinicia produção. Para provar a persistência da fila, use instância
+isolada (`OPENBOT_HEADLESS_CONTROL_DIR`/`OPENBOT_HEADLESS_WORKDIR` em `/tmp`):
+enfileirar, matar o host, subir de novo e ver a entrega voltar como `queued`.
+
+## O que ainda não está feito (por decisão, não é regressão)
+
+- **Mobile Connect** no host headless retorna `null` (issue #9) — é o único item de app
+  que continua vazio.
+- **Canais/conectores, push/live-activity, browser, voz live, desktop remoto, adapters
+  de protocolo 4–8** — fora de escopo por decisão (ROADMAP P2/P3).
+- **Admin de providers/MCP/skills e host admin** — o `opencode.json` é a fonte de verdade
+  e o painel/`openbotctl` já gerenciam o aparelho (ROADMAP P2).
+- `queue-hold-v1`, `ui-blocks-v1`, `context-usage-v1` e afins: **não anunciados** porque o
+  host não tem produtor para o campo; anunciar daria botão que falha.
