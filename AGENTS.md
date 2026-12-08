@@ -18,6 +18,15 @@ no servidor do OpenBot. Entrega três coisas que saem juntas:
 
 Troca: `openbot-host-mode rust|bun`. Release só vale com os dois verdes.
 
+> **Branch `go` (2026-12-08): papel redefinido.** O Rust foi arquivado
+> (branch `rust` = blueprint) e o Bun virou o host shipped (branch `bun`,
+> wave2 completa e deployada). Nesta branch o Go deixa de ser sidecar
+> atrás do Rust e vira **candidato a host completo** (`host_impl=go`),
+> incluindo os módulos da wave2. Brief completo, fases e critérios:
+> [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md) — esse
+> arquivo é também o log vivo de progresso da migração. O esqueleto em
+> `go/` é só o ponto de partida; nada aqui está deployado.
+
 ## Repositórios
 
 - **Este** = produto: módulo, controller, host Rust, docs, releases. Uma branch: `master`.
