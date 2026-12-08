@@ -55,7 +55,7 @@ Environment:
   OPENBOT_HEADLESS_WORKDIR      cwd for the agent, must exist (/opt/openbot)
   OPENBOT_HEADLESS_ACP_BIN      agent binary            (opencode)
   OPENBOT_HEADLESS_LOG          log file for /v1/logs   (unset)
-  OPENBOT_HEADLESS_VERSION      version reported        (0.0.4-headless)
+  OPENBOT_HEADLESS_VERSION      version reported        (0.0.5-headless)
   OPENBOT_HEADLESS_WARMUP       0 = no agent at boot   (unset = warm)
 
 Routes: /v1/status /v1/health /v1/metrics /v1/models /v1/model /v1/chat /v1/cancel /v1/logs";
@@ -323,7 +323,7 @@ async fn run() -> anyhow::Result<()> {
         "/run/openbot-headless",
     ));
     let workdir = PathBuf::from(env_or("OPENBOT_HEADLESS_WORKDIR", "/opt/openbot"));
-    let version = env_or("OPENBOT_HEADLESS_VERSION", "0.0.4-headless");
+    let version = env_or("OPENBOT_HEADLESS_VERSION", "0.0.5-headless");
     let acp_bin = env_or("OPENBOT_HEADLESS_ACP_BIN", "opencode");
     let log_path = std::env::var("OPENBOT_HEADLESS_LOG")
         .ok()

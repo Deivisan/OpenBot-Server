@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased — Rust host: the app's daily surface closes
+## 0.0.5-rust — 2026-12-07
+
+The app's daily surface closes in this release: 73 capabilities are advertised and
+`scripts/verify-headless.sh` is green at 194 tests (unit tests, fake-agent ACP and the
+offline remote e2e).
+
+- **Task/thread remainder:** `agent-thread-replies-v1`, `agent-thread-files-v1`,
+  `agent-thread-requests-v1` and `agent-waits-v1` close the thread surface — replies,
+  attached files, requests and waits now round-trip with the task.
+- **Routines:** `routine-flows-v1`, `routine-flow-stop-v1`, `routine-run-command-v1`,
+  `routine-pause-reasons-v1`, `routine-run-place-v1`, `routines-once-v1`,
+  `routine-results-v1` and `routine-recovery-v1` cover flows, stopping a flow, command
+  runs, pause reasons, run places, one-shot schedules, results and recovery after a
+  restart.
+- **Chat/admin:** `agent-plan-card-v1` and `agent-active-queues-v1` expose plan cards and
+  the active queue view.
+- `delete_thread`/`delete_agent` now clear `projection_turns`,
+  `projection_thread_activities`, `projection_thread_read_baselines` and
+  `projection_provider_sessions`, so a recreated thread starts clean.
+- `settings::mutate` serialises the read-modify-write per section, so concurrent writes
+  cannot lose an update.
+- Pending queue deliveries persist in `projection_queue_deliveries` and come back as
+  `queued` after a restart, never as a phantom `running` turn.
 
 Five capabilities now answer end to end, validated offline by `scripts/verify-headless.sh`
 (unit tests, fake-agent ACP and the remote e2e):

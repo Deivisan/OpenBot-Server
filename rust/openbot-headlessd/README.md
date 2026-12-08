@@ -5,7 +5,7 @@ project depends on. The **agent stays TypeScript** (`opencode acp`): only the ho
 process changed.
 
 ```
-openbot-headlessd 0.0.4  ·  1.2 MB binary  ·  5 MB RSS idle  ·  17 threads (16 cores)
+openbot-headlessd 0.0.5  ·  1.2 MB binary  ·  5 MB RSS idle  ·  17 threads (16 cores)
 ```
 
 Measured against the Bun host on the same machine and workload (see
@@ -284,7 +284,7 @@ Environment it reads:
 | `OPENBOT_HEADLESS_WORKDIR` | `/opt/openbot` (the ACP cwd) |
 | `OPENBOT_HEADLESS_ACP_BIN` | `opencode` (spawned as `opencode acp`) |
 | `OPENBOT_HEADLESS_LOG` | unset (enables `/v1/logs`) |
-| `OPENBOT_HEADLESS_VERSION` | `0.0.4-headless` |
+| `OPENBOT_HEADLESS_VERSION` | `0.0.5-headless` |
 
 ## Requirements (measured, not assumed)
 
