@@ -18,9 +18,24 @@ the two sides:
               several capabilities are reported but not attributed, because a
               route cannot be assigned to one of them without guessing.
 
-A capability with no routes in the contracts is a marker and passes.  Any
-attributed route that does not match an arm of the same length (literal equal
-or dynamic segment) is a failure.
+Routes are method-aware.  `adminRoute(...)` codecs are POST; helpers with a
+`method` parameter (`isXRoute(method, path)`) give the method through
+`method === "GET"` / `method !== "POST"` in the same function body; a call like
+`decode(..., "GET", "/v1/...")` gives the method for that literal.  When no
+method can be inferred, any method is accepted and a NOTE is printed rather
+than failing the check.
+
+`EXTRA_ROUTES` below documents legacy routes that live outside the codec map
+(e.g. `DELETE /v1/agents/{id}/memories` in the team API).  A `{name}` segment in
+the template is dynamic.  Missing legacy routes are reported as NOTE: they are
+tracked here so an audit cannot miss them, but they do not change the gate's
+fail count for this HEAD.
+
+A capability with no routes in the contracts is a marker (or a host-only
+capability not declared in the contracts) and passes with a NOTE.  A capability
+declared in a contract file with no routes and no marker hint fails.  Any
+attributed route that does not match an arm of the same method and length
+(literal equal or dynamic segment) is a failure.
 
 Capabilities that have routes and are actually served but are not advertised
 are reported as informational only.  `pending-prompts-v1` is excluded on
@@ -40,15 +55,43 @@ DEFAULT_RPC = "rust/openbot-headlessd/src/rpc.rs"
 DEFAULT_PROTOCOL = "packages/contracts/src"
 INFORMATIONAL_EXCEPTIONS = {"pending-prompts-v1"}
 MAX_EXPANSIONS = 64
+HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+
+# Legacy team-API routes that are not part of the capability's codec map, but
+# still belong to the capability.  See
+# `src/main/team-api/route-agent-memories.ts` (clear-all branch) and
+# `packages/contracts/src/team-api-routes.ts` (`agent.memories`) in the fork.
+# Format: capability -> [(method, "/v1/...")]; `{name}` matches any segment.
+EXTRA_ROUTES = {
+    "agent-memories-v1": [
+        ("DELETE", "/v1/agents/{id}/memories"),
+    ],
+}
 
 CAPABILITY_RE = re.compile(r'_CAPABILITY\s*=\s*"([^"]+)"')
 STRING_ROUTE_RE = re.compile(r'"(\/v1\/[^"\n]*)"' + r"|'(\/v1\/[^'\n]*)'")
-ARM_UNIT = r'\(\s*"[A-Z]+"(?:\s*\|\s*"[A-Z]+")*\s*,\s*\[[^\]]*\]\s*\)'
+METHOD_LIST = (
+    r'"(?:GET|POST|PUT|PATCH|DELETE)"'
+    r'(?:\s*\|\s*"(?:GET|POST|PUT|PATCH|DELETE)")*'
+)
+ARM_UNIT = r'\(\s*' + METHOD_LIST + r'\s*,\s*\[[^\]]*\]\s*\)'
 ARM_HEAD_RE = re.compile(
     r'(?m)^ {8}(?:' + ARM_UNIT + r'(?:\s*\|\s*' + ARM_UNIT + r')*)\s*=>'
 )
-ARM_BODY_RE = re.compile(
-    r'\(\s*"[A-Z]+"(?:\s*\|\s*"[A-Z]+")*\s*,\s*\[([^\]]*)\]\s*\)'
+ARM_BODY_RE = re.compile(r'\(\s*(' + METHOD_LIST + r')\s*,\s*\[([^\]]*)\]\s*\)')
+METHOD_COMPARE_RE = re.compile(
+    r'\bmethod\s*(?:===|!==)\s*("(?:GET|POST|PUT|PATCH|DELETE)")'
+)
+METHOD_CALL_ROUTE_RE = re.compile(
+    r'\(\s*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*[\'"](\/v1\/[^\'"\n]*)[\'"]'
+)
+METHOD_FUNCTION_RE = re.compile(
+    r'\bfunction\s+\w+\s*\([^)]*\)\s*(?::\s*[^\{]+\)?\s*)?\{'
+)
+ROUTE_DECLARATION_RE = re.compile(
+    r'adminRoute\s*\(|\bCODECS\s*:|\b[A-Z][A-Z0-9_]*_ROUTES\b'
+    r'|\bfunction\s+\w*[Rr]oute\s*\('
+    r'|decode\w*Http\w*\s*\(\s*"(?:GET|POST|PUT|PATCH|DELETE)"'
 )
 
 
@@ -126,9 +169,13 @@ def parse_served_arms(text):
     arms = []
     for head in ARM_HEAD_RE.finditer(body):
         for unit in ARM_BODY_RE.finditer(head.group(0)):
-            segments = parse_segments(unit.group(1))
-            if segments is not None:
-                arms.append(segments)
+            segments = parse_segments(unit.group(2))
+            if segments is None:
+                continue
+            for method in re.findall(
+                r'"(GET|POST|PUT|PATCH|DELETE)"', unit.group(1)
+            ):
+                arms.append((method, segments))
     return arms
 
 
@@ -228,7 +275,7 @@ def _expand_groups(pattern):
 
 
 def _regex_literals(text):
-    """Yield the source bodies of `/^\\/v1...$/` literal regexes."""
+    """Yield (source body, start index) of `/^\\/v1...$/` literal regexes."""
     bodies = []
     pos = 0
     start_re = re.compile(r"/\^\\/v1")
@@ -258,7 +305,7 @@ def _regex_literals(text):
             i += 1
         if body_end < 0:
             break
-        bodies.append(text[body_start:body_end])
+        bodies.append((text[body_start:body_end], body_start))
         pos = body_end + 1
     return bodies
 
@@ -302,9 +349,109 @@ def _string_route_segments(path):
     return [part for part in path.split("/") if part]
 
 
+def _find_brace_close(text, i):
+    """Index of the `}` closing the function body that starts at `i`."""
+    depth = 0
+    quote = None
+    escaped = False
+    while i < len(text):
+        c = text[i]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == quote:
+                quote = None
+        elif c in "\"'`":
+            quote = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _method_functions(text):
+    """Return (start, end, methods) for every function with a body."""
+    spans = []
+    for match in METHOD_FUNCTION_RE.finditer(text):
+        opening = text.find("{", match.start())
+        if opening < 0:
+            continue
+        close = _find_brace_close(text, opening)
+        if close < 0:
+            continue
+        methods = {
+            m.group(1).strip('"') for m in METHOD_COMPARE_RE.finditer(text[opening:close])
+        }
+        spans.append((match.start(), close, methods))
+    return spans
+
+
+def _method_calls(text):
+    """Map a route literal's start index to the method of its call site."""
+    positions = {}
+    for match in METHOD_CALL_ROUTE_RE.finditer(text):
+        positions[match.start(2)] = match.group(1)
+    return positions
+
+
+def _infer_contract_method(text, position, default, method_functions, method_calls):
+    """Infer the method of a route literal, or None when it cannot be inferred."""
+    if position in method_calls:
+        return method_calls[position]
+    for start, end, methods in method_functions:
+        if start <= position <= end:
+            # A path-only helper (no `method` check) does not promise a verb.
+            return next(iter(methods)) if len(methods) == 1 else None
+    return default
+
+
+def _template_segments(template):
+    """Parse `/v1/agents/{id}/memories`; `{id}` becomes a dynamic segment."""
+    segments = []
+    for part in template.split("/"):
+        if not part:
+            continue
+        if re.fullmatch(r"\{[A-Za-z_][A-Za-z0-9_]*\}", part):
+            segments.append(None)
+        else:
+            segments.append(part)
+    return segments
+
+
+def _is_marker(capability, text):
+    """Marker capabilities carry no routes by design (baseline/lists/data)."""
+    return bool(
+        re.search(r"(?i)marker|baseline|capabilit", capability)
+        or re.search(r"(?i)\bmarker\b|\bbaseline\b", text)
+        # A contract with no method-aware route helper and no codec/route
+        # constants is a data marker, e.g. `ipc-storage.ts` (`storage-v1`).
+        or not re.search(
+            r"\bfunction\s+\w+\s*\([^)]*\bmethod\b|\badminRoute\s*\(|_ROUTES\b",
+            text,
+        )
+    )
+
+
 def collect_contracts(protocol_dir):
-    """Return {capability: [route segments]} and notes about ambiguous files."""
+    """Return (routes, markers, declared, suspect, notes) for contracts.
+
+    `routes` maps a single-capability contract to (method, segments) pairs;
+    method is None when it cannot be inferred.  `markers` are capabilities
+    declared with no routes by design (or only in a multi-capability file);
+    `declared` is every capability name seen anywhere; `suspect` is a
+    single-capability declaration with no routes and no marker hint.
+    """
     routes_by_capability = {}
+    markers = set()
+    suspect = set()
+    declared = set()
+    explicit_single = set()
     notes = []
     for ts_file in sorted(Path(protocol_dir).rglob("*.ts")):
         try:
@@ -314,36 +461,81 @@ def collect_contracts(protocol_dir):
         capabilities = CAPABILITY_RE.findall(text)
         if not capabilities:
             continue
+        declared.update(capabilities)
+        # Capability names are also listed as bare strings in multi-capability
+        # files (`current.ts`, `v1.ts`, ...), not only as `_CAPABILITY =`.
+        declared.update(re.findall(r'"([a-z][a-z0-9]*(?:-[a-z0-9]+)+)"', text))
+
+        method_functions = _method_functions(text)
+        method_calls = _method_calls(text)
+        default_method = "POST" if "adminRoute(" in text else None
 
         routes = []
         for match in STRING_ROUTE_RE.finditer(text):
             value = match.group(1) or match.group(2)
             segments = _string_route_segments(value)
             if segments:
-                routes.append(segments)
-        for body in _regex_literals(text):
-            routes.extend(_regex_body_to_routes(body))
+                method = _infer_contract_method(
+                    text, match.start(), default_method, method_functions, method_calls
+                )
+                routes.append((method, segments))
+        for body, position in _regex_literals(text):
+            for segments in _regex_body_to_routes(body):
+                method = _infer_contract_method(
+                    text, position, default_method, method_functions, method_calls
+                )
+                routes.append((method, segments))
 
         if len(capabilities) > 1:
+            markers.update(capabilities)
             notes.append(
                 "NOTE %s: %d capabilities, %d route(s) not attributed"
                 % (ts_file, len(capabilities), len(routes))
             )
             continue
-        bucket = routes_by_capability.setdefault(capabilities[0], [])
+        capability = capabilities[0]
+        explicit_single.add(capability)
+        bucket = routes_by_capability.setdefault(capability, [])
         for route in routes:
-            if route not in bucket:
-                bucket.append(route)
-    return routes_by_capability, notes
+            pair = (route[0], tuple(route[1]))
+            if pair not in bucket:
+                bucket.append(pair)
+        if not routes:
+            if ROUTE_DECLARATION_RE.search(text):
+                notes.append(
+                    "NOTE %s: capability %s declares routes but none were parsed "
+                    "(e.g. all paths are built by helpers); skipping route check"
+                    % (ts_file, capability)
+                )
+            elif _is_marker(capability, text):
+                markers.add(capability)
+            else:
+                suspect.add(capability)
+    # Capabilities only listed as bare strings (common in `current.ts`) are
+    # markers/unattributed, not single-file route declarations.
+    markers.update(declared - explicit_single)
+    return routes_by_capability, markers, declared, suspect, notes
 
 
 def route_matches(route, arm):
-    if len(route) != len(arm):
+    """Match (method, segments) of a contract against an (method, segments) arm."""
+    route_method, route_segments = route[:2]
+    arm_method, arm_segments = arm[:2]
+    if route_method is not None and route_method != arm_method:
         return False
-    for want, got in zip(route, arm):
+    if len(route_segments) != len(arm_segments):
+        return False
+    for want, got in zip(route_segments, arm_segments):
         if want is not None and got is not None and want != got:
             return False
     return True
+
+
+def _route_label(route):
+    method = route[0] or "ANY"
+    return "%s /%s" % (method, "/".join(
+        "*" if segment is None else segment for segment in route[1]
+    ))
 
 
 def run_check(rpc_path, protocol_dir):
@@ -351,19 +543,42 @@ def run_check(rpc_path, protocol_dir):
     text = Path(rpc_path).read_text(encoding="utf-8")
     advertised = parse_capabilities(text)
     arms = parse_served_arms(text)
-    routes_by_capability, notes = collect_contracts(protocol_dir)
+    routes_by_capability, markers, declared, suspect, notes = collect_contracts(protocol_dir)
 
     advertised_set = set(advertised)
     failures = []
     checked = 0
     for capability in advertised:
-        routes = routes_by_capability.get(capability, [])
+        # (method, segments, is_legacy) triples.
+        routes = [
+            (method, tuple(segments), False)
+            for method, segments in routes_by_capability.get(capability, [])
+        ]
+        for method, template in EXTRA_ROUTES.get(capability, []):
+            routes.append((method, tuple(_template_segments(template)), True))
+        if not routes:
+            if capability not in declared:
+                # Host-only marker (e.g. `agent-routines-v1`): the app does not
+                # ship a codec for it, so there is no route to check.
+                notes.append("NOTE %s: host-only capability, no contract routes" % capability)
+            elif capability in suspect:
+                failures.append(capability + ": no routes and no marker declaration")
+            continue
+
+        unknown = sum(1 for route in routes if not route[2] and route[0] is None)
+        if unknown:
+            notes.append(
+                "NOTE %s: %d route(s) with unknown HTTP method; any method accepted"
+                % (capability, unknown)
+            )
         for route in routes:
             checked += 1
             if not any(route_matches(route, arm) for arm in arms):
-                failures.append(capability + ": " + "/" + "/".join(
-                    "*" if segment is None else segment for segment in route
-                ))
+                label = "%s: %s" % (capability, _route_label(route))
+                if route[2]:
+                    notes.append("NOTE legacy route not served: " + label)
+                else:
+                    failures.append(label)
 
     for capability, routes in sorted(routes_by_capability.items()):
         if capability in advertised_set or capability in INFORMATIONAL_EXCEPTIONS:
@@ -421,8 +636,49 @@ async fn dispatch_http(method: &str, seg: &[&str]) -> Result<(), ()> {
 """
 
 BAD_PROTOCOL = """
+import { adminRoute } from "./admin-wire";
 export const MISSING_CAPABILITY = "missing-cap";
-export const MISSING_ROUTE = "/v1/missing";
+export const MISSING_CODECS = new Map([["/v1/missing", adminRoute(empty, empty)]]);
+"""
+
+POST_PROTOCOL = """
+import { adminRoute } from "./admin-wire";
+export const POST_CAPABILITY = "post-cap";
+export const POST_CODECS = new Map([["/v1/post-only", adminRoute(empty, empty)]]);
+"""
+
+POST_BAD_RPC = """
+async fn dispatch_http(method: &str, seg: &[&str]) -> Result<(), ()> {
+    match (method, seg) {
+        ("GET", ["v1", "post-only"]) => Ok(()),
+        _ => Err(()),
+    }
+}
+"""
+
+LEGACY_PROTOCOL = """
+export const LEGACY_CAPABILITY = "legacy-cap";
+"""
+
+LEGACY_RPC = """
+async fn dispatch_http(method: &str, seg: &[&str]) -> Result<(), ()> {
+    match (method, seg) {
+        ("DELETE", ["v1", "agents", agent_id, "memories"]) => Ok(()),
+        _ => Err(()),
+    }
+}
+"""
+
+UNPARSED_PROTOCOL = """
+import { adminRoute } from "./admin-wire";
+export const UNPARSED_CAPABILITY = "unparsed-cap";
+export const ROUTE_FROM_ELSEWHERE = OTHER_ROUTES.somewhere;
+export const UNPARSED_CODECS = new Map([[ROUTE_FROM_ELSEWHERE, adminRoute(empty, empty)]]);
+"""
+
+ORPHAN_PROTOCOL = """
+export const ORPHAN_CAPABILITY = "orphan-cap";
+export function decodeOrphan(method: string): boolean { return method === "GET"; }
 """
 
 ANNOUNCE_WRAPPER = """
@@ -441,8 +697,18 @@ def _fixture_rpc(announced):
 
 def self_test():
     passed = True
+
+    def report(ok, message, detail=""):
+        nonlocal passed
+        if ok:
+            print("PASS self-test: " + message)
+        else:
+            passed = False
+            print("FAIL self-test: %s%s" % (message, detail))
+
     with tempfile.TemporaryDirectory(prefix="capability-routes-") as tmp:
         root = Path(tmp)
+
         good_dir = root / "good"
         good_dir.mkdir()
         good_rpc, good_protocol = _write_fixture(
@@ -451,11 +717,11 @@ def self_test():
             {"good.ts": GOOD_PROTOCOL},
         )
         good_failures, _, _, good_checked = run_check(good_rpc, good_protocol)
-        if not good_failures and good_checked >= 3:
-            print("PASS self-test: accepts served route (combined arm and regex literal)")
-        else:
-            passed = False
-            print("FAIL self-test: expected served routes to pass, got %r" % good_failures)
+        report(
+            not good_failures and good_checked >= 3,
+            "accepts served route (combined arm and regex literal)",
+            " got %r" % good_failures,
+        )
 
         bad_dir = root / "bad"
         bad_dir.mkdir()
@@ -465,12 +731,81 @@ def self_test():
             {"bad.ts": BAD_PROTOCOL},
         )
         bad_failures, _, _, _ = run_check(bad_rpc, bad_protocol)
-        expected = ["missing-cap: /v1/missing"]
-        if bad_failures == expected:
-            print("PASS self-test: detects missing route")
-        else:
-            passed = False
-            print("FAIL self-test: expected %r, got %r" % (expected, bad_failures))
+        expected = ["missing-cap: POST /v1/missing"]
+        report(
+            bad_failures == expected,
+            "detects missing route with its method",
+            " expected %r, got %r" % (expected, bad_failures),
+        )
+
+        method_dir = root / "method"
+        method_dir.mkdir()
+        method_rpc, method_protocol = _write_fixture(
+            method_dir,
+            POST_BAD_RPC + ANNOUNCE_WRAPPER % '"post-cap"',
+            {"method.ts": POST_PROTOCOL},
+        )
+        method_failures, _, _, _ = run_check(method_rpc, method_protocol)
+        expected = ["post-cap: POST /v1/post-only"]
+        report(
+            method_failures == expected,
+            "GET arm does not satisfy a POST route",
+            " expected %r, got %r" % (expected, method_failures),
+        )
+
+        legacy_dir = root / "legacy"
+        legacy_dir.mkdir()
+        legacy_rpc, legacy_protocol = _write_fixture(
+            legacy_dir,
+            LEGACY_RPC + ANNOUNCE_WRAPPER % '"legacy-cap"',
+            {"legacy.ts": LEGACY_PROTOCOL},
+        )
+        original_extra = {key: list(value) for key, value in EXTRA_ROUTES.items()}
+        EXTRA_ROUTES.clear()
+        EXTRA_ROUTES["legacy-cap"] = [("DELETE", "/v1/agents/{id}/memories")]
+        try:
+            legacy_failures, legacy_notes, _, _ = run_check(legacy_rpc, legacy_protocol)
+        finally:
+            EXTRA_ROUTES.clear()
+            EXTRA_ROUTES.update(original_extra)
+        report(
+            not legacy_failures
+            and not any("legacy route not served" in note for note in legacy_notes),
+            "legacy DELETE route with dynamic segment is satisfied",
+            " failures=%r notes=%r" % (legacy_failures, legacy_notes),
+        )
+
+        unparsed_dir = root / "unparsed"
+        unparsed_dir.mkdir()
+        unparsed_rpc, unparsed_protocol = _write_fixture(
+            unparsed_dir,
+            _fixture_rpc(["unparsed-cap"]),
+            {"unparsed.ts": UNPARSED_PROTOCOL},
+        )
+        unparsed_failures, unparsed_notes, _, _ = run_check(
+            unparsed_rpc, unparsed_protocol
+        )
+        report(
+            not unparsed_failures
+            and any("declares routes but none were parsed" in note for note in unparsed_notes),
+            "unparsed routes emit NOTE instead of passing silently",
+            " failures=%r notes=%r" % (unparsed_failures, unparsed_notes),
+        )
+
+        orphan_dir = root / "orphan"
+        orphan_dir.mkdir()
+        orphan_rpc, orphan_protocol = _write_fixture(
+            orphan_dir,
+            _fixture_rpc(["orphan-cap"]),
+            {"orphan.ts": ORPHAN_PROTOCOL},
+        )
+        orphan_failures, _, _, _ = run_check(orphan_rpc, orphan_protocol)
+        expected = ["orphan-cap: no routes and no marker declaration"]
+        report(
+            orphan_failures == expected,
+            "declared capability with no routes and no marker fails",
+            " expected %r, got %r" % (expected, orphan_failures),
+        )
     return 0 if passed else 1
 
 
