@@ -139,7 +139,7 @@ impl From<Refusal> for RpcError {
         };
         RpcError::new(
             code,
-            format!("workflow folder change refused: {}", refusal.0),
+            &format!("workflow folder change refused: {}", refusal.0),
             refusal.1,
         )
     }
