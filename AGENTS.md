@@ -25,7 +25,9 @@ Troca: `openbot-host-mode rust|bun`. Release só vale com os dois verdes.
 
 ## Repositórios
 
-- **Este** = produto: módulo, controller, host Rust, docs, releases. Uma branch: `master`.
+- **Este** = produto: módulo, controller, hosts, docs, releases. Três frentes em
+  branch própria: `bun` (host Bun, padrão atual), `rust` (arquivado), `go` (esqueleto
+  sidecar) — cada módulo mora na sua branch; `master` é a base histórica.
 - **Fork** [`Deivisan/openbot`](https://github.com/Deivisan/openbot), branch
   `headless-server-mode-0850` = árvore do upstream onde vive o host Bun. É **dependência
   pinada**, não segundo produto. Regras e pin em [`docs/REPOS.md`](docs/REPOS.md);
@@ -175,13 +177,14 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   Estudo, fontes e critério do spike opcional em [`docs/acp-rust.md`](docs/acp-rust.md).
 - Controller: modelo não é mais forçado; status com `stale`/`remote_signal`/`remote_peers`/`loopback`;
   painel não pinta "Desligado" sem prova; `openbotctl` acha o host Rust no fallback.
-- Host padrão é o Rust, agora **de fato**: `bun/install.sh` semeia
-  `/etc/openbot-headless-{rust,bun}.conf` e aponta o conf vivo para rust quando
-  `/usr/local/bin/openbot-headlessd` existe; `openbot-host-mode` cria os dois sob demanda
-  (`OPENBOT_ROOT` para teste). Coberto pelo bloco `host mode` do gate.
+- Host padrão **por branch**: na `master` é o Rust (`bun/install.sh` aponta o conf
+  vivo para rust quando o daemon existe); na **`bun` é 100% Bun** — install/host-mode/
+  selftest têm o Bun como padrão e o Rust vira rollback manual arquivado. O aparelho
+  roda Bun desde 2026-12-08 (`host_impl=bun` no status).
 - Subagentes (local, fora do repo): combo `omniroute/subagent` → `kg/stealth/tinsel-alpha`
   no kilo-gateway; thinking oculto consome o orçamento de saída (max_tokens ≥ 1024);
-  **máximo 5 concorrentes**; commitar assim que `cargo check` passar. Detalhes em
+  **máximo 5 concorrentes**; commitar assim que `cargo check` passar (na branch
+  `bun`: gates Bun, sem cargo). Detalhes em
   `AGENTS.local.md` (ignorado pelo git).
 - **Bugs do peer com o app corrigidos em 2026-12-08** (detalhes e evidências em
   [`docs/device-bugs-2026-12-08.md`](docs/device-bugs-2026-12-08.md)): falha de
@@ -204,6 +207,53 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   (9.977.392 → 11.081.856 B), RSS ocioso igual (~15 MB).
 - Governador `sugov_ext` ativo e persistido no boot pelo módulo
   (`service.sh`, `9905cc7`); tetos por cluster 2,1 / 3,0 / 3,25 GHz.
+- **Estado medido em 2026-12-08 (branch `bun`)**:
+  - **Versão única do módulo KSU: `0.1`** (prop/pill/UI_VERSION/fork strings).
+    Não bumpar por micro-ajuste — release só por decisão do dono.
+  - **Agente ACP = OpenCode-Rodin (Rust)** via shim
+    `/var/lib/openbot/bin/opencode-rodin` + `OPENBOT_OPENCODE_PATH` no conf vivo.
+    O shim existe porque `parseOpencodeVersion` (cli.ts) só aceita
+    `opencode vX.Y.Z` e o Rodin imprime `ocd v0.5.8+… (opencode 2.4.5)` — sem shim
+    o provider morre no estágio `cli`. O opencode Bun do usuário `openbot` foi
+    **desinstalado** (`/var/lib/openbot/.bun`); rollback = backup do conf em
+    `/tmp/opencode/` + `bun install -g` de novo. Par ACP: Rodin 52+221 MB
+    (vs 123+286 MB do Bun). Medições em `docs/bun-ram-idle-2026-12-08.md`
+    (inclui nota: o par ACP é lazy — spawna por sessão e o host encerra o CLI
+    ocioso após ~11 min; host-only idle ≈ 290–330 MB, com par ≈ 595–610 MB).
+  - **Painel WebUI**: card compacto de saúde do aparelho (sem esticar), barra de
+    pressão de RAM do aparelho (usado/livre GB), segmento host×OpenCode proporcional
+    à árvore, tiles CPU/temp CPU/temp bateria (%)/**carga (load1)** — o tile
+    `threads` saiu (pool fixo do Bun: 14 idle assentado, 23–24 flat sob carga;
+    não rastreia trabalho de bot). Badge de implementação e rótulo do agente são
+    **dinâmicos** (`host_impl` bun/rust/go + `agent_impl` rodin/opencode no status).
+    Logo oficial do OpenCode inline na linha do agente.
+  - **Ícone na tela inicial**: inserido direto no DB do launcher
+    (`launcher_4_by_5.db`, tela 0) apontando pro KSU Next — sem deep link pra
+    WebUI do módulo; escrita exige launcher morto com **SIGKILL** (SIGTERM deixa
+    ele regravar o DB sem a linha). Widget nativo: não existe (app sem
+    AppWidgetProvider, Termux:Widget ausente) — exige mini-APK dedicado.
+  - **Fork**: clone local ganhou remote `upstream`
+    (nightly-labs/openbot) e fetch-spec alargado (estava preso a 1 branch).
+    Vivo no aparelho: `headless-server-mode-0850` @ strings `0.1-headless`;
+    candidato local `sync/upstream-0.87` (upstream v0.87 @ `9282027` + bridge P0s
+    da `deivinho/bridge-p0s` + strings 0.1) com gates Bun verdes e tsc JS 0 erros,
+    **não promovido** — promoção é item do roadmap. Typecheck oficial (`tsrs`
+    nativo) não inicia neste ARM64 (arena); evidência válida é o `tsc` JS.
+  - **Módulo ArchLinux** (repo `Android`, branch `android`): **1.3.0 deployado**
+    com o hotfix de sshd portado do aparelho pro repo (nada se perde no deploy).
+    Mounts do chroot **18/18**: partições ro (erofs/dm-verity, imutáveis por
+    formato) ganham **vista gravável via overlayfs** nos mountpoints do chroot
+    (upper em `/run/.overlays` tmpfs — o kernel recusa upper em f2fs casefold do
+    `/data`; `mount` do toybox exige `-o` antes da source, sem source duplicada).
+    Fallback é sempre o bind puro. Permissões do agente inventariadas em
+    `Android/docs/device/permissoes-e-capacidades-rodin.md`.
+  - **Issues (2026-12-08)**: roadmap Bun 100% na **#19** (skills #12, vault #13,
+    conectores #14, remote desktop+extensão de browser #15, voz #16, push #17,
+    extras #18, promoção do candidato sync87, memory budget #6). Fechadas #7
+    (honestidade de status, implementada) e #8 (Rust arquivado). Decisões:
+    **sem browser Electron completo** (RAM — navegador via extensão do OpenCode
+    num Chrome externo), **só provider opencode**, push de fim de turno é bug
+    aberto (#17), Rust arquivado na branch `rust`.
 
 ## Debugging no aparelho (2026-12-08)
 
