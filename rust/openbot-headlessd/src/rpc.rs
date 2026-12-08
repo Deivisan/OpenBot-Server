@@ -138,6 +138,11 @@ mod workflows;
 // See src/admin_lists.rs.
 #[path = "admin_lists.rs"]
 mod admin_lists;
+// Provider accounts (rest of the family): honest empty reads and honest
+// 400s for the flows, deliberately not announced — this host has no
+// provider accounts. See src/provider_accounts.rs.
+#[path = "provider_accounts.rs"]
+mod provider_accounts;
 // Host surface (`GET /v1/analytics`, `GET /v1/mcp-servers`,
 // `POST /v1/host/personality`, `POST /v1/client/focus`): honest empty
 // shapes, deliberately not announced — this host collects or configures
@@ -2528,6 +2533,47 @@ async fn dispatch_http(
             http_result(200, admin_lists::provider_usage(ctx, &body).await?),
             Vec::new(),
         )),
+        // Provider accounts (rest of the family): the reads answer the
+        // codec's empty shape — this host has no accounts — and the flows
+        // that need an account are an honest 400. None is an announced
+        // capability. See src/provider_accounts.rs.
+        ("POST", ["v1", "admin", "providers", "accounts", "models"]) => Ok((
+            http_result(200, provider_accounts::models(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "accounts", "pool"]) => Ok((
+            http_result(200, provider_accounts::pool_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "accounts", "pool", "strategy"]) => Ok((
+            http_result(
+                200,
+                provider_accounts::pool_strategy_list(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "usage-reset", "list"]) => Ok((
+            http_result(200, provider_accounts::usage_reset_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "accounts", "sign-in", "start"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "sign-in", "status"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "sign-in", "cancel"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "rename"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "remove"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "agent"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "code", "start"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "code", "submit"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "code", "status"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "code", "cancel"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "key", "connect"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "pool", "update"])
+        | ("POST", ["v1", "admin", "providers", "accounts", "pool", "strategy", "update"])
+        | ("POST", ["v1", "admin", "sign-in-relay", "provider-account", "start"])
+        | ("POST", ["v1", "admin", "sign-in-relay", "provider-account", "v2", "start"])
+        | ("POST", ["v1", "admin", "providers", "usage-reset", "consume"]) => {
+            Err(provider_accounts::unavailable())
+        }
         ("POST", ["v1", "admin", "connectors", "messaging", "overview"]) => Ok((
             http_result(200, admin_lists::messaging_overview(ctx, &body).await?),
             Vec::new(),
