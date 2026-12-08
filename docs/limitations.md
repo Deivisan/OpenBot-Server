@@ -14,6 +14,23 @@ Separate two things that are easy to confuse:
 - Removing the renderer is the reason the phone can be a server at all: no GPU, no compositor,
   no UI process.
 
+## Remote desktop and browser on the headless host (issue #15 resolution)
+
+- **Remote screen is not wired, by evidence, not by omission.** The upstream
+  `RemoteScreenGateway` needs Sunshine/Moonlight runtime binaries and captures the screen
+  through KMS/X11/Wayland. The reference device (POCO X7 Pro, rodin) Arch chroot has neither:
+  no Sunshine binary ships in `provider-runtimes`, and there is no display server to capture
+  from — the host is a server process (openbot user), not an Android app holding a
+  MediaProjection session. Announcing `remoteScreen` without a capture source would be a
+  dead capability, so the option stays unset. The follow-up is an Android-side capture
+  companion (the scrcpy/virtual-display path already used by NetHunTech's VirtualDisplay-MCP)
+  feeding the host; tracked as its own issue.
+- **Browser stays an honest refusal.** `HeadlessBrowserHost` returns the contract shapes
+  (`{sessions: []}`, `{tabs: [], activeTabId: null}`) and refuses actions with a clear error —
+  never a crash, never an empty 200 pretending to work. The Electron browser engine is not
+  ported (RAM decision). The browser path is an OpenCode-Rodin extension driving an external
+  Chrome over CDP; tracked as its own issue in the Rodin repo backlog.
+
 ## Device automation: depends on access
 
 | Level | Can drive the phone? |
