@@ -90,9 +90,11 @@ pesa o que a pessoa realmente faz (parear, conversar, anexar, buscar, gerenciar 
 "todas as telas" trata cada tela de ajuste/admin como igual. O número duro por trás delas:
 **82 capabilities anunciadas em `GET /v1/compatibility`** (73 antes da leva de chat/UI de
 2026-12-07), e uma capability só é anunciada quando todas as rotas dela existem. Auditoria
-de 2026-12-07: **nenhuma capability anunciada sem rota**; o que resta em escopo (agent
-access, chat colors, unread, busca de arquivo, apagar histórico, prompts, user files,
-aprovações) está no [`ROADMAP.md`](ROADMAP.md#p15--what-is-left-in-scope-audited-2026-12-07).
+rota-a-rota em 2026-12-07 fechou as últimas capabilities anunciadas com rota faltando
+(páginas de `agent-memories-v1`, models do `agent-fast-mode-v1`) e deixou
+**nenhuma capability anunciada sem rota**; a cobertura, o que resta em escopo e as
+capabilities sem produtor estão no
+[`ROADMAP.md`](ROADMAP.md#p15--capability-coverage-and-producers-audited-2026-12-07).
 
 | Área | Pronto |
 |---|---|

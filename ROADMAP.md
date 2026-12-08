@@ -108,7 +108,7 @@ Measured effect with P1 closed: **Threads/tasks/queue ~95 %** (the Tasks tab is 
 tasks/threads/replies/with-files/requests/waits all served); the app-side measured numbers
 stay in `docs/rust-vs-bun.md`.
 
-## P1.5 — what is left in scope (audited 2026-12-07)
+## P1.5 — capability coverage and producers (audited 2026-12-07)
 
 Measured against the pinned fork: **546 route literals** in `team-protocol`, of which
 **210 survive** the refused families. A second audit (2026-12-07) checked *every* route of
