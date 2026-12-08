@@ -159,14 +159,14 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   Em andamento: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
 - Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **238 testes**
-  (na branch `deivinho/rust-100`, **403 marcadores** `#[test]`/`#[tokio::test]`
+  (na branch `rust`, **403 marcadores** `#[test]`/`#[tokio::test]`
   medidos por grep em 2026-12-08; a master pré-split tinha 242);
   blocos: shell, painel, controller, host mode, build release, **clippy `-D warnings`**,
   guard de rotas por capability, `cargo test` (uma execução), **`cargo fmt --check`**,
   `smoke.sh`, `acp.sh`, `remote-e2e.sh` e, com `--fork`, overlay + gates Bun. `--fast` pula o remote-e2e para o loop interno; cada
   step imprime os segundos. O HEAD de referência é o último commit de `master`, à frente
   de `origin/master` até o dono autorizar o push.
-- **Split em crates (branch `deivinho/rust-100`, PR #10, em correção 2026-12-08)**:
+- **Split em crates (branch `rust`, PR #10, em correção 2026-12-08)**:
   o dispatch monolítico de ~3.300 linhas foi fatiado em 4 funções
   (`dispatch_part1..4` em `crates/openbot-rpc/src/rpc.rs`) porque um único
   `rustc` passava de 17 GiB de RSS (OOM local e no CI); o ciclo de dev-dep
