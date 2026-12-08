@@ -30,6 +30,11 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 chrono-tz = "0.10"
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 
+# Persistent SQLite access (replaces the per-query `sqlite3` CLI spawn).
+# `bundled` builds SQLite from source so the aarch64 cross-compile needs
+# no system libsqlite3 (see `CC_aarch64_unknown_linux_gnu` in ci.yml).
+rusqlite = { version = "0.37", features = ["bundled"] }
+
 [profile.release]
 opt-level = 3
 lto = true
