@@ -18,25 +18,14 @@ for g in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   grep -qw sugov_ext "${g%/*}/scaling_available_governors" 2>/dev/null && echo sugov_ext > "$g" 2>/dev/null || true
 done
 
-# GPU devfreq cap (thermal, owner decision 2026-12-08): sustained junction
-# temps sit in the 80s under load; capping the Mali max_freq at 450 MHz
-# (of 520) pulls the GPU die down with a small sustained-perf cost. The
-# ROM powerhal/LineageParts restores max_freq within seconds (measured:
-# 520->450 oscillation under a 20s loop), so the loop runs every 2s — the
-# write sticks until the next restore, and 2s keeps the cap ~always on.
-# CPU scaling_max_freq is NOT capped here: the MTK powerhal owns it
-# outright (writes revert instantly, even a 0.2s loop-writer), and the
-# 119C passive thermal trips have no cooling bindings to act on. The
-# honest CPU lever is keeping our own heavy jobs off the prime core
-# (taskset) — see AGENTS.local.md. Backgrounded like the other boot
-# daemons; runs regardless of the host autostart toggle below.
-(
-  while true; do
-    cur=$(cat /sys/class/devfreq/13000000.mali/max_freq 2>/dev/null)
-    [ "$cur" != "450000000" ] && echo 450000000 > /sys/class/devfreq/13000000.mali/max_freq 2>/dev/null
-    sleep 2
-  done
-) >/dev/null 2>&1 &
+# Thermal caps: NONE applied by the module (owner decision 2026-12-08 —
+# GPU unlocked back to the stock 520 MHz). Context: CPU scaling_max_freq
+# is owned outright by the MTK powerhal (writes revert instantly, even
+# under a 0.2s loop-writer), the Mali devfreq cap works but the ROM
+# powerhal/LineageParts restores it within seconds, and the 119C passive
+# thermal trips have no cooling bindings to act on. Sustained-load heat
+# is managed by keeping the orchestrator's own heavy jobs off the prime
+# core (taskset -c 0-6, AGENTS.local.md), not by fighting the powerhal.
 
 [ "$(cat "$STATE/autostart" 2>/dev/null || echo 1)" = 0 ] && { echo "autostart desligado"; exit 0; }
 [ -e "$STATE/manual-stop" ] && { echo "stop manual ativo"; exit 0; }
