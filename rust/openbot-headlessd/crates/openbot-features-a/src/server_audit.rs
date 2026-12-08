@@ -35,6 +35,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 /// Codec bounds: `list(entry, 500)`, `string(200)` on names,

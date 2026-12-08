@@ -37,6 +37,7 @@ use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
 
 /// Known agent providers (`AGENT_PROVIDERS` in
 /// `packages/contracts/src/agent-providers.ts`), in fork order.

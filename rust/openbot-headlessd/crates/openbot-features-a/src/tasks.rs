@@ -23,6 +23,8 @@ use openbot_queue::entry::build_queued_entry;
 use openbot_queue::worker::{ensure_queue_worker, queue_changed_frames};
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use openbot_signal::text_frames::text_frames;
+use serde_json::{json, Value};
 
 /// Reads one required identifier field from a request body (400 when absent).
 fn body_id(body: &Value, key: &str) -> Result<String, RpcError> {

@@ -70,6 +70,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 /// The paired owner, as a channel member author and read-cursor owner.

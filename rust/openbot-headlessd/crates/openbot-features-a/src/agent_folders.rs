@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `AGENT_FOLDER_LIMIT` (ipc-agent-folders.ts) / `list(path, 32)` caps.
 const FOLDER_LIMIT: usize = 32;
