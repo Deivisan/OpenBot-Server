@@ -111,3 +111,17 @@ func ErrStreamEnded() *Error {
 func ErrInvalidVoice(voice string) *Error {
 	return &Error{Code: "invalid-voice", Message: fmt.Sprintf("unknown voice %q", voice), Status: 400}
 }
+
+// ErrInvalidSpeechInput is a speak request that fails validation
+// (empty or over-long text, unknown spoken voice, unknown language).
+func ErrInvalidSpeechInput(message string) *Error {
+	return &Error{Code: "invalid-speech-input", Message: message, Status: 400}
+}
+
+// ErrSpeechFailed is a local speech request that cannot run
+// (error.voice.speech.failed): in the Go host this is the null
+// language with the local model, which the Bun service refuses
+// before touching the model.
+func ErrSpeechFailed() *Error {
+	return &Error{Code: "speech-failed", Message: "speech failed", Status: 502}
+}

@@ -34,10 +34,14 @@
 //     The Bun "preparing" path (background model download) does not exist
 //     in Go: there is no model downloader, so a local model is refused
 //     directly instead of pretending a download is running.
-//   - TTS is an adapter only: the pin has no speech/TTS team-API route
-//     (the Bun host deliberately does not instantiate VoiceSpeechService),
-//     so nothing calls Synthesize yet. The adapter is ready for the slice
-//     that adds a consumer.
+//   - TTS is served by SpeechService (speak) plus the team-API route
+//     POST /v1/voice/speak (teamapi.WithSpeech): the route is defined
+//     by the Go host API because the pin has no speech/TTS contract
+//     or route (grep speech in packages/contracts/src/team-protocol/
+//     is empty) and the app does not consume it yet, so no capability
+//     is announced for it. The cloud path renders through the
+//     ElevenLabs adapter; the local path honestly reports
+//     runtime-unavailable.
 //   - Live voice is omitted (it hard-requires the codex provider, which
 //     this host runs off) and voice-server remote dictation is unwired
 //     (no settings surface here) — same as the Bun host.
