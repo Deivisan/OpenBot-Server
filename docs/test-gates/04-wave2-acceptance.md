@@ -5,6 +5,14 @@
 > Host sob teste: OpenBot headless Bun `0.1-headless` (fork `e65d5921e7`),
 > agente ACP OpenCode-Rodin. Rode na ordem; pare num item só se ele for
 > destrutivo ou irreversível — os demais continuam.
+>
+> **Documento vivo**: este arquivo é atualizado aos poucos pelo bot testador
+> (Comandante Droid) e pelo orquestrador. Resultados de cada execução vão na
+> seção `Resultados das execuções` no fim, datados, sem reescrever os critérios
+> PASS/FAIL acima — divergência de critério se registra como nota na execução.
+> Foco especial do Comandante Droid: **o Teste 1 (skills)** — confirmar no
+> OpenBot real, em vários agentes, que list/read/criar skill funcionam e que
+> `skillsError` sumiu de vez.
 
 ## Regras (obrigatórias)
 
@@ -35,7 +43,10 @@ bash /usr/local/bin/openbot-headless metrics --json
   (`ram_total_mb ram_used_mb ram_pct swap_used_mb rss_mb threads cpu_pct load1 battery_pct temp_c cores`).
 - **FAIL**: host parado, JSON inválido, JSON multilinha.
 
-## Teste 1 — Skills (o bug principal, issue #12)
+## Teste 1 — Skills (o bug principal, issue #12) ⭐ foco do Comandante Droid
+
+> Repetir em **pelo menos 2 agentes diferentes** (o sintoma original era
+> `skillsError` em 8/8 agentes). Para cada agente, anote id + resultado.
 
 1. Chame sua tool **`list_local_skills`** (`{}`).
    - **PASS**: responde lista (pode ser `[]`) **sem** o erro
@@ -161,3 +172,10 @@ fechar como `PENDENTE-*` sem reprovar a wave2, desde que o erro seja o
 honesto documentado acima. Qualquer `FAIL` de estrutura (erro cru, 500,
 `skillsError`, `Local skill tools are unavailable`, peer caindo em loop)
 reprova o item correspondente — reporte com a saída crua.
+
+## Resultados das execuções
+
+> Bot testador: anexe sua execução abaixo (data, quem rodou, tabela item/status/
+> evidência, veredito). Não apague execuções anteriores — histórico é a prova.
+
+### Execução 1 — _aguardando Comandante Droid_
