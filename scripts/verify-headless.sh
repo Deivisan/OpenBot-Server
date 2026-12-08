@@ -2,6 +2,7 @@
 # verify-headless — everything that can be proven on this machine, in one command.
 #
 #   scripts/verify-headless.sh                 # all deterministic gates
+#   scripts/verify-headless.sh --fast          # skip remote-e2e (inner loop)
 #   scripts/verify-headless.sh --with-agent    # also e2e with a real provider (opt-in)
 #   scripts/verify-headless.sh --fork DIR      # also the Bun host gates (worktree of the fork)
 #
@@ -12,10 +13,12 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUST="$ROOT/rust/openbot-headlessd"
 WITH_AGENT=0
+FAST=0
 FORK=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --fast) FAST=1 ;;
     --with-agent) WITH_AGENT=1 ;;
     --fork) shift; FORK=${1:-} ;;
     -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -25,9 +28,10 @@ while [ $# -gt 0 ]; do
 done
 
 fail=0
-step() { printf '\n== %s\n' "$*"; }
-ok() { printf 'PASS %s\n' "$*"; }
-no() { printf 'FAIL %s\n' "$*"; fail=1; }
+STEP_START=$SECONDS
+step() { printf '\n== %s\n' "$*"; STEP_START=$SECONDS; }
+ok() { printf 'PASS %s (%ss)\n' "$*" "$((SECONDS - STEP_START))"; }
+no() { printf 'FAIL %s (%ss)\n' "$*" "$((SECONDS - STEP_START))"; fail=1; }
 
 step "shell syntax"
 for f in "$ROOT/bun/openbot-headless" "$ROOT"/bun/*.sh "$ROOT"/module/bin/* "$ROOT"/module/*.sh "$ROOT"/scripts/*; do
@@ -119,13 +123,15 @@ if [ -n "$contracts" ]; then
 fi
 
 step "rust unit tests (cargo test)"
-if (cd "$RUST" && cargo test --release >/dev/null 2>&1); then
-  count=$(cd "$RUST" && cargo test --release 2>/dev/null | grep -c '^test .* ok$' || true)
+test_log=$(mktemp)
+if (cd "$RUST" && cargo test --release >"$test_log" 2>&1); then
+  count=$(grep -c '^test .* ok$' "$test_log" || true)
   ok "cargo test (${count} tests)"
 else
   no "cargo test"
-  (cd "$RUST" && cargo test --release 2>&1 | tail -n 15)
+  tail -n 15 "$test_log"
 fi
+rm -f "$test_log"
 
 [ -x "$RUST/target/release/openbot-headlessd" ] || { echo "sem binário; e2e e smoke não rodam" >&2; exit 1; }
 
@@ -141,14 +147,16 @@ rm -f "$smoke_log"
 step "rust ACP (acp.sh, agente falso)"
 ( cd "$RUST" && sh tests/acp.sh >/dev/null 2>&1 ) && ok "acp.sh" || no "acp.sh"
 
-step "rust remote e2e (local signal)"
-e2e_log=$(mktemp)
-if ( cd "$RUST" && sh tests/remote-e2e.sh >"$e2e_log" 2>&1 ); then
-  ok "remote-e2e.sh"
-else
-  no "remote-e2e.sh"; tail -n 25 "$e2e_log"
+if [ "$FAST" = 0 ]; then
+  step "rust remote e2e (local signal)"
+  e2e_log=$(mktemp)
+  if ( cd "$RUST" && sh tests/remote-e2e.sh >"$e2e_log" 2>&1 ); then
+    ok "remote-e2e.sh"
+  else
+    no "remote-e2e.sh"; tail -n 25 "$e2e_log"
+  fi
+  rm -f "$e2e_log"
 fi
-rm -f "$e2e_log"
 
 if [ "$WITH_AGENT" = 1 ]; then
   step "rust e2e com provider real (opt-in)"
@@ -161,7 +169,7 @@ if [ "$WITH_AGENT" = 1 ]; then
   rm -f "$e2e_log"
 fi
 
-if [ -n "$FORK" ]; then
+if [ -n "$FORK" ] && [ "$FAST" = 0 ]; then
   step "fork é overlay aditivo ($FORK)"
   if "$ROOT/scripts/check-host-sync.sh" --repo "$FORK" --no-fetch >/dev/null 2>&1; then
     ok "overlay aditivo, sem arquivos do upstream modificados"
