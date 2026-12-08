@@ -1,0 +1,163 @@
+# Teste de aceitação — wave2 no DeiviCel (roteiro para bot/agente)
+
+> Para um bot/agente autônomo executar no aparelho POCO X7 Pro (`rodin`) e
+> verificar, com evidência, se as funções da wave2 funcionam de verdade.
+> Host sob teste: OpenBot headless Bun `0.1-headless` (fork `e65d5921e7`),
+> agente ACP OpenCode-Rodin. Rode na ordem; pare num item só se ele for
+> destrutivo ou irreversível — os demais continuam.
+
+## Regras (obrigatórias)
+
+1. **Não-destrutivo**: nada de apagar agentes/conversas, importar agente real,
+   desinstalar skill de verdade, trocar governador/clock/zram, nem reiniciar
+   o host (salvo o item 2 pedir explicitamente — não peça).
+2. **Nunca imprima segredo**: token FCM, senha de vault, chave de API, segredo
+   de provisionamento. Se um comando mostrar um, reporte só "presente/ausente".
+3. **XiaomiParts manda** em governador/frequência/zram nesta ROM: leia, não escreva.
+4. Se uma tool não existir no seu ambiente, marque o item `PENDENTE-FERRAMENTA`
+   e siga — não invente resultado.
+5. **Evidência sempre**: cole a saída crua (truncada a ~15 linhas) de cada passo.
+
+## Como reportar
+
+Ao final, entregue uma tabela `item | status (PASS/FAIL/PENDENTE-*) | evidência`
+e um veredito de 3 linhas: quantos PASS, o que falhou, o que ficou pendente e por quê.
+
+## Teste 0 — Saúde do host (shell no aparelho/chroot)
+
+```sh
+bash /usr/local/bin/openbot-headless status --json
+bash /usr/local/bin/openbot-headless metrics --json
+```
+
+- **PASS**: `running=1`, `host_impl=bun`, `version=0.1-headless`, `account=signed_in`,
+  `phase=online`; metrics = **1 linha** de JSON válido com os 11 campos
+  (`ram_total_mb ram_used_mb ram_pct swap_used_mb rss_mb threads cpu_pct load1 battery_pct temp_c cores`).
+- **FAIL**: host parado, JSON inválido, JSON multilinha.
+
+## Teste 1 — Skills (o bug principal, issue #12)
+
+1. Chame sua tool **`list_local_skills`** (`{}`).
+   - **PASS**: responde lista (pode ser `[]`) **sem** o erro
+     `Local skill tools are unavailable.`
+   - **FAIL**: esse erro exato, em qualquer forma.
+2. Chame **`read_agent`** num agente qualquer.
+   - **PASS**: o objeto traz o campo de skills **sem** `skillsError`
+     (ou `skillsError` vazio/ausente). Se vier preenchido, tente outro agente;
+     2 agentes com `skillsError` = **FAIL**.
+3. Se houver tool de criar skill local, crie uma de teste
+   (`SKILL.md` mínimo: nome `teste-wave2`, descrição de 1 linha), rode
+   `list_local_skills` de novo e confirme que ela aparece; depois desative-a
+   com a tool de enable/disable. Não desinstale skills que já existiam.
+   - Sem tool de criação: marque `PENDENTE-FERRAMENTA` só neste subitem.
+4. Gateway de leitura no app (se você tiver UI): abrir a tela de Skills do
+   servidor não pode mostrar erro de carregamento.
+
+## Teste 2 — Peer/bridge estável (regressão do bug "peer morre em 1s")
+
+1. Abra o app OpenBot no servidor **DeiviCel**
+   (host id `2f99b6a7-9699-448d-a6af-103175631e4a` — ignore o outro servidor).
+2. Aguarde a sidebar carregar (lista de agentes/conversas) por ~15s.
+3. **PASS**: sidebar estável, sem banner de conexão perdida em loop.
+4. Se tiver shell, confirme no log de suporte do app (não imprima tokens):
+
+```sh
+python3 - <<'PY'
+import json,re
+p='/proc/1/root/data/data/run.openbot.mobile/cache/support-log-v2.jsonl'
+hits=[json.loads(l) for l in open(p,errors='ignore') if '2f99b6a7' in l]
+bad=[h for h in hits[-300:] if re.search(r'malformed|invalid team|event-gap', h.get('message',''), re.I)]
+print('linhas:',len(hits[-300:]),'falhas-peer:',len(bad))
+PY
+```
+
+- **PASS**: `falhas-peer: 0` nas últimas 300 linhas do host.
+- Existe script pronto: `python3 /tmp/opencode/verify-deploy.py --since-minutes 60`
+  (exit 0 = limpo; exit 1 = falha relevante; exit 2 = sem linhas na janela).
+
+## Teste 3 — Chat, anexo e interrupt (regressão geral)
+
+1. Envie uma mensagem curta num chat existente e aguarde a resposta completa
+   em streaming. **PASS**: responde até o fim, sem a conversa cair.
+2. Anexe uma imagem pequena e peça para descrevê-la. **PASS**: resposta coerente.
+3. Peça uma tarefa longa (ex.: "conte de 1 até 200 devagar") e interrompa
+   no meio com o botão parar. **PASS**: para na hora e aceita a próxima msg.
+
+## Teste 4 — Push de fim de turno (issue #17)
+
+1. Com shell, confirme o registro no log do host (só presença, nunca o token):
+
+```sh
+grep -E "android-registration|notifications registered" /var/lib/openbot/openbot-headless.log | tail -3
+```
+
+   - **PASS (registro)**: linha `POST /v1/push-notifications/android-registration -> 200`
+     e/ou `notifications registered` recente (após o último boot do host).
+2. **Entrega real** (precisa de humano, se você não tiver como): com o app
+   aberto, envie um prompt que gere um turno longo; **feche/bloqueie a tela
+   ou mande o app pro background**; aguarde o turno terminar.
+   - **PASS (entrega)**: chega a notificação de fim de turno.
+   - Com o app **aberto em primeiro plano conectado**, turno terminando
+     **não** gerar push é o comportamento correto (não é falha).
+   - Se você não conseguir sair do app: marque `PENDENTE-DONO`.
+
+## Teste 5 — Vault e conectores (issues #13/#14)
+
+Sem shell de API, use as telas do app; com shell, as rotas via login do owner
+não são necessárias — prefira as telas/tools.
+
+1. **Vault**: abrir a tela de senhas/vault do servidor.
+   - **PASS**: abre sem erro; Bitwarden/1Password/ProtonPass aparecem como
+     **desconectados** (honesto) OU conectados se o dono já tiver pareado.
+   - **FAIL**: erro 400/500 ou tela travada. NUNCA digite senha real de teste.
+2. **GitHub**: status do conector GitHub no app.
+   - **PASS**: mostra desconectado (ou seus repos, se conectado) sem erro.
+3. **Canais**: overview de Slack/Discord/Telegram/WhatsApp.
+   - **PASS**: as telas abrem e respondem vazias/desconectadas com forma válida.
+   - **FAIL**: 500 ou crash. **Não** linke número/conta nenhuma neste teste.
+
+## Teste 6 — Voz (issue #16)
+
+1. Envie um **áudio de voz curto** pelo app ("teste wave2, pode responder").
+   - **PASS**: transcreve e responde, **ou** responde erro honesto 409
+     (`voice host not set up` / provider sem chave). Erro nomeado = comportamento
+     esperado sem chave Groq/ElevenLabs provisionada no aparelho.
+   - **FAIL**: 500 cru, tela travada ou transcrição inventada.
+2. **TTS/speech**: ainda **não tem rota** no produto (adapter pronto, sem
+   consumidor). Se o app mostrar botão de voz que promete resposta falada e
+   falhar calado, registre como `FORA-DE-ESCOPO` (conhecido), não como FAIL.
+
+## Teste 7 — Extras (issue #18)
+
+1. **Dashboard**: abrir o dashboard do servidor. **PASS**: abre (pode estar vazio).
+2. **Pins/layout**: fixar um chat (pin) e remover o pin. **PASS**: fixa/remove sem erro.
+3. **Pastas**: criar uma pasta na sidebar e apagar a pasta vazia. **PASS**: idem.
+4. **Templates**: abrir a galeria/preview de templates. **PASS**: lista ou vazio
+   honesto, sem `skillsError` derrubando o preview.
+5. **Import**: abrir a tela de importar agente. **PASS**: a tela abre/responde.
+   **NÃO** importe agente real sem ordem explícita do dono.
+
+## Teste 8 — Painel do módulo KSU (termômetro honesto)
+
+1. Abrir o painel WebUI do módulo OpenBot (KSU Next → Módulo → OpenBot).
+2. Ler **temp. CPU** e **temp. da bateria** e conferir com o shell:
+
+```sh
+awk '{print "cpu-max-zones:", $1/1000}' /sys/class/thermal/thermal_zone0/temp
+bash /data/adb/modules/OpenBot/bin/openbotctl status --json | grep -E "temp_cpu|temp_batt|battery_pct"
+```
+
+- **PASS**: painel mostra valores próximos aos do shell (CPU = pico das zonas
+  `cpu-*`, que sob carga bate 70–85°C por rajadas — isso é normal neste chip);
+  ponto de saúde só fica vermelho com CPU ≥92°C ou bateria ≥52°C.
+- **FAIL**: painel travado num valor redondo, `—` permanente com host rodando,
+  ou valor ~10× maior/menor que o shell.
+
+## Veredito esperado da wave2 (para conferir seu relatório)
+
+PASS estrutural em 0–3, 5, 7, 8 **não** depende de conta nenhuma — é o mínimo.
+Itens dependentes de humano/conta (4-entrega, 5-conectado, 6-com-chave) podem
+fechar como `PENDENTE-*` sem reprovar a wave2, desde que o erro seja o
+honesto documentado acima. Qualquer `FAIL` de estrutura (erro cru, 500,
+`skillsError`, `Local skill tools are unavailable`, peer caindo em loop)
+reprova o item correspondente — reporte com a saída crua.
