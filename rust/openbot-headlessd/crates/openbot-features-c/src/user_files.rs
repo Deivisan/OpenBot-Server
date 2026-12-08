@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use std::fs;
 
-use crate::storage;
+use openbot_core::storage;
 
 /// Entry cap for the internal listing (same bound as `storage::MAX_FILES`).
 /// It only caps how many rows are materialised; the byte sum is over every
