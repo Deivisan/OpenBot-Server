@@ -32,6 +32,9 @@
 //! * `GET  /v1/agents/<id>/conversation-page?before=&around=&limit=` ->
 //!   anchored page (query params, Bun `pageAnchor`/`pageLimit`) with
 //!   `references`/`pageInfo`; same projection as `conversation`
+//! * `POST /v1/conversation-files/search` `{query, cursor, limit?}` ->
+//!   files of the agent chat messages whose name contains the query,
+//!   newest first, from the real attachment projection
 //! * `POST /v1/agents/<id>/messages` `{text, ...}` -> persists the user
 //!   message, runs `Acp::prompt`, persists the assistant answer, then
 //!   answers 202 with the queued-receipt body `{messageId, deliveries}`
@@ -109,6 +112,8 @@ mod pending_prompts;
 mod chat_colors;
 #[path = "agent_access.rs"]
 mod agent_access;
+#[path = "file_search.rs"]
+mod file_search;
 #[path = "active_queues.rs"]
 mod active_queues;
 #[path = "plan_card.rs"]
@@ -820,6 +825,7 @@ async fn dispatch_http(
                         "agent-thread-files-v1",
                         "chat-colors-v1",
                         "agent-access-v1",
+                        "conversation-file-search-v1",
                         "agent-active-queues-v1",
                         "agent-plan-card-v1",
                         "routine-recovery-v1",
@@ -1864,6 +1870,13 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "agent-access", "set"]) => Ok((
             http_result(200, agent_access::set(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Conversation file search (conversation-file-search-v1): files of
+        // the agent chat messages whose name contains the query, newest
+        // first, from the real attachment projection.
+        ("POST", ["v1", "conversation-files", "search"]) => Ok((
+            http_result(200, file_search::search(ctx, &body).await?),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
