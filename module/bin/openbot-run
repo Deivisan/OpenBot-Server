@@ -1,0 +1,49 @@
+#!/system/bin/sh
+# openbot-run — allow-list wrapper: the bot calls `su -c openbot-run <verb>`
+# and only the listed verbs run. No verb reaches a shell command with
+# untrusted arguments: `open` takes exactly one URL (http/https only) and
+# `tap` takes exactly two integers. Anything else is denied.
+#
+# Shipped in the module (module/bin/openbot-run); post-fs-data.sh makes
+# module/bin/* executable at boot. The same script is quoted in
+# docs/access-and-control.md — keep the two in sync.
+#
+# Verbs:
+#   tap <x> <y>    input tap at integer coordinates
+#   open <url>     open an http(s) URL with the VIEW intent
+#   shot           screencap to /data/local/tmp/shot.png
+#   battery        dumpsys battery
+
+deny() { echo "negado: $*" >&2; exit 1; }
+
+is_int() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+case "${1:-}" in
+  tap)
+    [ "$#" -eq 3 ] || deny "tap precisa de x e y"
+    is_int "$2" && is_int "$3" || deny "tap precisa de inteiros"
+    exec input tap "$2" "$3"
+    ;;
+  open)
+    [ "$#" -eq 2 ] || deny "open precisa de uma URL"
+    case "$2" in
+      http://*|https://*) ;;
+      *) deny "open aceita só http(s)" ;;
+    esac
+    exec am start -a android.intent.action.VIEW -d "$2"
+    ;;
+  shot)
+    [ "$#" -eq 1 ] || deny "shot não aceita argumentos"
+    exec screencap -p /data/local/tmp/shot.png
+    ;;
+  battery)
+    [ "$#" -eq 1 ] || deny "battery não aceita argumentos"
+    exec dumpsys battery
+    ;;
+  *) deny "$*" ;;
+esac

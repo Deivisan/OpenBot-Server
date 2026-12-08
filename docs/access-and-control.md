@@ -88,15 +88,48 @@ Full root is convenient, not required. Two patterns that keep the power but boun
 
 ```sh
 #!/system/bin/sh
-# /system/bin/openbot-run
+# openbot-run — allow-list wrapper: the bot calls `su -c openbot-run <verb>`
+# and only the listed verbs run. `open` takes exactly one URL (http/https
+# only) and `tap` takes exactly two integers; anything else is denied.
+deny() { echo "negado: $*" >&2; exit 1; }
+
+is_int() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 case "${1:-}" in
-  tap)      shift; exec input tap "$@" ;;
-  open)     shift; exec am start -a android.intent.action.VIEW -d "$@" ;;
-  shot)     exec screencap -p /data/local/tmp/shot.png ;;
-  battery)  exec dumpsys battery ;;
-  *) echo "negado: $*" >&2; exit 1 ;;
+  tap)
+    [ "$#" -eq 3 ] || deny "tap precisa de x e y"
+    is_int "$2" && is_int "$3" || deny "tap precisa de inteiros"
+    exec input tap "$2" "$3"
+    ;;
+  open)
+    [ "$#" -eq 2 ] || deny "open precisa de uma URL"
+    case "$2" in
+      http://*|https://*) ;;
+      *) deny "open aceita só http(s)" ;;
+    esac
+    exec am start -a android.intent.action.VIEW -d "$2"
+    ;;
+  shot)
+    [ "$#" -eq 1 ] || deny "shot não aceita argumentos"
+    exec screencap -p /data/local/tmp/shot.png
+    ;;
+  battery)
+    [ "$#" -eq 1 ] || deny "battery não aceita argumentos"
+    exec dumpsys battery
+    ;;
+  *) deny "$*" ;;
 esac
 ```
+
+Shipped as `module/bin/openbot-run` (made executable by `post-fs-data.sh`).
+The previous version passed `"$@"` through to `am`/`input`, so extra arguments
+were interpreted as flags (argument injection); the fixed version takes exactly
+one URL / two integers and validates them first.
 
 **2. Per-bot isolation.** Give each bot its own runtime dir + userData
 (`OPENBOT_HEADLESS_CONFIG`, `OPENBOT_HEADLESS_RUNTIME`, `OPENBOT_HEADLESS_USER_DATA`) and its own
