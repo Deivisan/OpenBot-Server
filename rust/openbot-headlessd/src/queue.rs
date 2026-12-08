@@ -4,8 +4,12 @@
 //! calls are enqueued here instead of blocking on the turn lock: the caller
 //! gets the usual 202 queued receipt at once and a worker (spawned from
 //! `rpc.rs`, which owns the turn executor) drains the queue in order.
-//! Entries are in-memory only, keyed by agent id in a process-wide store so
-//! `rpc::Ctx` does not change shape.
+//! Entries live in memory, keyed by agent id in a process-wide store so
+//! `rpc::Ctx` does not change shape, and are mirrored to
+//! `projection_queue_deliveries` (`queue_store.rs`) so a host restart
+//! resumes the pending line instead of dropping it. Memory stays
+//! authoritative: a mirror write/read failure is logged and the turn goes
+//! on, never the other way around.
 //!
 //! Wire shapes follow the app contract (`QueueSnapshot` / `QueueDelivery`
 //! in `ipc-queue.ts`, projected to v1 wire keys by the client adapters):
@@ -54,6 +58,10 @@ pub struct QueueState {
     /// only touches the slot when the epoch still matches, so a dead
     /// worker can never clear the slot of the live worker that replaced it.
     pub worker_epoch: u64,
+    /// The persisted deliveries of this agent were already read in this
+    /// process. Set before the read so a broken mirror is not retried on
+    /// every queue operation.
+    pub hydrated: bool,
 }
 
 /// A dead worker's pending cleanup: which agent, which epoch it owned, and
@@ -123,6 +131,45 @@ fn queues() -> &'static Mutex<HashMap<String, QueueState>> {
     QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Returns the agent's queue, reading the persisted deliveries the first
+/// time this process touches it. Rows found on disk go in front, in stored
+/// order, and anything already queued in memory follows. A failed read is
+/// logged once and leaves memory authoritative, so the queue never breaks
+/// a turn because of the disk.
+async fn hydrated_state<'a>(
+    guard: &'a mut HashMap<String, QueueState>,
+    agent_id: &str,
+) -> &'a mut QueueState {
+    let state = guard.entry(agent_id.to_string()).or_default();
+    if !state.hydrated {
+        state.hydrated = true;
+        match crate::queue_store::load(agent_id).await {
+            Ok(entries) => {
+                let mut loaded: Vec<QueuedMessage> = entries
+                    .into_iter()
+                    .filter(|entry| !state.entries.iter().any(|known| known.id == entry.id))
+                    .collect();
+                if !loaded.is_empty() {
+                    loaded.append(&mut state.entries);
+                    state.entries = loaded;
+                }
+            }
+            Err(()) => eprintln!("queue: hydration failed; keeping memory only"),
+        }
+    }
+    state
+}
+
+/// Drops one agent's in-memory queue, simulating a host restart. The disk
+/// mirror is left untouched, so the next queue access rehydrates it.
+#[cfg(test)]
+pub async fn forget_agent_for_test(agent_id: &str) {
+    if let Ok(mut pending) = stale_workers().lock() {
+        pending.retain(|note| note.agent_id != agent_id);
+    }
+    queues().lock().await.remove(agent_id);
+}
+
 /// `QueueDelivery` wire object for one entry (`position` is 1-based for
 /// queued entries and null while running).
 pub fn delivery_value(agent_id: &str, entry: &QueuedMessage, position: Option<usize>) -> Value {
@@ -178,11 +225,9 @@ pub fn snapshot_value(agent_id: &str, entries: &[QueuedMessage]) -> Value {
 
 /// Current snapshot for one agent (empty deliveries for an unknown agent).
 pub async fn snapshot(agent_id: &str) -> Value {
-    let guard = queues().lock().await;
-    match guard.get(agent_id) {
-        Some(state) => snapshot_value(agent_id, &state.entries),
-        None => snapshot_value(agent_id, &[]),
-    }
+    let mut guard = queues().lock().await;
+    let state = hydrated_state(&mut guard, agent_id).await;
+    snapshot_value(agent_id, &state.entries)
 }
 
 /// Agent ids whose queue currently holds deliveries, in sorted order.
@@ -202,26 +247,33 @@ pub async fn active_agents() -> Vec<String> {
 /// Appends an entry and returns its 1-based position.
 pub async fn enqueue(agent_id: &str, entry: QueuedMessage) -> usize {
     let mut guard = queues().lock().await;
-    let state = guard.entry(agent_id.to_string()).or_default();
-    state.entries.push(entry);
-    state.entries.len()
+    let state = hydrated_state(&mut guard, agent_id).await;
+    state.entries.push(entry.clone());
+    let position = state.entries.len();
+    if crate::queue_store::insert(agent_id, &entry).await.is_err() {
+        eprintln!("queue: persist failed; entry stays in memory only");
+    }
+    position
 }
 
 /// Looks up one delivery by id in an agent's queue. Used by the
 /// `agent-queue-task-v1` route to turn a queued message into a task
 /// (unknown ids are a 404).
 pub async fn get(agent_id: &str, delivery_id: &str) -> Option<QueuedMessage> {
-    let guard = queues().lock().await;
-    guard.get(agent_id)?.entries.iter().find(|entry| entry.id == delivery_id).cloned()
+    let mut guard = queues().lock().await;
+    let state = hydrated_state(&mut guard, agent_id).await;
+    state
+        .entries
+        .iter()
+        .find(|entry| entry.id == delivery_id)
+        .cloned()
 }
 
 /// True while a worker is draining or any entry is waiting for the agent.
 pub async fn is_busy(agent_id: &str) -> bool {
-    let guard = queues().lock().await;
-    match guard.get(agent_id) {
-        Some(state) => state.worker_running || !state.entries.is_empty(),
-        None => false,
-    }
+    let mut guard = queues().lock().await;
+    let state = hydrated_state(&mut guard, agent_id).await;
+    state.worker_running || !state.entries.is_empty()
 }
 
 /// The head entry when it can run now: queued and not held by an edit
@@ -243,9 +295,7 @@ fn runnable_head(state: &QueueState) -> Option<&QueuedMessage> {
 pub async fn claim_worker_epoch(agent_id: &str) -> Option<u64> {
     let mut guard = queues().lock().await;
     reclaim_stale(&mut guard);
-    let Some(state) = guard.get_mut(agent_id) else {
-        return None;
-    };
+    let state = hydrated_state(&mut guard, agent_id).await;
     if state.worker_running || runnable_head(state).is_none() {
         return None;
     }
@@ -273,8 +323,8 @@ pub async fn release_worker(agent_id: &str) -> bool {
 /// running only once the turn lock is actually acquired, so the snapshot
 /// never claims `running` for a turn still waiting behind another one.
 pub async fn peek_head(agent_id: &str) -> Option<QueuedMessage> {
-    let guard = queues().lock().await;
-    guard.get(agent_id).and_then(runnable_head).cloned()
+    let mut guard = queues().lock().await;
+    runnable_head(hydrated_state(&mut guard, agent_id).await).cloned()
 }
 
 /// Marks a queued entry running (after the turn lock was taken). An entry
@@ -299,34 +349,38 @@ pub async fn mark_running(agent_id: &str, delivery_id: &str) -> bool {
     }
 }
 
-/// Removes a finished entry (idempotent: cancel may have beaten it).
+/// Removes a finished entry (idempotent: cancel may have beaten it). The
+/// mirrored row goes with it, so a restart does not run the turn again.
 pub async fn finish(agent_id: &str, delivery_id: &str) {
     let mut guard = queues().lock().await;
     if let Some(state) = guard.get_mut(agent_id) {
         state.entries.retain(|entry| entry.id != delivery_id);
+    }
+    if crate::queue_store::delete(agent_id, delivery_id).await.is_err() {
+        eprintln!("queue: mirror delete failed; the row may survive a restart");
     }
 }
 
 /// Cancels one queued (not running) entry.
 pub async fn cancel(agent_id: &str, delivery_id: &str) -> bool {
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return false;
-    };
+    let state = hydrated_state(&mut guard, agent_id).await;
     let before = state.entries.len();
     state
         .entries
         .retain(|entry| !(entry.id == delivery_id && entry.status == "queued"));
-    state.entries.len() != before
+    let removed = state.entries.len() != before;
+    if removed && crate::queue_store::delete(agent_id, delivery_id).await.is_err() {
+        eprintln!("queue: mirror delete failed; the row may survive a restart");
+    }
+    removed
 }
 
 /// Moves one queued entry to the front of the queued line (right after
 /// any running head), which is what the app's steer action asks for.
 pub async fn steer(agent_id: &str, delivery_id: &str) -> bool {
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return false;
-    };
+    let state = hydrated_state(&mut guard, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -341,6 +395,12 @@ pub async fn steer(agent_id: &str, delivery_id: &str) -> bool {
         .position(|existing| existing.status == "queued")
         .unwrap_or(state.entries.len());
     state.entries.insert(insert_at, entry);
+    if crate::queue_store::save_positions(agent_id, &state.entries)
+        .await
+        .is_err()
+    {
+        eprintln!("queue: mirror reorder failed; the order stays in memory only");
+    }
     true
 }
 
@@ -348,9 +408,7 @@ pub async fn steer(agent_id: &str, delivery_id: &str) -> bool {
 /// that order, the rest keep their relative order. A running head stays.
 pub async fn reorder(agent_id: &str, delivery_ids: &[String]) {
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return;
-    };
+    let state = hydrated_state(&mut guard, agent_id).await;
     let running: Vec<QueuedMessage> = state
         .entries
         .iter()
@@ -372,6 +430,12 @@ pub async fn reorder(agent_id: &str, delivery_ids: &[String]) {
     ordered.extend(queued);
     ordered.splice(0..0, running);
     state.entries = ordered;
+    if crate::queue_store::save_positions(agent_id, &state.entries)
+        .await
+        .is_err()
+    {
+        eprintln!("queue: mirror reorder failed; the order stays in memory only");
+    }
 }
 
 /// Applies a text/attachment update to one queued entry and mirrors it
@@ -388,31 +452,31 @@ pub async fn update(
     new_draft_ids: Vec<String>,
 ) -> bool {
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return false;
-    };
-    let Some(entry) = state
+    let state = hydrated_state(&mut guard, agent_id).await;
+    let Some(index) = state
         .entries
-        .iter_mut()
-        .find(|entry| entry.id == delivery_id && entry.status == "queued")
+        .iter()
+        .position(|entry| entry.id == delivery_id && entry.status == "queued")
     else {
         return false;
     };
-    apply_update(
-        entry,
+    if !apply_update(
+        &mut state.entries[index],
         text,
         keep_attachment_ids,
         new_summaries,
         new_draft_ids,
-    )
+    ) {
+        return false;
+    }
+    persist_entry(agent_id, state, index).await;
+    true
 }
 
 /// `queue/edit` begin: marks the entry as being edited under `edit_id`.
 pub async fn edit_begin(agent_id: &str, delivery_id: &str, edit_id: &str) -> bool {
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return false;
-    };
+    let state = hydrated_state(&mut guard, agent_id).await;
     match state
         .entries
         .iter_mut()
@@ -430,9 +494,7 @@ pub async fn edit_begin(agent_id: &str, delivery_id: &str, edit_id: &str) -> boo
 /// `queue/edit` cancel: clears the edit mark when `edit_id` matches.
 pub async fn edit_cancel(agent_id: &str, delivery_id: &str, edit_id: &str) -> bool {
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return false;
-    };
+    let state = hydrated_state(&mut guard, agent_id).await;
     match state
         .entries
         .iter_mut()
@@ -458,16 +520,15 @@ pub async fn edit_retain(
     new_draft_ids: Vec<String>,
 ) -> bool {
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return false;
-    };
-    let Some(entry) = state
+    let state = hydrated_state(&mut guard, agent_id).await;
+    let Some(index) = state
         .entries
-        .iter_mut()
-        .find(|entry| entry.id == delivery_id && entry.status == "queued")
+        .iter()
+        .position(|entry| entry.id == delivery_id && entry.status == "queued")
     else {
         return false;
     };
+    let entry = &mut state.entries[index];
     if entry.edit_id.as_deref() != Some(edit_id) {
         return false;
     }
@@ -479,6 +540,7 @@ pub async fn edit_retain(
             json!(entry.attachment_draft_ids),
         );
     }
+    persist_entry(agent_id, state, index).await;
     true
 }
 
@@ -495,28 +557,42 @@ pub async fn edit_save(
     new_draft_ids: Vec<String>,
 ) -> bool {
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
-        return false;
-    };
-    let Some(entry) = state
+    let state = hydrated_state(&mut guard, agent_id).await;
+    let Some(index) = state
         .entries
-        .iter_mut()
-        .find(|entry| entry.id == delivery_id && entry.status == "queued")
+        .iter()
+        .position(|entry| entry.id == delivery_id && entry.status == "queued")
     else {
         return false;
     };
+    let entry = &mut state.entries[index];
     if entry.edit_id.as_deref() != Some(edit_id) {
         return false;
     }
     entry.editing = false;
     entry.edit_id = None;
-    apply_update(
+    if !apply_update(
         entry,
         Some(text),
         Some(keep_attachment_ids),
         new_summaries,
         new_draft_ids,
-    )
+    ) {
+        return false;
+    }
+    persist_entry(agent_id, state, index).await;
+    true
+}
+
+/// Mirrors one in-memory entry to disk after an edit. Best-effort: the
+/// memory copy is what the worker reads, the row is only for hydration.
+async fn persist_entry(agent_id: &str, state: &QueueState, index: usize) {
+    let Some(entry) = state.entries.get(index) else {
+        return;
+    };
+    if crate::queue_store::update(agent_id, entry).await.is_err() {
+        eprintln!("queue: mirror write failed; the edit stays in memory only");
+    }
 }
 
 /// Shared text/attachment application for `update` and edit-save. Split
@@ -647,5 +723,97 @@ mod tests {
 
         finish(&agent, "d1").await;
         release_worker(&agent).await;
+    }
+
+    /// A restart loses memory, not the pending line: the first access of an
+    /// agent rehydrates the delivery it left queued, with the same id, text
+    /// and position the app already saw.
+    #[tokio::test]
+    async fn a_restart_rehydrates_the_pending_delivery() {
+        let agent = unique("q-persist");
+        let mut queued = entry("d-persist");
+        queued.text = "persisted text".to_string();
+        queued.client_message_id = Some("client-persist".to_string());
+        queued.body = json!({"text": "persisted text", "clientMessageId": "client-persist"});
+        enqueue(&agent, queued).await;
+
+        forget_agent_for_test(&agent).await;
+        let snapshot = snapshot(&agent).await;
+        let deliveries = snapshot["deliveries"].as_array().expect("deliveries");
+        assert_eq!(deliveries.len(), 1, "{snapshot}");
+        assert_eq!(deliveries[0]["id"], "d-persist", "{snapshot}");
+        assert_eq!(deliveries[0]["text"], "persisted text", "{snapshot}");
+        assert_eq!(deliveries[0]["position"], 1, "{snapshot}");
+        assert_eq!(deliveries[0]["status"], "queued", "{snapshot}");
+        assert_eq!(deliveries[0]["clientMessageId"], "client-persist", "{snapshot}");
+
+        // The worker's replay body is rebuilt from the stored fields.
+        let reloaded = get(&agent, "d-persist").await.expect("rehydrated entry");
+        assert_eq!(reloaded.body["text"], "persisted text");
+    }
+
+    /// Finishing a turn removes its mirrored row, so a later restart does not
+    /// replay a delivery the app already saw completed — and deliveries
+    /// enqueued after that hole still reload in order.
+    #[tokio::test]
+    async fn finish_removes_the_persisted_row() {
+        let agent = unique("q-persist-finish");
+        enqueue(&agent, entry("d1")).await;
+        enqueue(&agent, entry("d2")).await;
+        finish(&agent, "d1").await;
+
+        let rows = crate::queue_store::load(&agent).await.expect("load mirror");
+        assert_eq!(rows.len(), 1, "finish must delete only the finished row");
+        assert_eq!(rows[0].id, "d2");
+
+        // The in-memory line lost only the finished entry.
+        forget_agent_for_test(&agent).await;
+        assert_eq!(snapshot(&agent).await["deliveries"][0]["id"], "d2");
+
+        // A delivery enqueued after the stored hole still reloads last.
+        enqueue(&agent, entry("d3")).await;
+        forget_agent_for_test(&agent).await;
+        let snapshot = snapshot(&agent).await;
+        let deliveries = snapshot["deliveries"].as_array().expect("deliveries");
+        let ids: Vec<&str> = deliveries.iter().filter_map(|d| d["id"].as_str()).collect();
+        assert_eq!(ids, vec!["d2", "d3"], "{snapshot}");
+        let positions: Vec<u64> = deliveries
+            .iter()
+            .filter_map(|delivery| delivery["position"].as_u64())
+            .collect();
+        assert_eq!(positions, vec![1, 2], "{snapshot}");
+    }
+
+    /// An entry the app sent without a `clientMessageId` comes back without
+    /// one (null on the wire) and the reloaded line keeps its order.
+    #[tokio::test]
+    async fn an_entry_without_client_message_id_rehydrates_null_and_keeps_order() {
+        let agent = unique("q-persist-order");
+        let mut first = entry("d1");
+        first.client_message_id = None;
+        enqueue(&agent, first).await;
+        let mut second = entry("d2");
+        second.text = "second".to_string();
+        second.client_message_id = Some("client-2".to_string());
+        second.body = json!({"text": "second", "clientMessageId": "client-2"});
+        enqueue(&agent, second).await;
+
+        forget_agent_for_test(&agent).await;
+        let snapshot = snapshot(&agent).await;
+        let deliveries = snapshot["deliveries"].as_array().expect("deliveries");
+        assert_eq!(deliveries.len(), 2, "{snapshot}");
+        assert_eq!(deliveries[0]["id"], "d1", "{snapshot}");
+        assert_eq!(deliveries[0]["position"], 1, "{snapshot}");
+        assert_eq!(deliveries[0]["clientMessageId"], Value::Null, "{snapshot}");
+        assert_eq!(deliveries[1]["id"], "d2", "{snapshot}");
+        assert_eq!(deliveries[1]["position"], 2, "{snapshot}");
+        assert_eq!(deliveries[1]["clientMessageId"], "client-2", "{snapshot}");
+        assert!(
+            get(&agent, "d1")
+                .await
+                .expect("rehydrated entry")
+                .client_message_id
+                .is_none()
+        );
     }
 }

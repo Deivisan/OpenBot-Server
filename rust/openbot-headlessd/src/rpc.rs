@@ -3080,7 +3080,7 @@ struct AgentRow {
     bot: Value,
 }
 
-fn db_path(user_data: &Path) -> PathBuf {
+pub(super) fn db_path(user_data: &Path) -> PathBuf {
     if user_data.is_file() {
         return user_data.to_path_buf();
     }
@@ -3095,14 +3095,14 @@ fn db_path(user_data: &Path) -> PathBuf {
     direct
 }
 
-const SQLITE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const SQLITE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const SQLITE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const SQLITE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Run the `sqlite3` CLI to completion (killing it at `timeout`), returning
 /// stdout. Runs on a blocking thread; callers wrap it via `spawn_blocking`
 /// plus `tokio::time::timeout` so a hung CLI can never wedge the async
 /// runtime. Generic errors only — SQL text and paths are never logged.
-fn run_sqlite_cli_sync(
+pub(super) fn run_sqlite_cli_sync(
     db: &Path,
     args: &[String],
     stdin_data: Option<&str>,
@@ -3209,7 +3209,7 @@ async fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcError
 
 /// SQL string literal with single quotes doubled (the only escape SQLite
 /// string literals need; JSON payloads are already \-escaped by serde).
-fn sql_lit(value: &str) -> String {
+pub(super) fn sql_lit(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 

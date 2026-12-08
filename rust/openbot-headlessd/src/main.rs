@@ -18,6 +18,7 @@ mod limits;
 mod monitor;
 mod procs;
 mod queue;
+mod queue_store;
 mod remote;
 mod routines;
 mod rpc;
