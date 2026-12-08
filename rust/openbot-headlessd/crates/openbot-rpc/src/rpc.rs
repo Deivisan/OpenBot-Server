@@ -303,8 +303,6 @@ use serde_json::{json, Value};
 // record (scheduled/script/webhook), not per routine — see
 // src/routine_quiet.rs. A quiet run emits only `quiet-turn-completed`.
 
-#[derive(Clone)]
-
 /// Largest logical JSON frame the protocol allows (2 MiB).
 /// Chat text bound from the v1 message validator (100k chars).
 /// Default turn timeout, mirroring `v1_chat` in main.rs (180 s, cap 600 s).
