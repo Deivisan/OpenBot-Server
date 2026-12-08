@@ -118,6 +118,8 @@ mod file_search;
 mod thread_search;
 #[path = "user_files.rs"]
 mod user_files;
+#[path = "agent_memories.rs"]
+mod agent_memories;
 #[path = "unread_from.rs"]
 mod unread_from;
 #[path = "chat_history.rs"]
@@ -1137,6 +1139,28 @@ async fn dispatch_http(
             .await;
             notify_agent(ctx, "memories-changed", agent_id).await;
             Ok((http_result(204, json!({})), Vec::new()))
+        }
+        // Clear every memory of one agent (same codec, no `memoryId`). The
+        // orphan selection rows go with them; `memories-changed` refreshes
+        // the app like the per-id delete.
+        ("DELETE", ["v1", "agents", agent_id, "memories"]) => {
+            agent_memories::clear_memories(ctx, agent_id).await?;
+            notify_agent(ctx, "memories-changed", agent_id).await;
+            Ok((http_result(204, json!({})), Vec::new()))
+        }
+        // Paged review and the essential/searchable selection of the agent's
+        // memories (agent-memories-v1). The listing is id-ordered and strips
+        // `site`; the selection state is backed by
+        // `agent_memory_selections`; `inclusion` is the revision-checked
+        // toggle.
+        ("POST", ["v1", "agent-memories", "page"]) => {
+            Ok((http_result(200, agent_memories::memory_page(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-memories", "selection"]) => {
+            Ok((http_result(200, agent_memories::memory_selection(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "agent-memories", "inclusion"]) => {
+            Ok((http_result(200, agent_memories::memory_inclusion(ctx, &body).await?), Vec::new()))
         }
         // Per-agent backup model order (agent-backup-models-v1): read the
         // configured fallback chain, or replace/clear it. The settings
@@ -4381,14 +4405,17 @@ fn rfc3339_millis(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// `AgentMemory[]` for one agent (wire keys match `isAgentMemory`).
-async fn load_memories(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
+/// `AgentMemory[]` for one agent (wire keys match `isAgentMemory`). Shared
+/// with `agent_memories.rs` (page listing and the essential-bytes budget);
+/// the cap sits above the largest configured agent memory limit (512), so a
+/// page never silently loses rows.
+pub(super) async fn load_memories(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
     let rows = sqlite_json_rows(
         ctx,
         &format!(
             "SELECT memory_id, text, origin, source_turn_id, created_at, updated_at, site \
              FROM projection_agent_memories WHERE agent_id = {} \
-             ORDER BY updated_at DESC, memory_id DESC LIMIT 500;",
+             ORDER BY updated_at DESC, memory_id DESC LIMIT 1024;",
             sql_lit(agent_id)
         ),
     )
