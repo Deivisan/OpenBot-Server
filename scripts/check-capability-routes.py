@@ -49,7 +49,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-DEFAULT_RPC = "rust/openbot-headlessd/src/rpc.rs"
+DEFAULT_RPC = "rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs"
 DEFAULT_PROTOCOL = "packages/contracts/src"
 # Served-but-unadvertised capabilities the gate reports as informational
 # only (empty: every served capability is advertised).
