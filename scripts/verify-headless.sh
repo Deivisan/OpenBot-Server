@@ -143,6 +143,14 @@ else
 fi
 rm -f "$test_log"
 
+step "rust fmt"
+if (cd "$RUST" && cargo fmt --all -- --check >/dev/null 2>&1); then
+  ok "cargo fmt --check"
+else
+  no "cargo fmt --check"
+  (cd "$RUST" && cargo fmt --all -- --check 2>&1 | head -n 10)
+fi
+
 [ -x "$RUST/target/release/openbot-headlessd" ] || { echo "sem binário; e2e e smoke não rodam" >&2; exit 1; }
 
 step "rust contrato (smoke.sh)"

@@ -152,9 +152,9 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   Fora de escopo também: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
 - Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **238 testes**;
-  blocos: shell, painel, controller, host mode, build release, guard de rotas por
-  capability, `cargo test` (uma execução), `smoke.sh`, `acp.sh`, `remote-e2e.sh` e, com
-  `--fork`, overlay + gates Bun. `--fast` pula o remote-e2e para o loop interno; cada
+  blocos: shell, painel, controller, host mode, build release, **clippy `-D warnings`**,
+  guard de rotas por capability, `cargo test` (uma execução), **`cargo fmt --check`**,
+  `smoke.sh`, `acp.sh`, `remote-e2e.sh` e, com `--fork`, overlay + gates Bun. `--fast` pula o remote-e2e para o loop interno; cada
   step imprime os segundos. O HEAD de referência é o último commit de `master`, à frente
   de `origin/master` até o dono autorizar o push.
 - Aberto, registrado e não esquecido: Mobile Connect (`getMobileConnectHost: () => null`)
