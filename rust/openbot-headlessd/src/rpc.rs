@@ -4048,6 +4048,7 @@ fn routine_wire(row: &Value) -> Option<Value> {
     let mut routine = json!({
         "id": id,
         "agentId": agent_id,
+        "botId": agent_id,
         "name": name,
         "instruction": instruction,
         "active": row.get("active").and_then(Value::as_i64).unwrap_or(0) != 0,
@@ -4086,6 +4087,7 @@ fn routine_run_wire(row: &Value) -> Option<Value> {
     let mut run = json!({
         "id": id,
         "agentId": row.get("agent_id").cloned().unwrap_or(Value::Null),
+        "botId": row.get("agent_id").cloned().unwrap_or(Value::Null),
         "routineId": row.get("routine_id").cloned().unwrap_or(Value::Null),
         "triggerId": row.get("trigger_id").cloned().filter(|v| !v.is_null()),
         "kind": row.get("run_kind").cloned().unwrap_or(Value::Null),
@@ -7680,6 +7682,46 @@ mod tests {
         );
         assert!(utf16_len_ok("padrão", 6));
         assert!(!utf16_len_ok("🙂🙂", 3));
+    }
+
+    #[test]
+    fn routine_wire_carries_bot_id_for_the_client_contract() {
+        // The client projects routines onto ["id","botId",...] wire keys and
+        // rejects the whole response when botId is absent (agentId alone
+        // does not survive projection).
+        let row = json!({
+            "routine_id": "routine-1",
+            "agent_id": "agent-1",
+            "name": "Nightly",
+            "instruction": "do it",
+            "timezone": "UTC",
+            "schedule_json": "{\"kind\":\"daily\",\"time\":\"07:00\"}",
+            "active": 1,
+            "trigger_id": "trigger-1",
+            "next_run_at": "2026-12-08T10:00:00.000Z",
+            "trigger_created_at": "2026-12-07T10:00:00.000Z",
+            "trigger_updated_at": "2026-12-07T10:00:00.000Z",
+            "created_at": "2026-12-07T10:00:00.000Z",
+            "updated_at": "2026-12-07T10:00:00.000Z",
+        });
+        let wire = routine_wire(&row).expect("routine wire");
+        assert_eq!(wire.get("botId").and_then(Value::as_str), Some("agent-1"));
+        assert_eq!(wire.get("agentId").and_then(Value::as_str), Some("agent-1"));
+        let run_row = json!({
+            "run_id": "run-1",
+            "agent_id": "agent-1",
+            "routine_id": "routine-1",
+            "trigger_id": "trigger-1",
+            "run_kind": "scheduled",
+            "scheduled_for": "2026-12-08T10:00:00.000Z",
+            "routine_name": "Nightly",
+            "instruction": "do it",
+            "status": "succeeded",
+            "created_at": "2026-12-08T10:00:00.000Z",
+            "updated_at": "2026-12-08T10:01:00.000Z",
+        });
+        let run = routine_run_wire(&run_row).expect("run wire");
+        assert_eq!(run.get("botId").and_then(Value::as_str), Some("agent-1"));
     }
 
     #[test]
