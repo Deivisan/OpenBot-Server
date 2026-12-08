@@ -287,7 +287,7 @@ pub(super) async fn browse(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let canonical = std::fs::canonicalize(&candidate)
         .map_err(|_| RpcError::new("not_found", "channel folder path not found", 404))?;
     let root_canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let home_canonical = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    let home_canonical = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone().into());
     let accessible =
         |target: &Path| is_within(&root_canonical, target) || is_within(&home_canonical, target);
     if !accessible(&canonical) {
