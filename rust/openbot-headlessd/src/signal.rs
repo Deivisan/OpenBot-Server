@@ -1804,6 +1804,26 @@ async fn send_text_with_event_reset(
     send_app_text(dc, text).await
 }
 
+/// Drop queued frames of one kind, refunding their bytes. Used for `rpc` on
+/// connection teardown: responses are paired to the dead peer's requests and
+/// must never be delivered to the next peer (its client decodes every
+/// pre-auth rpc frame as an auth frame and fails the peer).
+fn drop_pending_kind(
+    pending: &mut VecDeque<(String, String)>,
+    pending_bytes: &mut usize,
+    kind: &str,
+) {
+    let mut kept: VecDeque<(String, String)> = VecDeque::new();
+    for (queued_kind, queued_text) in pending.drain(..) {
+        if queued_kind == kind {
+            *pending_bytes = pending_bytes.saturating_sub(queued_text.len());
+        } else {
+            kept.push_back((queued_kind, queued_text));
+        }
+    }
+    *pending = kept;
+}
+
 async fn flush_pending(
     shared: &Shared,
     pending: &mut VecDeque<(String, String)>,
@@ -2100,10 +2120,21 @@ pub async fn run(
                     }
                     InternalEvent::ChannelBound(kind) => {
                         ls.ever_bound = true;
+                        if kind == "rpc" {
+                            // A newly bound rpc channel is a new peer connection:
+                            // nothing may be delivered to it until it authenticates,
+                            // even if the previous peer did.
+                            ls.authenticated = false;
+                        }
                         ls.bound_kinds.insert(kind);
                     }
                     InternalEvent::ChannelOpen(kind) => {
-                        flush_pending(&shared, &mut pending, &mut pending_bytes, &kind, &mut ls.event_reset_pending).await;
+                        // Pre-auth flush poisons the handshake: the client decodes
+                        // every pre-auth rpc frame as an auth frame and fails the
+                        // peer. Queued frames go out on Authenticated instead.
+                        if ls.authenticated {
+                            flush_pending(&shared, &mut pending, &mut pending_bytes, &kind, &mut ls.event_reset_pending).await;
+                        }
                     }
                     InternalEvent::ChannelClosed(kind) => {
                         ls.bound_kinds.remove(&kind);
@@ -2117,6 +2148,7 @@ pub async fn run(
                         if let Some(state) = take_connection(&connections, &id).await {
                             close_and_forget(&state, &shared, &connections, &mut ls).await;
                         }
+                        drop_pending_kind(&mut pending, &mut pending_bytes, "rpc");
                         ls.event_reset_pending = true;
                     }
                 }
@@ -2400,6 +2432,20 @@ mod tests {
             None
         );
         assert_eq!(event_frame_sequence("not json"), None);
+    }
+
+    #[test]
+    fn drop_pending_kind_keeps_other_kinds_and_refunds_bytes() {
+        let mut pending: VecDeque<(String, String)> = VecDeque::from([
+            ("rpc".to_string(), "aaaa".to_string()),
+            ("events".to_string(), "bb".to_string()),
+            ("rpc".to_string(), "cc".to_string()),
+        ]);
+        let mut pending_bytes = 8usize;
+        drop_pending_kind(&mut pending, &mut pending_bytes, "rpc");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, "events");
+        assert_eq!(pending_bytes, 2);
     }
 
     #[test]
