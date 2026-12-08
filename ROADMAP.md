@@ -113,13 +113,13 @@ in-scope surface is small and grouped by *whether the host has a producer for it
 
 | Area | Routes / capability | Producer |
 |---|---|---|
-| Agent access | `agent-access-v1` (`/v1/agent-access`, `/set`) | agent settings store |
-| Chat colors | `chat-colors-v1` | settings store |
-| Unread counts | `conversation-unread-from-v1` | `projection_thread_reads` + messages |
-| File search | `conversation-file-search-v1` | message/attachment projections |
-| History delete | `chat-history-v1` (channel routes → honest 404) | thread cleanup |
-| Pending prompts | `pending-prompts-v1` | ACP session (empty until the agent exposes them) |
-| User files | `storage-user-files-v1` | attachment/draft store |
+| ~~Agent access~~ **done** | `agent-access-v1` (`/v1/agent-access`, `/set`) | agent settings store |
+| ~~Chat colors~~ **done** | `chat-colors-v1` | settings store |
+| ~~Unread counts~~ **done** | `conversation-unread-from-v1` | `projection_thread_reads` + messages |
+| ~~File search~~ **done** | `conversation-file-search-v1` | message/attachment projections |
+| ~~History delete~~ **done** | `chat-history-v1` (channel routes → honest 404) | thread cleanup |
+| Pending prompts | `pending-prompts-v1` — route answers `{prompts: []}`, **not advertised** | ACP session exposes nothing |
+| ~~User files~~ **done** | `storage-user-files-v1` | attachment/draft store |
 | New chat / builtin memory | `agent-new-chat-v1`, `agent-builtin-memory-v1` | agent settings |
 | Custom agents | `custom-agents-v1` | agent settings |
 | Approvals | `pending-approval-v1`, `phone-feedback-v1` | ACP permission requests |

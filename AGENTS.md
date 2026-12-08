@@ -112,12 +112,16 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **73 capabilities anunciadas** (63 antes da leva de rotinas/chat de 2026-12-07;
-  array em `src/rpc.rs`), de 294 codecs v1 do app. Entraram em 2026-12-07, cada uma com
-  teste unitário e `check_step` no `remote-e2e`: replies/with-files/requests/waits,
+- Rust — **79 capabilities anunciadas** (73 antes da leva de chat/UI de 2026-12-07;
+  array em `src/rpc.rs`), de 294 codecs v1 do app. Entraram em 2026-12-07 com teste
+  unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
   `agent-plan-card-v1`, `routine-recovery-v1`, flow-stop/run-command/pause-reasons/
-  run-places, `routines-once-v1`, `routine-flows-v1`, `routine-results-v1` e
-  `agent-active-queues-v1`. **Completude: 85% do uso diário, 63% de todas as telas** —
+  run-places, `routines-once-v1`, `routine-flows-v1`, `routine-results-v1`,
+  `agent-active-queues-v1`, `agent-access-v1`, `chat-colors-v1`,
+  `conversation-unread-from-v1`, `conversation-file-search-v1`, `storage-user-files-v1` e
+  `chat-history-v1` (com 404 honesto nas rotas de canal).
+  `pending-prompts-v1` tem rota (`{prompts: []}`) mas **não** é anunciada: o ACP não
+  expõe pergunta pendente. **Completude: 85% do uso diário, 63% de todas as telas** —
   tabela por área no `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
 - Rust — **escopo fechado em 2026-12-07**: o backend é só `opencode` e o aparelho é
   gerenciado pelo painel/`openbotctl`/updater do módulo, então **providers/MCP/skills
