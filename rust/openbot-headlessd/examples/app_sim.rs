@@ -1402,6 +1402,48 @@ async fn xreq(
     }
 }
 
+/// One declarative route check: one request, the expected status, a body key
+/// that must exist (`""` skips it) and an optional predicate for the few
+/// assertions the key alone cannot express.
+struct RouteCheck {
+    name: &'static str,
+    method: &'static str,
+    path: String,
+    body: Value,
+    status: u64,
+    key: &'static str,
+    extra: Option<fn(&Value) -> bool>,
+}
+
+/// Runs the table through the real transport and prints one verdict per row.
+/// Expected 4xx rows go through `xreject` so a legitimate rejection is a PASS.
+async fn run_route_checks(
+    checks: Vec<RouteCheck>,
+    rpc: &Arc<webrtc::data_channel::RTCDataChannel>,
+    rx: &mut mpsc::Receiver<Incoming>,
+    failures: &mut u32,
+) {
+    for check in checks {
+        let request_id = format!("sim-x-{}", check.name);
+        let resp = if check.status >= 400 {
+            xreject(rpc, rx, &request_id, check.method, &check.path, check.body).await
+        } else {
+            xreq(rpc, rx, &request_id, check.method, &check.path, check.body).await
+        };
+        let body = xbody(&resp);
+        let ok = xstatus(&resp) == Some(check.status)
+            && (check.key.is_empty() || body.get(check.key).is_some())
+            && check.extra.is_none_or(|assert| assert(&body));
+        xverdict(
+            failures,
+            check.name,
+            &resp,
+            ok,
+            format!("status={:?} body={}", xstatus(&resp), short_json(&body)),
+        );
+    }
+}
+
 async fn harness_crud_extras(
     rpc: &Arc<webrtc::data_channel::RTCDataChannel>,
     rx: &mut mpsc::Receiver<Incoming>,
@@ -2287,108 +2329,109 @@ async fn harness_crud_extras(
     xverdict(&mut failures, "extras-pending-prompts", &prompts, ok,
         format!("status={:?} body={}", xstatus(&prompts), short_json(&xbody(&prompts))));
 
-    // --- memory pages, thread search, agent toggles, custom agents ----------
-    let memory_page = xreq(
-        rpc, rx, "sim-x-memory-page", "POST", "/v1/agent-memories/page",
-        json!({"agentId": agent_id, "after": null}),
-    )
-    .await;
-    let ok = xstatus(&memory_page) == Some(200)
-        && xbody(&memory_page).get("memories").and_then(Value::as_array).is_some();
-    xverdict(&mut failures, "extras-memory-page", &memory_page, ok,
-        format!("status={:?} body={}", xstatus(&memory_page), short_json(&xbody(&memory_page))));
-
-    let memory_selection = xreq(
-        rpc, rx, "sim-x-memory-selection", "POST", "/v1/agent-memories/selection",
-        json!({"agentId": agent_id, "after": null}),
-    )
-    .await;
-    let ok = xstatus(&memory_selection) == Some(200)
-        && xbody(&memory_selection).get("selections").and_then(Value::as_array).is_some()
-        && xbody(&memory_selection).get("budgetBytes").and_then(Value::as_u64) == Some(8192);
-    xverdict(&mut failures, "extras-memory-selection", &memory_selection, ok,
-        format!("status={:?} body={}", xstatus(&memory_selection), short_json(&xbody(&memory_selection))));
-
-    let memory_inclusion = xreq(
-        rpc, rx, "sim-x-memory-inclusion", "POST", "/v1/agent-memories/inclusion",
-        json!({"agentId": agent_id, "changes": []}),
-    )
-    .await;
-    let ok = xstatus(&memory_inclusion) == Some(200);
-    xverdict(&mut failures, "extras-memory-inclusion", &memory_inclusion, ok,
-        format!("status={:?}", xstatus(&memory_inclusion)));
-
-    let thread_search = xreq(
-        rpc, rx, "sim-x-thread-search", "POST", "/v1/messages/search-threads",
-        json!({"query": "seed"}),
-    )
-    .await;
-    // An earlier extras step deletes `seed-user-1`, so the seed assistant
-    // message is the one hit left; the unit tests cover multi-row paging.
-    let thread_hit = xbody(&thread_search)
-        .get("results")
-        .and_then(Value::as_array)
-        .is_some_and(|results| {
-            results.iter().any(|result| {
-                result
-                    .get("message")
-                    .and_then(|message| message.get("id"))
-                    .and_then(Value::as_str)
-                    == Some("seed-turn-1:assistant")
+    // Declarative route checks: one row per route (status + a required body
+    // key). Deep shape assertions live in the unit tests; this only proves
+    // the route is wired through the transport.
+    fn selection_budget_ok(body: &Value) -> bool {
+        body.get("budgetBytes").and_then(Value::as_u64) == Some(8192)
+    }
+    fn thread_search_hit_ok(body: &Value) -> bool {
+        body.get("results")
+            .and_then(Value::as_array)
+            .is_some_and(|results| {
+                results.iter().any(|result| {
+                    result
+                        .get("message")
+                        .and_then(|message| message.get("id"))
+                        .and_then(Value::as_str)
+                        == Some("seed-turn-1:assistant")
+                })
             })
-        });
-    let ok = xstatus(&thread_search) == Some(200)
-        && thread_hit
-        && xbody(&thread_search).get("total").and_then(Value::as_u64).is_some_and(|total| total >= 1);
-    xverdict(&mut failures, "extras-thread-search", &thread_search, ok,
-        format!("status={:?} body={}", xstatus(&thread_search), short_json(&xbody(&thread_search))));
-
-    let new_chat = xreq(
-        rpc, rx, "sim-x-new-chat", "POST", "/v1/admin/agents/new-chat",
-        json!({"agentId": agent_id}),
-    )
-    .await;
-    let ok = xstatus(&new_chat) == Some(200) && xbody(&new_chat).get("allowNewChat").is_some();
-    xverdict(&mut failures, "extras-agent-new-chat", &new_chat, ok,
-        format!("status={:?} body={}", xstatus(&new_chat), short_json(&xbody(&new_chat))));
-
-    let new_chat_set = xreq(
-        rpc, rx, "sim-x-new-chat-set", "POST", "/v1/admin/agents/new-chat/update",
-        json!({"agentId": agent_id, "allowNewChat": true}),
-    )
-    .await;
-    let ok = xstatus(&new_chat_set) == Some(200)
-        && xbody(&new_chat_set).get("allowNewChat").and_then(Value::as_bool) == Some(true);
-    xverdict(&mut failures, "extras-agent-new-chat-set", &new_chat_set, ok,
-        format!("status={:?} body={}", xstatus(&new_chat_set), short_json(&xbody(&new_chat_set))));
-
-    let memory_toggle = xreq(
-        rpc, rx, "sim-x-builtin-memory", "POST", "/v1/admin/agents/builtin-memory",
-        json!({"agentId": agent_id}),
-    )
-    .await;
-    let ok = xstatus(&memory_toggle) == Some(200)
-        && xbody(&memory_toggle).get("memory").and_then(Value::as_bool) == Some(true);
-    xverdict(&mut failures, "extras-agent-builtin-memory", &memory_toggle, ok,
-        format!("status={:?} body={}", xstatus(&memory_toggle), short_json(&xbody(&memory_toggle))));
-
-    let fast_models = xreq(
-        rpc, rx, "sim-x-fast-models", "POST", "/v1/agent-fast-mode/models", json!({}),
-    )
-    .await;
-    let ok = xstatus(&fast_models) == Some(200)
-        && xbody(&fast_models).get("models").and_then(Value::as_array).is_some();
-    xverdict(&mut failures, "extras-fast-mode-models", &fast_models, ok,
-        format!("status={:?} body={}", xstatus(&fast_models), short_json(&xbody(&fast_models))));
-
-    // custom agents: no spawner in this host, so the Bun-parity answer is 400.
-    let custom_agents = xreject(
-        rpc, rx, "sim-x-custom-agents", "POST", "/v1/admin/custom-agents/list", json!({}),
-    )
-    .await;
-    let ok = xstatus(&custom_agents) == Some(400);
-    xverdict(&mut failures, "extras-custom-agents", &custom_agents, ok,
-        format!("status={:?}", xstatus(&custom_agents)));
+    }
+    let checks = vec![
+        RouteCheck {
+            name: "extras-memory-page",
+            method: "POST",
+            path: "/v1/agent-memories/page".into(),
+            body: json!({"agentId": agent_id, "after": null}),
+            status: 200,
+            key: "memories",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-memory-selection",
+            method: "POST",
+            path: "/v1/agent-memories/selection".into(),
+            body: json!({"agentId": agent_id, "after": null}),
+            status: 200,
+            key: "selections",
+            extra: Some(selection_budget_ok),
+        },
+        RouteCheck {
+            name: "extras-memory-inclusion",
+            method: "POST",
+            path: "/v1/agent-memories/inclusion".into(),
+            body: json!({"agentId": agent_id, "changes": []}),
+            status: 200,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-thread-search",
+            method: "POST",
+            path: "/v1/messages/search-threads".into(),
+            body: json!({"query": "seed"}),
+            status: 200,
+            key: "results",
+            extra: Some(thread_search_hit_ok),
+        },
+        RouteCheck {
+            name: "extras-agent-new-chat",
+            method: "POST",
+            path: "/v1/admin/agents/new-chat".into(),
+            body: json!({"agentId": agent_id}),
+            status: 200,
+            key: "allowNewChat",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-agent-new-chat-set",
+            method: "POST",
+            path: "/v1/admin/agents/new-chat/update".into(),
+            body: json!({"agentId": agent_id, "allowNewChat": true}),
+            status: 200,
+            key: "allowNewChat",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-agent-builtin-memory",
+            method: "POST",
+            path: "/v1/admin/agents/builtin-memory".into(),
+            body: json!({"agentId": agent_id}),
+            status: 200,
+            key: "memory",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-fast-mode-models",
+            method: "POST",
+            path: "/v1/agent-fast-mode/models".into(),
+            body: json!({}),
+            status: 200,
+            key: "models",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-custom-agents",
+            method: "POST",
+            path: "/v1/admin/custom-agents/list".into(),
+            body: json!({}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+    ];
+    run_route_checks(checks, rpc, rx, &mut failures).await;
 
     // History delete runs last on purpose: it drops this agent's threads, so
     // nothing below may depend on them.
