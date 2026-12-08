@@ -1,10 +1,8 @@
 //! Admin list routes — probed by the app every sync burst, answered with
 //! honest empty shapes because this host has no source for any of them.
 //!
-//! - `POST /v1/admin/host/local-servers` (63 probes): the local servers
-//!   this host knows about. It tracks none — this host is the only server
-//!   it serves — so the honest answer is `{"servers": [], "limit": 5}`
-//!   (`LOCAL_SERVER_LIMIT = 5`).
+//! (The local-servers list used to live here as an empty shape; it now
+//! serves the stored registry from `src/host_files.rs`.)
 //! - `POST /v1/admin/skills/list` (14 probes): skills admin is out of
 //!   scope by decision (ROADMAP P2); there is no skill store to list. The
 //!   contract answers a bare array, so the honest answer is `[]`.
@@ -30,7 +28,7 @@
 //! exist and are unit-tested so the contract shapes are pinned.
 //!
 //! Shapes confirmed against `packages/contracts` (fork-recon §2.2):
-//! `local-servers-v1.ts` (limit), `skills-admin-v1.ts` (bare array),
+//! `skills-admin-v1.ts` (bare array),
 //! `usage-credits-v1.ts` (accounts), `provider-accounts-v1.ts`
 //! (providers/agents, limits), `connectors-v1.ts` (connections),
 //! `password-managers-v1.ts` (managers).
@@ -47,14 +45,6 @@ fn require_object(body: &Value, what: &str) -> Result<(), RpcError> {
     } else {
         Err(invalid_request(&format!("{what} body must be an object")))
     }
-}
-
-/// Codec-shaped answer: the local servers this host knows — none — plus
-/// the contract's `limit` (5).
-pub(super) async fn local_servers(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    require_object(body, "local servers")?;
-    Ok(json!({"servers": [], "limit": 5}))
 }
 
 /// Codec-shaped answer: the skills — none (no skill store on this host).
@@ -158,11 +148,7 @@ mod tests {
     }
 
     /// (route, expected honest-empty body) for every route in this module.
-    const CASES: [(&str, &str); 7] = [
-        (
-            "/v1/admin/host/local-servers",
-            r#"{"servers": [], "limit": 5}"#,
-        ),
+    const CASES: [(&str, &str); 6] = [
         ("/v1/admin/skills/list", r#"[]"#),
         ("/v1/usage-credits/list", r#"{"accounts": []}"#),
         (

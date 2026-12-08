@@ -166,6 +166,14 @@ mod host_surface;
 // is served. See src/host_admin.rs.
 #[path = "host_admin.rs"]
 mod host_admin;
+// Host files/servers (`local-servers-v1` list/create/delete,
+// `workspace-directory-v1` list, `hosted-sites-v1` list/remove): the
+// local-server registry, the workspace listing and the honest-empty
+// hosted-sites shapes. `local-servers-v1` and `workspace-directory-v1`
+// are announced; `hosted-sites-v1` is not (no central service).
+// See src/host_files.rs.
+#[path = "host_files.rs"]
+mod host_files;
 // Connector status (`POST /v1/admin/connectors/<name>/status`, WhatsApp
 // `link/state` instead of `status`): each connector's honest
 // disconnected shape, deliberately not announced — no connector is
@@ -980,6 +988,8 @@ async fn dispatch_http(
                         "host-agent-limit-v1",
                         "host-signal-home-v1",
                         "host-update-early-access-v1",
+                        "local-servers-v1",
+                        "workspace-directory-v1",
                     ],
                     "absent": [],
                 }),
@@ -2711,14 +2721,26 @@ async fn dispatch_http(
             Vec::new(),
         )),
         // Admin list routes: the app probes these every sync burst
-        // (local-servers 63x, skills 14x, usage-credits and provider
-        // accounts 7x each, messaging overview 2-3x, password managers 1x
-        // in the 2026-12-08 measurement). Each answers the codec's empty
-        // shape because this host has no source for it — and provider
-        // accounts must never travel to the app. None is an announced
-        // capability. See src/admin_lists.rs.
+        // (skills 14x, usage-credits and provider accounts 7x each,
+        // messaging overview 2-3x, password managers 1x in the 2026-12-08
+        // measurement). Each answers the codec's empty shape because this
+        // host has no source for it — and provider accounts must never
+        // travel to the app. None is an announced capability.
+        // See src/admin_lists.rs.
+        // Local servers (`local-servers-v1`, 63 probes): the list answers
+        // the stored snapshot from the registry, and create/delete write
+        // it. Announced — all three routes work (the registry only
+        // records names; see src/host_files.rs).
         ("POST", ["v1", "admin", "host", "local-servers"]) => Ok((
-            http_result(200, admin_lists::local_servers(ctx, &body).await?),
+            http_result(200, host_files::local_servers(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "local-servers", "create"]) => Ok((
+            http_result(200, host_files::local_servers_create(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "local-servers", "delete"]) => Ok((
+            http_result(200, host_files::local_servers_delete(ctx, &body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "skills", "list"]) => Ok((
@@ -2868,6 +2890,25 @@ async fn dispatch_http(
         // See src/host_admin.rs.
         ("POST", ["v1", "admin", "host", "identity"]) => Ok((
             http_result(200, host_admin::identity(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Workspace directory (`workspace-directory-v1`): one directory
+        // listing of the agent workspace (the host workdir). Announced.
+        // See src/host_files.rs.
+        ("POST", ["v1", "workspace-directory"]) => Ok((
+            http_result(200, host_files::workspace_directory(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Hosted sites (`hosted-sites-v1`): the list is the honest empty
+        // (this host uploads no sites) and remove is an honest 400.
+        // Deliberately not announced — the sites live on the central
+        // service, which this host cannot reach. See src/host_files.rs.
+        ("POST", ["v1", "hosted-sites", "list"]) => Ok((
+            http_result(200, host_files::hosted_sites_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "hosted-sites", "delete"]) => Ok((
+            http_result(200, host_files::hosted_sites_remove(ctx, &body).await?),
             Vec::new(),
         )),
         // Connector status (`POST /v1/admin/connectors/<name>/status`, 1

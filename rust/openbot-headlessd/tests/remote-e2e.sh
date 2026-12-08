@@ -335,6 +335,11 @@ check_step extras-whatsapp-status
 check_step extras-github-status
 check_step extras-onepassword-status
 check_step extras-bitwarden-status
+check_step extras-local-servers-create
+check_step extras-local-servers-delete
+check_step extras-workspace-directory
+check_step extras-hosted-sites-list
+check_step extras-hosted-sites-delete
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true
