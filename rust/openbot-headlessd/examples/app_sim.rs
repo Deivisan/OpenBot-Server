@@ -3007,6 +3007,15 @@ async fn harness_crud_extras(
             extra: None,
         },
         RouteCheck {
+            name: "extras-phone-feedback",
+            method: "POST",
+            path: "/v1/agent-approvals/send-phone-feedback".into(),
+            body: json!({"requestId": "no-such-request", "phone": {"platform": "iOS", "appVersion": "1.0", "system": "iOS 18", "network": "wifi", "log": "log"}}),
+            status: 409,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
             name: "extras-workflows-list",
             method: "POST",
             path: "/v1/workflows/list".into(),

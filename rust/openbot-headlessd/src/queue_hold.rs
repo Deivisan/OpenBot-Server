@@ -21,10 +21,19 @@
 //! snapshot builders in `rpc.rs` call [`apply`] through `queue_snapshot`
 //! with the stored hold, and the capability is announced.
 //!
-//! `sign-in` is not served: it needs the drain scheduler's hold
-//! (`ownChatHold === "sign-in"` in the Bun host), which does not exist
-//! here. It is still reached through the `sign_in` flag so the rule is
-//! tested ahead of that capability.
+//! `sign-in` is not served: in the Bun host it comes from the provider
+//! runtime's live status (`ProviderRuntime.signInRequired`: a provider
+//! whose `state === "sign-in-required"`), gated on a queued delivery
+//! waiting for sign-in (`#heldBy` in `drain-scheduler.ts`). This host
+//! runs no provider CLIs and tracks no provider auth state — every
+//! provider sign-in flow is an honest 400 (code-login, sign-in relay,
+//! MCP OAuth all need a browser) — so there is no producer for the
+//! hold. Detecting it needs ACP auth-failure capture from a real
+//! device turn (Class A producer work). It is still reached through
+//! the `sign_in` flag so the rule is tested ahead of that capability.
+//! Agent tasks carry `"hold": null` on this host, so there is no
+//! `agentTaskWire`-style masking of a `sign-in` task hold to do either.
+//! The capability stays unannounced until a producer exists.
 
 use std::collections::HashMap;
 
