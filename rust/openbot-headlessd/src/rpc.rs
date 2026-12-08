@@ -1578,6 +1578,14 @@ async fn dispatch_http(
         ("GET" | "POST", ["v1", "agent-speed", "models"]) => {
             Ok((http_result(200, agent_speed_models(ctx).await), Vec::new()))
         }
+        // `agent-fast-mode-v1` models. The Rust host reads models from the
+        // ACP cache, which does not carry `fastServiceTier`; the Bun host
+        // lists only models with a fast tier, and inventing `"standard"`
+        // here would be a lie. An empty list is valid per the codec
+        // (`{models: list(fastModel, 1000)}`).
+        ("GET" | "POST", ["v1", "agent-fast-mode", "models"]) => {
+            Ok((http_result(200, json!({"models": []})), Vec::new()))
+        }
         ("POST", ["v1", "agent-model-inputs", "list"]) => {
             Ok((http_result(200, models::route_model_inputs_list(ctx).await), Vec::new()))
         }
@@ -9246,6 +9254,42 @@ mod tests {
             );
             assert_eq!(frame["error"]["status"], 501);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fast_mode_models_route_returns_an_empty_list() {
+        // `agent-fast-mode-v1` is announced, so its models route must answer.
+        // The ACP cache carries no `fastServiceTier`, so the honest shape is
+        // an empty list; the codec accepts `{models: list(fastModel, 1000)}`
+        // with zero entries.
+        let dir = scratch("rpc-fast-mode-models");
+        let ctx = ctx_for(&dir);
+
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("fm-1", "POST", "/v1/agent-fast-mode/models", json!({})),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let body = frame["result"]["body"].as_object().expect("object body");
+        assert_eq!(body.len(), 1, "only the models key: {body:?}");
+        assert_eq!(body["models"], json!([]));
+
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("fm-2", "GET", "/v1/agent-fast-mode/models", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        assert_eq!(frame["result"]["body"], json!({"models": []}));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
