@@ -36,6 +36,7 @@ use openbot_core::threads;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `CONVERSATION_FILE_SEARCH_PAGE_LIMIT` in the codec.
 const PAGE_LIMIT: usize = 100;

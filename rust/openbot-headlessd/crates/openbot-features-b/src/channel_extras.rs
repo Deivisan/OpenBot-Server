@@ -46,6 +46,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Codec bounds: attention item id/kind/title/summary limits, at most
 /// 100 items; notification exception limit 1000; agent voices wire limit

@@ -21,6 +21,7 @@ use openbot_core::threads::{
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `AGENT_ARCHIVED_THREADS_PAGE_LIMIT` in the codec.
 const ARCHIVED_PAGE_LIMIT: usize = 50;

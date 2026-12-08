@@ -41,6 +41,7 @@ use openbot_core::settings;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 const SECTION: &str = "agent-settings";
 const MAX_AGENTS: usize = 1_000;
