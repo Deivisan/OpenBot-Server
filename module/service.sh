@@ -21,17 +21,20 @@ done
 # GPU devfreq cap (thermal, owner decision 2026-12-08): sustained junction
 # temps sit in the 80s under load; capping the Mali max_freq at 450 MHz
 # (of 520) pulls the GPU die down with a small sustained-perf cost. The
-# powerhal periodically restores max_freq, so a background loop re-applies
-# it — a one-shot write does not stick (measured on rodin). CPU
-# scaling_max_freq is NOT capped here: the MTK powerhal owns it outright
-# (writes are silently reverted), and tripping the 119C passive trips via
-# sysfs has no cooling bindings to act on. Backgrounded like the other
-# boot daemons; runs regardless of the host autostart toggle below.
+# ROM powerhal/LineageParts restores max_freq within seconds (measured:
+# 520->450 oscillation under a 20s loop), so the loop runs every 2s — the
+# write sticks until the next restore, and 2s keeps the cap ~always on.
+# CPU scaling_max_freq is NOT capped here: the MTK powerhal owns it
+# outright (writes revert instantly, even a 0.2s loop-writer), and the
+# 119C passive thermal trips have no cooling bindings to act on. The
+# honest CPU lever is keeping our own heavy jobs off the prime core
+# (taskset) — see AGENTS.local.md. Backgrounded like the other boot
+# daemons; runs regardless of the host autostart toggle below.
 (
   while true; do
     cur=$(cat /sys/class/devfreq/13000000.mali/max_freq 2>/dev/null)
     [ "$cur" != "450000000" ] && echo 450000000 > /sys/class/devfreq/13000000.mali/max_freq 2>/dev/null
-    sleep 20
+    sleep 2
   done
 ) >/dev/null 2>&1 &
 
