@@ -188,16 +188,24 @@ socket (+ login/name/mobile-connect/logout); **não existem `/v1/metrics`,
 `/v1/models` nem `/v1/logs` no Bun** — o controller calcula métricas do
 `/proc` e faz tail do arquivo de log. Os três endpoints seguem o blueprint
 Rust, único host que os serve no socket. Diff de chaves do `/v1/status`
-(contra a construção da resposta no fonte do Bun; diff ao vivo pendente —
-`bun install` no fork ainda em andamento):
-- Iguais (10): `version`, `account`, `server`, `server_name`,
-  `server_message`, `memory_level`, `memory_limit`, `memory_available`,
-  `turn_limit` (+ `email` no Bun quando signed_in — ver abaixo).
+**ao vivo** (host Bun rodado nesta VM com o alias Electron documentado do
+fork, revertido depois; host Go no mesmo tmp):
+- Bun ao vivo: `version=0.0.4-headless`, `account=loading` (transiente;
+  depois `signed_out`), `server=online`,
+  `server_name=openbot-headless-test` (identidade do team store),
+  `server_message=the remote host is not published`,
+  `memory_level=critical`, `memory_limit=8386400256`,
+  `memory_available=443641856`, `turn_limit=8`.
+- Go ao vivo: mesmas 9 chaves (`version`, `account`, `server`,
+  `server_name`, `memory_level`, `memory_limit`, `memory_available`,
+  `turn_limit`, + `server_message` presente no código e omitida por estar
+  vazia), `memory_limit` e `turn_limit` idênticos; `account=signed_out`;
+  `server_name=openbot` (hostname — o team store chega no P2).
+- Só no Go (extras do Rust que controller/painel já leem): `host_impl`,
+  `agent`, `agent_state`, `config_loaded`, `models`, `uptime_s`.
 - Só no Bun: `email`, `account_issue`, `account_message` — dependem da
   sessão CentralAuth, que não existe no P0 (P2); o Go responde
   `account=signed_out` honesto.
-- Só no Go (extras do Rust que controller/painel já leem): `host_impl`,
-  `agent`, `agent_state`, `config_loaded`, `models`, `model`, `uptime_s`.
 
 **Decisões registradas (não são PERGUNTA, seguem o blueprint Rust):**
 - `server=online` (paridade Rust). O Bun diria `idle` pré-Team-API; o P2
