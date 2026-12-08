@@ -2535,6 +2535,9 @@ async fn harness_crud_extras(
                 })
             })
     }
+    fn channels_list_ok(body: &Value) -> bool {
+        body.is_array()
+    }
     let checks = vec![
         RouteCheck {
             name: "extras-memory-page",
@@ -2670,6 +2673,15 @@ async fn harness_crud_extras(
             status: 200,
             key: "prompts",
             extra: None,
+        },
+        RouteCheck {
+            name: "extras-channels-list",
+            method: "GET",
+            path: "/v1/channels".into(),
+            body: json!({}),
+            status: 200,
+            key: "",
+            extra: Some(channels_list_ok),
         },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;

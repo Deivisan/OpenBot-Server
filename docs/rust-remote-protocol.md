@@ -806,7 +806,7 @@ GET or POST, mutations are the `/set`, `/actions`, `/seed`, `/server` subroutes)
 
 | Method + route | Behaviour |
 |---|---|
-| `GET /v1/channels` | `projection_channels` rows with zero counters |
+| `GET /v1/channels` | `projection_channels` rows with real counters from the channel projections (unread after the read cursor, running tasks, latest-message preview) |
 | `GET /v1/browser/tabs` | `[]` (no browser in headless mode) |
 | `GET /v1/remote-screen/capabilities` | `{ready:false, platform:"linux", runtime:"sunshine-moonlight", protocolVersion:2, displays:[], activeSessions:0, maxSessions:1}` |
 | `GET\|POST /v1/admin/host/update/status` | up-to-date snapshot with remote updates disabled (restart/update/release are not implemented; the config routes are listed above) |

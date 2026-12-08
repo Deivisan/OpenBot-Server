@@ -391,7 +391,7 @@ native dispatch in `src/rpc.rs`, not a loopback proxy.
 | Model picker (per-agent model, model lists, steering) | Yes | Yes |
 | Routines (CRUD, test run, history) | Yes, with a 30 s scheduler | Yes |
 | "New chat" (context reset) | Yes | Yes |
-| Channels list | Partial (rows, zero counters) | Yes |
+| Channels list | Yes (rows + real counters from the channel projections) | Yes |
 | Host update status | Stub snapshot only | Yes |
 | Desktop channel (remote screen/browser) | No (per-stream `unsupported`) | Yes |
 | Threads: rename, delete, read state, older pages | Yes | Yes |

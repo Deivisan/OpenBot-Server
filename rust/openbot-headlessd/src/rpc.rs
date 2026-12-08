@@ -48,7 +48,7 @@
 //!   `POST /v1/agent-notification-levels[/set|/server]`
 //! * `GET  /v1/agents/conversation-reads` -> read states from
 //!   `projection_thread_reads` joined to `projection_agents`
-//! * `GET  /v1/channels` -> `projection_channels` rows + zero counters
+//! * `GET  /v1/channels` -> `projection_channels` rows + real counters from the channel projections
 //! * `GET  /v1/browser/tabs` -> `[]` (no browser headless; valid per contract)
 //! * `GET  /v1/remote-screen/capabilities` -> ready:false, no displays
 //! * `POST /v1/admin/host/update/status` -> up-to-date/disabled snapshot
@@ -78,6 +78,7 @@
 //!   (generic code only) and never block the chat turn, so a missing DB
 //!   degrades to events-only delivery instead of an error.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -6986,16 +6987,63 @@ async fn load_conversation_reads(ctx: &Ctx) -> Result<Value, RpcError> {
 }
 
 /// `GET /v1/channels`: one item per `projection_channels` row, shaped per
-/// channels-v1.ts `channelResponse` list decoder. Unread/task counters and
-/// last-message preview are not projected into SQLite, so they are reported
-/// as 0/null (the Bun host computes them from its channel store).
+/// channels-v1.ts `channelResponse` list decoder. The counters come from
+/// the channel projections the Bun host writes into the same database
+/// (migration 0018): unread messages after the read cursor in
+/// `projection_channel_reads`, running tasks in `projection_channel_tasks`,
+/// and the latest listed message in `projection_channel_messages`. A table
+/// this host never saw (old database, no channel traffic yet) degrades to
+/// the honest empty value — 0 counters, no preview, an empty list when the
+/// channels table itself is missing — never an error for a missing
+/// projection. The Bun host additionally strips markdown from the preview
+/// text; this host reports the raw text, truncated to the same 200
+/// UTF-16-unit budget.
 async fn load_channels(ctx: &Ctx) -> Result<Value, RpcError> {
+    let tables = threads::existing_tables(
+        ctx,
+        &[
+            "projection_channels",
+            "projection_channel_messages",
+            "projection_channel_tasks",
+            "projection_channel_reads",
+        ],
+    )
+    .await;
+    if !threads::has_table(&tables, "projection_channels") {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let has_messages = threads::has_table(&tables, "projection_channel_messages");
+    let has_reads = threads::has_table(&tables, "projection_channel_reads");
+    let has_tasks = threads::has_table(&tables, "projection_channel_tasks");
     let rows = sqlite_json_rows(
         ctx,
-        "SELECT channel_id, channel_json FROM projection_channels \
-         ORDER BY channel_id ASC LIMIT 500;",
+        if has_messages {
+            "SELECT c.channel_id AS channel_id, c.channel_json AS channel_json, \
+             (SELECT m.message_json FROM projection_channel_messages AS m \
+              WHERE m.channel_id = c.channel_id \
+                AND (instr(m.message_json, '\"deleted\"') = 0 \
+                  OR json_extract(m.message_json, '$.deleted') IS NOT 1) \
+                AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'plan' \
+                AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'subagents' \
+                AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'commentary' \
+              ORDER BY m.sequence DESC, m.message_id DESC LIMIT 1) AS latest_json \
+             FROM projection_channels AS c ORDER BY c.channel_id ASC LIMIT 500;"
+        } else {
+            "SELECT channel_id, channel_json FROM projection_channels \
+             ORDER BY channel_id ASC LIMIT 500;"
+        },
     )
     .await?;
+    let unread = if has_messages && has_reads {
+        channel_unread_counts(ctx).await?
+    } else {
+        HashMap::new()
+    };
+    let running = if has_tasks {
+        channel_running_tasks(ctx).await?
+    } else {
+        HashMap::new()
+    };
     let mut out = Vec::new();
     for row in &rows {
         let Some(parsed) = row
@@ -7056,12 +7104,135 @@ async fn load_channels(ctx: &Ctx) -> Result<Value, RpcError> {
             "archived": parsed.get("archived").and_then(Value::as_bool).unwrap_or(false),
             "revision": parsed.get("revision").and_then(Value::as_u64).unwrap_or(0),
             "createdAt": created_at,
-            "unreadCount": 0,
-            "activeTasks": 0,
-            "lastMessage": Value::Null,
+            "unreadCount": unread.get(id).copied().unwrap_or(0),
+            "activeTasks": running.get(id).copied().unwrap_or(0),
+            "lastMessage": channel_preview(
+                row.get("latest_json")
+                    .and_then(Value::as_str)
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .as_ref(),
+            ),
         }));
     }
     Ok(Value::Array(out))
+}
+
+/// Unread messages per channel, mirroring the Bun store's `UNREAD_COUNT_SQL`
+/// (`src/backend/channel-store.ts`): messages after the newest read cursor
+/// for the channel, excluding deleted rows, the readers' own messages, and
+/// the system item types the list never counts. This host serves one user
+/// (the paired phone), so the cursor is the newest `through_sequence` on
+/// the channel and the readers are its owners; when nobody has read the
+/// channel yet, any member-authored message is the owner's.
+async fn channel_unread_counts(ctx: &Ctx) -> Result<HashMap<String, u64>, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        "SELECT m.channel_id AS channel_id, COUNT(*) AS unread \
+         FROM projection_channel_messages AS m \
+         WHERE m.sequence > COALESCE( \
+           (SELECT MAX(r.through_sequence) FROM projection_channel_reads AS r \
+            WHERE r.channel_id = m.channel_id), 0) \
+           AND (instr(m.message_json, '\"deleted\"') = 0 \
+             OR json_extract(m.message_json, '$.deleted') IS NOT 1) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM projection_channel_reads AS r2 \
+             WHERE r2.channel_id = m.channel_id \
+               AND r2.member_id = json_extract(m.message_json, '$.author.id')) \
+           AND NOT ( \
+             COALESCE(json_extract(m.message_json, '$.author.kind'), '') = 'member' \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM projection_channel_reads AS r3 \
+               WHERE r3.channel_id = m.channel_id)) \
+           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'plan' \
+           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'subagents' \
+           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'channel-change' \
+           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'context-reset' \
+           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'commentary' \
+           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT LIKE 'channel-routing-event:%' \
+           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT LIKE 'mcp-sign-in:%' \
+           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT LIKE 'setting-link:%' \
+         GROUP BY m.channel_id;",
+    )
+    .await?;
+    Ok(counts_by_channel(&rows, "unread"))
+}
+
+/// Running tasks per channel (`projection_channel_tasks`, state `running`),
+/// mirroring the Bun store's `TASK_COUNTS_SQL`.
+async fn channel_running_tasks(ctx: &Ctx) -> Result<HashMap<String, u64>, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        "SELECT channel_id, \
+           COALESCE(SUM(json_extract(task_json, '$.state') = 'running'), 0) AS running \
+         FROM projection_channel_tasks GROUP BY channel_id;",
+    )
+    .await?;
+    Ok(counts_by_channel(&rows, "running"))
+}
+
+/// `{channel_id: count}` from an aggregate query's rows.
+fn counts_by_channel(rows: &[Value], key: &str) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    for row in rows {
+        if let (Some(channel), Some(count)) = (
+            row.get("channel_id").and_then(Value::as_str),
+            row.get(key).and_then(Value::as_u64),
+        ) {
+            out.insert(channel.to_string(), count);
+        }
+    }
+    out
+}
+
+/// Preview of the latest listed channel message, per channels-v1.ts
+/// `preview`: `{authorName, text, at}`, or null when the stored message
+/// has no usable author, text, or date. Mirrors the Bun store's
+/// `previewText` fallbacks (question, attachment, plain message).
+fn channel_preview(latest: Option<&Value>) -> Value {
+    let Some(message) = latest else {
+        return Value::Null;
+    };
+    let author_name = message
+        .get("author")
+        .and_then(|author| author.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty());
+    let text = message
+        .get("message")
+        .and_then(|inner| inner.get("text"))
+        .and_then(Value::as_str);
+    let at = message
+        .get("message")
+        .and_then(|inner| inner.get("createdAt"))
+        .and_then(Value::as_str)
+        .filter(|date| !date.is_empty());
+    let (Some(name), Some(text), Some(at)) = (author_name, text, at) else {
+        return Value::Null;
+    };
+    let preview = if !text.trim().is_empty() {
+        truncate_utf16(text, 200)
+    } else if message
+        .get("message")
+        .and_then(|inner| inner.get("questionPrompt"))
+        .and_then(Value::as_str)
+        .is_some_and(|prompt| !prompt.is_empty())
+    {
+        "Asked a question".to_string()
+    } else if message
+        .get("message")
+        .and_then(|inner| inner.get("attachments"))
+        .and_then(Value::as_array)
+        .is_some_and(|attachments| !attachments.is_empty())
+    {
+        "Sent an attachment".to_string()
+    } else {
+        "Sent a message".to_string()
+    };
+    json!({
+        "authorName": truncate_utf16(name, 120),
+        "text": preview,
+        "at": truncate_utf16(at, 80),
+    })
 }
 
 /// `GET /v1/remote-screen/capabilities` (v1 `isV1RemoteCapabilities`):
@@ -10211,6 +10382,97 @@ mod tests {
             .await,
         );
         assert_eq!(frame["error"]["code"], "not_found", "{frame}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn channels_list_counts_unread_tasks_and_previews() {
+        let dir = scratch("rpc-channels-list");
+        let ctx = ctx_for(&dir);
+
+        // No channel tables at all: an empty list, never an error.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("ch-0", "GET", "/v1/channels", json!(null)),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["body"], json!([]), "{frame}");
+
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_channels (channel_id TEXT PRIMARY KEY, channel_json TEXT NOT NULL);\
+                 CREATE TABLE projection_channel_messages (channel_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+                 sequence INTEGER NOT NULL, message_json TEXT NOT NULL, PRIMARY KEY(channel_id, message_id));\
+                 CREATE TABLE projection_channel_tasks (task_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, \
+                 task_json TEXT NOT NULL);\
+                 CREATE TABLE projection_channel_reads (channel_id TEXT NOT NULL, member_id TEXT NOT NULL, \
+                 through_sequence INTEGER NOT NULL, PRIMARY KEY(channel_id, member_id));\
+                 INSERT INTO projection_channels VALUES ('c-1','{\"id\":\"c-1\",\"name\":\"General\",\"title\":\"General chat\",\"instructions\":\"\",\"members\":[{\"agentId\":\"agent-1\"},{\"agentId\":\"agent-2\"}],\"leadAgentId\":\"agent-1\",\"archived\":false,\"revision\":3,\"createdAt\":\"2026-01-01T00:00:00Z\"}'),\
+                 ('c-2','{\"id\":\"c-2\",\"name\":\"Quiet\",\"title\":\"\",\"instructions\":\"\",\"members\":[{\"agentId\":\"agent-1\"}],\"leadAgentId\":null,\"archived\":false,\"revision\":1,\"createdAt\":\"2026-01-01T00:00:00Z\"}'),\
+                 ('c-3','{\"id\":\"c-3\",\"name\":\"Solo\",\"title\":\"\",\"instructions\":\"\",\"members\":[{\"agentId\":\"agent-1\"}],\"leadAgentId\":null,\"archived\":false,\"revision\":1,\"createdAt\":\"2026-01-01T00:00:00Z\"}');\
+                 INSERT INTO projection_channel_messages VALUES \
+                 ('c-1','m1',1,'{\"id\":\"m1\",\"channelId\":\"c-1\",\"sequence\":1,\"author\":{\"kind\":\"agent\",\"id\":\"agent-1\",\"name\":\"A1\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m1\",\"author\":\"agent-1\",\"text\":\"first\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"status\":\"completed\"}}'),\
+                 ('c-1','m2',2,'{\"id\":\"m2\",\"channelId\":\"c-1\",\"sequence\":2,\"author\":{\"kind\":\"member\",\"id\":\"owner-1\",\"name\":\"Owner\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m2\",\"author\":\"owner-1\",\"text\":\"mine\",\"createdAt\":\"2026-01-01T00:01:00Z\",\"status\":\"completed\"}}'),\
+                 ('c-1','m3',3,'{\"id\":\"m3\",\"channelId\":\"c-1\",\"sequence\":3,\"author\":{\"kind\":\"agent\",\"id\":\"agent-1\",\"name\":\"A1\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m3\",\"author\":\"agent-1\",\"text\":\"thinking\",\"createdAt\":\"2026-01-01T00:02:00Z\",\"status\":\"completed\",\"itemType\":\"commentary\"}}'),\
+                 ('c-1','m4',4,'{\"id\":\"m4\",\"channelId\":\"c-1\",\"sequence\":4,\"author\":{\"kind\":\"agent\",\"id\":\"agent-2\",\"name\":\"A2\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m4\",\"author\":\"agent-2\",\"text\":\"latest news\",\"createdAt\":\"2026-01-02T00:00:00Z\",\"status\":\"completed\"}}'),\
+                 ('c-1','m5',5,'{\"id\":\"m5\",\"channelId\":\"c-1\",\"sequence\":5,\"author\":{\"kind\":\"agent\",\"id\":\"agent-2\",\"name\":\"A2\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m5\",\"author\":\"agent-2\",\"text\":\"plan text\",\"createdAt\":\"2026-01-02T00:01:00Z\",\"status\":\"completed\",\"itemType\":\"plan\"}}'),\
+                 ('c-3','m6',1,'{\"id\":\"m6\",\"channelId\":\"c-3\",\"sequence\":1,\"author\":{\"kind\":\"member\",\"id\":\"owner-1\",\"name\":\"Owner\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m6\",\"author\":\"owner-1\",\"text\":\"own post\",\"createdAt\":\"2026-01-02T00:00:00Z\",\"status\":\"completed\"}}');\
+                 INSERT INTO projection_channel_reads VALUES ('c-1','owner-1',1);\
+                 INSERT INTO projection_channel_tasks VALUES \
+                 ('t1','c-1','{\"id\":\"t1\",\"channelId\":\"c-1\",\"state\":\"running\"}'),\
+                 ('t2','c-1','{\"id\":\"t2\",\"channelId\":\"c-1\",\"state\":\"queued\"}'),\
+                 ('t3','c-1','{\"id\":\"t3\",\"channelId\":\"c-1\",\"state\":\"completed\"}');",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "channel fixture");
+
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("ch-1", "GET", "/v1/channels", json!(null)),
+            )
+            .await,
+        );
+        let list = frame["result"]["body"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(list.len(), 3, "{frame}");
+        // c-1: m1 is behind the cursor, m2 is the owner's own message, m3 is
+        // commentary and m5 is a plan — only m4 counts as unread, and the
+        // plan is not the preview either. Only the running task counts.
+        assert_eq!(list[0]["id"], "c-1", "{frame}");
+        assert_eq!(list[0]["unreadCount"], 1, "{frame}");
+        assert_eq!(list[0]["activeTasks"], 1, "{frame}");
+        assert_eq!(
+            list[0]["lastMessage"],
+            json!({"authorName": "A2", "text": "latest news", "at": "2026-01-02T00:00:00Z"}),
+            "{frame}"
+        );
+        assert_eq!(list[0]["name"], "General", "{frame}");
+        assert_eq!(list[0]["leadAgentId"], "agent-1", "{frame}");
+        assert_eq!(list[0]["revision"], 3, "{frame}");
+        // c-2: no messages, reads, or tasks — honest zeros.
+        assert_eq!(list[1]["id"], "c-2", "{frame}");
+        assert_eq!(list[1]["unreadCount"], 0, "{frame}");
+        assert_eq!(list[1]["activeTasks"], 0, "{frame}");
+        assert!(list[1]["lastMessage"].is_null(), "{frame}");
+        // c-3: never read, and the only message is the owner's own post —
+        // no unread badge, but the preview still shows it.
+        assert_eq!(list[2]["id"], "c-3", "{frame}");
+        assert_eq!(list[2]["unreadCount"], 0, "{frame}");
+        assert_eq!(
+            list[2]["lastMessage"],
+            json!({"authorName": "Owner", "text": "own post", "at": "2026-01-02T00:00:00Z"}),
+            "{frame}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
