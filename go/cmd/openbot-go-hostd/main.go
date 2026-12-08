@@ -1,26 +1,166 @@
 // Command openbot-go-hostd is the Go front of the OpenBot headless host.
 //
-// Role (redefined 2026-12-08, owner decision): FULL host replacement
-// candidate, same contract as the shipped Bun host (control socket,
-// Team API, Signal/WebRTC, ACP, SQLite stores) — selectable via
-// `openbot-host-mode go`. The earlier sidecar-behind-Rust framing is
-// obsolete: Rust is archived (branch `rust` is the blueprint), Bun is
-// the shipped host, and this front migrates the whole surface —
-// including the wave2 modules (skills, push, vault, connectors, voice,
-// extras) — to Go. Migration brief, phases and exit criteria:
+// Full host replacement candidate, same contract as the shipped Bun host
+// (control socket, Team API, Signal/WebRTC, ACP, SQLite stores) — selectable
+// via `openbot-host-mode go`. Migration brief, phases and exit criteria:
 // docs/go-migration-prompt.md (the living progress log lives there too).
 //
-// This file is still the skeleton: module wiring only, no families
-// wired yet. Each phase lands behind the gates in the brief, measured
-// against the pinned contracts in the fork.
+// P0 serves the control socket only: /v1/status, /v1/health, /v1/metrics,
+// /v1/models and /v1/logs. The socket lifecycle mirrors the archived Rust
+// host: refuse a socket a live host owns, drop a stale one, write the pidfile
+// the controller reads, remove both on shutdown.
 package main
 
 import (
 	"fmt"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/host"
 )
 
+const usage = `openbot-go-hostd — the OpenBot headless host (Go front)
+
+Usage:
+  openbot-go-hostd            run the host (normally started by openbot-headless)
+  openbot-go-hostd --version  print the version and exit
+  openbot-go-hostd --help     print this help and exit
+
+Environment:
+  OPENBOT_HEADLESS_CONTROL_DIR  socket + pidfile dir   (/run/openbot-headless)
+  OPENBOT_HEADLESS_WORKDIR      cwd for the agent, must exist (/opt/openbot)
+  OPENBOT_HEADLESS_ACP_BIN      agent binary            (opencode)
+  OPENBOT_HEADLESS_LOG          log file for /v1/logs   (unset)
+  OPENBOT_HEADLESS_VERSION      version reported        (0.0.1-go-headless)
+
+Routes: /v1/status /v1/health /v1/metrics /v1/models /v1/logs
+`
+
+func envOr(key, def string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return def
+}
+
 func main() {
-	fmt.Fprintln(os.Stderr, "openbot-go-hostd: skeleton — no families wired yet; the Rust host is the entrypoint")
-	os.Exit(0)
+	// Arguments are handled before anything binds: --version used to start a
+	// daemon and steal the default control socket from a live Bun host.
+	version := envOr("OPENBOT_HEADLESS_VERSION", "0.0.1-go-headless")
+	for _, arg := range os.Args[1:] {
+		switch arg {
+		case "--version", "-V":
+			fmt.Printf("openbot-go-hostd %s\n", version)
+			return
+		case "--help", "-h":
+			fmt.Print(usage)
+			return
+		default:
+			if arg != "" {
+				fmt.Fprintf(os.Stderr, "openbot-go-hostd: unknown argument: %s\n\n%s", arg, usage)
+				os.Exit(2)
+			}
+		}
+	}
+	if err := run(version); err != nil {
+		fmt.Fprintf(os.Stderr, "openbot-go-hostd: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// looksLikeHost reports whether pid is a headless host process. /proc/<pid>
+// existing is not enough: PIDs are reused, and a pidfile left behind by
+// SIGKILL/LMK must not block the next start.
+func looksLikeHost(pid int) bool {
+	comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	if err == nil {
+		name := strings.TrimSpace(string(comm))
+		if strings.HasPrefix(name, "openbot-headles") || strings.HasPrefix(name, "openbot-go-host") {
+			return true
+		}
+	}
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	text := string(cmdline)
+	return strings.Contains(text, "openbot-headlessd") ||
+		strings.Contains(text, "openbot-go-hostd") ||
+		strings.Contains(text, "server-headless/src/main.ts")
+}
+
+func run(version string) error {
+	controlDir := envOr("OPENBOT_HEADLESS_CONTROL_DIR", "/run/openbot-headless")
+	workdir := envOr("OPENBOT_HEADLESS_WORKDIR", "/opt/openbot")
+	acpBin := envOr("OPENBOT_HEADLESS_ACP_BIN", "opencode")
+	logPath := os.Getenv("OPENBOT_HEADLESS_LOG")
+	socketPath := filepath.Join(controlDir, "control.sock")
+	pidfile := filepath.Join(controlDir, "openbot.pid")
+
+	if err := os.MkdirAll(controlDir, 0o700); err != nil {
+		return err
+	}
+
+	// Refuse to take a socket from a live host: the pidfile first, then a real
+	// connect. A stale socket (nobody listening) is removed and replaced.
+	if text, err := os.ReadFile(pidfile); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(text))); err == nil {
+			if pid != os.Getpid() && looksLikeHost(pid) {
+				return fmt.Errorf("another host is running (pid %d, %s); stop it first", pid, pidfile)
+			}
+		}
+	}
+	if _, err := os.Stat(socketPath); err == nil {
+		if conn, err := net.Dial("unix", socketPath); err == nil {
+			conn.Close()
+			return fmt.Errorf("another host is already listening on %s; refusing to replace it", socketPath)
+		}
+		_ = os.Remove(socketPath)
+	}
+	if info, err := os.Stat(workdir); err != nil || !info.IsDir() {
+		fmt.Fprintf(os.Stderr, "openbot-go-hostd: warning: OPENBOT_HEADLESS_WORKDIR %s is not a directory; the agent session will fail\n", workdir)
+	}
+
+	app := host.New(version, acpBin, logPath)
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return err
+	}
+	_ = os.Chmod(socketPath, 0o600)
+	// The controller's stop/watchdog read this file; without it
+	// `openbot-headless stop` cannot find this process.
+	pid := os.Getpid()
+	if err := os.WriteFile(pidfile, []byte(fmt.Sprintf("%d\n", pid)), 0o644); err != nil {
+		listener.Close()
+		return err
+	}
+
+	fmt.Fprintf(os.Stderr, "openbot-go-hostd %s listening on %s (agent: %s acp, pid %d)\n", version, socketPath, acpBin, pid)
+
+	server := &http.Server{Handler: app.Handler()}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	select {
+	case err := <-serveErr:
+		_ = os.Remove(socketPath)
+		_ = os.Remove(pidfile)
+		if err != nil && err != http.ErrServerClosed {
+			return err
+		}
+		return nil
+	case <-signals:
+		_ = server.Close()
+		_ = os.Remove(socketPath)
+		_ = os.Remove(pidfile)
+		return nil
+	}
 }

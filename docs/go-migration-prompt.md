@@ -153,3 +153,72 @@ Na mesma ordem de entrega do Bun, cada uma com check hermético estilo
 
 <!-- Deivinho: anexe datado por fase. Última entrada do orquestrador: 2026-12-08,
      suíte Bun completa verde no aparelho (wave2 em produção). Go parte do esqueleto. -->
+
+### 2026-12-08 — P0: daemon e contrato de controle (Deivinho)
+
+**Implementado** (`go/internal/host`, `go/cmd/openbot-go-hostd`):
+- `openbot-go-hostd` sobe, escuta o control socket Unix (default
+  `/run/openbot-headless/control.sock`, `OPENBOT_HEADLESS_CONTROL_DIR` para
+  teste em tmp) e serve `/v1/status`, `/v1/health`, `/v1/metrics`,
+  `/v1/models`, `/v1/logs`.
+- `/v1/status` em key=value, dialeto Bun (`text/plain`, `formatLines`: valor
+  vazio é omitido, CR/LF colapsa para um espaço). Campos: `version`,
+  `host_impl=go`, `account`, `server`, `server_name`, `server_message`,
+  `memory_level`, `memory_limit`, `memory_available`, `turn_limit`, `agent`,
+  `agent_state`, `config_loaded`, `models`, `model`, `uptime_s`.
+- `/v1/metrics` JSON campo a campo igual ao Rust (`pid`, `host_impl`,
+  `rss_mb`, `threads`, `uptime_s`, `ram_total_mb`, `ram_available_mb`,
+  `load1` string, `cores`, `version`, `agent`, `config_loaded`).
+- `/v1/models` devolve `[]` (o `Acp::models()` do Rust sem sessão); `/v1/logs`
+  é o tail do Rust (`?n=` default 60, max 2000, últimos 256 KiB, descarta a
+  primeira linha parcial, 404 `no log configured` sem `OPENBOT_HEADLESS_LOG`).
+- Ciclo de vida espelhado do Rust: recusa socket de host vivo (pidfile +
+  probe de conexão), remove socket obsoleto, socket 0600, pidfile 0644,
+  `--version`/`--help` antes de bindar, SIGINT/SIGTERM/SIGHUP removem socket
+  e pidfile. `OPENBOT_HEADLESS_VERSION` default `0.0.1-go-headless`.
+- Controller (`bun/openbot-headless`): `bun_pid` reconhece o comm truncado
+  `openbot-go-host` (15 chars) e `host_impl` passa a detectar Go pelo cmdline
+  e pelo `HOST_BIN` (antes, parado com `HOST_BIN` setado, dizia `rust`).
+- `scripts/openbot-host-mode` ganhou o modo `go`: `ensure_confs` cria
+  `openbot-headless-go.conf` com `HOST_BIN` + `HOST_MATCH=openbot-go-hostd`.
+
+**Recon (o que o Bun realmente serve):** o `ServerMode` do fork pinado
+(`src/main/server-mode.ts` @ `e65d5921e7`) só serve `/v1/status` no control
+socket (+ login/name/mobile-connect/logout); **não existem `/v1/metrics`,
+`/v1/models` nem `/v1/logs` no Bun** — o controller calcula métricas do
+`/proc` e faz tail do arquivo de log. Os três endpoints seguem o blueprint
+Rust, único host que os serve no socket. Diff de chaves do `/v1/status`
+(contra a construção da resposta no fonte do Bun; diff ao vivo pendente —
+`bun install` no fork ainda em andamento):
+- Iguais (10): `version`, `account`, `server`, `server_name`,
+  `server_message`, `memory_level`, `memory_limit`, `memory_available`,
+  `turn_limit` (+ `email` no Bun quando signed_in — ver abaixo).
+- Só no Bun: `email`, `account_issue`, `account_message` — dependem da
+  sessão CentralAuth, que não existe no P0 (P2); o Go responde
+  `account=signed_out` honesto.
+- Só no Go (extras do Rust que controller/painel já leem): `host_impl`,
+  `agent`, `agent_state`, `config_loaded`, `models`, `model`, `uptime_s`.
+
+**Decisões registradas (não são PERGUNTA, seguem o blueprint Rust):**
+- `server=online` (paridade Rust). O Bun diria `idle` pré-Team-API; o P2
+  revisita quando a Team API existir.
+- `agent_state=starting`, `config_loaded=0`, `models=0`, sem `model` — sem
+  cliente ACP no P0 (P1).
+- `formatLines` omite vazios (semântica Bun); o Rust emite `model=` vazio.
+
+**Correções ao brief:** `scripts/openbot-host-mode` na branch `bun` **não**
+conhecia `go` (só `rust|bun`) e não existia `openbot-headless-go.conf` —
+ambos foram criados aqui. O header do script ainda diz que rust é o padrão;
+a reescrita do framing fica para o orquestrador.
+
+**Verificação:** `gofmt` limpo, `go vet ./...` verde, `go test ./...` verde
+(11 testes: thresholds de memória/turno, `formatLines`, shape do status,
+endpoints sobre socket Unix real incl. tail de log e 404/405). Ciclo de vida
+via controller em runtime tmp: `start` online em 1s, `status` e
+`status --json` com `host_impl=go`, `metrics`, `is-active` 0/3, `stop` em 1s
+e `status` offline com `manual_stop=1`. Segunda instância recusa
+(`another host is running`). RSS ocioso **8 MB**, 8 threads (alvo P4 ≤80 MB;
+baseline Bun host-only ~150 MB assentado, boot ~450 MB).
+
+**PERGUNTA ao orquestrador:** nenhuma nesta fase.
+
