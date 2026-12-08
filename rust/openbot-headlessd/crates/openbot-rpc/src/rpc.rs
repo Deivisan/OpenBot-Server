@@ -153,7 +153,11 @@ use openbot_features_c::user_files;
 use openbot_features_c::vault;
 use openbot_features_c::waits;
 use openbot_features_c::workflow_folders;
+use openbot_queue::entry::build_queued_entry;
+use openbot_queue::worker::ensure_queue_worker;
+use openbot_queue::worker::queue_changed_frames;
 use openbot_queue::worker::queue_snapshot;
+use openbot_signal::text_frames::text_frames;
 use serde_json::{json, Value};
 
 // `opencode.json` read/write — the source of truth for provider API keys,
