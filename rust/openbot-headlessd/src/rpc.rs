@@ -839,6 +839,8 @@ async fn dispatch_http(
                         "chat-history-v1",
                         "agent-active-queues-v1",
                         "agent-plan-card-v1",
+                        "agent-new-chat-v1",
+                        "agent-builtin-memory-v1",
                         "routine-recovery-v1",
                         "routine-flow-stop-v1",
                         "routine-run-command-v1",
@@ -2037,6 +2039,26 @@ async fn dispatch_http(
         ("POST", ["v1", "admin", "agents", "defaults", "choice"]) => {
             Ok((http_result(200, agent_settings::agent_defaults_choice(ctx, &body).await?), Vec::new()))
         }
+        // agent-new-chat-v1 / agent-builtin-memory-v1: per-agent app settings
+        // on the same section file. The new-chat flag is the effective
+        // own ?? host default; builtin memory is a host flag defaulting to
+        // true. Unknown agents 404, a missing non-boolean 400s.
+        ("POST", ["v1", "admin", "agents", "new-chat"]) => Ok((
+            http_result(200, agent_settings::new_chat_read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "new-chat", "update"]) => Ok((
+            http_result(200, agent_settings::new_chat_update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "builtin-memory"]) => Ok((
+            http_result(200, agent_settings::memory_read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "builtin-memory", "update"]) => Ok((
+            http_result(200, agent_settings::memory_update(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Host timezone (host-timezone-v1): POST read in the app, GET
         // accepted as well; updates rewrite /etc/localtime only when the
         // host opted in with OPENBOT_HEADLESS_ALLOW_HOST_WRITES=1.

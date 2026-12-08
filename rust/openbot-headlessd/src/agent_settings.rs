@@ -1,7 +1,10 @@
 //! Agent admin settings (`agent-admin-v1`), host settings
-//! (`agent-host-settings-v1`) and agent defaults (`agent-defaults-v1`).
+//! (`agent-host-settings-v1`), agent defaults (`agent-defaults-v1`),
+//! new chat (`agent-new-chat-v1`) and builtin memory
+//! (`agent-builtin-memory-v1`).
 //! Wire shapes follow the codecs in `packages/contracts/src/team-protocol/`
-//! (`agent-admin-v1.ts`, `agent-host-settings-v1.ts`, `agent-defaults-v1.ts`)
+//! (`agent-admin-v1.ts`, `agent-host-settings-v1.ts`, `agent-defaults-v1.ts`,
+//! `agent-new-chat-v1.ts`, `agent-builtin-memory-v1.ts`)
 //! and the Bun services (`agent-admin-settings.ts`, `agent-host-settings.ts`,
 //! `agent-defaults-settings.ts`): all routes are POST `adminRoute`s.
 //!
@@ -21,6 +24,14 @@
 //!   `on` -> `steer`, `off` -> `queue`), per `agentDefaultChoiceValues`.
 //! * numeric defaults are validated to the IPC ranges
 //!   (`isPlanStartAfterMs` / `isAutomationRunsPerHour`).
+//! * `new-chat` answers the *effective* `allowNewChat` (own ?? defaults,
+//!   `false` on a fresh install), mirroring `agentNewChatAllowed`.
+//! * `builtin-memory` is a per-agent host flag, not an ACP mode: absent or
+//!   non-boolean means enabled (`memory !== false` in `agentMemoryEnabled`),
+//!   so a fresh agent answers `{"memory": true}`.
+//! * Those two app surfaces are per agent: an unknown `agentId` is a 404
+//!   (`agent_exists`), unlike the defaults overview, which also stores ids
+//!   it has never seen.
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod agent_settings` in rpc.rs) so it can reuse the dispatch helpers
@@ -428,6 +439,82 @@ pub(super) async fn agent_defaults_choice(ctx: &Ctx, body: &Value) -> Result<Val
 }
 
 // ---------------------------------------------------------------------------
+// agent-new-chat-v1: /v1/admin/agents/new-chat[/update]
+// agent-builtin-memory-v1: /v1/admin/agents/builtin-memory[/update]
+// ---------------------------------------------------------------------------
+
+/// Unknown agent is a 404 on the per-agent app routes (Bun `requireAgent`).
+async fn require_known_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
+    if agent_exists(ctx, agent_id).await {
+        Ok(())
+    } else {
+        Err(RpcError::new("agent_not_found", "agent not found", 404))
+    }
+}
+
+/// Effective `allowNewChat`: the agent's own flag when set, else the host
+/// default (`own ?? defaults.allowNewChat`, `false` on a fresh install).
+fn new_chat_snapshot(doc: &Value, agent_id: &str) -> Value {
+    let allow_new_chat = own_flag(doc, agent_id, "allowNewChat")
+        .as_bool()
+        .unwrap_or_else(|| defaults_block(doc)["allowNewChat"].as_bool().unwrap_or(false));
+    json!({ "allowNewChat": allow_new_chat })
+}
+
+pub(super) async fn new_chat_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = required_agent_id(body)?;
+    require_known_agent(ctx, &agent_id).await?;
+    Ok(new_chat_snapshot(&store(ctx), &agent_id))
+}
+
+pub(super) async fn new_chat_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = required_agent_id(body)?;
+    // The codec requires the boolean (no omission, no coercion): 400 first.
+    let allow_new_chat = body
+        .get("allowNewChat")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid_request("invalid new chat setting"))?;
+    require_known_agent(ctx, &agent_id).await?;
+    let doc = mutate_store(ctx, |doc| {
+        set_agent_key(doc, &agent_id, "own", "allowNewChat", json!(allow_new_chat));
+        Ok(())
+    })
+    .await?;
+    Ok(new_chat_snapshot(&doc, &agent_id))
+}
+
+/// Builtin memory is a host flag with a truthful default of enabled
+/// (`memory !== false`); an absent or non-boolean own value means `true`.
+fn memory_snapshot(doc: &Value, agent_id: &str) -> Value {
+    let memory = agent_block(doc, agent_id, "own")
+        .get("memory")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    json!({ "memory": memory })
+}
+
+pub(super) async fn memory_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = required_agent_id(body)?;
+    require_known_agent(ctx, &agent_id).await?;
+    Ok(memory_snapshot(&store(ctx), &agent_id))
+}
+
+pub(super) async fn memory_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = required_agent_id(body)?;
+    let memory = body
+        .get("memory")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid_request("invalid memory setting"))?;
+    require_known_agent(ctx, &agent_id).await?;
+    let doc = mutate_store(ctx, |doc| {
+        set_agent_key(doc, &agent_id, "own", "memory", json!(memory));
+        Ok(())
+    })
+    .await?;
+    Ok(memory_snapshot(&doc, &agent_id))
+}
+
+// ---------------------------------------------------------------------------
 // Tests (no provider, no network, no agent spawned)
 // ---------------------------------------------------------------------------
 
@@ -696,6 +783,166 @@ mod tests {
             )
             .await,
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One listed agent (`agent-1`) so the 404 path has a known counterpart.
+    fn fixture_db(dir: &Path) {
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
+                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "agent settings fixture");
+    }
+
+    #[tokio::test]
+    async fn new_chat_effective_flag_follows_own_then_defaults() {
+        let dir = scratch("agent-settings-new-chat");
+        fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        // Nothing saved: the host default (false on a fresh install).
+        let frame = rpc(&ctx, "/v1/admin/agents/new-chat", json!({"agentId": "agent-1"})).await;
+        assert_eq!(result_body(&frame).clone(), json!({"allowNewChat": false}));
+
+        // A host-wide default change is visible while there is no own value.
+        rpc(
+            &ctx,
+            "/v1/admin/agents/defaults/update",
+            json!({"allowNewChat": true}),
+        )
+        .await;
+        let frame = rpc(&ctx, "/v1/admin/agents/new-chat", json!({"agentId": "agent-1"})).await;
+        assert_eq!(result_body(&frame)["allowNewChat"], true);
+
+        // Update -> response and next read agree, and own wins over defaults.
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/new-chat/update",
+            json!({"agentId": "agent-1", "allowNewChat": false}),
+        )
+        .await;
+        assert_eq!(result_body(&frame).clone(), json!({"allowNewChat": false}));
+        let frame = rpc(&ctx, "/v1/admin/agents/new-chat", json!({"agentId": "agent-1"})).await;
+        assert_eq!(result_body(&frame)["allowNewChat"], false);
+
+        // Clearing the own value makes the default effective again.
+        rpc(
+            &ctx,
+            "/v1/admin/agents/defaults/choice",
+            json!({"agentIds": ["agent-1"], "setting": "allowNewChat", "choice": "default"}),
+        )
+        .await;
+        let frame = rpc(&ctx, "/v1/admin/agents/new-chat", json!({"agentId": "agent-1"})).await;
+        assert_eq!(result_body(&frame)["allowNewChat"], true);
+        let stored = settings::load(&ctx, SECTION);
+        assert!(stored["agents"]["agent-1"]["own"]["allowNewChat"].is_null());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn builtin_memory_defaults_true_and_round_trips_false() {
+        let dir = scratch("agent-settings-memory");
+        fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        // Honest default: builtin memory is on until explicitly turned off.
+        let frame = rpc(&ctx, "/v1/admin/agents/builtin-memory", json!({"agentId": "agent-1"})).await;
+        assert_eq!(result_body(&frame).clone(), json!({"memory": true}));
+
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/builtin-memory/update",
+            json!({"agentId": "agent-1", "memory": false}),
+        )
+        .await;
+        assert_eq!(result_body(&frame).clone(), json!({"memory": false}));
+        let frame = rpc(&ctx, "/v1/admin/agents/builtin-memory", json!({"agentId": "agent-1"})).await;
+        assert_eq!(result_body(&frame)["memory"], false);
+
+        let stored = settings::load(&ctx, SECTION);
+        assert_eq!(stored["agents"]["agent-1"]["own"]["memory"], false);
+
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/builtin-memory/update",
+            json!({"agentId": "agent-1", "memory": true}),
+        )
+        .await;
+        assert_eq!(result_body(&frame)["memory"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn new_chat_and_memory_unknown_agent_is_404() {
+        let dir = scratch("agent-settings-app-404");
+        fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        for (path, body) in [
+            ("/v1/admin/agents/new-chat", json!({"agentId": "ghost"})),
+            (
+                "/v1/admin/agents/new-chat/update",
+                json!({"agentId": "ghost", "allowNewChat": true}),
+            ),
+            ("/v1/admin/agents/builtin-memory", json!({"agentId": "ghost"})),
+            (
+                "/v1/admin/agents/builtin-memory/update",
+                json!({"agentId": "ghost", "memory": true}),
+            ),
+        ] {
+            let frame = rpc(&ctx, path, body).await;
+            assert_eq!(frame["error"]["status"], 404, "{path}: {frame}");
+            assert_eq!(frame["error"]["code"], "agent_not_found", "{path}: {frame}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn new_chat_and_memory_reject_malformed_bodies() {
+        let dir = scratch("agent-settings-app-400");
+        fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        for (path, body) in [
+            // Missing/invalid agentId.
+            ("/v1/admin/agents/new-chat", json!({})),
+            ("/v1/admin/agents/new-chat", json!({"agentId": ""})),
+            ("/v1/admin/agents/builtin-memory", json!({})),
+            ("/v1/admin/agents/builtin-memory", json!({"agentId": 7})),
+            // The boolean is required, not coercible or omittable.
+            ("/v1/admin/agents/new-chat/update", json!({"agentId": "agent-1"})),
+            (
+                "/v1/admin/agents/new-chat/update",
+                json!({"agentId": "agent-1", "allowNewChat": "yes"}),
+            ),
+            (
+                "/v1/admin/agents/new-chat/update",
+                json!({"agentId": "agent-1", "allowNewChat": null}),
+            ),
+            ("/v1/admin/agents/builtin-memory/update", json!({"agentId": "agent-1"})),
+            (
+                "/v1/admin/agents/builtin-memory/update",
+                json!({"agentId": "agent-1", "memory": 1}),
+            ),
+        ] {
+            let frame = rpc(&ctx, path, body).await;
+            assert_eq!(frame["error"]["code"], "invalid_request", "{path}: {frame}");
+            assert_eq!(frame["error"]["status"], 400, "{path}: {frame}");
+        }
+
+        // Rejected updates wrote nothing.
+        assert_eq!(settings::load(&ctx, SECTION), json!({}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
