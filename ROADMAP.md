@@ -135,6 +135,8 @@ host has a producer for it*:
 | Approvals | `pending-approval-v1`, `phone-feedback-v1` | **no producer**: the ACP client answers `session/request_permission` immediately and the codec has no reply route |
 | Context compaction | `context-compact-v1` | **no producer**: the ACP agent exposes no compaction method |
 | Queue window | `queue-window-v1` | **no route**: the contract only marks the capability; the snapshot already carries `position` |
+| Model visibility kept | `model-visibility-kept-v1` | **no producer**: `kept()` filters the app's model registry by `listing === "kept"`; the ACP catalog carries no `listing` metadata, so the only honest answer is an empty list — the capability stays unadvertised |
+| Notification rules | `notification-rules-v1` | **out of scope**: push is refused and the routes read/write per-member rules filtered by visible channels; this host has no member or channel store |
 
 **No producer, so never advertised until one exists:** `queue-hold-v1` (provider restart),
 `ui-blocks-v1`/`agent-task-ui-blocks-v1`/`ui-block-*` (agent tool calls),
