@@ -112,6 +112,8 @@ mod routine_actions;
 // source, so the field would never appear. See the module header.
 #[path = "queue_hold.rs"]
 mod queue_hold;
+#[path = "routines_once.rs"]
+mod routines_once;
 
 #[path = "instructions.rs"]
 mod instructions;
@@ -806,6 +808,7 @@ async fn dispatch_http(
                         "routine-run-command-v1",
                         "routine-pause-reasons-v1",
                         "routine-run-place-v1",
+                        "routines-once-v1",
                     ],
                     "absent": [],
                 }),
@@ -1730,6 +1733,18 @@ async fn dispatch_http(
             http_result(200, routine_actions::set_run_place(ctx, &body).await?),
             Vec::new(),
         )),
+        // One-shot routines (routines-once-v1): own lazy table
+        // `projection_routine_once`. Create/update validate the instant and
+        // the codec caps, the list stops at ROUTINES_ONCE_LIST_LIMIT.
+        ("POST", ["v1", "routines-once", "list"]) => {
+            Ok((http_result(200, routines_once::list(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "routines-once", "create"]) => {
+            Ok((http_result(200, routines_once::create(ctx, &body).await?), Vec::new()))
+        }
+        ("POST", ["v1", "routines-once", "update"]) => {
+            Ok((http_result(200, routines_once::update(ctx, &body).await?), Vec::new()))
+        }
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
         // prompt-cache-ttl-pi-v1 alias, context-compaction-sizes-v1,
         // claude-compact-window-v1, cache-expiry-compaction-v1): shared file
