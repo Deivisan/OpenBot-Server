@@ -48,6 +48,18 @@ aparecer no diff. `--max-behind N` transforma o atraso em falha; o workflow
 [`.github/workflows/host-sync.yml`](../.github/workflows/host-sync.yml) roda isso todo dia
 às 06:00 UTC com orçamento de 500 commits.
 
+**Exceções limitadas (sync v0.87, 2026-12-08).** Três desvios nomeados, cada um com
+condição de saída — nenhum é cheque em branco:
+
+| Arquivo | Por quê | Limite/guard | Sai quando |
+|---|---|---|---|
+| `changelog.d/deivinho-bridge-p0s.md` | Fragmento de changelog do fork no diretório do upstream (arquivo novo, aditivo) | Caminho exato único na allowlist | O fragmento for consumido num release upstream |
+| `src/backend/browser-cdp.ts` | Cast type-only p/ o tsconfig headless (que puxa o arquivo c/ tipos do stub Electron) passar no tsc | Diff fork-side ≤ 10 linhas (script falha acima) | Os tipos do stub/alvo se alinharem |
+| `src/backend/browser-host.ts` | Idem (casts de `webContents`/narrowing, sem mudança de runtime) | Diff fork-side ≤ 30 linhas | Idem |
+
+O `package.json` raiz **não** é exceção: o fork chama o typecheck direto
+(`bun run --cwd packages/server-headless typecheck` no `headless.yml`).
+
 O logo do resultado: `ahead=12, behind=0, overlay=18 arquivos, foreign=0`.
 
 ## Se você procurar "openbot" no GitHub

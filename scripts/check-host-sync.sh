@@ -51,9 +51,23 @@ behind=${counts##*[[:space:]]}
 
 # Every path the overlay touches must be one we own. Anything else is an upstream file
 # the fork modified — the one thing that turns a 5-minute sync into a day of conflicts.
-allowed='^(packages/server-headless/|\.github/workflows/headless\.yml$|bun\.lock$|docs/)'
+allowed='^(packages/server-headless/|\.github/workflows/headless\.yml$|bun\.lock$|docs/|changelog\.d/deivinho-bridge-p0s\.md$)'
 touched=$(git diff --name-only "upstream/main...origin/$BRANCH" 2>/dev/null)
 foreign=$(printf '%s\n' "$touched" | grep -Ev "$allowed" | grep -v '^$' || true)
+
+# Bounded exceptions (docs/REPOS.md): the headless tsconfig pulls the browser
+# backend files into its program, where the Electron-stub types need two
+# type-only casts to pass. They stay exceptions only while the fork-side diff
+# stays tiny; the moment either file grows past its line budget it is drift
+# again. Format: path:max_changed_lines (added+deleted vs upstream).
+for spec in "src/backend/browser-cdp.ts:10" "src/backend/browser-host.ts:30"; do
+  f=${spec%%:*}; limit=${spec##*:}
+  printf '%s\n' "$foreign" | grep -qx "$f" || continue
+  total=$(git diff --numstat "upstream/main...origin/$BRANCH" -- "$f" 2>/dev/null | awk '{s+=$1+$2} END{print s+0}')
+  if [ "$total" -le "$limit" ]; then
+    foreign=$(printf '%s\n' "$foreign" | grep -vx "$f" || true)
+  fi
+done
 foreign_count=$(printf '%s\n' "$foreign" | grep -c . || true)
 overlay_count=$(printf '%s\n' "$touched" | grep -c . || true)
 
