@@ -3396,6 +3396,10 @@ pub(super) fn run_sqlite_cli_sync(
     use std::io::{Read, Write};
     let mut child = std::process::Command::new("sqlite3")
         .args(args)
+        // Concurrent CLI spawns (reads landing during turn writes) otherwise
+        // fail fast with SQLITE_BUSY instead of waiting the lock out.
+        .arg("-cmd")
+        .arg(".timeout 5000")
         .arg(db.to_string_lossy().as_ref())
         .stdin(if stdin_data.is_some() {
             std::process::Stdio::piped()
