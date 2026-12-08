@@ -5441,6 +5441,11 @@ const PAGE_ORDER_KEY_DESC: &str = "COALESCE(group_start, created_at) DESC, COALE
 /// (the pre-existing MVP projection): user/assistant/agent rows with
 /// non-empty text, thought-step rows excluded.
 const PAGE_VISIBLE_FILTER: &str = "author IN ('user', 'assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> ''";
+/// Visibility filter shared by the thread read-state queries (the
+/// `threads.rs` batch and `unread_from.rs`): agent-written messages with
+/// non-empty text, thought rows and commentary excluded — the same
+/// "unread" the Bun host counts for the sidebar badge.
+const READ_VISIBLE_FILTER: &str = "author IN ('assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> '' AND COALESCE(item_type, '') != 'commentary'";
 const PAGE_COLUMNS: &str =
     "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json";
 
