@@ -312,6 +312,11 @@ check_step extras-skills-list
 check_step extras-usage-credits
 check_step extras-provider-accounts
 check_step extras-provider-usage
+check_step extras-provider-account-models
+check_step extras-provider-account-pool
+check_step extras-provider-account-pool-strategy
+check_step extras-provider-usage-reset-list
+check_step extras-provider-account-sign-in
 check_step extras-messaging-overview
 check_step extras-password-managers
 check_step extras-analytics
