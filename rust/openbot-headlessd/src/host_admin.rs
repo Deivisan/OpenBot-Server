@@ -5,6 +5,12 @@
 //!   the server appearance — `{appearance: {shape, color} | null}` — and the
 //!   host stores it in the `host-appearance` section. The response is `{}`.
 //!   Shapes and the `#rrggbb` colour follow `host-appearance-v1.ts`.
+//! - `POST /v1/admin/host/personality/update` (`host-personality-v1`): the
+//!   app sets the response style — `{responseStyle: "natural" | "classic"}` —
+//!   stored in the `host-personality` section; the response echoes the
+//!   snapshot. The settings route (`POST /v1/host/personality`, in
+//!   `host_surface.rs`) reads the same section, so a stored style is what
+//!   the app sees there too.
 //!
 //! All three capabilities are announced: every route of each codec is
 //! served. Shapes confirmed against `packages/contracts` (fork-recon §2):
@@ -18,6 +24,7 @@ use super::settings;
 use super::*;
 
 const APPEARANCE_SECTION: &str = "host-appearance";
+const PERSONALITY_SECTION: &str = "host-personality";
 
 /// The ten server appearance shapes (`SERVER_APPEARANCE_SHAPES`).
 const APPEARANCE_SHAPES: [&str; 10] = [
@@ -86,6 +93,39 @@ fn parse_appearance(body: &Value) -> Result<Value, RpcError> {
         .filter(|color| is_appearance_color(color))
         .ok_or_else(|| invalid_request("host appearance color is invalid"))?;
     Ok(json!({"shape": shape, "color": color}))
+}
+
+/// The stored response style, defaulting to "natural" when nothing (or
+/// nothing valid) is stored. The settings route in `host_surface.rs`
+/// reads through here so the stored style is what the app sees.
+pub(super) fn personality_snapshot(ctx: &Ctx) -> Value {
+    let style = settings::load(ctx, PERSONALITY_SECTION)
+        .get("responseStyle")
+        .and_then(Value::as_str)
+        .filter(|style| *style == "natural" || *style == "classic")
+        .unwrap_or("natural");
+    json!({"responseStyle": style})
+}
+
+/// `POST /v1/admin/host/personality/update`: store the response style
+/// and echo the snapshot.
+pub(super) async fn personality_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let style = body
+        .as_object()
+        .and_then(|obj| obj.get("responseStyle"))
+        .and_then(Value::as_str)
+        .filter(|style| *style == "natural" || *style == "classic")
+        .ok_or_else(|| invalid_request("host personality responseStyle is invalid"))?
+        .to_string();
+    let stored = style.clone();
+    settings::mutate(ctx, PERSONALITY_SECTION, move |doc| {
+        doc.as_object_mut()
+            .expect("settings doc is an object")
+            .insert("responseStyle".to_string(), json!(stored));
+        Ok(())
+    })
+    .await?;
+    Ok(json!({"responseStyle": style}))
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +236,71 @@ mod tests {
             settings::load(&ctx, APPEARANCE_SECTION)["appearance"],
             json!(null),
             "a rejected write must not touch the stored appearance"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn personality_update_round_trip_and_rejects_bad_styles() {
+        let dir = scratch("host-admin-personality");
+        let ctx = ctx_for(&dir);
+
+        // The settings route answers the default before any update.
+        let frame = rpc(&ctx, "POST", "/v1/host/personality", json!({})).await;
+        assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
+        assert_eq!(frame["result"]["body"], json!({"responseStyle": "natural"}));
+
+        // Update to classic; the update echoes the snapshot and the
+        // settings route now answers the stored style.
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/host/personality/update",
+            json!({"responseStyle": "classic"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
+        assert_eq!(frame["result"]["body"], json!({"responseStyle": "classic"}));
+        let frame = rpc(&ctx, "POST", "/v1/host/personality", json!({})).await;
+        assert_eq!(frame["result"]["body"], json!({"responseStyle": "classic"}));
+
+        // Back to natural.
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/host/personality/update",
+            json!({"responseStyle": "natural"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["body"], json!({"responseStyle": "natural"}));
+
+        // Malformed bodies are 400 and leave the stored style untouched.
+        for body in [
+            json!(null),
+            json!([]),
+            json!("x"),
+            json!(7),
+            json!({}),
+            json!({"responseStyle": "casual"}),
+            json!({"responseStyle": 7}),
+            json!({"responseStyle": null}),
+        ] {
+            let frame = rpc(
+                &ctx,
+                "POST",
+                "/v1/admin/host/personality/update",
+                body.clone(),
+            )
+            .await;
+            assert_eq!(frame["error"]["code"], "invalid_request", "{body}: {frame}");
+            assert_eq!(frame["error"]["status"], 400, "{body}: {frame}");
+        }
+        let frame = rpc(&ctx, "POST", "/v1/host/personality", json!({})).await;
+        assert_eq!(
+            frame["result"]["body"],
+            json!({"responseStyle": "natural"}),
+            "a rejected update must not touch the stored style"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -948,6 +948,7 @@ async fn dispatch_http(
                         "pending-approval-v1",
                         "pending-prompts-v1",
                         "host-appearance-v1",
+                        "host-personality-v1",
                     ],
                     "absent": [],
                 }),
@@ -2624,10 +2625,12 @@ async fn dispatch_http(
         )),
         // Host surface: analytics (63 probes) and mcp-servers (6) are GETs
         // that answer the empty shape because this host collects no
-        // analytics and exposes no MCP servers; host/personality (5) and
-        // client/focus (2-3) are POSTs answered with the empty object
-        // because no personality is configured and focus takes no action.
-        // None is an announced capability. See src/host_surface.rs.
+        // analytics and exposes no MCP servers; host/personality (5) answers
+        // the stored response style (default natural) and client/focus (2-3)
+        // is a POST answered with the empty object because focus takes no
+        // action. Analytics, mcp-servers and client/focus are not announced
+        // capabilities; host/personality is (`host-personality-v1`, whose
+        // update lives in src/host_admin.rs). See src/host_surface.rs.
         ("GET", ["v1", "analytics"]) => Ok((
             http_result(200, host_surface::analytics(ctx, &body).await?),
             Vec::new(),
@@ -2649,6 +2652,13 @@ async fn dispatch_http(
         // See src/host_admin.rs.
         ("POST", ["v1", "admin", "host", "appearance"]) => Ok((
             http_result(200, host_admin::appearance(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Host admin personality update (`host-personality-v1`): the app
+        // sets the response style; the settings route above reads the same
+        // section. See src/host_admin.rs.
+        ("POST", ["v1", "admin", "host", "personality", "update"]) => Ok((
+            http_result(200, host_admin::personality_update(ctx, &body).await?),
             Vec::new(),
         )),
         // Connector status (`POST /v1/admin/connectors/<name>/status`, 1

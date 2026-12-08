@@ -11,9 +11,11 @@
 //!   the app (`credentials.mcpServers: () => []` in the Bun host too). The
 //!   contract answers a bare array, so the honest answer is `[]`. The body
 //!   is ignored.
-//! - `POST /v1/host/personality` (5 probes): no host personality is
-//!   configured on this host, so the honest answer is the contract
-//!   snapshot with the default style: `{"responseStyle": "natural"}`.
+//! - `POST /v1/host/personality` (5 probes): the stored response style
+//!   (`{"responseStyle": "natural" | "classic"}`), defaulting to natural
+//!   when nothing is stored; the admin update lives in `host_admin.rs` and
+//!   writes the same section, so this route answers what was last set.
+//!   `host-personality-v1` is announced (both of its routes are served).
 //! - `POST /v1/client/focus` (2–3 probes): a fire-and-forget notice that
 //!   the client focused/unfocused; the host takes no action on it, so the
 //!   honest answer is the empty acknowledgement `{}`.
@@ -30,6 +32,7 @@
 //! `mod host_surface` in rpc.rs) so it can reuse the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`).
 
+use super::host_admin;
 use super::*;
 
 /// Codec-shaped answer: the minimal analytics report the contract
@@ -73,14 +76,13 @@ pub(super) async fn mcp_servers(ctx: &Ctx, _body: &Value) -> Result<Value, RpcEr
     Ok(json!([]))
 }
 
-/// Codec-shaped answer: no host personality is configured, so the
-/// contract snapshot carries the default response style.
+/// Codec-shaped answer: the stored response style (default "natural").
 pub(super) async fn personality(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     if !body.is_object() {
         return Err(invalid_request("host personality body must be an object"));
     }
-    Ok(json!({"responseStyle": "natural"}))
+    Ok(host_admin::personality_snapshot(ctx))
 }
 
 /// Codec-shaped answer: the focus notice is acknowledged, no action taken.

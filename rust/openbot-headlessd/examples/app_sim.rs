@@ -2547,6 +2547,9 @@ async fn harness_crud_extras(
     fn channels_list_ok(body: &Value) -> bool {
         body.is_array()
     }
+    fn personality_classic_ok(body: &Value) -> bool {
+        body.get("responseStyle").and_then(Value::as_str) == Some("classic")
+    }
     let checks = vec![
         RouteCheck {
             name: "extras-memory-page",
@@ -2979,6 +2982,15 @@ async fn harness_crud_extras(
             status: 200,
             key: "",
             extra: None,
+        },
+        RouteCheck {
+            name: "extras-host-personality-update",
+            method: "POST",
+            path: "/v1/admin/host/personality/update".into(),
+            body: json!({"responseStyle": "classic"}),
+            status: 200,
+            key: "responseStyle",
+            extra: Some(personality_classic_ok),
         },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
