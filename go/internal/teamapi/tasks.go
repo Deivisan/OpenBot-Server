@@ -130,12 +130,18 @@ func decodeAgentID(body json.RawMessage) (string, error) {
 //     (SessionSettings in settings.go); it is attached by
 //     Router.WithSessionSettings at startup, until when the routes stay
 //     honest-400 and the capability unannounced.
+//   - POST /v1/voice/speak has a producer (SpeechService in
+//     internal/voice); it is attached by Router.WithSpeech at startup,
+//     until when the route stays honest-400. It announces no
+//     capability: the pin has no speech contract, so there is no
+//     capability name to announce until the contract gains one.
 //   - the routines REST routes need the routines store validation plus
 //     the scheduler runtime that makes routines fire.
 func routes(store Store) []Route {
 	return []Route{
 		{Method: "GET", Pattern: "/v1/agents", Handler: listAgents(store)},
 		{Method: "GET", Pattern: "/v1/agents/{id}", Handler: readAgent(store)},
+		{Method: "POST", Pattern: "/v1/voice/speak"},
 		{Method: "POST", Pattern: "/v1/agent-tasks/list", Capability: "agent-tasks-v1", Handler: listTasks(store)},
 		{Method: "POST", Pattern: "/v1/agent-tasks/read", Capability: "agent-tasks-v1", Handler: readTask(store)},
 		{Method: "POST", Pattern: "/v1/agent-tasks/start", Capability: "agent-tasks-v1"},
