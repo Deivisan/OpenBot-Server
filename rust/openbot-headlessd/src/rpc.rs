@@ -1893,6 +1893,8 @@ async fn dispatch_http(
         // `<userData>/attachment-drafts` (see `user_files.rs`).
         ("GET" | "POST", ["v1", "storage", "user-files"]) => Ok((
             http_result(200, user_files::user_files(ctx).await),
+            Vec::new(),
+        )),
         // conversation-unread-from-v1: the read state a chat would have with
         // its cursor at `fromMessageId` — unread count strictly after it,
         // first unread id and the through cursor, over the same projections
