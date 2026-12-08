@@ -1,49 +1,18 @@
-[package]
-name = "openbot-headlessd"
-version = "0.0.5"
-edition = "2021"
-description = "OpenBot headless host, Rust implementation — same control socket and CLI contract as the Bun host"
-license = "MIT"
-
-[[bin]]
-name = "openbot-headlessd"
-path = "src/main.rs"
-
-[dependencies]
-anyhow = "1"
-axum = "0.8"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
-
-aes-gcm = "0.10"
-sha2 = "0.10"
-base64 = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
-futures-util = "0.3"
-
-webrtc = "0.11"
-bytes = "1"
-jsonwebtoken = "9"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-chrono-tz = "0.10"
-ed25519-dalek = { version = "2", features = ["pkcs8"] }
-
-# Persistent SQLite access (replaces the per-query `sqlite3` CLI spawn).
-# `bundled` builds SQLite from source so the aarch64 cross-compile needs
-# no system libsqlite3 (see `CC_aarch64_unknown_linux_gnu` in ci.yml).
-rusqlite = { version = "0.37", features = ["bundled"] }
+[workspace]
+members = ["crates/*"]
+resolver = "2"
 
 [profile.release]
 # Kept lean on purpose: the release build OOM-killed GitHub's 7 GB runners
-# (exit 143) four times while compiling the main crate — fat LTO + 8 units
-# (run 48022721665, ~14 min), thin LTO + 2 units opt3 (run 48027749992,
-# ~30 min), no LTO + 2 units opt2 (run 48033745731, ~31 min), and no LTO +
-# 1 unit opt1 (run 48039895969, aarch64 died ~18 min — 1 unit was WORSE, the
-# single whole-crate module uses more memory than 2 halves). 2 units is the
-# sweet spot so far. The link step is the remaining suspect, so CI now uses
-# lld (see .github/workflows/ci.yml) instead of GNU ld.
+# (exit 143) five times while compiling the single 69,205-line crate —
+# fat LTO + 8 units (run 48022721665, ~14 min), thin LTO + 2 units opt3
+# (run 48027749992, ~30 min), no LTO + 2 units opt2 (run 48033745731,
+# ~31 min), no LTO + 1 unit opt1 (run 48039895969, aarch64 died ~18 min —
+# 1 unit was WORSE, the single whole-crate module uses more memory than
+# 2 halves), and lld + 2 units opt1 (run 48044571354). 2 units is the sweet
+# spot so far. The 2026-12-08 crate split (crates/openbot-*) exists so no
+# single crate approaches that size again; the largest crate is now
+# ~14,300 lines. The link step uses lld (see .github/workflows/ci.yml).
 opt-level = 1
 lto = false
 codegen-units = 2

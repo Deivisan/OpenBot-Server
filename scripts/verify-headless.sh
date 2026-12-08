@@ -125,7 +125,7 @@ else
   echo "SKIP capability routes (no fork)"
 fi
 if [ -n "$contracts" ]; then
-  if python3 "$ROOT/scripts/check-capability-routes.py" --rpc "$RUST/src/rpc.rs" --protocol "$contracts"; then
+  if python3 "$ROOT/scripts/check-capability-routes.py" --rpc "$RUST/crates/openbot-rpc/src/rpc.rs" --protocol "$contracts"; then
     ok "capability routes"
   else
     no "capability routes"

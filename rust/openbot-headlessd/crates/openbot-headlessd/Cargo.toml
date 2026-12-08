@@ -1,0 +1,37 @@
+[package]
+name = "openbot-headlessd"
+version = "0.0.5"
+edition = "2021"
+description = "OpenBot headless host, Rust implementation — same control socket and CLI contract as the Bun host"
+license = "MIT"
+
+
+[[bin]]
+name = "openbot-headlessd"
+path = "src/main.rs"
+
+[dependencies]
+openbot-core = { path = "../openbot-core" }
+openbot-signal = { path = "../openbot-signal" }
+openbot-queue = { path = "../openbot-queue" }
+openbot-rpc = { path = "../openbot-rpc" }
+openbot-features-a = { path = "../openbot-features-a" }
+openbot-features-b = { path = "../openbot-features-b" }
+openbot-features-c = { path = "../openbot-features-c" }
+anyhow = "1"
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+sha2 = "0.10"
+base64 = "0.22"
+aes-gcm = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+bytes = "1"
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+jsonwebtoken = "9"
+webrtc = "0.11"
+chrono-tz = "0.10"

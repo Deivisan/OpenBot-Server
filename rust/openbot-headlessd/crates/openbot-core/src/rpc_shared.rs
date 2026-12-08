@@ -1,0 +1,2290 @@
+//! Shared RPC types and helpers (extracted from `rpc.rs` in the 2026-12-08
+//! crate split).
+//!
+//! These are the pieces the feature crates need: `Ctx`, `RpcError`, the
+//! SQLite helpers, the agent/thread/routine helpers and the small
+//! validation/formatting helpers. They live here (in `openbot-core`) so no
+//! feature crate has to depend on the dispatcher crate (`openbot-rpc`),
+//! which would be a dependency cycle.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+
+pub struct Ctx {
+    pub acp: Arc<crate::acp::Acp>,
+    pub workdir: PathBuf,
+    pub user_data: PathBuf,
+    pub turn: Arc<tokio::sync::Mutex<()>>,
+    /// Live events channel (the remote pump). When present, a chat turn
+    /// streams `turn-started` + `conversation-delta` frames as the agent
+    /// produces text instead of one delta at the end. Tests pass `None`.
+    ///
+    /// It is a broadcast sender so the context survives Signal reconnects:
+    /// each connection subscribes and forwards to its own rpc channel.
+    pub events: Option<tokio::sync::broadcast::Sender<(String, String)>>,
+    /// Upload staging, attachment drafts and download sources.
+    pub files: Arc<crate::files::Store>,
+}
+
+pub const MAX_JSON_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+pub const MAX_TEXT_CHARS: usize = 100_000;
+
+pub const DEFAULT_TIMEOUT_S: u64 = 180;
+
+pub const MAX_TIMEOUT_S: u64 = 600;
+
+pub async fn emit_event(
+    tx: &tokio::sync::broadcast::Sender<(String, String)>,
+    payload: Value,
+) -> bool {
+    let payload_len = serde_json::to_string(&payload)
+        .map(|t| t.len())
+        .unwrap_or(usize::MAX);
+    if payload_len.saturating_add(256) > MAX_JSON_FRAME_BYTES {
+        eprintln!("rpc: op=event result=dropped_too_large");
+        return false;
+    }
+    let _guard = event_send_lock().lock().await;
+    let Some(frame) = event_frame(payload) else {
+        return false;
+    };
+    // Err means "no subscriber right now" (Signal disconnected): the turn
+    // still returns its frames in the RPC response, so nothing is lost.
+    tx.send(("events".to_string(), frame)).is_ok()
+}
+
+pub struct RpcError {
+    pub code: String,
+    pub message: String,
+    pub status: u16,
+}
+
+impl RpcError {
+    pub fn new(code: &str, message: &str, status: u16) -> Self {
+        Self {
+            code: code.to_string(),
+            message: truncate_chars(message, 512),
+            status,
+        }
+    }
+    fn unsupported(message: &str) -> Self {
+        Self::new("unsupported_operation", message, 400)
+    }
+    pub fn host_error(message: &str) -> Self {
+        // Spec SS4.1: host-generated `host_error` maps to HTTP 500.
+        Self::new("host_error", message, 500)
+    }
+}
+
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+pub fn truncate_utf16(text: &str, max_units: usize) -> String {
+    let mut units = 0usize;
+    let mut end = text.len();
+    for (idx, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > max_units {
+            end = idx;
+            break;
+        }
+        units += width;
+    }
+    text[..end].to_string()
+}
+
+pub fn utf16_len_ok(text: &str, max_units: usize) -> bool {
+    text.chars().map(char::len_utf16).sum::<usize>() <= max_units
+}
+
+pub fn is_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'-')
+}
+
+pub fn valid_request_id(frame: &Value) -> Option<String> {
+    frame
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|id| is_identifier(id))
+        .map(str::to_string)
+}
+
+pub struct IdempotencySlot {
+    result: tokio::sync::watch::Sender<Option<String>>,
+    /// Anchor receiver: `watch::Sender::send` fails (and drops the value)
+    /// when no receiver exists, which would leave a late waiter waiting
+    /// forever. Keeping one alive makes the final value always observable.
+    _anchor: tokio::sync::watch::Receiver<Option<String>>,
+}
+
+impl IdempotencySlot {
+    fn new() -> Self {
+        let (result, anchor) = tokio::sync::watch::channel(None);
+        Self {
+            result,
+            _anchor: anchor,
+        }
+    }
+
+    fn finish(&self, frame: Option<String>) {
+        let _ = self.result.send(frame);
+    }
+
+    async fn wait(&self) -> Option<String> {
+        let mut rx = self.result.subscribe();
+        if rx.borrow().is_none() {
+            let _ = rx.changed().await;
+        }
+        let current = rx.borrow().clone();
+        current
+    }
+}
+
+pub struct Idempotency {
+    /// Completed non-GET responses, oldest first (LRU by insertion).
+    entries: std::collections::VecDeque<(String, String)>,
+    chars: usize,
+    in_flight: std::collections::HashMap<String, Arc<IdempotencySlot>>,
+}
+
+pub fn idempotency() -> &'static std::sync::Mutex<Idempotency> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Idempotency>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Idempotency::default()))
+}
+
+pub fn query_get(query: &[(String, String)], key: &str) -> Option<String> {
+    query
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
+}
+
+pub async fn send_chat(
+    ctx: &Ctx,
+    _request_id: &str,
+    agent_id: &str,
+    body: &Value,
+    quiet: bool,
+) -> Result<SentChat, RpcError> {
+    let text_raw = body
+        .get("text")
+        .or_else(|| body.get("message"))
+        .or_else(|| body.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let text = text_raw.trim().to_string();
+    if text.is_empty() {
+        return Err(RpcError::new("invalid_request", "text is required", 400));
+    }
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(RpcError::new("invalid_request", "text is too long", 400));
+    }
+    // Attachment drafts: each id must resolve to a stored file. The summary
+    // is persisted with the message and the paths go to the agent as a text
+    // block (the ACP agent reads them from the local filesystem).
+    let mut attachments: Vec<AttachmentRow> = Vec::new();
+    if let Some(ids) = body.get("attachmentDraftIds").and_then(Value::as_array) {
+        for id in ids.iter().filter_map(Value::as_str) {
+            let Some(staged) = ctx.files.attachment(id) else {
+                return Err(RpcError::new(
+                    "invalid_request",
+                    "attachment draft not found",
+                    400,
+                ));
+            };
+            let Some(summary) = ctx.files.summary(id) else {
+                return Err(RpcError::new(
+                    "invalid_request",
+                    "attachment draft is unreadable",
+                    400,
+                ));
+            };
+            attachments.push(AttachmentRow {
+                summary,
+                path: staged.path.to_string_lossy().to_string(),
+                sha256: crate::files::sha256_file(&staged.path).unwrap_or_default(),
+            });
+        }
+    }
+    let prompt_text = if attachments.is_empty() {
+        text.clone()
+    } else {
+        let mut listing = String::new();
+        for attachment in &attachments {
+            let name = attachment
+                .summary
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("file");
+            let mime = attachment
+                .summary
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            listing.push_str(&format!("- {name} ({mime}): {}\n", attachment.path));
+        }
+        format!("{text}\n\n[Anexos]\n{listing}")
+    };
+
+    let timeout_s = body
+        .get("timeout_s")
+        .or_else(|| body.get("timeout"))
+        .or_else(|| body.get("timeoutSec"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_TIMEOUT_S)
+        .min(MAX_TIMEOUT_S);
+
+    // Resolve the agent/thread when the DB is readable. An unreadable DB
+    // must not block chat (the local /v1/chat works without one), so only a
+    // positively-known agent id is enforced.
+    let mut resolved_agent = agent_id.to_string();
+    let mut thread_id: Option<String> = None;
+    match load_agents(ctx).await {
+        Ok(rows) => {
+            if !agent_id.is_empty() {
+                match rows.iter().find(|row| row.id == agent_id) {
+                    Some(row) => thread_id = row.thread_id.clone(),
+                    None => {
+                        return Err(RpcError::new("agent_not_found", "agent not found", 404));
+                    }
+                }
+            } else if let Some(first) = rows.first() {
+                resolved_agent = first.id.clone();
+                thread_id = first.thread_id.clone();
+            }
+        }
+        Err(_) => {
+            eprintln!("rpc: agents db unavailable; continuing chat without lookup");
+        }
+    }
+    if resolved_agent.is_empty() {
+        resolved_agent = "unknown-agent".to_string();
+    }
+    let thread_id = thread_id
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| resolved_agent.clone());
+
+    // Ids mirror the Bun projection rows: the turn uuid is both the user
+    // message id and the turn id; the assistant answer is `<turn>:assistant`.
+    let turn_id = new_uuid();
+    let user_message_id = turn_id.clone();
+    let assistant_message_id = format!("{turn_id}:assistant");
+    let delivery_id = new_uuid();
+    let reply_to: Option<String> = body
+        .get("replyToMessageId")
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+        .map(str::to_string);
+    let user_created_at = now_rfc3339_millis();
+
+    let cwd = ctx.workdir.to_string_lossy().to_string();
+    let _turn = ctx.turn.lock().await;
+
+    // The agent's own model wins over whatever the shared ACP session had
+    // (each agent keeps its model in projection_agents). Best-effort: a model
+    // switch failure must not block the turn.
+    if let Some(model) = agent_model(ctx, &resolved_agent).await {
+        let current = ctx
+            .acp
+            .models()
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if model != current {
+            match ctx.acp.set_model(&model, &cwd).await {
+                Ok(_) => eprintln!("rpc: agent model applied len={}", model.len()),
+                Err(_) => eprintln!("rpc: agent model switch failed"),
+            }
+        }
+    }
+
+    // Persist the user message BEFORE the prompt (single BEGIN IMMEDIATE
+    // transaction over the projection tables; see persist_turn_user). Any
+    // failure is logged generically and never blocks the turn.
+    let prep = prepare_persist(ctx, &thread_id).await;
+    if prep.thread_exists {
+        let _ = persist_turn_user(
+            ctx,
+            &thread_id,
+            &turn_id,
+            &user_message_id,
+            &delivery_id,
+            &text,
+            &user_created_at,
+            reply_to.as_deref(),
+            prep.sender_member.as_ref(),
+            &attachments,
+        )
+        .await;
+    }
+
+    // Live streaming: turn-started plus one delta per agent chunk, emitted
+    // while the turn runs. Without a sink (local/test contexts) the reply is
+    // emitted as a single delta after the turn, as before.
+    let base_seq = prep.base_seq;
+    // A quiet turn streams nothing live: no `turn-started`, no deltas.
+    // The reply is still collected from `prompt()` and persisted below.
+    let delta_task = if quiet {
+        None
+    } else if let Some(events) = ctx.events.clone() {
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        ctx.acp.set_chunk_sink(Some(chunk_tx));
+        let _ = emit_event(
+            &events,
+            json!({
+                "type": "turn-started",
+                "botId": resolved_agent,
+                "threadId": thread_id,
+                "turnId": turn_id,
+            }),
+        )
+        .await;
+        let agent = resolved_agent.clone();
+        let thread = thread_id.clone();
+        let turn = turn_id.clone();
+        let message = assistant_message_id.clone();
+        let created = user_created_at.clone();
+        Some(tokio::spawn(async move {
+            let mut count: u64 = 0;
+            while let Some(chunk) = chunk_rx.recv().await {
+                if chunk.is_empty() {
+                    continue;
+                }
+                count += 1;
+                let payload = json!({
+                    "type": "conversation-delta",
+                    "botId": agent,
+                    "threadId": thread,
+                    "turnId": turn,
+                    "messageId": message,
+                    "delta": chunk,
+                    "createdAt": created,
+                    "revision": base_seq.saturating_add(2).saturating_add(count),
+                });
+                if !emit_event(&events, payload).await {
+                    break;
+                }
+            }
+            count
+        }))
+    } else {
+        None
+    };
+
+    // Attribute this turn's permission requests: while the turn runs, a
+    // `session/request_permission` may pend for the user instead of
+    // auto-answering (see `acp::PendingRequest`).
+    ctx.acp.set_turn_context(crate::acp::TurnContext {
+        agent_id: resolved_agent.clone(),
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        cwd: cwd.clone(),
+    });
+
+    let (reply, stop_reason) = match ctx.acp.prompt(&prompt_text, &cwd, timeout_s).await {
+        Ok(pair) => pair,
+        Err(_) => {
+            // Deliberately generic: agent errors can embed paths/prompts.
+            eprintln!("rpc: op=chat.send result=error");
+            ctx.acp.set_chunk_sink(None);
+            // The turn is over: release held permission requests so none
+            // stays blocked on an answer that will never come.
+            ctx.acp.cancel_all_pending().await;
+            ctx.acp.clear_turn_context();
+            if let Some(task) = delta_task {
+                let _ = task.await;
+            }
+            if let Some(events) = ctx.events.as_ref() {
+                if quiet {
+                    // No retry card for a quiet run: only the quiet
+                    // completion, so the app knows the turn ended.
+                    let _ = emit_event(
+                        events,
+                        routine_quiet::quiet_turn_completed(
+                            &resolved_agent,
+                            &thread_id,
+                            &turn_id,
+                            "failed",
+                        ),
+                    )
+                    .await;
+                } else {
+                    // The app turns this into the "try again" card on the message,
+                    // with `retry-turn` behind it.
+                    let _ = emit_event(
+                        events,
+                        json!({
+                            "type": "error",
+                            "botId": resolved_agent,
+                            "code": "turn_failed",
+                            "message": "O agente não conseguiu concluir este turno.",
+                            "retry": {
+                                "turnId": turn_id,
+                                "attempts": 1,
+                                "models": [],
+                            },
+                        }),
+                    )
+                    .await;
+                    let _ = emit_event(
+                        events,
+                        json!({
+                            "type": "turn-completed",
+                            "botId": resolved_agent,
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "status": "failed",
+                        }),
+                    )
+                    .await;
+                }
+            }
+            return Err(RpcError::host_error("agent prompt failed"));
+        }
+    };
+
+    ctx.acp.set_chunk_sink(None);
+    // The turn is over: release held permission requests so none stays
+    // blocked on an answer that will never come.
+    ctx.acp.cancel_all_pending().await;
+    ctx.acp.clear_turn_context();
+    let streamed = match delta_task {
+        Some(task) => task.await.unwrap_or(0),
+        None => 0,
+    };
+    let streamed_revision = if streamed > 0 {
+        base_seq.saturating_add(2).saturating_add(streamed)
+    } else {
+        0
+    };
+
+    // Persist the assistant answer AFTER the turn, in its own transaction,
+    // bumping the thread revision (`projection_threads.last_event_sequence`)
+    // so snapshot/page revisions and the delta revision stay coherent. The
+    // row's sequence must land above every streamed delta revision.
+    let assistant_created_at = now_rfc3339_millis();
+    let persisted_seq: Option<u64> = if prep.thread_exists && !reply.is_empty() {
+        persist_turn_assistant(
+            ctx,
+            &thread_id,
+            &turn_id,
+            &assistant_message_id,
+            &user_message_id,
+            &reply,
+            &assistant_created_at,
+            &user_created_at,
+            streamed_revision,
+        )
+        .await
+    } else {
+        None
+    };
+
+    // Events frames (wire `botId` keys). The delta `revision` is the
+    // persisted thread sequence when available, else the pre-turn thread
+    // sequence + 2 (user+assistant slots), so it stays ahead of the
+    // snapshot revision the client loaded before sending.
+    let mut event_frames = Vec::new();
+    let push_event = |payload: Value, frames: &mut Vec<(String, String)>| {
+        // Size-check the payload BEFORE allocating a sequence: the client
+        // treats any sequence gap as a fatal stream error, so a dropped
+        // oversized frame must not burn a sequence number.
+        let payload_len = serde_json::to_string(&payload)
+            .map(|t| t.len())
+            .unwrap_or(usize::MAX);
+        if payload_len.saturating_add(256) > MAX_JSON_FRAME_BYTES {
+            eprintln!("rpc: op=event result=dropped_too_large");
+            return;
+        }
+        if let Some(frame) = event_frame(payload) {
+            frames.push(("events".to_string(), frame));
+        }
+    };
+    if !quiet && streamed == 0 && !reply.is_empty() {
+        let revision = persisted_seq.unwrap_or_else(|| prep.base_seq.saturating_add(2));
+        push_event(
+            json!({
+                "type": "conversation-delta",
+                "botId": resolved_agent,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "messageId": assistant_message_id,
+                "delta": reply,
+                "createdAt": assistant_created_at,
+                "revision": revision,
+            }),
+            &mut event_frames,
+        );
+    }
+    let completed_status = if stop_reason == "cancelled" {
+        "interrupted"
+    } else if reply.is_empty() && stop_reason != "end_turn" {
+        "failed"
+    } else {
+        "completed"
+    };
+    if quiet {
+        // The only event a quiet run emits: the app reads it as a
+        // `turn-completed` with `quiet: true`. No delta carries the
+        // answer text, and no invalidation nudges a re-fetch.
+        if let Some(events) = ctx.events.as_ref() {
+            let _ = emit_event(
+                events,
+                routine_quiet::quiet_turn_completed(
+                    &resolved_agent,
+                    &thread_id,
+                    &turn_id,
+                    completed_status,
+                ),
+            )
+            .await;
+        }
+    } else {
+        push_event(
+            json!({
+                "type": "turn-completed",
+                "botId": resolved_agent,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "status": completed_status,
+            }),
+            &mut event_frames,
+        );
+        if let Some(seq) = persisted_seq {
+            push_event(
+                json!({
+                    "type": "conversation-invalidated",
+                    "botId": resolved_agent,
+                    "revision": seq,
+                }),
+                &mut event_frames,
+            );
+        }
+    }
+
+    Ok(SentChat {
+        message_id: user_message_id,
+        delivery_id,
+        agent_id: resolved_agent,
+        event_frames,
+    })
+}
+
+pub fn db_path(user_data: &Path) -> PathBuf {
+    if user_data.is_file() {
+        return user_data.to_path_buf();
+    }
+    let direct = user_data.join("openbot.db");
+    if direct.is_file() {
+        return direct;
+    }
+    let nested = user_data.join(".config/OpenBot/openbot.db");
+    if nested.is_file() {
+        return nested;
+    }
+    direct
+}
+
+pub const SQLITE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub const SQLITE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub static DB_CONNECTIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, CachedDb>>,
+> = std::sync::OnceLock::new();
+
+pub struct CachedDb {
+    conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    dev: u64,
+    ino: u64,
+}
+
+pub fn db_connection(
+    db: &Path,
+    readonly: bool,
+) -> Result<Arc<std::sync::Mutex<rusqlite::Connection>>, ()> {
+    use std::os::unix::fs::MetadataExt;
+    if readonly && !db.is_file() {
+        return Err(());
+    }
+    let cache =
+        DB_CONNECTIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().map_err(|_| ())?;
+    if let Some(cached) = guard.get(db) {
+        if let Ok(meta) = std::fs::metadata(db) {
+            if cached.dev == meta.dev() && cached.ino == meta.ino() {
+                return Ok(Arc::clone(&cached.conn));
+            }
+        }
+    }
+    let conn = rusqlite::Connection::open(db).map_err(|_| ())?;
+    // The 5 s busy timeout the CLI used to get via `-cmd ".timeout 5000"`.
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .map_err(|_| ())?;
+    let (dev, ino) = std::fs::metadata(db)
+        .map(|meta| (meta.dev(), meta.ino()))
+        .unwrap_or((0, 0));
+    let conn = Arc::new(std::sync::Mutex::new(conn));
+    guard.insert(
+        db.to_path_buf(),
+        CachedDb {
+            conn: Arc::clone(&conn),
+            dev,
+            ino,
+        },
+    );
+    Ok(conn)
+}
+
+pub fn rusqlite_value_to_json(value: rusqlite::types::Value) -> Value {
+    match value {
+        rusqlite::types::Value::Null => Value::Null,
+        rusqlite::types::Value::Integer(i) => Value::from(i),
+        rusqlite::types::Value::Real(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        rusqlite::types::Value::Text(s) => Value::String(s),
+        rusqlite::types::Value::Blob(bytes) => {
+            Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+}
+
+pub fn sqlite_output(stdout: Vec<u8>, success: bool) -> std::process::Output {
+    use std::os::unix::process::ExitStatusExt;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),
+        stdout,
+        stderr: Vec::new(),
+    }
+}
+
+pub fn run_sqlite_cli_sync(
+    db: &Path,
+    args: &[String],
+    stdin_data: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, ()> {
+    let as_json = args.iter().any(|arg| arg == "-json");
+    let readonly = args.iter().any(|arg| arg == "-readonly");
+    let Some(sql) = stdin_data else {
+        return Err(());
+    };
+    let conn = db_connection(db, readonly)?;
+    // Bound the wait on the connection lock: a turn write can hold it for
+    // the length of one transaction, and the callers abandon the blocking
+    // task at the same `timeout`.
+    let start = std::time::Instant::now();
+    let guard = loop {
+        match conn.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if start.elapsed() >= timeout {
+                    eprintln!("rpc: sqlite lock timeout");
+                    return Err(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    };
+    if as_json {
+        let mut stmt = guard.prepare(sql).map_err(|_| ())?;
+        let columns: Vec<String> = stmt
+            .column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let mut rows = stmt.query([]).map_err(|_| ())?;
+        let mut out: Vec<Value> = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| ())? {
+            let mut obj = serde_json::Map::new();
+            for (i, name) in columns.iter().enumerate() {
+                let cell: rusqlite::types::Value = row.get(i).map_err(|_| ())?;
+                obj.insert(name.clone(), rusqlite_value_to_json(cell));
+            }
+            out.push(Value::Object(obj));
+        }
+        // The CLI prints nothing at all for an empty result set.
+        let stdout = if out.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&out).map_err(|_| ())?
+        };
+        Ok(sqlite_output(stdout, true))
+    } else {
+        if guard.execute_batch(sql).is_err() {
+            // A failed script must not leave the persistent connection
+            // inside an open transaction (the CLI process exited and
+            // rolled back); reset it before the next caller.
+            let _ = guard.execute_batch("ROLLBACK;");
+            return Ok(sqlite_output(Vec::new(), false));
+        }
+        Ok(sqlite_output(Vec::new(), true))
+    }
+}
+
+pub async fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcError> {
+    let db = db_path(&ctx.user_data);
+    let owned_query = query.to_string();
+    let joined = tokio::time::timeout(
+        SQLITE_READ_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let args = vec!["-readonly".to_string(), "-json".to_string()];
+            run_sqlite_cli_sync(&db, &args, Some(&owned_query), SQLITE_READ_TIMEOUT)
+        }),
+    )
+    .await;
+    let output = match joined {
+        Ok(Ok(Ok(output))) => output,
+        Ok(Ok(Err(()))) => {
+            eprintln!("rpc: sqlite3 query failed");
+            return Err(RpcError::host_error("database unavailable"));
+        }
+        Ok(Err(_)) => {
+            eprintln!("rpc: sqlite3 task failed");
+            return Err(RpcError::host_error("database unavailable"));
+        }
+        Err(_) => {
+            eprintln!("rpc: sqlite3 timeout");
+            return Err(RpcError::host_error("database unavailable"));
+        }
+    };
+    if !output.status.success() {
+        eprintln!("rpc: sqlite3 query failed");
+        return Err(RpcError::host_error("database unavailable"));
+    }
+    // `sqlite3 -json` prints nothing at all for an empty result set.
+    if output.stdout.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(Vec::new());
+    }
+    let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+        eprintln!("rpc: sqlite3 output is not JSON");
+        RpcError::host_error("database unavailable")
+    })?;
+    match parsed.as_array() {
+        Some(rows) => Ok(rows.clone()),
+        None => {
+            eprintln!("rpc: sqlite3 output shape unexpected");
+            Err(RpcError::host_error("database unavailable"))
+        }
+    }
+}
+
+pub fn sql_lit(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+pub async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<String, ()> {
+    let db = db_path(&ctx.user_data);
+    let owned = script.to_string();
+    let joined = tokio::time::timeout(
+        SQLITE_WRITE_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            run_sqlite_cli_sync(
+                &db,
+                &["-bail".to_string()],
+                Some(&owned),
+                SQLITE_WRITE_TIMEOUT,
+            )
+        }),
+    )
+    .await;
+    match joined {
+        Ok(Ok(Ok(output))) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        _ => Err(()),
+    }
+}
+
+pub async fn agent_exists(ctx: &Ctx, agent_id: &str) -> bool {
+    sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT COUNT(*) AS found FROM projection_agents WHERE agent_id = {agent};",
+            agent = sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default()
+    .first()
+    .and_then(|row| row.get("found"))
+    .and_then(Value::as_i64)
+    .unwrap_or(0)
+        > 0
+}
+
+pub fn routine_wire(row: &Value) -> Option<Value> {
+    let id = row.get("routine_id").and_then(Value::as_str)?;
+    let agent_id = row.get("agent_id").and_then(Value::as_str)?;
+    let name = row.get("name").and_then(Value::as_str)?;
+    let instruction = row.get("instruction").and_then(Value::as_str)?;
+    let timezone = row.get("timezone").and_then(Value::as_str)?;
+    let schedule: Value = row
+        .get("schedule_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| json!({"kind": "daily", "time": "09:00"}));
+    // The recurring-list wire contract has no `once` schedule (one-shots are
+    // served by the routines-once routes) and requires a trigger row: either
+    // defect invalidates the whole list response on the client.
+    let trigger_id = row.get("trigger_id").and_then(Value::as_str)?;
+    if trigger_id.is_empty() || schedule.get("kind").and_then(Value::as_str) == Some("once") {
+        return None;
+    }
+    let mut routine = json!({
+        "id": id,
+        "agentId": agent_id,
+        "botId": agent_id,
+        "name": name,
+        "instruction": instruction,
+        "active": row.get("active").and_then(Value::as_i64).unwrap_or(0) != 0,
+        "timezone": timezone,
+        "trigger": {
+            "id": trigger_id,
+            "routineId": id,
+            "schedule": schedule,
+            "nextRunAt": row.get("next_run_at").cloned().unwrap_or(Value::Null),
+            "createdAt": row.get("trigger_created_at").cloned().unwrap_or(Value::Null),
+            "updatedAt": row.get("trigger_updated_at").cloned().unwrap_or(Value::Null),
+        },
+        "createdAt": row.get("created_at").cloned().unwrap_or(Value::Null),
+        "updatedAt": row.get("updated_at").cloned().unwrap_or(Value::Null),
+    });
+    let map = routine.as_object_mut()?;
+    for (key, column) in [
+        ("limitPolicy", "limit_policy"),
+        ("missedPolicy", "missed_policy"),
+        ("runIn", "run_in"),
+    ] {
+        if let Some(value) = row
+            .get(column)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            map.insert(key.to_string(), json!(value));
+        }
+    }
+    Some(routine)
+}
+
+pub async fn load_routine_row(
+    ctx: &Ctx,
+    agent_id: &str,
+    routine_id: &str,
+) -> Result<Value, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT r.routine_id, r.agent_id, r.name, r.instruction, r.active, r.timezone, \
+                    r.created_at, r.updated_at, r.limit_policy, r.missed_policy, r.run_in, \
+                    t.trigger_id, t.schedule_json, t.next_run_at, \
+                    t.created_at AS trigger_created_at, t.updated_at AS trigger_updated_at \
+             FROM projection_agent_routines r \
+             LEFT JOIN projection_routine_triggers t ON t.routine_id = r.routine_id \
+             WHERE r.routine_id = {routine} AND r.agent_id = {agent} LIMIT 1;",
+            routine = sql_lit(routine_id),
+            agent = sql_lit(agent_id),
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    rows.first()
+        .and_then(routine_wire)
+        .ok_or_else(|| RpcError::new("not_found", "routine not found", 404))
+}
+
+pub async fn save_routine(
+    ctx: &Ctx,
+    agent_id: &str,
+    routine_id: Option<&str>,
+    body: &Value,
+) -> Result<Value, RpcError> {
+    let existing = match routine_id {
+        Some(id) => Some(load_routine_row(ctx, agent_id, id).await?),
+        None => None,
+    };
+    let pick = |key: &str| -> Option<String> {
+        bounded_text(body, key, 4_000).or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|routine| routine.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+    };
+    let name = pick("name").ok_or_else(|| invalid_request("name is required"))?;
+    if name.chars().count() > 120 {
+        return Err(invalid_request("name is too long"));
+    }
+    let instruction =
+        pick("instruction").ok_or_else(|| invalid_request("instruction is required"))?;
+    let timezone = pick("timezone").ok_or_else(|| invalid_request("timezone is required"))?;
+    let schedule = body
+        .get("schedule")
+        .cloned()
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|routine| routine.get("trigger"))
+                .and_then(|trigger| trigger.get("schedule"))
+                .cloned()
+        })
+        .ok_or_else(|| invalid_request("schedule is required"))?;
+    let active = body
+        .get("active")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|routine| routine.get("active"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true);
+    let limit_policy = pick("limitPolicy").unwrap_or_else(|| "wait".to_string());
+    let missed_policy = pick("missedPolicy").unwrap_or_else(|| "skip".to_string());
+    let run_in = pick("runIn").unwrap_or_else(|| "chat".to_string());
+    if !["wait", "skip"].contains(&limit_policy.as_str()) {
+        return Err(invalid_request("limitPolicy is invalid"));
+    }
+    if !["skip", "run-once"].contains(&missed_policy.as_str()) {
+        return Err(invalid_request("missedPolicy is invalid"));
+    }
+    if !["chat", "thread"].contains(&run_in.as_str()) {
+        return Err(invalid_request("runIn is invalid"));
+    }
+    let now = Utc::now();
+    let next = crate::routines::next_occurrence(&schedule, &timezone, now)
+        .map_err(|reason| invalid_request(&reason))?;
+    let now_text = now_rfc3339();
+    let next_text = rfc3339_millis(next);
+
+    let routine_id = routine_id.map(str::to_string).unwrap_or_else(new_uuid);
+    let trigger_id = existing
+        .as_ref()
+        .and_then(|routine| routine.get("trigger"))
+        .and_then(|trigger| trigger.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(new_uuid);
+    let created_at = existing
+        .as_ref()
+        .and_then(|routine| routine.get("createdAt"))
+        .and_then(Value::as_str)
+        .unwrap_or(&now_text)
+        .to_string();
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_agent_routines \
+           (routine_id, agent_id, name, instruction, active, timezone, created_at, updated_at, \
+            last_event_sequence, limit_policy, missed_policy, run_in) \
+         VALUES ({routine}, {agent}, {name}, {instruction}, {active}, {timezone}, {created}, {now}, \
+           COALESCE((SELECT MAX(last_event_sequence) FROM projection_agent_routines), 0) + 1, \
+           {limit_policy}, {missed_policy}, {run_in}) \
+         ON CONFLICT(routine_id) DO UPDATE SET name = excluded.name, \
+           instruction = excluded.instruction, active = excluded.active, \
+           timezone = excluded.timezone, updated_at = excluded.updated_at, \
+           limit_policy = excluded.limit_policy, missed_policy = excluded.missed_policy, \
+           run_in = excluded.run_in;\n\
+         INSERT INTO projection_routine_triggers \
+           (trigger_id, routine_id, schedule_json, next_run_at, created_at, updated_at, last_event_sequence) \
+         VALUES ({trigger}, {routine}, {schedule}, {next}, {created}, {now}, \
+           COALESCE((SELECT MAX(last_event_sequence) FROM projection_routine_triggers), 0) + 1) \
+         ON CONFLICT(routine_id) DO UPDATE SET schedule_json = excluded.schedule_json, \
+           next_run_at = excluded.next_run_at, updated_at = excluded.updated_at;\n\
+         COMMIT;\n",
+        routine = sql_lit(&routine_id),
+        agent = sql_lit(agent_id),
+        name = sql_lit(&name),
+        instruction = sql_lit(&instruction),
+        active = i32::from(active),
+        timezone = sql_lit(&timezone),
+        created = sql_lit(&created_at),
+        now = sql_lit(&now_text),
+        limit_policy = sql_lit(&limit_policy),
+        missed_policy = sql_lit(&missed_policy),
+        run_in = sql_lit(&run_in),
+        trigger = sql_lit(&trigger_id),
+        schedule = sql_lit(&schedule.to_string()),
+        next = sql_lit(&next_text),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: routine save failed");
+        return Err(RpcError::host_error("cannot save the routine"));
+    }
+    load_routine_row(ctx, agent_id, &routine_id).await
+}
+
+pub async fn delete_routine(ctx: &Ctx, agent_id: &str, routine_id: &str) -> Result<(), RpcError> {
+    // SQLite foreign keys are off by default, so the trigger goes first.
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         DELETE FROM projection_routine_triggers WHERE routine_id = {routine};\n\
+         DELETE FROM projection_agent_routines WHERE routine_id = {routine} AND agent_id = {agent};\n\
+         COMMIT;\n",
+        routine = sql_lit(routine_id),
+        agent = sql_lit(agent_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: routine delete failed");
+        return Err(RpcError::host_error("cannot delete the routine"));
+    }
+    Ok(())
+}
+
+pub async fn finish_routine_run(ctx: &Ctx, run_id: &str, status: &str, error: Option<&str>) {
+    let script = format!(
+        "UPDATE projection_routine_runs SET status = {status}, error = {error}, \
+         updated_at = {now} WHERE run_id = {run};",
+        status = sql_lit(status),
+        error = match error {
+            Some(error) => sql_lit(&error.chars().take(500).collect::<String>()),
+            None => "NULL".to_string(),
+        },
+        now = sql_lit(&now_rfc3339()),
+        run = sql_lit(run_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: routine run update failed");
+    }
+}
+
+pub async fn list_routine_runs(
+    ctx: &Ctx,
+    agent_id: &str,
+    routine_id: &str,
+    limit: usize,
+) -> Vec<Value> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT run_id, routine_id, agent_id, trigger_id, run_kind, scheduled_for, \
+                    routine_name, instruction, delivery_id, status, error, created_at, \
+                    updated_at, missed_count, missed_until, run_source \
+             FROM projection_routine_runs \
+             WHERE routine_id = {routine} AND agent_id = {agent} \
+             ORDER BY created_at DESC, run_id DESC LIMIT {limit};",
+            routine = sql_lit(routine_id),
+            agent = sql_lit(agent_id),
+            limit = limit.clamp(1, 200),
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    rows.iter().filter_map(routine_run_wire).collect()
+}
+
+pub async fn notify_agent(ctx: &Ctx, kind: &str, agent_id: &str) {
+    if let Some(events) = ctx.events.as_ref() {
+        let _ = emit_event(events, json!({"type": kind, "agentId": agent_id})).await;
+    }
+}
+
+pub fn rfc3339_millis(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub async fn load_memories(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT memory_id, text, origin, source_turn_id, created_at, updated_at, site \
+             FROM projection_agent_memories WHERE agent_id = {} \
+             ORDER BY updated_at DESC, memory_id DESC LIMIT 1024;",
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    rows.iter()
+        .filter_map(|row| {
+            let id = row.get("memory_id").and_then(Value::as_str)?;
+            let text = row.get("text").and_then(Value::as_str)?;
+            let origin = match row.get("origin").and_then(Value::as_str) {
+                Some("automatic") => "automatic",
+                _ => "manual",
+            };
+            let site = row.get("site").and_then(Value::as_str);
+            let mut memory = json!({
+                "id": id,
+                "agentId": agent_id,
+                "text": text,
+                "origin": origin,
+                "sourceTurnId": row.get("source_turn_id").cloned().filter(|v| !v.is_null()),
+                "createdAt": row.get("created_at").cloned().unwrap_or(Value::Null),
+                "updatedAt": row.get("updated_at").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(site) = site.filter(|site| !site.is_empty()) {
+                if let Some(map) = memory.as_object_mut() {
+                    map.insert("site".to_string(), json!(site));
+                }
+            }
+            Some(memory)
+        })
+        .collect()
+}
+
+pub async fn rotate_thread(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT agent_json FROM projection_agents WHERE agent_id = {} LIMIT 1;",
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    let Some(row) = rows.first() else {
+        return Err(RpcError::new("agent_not_found", "agent not found", 404));
+    };
+    let mut agent: Value = row
+        .get("agent_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| json!({"id": agent_id}));
+    let name = agent
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Chat")
+        .to_string();
+    let thread_id = format!("openbot-thread-{}", new_uuid());
+    let now = now_rfc3339_millis();
+    if let Some(map) = agent.as_object_mut() {
+        map.insert("threadId".to_string(), json!(thread_id));
+        map.insert("updatedAt".to_string(), json!(now));
+    }
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_threads \n\
+           (thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence) \n\
+         VALUES ({thread}, {agent}, {title}, NULL, {now}, {now}, 0);\n\
+         UPDATE projection_agents SET thread_id = {thread}, updated_at = {now}, agent_json = {json} \n\
+         WHERE agent_id = {agent};\n\
+         COMMIT;\n",
+        thread = sql_lit(&thread_id),
+        agent = sql_lit(agent_id),
+        title = sql_lit(&name),
+        now = sql_lit(&now),
+        json = sql_lit(&agent.to_string()),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: context clear failed");
+        return Err(RpcError::host_error("cannot start a new chat"));
+    }
+    Ok(())
+}
+
+pub async fn update_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Value, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT agent_json, model FROM projection_agents WHERE agent_id = {} LIMIT 1;",
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    let Some(row) = rows.first() else {
+        return Err(RpcError::new("agent_not_found", "agent not found", 404));
+    };
+    let mut agent: Value = row
+        .get("agent_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| json!({"id": agent_id}));
+    let current_model = row
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut model = current_model.clone();
+    let now = now_rfc3339_millis();
+    if let Some(map) = agent.as_object_mut() {
+        if let Some(name) = body
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.chars().count() <= 80)
+        {
+            map.insert("name".to_string(), json!(name));
+        }
+        if let Some(description) = body.get("description").and_then(Value::as_str) {
+            let description: String = description.chars().take(2_000).collect();
+            map.insert("description".to_string(), json!(description));
+        }
+        if let Some(notifications) = body.get("notifications").and_then(Value::as_bool) {
+            map.insert("notifications".to_string(), json!(notifications));
+        }
+        if let Some(provider) = body
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|provider| !provider.is_empty() && provider.len() <= 128)
+        {
+            map.insert("provider".to_string(), json!(provider));
+        }
+        if let Some(effort) = body
+            .get("reasoningEffort")
+            .and_then(Value::as_str)
+            .filter(|effort| !effort.is_empty() && effort.len() <= 32)
+        {
+            map.insert("reasoningEffort".to_string(), json!(effort));
+        }
+        if let Some(new_model) = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && value.len() <= 160)
+        {
+            model = new_model.to_string();
+            map.insert("model".to_string(), json!(new_model));
+        }
+        map.insert("updatedAt".to_string(), json!(now));
+    }
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         UPDATE projection_agents SET model = {model}, updated_at = {now}, agent_json = {json} \n\
+         WHERE agent_id = {agent};\n\
+         COMMIT;\n",
+        model = sql_lit(&model),
+        now = sql_lit(&now),
+        json = sql_lit(&agent.to_string()),
+        agent = sql_lit(agent_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: update agent failed");
+        return Err(RpcError::host_error("cannot update the agent"));
+    }
+    Ok(agent)
+}
+
+pub async fn agent_model(ctx: &Ctx, agent_id: &str) -> Option<String> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT model FROM projection_agents WHERE agent_id = {} LIMIT 1;",
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .ok()?;
+    rows.first()
+        .and_then(|row| row.get("model"))
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+}
+
+pub async fn load_agents(ctx: &Ctx) -> Result<Vec<AgentRow>, RpcError> {
+    let query = "SELECT agent_id, thread_id, model, updated_at, agent_json \
+                 FROM projection_agents ORDER BY sort_order ASC, agent_id ASC LIMIT 500;";
+    let rows_owned = sqlite_json_rows(ctx, query).await?;
+    let rows = &rows_owned;
+
+    let mut agents = Vec::new();
+    for row in rows {
+        let Some(agent_json) = row
+            .get("agent_json")
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
+            continue;
+        };
+        let column = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+        let inner_str = |key: &str| agent_json.get(key).and_then(Value::as_str).unwrap_or("");
+        let id = {
+            let value = column("agent_id");
+            if value.is_empty() {
+                inner_str("id").to_string()
+            } else {
+                value.to_string()
+            }
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let thread_id = {
+            let value = column("thread_id");
+            if value.is_empty() {
+                match agent_json.get("threadId") {
+                    Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+                    _ => None,
+                }
+            } else {
+                Some(value.to_string())
+            }
+        };
+        let model = {
+            let value = column("model");
+            if value.is_empty() {
+                inner_str("model").to_string()
+            } else {
+                value.to_string()
+            }
+        };
+        let updated_at: Value = match agent_json.get("updatedAt") {
+            Some(value) if !value.is_null() => value.clone(),
+            _ => {
+                let value = column("updated_at");
+                if value.is_empty() {
+                    Value::Null
+                } else {
+                    json!(value)
+                }
+            }
+        };
+        let notifications = agent_json
+            .get("notifications")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let provider = {
+            let value = inner_str("provider");
+            if value.is_empty() {
+                "opencode".to_string()
+            } else {
+                truncate_chars(value, 64)
+            }
+        };
+        let bot = json!({
+            "id": id,
+            "provider": provider,
+            "name": truncate_chars(non_empty(inner_str("name"), &id), 80),
+            "title": truncate_chars(inner_str("title"), 120),
+            "description": truncate_chars(inner_str("description"), 2_000),
+            "notifications": notifications,
+            "model": truncate_chars(&model, 160),
+            "reasoningEffort": non_empty(inner_str("reasoningEffort"), "medium"),
+            "threadId": thread_id,
+            "workspacePath": truncate_chars(inner_str("workspacePath"), 512),
+            "preview": truncate_chars(inner_str("preview"), 4_096),
+            "updatedAt": updated_at,
+            "avatarSeed": non_empty(inner_str("avatarSeed"), &id),
+            "avatarHue": agent_json.get("avatarHue").cloned().unwrap_or(Value::Null),
+            "avatarUrl": agent_json.get("avatarUrl").cloned().unwrap_or(Value::Null),
+        });
+        agents.push(AgentRow {
+            id,
+            thread_id: bot
+                .get("threadId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            bot,
+        });
+    }
+    Ok(agents)
+}
+
+pub const PAGE_ORDER_KEY: &str = "COALESCE(group_start, created_at), COALESCE(group_first, ordinal), COALESCE(group_id, ''), COALESCE(turn_rank, 0), created_at, ordinal, message_id";
+
+pub const PAGE_ORDER_KEY_DESC: &str = "COALESCE(group_start, created_at) DESC, COALESCE(group_first, ordinal) DESC, COALESCE(group_id, '') DESC, COALESCE(turn_rank, 0) DESC, created_at DESC, ordinal DESC, message_id DESC";
+
+pub const PAGE_VISIBLE_FILTER: &str = "author IN ('user', 'assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> ''";
+
+pub const READ_VISIBLE_FILTER: &str = "author IN ('assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> '' AND COALESCE(item_type, '') != 'commentary'";
+
+pub const PAGE_COLUMNS: &str =
+    "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json";
+
+pub async fn update_agent_runtime(
+    ctx: &Ctx,
+    agent_id: &str,
+    provider: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<(), RpcError> {
+    let effort_sql = match effort {
+        Some(effort) => format!(", '$.reasoningEffort', {}", sql_lit(effort)),
+        None => String::new(),
+    };
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         UPDATE projection_agents SET \n\
+           model = {model},\n\
+           agent_json = json_set(agent_json, '$.model', {model}, '$.provider', {provider}{effort}),\n\
+           updated_at = {now}\n\
+         WHERE agent_id = {agent};\n\
+         COMMIT;\n",
+        model = sql_lit(model),
+        provider = sql_lit(provider),
+        effort = effort_sql,
+        now = sql_lit(&now_rfc3339()),
+        agent = sql_lit(agent_id),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: agent runtime update failed");
+        return Err(RpcError::host_error("cannot update the agent model"));
+    }
+    Ok(())
+}
+
+pub async fn mark_conversation_read(
+    ctx: &Ctx,
+    agent_id: &str,
+    through: Option<&str>,
+    read: bool,
+) -> Result<Value, RpcError> {
+    let Some(thread_id) = resolve_thread(ctx, agent_id).await? else {
+        return Ok(empty_read_state(Value::Null));
+    };
+    let tid = sql_lit(&thread_id);
+    if !read {
+        let _ = sqlite_exec(
+            ctx,
+            &format!("DELETE FROM projection_thread_reads WHERE thread_id = {tid};"),
+        )
+        .await;
+        return Ok(threads::conversation_read_state(ctx, &thread_id).await);
+    }
+    let through_id = match through {
+        Some(id) => id.to_string(),
+        None => {
+            let rows = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT message_id FROM projection_thread_messages                      WHERE thread_id = {tid} ORDER BY ordinal DESC LIMIT 1;"
+                ),
+            )
+            .await
+            .unwrap_or_default();
+            rows.first()
+                .and_then(|row| row.get("message_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let member = {
+        let rows = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT COALESCE(                   (SELECT member_id FROM projection_thread_reads WHERE thread_id = {tid} LIMIT 1),                   (SELECT json_extract(message_json, '$.senderMember.id') FROM projection_thread_messages                      WHERE thread_id = {tid} AND json_extract(message_json, '$.senderMember.id') IS NOT NULL                      ORDER BY ordinal DESC LIMIT 1),                   'local') AS member;"
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        rows.first()
+            .and_then(|row| row.get("member"))
+            .and_then(Value::as_str)
+            .unwrap_or("local")
+            .to_string()
+    };
+    if through_id.is_empty() {
+        return Ok(threads::conversation_read_state(ctx, &thread_id).await);
+    }
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_thread_reads (thread_id, member_id, through_message_id, updated_at) \n\
+         SELECT {tid}, {member}, {through}, {now} \n\
+         WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid}) \n\
+         ON CONFLICT(thread_id, member_id) DO UPDATE SET \n\
+           through_message_id = excluded.through_message_id, updated_at = excluded.updated_at;\n\
+         COMMIT;\n",
+        tid = tid,
+        member = sql_lit(&member),
+        through = sql_lit(&through_id),
+        now = sql_lit(&now_rfc3339()),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: conversation read write failed");
+    }
+    Ok(threads::conversation_read_state(ctx, &thread_id).await)
+}
+
+pub struct ThreadMeta {
+    revision: u64,
+    active_turn_id: Option<String>,
+}
+
+pub async fn load_thread_meta(ctx: &Ctx, agent_id: &str, thread_id: &str) -> ThreadMeta {
+    let query = format!(
+        "SELECT last_event_sequence, active_turn_id FROM projection_threads \
+         WHERE thread_id = {} AND agent_id = {} LIMIT 1;",
+        sql_lit(thread_id),
+        sql_lit(agent_id)
+    );
+    match sqlite_json_rows(ctx, &query).await {
+        Ok(rows) => {
+            let Some(row) = rows.first() else {
+                return ThreadMeta {
+                    revision: 0,
+                    active_turn_id: None,
+                };
+            };
+            ThreadMeta {
+                revision: row
+                    .get("last_event_sequence")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                active_turn_id: row
+                    .get("active_turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty() && is_identifier(value))
+                    .map(str::to_string),
+            }
+        }
+        Err(_) => ThreadMeta {
+            revision: 0,
+            active_turn_id: None,
+        },
+    }
+}
+
+pub fn project_message_row(row: &Value) -> Option<(Value, Option<String>)> {
+    let message_id = row.get("message_id").and_then(Value::as_str).unwrap_or("");
+    if message_id.is_empty() || message_id.contains(":thought") {
+        return None;
+    }
+    let author = match row.get("author").and_then(Value::as_str) {
+        Some("user") => "user",
+        Some("assistant") => "assistant",
+        Some("agent") => "agent",
+        _ => return None,
+    };
+    let parsed: Value = row
+        .get("message_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    let text = truncate_chars(
+        parsed.get("text").and_then(Value::as_str).unwrap_or(""),
+        50_000,
+    );
+    if text.is_empty() {
+        return None;
+    }
+    let status = match row.get("status").and_then(Value::as_str) {
+        Some("failed") => "failed",
+        Some("interrupted") => "interrupted",
+        Some("streaming") => "streaming",
+        _ => "completed",
+    };
+    let created_raw = row.get("created_at").and_then(Value::as_str).unwrap_or("");
+    let created_at = if created_raw.is_empty() {
+        "1970-01-01T00:00:00Z".to_string()
+    } else {
+        truncate_chars(created_raw, 160)
+    };
+    let mut message = json!({
+        "id": message_id,
+        "text": text,
+        "createdAt": created_at,
+        "author": author,
+        "status": status,
+    });
+    if let Some(turn_id) = row
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+    {
+        message["turnId"] = json!(turn_id);
+    }
+    let reply_to = parsed
+        .get("replyToMessageId")
+        .and_then(Value::as_str)
+        .filter(|value| is_identifier(value))
+        .map(str::to_string);
+    Some((message, reply_to))
+}
+
+pub async fn load_conversation_for_thread(
+    ctx: &Ctx,
+    agent_id: &str,
+    thread_id: &str,
+) -> Result<Value, RpcError> {
+    let meta = load_thread_meta(ctx, agent_id, thread_id).await;
+    let query = format!(
+        "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+         WHERE thread_id = {} AND {PAGE_VISIBLE_FILTER} \
+         ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT 500;",
+        sql_lit(thread_id)
+    );
+    let rows = sqlite_json_rows(ctx, &query).await?;
+
+    let mut newest_first: Vec<Value> = Vec::new();
+    let mut chars: usize = 0;
+    for row in &rows {
+        if newest_first.len() >= 100 || chars > 1_200_000 {
+            break;
+        }
+        let Some((message, _)) = project_message_row(row) else {
+            continue;
+        };
+        chars += message
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|t| t.chars().count())
+            .unwrap_or(0);
+        newest_first.push(message);
+    }
+    newest_first.reverse();
+    let through_message_id: Value = newest_first
+        .last()
+        .and_then(|message| message.get("id"))
+        .and_then(Value::as_str)
+        .map(|id| json!(id))
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "botId": agent_id,
+        "threadId": thread_id,
+        "activeTurnId": meta.active_turn_id,
+        "revision": meta.revision,
+        "messages": newest_first,
+        "readState": empty_read_state(through_message_id),
+    }))
+}
+
+pub fn row_key_tuple(row: &Value) -> String {
+    let created = row.get("created_at").and_then(Value::as_str).unwrap_or("");
+    let group_start = row
+        .get("group_start")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(created);
+    let ordinal = row.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
+    let group_first = row
+        .get("group_first")
+        .and_then(Value::as_i64)
+        .unwrap_or(ordinal);
+    let group_id = row.get("group_id").and_then(Value::as_str).unwrap_or("");
+    let turn_rank = row.get("turn_rank").and_then(Value::as_i64).unwrap_or(0);
+    let message_id = row.get("message_id").and_then(Value::as_str).unwrap_or("");
+    format!(
+        "({}, {}, {}, {}, {}, {}, {})",
+        sql_lit(group_start),
+        group_first,
+        sql_lit(group_id),
+        turn_rank,
+        sql_lit(created),
+        ordinal,
+        sql_lit(message_id)
+    )
+}
+
+pub async fn fetch_message_row(
+    ctx: &Ctx,
+    thread_id: &str,
+    message_id: &str,
+) -> Result<Option<Value>, RpcError> {
+    let query = format!(
+        "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+         WHERE thread_id = {} AND message_id = {} LIMIT 1;",
+        sql_lit(thread_id),
+        sql_lit(message_id)
+    );
+    let rows = sqlite_json_rows(ctx, &query).await?;
+    Ok(rows.into_iter().next())
+}
+
+pub async fn load_conversation_page(
+    ctx: &Ctx,
+    agent_id: &str,
+    query: &[(String, String)],
+) -> Result<Value, RpcError> {
+    let (anchor, limit) = parse_page_params(query)?;
+    let Some(thread_id) = resolve_thread(ctx, agent_id).await? else {
+        let meta = ThreadMeta {
+            revision: 0,
+            active_turn_id: None,
+        };
+        return Ok(empty_conversation_page(agent_id, None, &meta));
+    };
+    let meta = load_thread_meta(ctx, agent_id, &thread_id).await;
+    let tid = sql_lit(&thread_id);
+
+    // Raw rows in chronological order for the requested window.
+    let chrono_rows: Vec<Value> = match anchor {
+        PageAnchor::Latest => {
+            let rows = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                     WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                     ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT {};",
+                    limit + 1
+                ),
+            )
+            .await?;
+            rows.into_iter().take(limit).rev().collect()
+        }
+        PageAnchor::Before(cursor) => {
+            let Some(cursor_row) = fetch_message_row(ctx, &thread_id, &cursor).await? else {
+                return Err(invalid_request("invalid conversation page cursor"));
+            };
+            let key = row_key_tuple(&cursor_row);
+            let rows = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                     WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                     AND ({PAGE_ORDER_KEY}) < ({key}) \
+                     ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT {};",
+                    limit + 1
+                ),
+            )
+            .await?;
+            rows.into_iter().take(limit).rev().collect()
+        }
+        PageAnchor::Around(message_id) => {
+            let Some(anchor_row) = fetch_message_row(ctx, &thread_id, &message_id).await? else {
+                return Ok(empty_conversation_page(agent_id, Some(&thread_id), &meta));
+            };
+            let key = row_key_tuple(&anchor_row);
+            let newer = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                     WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                     AND ({PAGE_ORDER_KEY}) >= ({key}) \
+                     ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT {};",
+                    limit + 1
+                ),
+            )
+            .await?;
+            let older = sqlite_json_rows(
+                ctx,
+                &format!(
+                    "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                     WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                     AND ({PAGE_ORDER_KEY}) < ({key}) \
+                     ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT {};",
+                    limit + 1
+                ),
+            )
+            .await?;
+            let older_take = older.len().min(limit / 2);
+            let room = limit.saturating_sub(older_take);
+            let mut out: Vec<Value> = older.into_iter().take(older_take).rev().collect();
+            out.extend(newer.into_iter().rev().take(room));
+            out
+        }
+    };
+
+    // Project (same keys as `conversation`), keeping the raw row of the
+    // oldest projected message for the hasOlder probe below.
+    let mut projected: Vec<(Value, Value, Option<String>)> = Vec::new();
+    for row in &chrono_rows {
+        if let Some((message, reply_to)) = project_message_row(row) {
+            projected.push((row.clone(), message, reply_to));
+        }
+    }
+    // Frame-size guard mirroring the conversation route: drop the oldest
+    // messages while the page text exceeds ~1.2 M chars.
+    let mut total_chars: usize = projected
+        .iter()
+        .map(|(_, m, _)| {
+            m.get("text")
+                .and_then(Value::as_str)
+                .map(|t| t.chars().count())
+                .unwrap_or(0)
+        })
+        .sum();
+    while projected.len() > 1 && total_chars > 1_200_000 {
+        let (_, dropped, _) = projected.remove(0);
+        total_chars = total_chars.saturating_sub(
+            dropped
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|t| t.chars().count())
+                .unwrap_or(0),
+        );
+    }
+
+    let messages: Vec<Value> = projected.iter().map(|(_, m, _)| m.clone()).collect();
+    let page_ids: Vec<String> = messages
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    // references: reply targets that are not themselves on the page.
+    let mut references = serde_json::Map::new();
+    let mut wanted: Vec<String> = Vec::new();
+    for (_, _, reply_to) in &projected {
+        if let Some(target) = reply_to {
+            if !page_ids.contains(target) && !wanted.contains(target) {
+                wanted.push(target.clone());
+            }
+        }
+    }
+    if !wanted.is_empty() {
+        let list = wanted
+            .iter()
+            .map(|id| sql_lit(id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Ok(rows) = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
+                 WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                 AND message_id IN ({list});"
+            ),
+        )
+        .await
+        {
+            for row in &rows {
+                if let Some((message, _)) = project_message_row(row) {
+                    if let Some(id) = message.get("id").and_then(Value::as_str) {
+                        references.insert(id.to_string(), message);
+                    }
+                }
+            }
+        }
+    }
+
+    // pageInfo: is there any visible message older than the page start?
+    let mut has_older = false;
+    let mut older_cursor: Value = Value::Null;
+    if let Some((oldest_raw, oldest_message, _)) = projected.first() {
+        let key = row_key_tuple(oldest_raw);
+        if let Ok(rows) = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT 1 AS one FROM projection_thread_messages \
+                 WHERE thread_id = {tid} AND {PAGE_VISIBLE_FILTER} \
+                 AND ({PAGE_ORDER_KEY}) < ({key}) LIMIT 1;"
+            ),
+        )
+        .await
+        {
+            has_older = !rows.is_empty();
+        }
+        if has_older {
+            older_cursor = oldest_message
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| json!(id))
+                .unwrap_or(Value::Null);
+        }
+    }
+
+    let through: Value = messages
+        .last()
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .map(|id| json!(id))
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "botId": agent_id,
+        "threadId": thread_id,
+        "activeTurnId": meta.active_turn_id,
+        "revision": meta.revision,
+        "messages": messages,
+        "references": Value::Object(references),
+        "pageInfo": {"hasOlder": has_older, "olderCursor": older_cursor},
+        "readState": empty_read_state(through),
+    }))
+}
+
+pub const UI_STATE_FILE: &str = "openbot-rust-ui-state.json";
+
+pub const NOTIFICATION_LEVELS: [&str; 3] = ["all", "needs-me", "nothing"];
+
+pub fn invalid_request(message: &str) -> RpcError {
+    RpcError::new("invalid_request", message, 400)
+}
+
+pub fn ui_state_path(ctx: &Ctx) -> PathBuf {
+    let dir = if ctx.user_data.is_file() {
+        ctx.user_data
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| ctx.user_data.clone())
+    } else {
+        ctx.user_data.clone()
+    };
+    dir.join(UI_STATE_FILE)
+}
+
+pub fn default_ui_state() -> Value {
+    json!({
+        "version": 1,
+        "hiddenAgents": [],
+        "agentColors": [],
+        "notificationLevels": {"server": null, "agents": []},
+        "sidebarPins": {"items": [], "folderItems": [], "updatedAt": null},
+        "sidebarLayout": {
+            "revision": 0,
+            "sections": [],
+            "order": ["people", "unassigned"],
+            "agentAssignments": {},
+            "agentOrder": [],
+        },
+    })
+}
+
+pub fn load_ui_state(ctx: &Ctx) -> Value {
+    let path = ui_state_path(ctx);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => return default_ui_state(),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) if value.is_object() => {
+            let mut state = default_ui_state();
+            if let (Some(dst), Some(src)) = (state.as_object_mut(), value.as_object()) {
+                for (key, val) in src {
+                    dst.insert(key.clone(), val.clone());
+                }
+            }
+            state
+        }
+        _ => {
+            eprintln!("rpc: ui state unreadable; using defaults");
+            default_ui_state()
+        }
+    }
+}
+
+pub fn save_ui_state(ctx: &Ctx, state: &Value) -> Result<(), RpcError> {
+    let path = ui_state_path(ctx);
+    let tmp = path.with_extension("json.tmp");
+    let text =
+        serde_json::to_string(state).map_err(|_| RpcError::host_error("ui state unavailable"))?;
+    let _ = std::fs::remove_file(&tmp);
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        eprintln!("rpc: ui state save failed");
+        return Err(RpcError::host_error("ui state unavailable"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|_| {
+        eprintln!("rpc: ui state save failed");
+        RpcError::host_error("ui state unavailable")
+    })
+}
+
+pub fn valid_state_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= 128
+        && value.chars().all(|c| !c.is_control() && !c.is_whitespace())
+}
+
+pub fn body_id(body: &Value, key: &str) -> Option<String> {
+    let value = body.get(key)?.as_str()?;
+    if valid_state_id(value) {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn valid_color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value[1..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+pub async fn load_channels(ctx: &Ctx) -> Result<Value, RpcError> {
+    let tables = threads::existing_tables(
+        ctx,
+        &[
+            "projection_channels",
+            "projection_channel_messages",
+            "projection_channel_tasks",
+            "projection_channel_reads",
+        ],
+    )
+    .await;
+    if !threads::has_table(&tables, "projection_channels") {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let has_messages = threads::has_table(&tables, "projection_channel_messages");
+    let has_reads = threads::has_table(&tables, "projection_channel_reads");
+    let has_tasks = threads::has_table(&tables, "projection_channel_tasks");
+    let rows = sqlite_json_rows(
+        ctx,
+        if has_messages {
+            "SELECT c.channel_id AS channel_id, c.channel_json AS channel_json, \
+             (SELECT m.message_json FROM projection_channel_messages AS m \
+              WHERE m.channel_id = c.channel_id \
+                AND (instr(m.message_json, '\"deleted\"') = 0 \
+                  OR json_extract(m.message_json, '$.deleted') IS NOT 1) \
+                AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'plan' \
+                AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'subagents' \
+                AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'commentary' \
+              ORDER BY m.sequence DESC, m.message_id DESC LIMIT 1) AS latest_json \
+             FROM projection_channels AS c ORDER BY c.channel_id ASC LIMIT 500;"
+        } else {
+            "SELECT channel_id, channel_json FROM projection_channels \
+             ORDER BY channel_id ASC LIMIT 500;"
+        },
+    )
+    .await?;
+    let unread = if has_messages && has_reads {
+        channel_unread_counts(ctx).await?
+    } else {
+        HashMap::new()
+    };
+    let running = if has_tasks {
+        channel_running_tasks(ctx).await?
+    } else {
+        HashMap::new()
+    };
+    let mut out = Vec::new();
+    for row in &rows {
+        let Some(parsed) = row
+            .get("channel_json")
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
+            continue;
+        };
+        let id = row
+            .get("channel_id")
+            .and_then(Value::as_str)
+            .filter(|s| valid_state_id(s))
+            .or_else(|| {
+                parsed
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| valid_state_id(s))
+            });
+        let Some(id) = id else {
+            continue;
+        };
+        let members: Vec<Value> = parsed
+            .get("members")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .take(500)
+                    .filter_map(|m| {
+                        m.get("agentId")
+                            .and_then(Value::as_str)
+                            .filter(|s| valid_state_id(s))
+                            .map(|a| json!({"agentId": a}))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let lead_agent_id: Value = match parsed.get("leadAgentId") {
+            Some(Value::String(s)) if valid_state_id(s) => json!(s),
+            _ => Value::Null,
+        };
+        let created_at = parsed
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 80))
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
+        out.push(json!({
+            "id": id,
+            "name": truncate_chars(parsed.get("name").and_then(Value::as_str).unwrap_or(""), 80),
+            "title": truncate_chars(parsed.get("title").and_then(Value::as_str).unwrap_or(""), 120),
+            "instructions": truncate_chars(
+                parsed.get("instructions").and_then(Value::as_str).unwrap_or(""),
+                2_000,
+            ),
+            "members": members,
+            "leadAgentId": lead_agent_id,
+            "archived": parsed.get("archived").and_then(Value::as_bool).unwrap_or(false),
+            "revision": parsed.get("revision").and_then(Value::as_u64).unwrap_or(0),
+            "createdAt": created_at,
+            "unreadCount": unread.get(id).copied().unwrap_or(0),
+            "activeTasks": running.get(id).copied().unwrap_or(0),
+            "lastMessage": channel_preview(
+                row.get("latest_json")
+                    .and_then(Value::as_str)
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .as_ref(),
+            ),
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+pub fn remote_capabilities() -> Value {
+    json!({
+        "ready": false,
+        "platform": "linux",
+        "unattended": false,
+        "runtime": "sunshine-moonlight",
+        "protocolVersion": 2,
+        "displays": [],
+        "selectedDisplayId": Value::Null,
+        "activeSessions": 0,
+        "maxSessions": 1,
+    })
+}
+
+pub fn acp_model_entries(ctx: &Ctx) -> Vec<(String, String)> {
+    let models = ctx.acp.models();
+    let list: Vec<Value> = match &models {
+        Value::Array(items) => items.clone(),
+        Value::Object(map) => map
+            .get("availableModels")
+            .and_then(Value::as_array)
+            .or_else(|| map.get("models").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for entry in &list {
+        let Some(raw_id) = entry
+            .get("modelId")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("id").and_then(Value::as_str))
+            .or_else(|| entry.get("model").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = truncate_chars(raw_id, 160);
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 160))
+            .unwrap_or_else(|| id.clone());
+        out.push((id, name));
+        if out.len() >= 1000 {
+            break;
+        }
+    }
+    out
+}
+
+pub async fn models_provider(ctx: &Ctx) -> String {
+    match load_agents(ctx).await {
+        Ok(rows) => rows
+            .first()
+            .and_then(|row| row.bot.get("provider"))
+            .and_then(Value::as_str)
+            .filter(|s| valid_state_id(s))
+            .map(|s| truncate_chars(s, 64))
+            .unwrap_or_else(|| "opencode".to_string()),
+        Err(_) => "opencode".to_string(),
+    }
+}
+
+pub async fn agent_models(ctx: &Ctx) -> Value {
+    let provider = models_provider(ctx).await;
+    Value::Array(
+        acp_model_entries(ctx)
+            .iter()
+            .map(|(id, name)| {
+                json!({
+                    "provider": provider,
+                    "id": id,
+                    "name": name,
+                    "description": "",
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": ["medium"],
+                })
+            })
+            .collect(),
+    )
+}
+
+pub static UUID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub fn new_uuid() -> String {
+    fn next_rand(mut x: u64) -> u64 {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() ^ d.subsec_nanos() as u64).wrapping_mul(1_000_000_007))
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let seed = nanos
+        ^ ((std::process::id() as u64) << 32)
+        ^ UUID_COUNTER
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let a = next_rand(seed);
+    let b = next_rand(a ^ 0xA076_1D64_78BD_642F);
+    // Version-4 layout: version nibble in group 3, variant bits in group 4.
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (a >> 32) as u32,
+        ((a >> 16) & 0xFFFF) as u16,
+        ((a & 0x0FFF) | 0x4000) as u16,
+        (((b >> 48) & 0x3FFF) | 0x8000) as u16,
+        b & 0xFFFF_FFFF_FFFF
+    )
+}
+
+pub fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let (hour, minute, second) = (day_secs / 3_600, (day_secs % 3_600) / 60, day_secs % 60);
+    // Civil-from-days (Howard Hinnant's algorithm), euclid division keeps
+    // negative inputs safe.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+pub fn now_rfc3339_millis() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let base = now_rfc3339();
+    // `now_rfc3339` ends with `Z` and has no fractional part; splice the
+    // millisecond field in before it.
+    match base.strip_suffix('Z') {
+        Some(stem) => format!("{stem}.{:03}Z", dur.subsec_millis()),
+        None => base,
+    }
+}
+
+pub fn user_data_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("OPENBOT_HEADLESS_USER_DATA") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/var/lib/openbot".to_string());
+    PathBuf::from(home).join(".config/OpenBot")
+}

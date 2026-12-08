@@ -118,10 +118,10 @@ jobs:
         run: cargo test --release
 
       - name: smoke (control socket contract, no agent needed)
-        run: sh tests/smoke.sh
+        run: sh crates/openbot-headlessd/tests/smoke.sh
 
       - name: ACP client (agent -> client requests, chunk filter; no provider)
-        run: sh tests/acp.sh
+        run: sh crates/openbot-headlessd/tests/acp.sh
 
   rust-aarch64:
     name: rust host (aarch64 device binary)
