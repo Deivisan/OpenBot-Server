@@ -260,3 +260,36 @@ Sem acesso à UI do app no aparelho, então os itens de tela ficam como
 Veredito: 3 PASS novos (criar skill, peer, registro de push), 0 FAIL, 6 PENDENTE-DONO
 por falta de UI. Nenhum erro cru ou 500 apareceu. Observação operacional: a bateria
 do aparelho estava em 8% e caindo durante a execução.
+
+### Execução 3 — push de fim de turno, sondagem (2026-12-08, 19h25–19h35 America/Sao_Paulo)
+
+Objetivo: saber se a notificação de fim de turno chega de verdade e por que às vezes
+o aviso/pino do bot não aparece até abrir o chat.
+
+**O que funciona (provado):**
+
+- Registro FCM presente: 2 sessões Android no store, `away=true`, `threadReplies=true`,
+  capacidades `push-notifications-android-v1` e `push-notification-threads-v1`.
+- Permissão `POST_NOTIFICATIONS` concedida; canal `openbot.sound.openbot.v2` com
+  importância 4 e badge ligado; app com processo vivo há 47 min.
+- **Entrega real**: com o app fora de primeiro plano, um turno do Mensageiro terminou
+  19h27:43 e a notificação foi postada 19h27:45 (título "Mensageiro", subText
+  "DeiviCel"). Ou seja, o caminho host → relay → FCM → aparelho funciona.
+- Zero falhas de peer nas últimas 300 linhas do support log.
+
+**O que explica o sintoma ("às vezes dá offline e o pino só aparece ao abrir"):**
+
+1. **Fila por limite do modelo gratuito**: 41 eventos `drain-scheduler … reason=usage-limit`
+   no log de hoje. Turnos ficam enfileirados e só disparam push quando terminam; o
+   usuário vê "nada acontecendo" até abrir o chat. Um teste enviado ao Mecânico às
+   19h27:10 continuava na fila 10 min depois.
+2. **Notificação sem contagem**: o `NotificationRecord` sai com `number=0`, então o
+   launcher não tem número para o badge; o "pino" com resposta é estado interno que
+   só sincroniza quando o app abre.
+3. **App fora da lista de isenção de bateria**: `deviceidle whitelist` não inclui
+   `run.openbot.mobile`; com bateria em 8% e Doze, a entrega pode atrasar.
+
+**Não provado**: entrega com tela bloqueada por tempo longo e badge numérico no launcher.
+
+Veredito: push de fim de turno PASS (1 entrega real observada). Latência percebida vem
+da fila do modelo gratuito, não do push. Badge numérico é lacuna separada.
