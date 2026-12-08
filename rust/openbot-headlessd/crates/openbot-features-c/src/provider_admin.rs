@@ -46,6 +46,7 @@ use openbot_features_b::opencode_config::OpencodeConfig;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};
+use std::path::Path;
 
 /// The root of the on-disk provider runtimes (the fork's
 /// `packages/server-headless/src/main.ts` resolves the same path).

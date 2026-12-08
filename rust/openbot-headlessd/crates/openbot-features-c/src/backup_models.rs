@@ -36,6 +36,7 @@
 
 use openbot_core::*;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 const BACKUP_MODELS_FILE: &str = "backup-models.json";
 /// Codec `list(choice, 8)` cap.
