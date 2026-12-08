@@ -304,6 +304,24 @@ check_step extras-agent-builtin-memory
 check_step extras-fast-mode-models
 check_step extras-custom-agents
 check_step extras-chat-history
+check_step extras-push-registration
+check_step extras-push-threads
+check_step extras-workflows-list
+check_step extras-local-servers
+check_step extras-skills-list
+check_step extras-usage-credits
+check_step extras-provider-accounts
+check_step extras-provider-usage
+check_step extras-messaging-overview
+check_step extras-password-managers
+check_step extras-analytics
+check_step extras-mcp-servers
+check_step extras-host-personality
+check_step extras-client-focus
+check_step extras-whatsapp-status
+check_step extras-github-status
+check_step extras-onepassword-status
+check_step extras-bitwarden-status
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true
