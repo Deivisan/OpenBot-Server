@@ -100,6 +100,11 @@ mod thread_requests;
 mod waits;
 #[path = "thread_send.rs"]
 mod thread_send;
+// `pending-prompts-v1`: codec-shaped empty list, deliberately not announced —
+// this host's ACP client never holds a user-question request (it answers every
+// agent -> client call immediately). See the module header.
+#[path = "pending_prompts.rs"]
+mod pending_prompts;
 #[path = "active_queues.rs"]
 mod active_queues;
 #[path = "plan_card.rs"]
@@ -1820,6 +1825,14 @@ async fn dispatch_http(
                 200,
                 routine_results::update_destination(ctx, &body).await?,
             ),
+            Vec::new(),
+        )),
+        // pending-prompts-v1 (`POST /v1/agent-prompts/list`): answers the
+        // codec's empty shape (`{prompts: []}`) because there is no pending
+        // question source in this host; the capability stays unannounced.
+        // See src/pending_prompts.rs.
+        ("POST", ["v1", "agent-prompts", "list"]) => Ok((
+            http_result(200, pending_prompts::list(ctx, &body).await?),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
