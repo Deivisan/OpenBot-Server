@@ -74,6 +74,13 @@ else
   no "status --json: $json"
 fi
 
+step "memory budget (guard #6; SKIP sem host rodando)"
+if MEMORY_CHECK_INTERVAL=2 sh "$ROOT/scripts/memory-check.sh"; then
+  ok "memory-check dentro do orçamento (ou SKIP sem host)"
+else
+  no "memory-check: host acima do orçamento de memória"
+fi
+
 step "host mode (bun é o padrão nesta branch)"
 hm=$(mktemp -d)
 mkdir -p "$hm/etc"

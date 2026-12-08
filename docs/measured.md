@@ -132,3 +132,24 @@ Same desktop, same agent binary, one chat turn served:
 
 Start via the controller: `online em 1s`. Stop: 1 s. Binary: 1.2 MB. The agent is
 untouched — this is the 201 MB the host process was costing.
+
+## Bun host memory budget (reconfirmed 2026-12-08, issue #6)
+
+`scripts/memory-check.sh` samples `status --json` twice and fails above the
+budget; it SKIPs (exit 0) when no host is running (e.g. GitHub CI), so the
+device run is the real gate and CI never passes vacuously on a stopped host.
+`scripts/verify-headless.sh` runs it as a step.
+
+Budgets, reconfirmed against `docs/bun-ram-idle-2026-12-08.md` measurements
+on the reference phone (rodin) instead of the issue's first guess
+(tree ≤ 600 MB sits inside the observed band and would flap):
+
+| Signal | Budget | Measured basis (2026-12-08) |
+|---|---|---|
+| `host_rss_mb` | ≤ 450 MB | host-only idle 289–375 MB (mean ≈ 353 MB); headroom for the in-process services being wired into the Bun host |
+| `tree_rss_mb` | ≤ 700 MB | 595–643 MB with the Rodin ACP pair alive; the pair is external and lazy (exits when idle), so the tree is reported, not hidden |
+| `threads` | ≤ 32 | 14 idle / 21–24 under load on the panel |
+
+Override with `OPENBOT_MEMORY_HOST_BUDGET_MB`, `OPENBOT_MEMORY_TREE_BUDGET_MB`
+and `OPENBOT_MEMORY_THREADS_BUDGET`. Paste the two sample lines into a PR
+that touches the host as the before/after delta, per the issue's proposal.
