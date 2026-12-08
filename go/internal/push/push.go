@@ -156,7 +156,14 @@ type Viewer struct {
 // notification content itself (wording, agent names, answer preview) lives
 // with the caller, as in the Bun service where #deliver consults the agent
 // runtime. RequestID is set for input/approval/browser notices so a later
-// ResolveRequest can drop the matching held event.
+// ResolveRequest can drop the matching held event. UnreadCount is the
+// caller-supplied snapshot of unread messages for the member at send time
+// (Server #24, badge): the source is the caller's thread read state, not
+// this package — the service never computes it. Zero means none (or
+// unknown) and is omitted from the sealed payload; a negative value is
+// clamped to zero. A held notice keeps the count from when Notify was
+// called; the daemon re-notifies instead of reusing a stale held count
+// when freshness matters.
 type Notice struct {
 	AgentID          string
 	ThreadID         string // "" means no thread
@@ -168,11 +175,21 @@ type Notice struct {
 	CreatedAt        string // RFC3339, optional
 	PreviewText      string // optional
 	PreviewTruncated bool
+	UnreadCount      int // unread-message count snapshot; 0 omits the field
 }
 
 // Content is the sealed payload (PushNotificationContent).
 // Field order matches the TypeScript JSON.stringify insertion order so the
 // sealed bytes are identical to the Bun host's for the same input.
+// UnreadCount is the additive badge field (Server #24): the unread-message
+// count the app renders as the notification number. It is appended last
+// and omitted when zero, so payloads without a count serialize exactly
+// like the Bun host's (old clients decode them unchanged) and old
+// payloads without the field decode here with UnreadCount 0. The
+// TypeScript interface has no such field yet — the app-side consumer
+// (openPushNotification) is a fork change; until it lands, the field
+// travels sealed but unread. A negative count is never sealed: it is
+// clamped to zero by noticeContent/OpenSealed.
 type Content struct {
 	ServerID         string  `json:"serverId"`
 	AgentID          string  `json:"agentId"`
@@ -184,6 +201,7 @@ type Content struct {
 	CreatedAt        string  `json:"createdAt,omitempty"`
 	PreviewText      string  `json:"previewText,omitempty"`
 	PreviewTruncated bool    `json:"previewTruncated,omitempty"`
+	UnreadCount      int     `json:"unreadCount,omitempty"`
 }
 
 // Logger is the failure log sink. The Bun service warns on every failed
@@ -772,6 +790,10 @@ func noticeContent(reg *registration, n Notice) Content {
 		content.CreatedAt = n.CreatedAt
 		content.PreviewText = n.PreviewText
 		content.PreviewTruncated = n.PreviewTruncated
+	}
+	// A negative count is meaningless; clamp it so it is never sealed.
+	if n.UnreadCount > 0 {
+		content.UnreadCount = n.UnreadCount
 	}
 	return content
 }
