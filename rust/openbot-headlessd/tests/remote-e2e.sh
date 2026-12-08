@@ -215,6 +215,7 @@ OPENBOT_HEADLESS_ACP_BIN="$run/fake-agent" \
 OPENBOT_HEADLESS_CONTROL_DIR="$control" \
 OPENBOT_HEADLESS_WORKDIR="$work" \
 OPENBOT_HEADLESS_LOG="$run/host.log" \
+OPENCODE_CONFIG="$run/opencode.json" \
 "$bin" >"$run/host.log" 2>&1 &
 host_pid=$!
 
@@ -321,6 +322,13 @@ check_step extras-messaging-overview
 check_step extras-password-managers
 check_step extras-analytics
 check_step extras-mcp-servers
+check_step extras-mcp-servers-save
+check_step extras-mcp-servers-toggle
+check_step extras-mcp-servers-delete
+check_step extras-mcp-servers-test
+check_step extras-mcp-sign-ins
+check_step extras-mcp-sign-out
+check_step extras-mcp-sign-in-start
 check_step extras-host-personality
 check_step extras-client-focus
 check_step extras-whatsapp-status
