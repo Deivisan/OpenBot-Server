@@ -136,7 +136,6 @@ enum InternalEvent {
     ChannelClosed(String),
     ConnectionGone(String),
     Authenticated,
-    AuthFailed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -858,12 +857,18 @@ async fn deliver_to_app(shared: &Shared, kind: &str, payload: Payload) {
     }
 }
 
-/// Any auth failure ends the whole connection: log a short static reason
-/// (never values), mark the phase failed and tell `run` to return Err.
+/// Auth failure closes only this peer connection — the TS host does the same
+/// (`#closeAfterFailure` → `#failProtocol(peerId)` → `disconnectPeer`), so one
+/// aborted handshake never tears down the Signal socket (and its fresh-ticket
+/// reconnect gap) for a healthy peer. Log a short static reason (never
+/// values), mark the phase failed and let `run` tear down just this connection.
 async fn auth_fail(state: &Arc<ConnState>, shared: &Shared, reason: &'static str) {
     eprintln!("[signal] authentication failed reason={reason}");
     state.auth.lock().await.phase = AuthPhase::Failed;
-    let _ = shared.internal_tx.send(InternalEvent::AuthFailed);
+    let current_id = state.id.lock().await.clone();
+    let _ = shared
+        .internal_tx
+        .send(InternalEvent::ConnectionGone(current_id));
 }
 
 async fn process_auth_init(
@@ -2025,10 +2030,6 @@ pub async fn run(
                         ls.authenticated = true;
                         flush_pending(&shared, &mut pending, &mut pending_bytes, "rpc").await;
                         flush_pending(&shared, &mut pending, &mut pending_bytes, "events").await;
-                    }
-                    InternalEvent::AuthFailed => {
-                        exit_error = Some(anyhow!("signal authentication failed"));
-                        break 'outer;
                     }
                     InternalEvent::ChannelBound(kind) => {
                         ls.ever_bound = true;
