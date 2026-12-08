@@ -95,6 +95,29 @@ rm -rf "$hm"
 step "rust build"
 if (cd "$RUST" && cargo build --release --bins --examples >/dev/null 2>&1); then ok "cargo build --release --bins --examples"; else no "cargo build --release --bins --examples"; fi
 
+step "capability routes"
+if self_test_out=$(python3 "$ROOT/scripts/check-capability-routes.py" --self-test 2>&1); then
+  ok "capability routes self-test"
+else
+  no "capability routes self-test"
+  printf '%s\n' "$self_test_out"
+fi
+contracts=""
+if [ -n "$FORK" ]; then
+  contracts="$FORK/packages/contracts/src"
+elif [ -n "${OPENBOT_CONTRACTS:-}" ]; then
+  contracts="$OPENBOT_CONTRACTS"
+else
+  echo "SKIP capability routes (no fork)"
+fi
+if [ -n "$contracts" ]; then
+  if python3 "$ROOT/scripts/check-capability-routes.py" --rpc "$RUST/src/rpc.rs" --protocol "$contracts"; then
+    ok "capability routes"
+  else
+    no "capability routes"
+  fi
+fi
+
 step "rust unit tests (cargo test)"
 if (cd "$RUST" && cargo test --release >/dev/null 2>&1); then
   count=$(cd "$RUST" && cargo test --release 2>/dev/null | grep -c '^test .* ok$' || true)
