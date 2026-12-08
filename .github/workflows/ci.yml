@@ -4,6 +4,14 @@ on:
   push:
     branches: [master]
   pull_request:
+  # Manual runs on any branch (the device-binary job is the deploy path:
+  # dispatch on the target branch, then `gh run download` the artifact).
+  workflow_dispatch:
+
+# Fast pushes/re-runs must not stack multiple ~60-min rust jobs.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   syntax:
@@ -70,6 +78,16 @@ jobs:
   rust:
     name: rust host
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Job-level (not step-level) so build/clippy/test share one cargo
+      # fingerprint and the cache instead of recompiling without lld.
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      # Single cargo job on CI: the openbot-rpc rustc alone peaks at
+      # ~14 GiB RSS (2026-12-08 measurement) and parallel crate compiles
+      # sum past the runner RAM, OOM-killing it (run 48073753175). The
+      # local gate (scripts/verify-headless.sh) uses all cores instead.
+      CARGO_BUILD_JOBS: "1"
     defaults:
       run:
         working-directory: rust/openbot-headlessd
@@ -95,8 +113,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y lld
 
       - name: build release (bins and examples)
-        env:
-          RUSTFLAGS: -C link-arg=-fuse-ld=lld
         run: |
           start=$(date +%s)
           cargo build --release --bins --examples
@@ -126,6 +142,16 @@ jobs:
   rust-aarch64:
     name: rust host (aarch64 device binary)
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Single cargo job: bounds peak RSS to the largest single rustc
+      # (see the rust job above); local builds use all cores.
+      CARGO_BUILD_JOBS: "1"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      # The bundled SQLite C code (rusqlite) is built by the `cc` crate,
+      # which needs the cross compiler named explicitly.
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
     defaults:
       run:
         working-directory: rust/openbot-headlessd
@@ -148,12 +174,6 @@ jobs:
           key: aarch64
 
       - name: build release aarch64 (device binary)
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          RUSTFLAGS: -C link-arg=-fuse-ld=lld
-          # The bundled SQLite C code (rusqlite) is built by the `cc` crate,
-          # which needs the cross compiler named explicitly.
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
         run: |
           start=$(date +%s)
           cargo build --release --target aarch64-unknown-linux-gnu --bin openbot-headlessd

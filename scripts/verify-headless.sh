@@ -12,6 +12,11 @@ set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUST="$ROOT/rust/openbot-headlessd"
+# Local gate: use every core explicitly. CI pins CARGO_BUILD_JOBS=1
+# (.github/workflows/ci.yml) to bound peak RSS on the runner; the PC
+# gate must not inherit that (or a stray env) and crawl single-core.
+: "${CARGO_BUILD_JOBS:=$(nproc 2>/dev/null || echo 1)}"
+export CARGO_BUILD_JOBS
 WITH_AGENT=0
 FAST=0
 FORK=""
@@ -155,7 +160,7 @@ fi
 
 step "rust contrato (smoke.sh)"
 smoke_log=$(mktemp)
-if ( cd "$RUST" && sh tests/smoke.sh >"$smoke_log" 2>&1 ); then
+if ( cd "$RUST" && sh crates/openbot-headlessd/tests/smoke.sh >"$smoke_log" 2>&1 ); then
   ok "smoke.sh ($(grep -c '^ok' "$smoke_log") checks)"
 else
   no "smoke.sh"; tail -n 15 "$smoke_log"
@@ -163,12 +168,12 @@ fi
 rm -f "$smoke_log"
 
 step "rust ACP (acp.sh, agente falso)"
-( cd "$RUST" && sh tests/acp.sh >/dev/null 2>&1 ) && ok "acp.sh" || no "acp.sh"
+( cd "$RUST" && sh crates/openbot-headlessd/tests/acp.sh >/dev/null 2>&1 ) && ok "acp.sh" || no "acp.sh"
 
 if [ "$FAST" = 0 ]; then
   step "rust remote e2e (local signal)"
   e2e_log=$(mktemp)
-  if ( cd "$RUST" && sh tests/remote-e2e.sh >"$e2e_log" 2>&1 ); then
+  if ( cd "$RUST" && sh crates/openbot-headlessd/tests/remote-e2e.sh >"$e2e_log" 2>&1 ); then
     ok "remote-e2e.sh"
   else
     no "remote-e2e.sh"; tail -n 25 "$e2e_log"
@@ -179,7 +184,7 @@ fi
 if [ "$WITH_AGENT" = 1 ]; then
   step "rust e2e com provider real (opt-in)"
   e2e_log=$(mktemp)
-  if ( cd "$RUST" && sh tests/e2e-agent.sh >"$e2e_log" 2>&1 ); then
+  if ( cd "$RUST" && sh crates/openbot-headlessd/tests/e2e-agent.sh >"$e2e_log" 2>&1 ); then
     ok "e2e-agent.sh"; tail -n 3 "$e2e_log"
   else
     no "e2e-agent.sh"; tail -n 15 "$e2e_log"
