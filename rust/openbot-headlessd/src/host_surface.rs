@@ -2,11 +2,6 @@
 //! honest empty shapes because this host collects or configures none of
 //! it.
 //!
-//! - `GET /v1/analytics` (63 probes): this host collects no analytics, so
-//!   the honest answer is the minimal report the contract requires —
-//!   empty date strings, null totals, zero counters and empty arrays.
-//!   `{}` would throw "Invalid analytics rows" in the app decoder. The
-//!   body is ignored (GETs from minimal clients often omit it).
 //! - `POST /v1/host/personality` (5 probes): the stored response style
 //!   (`{"responseStyle": "natural" | "classic"}`), defaulting to natural
 //!   when nothing is stored; the admin update lives in `host_admin.rs` and
@@ -17,14 +12,15 @@
 //!   honest answer is the empty acknowledgement `{}`.
 //!
 //! `GET /v1/mcp-servers` used to live here as an empty shape; it now
-//! serves the real list from `src/mcp_servers.rs`.
+//! serves the real list from `src/mcp_servers.rs`. `GET /v1/analytics`
+//! used to live here as the minimal empty report; it now aggregates real
+//! activity from `src/host_analytics.rs`.
 //!
 //! None of these is an announced capability: a client that does not see
 //! them will not offer UI for data that can never appear. The routes exist
 //! and are unit-tested so the contract shapes are pinned.
 //!
 //! Shapes confirmed against `packages/contracts` (fork-recon §2.2):
-//! `host-analytics-v1.ts` (full report),
 //! `host-personality-v1.ts` (responseStyle), `focus-use-v1.ts` (empty).
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
@@ -33,40 +29,6 @@
 
 use super::host_admin;
 use super::*;
-
-/// Codec-shaped answer: the minimal analytics report the contract
-/// requires — no collection on this host, so empty dates, null totals,
-/// zero counters and empty arrays. `{}` would throw "Invalid analytics
-/// rows" in the app decoder.
-pub(super) async fn analytics(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    Ok(json!({
-        "startDate": "",
-        "endDate": "",
-        "timeZone": "",
-        "collectionStartedAt": "",
-        "updatedAt": null,
-        "totals": {
-            "uncachedInput": null,
-            "cachedInput": null,
-            "cacheCreation": null,
-            "output": null,
-            "estimatedCostUsd": null,
-            "processedTokens": 0,
-            "sessions": 0,
-            "userMessages": 0,
-            "assistantMessages": 0,
-            "turns": 0,
-            "missingUsageTurns": 0,
-            "unpricedRecords": 0,
-            "incompleteRecords": 0,
-        },
-        "daily": [],
-        "models": [],
-        "agents": [],
-        "providerDaily": [],
-    }))
-}
 
 /// Codec-shaped answer: the stored response style (default "natural").
 pub(super) async fn personality(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
@@ -141,46 +103,13 @@ mod tests {
         &frame["result"]["body"]
     }
 
-    /// The minimal honest analytics report the contract requires (must
-    /// match the handler): empty dates, null totals, zero counters and
-    /// empty arrays.
-    fn expected_analytics() -> Value {
-        json!({
-            "startDate": "",
-            "endDate": "",
-            "timeZone": "",
-            "collectionStartedAt": "",
-            "updatedAt": null,
-            "totals": {
-                "uncachedInput": null,
-                "cachedInput": null,
-                "cacheCreation": null,
-                "output": null,
-                "estimatedCostUsd": null,
-                "processedTokens": 0,
-                "sessions": 0,
-                "userMessages": 0,
-                "assistantMessages": 0,
-                "turns": 0,
-                "missingUsageTurns": 0,
-                "unpricedRecords": 0,
-                "incompleteRecords": 0,
-            },
-            "daily": [],
-            "models": [],
-            "agents": [],
-            "providerDaily": [],
-        })
-    }
-
     #[tokio::test]
     async fn host_surface_answers_empty_shapes() {
         let dir = scratch("host-surface");
         let ctx = ctx_for(&dir);
 
-        // GETs carry no body (the dispatcher passes null); POSTs take {}.
-        let cases: [(&str, &str, Value, Value); 3] = [
-            ("GET", "/v1/analytics", json!(null), expected_analytics()),
+        // POSTs take {}.
+        let cases: [(&str, &str, Value, Value); 2] = [
             (
                 "POST",
                 "/v1/host/personality",
