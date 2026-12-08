@@ -121,8 +121,11 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **118 capabilities anunciadas** (84 antes da migração Rust 100% de 2026-12-08;
-  array em `src/rpc.rs`), de 294 codecs v1 do app. Entraram em 2026-12-07 com teste
+- Rust — **135 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código); 114 são nomes v1 estritos dos 294 codecs do app pinado e 31 são markers
+  sem rota de codec atribuível (o guarda `check-capability-routes.py` as deixa
+  passar como host-only — entre elas há anunciadas sem produtor no host, como
+  `queue-hold-v1`/`queue-window-v1`, contra a regra "não anunciar sem fonte"
+  abaixo). Array em `crates/openbot-rpc/src/rpc.rs`, de 294 codecs v1 do app. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
   `agent-plan-card-v1`, `routine-recovery-v1`, flow-stop/run-command/pause-reasons/
   run-places, `routines-once-v1`, `routine-flows-v1`, `routine-results-v1`,
@@ -140,8 +143,11 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   registro de pendentes (`src/pending_registry.rs`).
   **Guarda**: `scripts/check-capability-routes.py` (step do gate) falha se uma
   capability anunciada tiver rota de codec sem handler.
-  **Completude: ~90% do uso diário, ~75% de todas as telas** —
-  tabela por área no `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
+  **Completude medida (2026-12-08)**: rotas presentes 526/749 (70,2%), codecs v1
+  totalmente despachados 146/294 (49,7%) e cobertura útil estimada em ~50–55%
+  descontando os ~140–150 pares honest-400. Os antigos "90% do uso diário /
+  75% das telas" não tinham medição reproduzível e foram retirados; tabela por
+  área no `README.md` ("Completion") e números em `docs/rust-vs-bun.md`.
 - Rust — **escopo revertido em 2026-12-08 (Rust 100%)**: o dono mandou migrar tudo, inclusive
   o que o P2 de 2026-12-07 tinha recusado — **providers/MCP/skills admin (45 codecs) e host
   admin (30) estão implementados** (ROADMAP P2). Extras de
@@ -152,12 +158,23 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   resposta honesta é não anunciar até existir fonte. O alvo agora é 100% das 294 codecs.
   Em andamento: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
-- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **238 testes**;
+- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **238 testes**
+  (na branch `deivinho/rust-100`, **403 marcadores** `#[test]`/`#[tokio::test]`
+  medidos por grep em 2026-12-08; a master pré-split tinha 242);
   blocos: shell, painel, controller, host mode, build release, **clippy `-D warnings`**,
   guard de rotas por capability, `cargo test` (uma execução), **`cargo fmt --check`**,
   `smoke.sh`, `acp.sh`, `remote-e2e.sh` e, com `--fork`, overlay + gates Bun. `--fast` pula o remote-e2e para o loop interno; cada
   step imprime os segundos. O HEAD de referência é o último commit de `master`, à frente
   de `origin/master` até o dono autorizar o push.
+- **Split em crates (branch `deivinho/rust-100`, PR #10, em correção 2026-12-08)**:
+  o dispatch monolítico de ~3.300 linhas foi fatiado em 4 funções
+  (`dispatch_part1..4` em `crates/openbot-rpc/src/rpc.rs`) porque um único
+  `rustc` passava de 17 GiB de RSS (OOM local e no CI); o ciclo de dev-dep
+  `openbot-core → openbot-rpc` foi removido (testes HTTP do core movidos para
+  `crates/openbot-rpc/src/core_http_tests.rs`) e `handle_text` deixou de ser
+  `#[cfg(test)]`. No CI, `CARGO_BUILD_JOBS=1` + `timeout-minutes: 120` +
+  `concurrency` cancel-in-progress (o pico é de um `rustc` só); no gate local,
+  multi-core explícito (`CARGO_BUILD_JOBS=$(nproc)` no `verify-headless.sh`).
 - Aberto, registrado e não esquecido: Mobile Connect (`getMobileConnectHost: () => null`)
   no fork. **Fechados em 2026-12-07**: `settings::mutate` serializa o read-modify-write
   por seção; `delete_thread`/`delete_agent` limpam também `projection_turns`,
