@@ -2776,7 +2776,7 @@ async fn harness_crud_extras(
             path: "/v1/analytics".into(),
             body: json!(null),
             status: 200,
-            key: "",
+            key: "totals",
             extra: None,
         },
         RouteCheck {
@@ -2785,7 +2785,7 @@ async fn harness_crud_extras(
             path: "/v1/mcp-servers".into(),
             body: json!(null),
             status: 200,
-            key: "servers",
+            key: "",
             extra: None,
         },
         RouteCheck {
@@ -2794,7 +2794,7 @@ async fn harness_crud_extras(
             path: "/v1/host/personality".into(),
             body: json!({}),
             status: 200,
-            key: "",
+            key: "responseStyle",
             extra: None,
         },
         RouteCheck {
