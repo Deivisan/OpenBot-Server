@@ -167,6 +167,33 @@ fn atomic_write_json(path: &Path, value: &Value) -> Result<(), RpcError> {
 
 /// Minimal `SKILL.md` frontmatter reader: extracts the `name` and
 /// `description` fields. Handles single-line scalars, quoted strings and
+/// Split a `SKILL.md` into `(frontmatter, body)` at the `---` fences
+/// (BOM-tolerant, same delimiter rules as `read_skill_frontmatter`).
+/// `None` when there is no opening or closing fence.
+fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first_end = stripped.find('\n')?;
+    if stripped[..first_end].trim() != "---" {
+        return None;
+    }
+    let mut offset = first_end + 1;
+    loop {
+        let chunk = &stripped[offset..];
+        let line_end = chunk.find('\n').unwrap_or(chunk.len());
+        if chunk[..line_end].trim() == "---" {
+            let body_start = offset + line_end + usize::from(line_end < chunk.len());
+            return Some((
+                &stripped[first_end + 1..offset + line_end],
+                &stripped[body_start..],
+            ));
+        }
+        if line_end >= chunk.len() {
+            return None;
+        }
+        offset += line_end + 1;
+    }
+}
+
 /// `|`/`>` block scalars; anything else is `frontmatterInvalid`. The
 /// Bun reader uses a real YAML parser (`skill-frontmatter.ts`); this host
 /// reads only the two fields the wire needs, and says so.
@@ -631,7 +658,7 @@ pub(super) async fn install(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
         }
     }
     if let Some(replace) = body.get("replaceModified") {
-        if !replace.is_bool() {
+        if !replace.is_boolean() {
             return Err(invalid_request("replaceModified must be a boolean"));
         }
     }
@@ -723,7 +750,7 @@ pub(super) async fn uninstall(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
     let agent_id = agent_id_field(body)?;
     let skill_id = skill_id_field(body)?;
     if let Some(remove) = body.get("removeModified") {
-        if !remove.is_bool() {
+        if !remove.is_boolean() {
             return Err(invalid_request("removeModified must be a boolean"));
         }
     }
