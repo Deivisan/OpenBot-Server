@@ -1,5 +1,6 @@
-//! Connector status — `POST /v1/connectors/<name>/status`, answered with
-//! `{"connected": false}` because no connector is configured on this host.
+//! Connector status — `POST /v1/admin/connectors/<name>/status`,
+//! answered with each connector's honest disconnected shape because no
+//! connector is configured on this host.
 //!
 //! Channels/connectors are out of scope for this host (ROADMAP P2): there
 //! is no WhatsApp, GitHub, 1Password or Bitwarden connector here, so every
@@ -7,20 +8,18 @@
 //! the 2026-12-08 measurement) but the client retries them, so answering
 //! in contract shape keeps the sync burst quiet.
 //!
-//! Only the `status` sub-route of each connector is implemented. The
-//! measurement lists `connectors/whatsapp/*` without enumerating the
-//! sub-routes; any other whatsapp sub-route the app probes still needs
-//! its exact path from the client before it can be answered.
+//! WhatsApp has no `status` route: the app probes link state instead
+//! (`POST /v1/admin/connectors/whatsapp/link/state`), answered with the
+//! idle shape (`{"status": "idle", ...}`).
 //!
 //! None of these is an announced capability: a client that does not see
 //! them will not offer connector UI for connectors that can never
 //! connect. The routes exist and are unit-tested so the contract shapes
 //! are pinned.
 //!
-//! Shape confirmation: the `connected` key is the natural boolean state
-//! for a status probe, but the exact contract field (it could be a
-//! `status` string instead) still needs confirmation against
-//! `packages/contracts` once the fork is available.
+//! Shapes confirmed against `packages/contracts` (fork-recon §2.4):
+//! `connectors-v1.ts` (github status), `onepassword-connector-v1.ts`,
+//! `bitwarden-connector-v1.ts`, `whatsapp-connector-v1.ts` (linkState).
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod connectors` in rpc.rs) so it can reuse the dispatch helpers
@@ -28,13 +27,55 @@
 
 use super::*;
 
-/// Codec-shaped answer: the named connector is not configured on this host.
-pub(super) async fn status(ctx: &Ctx, body: &Value, _name: &str) -> Result<Value, RpcError> {
+/// Codec-shaped answer: the named connector is not configured on this
+/// host, so the contract's disconnected shape for that connector.
+pub(super) async fn status(ctx: &Ctx, body: &Value, name: &str) -> Result<Value, RpcError> {
     let _ = ctx;
     if !body.is_object() {
         return Err(invalid_request("connector status body must be an object"));
     }
-    Ok(json!({"connected": false}))
+    match name {
+        "github" => Ok(json!({
+            "available": false,
+            "state": "disconnected",
+            "login": null,
+            "avatarUrl": null,
+            "userCode": null,
+            "verificationUri": null,
+            "error": null,
+            "installUrl": null,
+            "revokeUrl": null,
+        })),
+        "onepassword" => Ok(json!({
+            "state": "disconnected",
+            "vaultNames": [],
+            "loginCount": null,
+            "error": null,
+        })),
+        "bitwarden" => Ok(json!({
+            "state": "disconnected",
+            "serverUrl": null,
+            "error": null,
+        })),
+        _ => Err(invalid_request("unknown connector")),
+    }
+}
+
+/// Codec-shaped answer: WhatsApp link state — no link on this host, so
+/// the idle shape. WhatsApp has no `status` route; the app probes
+/// `link/state` instead.
+pub(super) async fn link_state(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    if !body.is_object() {
+        return Err(invalid_request("whatsapp link state body must be an object"));
+    }
+    Ok(json!({
+        "status": "idle",
+        "qr": null,
+        "code": null,
+        "workspaceId": null,
+        "error": null,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -92,21 +133,36 @@ mod tests {
         &frame["result"]["body"]
     }
 
-    const CONNECTORS: [&str; 4] = ["whatsapp", "github", "onepassword", "bitwarden"];
+    /// (route, expected honest-disconnected body) for every route here.
+    /// WhatsApp has no `status` route; the app probes `link/state`.
+    const CASES: [(&str, &str); 4] = [
+        (
+            "/v1/admin/connectors/github/status",
+            r#"{"available": false, "state": "disconnected", "login": null, "avatarUrl": null, "userCode": null, "verificationUri": null, "error": null, "installUrl": null, "revokeUrl": null}"#,
+        ),
+        (
+            "/v1/admin/connectors/onepassword/status",
+            r#"{"state": "disconnected", "vaultNames": [], "loginCount": null, "error": null}"#,
+        ),
+        (
+            "/v1/admin/connectors/bitwarden/status",
+            r#"{"state": "disconnected", "serverUrl": null, "error": null}"#,
+        ),
+        (
+            "/v1/admin/connectors/whatsapp/link/state",
+            r#"{"status": "idle", "qr": null, "code": null, "workspaceId": null, "error": null}"#,
+        ),
+    ];
 
     #[tokio::test]
     async fn connector_status_answers_disconnected() {
         let dir = scratch("connectors-status");
         let ctx = ctx_for(&dir);
 
-        for name in CONNECTORS {
-            let path = format!("/v1/connectors/{name}/status");
-            let frame = rpc(&ctx, &path, json!({})).await;
-            assert_eq!(
-                result_body(&frame).clone(),
-                json!({"connected": false}),
-                "{path}: {frame}"
-            );
+        for (path, expected) in CASES {
+            let frame = rpc(&ctx, path, json!({})).await;
+            let expected: Value = serde_json::from_str(expected).expect("case is JSON");
+            assert_eq!(result_body(&frame).clone(), expected, "{path}: {frame}");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -117,10 +173,9 @@ mod tests {
         let dir = scratch("connectors-400");
         let ctx = ctx_for(&dir);
 
-        for name in CONNECTORS {
-            let path = format!("/v1/connectors/{name}/status");
+        for (path, _) in CASES {
             for body in [json!(null), json!([]), json!("x"), json!(7)] {
-                let frame = rpc(&ctx, &path, body.clone()).await;
+                let frame = rpc(&ctx, path, body.clone()).await;
                 assert_eq!(frame["error"]["code"], "invalid_request", "{path} {body}: {frame}");
                 assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
             }

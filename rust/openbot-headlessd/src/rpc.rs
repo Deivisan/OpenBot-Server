@@ -143,8 +143,9 @@ mod admin_lists;
 // none of it. See src/host_surface.rs.
 #[path = "host_surface.rs"]
 mod host_surface;
-// Connector status (`POST /v1/connectors/<name>/status`): honest
-// `{"connected": false}`, deliberately not announced — no connector is
+// Connector status (`POST /v1/admin/connectors/<name>/status`, WhatsApp
+// `link/state` instead of `status`): each connector's honest
+// disconnected shape, deliberately not announced — no connector is
 // configured on this host. See src/connectors.rs.
 #[path = "connectors.rs"]
 mod connectors;
@@ -2550,25 +2551,25 @@ async fn dispatch_http(
             http_result(200, host_surface::client_focus(ctx, &body).await?),
             Vec::new(),
         )),
-        // Connector status (`POST /v1/connectors/<name>/status`, 1 probe
-        // each): answers `{"connected": false}` because no connector is
-        // configured on this host; not an announced capability. Only the
-        // `status` sub-route is implemented — other whatsapp sub-routes
-        // need their exact paths from the client first.
+        // Connector status (`POST /v1/admin/connectors/<name>/status`, 1
+        // probe each): answers each connector's honest disconnected shape
+        // because no connector is configured on this host; not an
+        // announced capability. WhatsApp has no `status` route — the app
+        // probes `link/state`, answered with the idle shape.
         // See src/connectors.rs.
-        ("POST", ["v1", "connectors", "whatsapp", "status"]) => Ok((
-            http_result(200, connectors::status(ctx, &body, "whatsapp").await?),
+        ("POST", ["v1", "admin", "connectors", "whatsapp", "link", "state"]) => Ok((
+            http_result(200, connectors::link_state(ctx, &body).await?),
             Vec::new(),
         )),
-        ("POST", ["v1", "connectors", "github", "status"]) => Ok((
+        ("POST", ["v1", "admin", "connectors", "github", "status"]) => Ok((
             http_result(200, connectors::status(ctx, &body, "github").await?),
             Vec::new(),
         )),
-        ("POST", ["v1", "connectors", "onepassword", "status"]) => Ok((
+        ("POST", ["v1", "admin", "connectors", "onepassword", "status"]) => Ok((
             http_result(200, connectors::status(ctx, &body, "onepassword").await?),
             Vec::new(),
         )),
-        ("POST", ["v1", "connectors", "bitwarden", "status"]) => Ok((
+        ("POST", ["v1", "admin", "connectors", "bitwarden", "status"]) => Ok((
             http_result(200, connectors::status(ctx, &body, "bitwarden").await?),
             Vec::new(),
         )),
