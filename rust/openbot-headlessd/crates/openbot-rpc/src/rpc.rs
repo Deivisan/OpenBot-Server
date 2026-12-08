@@ -78,13 +78,10 @@
 //!   (generic code only) and never block the chat turn, so a missing DB
 //!   degrades to events-only delivery instead of an error.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use openbot_core::settings;
 use openbot_core::threads;
 use openbot_core::*;
 use openbot_features_a::agent_access;
@@ -109,7 +106,6 @@ use openbot_features_b::host_files;
 use openbot_features_b::host_lifecycle;
 use openbot_features_b::host_update;
 use openbot_features_b::models;
-use openbot_features_b::opencode_config;
 use openbot_features_b::pending_registry;
 use openbot_features_b::routine_recovery;
 use openbot_features_b::routines_once;
@@ -504,8 +500,10 @@ fn handle_file_chunk(ctx: &Ctx, bytes: &[u8]) -> Vec<(String, openbot_signal::si
     out
 }
 
-/// Text-only convenience wrapper (tests).
-#[cfg(test)]
+/// Text-only convenience wrapper used by cross-crate unit tests.
+/// Not `#[cfg(test)]`: dependencies are compiled without `cfg(test)`, so a
+/// test-gated definition here is invisible to the feature crates' tests
+/// (E0432 in 59 files after the crate split).
 pub async fn handle_text(ctx: &Ctx, channel: &str, payload: &str) -> Vec<(String, String)> {
     handle(
         ctx,
@@ -710,86 +708,24 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, openbot_signal::si
 
 /// `http.request` dispatch. Returns `(result, event_frames)` where result is
 /// `{status, body}` per SS4.1.
-async fn dispatch_http(
+/// Dispatch slice 1 of 4: tried in order by `dispatch_http`, first
+/// match wins. Split from the single ~3,300-line match so rustc checks
+/// each slice separately (the monolith OOM-killed local and CI rustc
+/// processes, measured 17+ GiB RSS in one process).
+async fn dispatch_part1(
     ctx: &Ctx,
+    method: &str,
+    seg: &[&str],
+    body: &Value,
+    query: &Vec<(String, String)>,
     request_id: &str,
-    payload: &Value,
-) -> Result<(Value, Vec<(String, openbot_signal::signal::Payload)>), RpcError> {
-    let Some(object) = payload.as_object() else {
-        return Err(RpcError::unsupported(
-            "http.request payload is not an object",
-        ));
-    };
-    let method = object
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_uppercase();
-    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
-        return Err(RpcError::unsupported("http.request has no valid method"));
-    }
-    let raw_path = object.get("path").and_then(Value::as_str).unwrap_or("");
-    if raw_path.is_empty() || raw_path.len() > 2048 {
-        return Err(RpcError::new(
-            "invalid_operation_path",
-            "http.request path is invalid",
-            400,
-        ));
-    }
-    // A staged upload used as this request's body (`POST /v1/attachments`).
-    let body_transfer: Option<String> = object
-        .get("bodyTransferId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string);
-    // The validator requires the `body` key; be lenient and treat a missing
-    // key as null (GETs from minimal clients often omit it).
-    let body = object.get("body").cloned().unwrap_or(Value::Null);
-
-    let path_only = raw_path.split('?').next().unwrap_or("");
-    let normalized = if path_only.starts_with("/v1/") || path_only == "/v1" {
-        path_only.to_string()
-    } else if let Some(rest) = path_only.strip_prefix("v1/") {
-        format!("/v1/{rest}")
-    } else {
-        return Err(RpcError::new(
-            "invalid_operation_path",
-            "http.request path must be under /v1/",
-            400,
-        ));
-    };
-    // Query params live in the path string (Bun handlers read them from
-    // `url.searchParams`, e.g. conversation-page `before`/`around`/`limit`).
-    let query = query_params(raw_path);
-    eprintln!("rpc: http {method} {}", truncate_chars(&normalized, 256));
-    // Protocol floor (spec SS4.4): without the v10 baseline marker
-    // (`capability-baseline-v1`) or the v9 long-capability-lists marker
-    // (`long-capability-lists-v1`) the peer is below protocol 9, which this
-    // host does not serve adapters for.
-    let caps: Vec<&str> = object
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .map(|list| list.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    if !protocol_supported(&caps) {
-        return Err(RpcError::new(
-            "client_update_required",
-            "client update required",
-            426,
-        ));
-    }
-    // Capability negotiation for the pending registry: a peer that
-    // announces the approval UI may be asked to answer permission
-    // requests (see `acp::PendingRequest`).
-    ctx.acp.note_client_capabilities(&caps);
-    let segments: Vec<String> = normalized
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .map(percent_decode)
-        .collect();
-
-    let seg: Vec<&str> = segments.iter().map(String::as_str).collect();
-    match (method.as_str(), seg.as_slice()) {
+    normalized: &str,
+    body_transfer: &Option<String>,
+    object: &serde_json::Map<String, Value>,
+    caps: &[&str],
+) -> Result<Option<(Value, Vec<(String, openbot_signal::signal::Payload)>)>, RpcError> {
+    let _ = (request_id, normalized, body_transfer, object, caps);
+    let __r = match (method, seg) {
         ("GET", ["v1", "compatibility"]) => Ok((
             http_result(
                 200,
@@ -1613,6 +1549,29 @@ async fn dispatch_http(
         }
         // A non-JSON response is streamed over `files` and referenced from the
         // RPC result (`{status, body: null, file}`), per spec §4.1.
+        _ => return Ok(None),
+    };
+    __r.map(Some)
+}
+
+/// Dispatch slice 2 of 4: tried in order by `dispatch_http`, first
+/// match wins. Split from the single ~3,300-line match so rustc checks
+/// each slice separately (the monolith OOM-killed local and CI rustc
+/// processes, measured 17+ GiB RSS in one process).
+async fn dispatch_part2(
+    ctx: &Ctx,
+    method: &str,
+    seg: &[&str],
+    body: &Value,
+    query: &Vec<(String, String)>,
+    request_id: &str,
+    normalized: &str,
+    body_transfer: &Option<String>,
+    object: &serde_json::Map<String, Value>,
+    caps: &[&str],
+) -> Result<Option<(Value, Vec<(String, openbot_signal::signal::Payload)>)>, RpcError> {
+    let _ = (request_id, normalized, body_transfer, object, caps);
+    let __r = match (method, seg) {
         ("GET", ["v1", "attachments", attachment_id])
         | ("GET", ["v1", "attachments", attachment_id, "preview"]) => {
             let Some(staged) = ctx.files.attachment(attachment_id) else {
@@ -2417,6 +2376,29 @@ async fn dispatch_http(
         // provider-model-source-v1): host state in `settings.rs`
         // sections; the detection scans probe the configured
         // addresses/folders. See src/provider_settings.rs.
+        _ => return Ok(None),
+    };
+    __r.map(Some)
+}
+
+/// Dispatch slice 3 of 4: tried in order by `dispatch_http`, first
+/// match wins. Split from the single ~3,300-line match so rustc checks
+/// each slice separately (the monolith OOM-killed local and CI rustc
+/// processes, measured 17+ GiB RSS in one process).
+async fn dispatch_part3(
+    ctx: &Ctx,
+    method: &str,
+    seg: &[&str],
+    body: &Value,
+    query: &Vec<(String, String)>,
+    request_id: &str,
+    normalized: &str,
+    body_transfer: &Option<String>,
+    object: &serde_json::Map<String, Value>,
+    caps: &[&str],
+) -> Result<Option<(Value, Vec<(String, openbot_signal::signal::Payload)>)>, RpcError> {
+    let _ = (request_id, normalized, body_transfer, object, caps);
+    let __r = match (method, seg) {
         ("POST", ["v1", "admin", "host", "default-provider"]) => Ok((
             http_result(200, provider_settings::default_provider(ctx, &body).await?),
             Vec::new(),
@@ -3233,6 +3215,26 @@ async fn dispatch_http(
             http_result(200, skills::library_delete(ctx, &body).await?),
             Vec::new(),
         )),
+        _ => return Ok(None),
+    };
+    __r.map(Some)
+}
+
+/// Dispatch slice 4 of 4 (with the original fallback arm).
+async fn dispatch_part4(
+    ctx: &Ctx,
+    method: &str,
+    seg: &[&str],
+    body: &Value,
+    query: &Vec<(String, String)>,
+    request_id: &str,
+    normalized: &str,
+    body_transfer: &Option<String>,
+    object: &serde_json::Map<String, Value>,
+    caps: &[&str],
+) -> Result<(Value, Vec<(String, openbot_signal::signal::Payload)>), RpcError> {
+    let _ = (request_id, normalized, body_transfer, object, caps);
+    match (method, seg) {
         ("POST", ["v1", "admin", "host", "skill-learning"]) => Ok((
             http_result(200, skills::learning_settings(ctx, &body).await?),
             Vec::new(),
@@ -4047,6 +4049,148 @@ async fn dispatch_http(
             "route not supported by the Rust host yet",
         )),
     }
+}
+
+async fn dispatch_http(
+    ctx: &Ctx,
+    request_id: &str,
+    payload: &Value,
+) -> Result<(Value, Vec<(String, openbot_signal::signal::Payload)>), RpcError> {
+    let Some(object) = payload.as_object() else {
+        return Err(RpcError::unsupported(
+            "http.request payload is not an object",
+        ));
+    };
+    let method = object
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_uppercase();
+    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        return Err(RpcError::unsupported("http.request has no valid method"));
+    }
+    let raw_path = object.get("path").and_then(Value::as_str).unwrap_or("");
+    if raw_path.is_empty() || raw_path.len() > 2048 {
+        return Err(RpcError::new(
+            "invalid_operation_path",
+            "http.request path is invalid",
+            400,
+        ));
+    }
+    // A staged upload used as this request's body (`POST /v1/attachments`).
+    let body_transfer: Option<String> = object
+        .get("bodyTransferId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    // The validator requires the `body` key; be lenient and treat a missing
+    // key as null (GETs from minimal clients often omit it).
+    let body = object.get("body").cloned().unwrap_or(Value::Null);
+
+    let path_only = raw_path.split('?').next().unwrap_or("");
+    let normalized = if path_only.starts_with("/v1/") || path_only == "/v1" {
+        path_only.to_string()
+    } else if let Some(rest) = path_only.strip_prefix("v1/") {
+        format!("/v1/{rest}")
+    } else {
+        return Err(RpcError::new(
+            "invalid_operation_path",
+            "http.request path must be under /v1/",
+            400,
+        ));
+    };
+    // Query params live in the path string (Bun handlers read them from
+    // `url.searchParams`, e.g. conversation-page `before`/`around`/`limit`).
+    let query = query_params(raw_path);
+    eprintln!("rpc: http {method} {}", truncate_chars(&normalized, 256));
+    // Protocol floor (spec SS4.4): without the v10 baseline marker
+    // (`capability-baseline-v1`) or the v9 long-capability-lists marker
+    // (`long-capability-lists-v1`) the peer is below protocol 9, which this
+    // host does not serve adapters for.
+    let caps: Vec<&str> = object
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !protocol_supported(&caps) {
+        return Err(RpcError::new(
+            "client_update_required",
+            "client update required",
+            426,
+        ));
+    }
+    // Capability negotiation for the pending registry: a peer that
+    // announces the approval UI may be asked to answer permission
+    // requests (see `acp::PendingRequest`).
+    ctx.acp.note_client_capabilities(&caps);
+    let segments: Vec<String> = normalized
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(percent_decode)
+        .collect();
+
+    let seg: Vec<&str> = segments.iter().map(String::as_str).collect();
+    if let Some(r) = dispatch_part1(
+        ctx,
+        &method,
+        &seg,
+        &body,
+        &query,
+        request_id,
+        &normalized,
+        &body_transfer,
+        object,
+        &caps,
+    )
+    .await?
+    {
+        return Ok(r);
+    }
+    if let Some(r) = dispatch_part2(
+        ctx,
+        &method,
+        &seg,
+        &body,
+        &query,
+        request_id,
+        &normalized,
+        &body_transfer,
+        object,
+        &caps,
+    )
+    .await?
+    {
+        return Ok(r);
+    }
+    if let Some(r) = dispatch_part3(
+        ctx,
+        &method,
+        &seg,
+        &body,
+        &query,
+        request_id,
+        &normalized,
+        &body_transfer,
+        object,
+        &caps,
+    )
+    .await?
+    {
+        return Ok(r);
+    }
+    dispatch_part4(
+        ctx,
+        &method,
+        &seg,
+        &body,
+        &query,
+        request_id,
+        &normalized,
+        &body_transfer,
+        object,
+        &caps,
+    )
+    .await
 }
 
 fn http_result(status: u64, body: Value) -> Value {
@@ -6676,6 +6820,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use openbot_queue::worker::{run_queued_turn, QueuedTurn};
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
