@@ -69,9 +69,15 @@ import (
 //     every agent.
 //   - ListPins returns the pinned messages of the agent's current
 //     thread; SetPin pins or unpins one message there (max 50 pins).
+//   - AgentModel returns the agent's `model` column from
+//     `projection_agents` ("" when the agent is unknown or the column is
+//     empty). It feeds the session-settings `providerIdentity` derivation
+//     (Rust: the provider before the first '/', `acp:<custom>` for
+//     acp-provider agents).
 type Store interface {
 	ListAgents(ctx context.Context) ([]json.RawMessage, error)
 	Agent(ctx context.Context, id string) (json.RawMessage, bool, error)
+	AgentModel(ctx context.Context, id string) (string, error)
 	ListTasks(ctx context.Context, agentID string) ([]Task, error)
 	RequireAgent(ctx context.Context, agentID string) (string, error)
 	ResolveTaskThread(ctx context.Context, agentID, taskID string) (string, error)

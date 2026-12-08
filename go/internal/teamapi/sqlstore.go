@@ -141,6 +141,24 @@ func (s *SQLStore) Agent(ctx context.Context, id string) (json.RawMessage, bool,
 	return json.RawMessage(raw), true, nil
 }
 
+// AgentModel returns the agent's `model` column ("" when the agent is
+// unknown, the table predates the column, or the value is empty). A
+// missing projection table reads as empty, like Agent.
+func (s *SQLStore) AgentModel(ctx context.Context, id string) (string, error) {
+	rows, err := s.db.Query(ctx,
+		"SELECT model FROM projection_agents WHERE agent_id = ? LIMIT 1", id)
+	if err != nil {
+		if isNoSuchTable(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	if len(rows) == 0 {
+		return "", nil
+	}
+	return rowString(rows[0], "model"), nil
+}
+
 func (s *SQLStore) RequireAgent(ctx context.Context, agentID string) (string, error) {
 	rows, err := s.db.Query(ctx,
 		"SELECT thread_id FROM projection_agents WHERE agent_id = ? LIMIT 1", agentID)
