@@ -339,6 +339,12 @@ mod routines_once;
 #[path = "routine_results.rs"]
 mod routine_results;
 
+// `routine-quiet-answers-v1`: quiet is decided per run from the run
+// record (scheduled/script/webhook), not per routine — see
+// src/routine_quiet.rs. A quiet run emits only `quiet-turn-completed`.
+#[path = "routine_quiet.rs"]
+mod routine_quiet;
+
 #[path = "backup_models.rs"]
 mod backup_models;
 #[path = "instructions.rs"]
@@ -1092,6 +1098,7 @@ async fn dispatch_http(
                         "routines-once-v1",
                         "routine-flows-v1",
                         "routine-results-v1",
+                        "routine-quiet-answers-v1",
                         "pending-approval-v1",
                         "pending-prompts-v1",
                         "provider-default-v1",
@@ -1252,7 +1259,7 @@ async fn dispatch_http(
             let idle =
                 !crate::queue::is_busy(agent_id).await && matches!(ctx.turn.try_lock(), Ok(_guard));
             if idle {
-                let sent = send_chat(ctx, request_id, agent_id, &body).await?;
+                let sent = send_chat(ctx, request_id, agent_id, &body, false).await?;
                 // Bun `route-agent-conversation` answers 202 with the queued
                 // receipt only: `{messageId, deliveries:[{id, recipientBotId,
                 // status, position}]}` (wire keys, client converts
@@ -1344,7 +1351,8 @@ async fn dispatch_http(
                             }
                         }
                     }
-                    let sent = send_chat(ctx, request_id, agent_id, &json!({"text": text})).await?;
+                    let sent =
+                        send_chat(ctx, request_id, agent_id, &json!({"text": text}), false).await?;
                     Ok((
                         http_result(200, json!({"ok": true})),
                         text_frames(sent.event_frames),
@@ -4434,7 +4442,7 @@ async fn run_queued_turn(
         let ctx = ctx.clone();
         let agent = agent.to_string();
         let body = body.clone();
-        tokio::spawn(async move { send_chat(&ctx, "", &agent, &body).await })
+        tokio::spawn(async move { send_chat(&ctx, "", &agent, &body, false).await })
     };
     let deadline = std::time::Duration::from_secs(deadline_s);
     match tokio::time::timeout(deadline, &mut task).await {
@@ -4752,12 +4760,18 @@ struct SentChat {
 
 /// One chat turn through the existing ACP client — the same call the local
 /// `POST /v1/chat` handler makes (`Acp::prompt(text, workdir, timeout)`),
-/// serialised by a process-wide turn lock.
+/// serialised by a process-wide turn lock. A quiet turn (routine runs that
+/// `routine_quiet::run_is_quiet` marks) still runs and persists its
+/// answer, but emits no live notification event: no `turn-started`, no
+/// streamed delta, no retry card — only one `quiet-turn-completed`
+/// (`origin: "routine"`). User turns, retries, queued turns and task
+/// messages always pass `false`.
 async fn send_chat(
     ctx: &Ctx,
     _request_id: &str,
     agent_id: &str,
     body: &Value,
+    quiet: bool,
 ) -> Result<SentChat, RpcError> {
     let text_raw = body
         .get("text")
@@ -4917,7 +4931,11 @@ async fn send_chat(
     // while the turn runs. Without a sink (local/test contexts) the reply is
     // emitted as a single delta after the turn, as before.
     let base_seq = prep.base_seq;
-    let delta_task = if let Some(events) = ctx.events.clone() {
+    // A quiet turn streams nothing live: no `turn-started`, no deltas.
+    // The reply is still collected from `prompt()` and persisted below.
+    let delta_task = if quiet {
+        None
+    } else if let Some(events) = ctx.events.clone() {
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         ctx.acp.set_chunk_sink(Some(chunk_tx));
         let _ = emit_event(
@@ -4986,34 +5004,49 @@ async fn send_chat(
                 let _ = task.await;
             }
             if let Some(events) = ctx.events.as_ref() {
-                // The app turns this into the "try again" card on the message,
-                // with `retry-turn` behind it.
-                let _ = emit_event(
-                    events,
-                    json!({
-                        "type": "error",
-                        "botId": resolved_agent,
-                        "code": "turn_failed",
-                        "message": "O agente não conseguiu concluir este turno.",
-                        "retry": {
+                if quiet {
+                    // No retry card for a quiet run: only the quiet
+                    // completion, so the app knows the turn ended.
+                    let _ = emit_event(
+                        events,
+                        routine_quiet::quiet_turn_completed(
+                            &resolved_agent,
+                            &thread_id,
+                            &turn_id,
+                            "failed",
+                        ),
+                    )
+                    .await;
+                } else {
+                    // The app turns this into the "try again" card on the message,
+                    // with `retry-turn` behind it.
+                    let _ = emit_event(
+                        events,
+                        json!({
+                            "type": "error",
+                            "botId": resolved_agent,
+                            "code": "turn_failed",
+                            "message": "O agente não conseguiu concluir este turno.",
+                            "retry": {
+                                "turnId": turn_id,
+                                "attempts": 1,
+                                "models": [],
+                            },
+                        }),
+                    )
+                    .await;
+                    let _ = emit_event(
+                        events,
+                        json!({
+                            "type": "turn-completed",
+                            "botId": resolved_agent,
+                            "threadId": thread_id,
                             "turnId": turn_id,
-                            "attempts": 1,
-                            "models": [],
-                        },
-                    }),
-                )
-                .await;
-                let _ = emit_event(
-                    events,
-                    json!({
-                        "type": "turn-completed",
-                        "botId": resolved_agent,
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "status": "failed",
-                    }),
-                )
-                .await;
+                            "status": "failed",
+                        }),
+                    )
+                    .await;
+                }
             }
             return Err(RpcError::host_error("agent prompt failed"));
         }
@@ -5076,7 +5109,7 @@ async fn send_chat(
             frames.push(("events".to_string(), frame));
         }
     };
-    if streamed == 0 && !reply.is_empty() {
+    if !quiet && streamed == 0 && !reply.is_empty() {
         let revision = persisted_seq.unwrap_or_else(|| prep.base_seq.saturating_add(2));
         push_event(
             json!({
@@ -5099,25 +5132,43 @@ async fn send_chat(
     } else {
         "completed"
     };
-    push_event(
-        json!({
-            "type": "turn-completed",
-            "botId": resolved_agent,
-            "threadId": thread_id,
-            "turnId": turn_id,
-            "status": completed_status,
-        }),
-        &mut event_frames,
-    );
-    if let Some(seq) = persisted_seq {
+    if quiet {
+        // The only event a quiet run emits: the app reads it as a
+        // `turn-completed` with `quiet: true`. No delta carries the
+        // answer text, and no invalidation nudges a re-fetch.
+        if let Some(events) = ctx.events.as_ref() {
+            let _ = emit_event(
+                events,
+                routine_quiet::quiet_turn_completed(
+                    &resolved_agent,
+                    &thread_id,
+                    &turn_id,
+                    completed_status,
+                ),
+            )
+            .await;
+        }
+    } else {
         push_event(
             json!({
-                "type": "conversation-invalidated",
+                "type": "turn-completed",
                 "botId": resolved_agent,
-                "revision": seq,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "status": completed_status,
             }),
             &mut event_frames,
         );
+        if let Some(seq) = persisted_seq {
+            push_event(
+                json!({
+                    "type": "conversation-invalidated",
+                    "botId": resolved_agent,
+                    "revision": seq,
+                }),
+                &mut event_frames,
+            );
+        }
     }
 
     Ok(SentChat {
@@ -6262,7 +6313,10 @@ async fn load_routine_run(ctx: &Ctx, run_id: &str) -> Result<Value, RpcError> {
 }
 
 /// Runs the routine's instruction as a normal agent turn, then records the
-/// outcome on the run row.
+/// outcome on the run row. Whether the run is quiet comes from the stored
+/// run record (`routine_quiet::run_is_quiet`): a scheduled run is quiet,
+/// a manual test is not. A quiet run still persists its answer; it just
+/// emits no live notification event (see `send_chat`).
 async fn execute_routine_run(ctx: &Ctx, routine: &Value, run_id: &str) {
     finish_routine_run(ctx, run_id, "running", None).await;
     let agent_id = routine
@@ -6275,7 +6329,16 @@ async fn execute_routine_run(ctx: &Ctx, routine: &Value, run_id: &str) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let result = send_chat(ctx, "", &agent_id, &json!({"text": instruction})).await;
+    let quiet = load_routine_run(ctx, run_id)
+        .await
+        .map(|run| {
+            routine_quiet::run_is_quiet(
+                run.get("kind").and_then(Value::as_str).unwrap_or(""),
+                run.get("source").and_then(Value::as_str),
+            )
+        })
+        .unwrap_or(false);
+    let result = send_chat(ctx, "", &agent_id, &json!({"text": instruction}), quiet).await;
     match result {
         Ok(_) => finish_routine_run(ctx, run_id, "succeeded", None).await,
         Err(error) => {

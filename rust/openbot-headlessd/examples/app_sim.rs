@@ -2565,6 +2565,14 @@ async fn harness_crud_extras(
             && !capabilities.contains(&"mac-apps-limit-v1")
             && !capabilities.contains(&"workspace-only-process-limit-v1")
     }
+    fn compatibility_quiet_answers_ok(body: &Value) -> bool {
+        body.get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|capability| capability.as_str() == Some("routine-quiet-answers-v1"))
+            })
+    }
     let checks = vec![
         RouteCheck {
             name: "extras-memory-page",
@@ -5162,6 +5170,17 @@ async fn harness_crud_extras(
             status: 200,
             key: "absent",
             extra: Some(compatibility_absent_ok),
+        },
+        // Quiet routine answers: scheduled runs are quiet (per-run, from
+        // the run record), so the capability is announced.
+        RouteCheck {
+            name: "extras-compatibility-quiet-answers",
+            method: "GET",
+            path: "/v1/compatibility".into(),
+            body: json!({}),
+            status: 200,
+            key: "capabilities",
+            extra: Some(compatibility_quiet_answers_ok),
         },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;

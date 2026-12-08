@@ -358,7 +358,7 @@ async fn dispatch_task_message(
 ) -> Result<(Value, Vec<(String, crate::signal::Payload)>), RpcError> {
     let idle = !crate::queue::is_busy(agent_id).await && matches!(ctx.turn.try_lock(), Ok(_guard));
     if idle {
-        let sent = send_chat(ctx, "", agent_id, message_body).await?;
+        let sent = send_chat(ctx, "", agent_id, message_body, false).await?;
         let receipt = json!({
             "messageId": sent.message_id,
             "deliveries": [{
