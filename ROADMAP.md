@@ -1,11 +1,12 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at `43bed4d` (audited against the code on 2026-12-07): the remote path is complete
-and validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
-queue), the gate is green, and the host answers **85 % of daily use / 63 % of every
-screen**, advertising **63 capabilities** in `GET /v1/compatibility` (`src/rpc.rs:717`).
-The four P1-remainder capabilities (task/thread replies, with-files, requests, waits)
-landed on 2026-12-07, each with a unit test and a `remote-e2e` step.
+State at `72fc9a7` (2026-12-07): the remote path is complete and validated offline
+(pairing → auth → RPC → streaming chat → attachments → interrupt → queue), the gate is
+green, and the host answers **85 % of daily use / 63 % of every screen**, advertising
+**73 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`). The task/thread remainder
+(replies, with-files, requests, waits) and the routine batch (flows, results, run-command,
+flow stop, pause reasons, run places, one-shot routines, recovery) landed on 2026-12-07,
+each with a unit test and a `remote-e2e` step; the queue now persists pending deliveries.
 
 This file is the queue of what is left, ordered by what a person notices first. It is
 not a wish list: every item names the route or the file it touches.
@@ -126,12 +127,14 @@ Kept from the old slice B because they are served and useful: `agent-admin-v1`,
 `agent-session-settings-v1`, `agent-backup-models-v1`, `agent-folders-v1`, the per-agent
 limits, `background-processes-v1`, `storage-channel-v1` and the cache/compaction windows.
 
-What this does to the remaining work: the in-scope queue drops from 140 codecs to **~65**
-(routine extras 12, task/thread extras 6, and ~47 small UI/chat ones of which roughly half
-are marketplace/app-side and go too). The missing screens drop from ~9 to **2–3**: the
-Tasks tab remainder, the routine extras, and chat niceties (notification rules, queue UI,
-plan cards). The percentages in `README.md` still measure the app, not this scope, so they
-do not move — the *target* does.
+What this does to the remaining work: with the task/thread and routine batches closed on
+2026-12-07, the in-scope queue is **~35 codecs** — small chat/notification niceties, of
+which part has **no producer in this host** (`queue-hold-v1` needs a provider restart
+surface; `ui-blocks-v1`/`context-usage-v1` need agent tool-call data), so those stay
+unadvertised until a source exists instead of shipping a hollow field. The missing
+screens are down to **one**: chat niceties (notification rules, queue UI, ui-blocks).
+The percentages in `README.md` still measure the app, not this scope, so they do not move
+— the *target* does.
 
 ## P3 — optional
 
@@ -168,10 +171,10 @@ do not move — the *target* does.
 
 ## Tracking
 
-Order of work: **P1 remainder (replies/with-files/requests/waits) → routine extras → chat/notification niceties → release**, with P3 and I.5
-folded in when they are cheap. Each slice is its own branch/worktree, one atomic
+Order of work: **chat/notification niceties (only where a producer exists) → release**,
+with P3 folded in when it is cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
-before the merge — the same rule that produced `27a8db5`.
+before the merge — the same rule that produced `72fc9a7`.
 
 | Area | Now | After P2 |
 |---|---|---|

@@ -88,7 +88,7 @@ A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode 
 As porcentagens são a fatia da superfície do app que este host responde hoje. "Uso diário"
 pesa o que a pessoa realmente faz (parear, conversar, anexar, buscar, gerenciar agentes);
 "todas as telas" trata cada tela de ajuste/admin como igual. O número duro por trás delas:
-**63 capabilities anunciadas em `GET /v1/compatibility`** (59 antes da leva de task/thread de
+**73 capabilities anunciadas em `GET /v1/compatibility`** (63 antes da leva de rotinas/chat de
 2026-12-07), e uma capability só é anunciada quando todas as rotas dela existem.
 
 | Área | Pronto |

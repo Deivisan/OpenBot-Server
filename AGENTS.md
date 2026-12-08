@@ -97,7 +97,9 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   interrupt): pareamento, chat com streaming, interrupt/retry, anexos,
   criar/editar/apagar agente, modelo por agente, busca, reações, memórias, pins de
   mensagem e "novo chat". Rotinas têm CRUD e agendador próprio (30 s, no timezone
-  da rotina, dispara sem app conectado). A fila é em memória, com `edit`/`steer`/
+  da rotina, dispara sem app conectado). A fila persiste as entregas pendentes em
+  `projection_queue_deliveries` (`src/queue_store.rs`): restart não perde entrega, e o
+  turno interrompido volta como `queued` (nunca como `running` fantasma); `edit`/`steer`/
   `reorder`, prazo por turno e erro visível ao app.
 - Rust — superfícies fechadas em 2026-12-07: **tasks** (`agent-tasks-v1`: list/read/
   start/send/stop/close/reopen sobre `projection_agent_threads`, que **é** a tabela de
@@ -110,30 +112,34 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **63 capabilities anunciadas** (59 antes da leva de task/thread de 2026-12-07;
-  array em `src/rpc.rs:717`), de 294 codecs v1 do app. A leva de task/thread (replies,
-  with-files, requests, waits) entrou em 2026-12-07 com teste unitário e cobertura no
-  `remote-e2e`. **Completude: 85% do uso diário, 63% de todas as telas** — tabela por área
-  no `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
+- Rust — **73 capabilities anunciadas** (63 antes da leva de rotinas/chat de 2026-12-07;
+  array em `src/rpc.rs`), de 294 codecs v1 do app. Entraram em 2026-12-07, cada uma com
+  teste unitário e `check_step` no `remote-e2e`: replies/with-files/requests/waits,
+  `agent-plan-card-v1`, `routine-recovery-v1`, flow-stop/run-command/pause-reasons/
+  run-places, `routines-once-v1`, `routine-flows-v1`, `routine-results-v1` e
+  `agent-active-queues-v1`. **Completude: 85% do uso diário, 63% de todas as telas** —
+  tabela por área no `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
 - Rust — **escopo fechado em 2026-12-07**: o backend é só `opencode` e o aparelho é
   gerenciado pelo painel/`openbotctl`/updater do módulo, então **providers/MCP/skills
-  admin (45 codecs) e host admin (30) saem de escopo por decisão** (ROADMAP P2). Falta de
-  verdade, em ordem: extras de task/thread (replies, with-files, requests, waits — 6),
-  extras de rotina (flows/results/run-command — 12) e ~22 miúdos de chat/notificação
-  (notification rules, queue-hold, plan cards, ui-blocks, context-usage). Dos 248 codecs
-  ausentes, ~183 são fora de escopo; o alvo em escopo caiu de 140 para ~65.
+  admin (45 codecs) e host admin (30) saem de escopo por decisão** (ROADMAP P2). Extras de
+  task/thread e de rotina estão **fechados** (2026-12-07). Restam ~22 miúdos de
+  chat/notificação (notification rules, queue-hold, plan cards — feito —, ui-blocks,
+  context-usage), e parte deles **não tem produtor no host** (ex.: `queue-hold-v1`
+  depende de restart de provider; `ui-blocks-v1` de tool calls do agente), então a
+  resposta honesta é não anunciar até existir fonte. Dos 248 codecs ausentes, ~183 são
+  fora de escopo; o alvo em escopo caiu de 140 para ~35.
   Fora de escopo também: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
 - Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **144 testes** e 9
   blocos (shell, painel, controller, host mode, build release, `cargo test`, `smoke.sh`,
   `acp.sh`, `remote-e2e.sh`). O HEAD de referência é o último commit de `master`, que fica à
   frente de `origin/master` até o dono autorizar o push.
-- Aberto, registrado e não esquecido: a fila é em memória (restart descarta entregas —
-  persistência em curso, `src/queue_store.rs`) e Mobile Connect
-  (`getMobileConnectHost: () => null`) no fork. **Fechados em 2026-12-07**: `settings::mutate`
-  serializa o read-modify-write por seção (fim do lost update) e `delete_thread`/
-  `delete_agent` limpam também `projection_turns`, `_thread_activities`,
-  `projection_thread_read_baselines` (o nome real da tabela) e `_provider_sessions`.
+- Aberto, registrado e não esquecido: Mobile Connect (`getMobileConnectHost: () => null`)
+  no fork. **Fechados em 2026-12-07**: `settings::mutate` serializa o read-modify-write
+  por seção; `delete_thread`/`delete_agent` limpam também `projection_turns`,
+  `_thread_activities`, `projection_thread_read_baselines` e `_provider_sessions`; e a
+  fila persiste entregas pendentes (`src/queue_store.rs`), com restart reidratando como
+  `queued`.
 - Controller: modelo não é mais forçado; status com `stale`/`remote_signal`/`remote_peers`/`loopback`;
   painel não pinta "Desligado" sem prova; `openbotctl` acha o host Rust no fallback.
 - Host padrão é o Rust, agora **de fato**: `bun/install.sh` semeia
