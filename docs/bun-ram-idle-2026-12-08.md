@@ -94,6 +94,17 @@ Rodin `serve --stdio` 221 MB, wrappers ~12 MB — **tree ≈ 595–607 MB**. The
 agent pair dropped 409 MB → **273 MB** (−136 MB). Recomputed Go estimate
 below: host ~40–80 MB + Rodin pair ~273 MB ≈ **tree ~325–365 MB idle**.
 
+### ACP lifecycle note (same day, later)
+
+The ACP pair is **lazy**: it spawns for the provider check/session work and
+exits again in idle (observed live: host-only idle ≈ 289–330 MB with no ACP
+child; with the Rodin pair spawned ≈ 595–607 MB tree). So a single-sample
+"total RAM" reading depends on whether an agent session is alive — the
+panel now always shows host and OpenCode agent as separate values with the
+tree total as their sum, instead of one blended number. The host-only
+figures above (mean ≈353 MB, range 315–375 MB) are the Bun host process
+alone and are unaffected by this lifecycle.
+
 ## Go host estimate (planning numbers, not measured)
 
 Assumption: a **full Go host** in the Bun host's role (control socket, Team
