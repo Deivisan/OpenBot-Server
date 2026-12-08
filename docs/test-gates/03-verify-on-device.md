@@ -81,6 +81,29 @@ Nada disso reinicia produção. Para provar a persistência da fila, use instân
 isolada (`OPENBOT_HEADLESS_CONTROL_DIR`/`OPENBOT_HEADLESS_WORKDIR` em `/tmp`):
 enfileirar, matar o host, subir de novo e ver a entrega voltar como `queued`.
 
+## 8. Superfície de chat/UI (2026-12-07)
+
+No app, com o host Rust ativo:
+
+1. **Memórias**: abrir a tela de memórias do agente (pagina por `id`), criar uma
+   memória, marcá-la `essential`, ver `usedBytes` subir e `budgetBytes` ser **8192**;
+   apagar todas as memórias do agente (a rota `DELETE` da coleção) e confirmar que a
+   lista esvazia.
+2. **Busca de mensagem**: buscar uma palavra que exista no chat (`/v1/messages/search-threads`)
+   e abrir o resultado; repetir com duas palavras (colapso de espaço).
+3. **Ajustes por agente**: alternar **novo chat** e **memória embutida**; fechar e
+   reabrir a tela para confirmar o round-trip.
+4. **Cores de chat**, **não lidos desde o cursor**, **busca de arquivos** e **arquivos
+   do usuário**: abrir as telas e confirmar que carregam sem erro.
+5. **Fast mode**: a lista de modelos vem **vazia** — é o esperado (o ACP não expõe
+   service tier); a tela não pode quebrar.
+6. **Custom agents**: a tela deve mostrar erro claro (400 "unavailable"), nunca spinner
+   infinito; a capability não aparece em `/v1/compatibility`.
+7. **Apagar histórico**: apagar o histórico de um agente e confirmar que o agente
+   continua existindo (com thread nova) e as tasks dele somem.
+
+Nada disso reinicia produção.
+
 ## O que ainda não está feito (por decisão, não é regressão)
 
 - **Mobile Connect** no host headless retorna `null` (issue #9) — é o único item de app
