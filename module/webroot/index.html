@@ -787,8 +787,13 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     text($('#m-temp-batt'), unknown ? '—' : fmtTemp(tempBatt), true);
     text($('#m-batt-sub'), unknown ? '' : (p.battery_pct !== undefined && p.battery_pct !== '' ? p.battery_pct + '%' : '') + (p.charging && p.charging !== 'Discharging' ? ((p.battery_pct ? ' · ' : '') + t('carregando')) : ''));
     var hd = $('#health-dot');
-    hd.className = 'hdot' + (!unknown && running && ((!isNaN(tempCpu) && tempCpu >= 85) || (!isNaN(tempBatt) && tempBatt >= 45) || (!isNaN(devPct) && devPct >= 92)) ? ' bad'
-      : (!unknown && running && ((!isNaN(tempCpu) && tempCpu >= 70) || (!isNaN(devPct) && devPct >= 85))) ? ' warn'
+    // Junction thresholds recalibrated for a phone SoC (2026-12-08): cpu-*
+    // zones legitimately burst to 80-90C under sustained load (Dimensity
+    // trips are at 119C), so warn starts at 80 and bad at 92 — the values
+    // are real, the old 70/85 alarms fired permanently under normal work.
+    // Battery (cell temp, deci-degrees converted in openbotctl): warn 45, bad 52.
+    hd.className = 'hdot' + (!unknown && running && ((!isNaN(tempCpu) && tempCpu >= 92) || (!isNaN(tempBatt) && tempBatt >= 52) || (!isNaN(devPct) && devPct >= 92)) ? ' bad'
+      : (!unknown && running && ((!isNaN(tempCpu) && tempCpu >= 80) || (!isNaN(tempBatt) && tempBatt >= 45) || (!isNaN(devPct) && devPct >= 85))) ? ' warn'
       : (!unknown && running) ? ' ok' : '');
     var cpuKnown = !unknown && p.cpu_pct !== undefined && p.cpu_pct !== '';
     var cpu = Math.min(100, Math.max(0, Number(p.cpu_pct || 0)));

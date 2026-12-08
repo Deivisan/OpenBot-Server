@@ -18,6 +18,23 @@ for g in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   grep -qw sugov_ext "${g%/*}/scaling_available_governors" 2>/dev/null && echo sugov_ext > "$g" 2>/dev/null || true
 done
 
+# GPU devfreq cap (thermal, owner decision 2026-12-08): sustained junction
+# temps sit in the 80s under load; capping the Mali max_freq at 450 MHz
+# (of 520) pulls the GPU die down with a small sustained-perf cost. The
+# powerhal periodically restores max_freq, so a background loop re-applies
+# it — a one-shot write does not stick (measured on rodin). CPU
+# scaling_max_freq is NOT capped here: the MTK powerhal owns it outright
+# (writes are silently reverted), and tripping the 119C passive trips via
+# sysfs has no cooling bindings to act on. Backgrounded like the other
+# boot daemons; runs regardless of the host autostart toggle below.
+(
+  while true; do
+    cur=$(cat /sys/class/devfreq/13000000.mali/max_freq 2>/dev/null)
+    [ "$cur" != "450000000" ] && echo 450000000 > /sys/class/devfreq/13000000.mali/max_freq 2>/dev/null
+    sleep 20
+  done
+) >/dev/null 2>&1 &
+
 [ "$(cat "$STATE/autostart" 2>/dev/null || echo 1)" = 0 ] && { echo "autostart desligado"; exit 0; }
 [ -e "$STATE/manual-stop" ] && { echo "stop manual ativo"; exit 0; }
 
