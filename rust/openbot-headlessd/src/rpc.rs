@@ -898,6 +898,7 @@ async fn dispatch_http(
                         "conversation-file-search-v1",
                         "storage-user-files-v1",
                         "conversation-unread-from-v1",
+                        "conversation-unread",
                         "chat-history-v1",
                         "agent-active-queues-v1",
                         "agent-plan-card-v1",
@@ -1150,7 +1151,9 @@ async fn dispatch_http(
             Ok((http_result(200, json!({})), Vec::new()))
         }
         // Read state: the app marks a conversation read/unread and expects the
-        // resulting state back (badges).
+        // resulting state back (badges). Failures (unknown agent, unreadable
+        // DB) surface as errors instead of a zero state: a zero state after
+        // marking unread would clear the badge the app just asked to raise.
         ("POST", ["v1", "agents", agent_id, "conversation", "read"])
         | ("POST", ["v1", "agents", agent_id, "conversation", "unread"]) => {
             let read = normalized.ends_with("/read");
@@ -1159,20 +1162,14 @@ async fn dispatch_http(
                 .and_then(Value::as_str)
                 .filter(|id| is_identifier(id))
                 .map(str::to_string);
-            match mark_conversation_read(
+            let state = mark_conversation_read(
                 ctx,
                 agent_id,
                 if read { through.as_deref() } else { None },
                 read,
             )
-            .await
-            {
-                Ok(state) => Ok((http_result(200, state), Vec::new())),
-                Err(_) => Ok((
-                    http_result(200, empty_read_state(Value::String(agent_id.to_string()))),
-                    Vec::new(),
-                )),
-            }
+            .await?;
+            Ok((http_result(200, state), Vec::new()))
         }
         // Agent memories: list/create/update/delete (agent-memories-v1).
         ("GET", ["v1", "agents", agent_id, "memories"]) => {
@@ -5479,7 +5476,12 @@ pub(super) async fn update_agent_runtime(
 
 /// Marks the conversation read up to `through` (latest message when absent)
 /// or clears the read state. Single-user host: any member id in the row works
-/// for our own `conversation-reads` projection.
+/// for our own `conversation-reads` projection. The answer is always the
+/// resulting state recomputed from the stored cursor
+/// (`threads::conversation_read_state`): after marking unread the cursor is
+/// gone, so every visible agent message of the thread counts as unread —
+/// the old code answered `unreadCount: 0` here, which contradicted the badge
+/// the app shows from the same state.
 async fn mark_conversation_read(
     ctx: &Ctx,
     agent_id: &str,
@@ -5496,7 +5498,7 @@ async fn mark_conversation_read(
             &format!("DELETE FROM projection_thread_reads WHERE thread_id = {tid};"),
         )
         .await;
-        return Ok(empty_read_state(Value::Null));
+        return Ok(threads::conversation_read_state(ctx, &thread_id).await);
     }
     let through_id = match through {
         Some(id) => id.to_string(),
@@ -5532,7 +5534,7 @@ async fn mark_conversation_read(
             .to_string()
     };
     if through_id.is_empty() {
-        return Ok(empty_read_state(Value::Null));
+        return Ok(threads::conversation_read_state(ctx, &thread_id).await);
     }
     let script = format!(
         "BEGIN IMMEDIATE;\n\
@@ -5550,11 +5552,7 @@ async fn mark_conversation_read(
     if sqlite_exec(ctx, &script).await.is_err() {
         eprintln!("rpc: conversation read write failed");
     }
-    Ok(json!({
-        "unreadCount": 0,
-        "firstUnreadMessageId": Value::Null,
-        "throughMessageId": through_id,
-    }))
+    Ok(threads::conversation_read_state(ctx, &thread_id).await)
 }
 
 fn empty_read_state(through: Value) -> Value {
@@ -8458,6 +8456,117 @@ mod tests {
             unpinned["result"]["body"]["pins"].as_array().unwrap().len(),
             0
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conversation_unread_counts_everything_after_clearing_the_cursor() {
+        let dir = scratch("rpc-conv-unread");
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+                 title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, \
+                 message_id TEXT NOT NULL, turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, \
+                 item_type TEXT, created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, \
+                 message_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
+                 group_start TEXT, group_first INTEGER, group_id TEXT, turn_rank INTEGER, \
+                 PRIMARY KEY(thread_id, message_id));\
+                 CREATE TABLE projection_thread_reads (thread_id TEXT NOT NULL, \
+                 member_id TEXT NOT NULL, through_message_id TEXT, updated_at TEXT NOT NULL, \
+                 PRIMARY KEY(thread_id, member_id));\
+                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+                 '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);\
+                 INSERT INTO projection_threads VALUES ('t-1','agent-1','Conversa',NULL,\
+                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',3);\
+                 INSERT INTO projection_thread_messages VALUES \
+                 ('t-1','m-1',NULL,'assistant','completed','final_answer',\
+                 '2026-01-01T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"primeira\"}',1,\
+                 NULL,NULL,NULL,NULL),\
+                 ('t-1','m-2',NULL,'assistant','completed','final_answer',\
+                 '2026-01-01T00:01:00.000Z',2,'{\"id\":\"m-2\",\"text\":\"segunda\"}',2,\
+                 NULL,NULL,NULL,NULL),\
+                 ('t-1','m-3',NULL,'agent','completed','final_answer',\
+                 '2026-01-01T00:02:00.000Z',3,'{\"id\":\"m-3\",\"text\":\"terceira\"}',3,\
+                 NULL,NULL,NULL,NULL);\
+                 INSERT INTO projection_thread_reads VALUES \
+                 ('t-1','local','m-1','2026-01-02T00:00:00.000Z');",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "conversation unread fixture");
+        let ctx = ctx_for(&dir);
+
+        // Marking unread clears the cursor: all three agent messages count.
+        let unread = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "conv-unread-1",
+                    "POST",
+                    "/v1/agents/agent-1/conversation/unread",
+                    json!({}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(unread["result"]["status"], 200, "{unread}");
+        assert_eq!(
+            unread["result"]["body"],
+            json!({
+                "unreadCount": 3,
+                "firstUnreadMessageId": "m-1",
+                "throughMessageId": Value::Null,
+            }),
+            "{unread}"
+        );
+
+        // Marking read through m-2 leaves only m-3 unread.
+        let read = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "conv-unread-2",
+                    "POST",
+                    "/v1/agents/agent-1/conversation/read",
+                    json!({"throughMessageId": "m-2"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(read["result"]["status"], 200, "{read}");
+        assert_eq!(
+            read["result"]["body"],
+            json!({
+                "unreadCount": 1,
+                "firstUnreadMessageId": "m-3",
+                "throughMessageId": "m-2",
+            }),
+            "{read}"
+        );
+
+        // An unknown agent is a 404, not a zero state.
+        let missing = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "conv-unread-3",
+                    "POST",
+                    "/v1/agents/nope/conversation/unread",
+                    json!({}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(missing["error"]["status"], 404, "{missing}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
