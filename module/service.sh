@@ -11,6 +11,13 @@ mkdir -p "$STATE" 2>/dev/null
 exec >> "$LOG" 2>&1
 echo "=== service $(date '+%F %T') ==="
 
+# CPU governor: sugov_ext when the kernel offers it (stock schedutil stays as
+# the fallback). Best-effort at boot — a denied /sys write never fails the boot.
+for g in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+  [ -f "$g" ] || continue
+  grep -qw sugov_ext "${g%/*}/scaling_available_governors" 2>/dev/null && echo sugov_ext > "$g" 2>/dev/null || true
+done
+
 [ "$(cat "$STATE/autostart" 2>/dev/null || echo 1)" = 0 ] && { echo "autostart desligado"; exit 0; }
 [ -e "$STATE/manual-stop" ] && { echo "stop manual ativo"; exit 0; }
 

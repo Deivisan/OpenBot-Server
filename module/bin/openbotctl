@@ -20,8 +20,19 @@ STATE=${OPENBOT_MODULE_STATE:-/data/adb/openbot}
 VERSION=0.0.2
 ARCH=${ARCH_ROOT:-/data/arch}
 ENTER=${OPENBOT_HEADLESS_ENTRY:-/usr/local/bin/openbot-headless}
-HOST_LOG=$ARCH/var/lib/openbot/openbot-headless.log
 MODLOG=$STATE/module.log
+
+# Host log path from the live conf: the Rust host logs to openbot-headlessd.log
+# and the Bun host to openbot-headless.log — hardcoding either one shows the
+# panel a stale log whenever the other host is serving.
+host_log_path() {
+  local line
+  line=$(grep '^OPENBOT_HEADLESS_LOG=' "$ARCH/etc/openbot-headless.conf" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+  case "$line" in
+    /*) printf '%s%s' "$ARCH" "$line" ;;
+    *) printf '%s' "$ARCH/var/lib/openbot/openbot-headless.log" ;;
+  esac
+}
 
 # toybox timeout não executa funções do shell: o chroot vai escrito em cada uso.
 ENV_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -244,10 +255,11 @@ cmd_off() {
 }
 
 cmd_logs() {
-  local n=${1:-40} json=${2:-} body
+  local n=${1:-40} json=${2:-} body host_log
+  host_log=$(host_log_path)
   case "$n" in ''|*[!0-9]*) n=40 ;; esac
   body="$(
-    if [ -r "$HOST_LOG" ]; then tail -n "$n" "$HOST_LOG"; else echo "(sem log do host em $HOST_LOG)"; fi
+    if [ -r "$host_log" ]; then tail -n "$n" "$host_log"; else echo "(sem log do host em $host_log)"; fi
     if [ -r "$MODLOG" ]; then echo; echo "── módulo ($MODLOG)"; tail -n 10 "$MODLOG"; fi
   )"
   if [ "$json" = "--json" ] || [ "${1:-}" = "--json" ]; then
