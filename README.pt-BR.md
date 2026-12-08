@@ -88,8 +88,8 @@ A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode 
 As porcentagens são a fatia da superfície do app que este host responde hoje. "Uso diário"
 pesa o que a pessoa realmente faz (parear, conversar, anexar, buscar, gerenciar agentes);
 "todas as telas" trata cada tela de ajuste/admin como igual. O número duro por trás delas:
-**82 capabilities anunciadas em `GET /v1/compatibility`** (73 antes da leva de chat/UI de
-2026-12-07), e uma capability só é anunciada quando todas as rotas dela existem. Auditoria
+**84 capabilities anunciadas em `GET /v1/compatibility`** (73 antes da leva de chat/UI de
+2026-12-07; 82 antes do registro de pendentes de 2026-12-08), e uma capability só é anunciada quando todas as rotas dela existem. Auditoria
 rota-a-rota em 2026-12-07 fechou as últimas capabilities anunciadas com rota faltando
 (páginas de `agent-memories-v1`, models do `agent-fast-mode-v1`) e deixou
 **nenhuma capability anunciada sem rota**; a cobertura, o que resta em escopo e as

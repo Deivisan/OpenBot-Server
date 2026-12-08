@@ -3,7 +3,7 @@
 State at `1f7a0d2` (2026-12-07): the remote path is complete and validated offline
 (pairing → auth → RPC → streaming chat → attachments → interrupt → queue), the gate is
 green, and the host answers **85 % of daily use / 63 % of every screen**, advertising
-**82 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`). The task/thread remainder
+**84 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`). The task/thread remainder
 (replies, with-files, requests, waits), the routine batch (flows, results, run-command,
 flow stop, pause reasons, run places, one-shot routines, recovery) and the chat/UI batch
 (agent access, chat colors, unread-from, file search, history delete, user files, memory
@@ -125,14 +125,14 @@ host has a producer for it*:
 | ~~Unread counts~~ **done** | `conversation-unread-from-v1` | `projection_thread_reads` + messages |
 | ~~File search~~ **done** | `conversation-file-search-v1` | message/attachment projections |
 | ~~History delete~~ **done** | `chat-history-v1` (channel routes → honest 404) | thread cleanup |
-| Pending prompts | `pending-prompts-v1` — route answers `{prompts: []}`, **not advertised** | ACP session exposes nothing |
+| ~~Pending prompts~~ **done** | `pending-prompts-v1` — held `session/request_permission` calls projected as question cards | pending registry (`src/pending_registry.rs`) |
 | ~~User files~~ **done** | `storage-user-files-v1` | attachment/draft store |
 | ~~New chat / builtin memory~~ **done** | `agent-new-chat-v1`, `agent-builtin-memory-v1` | agent settings store |
 | Custom agents | `custom-agents-v1` → **honest 400**, not advertised (the Bun host does the same without a spawner) | no spawner |
 | ~~Thread search~~ **done** | `thread-message-search-v1` | message projections |
 | ~~Memory pages~~ **done** | `agent-memories-v1` page/selection/inclusion + `DELETE` clear-all | `projection_agent_memories` + `agent_memory_selections` |
 | ~~Fast-mode models~~ **done** | `agent-fast-mode-v1` `/models` → `{models: []}` (ACP has no service tiers) | ACP model cache |
-| Approvals | `pending-approval-v1`, `phone-feedback-v1` | **no producer**: the ACP client answers `session/request_permission` immediately and the codec has no reply route |
+| ~~Approvals~~ **done** (`pending-approval-v1`; `phone-feedback-v1` still open) | `pending-approval-v1` — held `session/request_permission` calls, read + respond routes | pending registry (`src/pending_registry.rs`) |
 | Context compaction | `context-compact-v1` | **no producer**: the ACP agent exposes no compaction method |
 | Queue window | `queue-window-v1` | **no route**: the contract only marks the capability; the snapshot already carries `position` |
 | Model visibility kept | `model-visibility-kept-v1` | **no producer**: `kept()` filters the app's model registry by `listing === "kept"`; the ACP catalog carries no `listing` metadata, so the only honest answer is an empty list — the capability stays unadvertised |
