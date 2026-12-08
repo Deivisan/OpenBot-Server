@@ -178,3 +178,58 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   no kilo-gateway; thinking oculto consome o orçamento de saída (max_tokens ≥ 1024);
   **máximo 5 concorrentes**; commitar assim que `cargo check` passar. Detalhes em
   `AGENTS.local.md` (ignorado pelo git).
+- **Bugs do peer com o app corrigidos em 2026-12-08** (detalhes e evidências em
+  [`docs/device-bugs-2026-12-08.md`](docs/device-bugs-2026-12-08.md)): falha de
+  auth fecha **só o peer**, nunca o socket Signal; `event-reset{nextSequence}`
+  antes do primeiro evento de cada peer; flush/entrega **só pós-auth** (+ purge
+  de `rpc` pendente ao cair a conexão); `sqlite3` CLI com `-cmd ".timeout 5000"`;
+  **todo limite de string do wire é em unidades UTF-16** (JS `.length`) —
+  usar `truncate_utf16`/`utf16_len_ok`, nunca contagem de chars; `routine_wire`
+  emite `botId` (a projeção do cliente descarta `agentId`) e a listagem
+  recorrente **exclui `kind:"once"`** (one-shot só nos endpoints
+  `routines-once/*`, builder próprio em `routines_once.rs`). Sintoma unificado:
+  peer morria ~1s após autenticar em todo burst da sidebar.
+- **Build/deploy (decisão do dono): compilar na nuvem, implantar o artefato.**
+  O job `rust-aarch64` do CI cross-builda o binário do aparelho (com cache por
+  job — `key: x86_64|aarch64` — e tempos no job summary). Fluxo: push →
+  `gh run download <id>` → smoke com o artefato em `target/release/` →
+  backup em `/root/openbot-backup-*` → install atômico →
+  `openbot-host-mode rust`. **Não compilar no aparelho por padrão**; `cargo`
+  local só com pedido explícito. `codegen-units=8` (`a27dd42`): binário +11%
+  (9.977.392 → 11.081.856 B), RSS ocioso igual (~15 MB).
+- Governador `sugov_ext` ativo e persistido no boot pelo módulo
+  (`service.sh`, `9905cc7`); tetos por cluster 2,1 / 3,0 / 3,25 GHz.
+
+## Debugging no aparelho (2026-12-08)
+
+- **Captura de frames**: `OPENBOT_HEADLESS_DEBUG_FRAMES=1` no conf vivo força
+  log `[signal] app-in/app-out kind=…` (com requestId) em
+  `/var/lib/openbot/openbot-headlessd.log` — a resposta inválida é o último
+  `app-out` antes de um `peer connection state=closed`. O controller repassa
+  a variável (`cd72d47`). Desligar = remover a linha do conf + restart.
+- **Support log do app**:
+  `/data/data/run.openbot.mobile/cache/support-log-v2.jsonl` (via
+  `/proc/1/root/…`). Filtrar pelo host id do **DeiviCel**
+  (`2f99b6a7-9699-448d-a6af-103175631e4a`); o segundo servidor cadastrado
+  (`d619c241-…`, DeiviHome) é outro PC — não confundir.
+- **Tour no monitor virtual**: MCP do NetHunTech
+  (`tools/virtual-display-mcp`, stdio JSON-RPC; driver em
+  `/tmp/opencode/vd_driver.py`): `vd_start` → `vd_open_app` → `vd_tap` →
+  `vd_screenshot`. O teclado Hex não renderiza no virtual; `vd_text` injeta
+  texto sem IME visível.
+- **Forense de shape**: replicar o builder Rust em Python sobre cópia
+  read-only do DB e validar com os validadores TS de
+  `packages/contracts` (fork `~/Projetos/openbot-0850`) via bun — foi assim
+  que caíram o UTF-16 do snapshot e o `kind:"once"`/`botId` das rotinas.
+- **Frida**: server presente (`/data/local/tmp/frida-server`, env em
+  `NetHunTech/scripts/frida/README_env.sh`), mas o attach é bloqueado pelo
+  ptrace scope deste aparelho — a captura pelo host (acima) é o caminho.
+- **Rotas ainda faltantes** (app chama, host responde 400 honesto — inventário
+  e contagens em [`docs/device-bugs-2026-12-08.md`](docs/device-bugs-2026-12-08.md)):
+  `push-notifications/android-registration` (a cada burst!), `workflows/list`,
+  `admin/host/local-servers`, `GET analytics`, `admin/skills/list`,
+  `usage-credits/list`, `admin/providers/accounts/*`, `mcp-servers`,
+  `host/personality`, `connectors/*`. Latência sob rajada: spawn de `sqlite3`
+  por query (mitigado com busy-timeout; fix estrutural = conexão persistente).
+- Endpoints locais sem WebRTC:
+  `curl --unix-socket /run/openbot-headless/control.sock http://openbot/v1/{status,metrics,models,logs}`.
