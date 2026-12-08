@@ -123,6 +123,13 @@ code=$(curl -sS --max-time 30 -o "$run/chat.json" -w '%{http_code}' \
 [ "$code" = "502" ] && ok "chat without agent answers 502" || no "chat without agent answered $code"
 grep -q '"error"' "$run/chat.json" 2>/dev/null && ok "chat error is JSON" || no "chat error body"
 
+code=$(curl -sS --max-time 30 -D "$run/chat-stream.headers" -o "$run/chat-stream.sse" -w '%{http_code}' \
+  -X POST -H 'content-type: application/json' \
+  -d '{"text":"ping","timeout_s":5,"stream":true}' --unix-socket "$sock" http://x/v1/chat || true)
+[ "$code" = "200" ] && ok "chat stream answers 200" || no "chat stream answered $code"
+grep -qi 'content-type: text/event-stream' "$run/chat-stream.headers" && ok "chat stream is event-stream" || no "chat stream content-type"
+grep -q '"type":"error"' "$run/chat-stream.sse" && ok "chat stream error event" || no "chat stream body"
+
 t0=$(date +%s)
 kill -TERM "$pid"
 while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
