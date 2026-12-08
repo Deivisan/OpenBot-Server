@@ -114,6 +114,8 @@ mod chat_colors;
 mod agent_access;
 #[path = "file_search.rs"]
 mod file_search;
+#[path = "thread_search.rs"]
+mod thread_search;
 #[path = "user_files.rs"]
 mod user_files;
 #[path = "unread_from.rs"]
@@ -831,6 +833,7 @@ async fn dispatch_http(
                         "agent-waits-v1",
                         "agent-thread-replies-v1",
                         "agent-thread-files-v1",
+                        "thread-message-search-v1",
                         "chat-colors-v1",
                         "agent-access-v1",
                         "conversation-file-search-v1",
@@ -933,6 +936,13 @@ async fn dispatch_http(
             let page = load_conversation_page(ctx, agent_id, &query).await?;
             Ok((http_result(200, page), Vec::new()))
         }
+        // thread-message-search-v1: conversation messages whose text holds
+        // the query, over the same projection and exclusions as the fork
+        // (`src/thread_search.rs`).
+        ("POST", ["v1", "messages", "search-threads"]) => Ok((
+            http_result(200, thread_search::search(ctx, &body).await?),
+            Vec::new(),
+        )),
         ("POST", ["v1", "agents", agent_id, "messages"]) => {
             // Fast path unchanged: an idle agent with a free turn lock runs
             // synchronously and answers after the turn, as before. When a
