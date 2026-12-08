@@ -1008,7 +1008,20 @@ async fn dispatch_http(
                         "custom-provider-edit-v1",
                         "custom-provider-harness-v1",
                     ],
-                    "absent": [],
+                    // V10 `absent`: baseline capabilities this host never
+                    // serves (host-admin design §5; Bun
+                    // `team-api-server.ts:3669-3670`). `mac-apps-limit-v1`
+                    // is absent off macOS and `workspace-only-process-
+                    // limit-v1` is absent where processes cannot be
+                    // confined; this host is a Linux chroot on Android, so
+                    // both hold permanently. Deferred/blocked capabilities
+                    // (key rotation, notification rules, instance transfer)
+                    // are NOT absent: they are pending decisions, not
+                    // confirmed never-servable.
+                    "absent": [
+                        "mac-apps-limit-v1",
+                        "workspace-only-process-limit-v1",
+                    ],
                 }),
             ),
             Vec::new(),
@@ -9158,6 +9171,42 @@ mod tests {
         assert_eq!(frame["result"]["status"], 200);
         assert_eq!(frame["result"]["body"]["protocol"]["minimum"], 9);
         assert_eq!(frame["result"]["body"]["protocol"]["maximum"], 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compatibility_absent_lists_unservable_markers() {
+        // V10 `absent` (host-admin design §5): the two baseline markers
+        // this host can never serve — not macOS, and the chroot cannot
+        // confine processes. Neither may be announced either.
+        let dir = scratch("rpc-compat-absent");
+        let ctx = ctx_for(&dir);
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("c1", "GET", "/v1/compatibility", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200);
+        let body = &frame["result"]["body"];
+        let absent: Vec<&str> = body
+            .get("absent")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            absent,
+            ["mac-apps-limit-v1", "workspace-only-process-limit-v1"]
+        );
+        let capabilities: Vec<&str> = body
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(!capabilities.contains(&"mac-apps-limit-v1"));
+        assert!(!capabilities.contains(&"workspace-only-process-limit-v1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
