@@ -107,6 +107,8 @@ mod thread_send;
 mod pending_prompts;
 #[path = "chat_colors.rs"]
 mod chat_colors;
+#[path = "agent_access.rs"]
+mod agent_access;
 #[path = "active_queues.rs"]
 mod active_queues;
 #[path = "plan_card.rs"]
@@ -817,6 +819,7 @@ async fn dispatch_http(
                         "agent-thread-replies-v1",
                         "agent-thread-files-v1",
                         "chat-colors-v1",
+                        "agent-access-v1",
                         "agent-active-queues-v1",
                         "agent-plan-card-v1",
                         "routine-recovery-v1",
@@ -1848,6 +1851,19 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "chat-colors", "set"]) => Ok((
             http_result(200, chat_colors::set(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // agent-access-v1: the per-agent access levels and the roles that
+        // grant them. The snapshot reports the paired owner's `mine` for
+        // every listed agent; `set` is revision-guarded (409 conflict when
+        // stale), an agent missing from the projection is a 404 and a
+        // malformed body a 400 (src/agent_access.rs).
+        ("POST", ["v1", "agent-access"]) => Ok((
+            http_result(200, agent_access::read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-access", "set"]) => Ok((
+            http_result(200, agent_access::set(ctx, &body).await?),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
