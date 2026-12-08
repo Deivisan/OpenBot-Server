@@ -294,6 +294,15 @@ check_step extras-unread-from
 check_step extras-file-search
 check_step extras-user-files
 check_step extras-pending-prompts
+check_step extras-memory-page
+check_step extras-memory-selection
+check_step extras-memory-inclusion
+check_step extras-thread-search
+check_step extras-agent-new-chat
+check_step extras-agent-new-chat-set
+check_step extras-agent-builtin-memory
+check_step extras-fast-mode-models
+check_step extras-custom-agents
 check_step extras-chat-history
 
 say "--- extras summary ---"

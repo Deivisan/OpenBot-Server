@@ -2287,6 +2287,95 @@ async fn harness_crud_extras(
     xverdict(&mut failures, "extras-pending-prompts", &prompts, ok,
         format!("status={:?} body={}", xstatus(&prompts), short_json(&xbody(&prompts))));
 
+    // --- memory pages, thread search, agent toggles, custom agents ----------
+    let memory_page = xreq(
+        rpc, rx, "sim-x-memory-page", "POST", "/v1/agent-memories/page",
+        json!({"agentId": agent_id, "after": null}),
+    )
+    .await;
+    let ok = xstatus(&memory_page) == Some(200)
+        && xbody(&memory_page).get("memories").and_then(Value::as_array).is_some();
+    xverdict(&mut failures, "extras-memory-page", &memory_page, ok,
+        format!("status={:?} body={}", xstatus(&memory_page), short_json(&xbody(&memory_page))));
+
+    let memory_selection = xreq(
+        rpc, rx, "sim-x-memory-selection", "POST", "/v1/agent-memories/selection",
+        json!({"agentId": agent_id, "after": null}),
+    )
+    .await;
+    let ok = xstatus(&memory_selection) == Some(200)
+        && xbody(&memory_selection).get("selections").and_then(Value::as_array).is_some()
+        && xbody(&memory_selection).get("budgetBytes").and_then(Value::as_u64) == Some(8192);
+    xverdict(&mut failures, "extras-memory-selection", &memory_selection, ok,
+        format!("status={:?} body={}", xstatus(&memory_selection), short_json(&xbody(&memory_selection))));
+
+    let memory_inclusion = xreq(
+        rpc, rx, "sim-x-memory-inclusion", "POST", "/v1/agent-memories/inclusion",
+        json!({"agentId": agent_id, "changes": []}),
+    )
+    .await;
+    let ok = xstatus(&memory_inclusion) == Some(200);
+    xverdict(&mut failures, "extras-memory-inclusion", &memory_inclusion, ok,
+        format!("status={:?}", xstatus(&memory_inclusion)));
+
+    let thread_search = xreq(
+        rpc, rx, "sim-x-thread-search", "POST", "/v1/messages/search-threads",
+        json!({"query": "seed"}),
+    )
+    .await;
+    let ok = xstatus(&thread_search) == Some(200)
+        && xbody(&thread_search).get("results").and_then(Value::as_array).is_some()
+        && xbody(&thread_search).get("total").and_then(Value::as_u64).is_some_and(|total| total >= 2);
+    xverdict(&mut failures, "extras-thread-search", &thread_search, ok,
+        format!("status={:?} body={}", xstatus(&thread_search), short_json(&xbody(&thread_search))));
+
+    let new_chat = xreq(
+        rpc, rx, "sim-x-new-chat", "POST", "/v1/admin/agents/new-chat",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let ok = xstatus(&new_chat) == Some(200) && xbody(&new_chat).get("allowNewChat").is_some();
+    xverdict(&mut failures, "extras-agent-new-chat", &new_chat, ok,
+        format!("status={:?} body={}", xstatus(&new_chat), short_json(&xbody(&new_chat))));
+
+    let new_chat_set = xreq(
+        rpc, rx, "sim-x-new-chat-set", "POST", "/v1/admin/agents/new-chat/update",
+        json!({"agentId": agent_id, "allowNewChat": true}),
+    )
+    .await;
+    let ok = xstatus(&new_chat_set) == Some(200)
+        && xbody(&new_chat_set).get("allowNewChat").and_then(Value::as_bool) == Some(true);
+    xverdict(&mut failures, "extras-agent-new-chat-set", &new_chat_set, ok,
+        format!("status={:?} body={}", xstatus(&new_chat_set), short_json(&xbody(&new_chat_set))));
+
+    let memory_toggle = xreq(
+        rpc, rx, "sim-x-builtin-memory", "POST", "/v1/admin/agents/builtin-memory",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let ok = xstatus(&memory_toggle) == Some(200)
+        && xbody(&memory_toggle).get("memory").and_then(Value::as_bool) == Some(true);
+    xverdict(&mut failures, "extras-agent-builtin-memory", &memory_toggle, ok,
+        format!("status={:?} body={}", xstatus(&memory_toggle), short_json(&xbody(&memory_toggle))));
+
+    let fast_models = xreq(
+        rpc, rx, "sim-x-fast-models", "POST", "/v1/agent-fast-mode/models", json!({}),
+    )
+    .await;
+    let ok = xstatus(&fast_models) == Some(200)
+        && xbody(&fast_models).get("models").and_then(Value::as_array).is_some();
+    xverdict(&mut failures, "extras-fast-mode-models", &fast_models, ok,
+        format!("status={:?} body={}", xstatus(&fast_models), short_json(&xbody(&fast_models))));
+
+    // custom agents: no spawner in this host, so the Bun-parity answer is 400.
+    let custom_agents = xreject(
+        rpc, rx, "sim-x-custom-agents", "POST", "/v1/admin/custom-agents/list", json!({}),
+    )
+    .await;
+    let ok = xstatus(&custom_agents) == Some(400);
+    xverdict(&mut failures, "extras-custom-agents", &custom_agents, ok,
+        format!("status={:?}", xstatus(&custom_agents)));
+
     // History delete runs last on purpose: it drops this agent's threads, so
     // nothing below may depend on them.
     let history = xreq(
