@@ -33,6 +33,7 @@ use std::time::Instant;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -179,6 +180,8 @@ struct ChatIn {
     text: String,
     #[serde(default)]
     timeout_s: Option<u64>,
+    #[serde(default)]
+    stream: bool,
 }
 
 async fn v1_chat(State(app): State<Arc<App>>, Json(body): Json<ChatIn>) -> Response {
@@ -190,12 +193,15 @@ async fn v1_chat(State(app): State<Arc<App>>, Json(body): Json<ChatIn>) -> Respo
         )
             .into_response();
     }
-    let _turn = app.turn.lock().await;
-    let started = Instant::now();
-    let cwd = app.workdir.to_string_lossy().to_string();
     // The turn holds the mutex: an unbounded client timeout would block every other
     // chat and the model endpoint. 10 minutes is the ceiling.
     let timeout = body.timeout_s.unwrap_or(180).min(600);
+    if body.stream {
+        return v1_chat_stream(app, text, timeout).await;
+    }
+    let _turn = app.turn.lock().await;
+    let started = Instant::now();
+    let cwd = app.workdir.to_string_lossy().to_string();
     match app.acp.prompt(&text, &cwd, timeout).await {
         Ok((reply, stop)) => Json(json!({
             "reply": reply,
@@ -209,6 +215,86 @@ async fn v1_chat(State(app): State<Arc<App>>, Json(body): Json<ChatIn>) -> Respo
         )
             .into_response(),
     }
+}
+
+/// SSE payload for one assistant text chunk of a streaming `/v1/chat` turn.
+fn chat_delta_payload(text: &str) -> Value {
+    json!({"type": "delta", "text": text})
+}
+
+/// SSE payload closing a streaming `/v1/chat` turn. The reply text already
+/// arrived as `delta` events; this carries only the stop reason and timing.
+fn chat_done_payload(stop_reason: &str, ms: u64) -> Value {
+    json!({"type": "done", "stop_reason": stop_reason, "ms": ms})
+}
+
+/// SSE payload for a failed streaming `/v1/chat` turn.
+fn chat_error_payload(error: &str, ms: u64) -> Value {
+    json!({"type": "error", "error": error, "ms": ms})
+}
+
+/// Streaming `/v1/chat` (`"stream": true`): assistant text arrives as SSE
+/// `delta` events while the turn runs, then a `done` event (`stop_reason`,
+/// `ms`) or an `error` event. The turn mutex is held by the streaming task
+/// until the turn truly ends, so a disconnect cannot free the turn while the
+/// agent is still answering — the next turn would share one session.
+/// `POST /v1/cancel` stops a streaming turn the same way it stops a normal
+/// one; a dropped SSE connection cancels it too.
+async fn v1_chat_stream(app: Arc<App>, text: String, timeout: u64) -> Response {
+    // Owned guard: it moves into the streaming task and is released when the
+    // turn ends (a borrowed guard cannot outlive this handler).
+    let turn_guard = Arc::clone(&app.turn).lock_owned().await;
+    let acp = Arc::clone(&app.acp);
+    let cwd = app.workdir.to_string_lossy().to_string();
+
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    acp.set_chunk_sink(Some(chunk_tx));
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+
+    let acp_task = Arc::clone(&acp);
+    tokio::spawn(async move {
+        let started = Instant::now();
+        // Forward assistant chunks to the SSE consumer as they arrive. A
+        // failed send means the consumer left: stop the turn, but keep the
+        // mutex until it actually ends (below).
+        let forward_acp = Arc::clone(&acp_task);
+        let forward_tx = event_tx.clone();
+        let forward = tokio::spawn(async move {
+            let mut chunk_rx = chunk_rx;
+            while let Some(text) = chunk_rx.recv().await {
+                if forward_tx
+                    .send(Event::default().data(chat_delta_payload(&text).to_string()))
+                    .is_err()
+                {
+                    let _ = forward_acp.cancel().await;
+                    break;
+                }
+            }
+        });
+        let result = acp_task.prompt(&text, &cwd, timeout).await;
+        // No more chunks will arrive once the sink is cleared; the forwarder
+        // drains what is buffered and then ends.
+        acp_task.set_chunk_sink(None);
+        let _ = forward.await;
+        let ms = started.elapsed().as_millis() as u64;
+        let event = match result {
+            Ok((_reply, stop)) => {
+                Event::default().data(chat_done_payload(&stop, ms).to_string())
+            }
+            Err(e) => {
+                Event::default().data(chat_error_payload(&e.to_string(), ms).to_string())
+            }
+        };
+        let _ = event_tx.send(event);
+        drop(turn_guard);
+    });
+
+    let stream = futures_util::stream::unfold(event_rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|event| (Ok::<Event, axum::Error>(event), rx))
+    });
+    Sse::new(stream).into_response()
 }
 
 #[derive(Deserialize)]
@@ -464,5 +550,25 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_stream_payloads_carry_type_text_stop_and_timing() {
+        let delta = chat_delta_payload("hello");
+        assert_eq!(delta["type"], "delta");
+        assert_eq!(delta["text"], "hello");
+        let done = chat_done_payload("end_turn", 123);
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["stop_reason"], "end_turn");
+        assert_eq!(done["ms"], 123);
+        let error = chat_error_payload("boom", 45);
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["error"], "boom");
+        assert_eq!(error["ms"], 45);
     }
 }

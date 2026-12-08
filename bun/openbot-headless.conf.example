@@ -3,6 +3,8 @@
 # OPENBOT_HEADLESS_BUN=/var/lib/openbot/.config/OpenBot/provider-runtimes/bun/linux-arm64/1.4.5/bin/bun
 # Host padrao: o Rust. Sem a linha abaixo, o controller sobe o host Bun.
 # OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd
+# Sem aquecimento do agente no boot (a arvore fica ~1 MB ate o primeiro turno):
+# OPENBOT_HEADLESS_WARMUP=0
 # OPENBOT_HEADLESS_MODEL=opencode/deepseek-v4.1-flash-free
 # OPENBOT_HEADLESS_USER_DATA=/var/lib/openbot/.config/OpenBot
 # OPENBOT_HEADLESS_LOG=/var/lib/openbot/openbot-headless.log
