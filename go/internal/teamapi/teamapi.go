@@ -403,5 +403,21 @@ func capabilityDefs() []CapabilityDef {
 			},
 			Announced: false,
 		},
+		{
+			Name: "live-voice-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/live-voice/start"},
+				{Method: "POST", Path: "/v1/live-voice/stop"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "live-voice-account-v1",
+			Routes: []RouteRef{
+				{Method: "GET", Path: "/v1/admin/providers/accounts/live-voice"},
+				{Method: "POST", Path: "/v1/admin/providers/accounts/live-voice/update"},
+			},
+			Announced: false,
+		},
 	}
 }

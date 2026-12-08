@@ -130,6 +130,11 @@ func decodeAgentID(body json.RawMessage) (string, error) {
 //     (SessionSettings in settings.go); it is attached by
 //     Router.WithSessionSettings at startup, until when the routes stay
 //     honest-400 and the capability unannounced.
+//   - live-voice start/stop and the account settings/update have a
+//     producer (voice.LiveVoice in livevoice.go); it is attached by
+//     Router.WithLiveVoice at startup, only after LiveVoice.Ready
+//     reports a signed-in ChatGPT account, until when the routes stay
+//     honest-400 and the capabilities unannounced.
 //   - the routines REST routes need the routines store validation plus
 //     the scheduler runtime that makes routines fire.
 func routes(store Store) []Route {
@@ -170,5 +175,9 @@ func routes(store Store) []Route {
 		{Method: "POST", Pattern: "/v1/routines-once/list", Capability: "routines-once-v1"},
 		{Method: "POST", Pattern: "/v1/routines-once/create", Capability: "routines-once-v1"},
 		{Method: "POST", Pattern: "/v1/routines-once/update", Capability: "routines-once-v1"},
+		{Method: "POST", Pattern: "/v1/live-voice/start", Capability: "live-voice-v1"},
+		{Method: "POST", Pattern: "/v1/live-voice/stop", Capability: "live-voice-v1"},
+		{Method: "GET", Pattern: "/v1/admin/providers/accounts/live-voice", Capability: "live-voice-account-v1"},
+		{Method: "POST", Pattern: "/v1/admin/providers/accounts/live-voice/update", Capability: "live-voice-account-v1"},
 	}
 }
