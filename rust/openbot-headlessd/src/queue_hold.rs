@@ -1,49 +1,85 @@
-// Compiling and testing the projection is the point of this module, but no
-// route calls it yet (see the header): the host has no hold source.
-#![allow(dead_code)]
-
 //! Queue hold projection (`queue-hold-v1` / `queue-hold-sign-in-v1`).
 //!
 //! Mirrors `withQueueHold` in
-//! `packages/contracts/src/team-protocol/queue-hold-v1.ts`. There is no
-//! route behind the capability: the `hold` field is additive on a delivery
-//! snapshot (`{agentId, deliveries, hold?}`) while the agent is paused.
-//! Only `provider-restart` (and `sign-in` when that capability is served)
+//! `packages/contracts/src/team-protocol/queue-hold-v1.ts`. The `hold`
+//! field is additive on a delivery snapshot
+//! (`{agentId, deliveries, hold?}`) while the agent is paused. Only
+//! `provider-restart` (and `sign-in` when that capability is served)
 //! survives projection; `provider` is kept only when it is a valid agent
 //! provider ref; the sending side drops a hold that carries no provider;
 //! an unknown reason is dropped rather than invented.
 //!
-//! # Why this module is not wired and the capability is not announced
+//! # Hold source
 //!
-//! The Bun host derives these holds from real lifecycle state
-//! (`providers.isReplacingCli` for `provider-restart`, the drain scheduler's
-//! `ownChatHold === "sign-in"` for the sign-in reason). This host has
-//! neither: it has no provider-replacement tracking and no drain/sign-in
-//! hold, and it exposes no `restart-provider` / `cancel-provider-restart`
-//! route. Announcing `queue-hold-v1` with no source of `hold` would be a
-//! capability the client can never observe, so the snapshot builders in
-//! `rpc.rs` do not call [`apply`] and the compatibility array in `rpc.rs`
-//! stays as it is. The projection is kept compiled and tested so that a
-//! future hold source only needs the source plus the calls, not the rules.
+//! The `provider-restart` hold comes from the host itself: the app calls
+//! `POST /v1/agents/{id}/providers/restart` when it restarts a provider
+//! CLI and `POST /v1/agents/{id}/providers/cancel-restart` when the swap
+//! ends. That is the host-side analogue of the Bun host's
+//! `providers.isReplacingCli` — this host has no provider-swap lifecycle
+//! of its own, so the hold is set and cleared by those routes and lives
+//! in memory only (a host restart drops it, like the Bun flag). The
+//! snapshot builders in `rpc.rs` call [`apply`] through `queue_snapshot`
+//! with the stored hold, and the capability is announced.
 //!
-//! `sign-in` is not served either; it is still reached through the
-//! `sign_in` flag so the rule is tested ahead of that capability.
+//! `sign-in` is not served: it needs the drain scheduler's hold
+//! (`ownChatHold === "sign-in"` in the Bun host), which does not exist
+//! here. It is still reached through the `sign_in` flag so the rule is
+//! tested ahead of that capability.
+
+use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
 /// `AgentProviderRef` (`agent-providers.ts`) is a known id or a foreign id.
 /// Every known id matches `PROVIDER_ID_PATTERN` (`^[a-z][a-z0-9-]{0,63}$`),
 /// so the union is exactly that pattern.
-fn is_provider_ref(value: &Value) -> bool {
-    let Some(text) = value.as_str() else {
-        return false;
-    };
+pub(super) fn is_provider_id(text: &str) -> bool {
     let bytes = text.as_bytes();
     matches!(bytes.first(), Some(b) if b.is_ascii_lowercase())
         && bytes.len() <= 64
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn is_provider_ref(value: &Value) -> bool {
+    value.as_str().is_some_and(is_provider_id)
+}
+
+/// Provider-restart holds, one per agent, set by the `restart-provider`
+/// route and cleared by `cancel-provider-restart` (or a host restart).
+/// In-memory only: the hold is lifecycle state, like the Bun host's
+/// `providers.isReplacingCli`, not a persisted delivery.
+static HOLDS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Value>>> =
+    std::sync::OnceLock::new();
+
+fn holds() -> &'static std::sync::Mutex<HashMap<String, Value>> {
+    HOLDS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Records that `agent_id`'s provider `provider` is restarting. The
+/// provider was validated by the route; the projection still drops it on
+/// read when it is not a valid ref, so a stale value can never surface.
+pub(super) fn set_restart(agent_id: &str, provider: &str) {
+    if let Ok(mut holds) = holds().lock() {
+        holds.insert(
+            agent_id.to_string(),
+            json!({"reason": "provider-restart", "provider": provider}),
+        );
+    }
+}
+
+/// Clears the agent's restart hold, if any. Idempotent: clearing an
+/// agent with no hold is a no-op.
+pub(super) fn clear(agent_id: &str) {
+    if let Ok(mut holds) = holds().lock() {
+        holds.remove(agent_id);
+    }
+}
+
+/// The agent's stored hold source value, if one is set.
+pub(super) fn current(agent_id: &str) -> Option<Value> {
+    holds().lock().ok()?.get(agent_id).cloned()
 }
 
 /// The projected hold for one source value (`v1Hold` in the contract).
@@ -238,5 +274,40 @@ mod tests {
         );
         apply(&mut bare, None, false, true);
         assert_eq!(bare["hold"]["reason"], "provider-restart");
+    }
+
+    #[test]
+    fn provider_ids_follow_the_wire_pattern() {
+        assert!(is_provider_id("opencode"));
+        assert!(is_provider_id("my-cli"));
+        assert!(is_provider_id("a"));
+        assert!(is_provider_id(&"a".repeat(64)));
+        assert!(!is_provider_id(""));
+        assert!(!is_provider_id("Opencode"));
+        assert!(!is_provider_id("NOT A REF"));
+        assert!(!is_provider_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn restart_hold_is_stored_per_agent_and_cleared() {
+        let agent = "hold-store-agent";
+        let other = "hold-store-other";
+        assert_eq!(current(agent), None);
+        set_restart(agent, "opencode");
+        assert_eq!(
+            current(agent),
+            Some(json!({"reason": "provider-restart", "provider": "opencode"}))
+        );
+        // Another agent is untouched.
+        assert_eq!(current(other), None);
+        set_restart(other, "claude");
+        assert_eq!(current(other).as_ref().unwrap()["provider"], "claude");
+        // Clearing one leaves the other; clearing twice is a no-op.
+        clear(agent);
+        assert_eq!(current(agent), None);
+        assert_eq!(current(other).as_ref().unwrap()["provider"], "claude");
+        clear(other);
+        clear(other);
+        assert_eq!(current(other), None);
     }
 }
