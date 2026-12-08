@@ -4022,6 +4022,7 @@ async fn load_routines(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
          FROM projection_agent_routines r \
          LEFT JOIN projection_routine_triggers t ON t.routine_id = r.routine_id \
          WHERE r.agent_id = {agent} \
+           AND COALESCE(json_extract(t.schedule_json, '$.kind'), '') <> 'once' \
          ORDER BY r.created_at DESC, r.routine_id DESC LIMIT 200;",
         agent = sql_lit(agent_id)
     );
@@ -4045,6 +4046,13 @@ fn routine_wire(row: &Value) -> Option<Value> {
         .and_then(Value::as_str)
         .and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_else(|| json!({"kind": "daily", "time": "09:00"}));
+    // The recurring-list wire contract has no `once` schedule (one-shots are
+    // served by the routines-once routes) and requires a trigger row: either
+    // defect invalidates the whole list response on the client.
+    let trigger_id = row.get("trigger_id").and_then(Value::as_str)?;
+    if trigger_id.is_empty() || schedule.get("kind").and_then(Value::as_str) == Some("once") {
+        return None;
+    }
     let mut routine = json!({
         "id": id,
         "agentId": agent_id,
@@ -4054,7 +4062,7 @@ fn routine_wire(row: &Value) -> Option<Value> {
         "active": row.get("active").and_then(Value::as_i64).unwrap_or(0) != 0,
         "timezone": timezone,
         "trigger": {
-            "id": row.get("trigger_id").cloned().unwrap_or(Value::Null),
+            "id": trigger_id,
             "routineId": id,
             "schedule": schedule,
             "nextRunAt": row.get("next_run_at").cloned().unwrap_or(Value::Null),
@@ -7722,6 +7730,16 @@ mod tests {
         });
         let run = routine_run_wire(&run_row).expect("run wire");
         assert_eq!(run.get("botId").and_then(Value::as_str), Some("agent-1"));
+        // One-shot schedules belong to the routines-once routes: the
+        // recurring wire contract rejects kind=once, so it must not leak
+        // into this builder's output (it would poison the whole list).
+        let mut once_row = row.clone();
+        once_row["schedule_json"] =
+            json!("{\"kind\":\"once\",\"date\":\"2026-12-24\",\"time\":\"18:00\"}");
+        assert!(routine_wire(&once_row).is_none());
+        let mut triggerless = row.clone();
+        triggerless["trigger_id"] = Value::Null;
+        assert!(routine_wire(&triggerless).is_none());
     }
 
     #[test]
