@@ -711,15 +711,15 @@ async fn command_save(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
             return Err(invalid_request("draft member is not a known agent"));
         }
     }
-    let mut stored = match existing {
+    let stored = match existing {
         Some(mut stored) => {
             // Update: draft fields replace the channel's, revision + 1,
             // `createdAt` and `archived` preserved.
+            let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
             if let Some(map) = stored.as_object_mut() {
                 for (key, value) in draft.as_object().unwrap() {
                     map.insert(key.clone(), value.clone());
                 }
-                let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
                 map.insert("revision".to_string(), json!(revision + 1));
             }
             stored
@@ -768,8 +768,8 @@ async fn command_save(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
         if draft_members.iter().any(|id| id == owner) {
             continue;
         }
+        let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
         if let Some(map) = task.as_object_mut() {
-            let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
             map.insert("state".to_string(), json!("paused"));
             map.insert("revision".to_string(), json!(revision + 1));
             map.insert(
@@ -815,8 +815,8 @@ async fn command_archive(ctx: &Ctx, channel_id: &str, archive: bool) -> Result<V
             if task_terminal(&task) {
                 continue;
             }
+            let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
             if let Some(map) = task.as_object_mut() {
-                let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
                 map.insert("state".to_string(), json!("paused"));
                 map.insert("revision".to_string(), json!(revision + 1));
             }
@@ -835,9 +835,9 @@ async fn command_archive(ctx: &Ctx, channel_id: &str, archive: bool) -> Result<V
             script.push_str(&save_task_sql(&task)?);
         }
     }
+    let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
     if let Some(map) = stored.as_object_mut() {
         map.insert("archived".to_string(), json!(archive));
-        let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
         map.insert("revision".to_string(), json!(revision + 1));
     }
     script.push_str(&save_channel_sql(&stored)?);
@@ -1051,8 +1051,8 @@ async fn create_channel_message(
                 let state = task.get("state").and_then(Value::as_str).unwrap_or("");
                 if state == "paused" || state == "failed" {
                     let mut task = task.clone();
+                    let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
                     if let Some(map) = task.as_object_mut() {
-                        let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
                         // The message id is allocated below; filled in after.
                         map.insert("state".to_string(), json!("queued"));
                         map.insert("revision".to_string(), json!(revision + 1));
@@ -1065,17 +1065,17 @@ async fn create_channel_message(
     }
     let message_id = new_uuid();
     for task in resumed.iter_mut() {
+        let mut sources: Vec<Value> = task
+            .get("sourceMessageIds")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        sources.push(json!(&message_id));
+        if sources.len() > 31 {
+            sources = sources.split_off(sources.len() - 31);
+        }
         if let Some(map) = task.as_object_mut() {
             map.insert("requestMessageId".to_string(), json!(&message_id));
-            let mut sources: Vec<Value> = task
-                .get("sourceMessageIds")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            sources.push(json!(&message_id));
-            if sources.len() > 31 {
-                sources = sources.split_off(sources.len() - 31);
-            }
             map.insert("sourceMessageIds".to_string(), Value::Array(sources));
         }
     }
@@ -1203,8 +1203,8 @@ async fn create_channel_message(
             ));
         }
     }
+    let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
     if let Some(map) = stored.as_object_mut() {
-        let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
         map.insert("revision".to_string(), json!(revision + 1));
     }
     script.push_str(&save_channel_sql(&stored)?);
@@ -1382,8 +1382,9 @@ async fn command_task(
     };
     let mut script = String::from("BEGIN IMMEDIATE;\n");
     for mut task in affected {
+        let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        let is_selected = task.get("id").and_then(Value::as_str) == Some(task_id.as_str());
         if let Some(map) = task.as_object_mut() {
-            let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
             match kind {
                 "stop" => {
                     map.insert("state".to_string(), json!("paused"));
@@ -1397,9 +1398,7 @@ async fn command_task(
                     map.insert("state".to_string(), json!("queued"));
                     map.insert("error".to_string(), Value::Null);
                     map.insert("assignmentCount".to_string(), json!(0));
-                    if kind == "reassign"
-                        && task.get("id").and_then(Value::as_str) == Some(task_id.as_str())
-                    {
+                    if kind == "reassign" && is_selected {
                         map.insert(
                             "ownerAgentId".to_string(),
                             json!(recipient.clone().unwrap_or_default()),
@@ -1412,8 +1411,8 @@ async fn command_task(
         script.push_str(&save_task_sql(&task)?);
     }
     let mut stored = stored;
+    let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
     if let Some(map) = stored.as_object_mut() {
-        let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
         map.insert("revision".to_string(), json!(revision + 1));
     }
     script.push_str(&save_channel_sql(&stored)?);
@@ -2245,8 +2244,8 @@ async fn complete_channel_task(ctx: &Ctx, task: &Value, outcome: &Result<String,
             sql_lit(&reply_json)
         ));
     }
+    let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
     if let Some(map) = task.as_object_mut() {
-        let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
         map.insert("state".to_string(), json!(state));
         map.insert("revision".to_string(), json!(revision + 1));
         map.insert(
@@ -2271,8 +2270,8 @@ async fn complete_channel_task(ctx: &Ctx, task: &Value, outcome: &Result<String,
         ));
     }
     if let Ok(Some(mut stored)) = load_channel_json(ctx, channel_id).await {
+        let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
         if let Some(map) = stored.as_object_mut() {
-            let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
             map.insert("revision".to_string(), json!(revision + 1));
         }
         if let Ok(sql) = save_channel_sql(&stored) {
@@ -2481,8 +2480,8 @@ async fn run_queued_channel_tasks(ctx: &Ctx) {
             if current.get("state").and_then(Value::as_str) != Some("queued") {
                 continue;
             }
+            let revision = current.get("revision").and_then(Value::as_u64).unwrap_or(0);
             if let Some(map) = current.as_object_mut() {
-                let revision = current.get("revision").and_then(Value::as_u64).unwrap_or(0);
                 map.insert("state".to_string(), json!("running"));
                 map.insert("revision".to_string(), json!(revision + 1));
             }
