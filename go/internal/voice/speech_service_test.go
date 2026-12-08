@@ -203,10 +203,13 @@ func TestSpeechServiceStatus(t *testing.T) {
 		t.Errorf("xai status = %+v", st)
 	}
 
-	// Unknown model: error/model-unavailable.
+	// Unknown model: error/model-unavailable. The preference store
+	// normalizes an unknown model ID to the default (Bun parity), so
+	// the gate is exercised on the in-memory settings, not via the store.
 	unknown := def
 	unknown.ModelID = "nope"
 	svc = speechServiceWith(t, unknown, "")
+	svc.settings.ModelID = "nope"
 	if st := svc.Status(); st.Phase != PhaseError || !strings.Contains(*st.Message, "model-unavailable") {
 		t.Errorf("unknown status = %+v", st)
 	}
@@ -363,6 +366,9 @@ func TestSpeakUnknownModelUnavailable(t *testing.T) {
 	settings := DefaultSpeechSettings()
 	settings.ModelID = "nope"
 	svc := speechServiceWith(t, settings, "")
+	// The store normalizes an unknown model ID to the default (Bun
+	// parity); exercise the gate on the in-memory settings.
+	svc.settings.ModelID = "nope"
 	_, err := svc.Speak(context.Background(), SpeechInput{Text: "hi", Language: SpeechLanguage("en")})
 	if !isVoiceErrCode(err, "model-unavailable") {
 		t.Errorf("unknown model speak err = %v, want model-unavailable", err)
