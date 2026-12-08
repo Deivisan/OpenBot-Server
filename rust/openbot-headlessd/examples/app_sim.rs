@@ -2543,6 +2543,7 @@ async fn harness_crud_extras(
     }
     fn provider_cancel_restart_ok(body: &Value) -> bool {
         body.get("hold").is_none()
+    }
     fn channels_list_ok(body: &Value) -> bool {
         body.is_array()
     }
