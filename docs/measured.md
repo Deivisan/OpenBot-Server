@@ -162,3 +162,12 @@ marginal FAIL (452/713MB vs 450/700 budgets) during boot-phase settling —
 recorded honestly in issue #19's closure; the settled long-idle re-sample
 (plugged in, pair exited) is tracked in #25 and is the number to recalibrate
 against, with the reason written here when it lands.
+
+**Settled re-sample (2026-12-08 evening, preliminary #25)**: plugged in and
+idle at 965–1088 s uptime with the ACP pair exited — `ram-idle-sample.sh`
+7×20 s, `agent_state` empty in all 7: host = tree **418.3 MB** mean (range
+417–419), threads 18.7 (13–23), cpu 0.1%. Inside the 450/700 budgets: the
+boot-phase marginal FAIL above is GC settling, not growth, so no budget
+recalibration is warranted. Still pending in #25: the long-lock push latency
+measurement (owner/device) and the formal re-sample once every front is
+implemented.

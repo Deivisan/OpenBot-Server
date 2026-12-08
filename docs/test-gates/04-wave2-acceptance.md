@@ -371,3 +371,43 @@ Itens decididos pelo dono a partir da lista "o que deixamos de fora":
 Comandante Droid: os itens 9/10 são os únicos do seu escopo futuro próximo
 (medir, não implementar). 3/5/7 são frentes de código do orquestrador/fork —
 não testar até as issues entrarem em execução ou o dono pedir reteste.
+
+### Orquestrador — rodada pós-wave2 investigada e implementada (2026-12-08, noite)
+
+5 frentes despachadas e integradas pelo orquestrador. **Nada deployado** —
+o host do aparelho segue no pin `e65d5921e7` até ordem do dono. Nada para o
+Comandante testar no aparelho nesta rodada; registro aqui pra histórico e
+pra não re-testar o que já tem prova.
+
+- **#23 live voice (Codex, conta ChatGPT Go do dono)**: wiring gated no fork
+  (branch `feat/livevoice-gated` @ `49f32af`, pushada, NÃO mergeada no pin).
+  Flag `OPENBOT_HEADLESS_LIVE_VOICE` desligada = comportamento atual;
+  ligada = capability `live-voice-v1` anunciada e relay real. Gate meu:
+  `voice-check` PASS (OFF→400 nomeado; ON sem binário→409 `signIn` nomeado).
+  Falta do dono: instalar Codex ≥0.156 no chroot + sign-in device-code.
+- **#21 browser/CDP**: bridge spike em `tools/browser-bridge/` (Server
+  branch `feat/browser-bridge-spike` @ `7d9749a`, pushada). Cliente CDP +
+  RPC do Rodin implementados; selftest falha limpo sem Chrome (esperado).
+  Teste real exige Chrome num PC com `--remote-debugging-port=9222`.
+- **#24 badge**: PR upstream aberto —
+  https://github.com/nightly-labs/openbot/pull/26726 (payload selado ganha
+  `unreadCount` aditivo; Android passa a `setBadgeCount`). Aguardando review.
+- **#22 TTS**: PR upstream aberto —
+  https://github.com/nightly-labs/openbot/pull/26732 (contrato
+  `voice-speech-v1` + rota `POST /v1/voice/speak`, desktop wired; consumidor
+  mobile documentado como follow-up no corpo do PR). Aguardando review.
+- **#20 captura**: PR upstream aberto (só contrato) —
+  https://github.com/nightly-labs/openbot/pull/26724 alarga os validadores
+  pra `platform:"android"`/`runtime:"android-capture"`. Implementação no
+  fork só depois do merge+sync. Achado: `screencap` via chroot KSU e
+  scrcpy-server já provados no aparelho — sem APK/Shizuku/MediaProjection.
+- **#25 higiene (prévia do orquestrador)**: RAM assentada plugado medida —
+  host-only **418,3 MB** (7×20 s, par ACP encerrado, dentro do orçamento
+  450/700; o FAIL marginal era fase de boot/GC). Número em
+  `docs/measured.md`. Resta formal: push com tela bloqueada por tempo longo
+  (dono) + reamostra final com tudo implementado.
+
+Comandante: quando o dono autorizar deploy do #23 (após instalar Codex +
+sign-in), o reteste é: flag ON → abrir conversa de voz no app → falar →
+esperar transcript + resposta falada; erro de cota deve aparecer nomeado,
+nunca sessão muda.
