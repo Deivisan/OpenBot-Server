@@ -2797,6 +2797,42 @@ async fn harness_crud_extras(
             key: "",
             extra: None,
         },
+        RouteCheck {
+            name: "extras-whatsapp-status",
+            method: "POST",
+            path: "/v1/connectors/whatsapp/status".into(),
+            body: json!({}),
+            status: 200,
+            key: "connected",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-github-status",
+            method: "POST",
+            path: "/v1/connectors/github/status".into(),
+            body: json!({}),
+            status: 200,
+            key: "connected",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-onepassword-status",
+            method: "POST",
+            path: "/v1/connectors/onepassword/status".into(),
+            body: json!({}),
+            status: 200,
+            key: "connected",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-bitwarden-status",
+            method: "POST",
+            path: "/v1/connectors/bitwarden/status".into(),
+            body: json!({}),
+            status: 200,
+            key: "connected",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 

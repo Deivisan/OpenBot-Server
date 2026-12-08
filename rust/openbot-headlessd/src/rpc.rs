@@ -143,6 +143,11 @@ mod admin_lists;
 // none of it. See src/host_surface.rs.
 #[path = "host_surface.rs"]
 mod host_surface;
+// Connector status (`POST /v1/connectors/<name>/status`): honest
+// `{"connected": false}`, deliberately not announced — no connector is
+// configured on this host. See src/connectors.rs.
+#[path = "connectors.rs"]
+mod connectors;
 #[path = "plan_card.rs"]
 mod plan_card;
 #[path = "routine_actions.rs"]
@@ -2519,6 +2524,28 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "client", "focus"]) => Ok((
             http_result(200, host_surface::client_focus(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Connector status (`POST /v1/connectors/<name>/status`, 1 probe
+        // each): answers `{"connected": false}` because no connector is
+        // configured on this host; not an announced capability. Only the
+        // `status` sub-route is implemented — other whatsapp sub-routes
+        // need their exact paths from the client first.
+        // See src/connectors.rs.
+        ("POST", ["v1", "connectors", "whatsapp", "status"]) => Ok((
+            http_result(200, connectors::status(ctx, &body, "whatsapp").await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "connectors", "github", "status"]) => Ok((
+            http_result(200, connectors::status(ctx, &body, "github").await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "connectors", "onepassword", "status"]) => Ok((
+            http_result(200, connectors::status(ctx, &body, "onepassword").await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "connectors", "bitwarden", "status"]) => Ok((
+            http_result(200, connectors::status(ctx, &body, "bitwarden").await?),
             Vec::new(),
         )),
         _ => Err(RpcError::unsupported(
