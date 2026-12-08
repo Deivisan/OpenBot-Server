@@ -2686,7 +2686,7 @@ async fn harness_crud_extras(
             path: "/v1/push-notifications/android-registration".into(),
             body: json!({}),
             status: 200,
-            key: "registrations",
+            key: "",
             extra: None,
         },
         RouteCheck {
@@ -2695,7 +2695,7 @@ async fn harness_crud_extras(
             path: "/v1/push-notifications/threads".into(),
             body: json!({}),
             status: 200,
-            key: "threads",
+            key: "",
             extra: None,
         },
         RouteCheck {

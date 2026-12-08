@@ -5,22 +5,23 @@
 //! 2026-12-08 measurement) registers the device token for push delivery.
 //! The Bun host accepts the registration, but delivery itself is absent
 //! (no sender — see `docs/audit-2026-12-06.md` §8.2), and this host has
-//! neither a sender nor a registration store. Storing a token that can
-//! never be used would be fabricated state, so the honest answer is the
-//! codec's empty shape: `{"registrations": []}`.
+//! neither a sender nor a registration store. The contract response is
+//! `empty` (`{}`), so the honest answer is `{}` — there is no list to
+//! return. The request carries 9 fields (`serverId, token, secret,
+//! locale, away, level, mutedUntil, preview, sound`); this host only
+//! checks the body is an object.
 //!
-//! `POST /v1/push-notifications/threads` lists the threads with push
-//! registrations; with no registrations there are none: `{"threads": []}`.
+//! `POST /v1/push-notifications/threads` is a SET, not a list: the app
+//! sends `{replies: bool}` and the contract answers `empty` (`{}`).
 //!
 //! Neither route is an announced capability: a client that does not see
 //! them will not offer push UI that could never deliver. The routes exist
 //! and are unit-tested so the contract shapes are pinned.
 //!
-//! Shape confirmation: the `registrations` / `threads` keys follow the
-//! `{<plural>: []}` convention of the other list endpoints in this host
-//! (`pending_prompts.rs`, `agent-fast-mode-v1` `/models`), but the exact
-//! contract field names still need confirmation against
-//! `packages/contracts` once the fork is available.
+//! Shapes confirmed against `packages/contracts` (fork-recon §2.3):
+//! `push-notifications-android-v1.ts` (response `empty`) and
+//! `push-notification-threads-v1.ts` (`adminRoute(fields({replies}),
+//! empty)`).
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod push_notifications` in rpc.rs) so it can reuse the dispatch helpers
@@ -28,8 +29,8 @@
 
 use super::*;
 
-/// Codec-shaped answer: the registration list, empty because this host has
-/// no push sender or registration store (see the module header).
+/// Codec-shaped answer: the contract response is `empty` (`{}`) — this
+/// host has no push sender or registration store (see the module header).
 pub(super) async fn register(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     if !body.is_object() {
@@ -37,17 +38,17 @@ pub(super) async fn register(ctx: &Ctx, body: &Value) -> Result<Value, RpcError>
             "push registration body must be an object",
         ));
     }
-    Ok(json!({"registrations": []}))
+    Ok(json!({}))
 }
 
-/// Codec-shaped answer: the threads with push registrations — none, because
-/// this host has no registrations (see the module header).
+/// Codec-shaped answer: a SET — the app sends `{replies: bool}` and the
+/// contract answers `empty` (`{}`); no registrations on this host.
 pub(super) async fn threads(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     if !body.is_object() {
         return Err(invalid_request("push threads body must be an object"));
     }
-    Ok(json!({"threads": []}))
+    Ok(json!({}))
 }
 
 // ---------------------------------------------------------------------------
@@ -113,14 +114,20 @@ mod tests {
         let frame = rpc(
             &ctx,
             "/v1/push-notifications/android-registration",
-            json!({}),
+            json!({
+                "serverId": "test-server",
+                "token": "test-token",
+                "secret": "test-secret",
+                "locale": "en",
+                "away": false,
+                "level": "default",
+                "mutedUntil": null,
+                "preview": true,
+                "sound": true,
+            }),
         )
         .await;
-        assert_eq!(
-            result_body(&frame).clone(),
-            json!({"registrations": []}),
-            "{frame}"
-        );
+        assert_eq!(result_body(&frame).clone(), json!({}), "{frame}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -130,12 +137,8 @@ mod tests {
         let dir = scratch("push-threads");
         let ctx = ctx_for(&dir);
 
-        let frame = rpc(&ctx, "/v1/push-notifications/threads", json!({})).await;
-        assert_eq!(
-            result_body(&frame).clone(),
-            json!({"threads": []}),
-            "{frame}"
-        );
+        let frame = rpc(&ctx, "/v1/push-notifications/threads", json!({"replies": true})).await;
+        assert_eq!(result_body(&frame).clone(), json!({}), "{frame}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
