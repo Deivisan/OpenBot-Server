@@ -2293,6 +2293,17 @@ async fn dispatch_http(
             http_result(204, pending_registry::respond_prompt(ctx, &body).await?),
             Vec::new(),
         )),
+        // `phone-feedback-v1`: the phone's accept of a held approval
+        // with its diagnostics attached. Served but deliberately not
+        // announced: the phone diagnostics have no consumer on this host
+        // (no feedback sender). See src/pending_registry.rs.
+        ("POST", ["v1", "agent-approvals", "send-phone-feedback"]) => Ok((
+            http_result(
+                204,
+                pending_registry::send_phone_feedback(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
         ("POST", ["v1", "agent-prompts", "list"]) => Ok((
             http_result(200, pending_prompts::list(ctx, &body).await?),
             Vec::new(),

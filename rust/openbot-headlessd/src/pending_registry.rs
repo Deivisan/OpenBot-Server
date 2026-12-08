@@ -7,6 +7,10 @@
 //!   `{approval: {requestId, agentId, threadId, turnId, kind, command,
 //!   cwd, reason, grantRoot, permissions}}` (`kind` is `command`,
 //!   `file-change`, or `permissions`).
+//! * `POST /v1/agent-approvals/send-phone-feedback`
+//!   `{requestId, phone}` -> 204 (accepts the held approval; the phone
+//!   diagnostics are validated and dropped — no feedback sender on this
+//!   host).
 //! * `POST /v1/approvals/respond` `{requestId, decision}` -> 204.
 //! * `POST /v1/prompts/respond` `{requestId, answers}` -> 204.
 //! * `POST /v1/agent-prompts/list` -> `{prompts: [...]}` (see
@@ -31,9 +35,12 @@
 //!   shape can hold, so it stays `null`.
 //! * A question's options are the ACP options (`label` is the option
 //!   name, `description` its kind): the agent sends no human description.
-//! * `phone-feedback-v1` (`POST /v1/agent-approvals/send-phone-feedback`)
-//!   is not served here: it is the same accept path with a phone number
-//!   attached, a separate capability for a later lane.
+//! * The phone diagnostics of `phone-feedback-v1` are validated and
+//!   dropped: this host has no feedback sender (the agent cannot file a
+//!   bug report from here), so the phone data has no consumer. The route
+//!   still accepts the held approval for real. The Bun agent-level check
+//!   (404 when the approval's agent is gone or unreachable) is not
+//!   implemented either, consistent with the sibling respond route.
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod pending_registry` in rpc.rs) so it can reuse the dispatch helpers
@@ -203,6 +210,65 @@ pub(super) async fn respond_approval(ctx: &Ctx, body: &Value) -> Result<Value, R
         .ok_or_else(|| invalid_request("decision must be accept or decline"))?;
     ctx.acp
         .respond_to_approval(&request_id, decision)
+        .await
+        .map_err(|_| RpcError::new("approval_inactive", "approval is not active", 409))?;
+    Ok(json!({}))
+}
+
+/// Codec bounds (`phone-feedback-v1.ts`, `parseFeedbackPhone` in
+/// `feedback.ts`): platform iOS/Android, appVersion/system/network at
+/// most 200 UTF-16 units, log at most 6000, all required and non-empty
+/// after trimming. Lengths are UTF-16 units, like the JS `.length` the
+/// contract measures.
+fn valid_feedback_phone(value: &Value) -> bool {
+    let Some(phone) = value.as_object() else {
+        return false;
+    };
+    if !matches!(
+        phone.get("platform").and_then(Value::as_str),
+        Some("iOS") | Some("Android")
+    ) {
+        return false;
+    }
+    for (field, limit) in [
+        ("appVersion", 200),
+        ("system", 200),
+        ("network", 200),
+        ("log", 6000),
+    ] {
+        let Some(text) = phone.get(field).and_then(Value::as_str) else {
+            return false;
+        };
+        if !utf16_len_ok(text, limit) || text.trim().is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+/// `POST /v1/agent-approvals/send-phone-feedback`
+/// (`phone-feedback-v1`): the phone's accept of a held approval, with
+/// its diagnostics attached. The request id and phone shape are
+/// validated like the Bun route (`promptRequestId`,
+/// `parseFeedbackPhone`); a held approval is accepted — the same accept
+/// path as `/v1/approvals/respond` — and the route answers 204.
+/// Unknown requests and questions answer 409. The phone diagnostics
+/// have no consumer on this host (no feedback sender), so they are
+/// validated and dropped, never stored or logged. Deliberately not
+/// announced.
+pub(super) async fn send_phone_feedback(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let Some(object) = body.as_object() else {
+        return Err(invalid_request("phone feedback body must be an object"));
+    };
+    let request_id = object
+        .get("requestId")
+        .and_then(valid_request_id)
+        .ok_or_else(|| invalid_request("requestId is required"))?;
+    if !object.get("phone").is_some_and(valid_feedback_phone) {
+        return Err(invalid_request("phone is invalid."));
+    }
+    ctx.acp
+        .respond_to_approval(&request_id, "accept")
         .await
         .map_err(|_| RpcError::new("approval_inactive", "approval is not active", 409))?;
     Ok(json!({}))
@@ -445,6 +511,110 @@ mod tests {
         .await;
         assert_eq!(frame["result"]["status"], 204, "{frame}");
         assert!(ctx.acp.pending_requests().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn phone_body(request_id: Value) -> Value {
+        json!({
+            "requestId": request_id,
+            "phone": {
+                "platform": "iOS",
+                "appVersion": "1.2.3",
+                "system": "iOS 18.1",
+                "network": "wifi",
+                "log": "support log",
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn phone_feedback_accepts_held_approval() {
+        let dir = scratch("pending-registry-phone-feedback");
+        let ctx = ctx_for(&dir);
+        arm_hold(&ctx).await;
+        assert!(ctx.acp.register_pending(&approval_params(), json!(7)));
+
+        // A valid phone accepts the held approval: 204, registry empty.
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/send-phone-feedback",
+            phone_body(json!(7)),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 204, "{frame}");
+        assert!(ctx.acp.pending_requests().is_empty());
+
+        // A second send is inactive (409).
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/send-phone-feedback",
+            phone_body(json!(7)),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+        assert_eq!(frame["error"]["code"], "approval_inactive", "{frame}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phone_feedback_rejects_unknown_question_and_bad_phone() {
+        let dir = scratch("pending-registry-phone-feedback-400");
+        let ctx = ctx_for(&dir);
+        arm_hold(&ctx).await;
+        assert!(ctx
+            .acp
+            .register_pending(&question_params(), json!("q-req-1")));
+
+        // A question is not an approval: 409 even with a valid phone.
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/send-phone-feedback",
+            phone_body(json!("q-req-1")),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+
+        // A valid phone with an unknown request: 409.
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/send-phone-feedback",
+            phone_body(json!("nope")),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+        assert_eq!(frame["error"]["code"], "approval_inactive", "{frame}");
+
+        // Malformed bodies and phones are 400. Lengths are UTF-16
+        // units: 101 emoji are 202 units, over the 200 limit.
+        let long_log = "x".repeat(6001);
+        let long_version = "x".repeat(201);
+        let emoji_version = "😀".repeat(101);
+        for body in [
+            json!(null),
+            json!({"phone": {"platform": "iOS", "appVersion": "1", "system": "s", "network": "n", "log": "l"}}),
+            json!({"requestId": 1}),
+            json!({"requestId": 1, "phone": null}),
+            json!({"requestId": 1, "phone": "x"}),
+            json!({"requestId": 1, "phone": {"platform": "Windows", "appVersion": "1", "system": "s", "network": "n", "log": "l"}}),
+            json!({"requestId": 1, "phone": {"appVersion": "1", "system": "s", "network": "n", "log": "l"}}),
+            json!({"requestId": 1, "phone": {"platform": "iOS", "system": "s", "network": "n", "log": "l"}}),
+            json!({"requestId": 1, "phone": {"platform": "iOS", "appVersion": "   ", "system": "s", "network": "n", "log": "l"}}),
+            json!({"requestId": 1, "phone": {"platform": "iOS", "appVersion": long_version, "system": "s", "network": "n", "log": "l"}}),
+            json!({"requestId": 1, "phone": {"platform": "iOS", "appVersion": emoji_version, "system": "s", "network": "n", "log": "l"}}),
+            json!({"requestId": 1, "phone": {"platform": "Android", "appVersion": "1", "system": "s", "network": "n", "log": long_log}}),
+            json!({"requestId": "", "phone": {"platform": "iOS", "appVersion": "1", "system": "s", "network": "n", "log": "l"}}),
+        ] {
+            let frame = rpc(
+                &ctx,
+                "/v1/agent-approvals/send-phone-feedback",
+                body.clone(),
+            )
+            .await;
+            assert_eq!(frame["error"]["code"], "invalid_request", "{body}: {frame}");
+            assert_eq!(frame["error"]["status"], 400, "{body}: {frame}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
