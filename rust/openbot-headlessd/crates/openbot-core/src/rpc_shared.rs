@@ -151,7 +151,6 @@ impl IdempotencySlot {
     }
 }
 
-#[derive(Default)]
 /// Extracts the turn id from a text frame (payload/turnId, payload/retry/turnId, or turnId).
 pub fn frame_turn_id(frame: &str) -> Option<String> {
     let value: Value = serde_json::from_str(frame).ok()?;
@@ -165,6 +164,7 @@ pub fn frame_turn_id(frame: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[derive(Default)]
 pub struct Idempotency {
     /// Completed non-GET responses, oldest first (LRU by insertion).
     entries: std::collections::VecDeque<(String, String)>,
