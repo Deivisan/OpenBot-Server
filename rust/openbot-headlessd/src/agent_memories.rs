@@ -395,7 +395,9 @@ fn inclusion_changes(body: &Value) -> Result<Vec<InclusionChange>, RpcError> {
     let changes = body
         .get("changes")
         .and_then(Value::as_array)
-        .filter(|changes| !changes.is_empty() && changes.len() <= INCLUSION_BATCH)
+        // The codec's `list(..., 25)` allows an empty batch; the Bun store
+        // treats it as a no-op and answers with the current state.
+        .filter(|changes| changes.len() <= INCLUSION_BATCH)
         .ok_or_else(|| invalid_request("changes is required"))?;
     changes
         .iter()
@@ -928,10 +930,20 @@ mod tests {
             "searchable"
         );
 
+        // An empty batch is a no-op the codec allows (Bun returns the state).
+        let empty_batch = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-memories/inclusion",
+            json!({"agentId": "agent-1", "changes": []}),
+        )
+        .await;
+        assert_eq!(empty_batch["result"]["status"], 200, "{empty_batch}");
+        assert_eq!(empty_batch["result"]["body"], json!({}), "{empty_batch}");
+
         // Shape errors are 400, an unknown agent is 404.
         for body in [
             json!({"agentId": "agent-1"}),
-            json!({"agentId": "agent-1", "changes": []}),
             json!({"agentId": "agent-1", "changes": [{"memoryId": "m-1", "inclusion": "essential"}]}),
             json!({"agentId": "agent-1", "changes": [{"memoryId": "m-1", "inclusion": "loud", "expectedRevision": 0}]}),
         ] {
