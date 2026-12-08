@@ -3678,6 +3678,17 @@ async fn harness_crud_extras(
             key: "",
             extra: None,
         },
+        // Server audit log (server-audit-v1): the newest entries of the
+        // `server_audit_entries` table, written by `agent-access/set`.
+        RouteCheck {
+            name: "extras-server-audit-read",
+            method: "POST",
+            path: "/v1/admin/host/audit".into(),
+            body: json!({}),
+            status: 200,
+            key: "entries",
+            extra: None,
+        },
         // Host voice model (host-voice-model-v1, not announced: settings
         // is a real snapshot with every local model `missing`; `change`
         // is an honest 400 — this host has no voice engine).

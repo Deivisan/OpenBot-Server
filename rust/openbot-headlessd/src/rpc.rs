@@ -181,6 +181,11 @@ mod host_surface;
 // is served. See src/host_admin.rs.
 #[path = "host_admin.rs"]
 mod host_admin;
+// Server audit log (`POST /v1/admin/host/audit`): the `server_audit_entries`
+// table in `openbot.db`, written by `agent_access::set`; announced — the
+// codec's only route is served. See src/server_audit.rs.
+#[path = "server_audit.rs"]
+mod server_audit;
 // Host voice model (`host-voice-model-v1`): settings snapshot (every local
 // model `missing`) + honest 400 on `change`; not announced — this host has
 // no voice engine and no model store. See src/host_voice_model.rs.
@@ -1023,6 +1028,7 @@ async fn dispatch_http(
                         "host-signal-home-v1",
                         "host-update-early-access-v1",
                         "host-release-v1",
+                        "server-audit-v1",
                         "custom-provider-harness-choice-v1",
                         "custom-provider-edit-v1",
                         "custom-provider-harness-v1",
@@ -3371,6 +3377,14 @@ async fn dispatch_http(
         // See src/host_admin.rs.
         ("POST", ["v1", "admin", "host", "identity"]) => Ok((
             http_result(200, host_admin::identity(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Server audit log (`server-audit-v1`): the newest 500 entries of
+        // the `server_audit_entries` table, written by `agent_access::set`.
+        // Announced — the codec's only route is served.
+        // See src/server_audit.rs.
+        ("POST", ["v1", "admin", "host", "audit"]) => Ok((
+            http_result(200, server_audit::read(ctx, &body).await?),
             Vec::new(),
         )),
         // Host voice model (`host-voice-model-v1`): the settings snapshot
