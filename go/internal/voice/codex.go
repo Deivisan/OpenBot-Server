@@ -411,7 +411,7 @@ func (c *appServerClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 func (c *appServerClient) emitExit(err error) {
 	c.exitOnce.Do(func() {
 		c.mu.Lock()
-		exits := append([]func(error) nil, c.exits...)
+		exits := append([]func(error){}, c.exits...)
 		c.mu.Unlock()
 		for _, fn := range exits {
 			fn(err)
@@ -466,7 +466,7 @@ func (c *appServerClient) dispatch(line []byte) {
 	if len(msg.ID) > 0 {
 		// Server -> client request.
 		c.mu.Lock()
-		handlers := append([]func(ServerRequest) nil, c.requests...)
+		handlers := append([]func(ServerRequest){}, c.requests...)
 		c.mu.Unlock()
 		req := ServerRequest{ID: msg.ID, Method: msg.Method, Params: msg.Params}
 		for _, fn := range handlers {
@@ -476,7 +476,7 @@ func (c *appServerClient) dispatch(line []byte) {
 	}
 	// Notification.
 	c.mu.Lock()
-	handlers := append([]func(Notification) nil, c.notify...)
+	handlers := append([]func(Notification){}, c.notify...)
 	c.mu.Unlock()
 	n := Notification{Method: msg.Method, Params: msg.Params}
 	for _, fn := range handlers {

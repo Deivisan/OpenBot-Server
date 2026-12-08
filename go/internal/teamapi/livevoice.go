@@ -3,6 +3,7 @@ package teamapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -48,6 +49,18 @@ func saveLiveVoiceAccountChoice(dir string, choice *string) error {
 	return store.WriteJSONAtomic(liveVoiceAccountPath(dir), map[string]any{"accountId": choice}, 0o600)
 }
 
+// liveVoiceErr maps a service error to the router error: a named
+// *voice.Error keeps its code/message/status (Dispatch only maps
+// *teamapi.Error, anything else becomes 500 host_error), mirroring
+// the speech route's conversion.
+func liveVoiceErr(err error) error {
+	var verr *voice.Error
+	if errors.As(err, &verr) {
+		return &Error{Code: verr.Code, Message: verr.Message, Status: verr.Status}
+	}
+	return err
+}
+
 // startLiveVoice serves POST /v1/live-voice/start: the phone's SDP
 // offer in, the Codex answer SDP out
 // (decodeLiveVoiceStartRequest / decodeLiveVoiceSessionResponse in
@@ -71,7 +84,7 @@ func startLiveVoice(lv LiveVoiceService, store Store) Handler {
 		}
 		session, err := lv.Start(ctx, body)
 		if err != nil {
-			return Result{}, err
+			return Result{}, liveVoiceErr(err)
 		}
 		return Result{Status: http.StatusOK, Body: session}, nil
 	}
@@ -91,7 +104,7 @@ func stopLiveVoice(lv LiveVoiceService) Handler {
 			return Result{}, errInvalid("invalid live voice stop: sessionId")
 		}
 		if err := lv.Stop(ctx, body.SessionID); err != nil {
-			return Result{}, err
+			return Result{}, liveVoiceErr(err)
 		}
 		return Result{Status: http.StatusOK, Body: map[string]any{}}, nil
 	}

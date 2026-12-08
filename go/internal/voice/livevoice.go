@@ -129,12 +129,6 @@ func IsLiveVoiceName(name string) bool {
 	return false
 }
 
-// utf16Len counts UTF-16 code units — the unit every wire limit uses
-// (JS string .length).
-func utf16Len(s string) int {
-	return len(utf16.Encode([]rune(s)))
-}
-
 // truncateUTF16 cuts s to at most max UTF-16 code units (an unpaired
 // surrogate at the cut becomes U+FFFD via Decode).
 func truncateUTF16(s string, max int) string {
@@ -357,11 +351,18 @@ func ErrLiveVoiceNotReady(reason string) *Error {
 }
 
 var (
-	errUnauthorized = regexp.MustCompile(`\bstatus 401\b|\b401 Unauthorized\b`)
-	errCallNotFound = regexp.MustCompile(`\bstatus 404\b[\s\S]*(?:/realtime/calls\b|\brealtime websocket handshake\b)`)
-	errForbidden    = regexp.MustCompile(`(?s)^(?=[\s\S]*\brealtime\b)[\s\S]*(?:\bstatus 403\b|\b403 Forbidden\b)`)
-	errConnLost     = regexp.MustCompile(`(?s)^(?!.*\bcontent_filter\b)(?:.*\bstream disconnected before completion\b|transport_closed$)`)
-	errQuota        = regexp.MustCompile(`(?i)\bquota\b|insufficient_quota|rate_limit_exceeded`)
+	errUnauthorized       = regexp.MustCompile(`\bstatus 401\b|\b401 Unauthorized\b`)
+	errCallNotFound404    = regexp.MustCompile(`\bstatus 404\b`)
+	errCallNotFoundTarget = regexp.MustCompile(`/realtime/calls\b|\brealtime websocket handshake\b`)
+	// Go's regexp is RE2: no lookahead, so the two-part forbidden
+	// match (realtime AND a 403) is two patterns ANDed at the call
+	// site, and the content_filter exemption for connection-lost is
+	// a second pattern negated there.
+	errForbiddenRealtime = regexp.MustCompile(`\brealtime\b`)
+	errForbiddenStatus   = regexp.MustCompile(`\bstatus 403\b|\b403 Forbidden\b`)
+	errConnLost          = regexp.MustCompile(`\bstream disconnected before completion\b|transport_closed$`)
+	errContentFilter     = regexp.MustCompile(`\bcontent_filter\b`)
+	errQuota             = regexp.MustCompile(`(?i)\bquota\b|insufficient_quota|rate_limit_exceeded`)
 )
 
 // classifyLiveVoiceError maps a Codex realtime failure message to the
@@ -376,13 +377,13 @@ func classifyLiveVoiceError(message string) *Error {
 	if errUnauthorized.MatchString(message) {
 		return ErrLiveVoiceSignIn()
 	}
-	if errCallNotFound.MatchString(message) {
+	if errCallNotFound404.MatchString(message) && errCallNotFoundTarget.MatchString(message) {
 		return ErrLiveVoiceUnavailable()
 	}
-	if errForbidden.MatchString(message) {
+	if errForbiddenRealtime.MatchString(message) && errForbiddenStatus.MatchString(message) {
 		return ErrLiveVoiceRefused()
 	}
-	if errConnLost.MatchString(message) {
+	if errConnLost.MatchString(message) && !errContentFilter.MatchString(message) {
 		return &Error{Code: "live-voice-connection-lost", Message: "live voice lost its connection to Codex", Status: 502}
 	}
 	if message == "" {
