@@ -2543,6 +2543,8 @@ async fn harness_crud_extras(
     }
     fn provider_cancel_restart_ok(body: &Value) -> bool {
         body.get("hold").is_none()
+    fn channels_list_ok(body: &Value) -> bool {
+        body.is_array()
     }
     let checks = vec![
         RouteCheck {
@@ -2859,6 +2861,33 @@ async fn harness_crud_extras(
             status: 200,
             key: "deliveries",
             extra: Some(provider_cancel_restart_ok),
+        },
+        RouteCheck {
+            name: "extras-channels-list",
+            method: "GET",
+            path: "/v1/channels".into(),
+            body: json!({}),
+            status: 200,
+            key: "",
+            extra: Some(channels_list_ok),
+        },
+        RouteCheck {
+            name: "extras-host-update-status",
+            method: "POST",
+            path: "/v1/admin/host/update/status".into(),
+            body: json!({}),
+            status: 200,
+            key: "phase",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-host-update-check",
+            method: "POST",
+            path: "/v1/admin/host/update/check".into(),
+            body: json!({}),
+            status: 200,
+            key: "phase",
+            extra: None,
         },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
