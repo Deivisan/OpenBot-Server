@@ -55,19 +55,24 @@ fn is_provider_ref(value: &Value) -> bool {
     value.as_str().is_some_and(is_provider_id)
 }
 
-/// Provider-restart holds, one per agent, set by the `restart-provider`
-/// route and cleared by `cancel-provider-restart` (or a host restart).
-/// In-memory only: the hold is lifecycle state, like the Bun host's
-/// `providers.isReplacingCli`, not a persisted delivery.
+// Provider-restart holds, one per agent, set by the `restart-provider`
+// route and cleared by `cancel-provider-restart` (or a host restart).
+// In-memory only: the hold is lifecycle state, like the Bun host's
+// `providers.isReplacingCli`, not a persisted delivery.
+// The hold store lives in `openbot_queue::hold`; the functions are
+// re-exported here so the dispatcher keeps using `queue_hold::*`.
 
 /// Records that `agent_id`'s provider `provider` is restarting. The
 /// provider was validated by the route; the projection still drops it on
 /// read when it is not a valid ref, so a stale value can never surface.
+pub use openbot_queue::hold::set_restart;
 
 /// Clears the agent's restart hold, if any. Idempotent: clearing an
 /// agent with no hold is a no-op.
+pub use openbot_queue::hold::clear;
 
 /// The agent's stored hold source value, if one is set.
+pub use openbot_queue::hold::current;
 
 /// The projected hold for one source value (`v1Hold` in the contract).
 ///
@@ -75,12 +80,14 @@ fn is_provider_ref(value: &Value) -> bool {
 /// there and throws on the read side when a known reason has no valid
 /// provider. A host never fails a read over a stale field, so both collapse
 /// to "no hold" and this helper does not branch on it.
+pub use openbot_queue::hold::project;
 
 /// Projects `source_hold` (`hold` from the source snapshot) onto a delivery
 /// snapshot, mutating it in place. Snapshots without a `deliveries` array
 /// and sources without a hold are left untouched, exactly like
 /// `withQueueHold`; otherwise the projected hold is inserted, or removed
 /// when the source does not project to one.
+pub use openbot_queue::hold::apply;
 
 #[cfg(test)]
 mod tests {
