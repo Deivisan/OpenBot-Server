@@ -153,3 +153,12 @@ on the reference phone (rodin) instead of the issue's first guess
 Override with `OPENBOT_MEMORY_HOST_BUDGET_MB`, `OPENBOT_MEMORY_TREE_BUDGET_MB`
 and `OPENBOT_MEMORY_THREADS_BUDGET`. Paste the two sample lines into a PR
 that touches the host as the before/after delta, per the issue's proposal.
+
+**Post-wave2 reading (2026-12-08, device)**: at ~235s uptime with the Rodin
+ACP pair alive, idle measured host 450.8MB / tree 718.2MB / threads 15.4 /
+cpu 0.4% (pure idle, `agent_state` empty); at ~863s with the pair exited,
+host-only 417MB and still descending with GC. The guard therefore reads a
+marginal FAIL (452/713MB vs 450/700 budgets) during boot-phase settling —
+recorded honestly in issue #19's closure; the settled long-idle re-sample
+(plugged in, pair exited) is tracked in #25 and is the number to recalibrate
+against, with the reason written here when it lands.

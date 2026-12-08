@@ -254,6 +254,36 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
     **sem browser Electron completo** (RAM — navegador via extensão do OpenCode
     num Chrome externo), **só provider opencode**, push de fim de turno é bug
     aberto (#17), Rust arquivado na branch `rust`.
+  - **Wave2 deployed and accepted (2026-12-08, late)**: fork pin `e65d5921e7`
+    (skills #12, vault #13, connectors #14, voice STT #16, push #17 proven
+    end-to-end on device, extras #18, bridge P1 #9) — full suite green
+    (quality-gates 18/18, bridge, remote-host, tsc JS), deployed and verified
+    via virtual-display tour + `verify-deploy.py`. Issues #9/#12–#19 closed;
+    open follow-ups are the new #20 (Android capture companion), #21 (Rodin
+    browser extension), #22 (TTS consumer route), #23 (live voice via Codex
+    delegation — owner has a ChatGPT Go account; quota-aware), #24 (push badge
+    count, app-side), #25 (post-wave2 hygiene: long-lock push latency +
+    settled RAM re-sample). Acceptance runs live in
+    `docs/test-gates/04-wave2-acceptance.md` — that file is the bot
+    (Comandante Droid) ↔ orchestrator channel; he commits there directly.
+  - **Binary/shim**: Rodin binary updated to opencode **2.4.6**
+    (`v0.5.9+8e9dab6` at `/home/deivi/.local/bin/OpenCode-Rodin`, dir symlink
+    `opencode`); `/var/lib/openbot/bin/opencode-rodin` shim now announces
+    `opencode v2.4.6` — keep them in sync on the next bump. Host resolves
+    2.4.6 after restart. Governor is currently **`sugov_ext` set by the owner
+    via XiaomiParts** (the ROM control plane; raw sysfs writes to
+    `scaling_max_freq`/`scaling_governor` are reverted by the powerhal in
+    seconds — don't fight it). GPU is stock 520 MHz (devfreq cap loop
+    removed by owner decision); panel thermal thresholds recalibrated
+    (CPU warn 80/bad 92, battery warn 45/bad 52). Post-wave2 idle:
+    host 450.8MB/tree 718.2MB @235s (ACP pair alive), host-only 417MB @863s
+    (pair exited, GC still settling) — settled long sample pending #25;
+    `memory-check` may read marginal FAIL at boot-phase, that is GC phase,
+    not a leak. Memory discipline + orchestrator model: `AGENTS.local.md`.
+  - **Go migration in progress (cloud agent Deivinho)**: branch `go` has
+    P1/P2 landed (prompt: `docs/go-migration-prompt.md`, addendum:
+    `docs/go-wave2-scope-addendum.md`); Bun stays the shipped host until the
+    orchestrator pulls, gates and device-tests a Go tip. See those docs.
 
 ## Debugging no aparelho (2026-12-08)
 
