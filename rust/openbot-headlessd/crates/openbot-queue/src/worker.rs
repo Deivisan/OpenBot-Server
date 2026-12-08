@@ -9,7 +9,7 @@
 
 use openbot_core::{
     emit_event, event_frame, invalid_request, is_identifier, new_uuid, now_rfc3339_millis,
-    send_chat, Ctx, RpcError, DEFAULT_TIMEOUT_S, MAX_TEXT_CHARS, MAX_TIMEOUT_S,
+    resolve_thread, send_chat, Ctx, RpcError, DEFAULT_TIMEOUT_S, MAX_TEXT_CHARS, MAX_TIMEOUT_S,
 };
 use openbot_signal::signal::Payload;
 use openbot_signal::text_frames::text_frames;

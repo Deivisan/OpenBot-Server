@@ -27,7 +27,7 @@
 //! `mod host_surface` in rpc.rs) so it can reuse the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`).
 
-use openbot_core::host_admin;
+use crate::host_admin;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;

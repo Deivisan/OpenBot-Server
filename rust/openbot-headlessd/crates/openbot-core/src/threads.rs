@@ -16,6 +16,9 @@
 use super::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Reads one required identifier field from a request body (400 when absent
 /// or outside the wire identifier pattern).
