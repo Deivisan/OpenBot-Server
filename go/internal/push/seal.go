@@ -200,6 +200,7 @@ func OpenSealed(sealed string, keys Keys, expectedServerID string) (Content, err
 		CreatedAt        string  `json:"createdAt"`
 		PreviewText      string  `json:"previewText"`
 		PreviewTruncated bool    `json:"previewTruncated"`
+		UnreadCount      int     `json:"unreadCount"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(plain))
 	if err := dec.Decode(&raw); err != nil {
@@ -233,6 +234,12 @@ func OpenSealed(sealed string, keys Keys, expectedServerID string) (Content, err
 	}
 	if raw.PreviewTruncated {
 		content.PreviewTruncated = true
+	}
+	// Absent in old payloads (zero value); a negative count is clamped —
+	// the field is only ever written by noticeContent with a positive
+	// value, so anything else is a corrupt or hand-made payload.
+	if raw.UnreadCount > 0 {
+		content.UnreadCount = raw.UnreadCount
 	}
 	return content, nil
 }
