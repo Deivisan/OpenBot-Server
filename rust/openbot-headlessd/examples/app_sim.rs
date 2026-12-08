@@ -3199,6 +3199,8 @@ async fn harness_crud_extras(
             body: json!({"serverName": "DeiviCel"}),
             status: 200,
             key: "",
+            extra: None,
+        },
         // Host admin settings B (host-turn-limits-v1,
         // host-turn-limits-events-v1, host-agent-limit-v1,
         // host-signal-home-v1, host-update-early-access-v1).
