@@ -22,7 +22,6 @@
 //! `invalid_request` and `fetch_message_row` without widening their
 //! visibility.
 
-use openbot_core::tasks;
 use openbot_core::threads;
 use openbot_core::*;
 use openbot_features_a::tasks;
