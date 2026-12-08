@@ -12,7 +12,10 @@
 //! widening its visibility.
 
 use super::*;
+use serde_json::{json, Value};
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// `<userData>/settings/<section>.json` (a `user_data` that points at a
 /// file contributes its parent directory, like `ui_state_path`).

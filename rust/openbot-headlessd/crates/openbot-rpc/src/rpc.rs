@@ -305,17 +305,6 @@ use serde_json::{json, Value};
 /// Chat text bound from the v1 message validator (100k chars).
 /// Default turn timeout, mirroring `v1_chat` in main.rs (180 s, cap 600 s).
 
-static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-
-/// Orders sequence allocation with the actual channel send: two tasks that
-/// allocate concurrently could otherwise put frame N+1 on the wire before N,
-/// which the client treats as a fatal stream gap.
-static EVENT_SEND_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-
-fn event_send_lock() -> &'static tokio::sync::Mutex<()> {
-    EVENT_SEND_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
 /// Allocates a sequence and pushes one `events` frame. Returns false when the
 /// payload is too large (no sequence burned) or the channel is gone.
 
@@ -4231,22 +4220,6 @@ fn resolve_draft_summaries(
     Ok((summaries, draft_ids))
 }
 
-/// One attachment resolved from a draft id: the wire summary, the stored
-/// path and its sha256 (for `projection_attachments`).
-struct AttachmentRow {
-    summary: Value,
-    path: String,
-    sha256: String,
-}
-
-struct SentChat {
-    /// User message id (the turn uuid; Bun receipts carry the user message).
-    message_id: String,
-    delivery_id: String,
-    agent_id: String,
-    event_frames: Vec<(String, String)>,
-}
-
 /// One chat turn through the existing ACP client — the same call the local
 /// `POST /v1/chat` handler makes (`Acp::prompt(text, workdir, timeout)`),
 /// serialised by a process-wide turn lock. A quiet turn (routine runs that
@@ -4255,29 +4228,6 @@ struct SentChat {
 /// streamed delta, no retry card — only one `quiet-turn-completed`
 /// (`origin: "routine"`). User turns, retries, queued turns and task
 /// messages always pass `false`.
-
-/// Allocate the next contiguous events-channel `sequence` (starts at 1 for
-/// the first frame of this process, matching a fresh peer `lastEventSequence`
-/// of 0; the client errors on any gap, so sequences are never skipped).
-fn next_event_sequence() -> u64 {
-    EVENT_SEQUENCE.fetch_add(1, Ordering::SeqCst)
-}
-
-fn event_frame(payload: Value) -> Option<String> {
-    let frame = json!({
-        "version": 2,
-        "type": "event",
-        "sequence": next_event_sequence(),
-        "payload": payload,
-    });
-    serde_json::to_string(&frame).ok()
-}
-
-struct AgentRow {
-    id: String,
-    thread_id: Option<String>,
-    bot: Value,
-}
 
 /// Persistent `rusqlite` connections, one per database path, so a burst of
 /// reads no longer spawns a `sqlite3` CLI per query. The CLI used to be the
@@ -4318,286 +4268,9 @@ struct AgentRow {
 /// SQL string literal with single quotes doubled (the only escape SQLite
 /// string literals need; JSON payloads are already \-escaped by serde).
 
-struct PersistPrep {
-    thread_exists: bool,
-    base_seq: u64,
-    sender_member: Option<Value>,
-}
-
-/// Best-effort pre-turn reads for persistence: whether the thread row
-/// exists in `projection_threads` (the FK target), its current revision,
-/// and the `senderMember` object of the latest user message in the thread
-/// (reused verbatim so inserted rows mirror existing ones). Any failure
-/// yields `thread_exists = false` and persistence is skipped.
-async fn prepare_persist(ctx: &Ctx, thread_id: &str) -> PersistPrep {
-    let escaped = sql_lit(thread_id);
-    let query = format!(
-        "SELECT (SELECT last_event_sequence FROM projection_threads WHERE thread_id = {escaped}) AS thread_seq, \
-         (SELECT json_extract(message_json, '$.senderMember') FROM projection_thread_messages \
-          WHERE thread_id = {escaped} AND author = 'user' \
-          AND json_extract(message_json, '$.senderMember') IS NOT NULL \
-          ORDER BY ordinal DESC LIMIT 1) AS sender_json;"
-    );
-    match sqlite_json_rows(ctx, &query).await {
-        Ok(rows) => {
-            let Some(row) = rows.first() else {
-                return PersistPrep {
-                    thread_exists: false,
-                    base_seq: 0,
-                    sender_member: None,
-                };
-            };
-            let base_seq = row.get("thread_seq").and_then(Value::as_u64).unwrap_or(0);
-            let thread_exists = row.get("thread_seq").is_some_and(Value::is_number);
-            let sender_member = row
-                .get("sender_json")
-                .and_then(Value::as_str)
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .filter(|value| {
-                    value
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_identifier)
-                        && value.get("name").and_then(Value::as_str).is_some()
-                });
-            PersistPrep {
-                thread_exists,
-                base_seq,
-                sender_member,
-            }
-        }
-        Err(_) => PersistPrep {
-            thread_exists: false,
-            base_seq: 0,
-            sender_member: None,
-        },
-    }
-}
-
 /// Run a write script (BEGIN IMMEDIATE ... COMMIT) through the persistent
 /// `rusqlite` connection on a blocking thread with a timeout. Returns
 /// stdout on success.
-
-/// Persist the user message of a turn BEFORE the prompt runs. One
-/// transaction: `ordinal`/`last_event_sequence` are computed by subqueries
-/// inside the same `BEGIN IMMEDIATE`, and the insert only fires when the
-/// FK target thread row exists. Message JSON mirrors existing user rows
-/// (`id, author, source, text, senderMember, attachments, replyToMessageId,
-/// delivery, createdAt, status, reactions, reaction, turnId`; item_type
-/// NULL, status completed, delivery completed). Best-effort: failures are
-/// logged generically and reported as `false`, never blocking chat.
-#[allow(clippy::too_many_arguments)]
-/// One `projection_attachments` row per attachment, linked to the message and
-/// carrying the row's `last_event_sequence` — the same shape the desktop app
-/// writes (`owner_kind = 'thread-message'`, `owner_id = message_id`).
-fn attachment_rows_sql(
-    thread_id: &str,
-    message_id: &str,
-    created_at: &str,
-    attachments: &[AttachmentRow],
-) -> String {
-    let tid = sql_lit(thread_id);
-    let mid = sql_lit(message_id);
-    let created = sql_lit(created_at);
-    let mut out = String::new();
-    for attachment in attachments {
-        let Some(id) = attachment.summary.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if id.is_empty() {
-            continue;
-        }
-        let name = attachment
-            .summary
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("file");
-        let mut meta = attachment.summary.clone();
-        if let Some(map) = meta.as_object_mut() {
-            map.insert("path".to_string(), json!(attachment.path));
-            map.insert("sha256".to_string(), json!(attachment.sha256));
-            map.insert("createdAt".to_string(), json!(created_at));
-        }
-        let meta_text = meta.to_string();
-        out.push_str(&format!(
-            "INSERT INTO projection_attachments                (attachment_id, owner_kind, owner_id, name, path, metadata_json, created_at, last_event_sequence)              SELECT {aid}, 'thread-message', {mid}, {name}, {path}, {meta}, {created},                (SELECT last_event_sequence FROM projection_thread_messages                  WHERE thread_id = {tid} AND message_id = {mid})              WHERE EXISTS (SELECT 1 FROM projection_thread_messages                  WHERE thread_id = {tid} AND message_id = {mid});\n",
-            aid = sql_lit(id),
-            mid = mid,
-            name = sql_lit(name),
-            path = sql_lit(&attachment.path),
-            meta = sql_lit(&meta_text),
-            created = created,
-            tid = tid,
-        ));
-    }
-    out
-}
-
-// Flat signature mirrors the persist payload; a wrapper struct adds no clarity.
-#[allow(clippy::too_many_arguments)]
-async fn persist_turn_user(
-    ctx: &Ctx,
-    thread_id: &str,
-    turn_id: &str,
-    message_id: &str,
-    delivery_id: &str,
-    text: &str,
-    created_at: &str,
-    reply_to: Option<&str>,
-    sender_member: Option<&Value>,
-    attachments: &[AttachmentRow],
-) -> bool {
-    let summaries: Vec<Value> = attachments.iter().map(|a| a.summary.clone()).collect();
-    let mut message = json!({
-        "id": message_id,
-        "author": "user",
-        "source": "user",
-        "text": text,
-        "attachments": summaries,
-        "replyToMessageId": reply_to,
-        "delivery": {"id": delivery_id, "status": "completed", "position": Value::Null},
-        "createdAt": created_at,
-        "status": "completed",
-        "reactions": [],
-        "reaction": Value::Null,
-        "turnId": turn_id,
-    });
-    if let Some(sender) = sender_member {
-        // Insert after `text` to mirror the stored key order of user rows.
-        if let Some(map) = message.as_object_mut() {
-            let mut rebuilt = serde_json::Map::new();
-            let keys: Vec<String> = map.keys().cloned().collect();
-            for key in keys {
-                let value = map.remove(&key).unwrap_or(Value::Null);
-                rebuilt.insert(key.clone(), value);
-                if key == "text" {
-                    rebuilt.insert("senderMember".to_string(), sender.clone());
-                }
-            }
-            *map = rebuilt;
-        }
-    }
-    let message_json = match serde_json::to_string(&message) {
-        Ok(text) => text,
-        Err(_) => return false,
-    };
-    let tid = sql_lit(thread_id);
-    let next_seq = "(SELECT COALESCE(MAX(s), 0) + 1 FROM (SELECT MAX(last_event_sequence) AS s FROM projection_threads UNION ALL SELECT MAX(last_event_sequence) FROM projection_thread_messages))";
-    let script = format!(
-        "BEGIN IMMEDIATE;\n\
-         INSERT INTO projection_thread_messages \
-           (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, last_event_sequence, group_start, group_first, group_id, turn_rank) \
-         SELECT {tid}, {mid}, {turn}, 'user', 'completed', NULL, {created}, \
-           (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid}), \
-           {body}, {seq}, {created}, \
-           (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid}), \
-           {group}, 0 \
-         WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid});\n\
-         COMMIT;\n",
-        tid = tid,
-        mid = sql_lit(message_id),
-        turn = sql_lit(turn_id),
-        created = sql_lit(created_at),
-        body = sql_lit(&message_json),
-        seq = next_seq,
-        group = sql_lit(&format!("turn:{turn_id}")),
-    );
-    if sqlite_exec(ctx, &script).await.is_err() {
-        eprintln!("rpc: persist user message failed");
-        return false;
-    }
-    // Attachment rows in their own statements: a projection without the
-    // attachments table still keeps the message.
-    let rows_sql = attachment_rows_sql(thread_id, message_id, created_at, attachments);
-    if !rows_sql.is_empty() {
-        let script = format!("BEGIN IMMEDIATE;\n{rows_sql}COMMIT;\n");
-        if sqlite_exec(ctx, &script).await.is_err() {
-            eprintln!("rpc: persist attachments failed");
-        }
-    }
-    true
-}
-
-/// Persist the assistant answer AFTER the prompt completes, in one
-/// transaction, and bump `projection_threads.last_event_sequence` (plus
-/// `updated_at`, clearing `active_turn_id`) to the assistant row's
-/// sequence so page/snapshot revisions move with the delta revision.
-/// Message JSON mirrors existing `final_answer` rows minus the optional
-/// `trace` object (commentary rows omit it too). Returns the assistant
-/// row's `last_event_sequence` (the delta/invalidated revision).
-#[allow(clippy::too_many_arguments)]
-async fn persist_turn_assistant(
-    ctx: &Ctx,
-    thread_id: &str,
-    turn_id: &str,
-    message_id: &str,
-    user_message_id: &str,
-    text: &str,
-    created_at: &str,
-    user_created_at: &str,
-    min_seq: u64,
-) -> Option<u64> {
-    let message = json!({
-        "id": message_id,
-        "turnId": turn_id,
-        "author": "assistant",
-        "text": text,
-        "createdAt": created_at,
-        "status": "completed",
-        "itemType": "final_answer",
-        "reactions": [],
-        "reaction": Value::Null,
-    });
-    let message_json = serde_json::to_string(&message).ok()?;
-    let tid = sql_lit(thread_id);
-    let next_seq = format!(
-        "(SELECT COALESCE(MAX(s), 0) + 1 FROM (SELECT MAX(last_event_sequence) AS s FROM projection_threads UNION ALL SELECT MAX(last_event_sequence) FROM projection_thread_messages UNION ALL SELECT {min_seq}))"
-    );
-    let script = format!(
-        "BEGIN IMMEDIATE;\n\
-         INSERT INTO projection_thread_messages \
-           (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, last_event_sequence, group_start, group_first, group_id, turn_rank) \
-         SELECT {tid}, {mid}, {turn}, 'assistant', 'completed', 'final_answer', {created}, \
-           (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid}), \
-           {body}, {seq}, \
-           COALESCE((SELECT group_start FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {user_mid}), {user_created}), \
-           COALESCE((SELECT group_first FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {user_mid}), \
-                    (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid})), \
-           {group}, 3 \
-         WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid});\n\
-         UPDATE projection_threads SET \
-           last_event_sequence = COALESCE((SELECT last_event_sequence FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {mid}), last_event_sequence), \
-           updated_at = {created}, active_turn_id = NULL \
-         WHERE thread_id = {tid};\n\
-         COMMIT;\n\
-         SELECT last_event_sequence FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {mid};\n",
-        tid = tid,
-        mid = sql_lit(message_id),
-        user_mid = sql_lit(user_message_id),
-        turn = sql_lit(turn_id),
-        created = sql_lit(created_at),
-        user_created = sql_lit(user_created_at),
-        body = sql_lit(&message_json),
-        seq = next_seq,
-        group = sql_lit(&format!("turn:{turn_id}")),
-    );
-    match sqlite_exec(ctx, &script).await {
-        Ok(stdout) => {
-            let seq = stdout
-                .lines()
-                .rev()
-                .find_map(|line| line.trim().parse::<u64>().ok());
-            if seq.is_none() {
-                eprintln!("rpc: persist assistant message failed");
-            }
-            seq
-        }
-        Err(_) => {
-            eprintln!("rpc: persist assistant message failed");
-            None
-        }
-    }
-}
 
 // ---- message pins -----------------------------------------------------------
 
@@ -4786,53 +4459,6 @@ async fn load_routines(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
 }
 
 /// One `Routine` from the joined projection row (`isRoutine` in the app).
-
-/// `RoutineRun` from `projection_routine_runs`.
-fn routine_run_wire(row: &Value) -> Option<Value> {
-    let id = row.get("run_id").and_then(Value::as_str)?;
-    let mut run = json!({
-        "id": id,
-        "agentId": row.get("agent_id").cloned().unwrap_or(Value::Null),
-        "botId": row.get("agent_id").cloned().unwrap_or(Value::Null),
-        "routineId": row.get("routine_id").cloned().unwrap_or(Value::Null),
-        "triggerId": row.get("trigger_id").cloned().filter(|v| !v.is_null()),
-        "kind": row.get("run_kind").cloned().unwrap_or(Value::Null),
-        "scheduledFor": row.get("scheduled_for").cloned().unwrap_or(Value::Null),
-        "routineName": row.get("routine_name").cloned().unwrap_or(Value::Null),
-        "instruction": row.get("instruction").cloned().unwrap_or(Value::Null),
-        "status": row.get("status").cloned().unwrap_or(Value::Null),
-        "error": row.get("error").cloned().unwrap_or(Value::Null),
-        "createdAt": row.get("created_at").cloned().unwrap_or(Value::Null),
-        "updatedAt": row.get("updated_at").cloned().unwrap_or(Value::Null),
-        "deliveryId": row.get("delivery_id").cloned().filter(|v| !v.is_null()),
-    });
-    let map = run.as_object_mut()?;
-    if let Some(source) = row.get("run_source").and_then(Value::as_str) {
-        map.insert("source".to_string(), json!(source));
-    }
-    if let Some(count) = row
-        .get("missed_count")
-        .and_then(Value::as_i64)
-        .filter(|n| *n >= 1)
-    {
-        map.insert(
-            "missed".to_string(),
-            json!({
-                "count": count,
-                "until": row.get("missed_until").cloned().filter(|v| !v.is_null()),
-            }),
-        );
-    }
-    Some(run)
-}
-
-fn bounded_text(body: &Value, key: &str, max: usize) -> Option<String> {
-    body.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && text.chars().count() <= max)
-        .map(str::to_string)
-}
 
 /// Creates (`routine_id: None`) or updates one routine, recomputing
 /// `nextRunAt` from the schedule in the routine's own timezone.
@@ -5460,28 +5086,10 @@ async fn create_agent(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 /// the old code answered `unreadCount: 0` here, which contradicted the badge
 /// the app shows from the same state.
 
-fn empty_read_state(through: Value) -> Value {
-    json!({
-        "unreadCount": 0,
-        "firstUnreadMessageId": Value::Null,
-        "throughMessageId": through,
-    })
-}
-
 /// Thread revision/active turn from `projection_threads` — the same
 /// source the Bun API uses (`readConversationRevision` =
 /// `last_event_sequence`, conversation-queries.ts:294-302). Missing
 /// thread row or DB failure degrades to revision 0 / no active turn.
-
-/// Resolve agent -> thread id. `Ok(None)` = agent has no thread;
-/// unknown agent is a 404 (mirrors `requireListedAgent`).
-async fn resolve_thread(ctx: &Ctx, agent_id: &str) -> Result<Option<String>, RpcError> {
-    let agents = load_agents(ctx).await?;
-    let Some(agent) = agents.iter().find(|row| row.id == agent_id) else {
-        return Err(RpcError::new("agent_not_found", "agent not found", 404));
-    };
-    Ok(agent.thread_id.clone().filter(|value| !value.is_empty()))
-}
 
 /// Project one `projection_thread_messages` row to the wire message keys
 /// (`id`, `text`, `createdAt`, `author`, `status`, optional `turnId`) —
@@ -5510,63 +5118,8 @@ async fn load_conversation(ctx: &Ctx, agent_id: &str) -> Result<Value, RpcError>
 /// Conversation snapshot of one specific thread of an agent (the body
 /// of `load_conversation` once the thread is resolved).
 
-enum PageAnchor {
-    Latest,
-    Before(String),
-    Around(String),
-}
-
-/// Parse `before`/`around`/`limit` query params exactly like the Bun
-/// handler (`pageAnchor`/`pageLimit`, request-helpers.ts:633-650):
-/// both anchors at once is a 400, limit defaults to 50 and must be 1..=100.
-fn parse_page_params(query: &[(String, String)]) -> Result<(PageAnchor, usize), RpcError> {
-    let get = |key: &str| -> Option<String> {
-        query
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-            .filter(|v| !v.is_empty())
-    };
-    let before = get("before");
-    let around = get("around");
-    if before.is_some() && around.is_some() {
-        return Err(invalid_request("choose one conversation page anchor"));
-    }
-    let anchor = match (before, around) {
-        (Some(cursor), None) => PageAnchor::Before(cursor),
-        (None, Some(message_id)) => PageAnchor::Around(message_id),
-        _ => PageAnchor::Latest,
-    };
-    let limit = match get("limit") {
-        None => 50,
-        Some(raw) => {
-            let value: usize = raw
-                .parse()
-                .map_err(|_| invalid_request("conversation page limit is invalid"))?;
-            if !(1..=100).contains(&value) {
-                return Err(invalid_request("conversation page limit is invalid"));
-            }
-            value
-        }
-    };
-    Ok((anchor, limit))
-}
-
 /// SQL tuple literal of a row's effective order key, for row-value
 /// comparisons `(keys) < (values)` in anchor queries.
-
-fn empty_conversation_page(agent_id: &str, thread_id: Option<&str>, meta: &ThreadMeta) -> Value {
-    json!({
-        "botId": agent_id,
-        "threadId": thread_id,
-        "activeTurnId": meta.active_turn_id,
-        "revision": meta.revision,
-        "messages": [],
-        "references": {},
-        "pageInfo": {"hasOlder": false, "olderCursor": Value::Null},
-        "readState": empty_read_state(Value::Null),
-    })
-}
 
 /// `GET /v1/agents/<id>/conversation-page` (Bun
 /// `route-agent-conversation.ts:56-79`): anchored page over the same
@@ -6621,124 +6174,6 @@ async fn load_conversation_reads(ctx: &Ctx) -> Result<Value, RpcError> {
 /// text; this host reports the raw text, truncated to the same 200
 /// UTF-16-unit budget.
 
-/// Unread messages per channel, mirroring the Bun store's `UNREAD_COUNT_SQL`
-/// (`src/backend/channel-store.ts`): messages after the newest read cursor
-/// for the channel, excluding deleted rows, the readers' own messages, and
-/// the system item types the list never counts. This host serves one user
-/// (the paired phone), so the cursor is the newest `through_sequence` on
-/// the channel and the readers are its owners; when nobody has read the
-/// channel yet, any member-authored message is the owner's.
-async fn channel_unread_counts(ctx: &Ctx) -> Result<HashMap<String, u64>, RpcError> {
-    let rows = sqlite_json_rows(
-        ctx,
-        "SELECT m.channel_id AS channel_id, COUNT(*) AS unread \
-         FROM projection_channel_messages AS m \
-         WHERE m.sequence > COALESCE( \
-           (SELECT MAX(r.through_sequence) FROM projection_channel_reads AS r \
-            WHERE r.channel_id = m.channel_id), 0) \
-           AND (instr(m.message_json, '\"deleted\"') = 0 \
-             OR json_extract(m.message_json, '$.deleted') IS NOT 1) \
-           AND NOT EXISTS ( \
-             SELECT 1 FROM projection_channel_reads AS r2 \
-             WHERE r2.channel_id = m.channel_id \
-               AND r2.member_id = json_extract(m.message_json, '$.author.id')) \
-           AND NOT ( \
-             COALESCE(json_extract(m.message_json, '$.author.kind'), '') = 'member' \
-             AND NOT EXISTS ( \
-               SELECT 1 FROM projection_channel_reads AS r3 \
-               WHERE r3.channel_id = m.channel_id)) \
-           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'plan' \
-           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'subagents' \
-           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'channel-change' \
-           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'context-reset' \
-           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'commentary' \
-           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT LIKE 'channel-routing-event:%' \
-           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT LIKE 'mcp-sign-in:%' \
-           AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT LIKE 'setting-link:%' \
-         GROUP BY m.channel_id;",
-    )
-    .await?;
-    Ok(counts_by_channel(&rows, "unread"))
-}
-
-/// Running tasks per channel (`projection_channel_tasks`, state `running`),
-/// mirroring the Bun store's `TASK_COUNTS_SQL`.
-async fn channel_running_tasks(ctx: &Ctx) -> Result<HashMap<String, u64>, RpcError> {
-    let rows = sqlite_json_rows(
-        ctx,
-        "SELECT channel_id, \
-           COALESCE(SUM(json_extract(task_json, '$.state') = 'running'), 0) AS running \
-         FROM projection_channel_tasks GROUP BY channel_id;",
-    )
-    .await?;
-    Ok(counts_by_channel(&rows, "running"))
-}
-
-/// `{channel_id: count}` from an aggregate query's rows.
-fn counts_by_channel(rows: &[Value], key: &str) -> HashMap<String, u64> {
-    let mut out = HashMap::new();
-    for row in rows {
-        if let (Some(channel), Some(count)) = (
-            row.get("channel_id").and_then(Value::as_str),
-            row.get(key).and_then(Value::as_u64),
-        ) {
-            out.insert(channel.to_string(), count);
-        }
-    }
-    out
-}
-
-/// Preview of the latest listed channel message, per channels-v1.ts
-/// `preview`: `{authorName, text, at}`, or null when the stored message
-/// has no usable author, text, or date. Mirrors the Bun store's
-/// `previewText` fallbacks (question, attachment, plain message).
-fn channel_preview(latest: Option<&Value>) -> Value {
-    let Some(message) = latest else {
-        return Value::Null;
-    };
-    let author_name = message
-        .get("author")
-        .and_then(|author| author.get("name"))
-        .and_then(Value::as_str)
-        .filter(|name| !name.trim().is_empty());
-    let text = message
-        .get("message")
-        .and_then(|inner| inner.get("text"))
-        .and_then(Value::as_str);
-    let at = message
-        .get("message")
-        .and_then(|inner| inner.get("createdAt"))
-        .and_then(Value::as_str)
-        .filter(|date| !date.is_empty());
-    let (Some(name), Some(text), Some(at)) = (author_name, text, at) else {
-        return Value::Null;
-    };
-    let preview = if !text.trim().is_empty() {
-        truncate_utf16(text, 200)
-    } else if message
-        .get("message")
-        .and_then(|inner| inner.get("questionPrompt"))
-        .and_then(Value::as_str)
-        .is_some_and(|prompt| !prompt.is_empty())
-    {
-        "Asked a question".to_string()
-    } else if message
-        .get("message")
-        .and_then(|inner| inner.get("attachments"))
-        .and_then(Value::as_array)
-        .is_some_and(|attachments| !attachments.is_empty())
-    {
-        "Sent an attachment".to_string()
-    } else {
-        "Sent a message".to_string()
-    };
-    json!({
-        "authorName": truncate_utf16(name, 120),
-        "text": preview,
-        "at": truncate_utf16(at, 80),
-    })
-}
-
 /// `GET /v1/remote-screen/capabilities` (v1 `isV1RemoteCapabilities`):
 /// valid object with the screen off — not ready, no displays.
 
@@ -6785,14 +6220,6 @@ async fn model_steering(ctx: &Ctx) -> Value {
             .map(|(id, _)| json!({"provider": provider, "id": id}))
             .collect::<Vec<Value>>(),
     })
-}
-
-fn non_empty<'a>(value: &'a str, fallback: &'a str) -> &'a str {
-    if value.is_empty() {
-        fallback
-    } else {
-        value
-    }
 }
 
 /// Inbound events-channel frames: acks and controls. `event-ack` stays

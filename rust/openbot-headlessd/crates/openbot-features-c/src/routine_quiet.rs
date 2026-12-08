@@ -29,19 +29,10 @@ pub fn run_is_quiet(kind: &str, source: Option<&str>) -> bool {
     kind == "scheduled" || matches!(source, Some("script") | Some("webhook"))
 }
 
-/// The `quiet-turn-completed` event for a routine turn
-/// (`quiet-turn-v1.ts`): `{type, agentId, threadId, turnId, status,
-/// origin: "routine"}`.
-pub fn quiet_turn_completed(agent_id: &str, thread_id: &str, turn_id: &str, status: &str) -> Value {
-    json!({
-        "type": "quiet-turn-completed",
-        "agentId": agent_id,
-        "threadId": thread_id,
-        "turnId": turn_id,
-        "status": status,
-        "origin": "routine",
-    })
-}
+/// The `quiet-turn-completed` event lives in `openbot-core` (the core's
+/// `send_chat` needs it); re-exported here so the dispatcher keeps using
+/// `routine_quiet::quiet_turn_completed`.
+pub use openbot_core::quiet_turn_completed;
 
 #[cfg(test)]
 mod tests {
