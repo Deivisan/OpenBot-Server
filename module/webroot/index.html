@@ -298,7 +298,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
         <strong id="state">Verificando…</strong>
         <span id="state-sub">lendo o host</span>
       </div>
-      <span class="pill" id="pill">0.0.9</span>
+      <span class="pill" id="pill">0.0.10</span>
     </div>
 
     <button class="toggle" id="toggle">
@@ -342,8 +342,8 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
         <span class="sub" id="m-batt-sub"></span>
       </div>
       <div class="tile">
-        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>threads host</span>
-        <b id="m-threads">—</b>
+        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-5"/><path d="M4 18h16"/></svg>carga</span>
+        <b id="m-load">—</b>
       </div>
     </div>
     <div class="kv"><span class="k">agente OpenCode</span><span class="v" id="a-opencode">OpenCode Rodin Rs</span></div>
@@ -391,7 +391,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   var STATE = CFG.state || '/data/adb/openbot';
   var bridge = (typeof ksu !== 'undefined' && ksu) ? ksu : (window.ksu || null);
   var seq = 0;
-  var UI_VERSION = '0.0.9';
+  var UI_VERSION = '0.0.10';
   var LANG_KEY = 'openbot.lang';
   var I18N = {
     'pt-BR': {},
@@ -451,7 +451,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'ksu.exec indisponível': 'ksu.exec unavailable',
       'sem resposta do host (timeout)': 'no response from host (timeout)',
       'agentes simultâneos': 'simultaneous agents',
-      'threads host': 'host threads',
+      'carga': 'load',
       'ram do aparelho': 'device RAM',
       'saúde do aparelho': 'device health',
       'temp. CPU': 'CPU temp',
@@ -521,7 +521,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'ksu.exec indisponível': 'ksu.exec 不可用',
       'sem resposta do host (timeout)': '主机无响应（超时）',
       'agentes simultâneos': '同时代理数',
-      'threads host': '主机线程',
+      'carga': '负载',
       'ram do aparelho': '设备内存',
       'saúde do aparelho': '设备健康',
       'temp. CPU': 'CPU 温度',
@@ -793,7 +793,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     var cpu = Math.min(100, Math.max(0, Number(p.cpu_pct || 0)));
     text($('#m-cpu'), cpuKnown ? (cpu < 10 ? cpu.toFixed(1).replace('.', ',') : cpu.toFixed(0)) + '%' : '—', true);
     $('#m-cpu-bar').style.width = cpuKnown ? Math.max(2, cpu) + '%' : '0%';
-    text($('#m-threads'), (unknown || p.threads === undefined || p.threads === '') ? '—' : p.threads);
+    text($('#m-load'), (unknown || p.load1 === undefined || p.load1 === '') ? '—' : Number(p.load1).toFixed(1).replace('.', ','), true);
     text($('#a-hostimpl'), unknown ? '' : String(p.host_impl || '').toUpperCase());
     text($('#a-opencode'), unknown ? '—' : (p.agent_impl === 'rodin' ? 'OpenCode Rodin Rs (Rust · ACP)' : 'OpenCode (ACP)'));
     text($('#a-model'), unknown ? '—' : (p.model || '—'));
