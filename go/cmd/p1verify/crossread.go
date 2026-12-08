@@ -414,10 +414,12 @@ type sealedValue struct {
 	Raw  string // the base64 envelope as stored
 }
 
-// decodeSealed reports whether s is a base64 obk1 envelope.
+// decodeSealed reports whether s is a base64 obk1 envelope. A real envelope
+// is magic + IV + tag + ciphertext (see store.Open); a bare "obk1" magic
+// with no IV/tag is not an envelope.
 func decodeSealed(s string) ([]byte, bool) {
 	blob, err := base64.StdEncoding.DecodeString(s)
-	if err != nil || len(blob) < len(store.Magic) {
+	if err != nil || len(blob) < len(store.Magic)+store.IVBytes+store.TagBytes {
 		return nil, false
 	}
 	if string(blob[:len(store.Magic)]) != string(store.Magic) {

@@ -127,7 +127,7 @@ func TestSaveCardBrand(t *testing.T) {
 		}
 		st, err := v.Save(SaveInput{
 			Kind:       KindCard,
-			Label:      "card",
+			ContactFields: ContactFields{Label: "card"},
 			NameOnCard: "Deivi",
 			ExpMonth:   12,
 			ExpYear:    2030,
@@ -211,7 +211,7 @@ func TestSaveUpdateKeepsSecret(t *testing.T) {
 		t.Fatalf("Reveal after clear err = %v, want ErrNoSecret", err)
 	}
 	// Kind mismatch on update.
-	if _, err := v.Save(SaveInput{Kind: KindCard, ID: &id, Label: "x", ExpMonth: 1, ExpYear: 2030}); !errors.Is(err, ErrValidation) {
+	if _, err := v.Save(SaveInput{Kind: KindCard, ID: &id, ContactFields: ContactFields{Label: "x"}, ExpMonth: 1, ExpYear: 2030}); !errors.Is(err, ErrValidation) {
 		t.Fatalf("kind mismatch err = %v, want ErrValidation", err)
 	}
 	if _, err := v.Save(SaveInput{Kind: KindLogin, ID: ptr("missing"), Website: "w"}); !errors.Is(err, ErrNotFound) {
@@ -337,11 +337,11 @@ func TestValidation(t *testing.T) {
 		{"website too long", SaveInput{Kind: KindLogin, Website: strings.Repeat("w", TextLimit+1)}},
 		{"password too long", SaveInput{Kind: KindLogin, Website: "w", Password: ptr(strings.Repeat("p", PasswordLimit+1))}},
 		{"twoStepKey too long", SaveInput{Kind: KindLogin, Website: "w", TwoStepKey: ptr(strings.Repeat("k", TwoStepKeyLimit+1))}},
-		{"expMonth 0", SaveInput{Kind: KindCard, Label: "c", ExpMonth: 0, ExpYear: 2030}},
-		{"expMonth 13", SaveInput{Kind: KindCard, Label: "c", ExpMonth: 13, ExpYear: 2030}},
-		{"expYear negative", SaveInput{Kind: KindCard, Label: "c", ExpMonth: 1, ExpYear: -1}},
-		{"number too short", SaveInput{Kind: KindCard, Label: "c", ExpMonth: 1, ExpYear: 2030, Number: ptr("123")}},
-		{"securityCode too long", SaveInput{Kind: KindCard, Label: "c", ExpMonth: 1, ExpYear: 2030, SecurityCode: ptr("123456789")}},
+		{"expMonth 0", SaveInput{Kind: KindCard, ContactFields: ContactFields{Label: "c"}, ExpMonth: 0, ExpYear: 2030}},
+		{"expMonth 13", SaveInput{Kind: KindCard, ContactFields: ContactFields{Label: "c"}, ExpMonth: 13, ExpYear: 2030}},
+		{"expYear negative", SaveInput{Kind: KindCard, ContactFields: ContactFields{Label: "c"}, ExpMonth: 1, ExpYear: -1}},
+		{"number too short", SaveInput{Kind: KindCard, ContactFields: ContactFields{Label: "c"}, ExpMonth: 1, ExpYear: 2030, Number: ptr("123")}},
+		{"securityCode too long", SaveInput{Kind: KindCard, ContactFields: ContactFields{Label: "c"}, ExpMonth: 1, ExpYear: 2030, SecurityCode: ptr("123456789")}},
 		{"apiKey bad name", SaveInput{Kind: KindAPIKey, Name: "lower"}},
 		{"apiKey key too long", SaveInput{Kind: KindAPIKey, Name: "OK_KEY", Key: ptr(strings.Repeat("k", APIKeyLimit+1))}},
 		{"addedBy too long", SaveInput{Kind: KindLogin, Website: "w", AddedBy: strings.Repeat("a", TextLimit+1)}},
@@ -429,7 +429,7 @@ func TestSummaryJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	st, err := v.Save(SaveInput{Kind: KindCard, Label: "c", NameOnCard: "N", ExpMonth: 1, ExpYear: 2030, Number: ptr("9999999999999999")})
+	st, err := v.Save(SaveInput{Kind: KindCard, ContactFields: ContactFields{Label: "c"}, NameOnCard: "N", ExpMonth: 1, ExpYear: 2030, Number: ptr("9999999999999999")})
 	if err != nil {
 		t.Fatalf("Save card: %v", err)
 	}

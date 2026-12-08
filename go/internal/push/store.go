@@ -55,8 +55,9 @@ type regValue struct {
 }
 
 // androidTokenPattern is ANDROID_PUSH_TOKEN_PATTERN
-// (push-notifications-android-v1.ts).
-var androidTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_:-]{32,4096}$`)
+// (push-notifications-android-v1.ts). Go's RE2 caps a repeat at 1000, so
+// the 4096 upper bound is enforced by length in validateAndroid.
+var androidTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_:-]{32,}$`)
 
 // decodeValue decodes and validates a stored registration's value.
 func decodeValue(stored StoredRegistration) (regValue, error) {
@@ -155,7 +156,7 @@ func validateAndroid(v AndroidRegistration) error {
 	if v.ServerID == "" {
 		return fmt.Errorf("push: android registration serverId is required")
 	}
-	if !androidTokenPattern.MatchString(v.Token) {
+	if !androidTokenPattern.MatchString(v.Token) || len(v.Token) > 4096 {
 		return fmt.Errorf("push: android registration token is not valid")
 	}
 	if v.Secret == "" || v.Locale == "" {

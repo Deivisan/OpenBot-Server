@@ -518,7 +518,7 @@ func (v *Vault) Reveal(id string, field SecretField) (string, error) {
 func (v *Vault) Reset() (State, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.items = nil
+	v.items = []*Item{}
 	if err := v.persistLocked(); err != nil {
 		return State{}, err
 	}

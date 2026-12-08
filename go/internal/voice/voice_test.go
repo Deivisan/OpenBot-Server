@@ -305,6 +305,8 @@ type roundTripFunc func(req *http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+func (f roundTripFunc) Do(req *http.Request) (*http.Response, error) { return f(req) }
+
 func isCode(err error, code string) bool {
 	var ve *Error
 	return errors.As(err, &ve) && ve.Code == code
@@ -551,7 +553,7 @@ func (s *testWSServer) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for {
-		fin, opcode, payload, err := readTestFrame(br)
+		fin, opcode, payload, err := readTestFrame(br.Reader)
 		if err != nil {
 			return
 		}

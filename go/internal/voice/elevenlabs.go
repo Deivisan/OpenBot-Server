@@ -102,11 +102,11 @@ type StreamOpener func(ctx context.Context, rawURL, apiKey string) (StreamSocket
 type scribePhase int
 
 const (
-	phaseOpening scribePhase = iota
-	phaseStreaming
-	phaseFinishing
-	phaseEnded
-	phaseFailed
+	scribePhaseOpening scribePhase = iota
+	scribePhaseStreaming
+	scribePhaseFinishing
+	scribePhaseEnded
+	scribePhaseFailed
 )
 
 // ScribeSession is one ElevenLabs Scribe realtime transcription
@@ -187,7 +187,7 @@ func newScribeSession(socket StreamSocket, onText func(text string), timeouts sc
 	s := &ScribeSession{
 		socket:   socket,
 		onText:   onText,
-		phase:    phaseOpening,
+		phase:    scribePhaseOpening,
 		readyCh:  make(chan error, 1),
 		finishCh: make(chan error, 1),
 		timeouts: timeouts,
@@ -358,11 +358,11 @@ func (s *ScribeSession) receive(raw string) {
 	var emitOK bool
 	switch {
 	case typ == "session_started":
-		if s.phase != phaseOpening {
+		if s.phase != scribePhaseOpening {
 			s.mu.Unlock()
 			return
 		}
-		s.phase = phaseStreaming
+		s.phase = scribePhaseStreaming
 		s.stopOpenLocked()
 		s.armIdleLocked()
 		ready := s.readyCh
@@ -461,7 +461,14 @@ func (s *ScribeSession) endFinishLocked(failure *Error) {
 			s.partial = ""
 		}
 	}
-	done <- failure
+	// Send a plain nil error on success: sending the typed nil *Error
+	// would arrive as a non-nil error interface and Finish would report
+	// a phantom failure.
+	if failure != nil {
+		done <- failure
+	} else {
+		done <- nil
+	}
 }
 
 // armIdleLocked (re)arms the idle timer; the caller holds mu.
