@@ -161,9 +161,9 @@ mod unread_from;
 #[path = "user_files.rs"]
 mod user_files;
 
-// `queue-hold-v1` projection, compiled and unit-tested but deliberately not
-// called and not announced: this host has no provider-restart/sign-in hold
-// source, so the field would never appear. See the module header.
+// `queue-hold-v1` projection plus the provider-restart hold store: the
+// `restart-provider` / `cancel-provider-restart` routes are the hold
+// source (see the module header). `sign-in` is still unserved.
 #[path = "queue_hold.rs"]
 mod queue_hold;
 #[path = "routine_flows.rs"]
@@ -851,6 +851,8 @@ async fn dispatch_http(
                         "storage-channel-v1",
                         "queue-edit-v1",
                         "agent-thread-queue-v1",
+                        "queue-window-v1",
+                        "queue-hold-v1",
                         "model-steering-v1",
                         "agent-threads-v1",
                         "agent-thread-reads-v1",
@@ -2307,7 +2309,7 @@ async fn dispatch_http(
         // update/reorder, the snapshot for queue/edit) and announce the new
         // snapshot on the events channel as `queue-changed`.
         ("GET", ["v1", "agents", agent_id, "queue"]) => {
-            let snapshot = crate::queue::snapshot(agent_id).await;
+            let snapshot = queue_snapshot(agent_id).await;
             Ok((http_result(200, snapshot), Vec::new()))
         }
         ("POST", ["v1", "agents", agent_id, "queue", "cancel"]) => {
@@ -2399,7 +2401,7 @@ async fn dispatch_http(
             }
             // Saving/cancelling an edit can unblock a held head entry.
             ensure_queue_worker(ctx, agent_id).await;
-            let snapshot = crate::queue::snapshot(agent_id).await;
+            let snapshot = queue_snapshot(agent_id).await;
             let frames = queue_changed_frames(ctx, agent_id).await;
             Ok((http_result(200, snapshot), frames))
         }
@@ -2410,6 +2412,28 @@ async fn dispatch_http(
             let frames = queue_changed_frames(ctx, agent_id).await;
             Ok((http_result(200, json!({})), frames))
         }
+        // Provider restart hold (queue-hold-v1): the app announces a
+        // provider CLI restart and the queue snapshot carries the hold
+        // until the app cancels it. This host has no provider-swap
+        // lifecycle of its own, so the hold lives until
+        // `cancel-restart`; there is no automatic expiry.
+        ("POST", ["v1", "agents", agent_id, "providers", "restart"]) => {
+            let provider = body
+                .get("provider")
+                .and_then(Value::as_str)
+                .filter(|provider| queue_hold::is_provider_id(provider))
+                .ok_or_else(|| invalid_request("provider is required"))?;
+            queue_hold::set_restart(agent_id, provider);
+            let snapshot = queue_snapshot(agent_id).await;
+            let frames = queue_changed_frames(ctx, agent_id).await;
+            Ok((http_result(200, snapshot), frames))
+        }
+        ("POST", ["v1", "agents", agent_id, "providers", "cancel-restart"]) => {
+            queue_hold::clear(agent_id);
+            let snapshot = queue_snapshot(agent_id).await;
+            let frames = queue_changed_frames(ctx, agent_id).await;
+            Ok((http_result(200, snapshot), frames))
+        }
         // Thread queue projection (`agent-thread-queue-v1`): this host has
         // one conversation thread per agent, so the agent's queue is the
         // single thread entry (taskId = its thread id when known).
@@ -2419,7 +2443,7 @@ async fn dispatch_http(
                 .and_then(Value::as_str)
                 .filter(|id| is_identifier(id))
                 .ok_or_else(|| invalid_request("agentId is required"))?;
-            let snapshot = crate::queue::snapshot(list_agent).await;
+            let snapshot = queue_snapshot(list_agent).await;
             let deliveries = snapshot
                 .get("deliveries")
                 .cloned()
@@ -2622,13 +2646,26 @@ fn build_queued_entry(
     })
 }
 
+/// Queue snapshot with the provider-restart hold applied, when one is set
+/// for the agent (`queue-hold-v1`). Every snapshot the app reads — the
+/// queue route, the thread-queue list, the edit reply, the queue-changed
+/// frames and the worker's post-turn event — goes through here so the hold
+/// can never appear on one surface and be missing on another. `sign-in`
+/// is not served, so its flag stays false.
+async fn queue_snapshot(agent_id: &str) -> Value {
+    let mut snapshot = crate::queue::snapshot(agent_id).await;
+    let hold = queue_hold::current(agent_id);
+    queue_hold::apply(&mut snapshot, hold.as_ref(), false, false);
+    snapshot
+}
+
 /// `queue-changed` event frames for a dispatch response: broadcast live
 /// when an events sink exists, otherwise returned inline like the
 /// synchronous turn frames `send_chat` collects. The payload carries
 /// `botId` (wire key) at the top and the full snapshot (which itself
 /// carries `botId`/`agentId` plus both recipient keys per delivery).
 async fn queue_changed_frames(ctx: &Ctx, agent_id: &str) -> Vec<(String, crate::signal::Payload)> {
-    let snapshot = crate::queue::snapshot(agent_id).await;
+    let snapshot = queue_snapshot(agent_id).await;
     let payload = json!({
         "type": "queue-changed",
         "botId": agent_id,
@@ -2965,7 +3002,7 @@ async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
             crate::queue::finish(&agent, &entry.id).await;
             guard.note_finished();
             if let Some(events) = ctx.events.as_ref() {
-                let snapshot = crate::queue::snapshot(&agent).await;
+                let snapshot = queue_snapshot(&agent).await;
                 let _ = emit_event(
                     events,
                     json!({
@@ -8068,6 +8105,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compatibility_announces_queue_window_v1() {
+        // queue-window-v1 is a contract marker: the queue snapshot already
+        // carries the 1-based `position` on every delivery (queue.rs), so
+        // the capability is the announcement itself.
+        let dir = scratch("rpc-compat-queue-window");
+        let ctx = ctx_for(&dir);
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("c-qw", "GET", "/v1/compatibility", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200);
+        let capabilities = frame["result"]["body"]["capabilities"]
+            .as_array()
+            .expect("capabilities array");
+        assert!(
+            capabilities
+                .iter()
+                .any(|capability| capability.as_str() == Some("queue-window-v1")),
+            "queue-window-v1 must be announced: {capabilities:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn unknown_routes_and_paths_are_rejected_without_panicking() {
         let dir = scratch("rpc-routes");
         let ctx = ctx_for(&dir);
@@ -9597,6 +9662,177 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn provider_restart_hold_round_trip() {
+        // queue-hold-v1: a provider restart holds the queue snapshot until
+        // the app cancels it; an invalid provider ref is a 400, and the
+        // capability is announced only because the source exists.
+        let dir = scratch("rpc-queue-hold");
+        let agent = format!("agent-{}", new_uuid());
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(format!(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 INSERT INTO projection_agents VALUES ('{agent}', NULL, 'opencode/x', NULL, 0, \
+                 '{{\"id\":\"{agent}\"}}', 0);"
+            ))
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "queue-hold fixture");
+        let ctx = ctx_for(&dir);
+        let _held_turn = ctx.turn.lock().await;
+        let rid = |label: &str| format!("queue-hold-{label}-{}", new_uuid());
+        let queue_path = format!("/v1/agents/{agent}/queue");
+        let restart_path = format!("/v1/agents/{agent}/providers/restart");
+        let cancel_path = format!("/v1/agents/{agent}/providers/cancel-restart");
+
+        // Busy turn: the post answers 202 queued at once.
+        let posted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("post"),
+                    "POST",
+                    &format!("/v1/agents/{agent}/messages"),
+                    json!({"text": "held message"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(posted["result"]["status"], 202);
+        assert_eq!(posted["result"]["body"]["deliveries"][0]["position"], 1);
+
+        // No hold before any restart.
+        let plain = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&rid("plain"), "GET", &queue_path, Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(plain["result"]["status"], 200, "{plain}");
+        assert_eq!(plain["result"]["body"].get("hold"), None);
+
+        // Restarting the provider holds the snapshot (and the position
+        // from queue-window-v1 stays 1-based).
+        let held = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("restart"),
+                    "POST",
+                    &restart_path,
+                    json!({"provider": "opencode"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(held["result"]["status"], 200, "{held}");
+        assert_eq!(
+            held["result"]["body"]["hold"],
+            json!({"reason": "provider-restart", "provider": "opencode"}),
+            "{held}"
+        );
+        assert_eq!(held["result"]["body"]["deliveries"][0]["position"], 1);
+
+        // The GET route reads the same hold.
+        let reread = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&rid("reread"), "GET", &queue_path, Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(
+            reread["result"]["body"]["hold"],
+            json!({"reason": "provider-restart", "provider": "opencode"}),
+            "{reread}"
+        );
+
+        // An invalid provider ref and a missing provider are 400s, and
+        // neither disturbs the hold that is already set.
+        let invalid = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &rid("invalid"),
+                    "POST",
+                    &restart_path,
+                    json!({"provider": "NOT A REF"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(invalid["error"]["status"], 400, "{invalid}");
+        let missing = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&rid("missing"), "POST", &restart_path, json!({})),
+            )
+            .await,
+        );
+        assert_eq!(missing["error"]["status"], 400, "{missing}");
+        let undisturbed = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&rid("undisturbed"), "GET", &queue_path, Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(undisturbed["result"]["body"]["hold"]["provider"], "opencode", "{undisturbed}");
+
+        // Cancelling clears the hold; a second cancel is a no-op, not a 404.
+        let cleared = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&rid("cancel"), "POST", &cancel_path, json!({})),
+            )
+            .await,
+        );
+        assert_eq!(cleared["result"]["status"], 200, "{cleared}");
+        assert_eq!(cleared["result"]["body"].get("hold"), None);
+        let cleared_again = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&rid("cancel-again"), "POST", &cancel_path, json!({})),
+            )
+            .await,
+        );
+        assert_eq!(cleared_again["result"]["status"], 200, "{cleared_again}");
+
+        // The capability is announced.
+        let compat = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("qh-cap", "GET", "/v1/compatibility", Value::Null),
+            )
+            .await,
+        );
+        let capabilities = compat["result"]["body"]["capabilities"]
+            .as_array()
+            .expect("capabilities array");
+        assert!(
+            capabilities
+                .iter()
+                .any(|capability| capability.as_str() == Some("queue-hold-v1")),
+            "queue-hold-v1 must be announced: {capabilities:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

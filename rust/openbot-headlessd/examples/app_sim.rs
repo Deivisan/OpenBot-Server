@@ -2535,6 +2535,15 @@ async fn harness_crud_extras(
                 })
             })
     }
+    fn provider_restart_hold_ok(body: &Value) -> bool {
+        body.get("hold")
+            .and_then(|hold| hold.get("reason"))
+            .and_then(Value::as_str)
+            .is_some_and(|reason| reason == "provider-restart")
+    }
+    fn provider_cancel_restart_ok(body: &Value) -> bool {
+        body.get("hold").is_none()
+    }
     let checks = vec![
         RouteCheck {
             name: "extras-memory-page",
@@ -2832,6 +2841,24 @@ async fn harness_crud_extras(
             status: 200,
             key: "connected",
             extra: None,
+        },
+        RouteCheck {
+            name: "extras-provider-restart",
+            method: "POST",
+            path: format!("/v1/agents/{agent_id}/providers/restart"),
+            body: json!({"provider": "opencode"}),
+            status: 200,
+            key: "deliveries",
+            extra: Some(provider_restart_hold_ok),
+        },
+        RouteCheck {
+            name: "extras-provider-cancel-restart",
+            method: "POST",
+            path: format!("/v1/agents/{agent_id}/providers/cancel-restart"),
+            body: json!({}),
+            status: 200,
+            key: "deliveries",
+            extra: Some(provider_cancel_restart_ok),
         },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
