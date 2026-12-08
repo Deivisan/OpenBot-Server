@@ -243,6 +243,9 @@ mod models;
 #[path = "host_update.rs"]
 pub(crate) mod host_update;
 
+#[path = "host_lifecycle.rs"]
+pub(crate) mod host_lifecycle;
+
 #[path = "cache_settings.rs"]
 mod cache_settings;
 
@@ -3270,6 +3273,24 @@ async fn dispatch_http(
         ("POST", ["v1", "admin", "host", "voice-model", "change"]) => {
             Err(host_voice_model::change_unavailable())
         }
+        // Host restart (`host-restart-v1`): the app asks the host to
+        // restart; the host answers `{}` and exits gracefully, and the
+        // module watchdog resurrects it. Served but not announced: the
+        // exit + resurrection is untested on a device. See
+        // src/host_lifecycle.rs.
+        ("POST", ["v1", "admin", "host", "restart"]) => Ok((
+            http_result(200, host_lifecycle::restart(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Server safe-mode reason (`server-safe-mode-v1`): the reason the
+        // host is in safe mode. GET, not POST — the app and the desktop
+        // safe-mode server both use GET. Served but not announced: this
+        // host never enters safe mode, so the honest answer is a 400.
+        // See src/host_lifecycle.rs.
+        ("GET", ["v1", "server", "safe-mode"]) => Ok((
+            http_result(200, host_lifecycle::safe_mode_reason(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Connector status (`POST /v1/admin/connectors/<name>/status`, 1
         // probe each): answers each connector's honest disconnected shape
         // because no connector is configured on this host; not an

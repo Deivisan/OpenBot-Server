@@ -539,6 +539,13 @@ async fn run() -> anyhow::Result<()> {
             eprintln!("openbot-headlessd: signal received, stopping");
             Ok(())
         }
+        _ = crate::rpc::host_lifecycle::wait_for_restart() => {
+            eprintln!("openbot-headlessd: restart requested, stopping");
+            // Let the `200 {}` flush to the client before tearing the
+            // socket down; the watchdog resurrects the host.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            Ok(())
+        }
     };
     app.acp.shutdown_now();
     let _ = std::fs::remove_file(&socket);
