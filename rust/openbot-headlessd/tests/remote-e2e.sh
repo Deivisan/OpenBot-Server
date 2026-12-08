@@ -207,7 +207,11 @@ exec env FAKE_AGENT_HANG=1 python3 "$here/fake-agent.py" "\$@"
 EOF
 chmod +x "$run/fake-agent"
 
+# The opencode config lives outside userData ($HOME/.config/opencode by
+# default): point it at the run dir so the custom-provider and api-key
+# route checks never write to the developer's real config.
 OPENBOT_HEADLESS_USER_DATA="$ud" \
+OPENCODE_CONFIG_DIR="$run/opencode-config" \
 OPENBOT_AUTH_API_URL="http://127.0.0.1:$http_port" \
 OPENBOT_HEADLESS_PUBLISH=1 \
 OPENBOT_HEADLESS_SIGNAL=1 \
@@ -318,6 +322,26 @@ check_step extras-provider-account-pool
 check_step extras-provider-account-pool-strategy
 check_step extras-provider-usage-reset-list
 check_step extras-provider-account-sign-in
+check_step extras-custom-harness-choice-list
+check_step extras-custom-edit-list
+check_step extras-custom-harness-list
+check_step extras-custom-list
+check_step extras-custom-harness-choice-save
+check_step extras-custom-harness-choice-update
+check_step extras-custom-harness-choice-delete
+check_step extras-api-key-state
+check_step extras-api-key-set
+check_step extras-api-key-clear
+check_step extras-api-key-v5-state
+check_step extras-api-key-v8-state
+check_step extras-runtimes-status
+check_step extras-runtimes-v5-status
+check_step extras-runtimes-v8-status
+check_step extras-runtimes-check
+check_step extras-runtimes-cancel
+check_step extras-runtimes-download
+check_step extras-code-login-start
+check_step extras-code-login-v8-start
 check_step extras-messaging-overview
 check_step extras-password-managers
 check_step extras-analytics

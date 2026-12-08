@@ -154,6 +154,21 @@ mod provider_accounts;
 // (honest 400 — no browser). See src/mcp_servers.rs.
 #[path = "mcp_servers.rs"]
 mod mcp_servers;
+// Custom providers (`custom-provider-harness-choice-v1`,
+// `custom-provider-edit-v1`, `custom-provider-harness-v1` and the plain
+// `custom` routes of `providers-v1`): real CRUD over the opencode
+// config, with a restart after every mutation. The three harness/edit
+// capabilities are announced; the plain v1 routes share the store.
+// See src/custom_providers.rs.
+#[path = "custom_providers.rs"]
+mod custom_providers;
+// Provider admin (`providers-v1/v2/v4/v5/v8` minus code-login): API-key
+// state/set/clear and provider-runtime snapshots, plus honest 400s for
+// runtime downloads and code-login. None of `providers-v1..v8` is
+// announced — they all carry code-login, which does not work headless.
+// See src/provider_admin.rs.
+#[path = "provider_admin.rs"]
+mod provider_admin;
 // Host surface (`GET /v1/analytics`,
 // `POST /v1/host/personality`, `POST /v1/client/focus`): honest empty
 // shapes, deliberately not announced — this host collects or configures
@@ -986,6 +1001,9 @@ async fn dispatch_http(
                         "host-signal-home-v1",
                         "host-update-early-access-v1",
                         "host-release-v1",
+                        "custom-provider-harness-choice-v1",
+                        "custom-provider-edit-v1",
+                        "custom-provider-harness-v1",
                     ],
                     "absent": [],
                 }),
@@ -2821,6 +2839,333 @@ async fn dispatch_http(
         | ("POST", ["v1", "admin", "sign-in-relay", "provider-account", "v2", "start"])
         | ("POST", ["v1", "admin", "providers", "usage-reset", "consume"]) => {
             Err(provider_accounts::unavailable())
+        }
+        // Custom providers: real CRUD over the opencode config; a
+        // save/delete/update restarts the agent session. The three
+        // harness/edit capabilities are announced; the plain v1 routes
+        // share the store. See src/custom_providers.rs.
+        ("POST", ["v1", "admin", "providers", "custom-harness-choice", "list"]) => Ok((
+            http_result(
+                200,
+                custom_providers::list(ctx, &body, custom_providers::Variant::HarnessChoice)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-harness-choice", "save"]) => Ok((
+            http_result(
+                200,
+                custom_providers::save(ctx, &body, custom_providers::Variant::HarnessChoice)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-harness-choice", "delete"]) => Ok((
+            http_result(
+                200,
+                custom_providers::delete(ctx, &body, custom_providers::Variant::HarnessChoice)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-harness-choice", "update"]) => Ok((
+            http_result(
+                200,
+                custom_providers::update(ctx, &body, custom_providers::Variant::HarnessChoice)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-edit", "list"]) => Ok((
+            http_result(
+                200,
+                custom_providers::list(ctx, &body, custom_providers::Variant::Edit).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-edit", "save"]) => Ok((
+            http_result(
+                200,
+                custom_providers::save(ctx, &body, custom_providers::Variant::Edit).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-edit", "delete"]) => Ok((
+            http_result(
+                200,
+                custom_providers::delete(ctx, &body, custom_providers::Variant::Edit).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-edit", "update"]) => Ok((
+            http_result(
+                200,
+                custom_providers::update(ctx, &body, custom_providers::Variant::Edit).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-harness", "list"]) => Ok((
+            http_result(
+                200,
+                custom_providers::list(ctx, &body, custom_providers::Variant::Harness).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-harness", "save"]) => Ok((
+            http_result(
+                200,
+                custom_providers::save(ctx, &body, custom_providers::Variant::Harness).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom-harness", "delete"]) => Ok((
+            http_result(
+                200,
+                custom_providers::delete(ctx, &body, custom_providers::Variant::Harness).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom", "list"]) => Ok((
+            http_result(
+                200,
+                custom_providers::list(ctx, &body, custom_providers::Variant::Plain).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom", "save"]) => Ok((
+            http_result(
+                200,
+                custom_providers::save(ctx, &body, custom_providers::Variant::Plain).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "custom", "delete"]) => Ok((
+            http_result(
+                200,
+                custom_providers::delete(ctx, &body, custom_providers::Variant::Plain).await?,
+            ),
+            Vec::new(),
+        )),
+        // Provider admin (`providers-v1/v2/v4/v5/v8` minus code-login):
+        // API-key state/set/clear and runtime snapshots; downloads and
+        // code-login are honest 400s. None of `providers-v1..v8` is
+        // announced — they all carry code-login. See
+        // src/provider_admin.rs.
+        ("POST", ["v1", "admin", "providers", "api-key", "state"]) => Ok((
+            http_result(
+                200,
+                provider_admin::api_key_state(ctx, &body, provider_admin::ApiKeyVersion::V1)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "api-key", "set"]) => Ok((
+            http_result(
+                200,
+                provider_admin::api_key_set(ctx, &body, provider_admin::ApiKeyVersion::V1).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "api-key", "clear"]) => Ok((
+            http_result(
+                200,
+                provider_admin::api_key_clear(ctx, &body, provider_admin::ApiKeyVersion::V1)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v5", "api-key", "state"]) => Ok((
+            http_result(
+                200,
+                provider_admin::api_key_state(ctx, &body, provider_admin::ApiKeyVersion::V5)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v5", "api-key", "set"]) => Ok((
+            http_result(
+                200,
+                provider_admin::api_key_set(ctx, &body, provider_admin::ApiKeyVersion::V5).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v5", "api-key", "clear"]) => Ok((
+            http_result(
+                200,
+                provider_admin::api_key_clear(ctx, &body, provider_admin::ApiKeyVersion::V5)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v8", "api-key", "state"]) => Ok((
+            http_result(
+                200,
+                provider_admin::api_key_state(ctx, &body, provider_admin::ApiKeyVersion::V8)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v8", "api-key", "set"]) => Ok((
+            http_result(
+                200,
+                provider_admin::api_key_set(ctx, &body, provider_admin::ApiKeyVersion::V8).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v8", "api-key", "clear"]) => Ok((
+            http_result(
+                200,
+                provider_admin::api_key_clear(ctx, &body, provider_admin::ApiKeyVersion::V8)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "runtimes", "status"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V1)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "runtimes", "cancel"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V1)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "runtimes", "check-updates"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V1)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v2", "runtimes", "status"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V2)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v2", "runtimes", "cancel"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V2)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v2", "runtimes", "check-updates"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V2)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v4", "runtimes", "status"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V4)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v4", "runtimes", "cancel"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V4)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v4", "runtimes", "check-updates"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V4)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v5", "runtimes", "status"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V5)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v5", "runtimes", "cancel"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V5)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v5", "runtimes", "check-updates"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V5)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v8", "runtimes", "status"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V8)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v8", "runtimes", "cancel"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V8)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "v8", "runtimes", "check-updates"]) => Ok((
+            http_result(
+                200,
+                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V8)
+                    .await?,
+            ),
+            Vec::new(),
+        )),
+        // Runtime downloads: this host never downloads a provider
+        // runtime, so every version answers the same honest 400.
+        ("POST", ["v1", "admin", "providers", "runtimes", "download"])
+        | ("POST", ["v1", "admin", "providers", "v2", "runtimes", "download"])
+        | ("POST", ["v1", "admin", "providers", "v4", "runtimes", "download"])
+        | ("POST", ["v1", "admin", "providers", "v5", "runtimes", "download"])
+        | ("POST", ["v1", "admin", "providers", "v8", "runtimes", "download"]) => {
+            Err(provider_admin::download_unavailable())
+        }
+        // Code-login: a browser sign-in flow does not work headless, so
+        // every version and step answers the same honest 400.
+        ("POST", ["v1", "admin", "providers", "code-login", "start"])
+        | ("POST", ["v1", "admin", "providers", "code-login", "cancel"])
+        | ("POST", ["v1", "admin", "providers", "v3", "code-login", "start"])
+        | ("POST", ["v1", "admin", "providers", "v3", "code-login", "submit"])
+        | ("POST", ["v1", "admin", "providers", "v3", "code-login", "cancel"])
+        | ("POST", ["v1", "admin", "providers", "v4", "code-login", "start"])
+        | ("POST", ["v1", "admin", "providers", "v4", "code-login", "submit"])
+        | ("POST", ["v1", "admin", "providers", "v4", "code-login", "cancel"])
+        | ("POST", ["v1", "admin", "providers", "v5", "code-login", "start"])
+        | ("POST", ["v1", "admin", "providers", "v5", "code-login", "submit"])
+        | ("POST", ["v1", "admin", "providers", "v5", "code-login", "cancel"])
+        | ("POST", ["v1", "admin", "providers", "v8", "code-login", "start"])
+        | ("POST", ["v1", "admin", "providers", "v8", "code-login", "submit"])
+        | ("POST", ["v1", "admin", "providers", "v8", "code-login", "cancel"]) => {
+            Err(provider_admin::code_login_unavailable())
         }
         ("POST", ["v1", "admin", "connectors", "messaging", "overview"]) => Ok((
             http_result(200, admin_lists::messaging_overview(ctx, &body).await?),
