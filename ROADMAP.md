@@ -1,14 +1,12 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at `1f7a0d2` (2026-12-07): the remote path is complete and validated offline
-(pairing → auth → RPC → streaming chat → attachments → interrupt → queue), the gate is
-green, and the host answers **85 % of daily use / 63 % of every screen**, advertising
-**84 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`). The task/thread remainder
-(replies, with-files, requests, waits), the routine batch (flows, results, run-command,
-flow stop, pause reasons, run places, one-shot routines, recovery) and the chat/UI batch
-(agent access, chat colors, unread-from, file search, history delete, user files, memory
-pages, thread search, new-chat, builtin memory, fast-mode models) landed on 2026-12-07,
-each with a unit test and a `remote-e2e` step; the queue persists pending deliveries and
+State at 2026-12-08 (Rust 100% migration in progress): the remote path is complete and
+validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
+queue), the gate is green, and the host answers **~90 % of daily use / ~75 % of every
+screen**, advertising **118 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`).
+The 2026-12-07 batches (task/thread remainder, routines, chat/UI) landed, and the
+2026-12-08 Rust 100% migration added providers/MCP/skills admin and host admin; each
+with a unit test and a `remote-e2e` step; the queue persists pending deliveries and
 `scripts/check-capability-routes.py` fails the gate when an advertised capability misses a
 route.
 
@@ -136,7 +134,7 @@ host has a producer for it*:
 | Context compaction | `context-compact-v1` | **no producer**: the ACP agent exposes no compaction method |
 | Queue window | `queue-window-v1` | **no route**: the contract only marks the capability; the snapshot already carries `position` |
 | Model visibility kept | `model-visibility-kept-v1` | **no producer**: `kept()` filters the app's model registry by `listing === "kept"`; the ACP catalog carries no `listing` metadata, so the only honest answer is an empty list — the capability stays unadvertised |
-| Notification rules | `notification-rules-v1` | **out of scope**: push is refused and the routes read/write per-member rules filtered by visible channels; this host has no member or channel store |
+| Notification rules | `notification-rules-v1` | **deferred to push**: the rules only make sense with push (§5.6, lane running); this host has no member or channel store yet |
 
 **No producer, so never advertised until one exists:** `queue-hold-v1` (provider restart),
 `ui-blocks-v1`/`agent-task-ui-blocks-v1`/`ui-block-*` (agent tool calls),
@@ -144,41 +142,47 @@ host has a producer for it*:
 `routine-results-whatsapp-v1`, `agent-activity`/`conversation-unread`/`queue-window`
 route variants that only aggregate analytics.
 
-Everything else in the 38 unadvertised capability files belongs to a refused family
-(marketplace/install/publish, connectors, browsing memory, claude setup, local servers,
-memory review, audit, safe mode, shared tables, events/webhooks, feedback).
+The remaining unadvertised capability files belong to families still in progress
+(channels/push, desktop/browser/protocol, CRM/email/workflows/credits/mailbox — lanes
+running) or to refused families (marketplace install/publish, browsing memory, claude
+setup, memory review, shared tables, events/webhooks, feedback). Local servers, audit,
+safe mode and connectors left this list on 2026-12-08 — they are served now (HA-4, HA-6,
+HA-8, routes-400-fix).
 
-## P2 — providers and host admin — REFUSED (2026-12-07)
+## P2 — providers and host admin — REVERSED (2026-12-08, Rust 100%)
 
-**Decision: the agent backend is `opencode` and nothing else, and the phone is managed
-through the KernelSU panel, `openbotctl` and the module updater.** That removes the two
-blocks this section used to plan, without writing a route:
+**Decision 2026-12-07: refused. Decision 2026-12-08 (owner): migrate everything to Rust,
+including what P2 refused.** The agent backend stays `opencode` (its config is the source
+of truth, keys never travel to the app), but the host now serves the admin screens for it,
+and the phone's own admin surface too. Both blocks landed in the Rust 100% migration:
 
-- **providers/MCP/skills (45 codecs)** — `provider-accounts-v1` is sign-in/pool/usage of
-  *other* backends (Claude, Codex, Mistral, Antigravity), `custom-provider-*` writes
-  hand-made provider definitions, `mcp-v1` edits the agent's MCP servers, `skills-*` and
-  `library-folders-*` are the skills marketplace. With one ACP agent those screens have
-  nothing to manage: the agent's own config (`opencode.json`) is the source of truth, and
-  keys never need to travel to the app.
-- **host admin (30 codecs)** — `host-restart`, `host-update`/`release`, `host-appearance`,
-  `host-personality`, `host-turn-limits`, `host-voice-model`, `host-key-rotation`,
-  `host-signal-home`, `workspace-directory`, `local-servers`, `mac-apps-limit`. The panel
-  already does restart/stop/logs/metrics and the module updater does releases; these
-  screens would duplicate a surface that exists and is tested on the device.
+- **providers/MCP/skills (45 codecs)** — provider settings/default/use/environment/
+  detection/model-sources, provider accounts (honest empty/400s), custom providers CRUD,
+  MCP servers CRUD + probe, skills admin/library/learning, library folders, mcp-access.
+  Code-login, MCP sign-in OAuth and runtime downloads stay honest 400s (they need a
+  browser or a download the headless host has none of) and `providers-v1..v8` stay
+  unannounced because they bundle code-login.
+- **host admin (30 codecs)** — `host-restart` (served, unannounced until validated on the
+  device), `host-update`/`release` (release announced; update start/cancel honest 400 —
+  no install path), `host-appearance`, `host-personality`, `host-turn-limits`,
+  `host-voice-model` (settings real, change honest 400 — no voice engine), `host-signal-home`,
+  `workspace-directory`, `local-servers` (registry), server audit, host analytics (real
+  activity aggregation, unannounced — token/cost has no producer yet). `host-key-rotation`
+  stays blocked on the keystore decision; instance transfer stays a separate project.
 
 Kept from the old slice B because they are served and useful: `agent-admin-v1`,
 `agent-host-settings-v1`, `agent-defaults-v1`, `agent-instructions-v1`,
 `agent-session-settings-v1`, `agent-backup-models-v1`, `agent-folders-v1`, the per-agent
 limits, `background-processes-v1`, `storage-channel-v1` and the cache/compaction windows.
 
-What this does to the remaining work: with the task/thread and routine batches closed on
-2026-12-07, the in-scope queue is **~35 codecs** — small chat/notification niceties, of
-which part has **no producer in this host** (`queue-hold-v1` needs a provider restart
-surface; `ui-blocks-v1`/`context-usage-v1` need agent tool-call data), so those stay
-unadvertised until a source exists instead of shipping a hollow field. The missing
-screens are down to **one**: chat niceties (notification rules, queue UI, ui-blocks).
-The percentages in `README.md` still measure the app, not this scope, so they do not move
-— the *target* does.
+What this does to the remaining work: with providers and host admin done, the in-scope
+queue is the §5.6–§5.10 areas (channels/push/voice, desktop/browser/protocol,
+CRM/email/vault/workflows/credits/mailbox, security, release/docs) plus the producer-less
+capabilities (`queue-hold-v1` needs a provider restart surface; `ui-blocks-v1`/
+`context-usage-v1` need agent tool-call data; `host-analytics` token/cost needs ACP usage
+capture), which stay unadvertised until a source exists instead of shipping a hollow field.
+The percentages in `README.md` measure the app, so they move as those areas land — the
+*target* is now 100%.
 
 ## P3 — optional
 
@@ -198,10 +202,11 @@ The percentages in `README.md` still measure the app, not this scope, so they do
 | `browser-control`, `browser-view` | no engine on the host; a visible page is the opposite of headless |
 | protocol 4–8 adapters | peers below protocol 9 get `client_update_required` (426) by design |
 | teams, invites, `/v1/direct/*`, `/v1/identity`, `/v1/me` | single-user host; identity is the paired phone |
-| CRM, email, vault, analytics, workflows/credits | enterprise surface; nothing here uses it |
-| provider/MCP/skills admin (45 codecs) | `opencode` is the only agent backend; its config is the source of truth and keys never travel to the app (P2, 2026-12-07) |
-| host restart/update/appearance/personality/turn-limits/voice/key-rotation (30 codecs) | the panel, `openbotctl` and the module updater already own that surface on the device |
 | mailbox store writes beyond the projections | the host owns agents, threads, messages, reads, attachments, memories, routines, pins, reactions, UI state — and nothing else |
+
+(Providers/MCP/skills admin and host admin left this table on 2026-12-08 — the Rust 100%
+migration serves them; see P2 above. CRM/email/vault/workflows/credits/mailbox is in
+progress under the same migration, not refused.)
 
 ## Infra, deploy, release
 
@@ -215,24 +220,26 @@ The percentages in `README.md` still measure the app, not this scope, so they do
 
 ## Tracking
 
-Order of work: **chat/notification niceties (only where a producer exists) → release**,
-with P3 folded in when it is cheap. Each slice is its own branch/worktree, one atomic
+Order of work: **§5.6–§5.10 areas (channels/push, desktop/browser/protocol, CRM/email/
+vault/workflows/credits/mailbox, security, release/docs) → release**, with P3 folded in
+when it is cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
 before the merge — the same rule that produced `72fc9a7`.
 
-| Area | Now | After P2 |
-|---|---|---|
-| Transport | 90 % | 90 % |
-| Day-to-day chat | 93 % | 95 % |
-| Attachments | 85 % | 90 % |
-| Agents | 88 % | 98 % |
-| Sidebar & UI state | 100 % | 100 % |
-| Search, reactions, pins | 95 % | 95 % |
-| Threads / tasks / queue | ~95 % | ~95 % |
-| Server config | 45 % | ~85 % |
-| Channels, voice, browser, desktop | 5 % | 5 % |
-| **Daily use** | **85 %** | **~95 %** |
-| **Every screen** | **63 %** | **~75 %** |
+| Area | Now (2026-12-08, 118 capabilities) |
+|---|---|
+| Transport | 90 % |
+| Day-to-day chat | 95 % |
+| Attachments | 85 % |
+| Agents | 94 % |
+| Sidebar & UI state | 100 % |
+| Search, reactions, pins | 99 % |
+| Threads / tasks / queue | ~95 % |
+| Server config | ~90 % |
+| Channels, voice, browser, desktop | 5 % |
+| **Daily use** | **~90 %** |
+| **Every screen** | **~75 %** |
 
-The last two columns are estimates with a stated basis (routes in the contract, screens
-that gate on them); the "Now" column is measured against the app.
+The "After P2" column is gone: P2 was reversed on 2026-12-08 (Rust 100%) and its target is
+now the whole app — 100%. The "Now" column is measured against the app; channels/voice/
+browser/desktop is the remaining gap (lanes running).

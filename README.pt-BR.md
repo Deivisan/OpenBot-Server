@@ -88,8 +88,8 @@ A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode 
 As porcentagens são a fatia da superfície do app que este host responde hoje. "Uso diário"
 pesa o que a pessoa realmente faz (parear, conversar, anexar, buscar, gerenciar agentes);
 "todas as telas" trata cada tela de ajuste/admin como igual. O número duro por trás delas:
-**84 capabilities anunciadas em `GET /v1/compatibility`** (73 antes da leva de chat/UI de
-2026-12-07; 82 antes do registro de pendentes de 2026-12-08), e uma capability só é anunciada quando todas as rotas dela existem. Auditoria
+**118 capabilities anunciadas em `GET /v1/compatibility`** (84 antes da migração Rust 100%
+de 2026-12-08; providers/MCP/skills admin e host admin entraram nessa migração), e uma capability só é anunciada quando todas as rotas dela existem. Auditoria
 rota-a-rota em 2026-12-07 fechou as últimas capabilities anunciadas com rota faltando
 (páginas de `agent-memories-v1`, models do `agent-fast-mode-v1`) e deixou
 **nenhuma capability anunciada sem rota**; a cobertura, o que resta em escopo e as
@@ -104,11 +104,11 @@ capabilities sem produtor estão no
 | Agentes — criar/editar/apagar, modelo, memórias, rotinas + agendador, pins, threads, pastas, session settings, limites | 94% |
 | Sidebar e estado de UI — pastas, pins, cores, agentes ocultos, níveis de notificação | 100% |
 | Busca, reações, apagar mensagem, mensagens fixadas, "novo chat" | 99% |
-| Threads / tarefas / fila — branches, paginação de arquivadas, tarefa iniciar/enviar/parar/fechar, fila→tarefa | 74% |
-| Config do servidor — uso, métricas da máquina, fuso, armazenamento, cache/compactação, processos em background | 62% |
+| Threads / tarefas / fila — branches, paginação de arquivadas, tarefa iniciar/enviar/parar/fechar, fila→tarefa | ~95% |
+| Config do servidor — uso, métricas da máquina, fuso, armazenamento, cache/compactação, processos em background | ~90% |
 | Canais, voz, navegador, desktop remoto | 5% |
-| **Geral — uso diário** | **85%** |
-| **Geral — todas as telas do app** | **63%** |
+| **Geral — uso diário** | **~90%** |
+| **Geral — todas as telas do app** | **~75%** |
 
 O que falta está em [O que ainda não funciona](#o-que-ainda-não-funciona); uma capability só é
 anunciada em `GET /v1/compatibility` quando a rota por trás existe, então o app esconde o que
@@ -217,16 +217,12 @@ e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md).
 - **Desktop remoto / canal `desktop`** — host headless não tem tela para compartilhar, e a
   capability não é anunciada, então o app esconde a tela.
 - **Controle de navegador** — o host expõe lista de abas vazia e não anuncia `browser-control`.
-- **Respostas e arquivos em thread** — renomear/apagar/estado de leitura/paginação,
-  branches, tarefa iniciar/enviar/parar/fechar/reabrir e fila→tarefa existem; respostas em
-  thread, iniciar/enviar com arquivos, requests entre agentes e waits não.
-- **Extras de rotina e miúdos de chat** — flows/results/run-command de rotina, regras de
-  notificação, detalhes de UI da fila e plan cards ainda faltam.
-- **Providers/MCP/skills admin e reiniciar/atualizar/aparência do host — fora de escopo por
-  decisão.** O backend é o `opencode`, cujo próprio config é a fonte de verdade e onde as
-  chaves ficam, e o aparelho é gerenciado pelo painel, `openbotctl` e o updater do módulo.
-  Essas telas ficam escondidas; ~183 dos 248 codecs que este host não serve estão fora de
-  escopo por isso e pelos motivos enterprise abaixo.
+- **Extras de rotina e miúdos de chat** — flows/results/run-command de rotina, plan cards e
+  detalhes de UI da fila já são servidos; regras de notificação ainda faltam (só fazem
+  sentido com push).
+- **Rotação de chave do host e transferência de instância** — a rotação está bloqueada na
+  decisão do keystore, e a transferência (`apply` é destrutivo) precisa da decisão do dono;
+  ambos ficam sem anúncio até lá.
 - **Voz (live) e side questions** — não implementados.
 - **Adaptadores de protocolo 4–8** — pares abaixo do protocolo 9 recebem
   `client_update_required` (426) por decisão de produto; não há down-conversion.
