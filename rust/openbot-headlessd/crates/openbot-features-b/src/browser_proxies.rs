@@ -24,6 +24,7 @@ use openbot_core::settings;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Exact DDL of the desktop migration v56
 /// (`src/backend/migrations/0056-browser-proxies.ts`). Created lazily

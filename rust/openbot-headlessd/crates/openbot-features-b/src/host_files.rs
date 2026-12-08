@@ -58,6 +58,7 @@ use openbot_core::settings;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 

@@ -50,6 +50,7 @@ use openbot_core::acp::PendingRequest;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Codec bounds (`pending-approval-v1.ts`): command/reason 100k chars,
 /// cwd/grantRoot/paths 4k each.

@@ -48,8 +48,10 @@
 //! from the environment.
 
 use openbot_core::*;
-use serde_json::Map;
+use serde_json::{json, Map, Value};
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Config file names, in the fork's lookup order (`GLOBAL_CONFIG_FILES`
 /// in `src/backend/opencode-agent-defaults.ts`).

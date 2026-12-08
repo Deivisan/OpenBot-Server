@@ -54,6 +54,7 @@ use openbot_core::settings;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 const SECTION: &str = "workflows";
 const MAX_NODES: usize = 200;
