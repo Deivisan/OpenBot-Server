@@ -109,15 +109,6 @@ struct MessageRow {
     created_at: DateTime<Utc>,
 }
 
-/// The validated request: an explicit range or the default window.
-struct Range {
-    start: NaiveDate,
-    end: NaiveDate,
-    tz: Tz,
-    time_zone: String,
-    agent_id: Option<String>,
-}
-
 /// Strict `YYYY-MM-DD` with a real calendar date (Bun `dateValue`).
 fn parse_date(value: &str) -> Option<NaiveDate> {
     if value.len() != 10 {

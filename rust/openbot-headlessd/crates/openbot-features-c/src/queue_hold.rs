@@ -35,10 +35,6 @@
 //! `agentTaskWire`-style masking of a `sign-in` task hold to do either.
 //! The capability stays unannounced until a producer exists.
 
-use std::collections::HashMap;
-
-use serde_json::{json, Value};
-
 /// `AgentProviderRef` (`agent-providers.ts`) is a known id or a foreign id.
 /// Every known id matches `PROVIDER_ID_PATTERN` (`^[a-z][a-z0-9-]{0,63}$`),
 /// so the union is exactly that pattern. Lives in `openbot_queue::hold`
@@ -84,6 +80,7 @@ pub use openbot_queue::hold::apply;
 mod tests {
     use super::*;
     use openbot_queue::hold::{apply, clear, current, set_restart};
+    use serde_json::{json, Value};
 
     fn snapshot() -> Value {
         json!({

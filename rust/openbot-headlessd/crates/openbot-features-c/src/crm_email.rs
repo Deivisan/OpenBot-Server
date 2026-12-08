@@ -49,7 +49,6 @@
 
 use openbot_core::settings;
 use openbot_core::*;
-use openbot_features_b::host_update;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};

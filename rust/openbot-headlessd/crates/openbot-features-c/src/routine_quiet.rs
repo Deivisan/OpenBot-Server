@@ -21,8 +21,6 @@
 //! `mod routine_quiet` in rpc.rs) so the runner can reuse the dispatch
 //! helpers (`Ctx`, `RpcError`, ...).
 
-use openbot_core::*;
-
 /// Mirrors Bun `quietRoutineRun`: scheduled runs are quiet, and so are
 /// runs from a script or a webhook. Anything else (manual, test) is not.
 pub fn run_is_quiet(kind: &str, source: Option<&str>) -> bool {

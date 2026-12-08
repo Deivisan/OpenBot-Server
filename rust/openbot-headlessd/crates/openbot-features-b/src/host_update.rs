@@ -366,7 +366,6 @@ async fn poll_releases() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_features_c::custom_agents;
 
     #[test]
     fn rust_tags_parse_and_compare() {

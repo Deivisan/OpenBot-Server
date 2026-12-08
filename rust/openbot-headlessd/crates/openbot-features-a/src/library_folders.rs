@@ -81,6 +81,7 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
     fn empty() -> Snapshot {
         Snapshot {
             revision: 0,
