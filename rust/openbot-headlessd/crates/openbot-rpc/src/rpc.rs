@@ -339,8 +339,6 @@ fn channel_kind(channel: &str) -> ChannelKind {
     }
 }
 
-#[derive(Debug)]
-
 /// Truncate to a UTF-16 code-unit budget. The client validators measure
 /// string length in UTF-16 units (JS `.length`), so a char-count cut still
 /// overflows when the text carries surrogate pairs (emoji): 240 chars with
@@ -520,8 +518,6 @@ pub async fn handle_text(ctx: &Ctx, channel: &str, payload: &str) -> Vec<(String
 
 /// One in-flight request: waiters subscribe and receive the same response
 /// frame the executor produced (spec §4.1 idempotency).
-
-#[derive(Default)]
 
 enum IdempotencyStart {
     Cached(String),
