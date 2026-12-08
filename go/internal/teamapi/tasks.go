@@ -126,8 +126,10 @@ func decodeAgentID(body json.RawMessage) (string, error) {
 //     the in-memory queue runtime (not in the Go host yet).
 //   - agent-thread-files start/send need the ACP client plus the binary
 //     file-transfer path (attachments are staged bytes, not JSON).
-//   - agent-session-settings read/set/reset need the ACP configOptions
-//     (P1).
+//   - agent-session-settings read/set/reset have a producer
+//     (SessionSettings in settings.go); it is attached by
+//     Router.WithSessionSettings at startup, until when the routes stay
+//     honest-400 and the capability unannounced.
 //   - the routines REST routes need the routines store validation plus
 //     the scheduler runtime that makes routines fire.
 func routes(store Store) []Route {
