@@ -2229,6 +2229,75 @@ async fn harness_crud_extras(
         format!("status={:?} body={}", xstatus(&results), short_json(&xbody(&results))),
     );
 
+    // --- agent access, chat colors, unread, file search, user files, prompts --
+    let access = xreq(
+        rpc, rx, "sim-x-agent-access", "POST", "/v1/agent-access", json!({}),
+    )
+    .await;
+    let ok = xstatus(&access) == Some(200)
+        && xbody(&access).get("everyone").is_some()
+        && xbody(&access).get("roles").and_then(Value::as_array).is_some();
+    xverdict(&mut failures, "extras-agent-access", &access, ok,
+        format!("status={:?} body={}", xstatus(&access), short_json(&xbody(&access))));
+
+    let colors = xreq(
+        rpc, rx, "sim-x-chat-colors", "GET", "/v1/chat-colors", json!({}),
+    )
+    .await;
+    let ok = xstatus(&colors) == Some(200)
+        && xbody(&colors).get("agents").and_then(Value::as_array).is_some();
+    xverdict(&mut failures, "extras-chat-colors", &colors, ok,
+        format!("status={:?} body={}", xstatus(&colors), short_json(&xbody(&colors))));
+
+    let unread = xreq(
+        rpc, rx, "sim-x-unread", "POST", "/v1/conversations/unread-from",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let ok = xstatus(&unread) == Some(200)
+        && xbody(&unread).get("unreadCount").and_then(Value::as_u64).is_some();
+    xverdict(&mut failures, "extras-unread-from", &unread, ok,
+        format!("status={:?} body={}", xstatus(&unread), short_json(&xbody(&unread))));
+
+    let files = xreq(
+        rpc, rx, "sim-x-file-search", "POST", "/v1/conversation-files/search",
+        json!({"agentId": agent_id, "query": "zzz-sem-match"}),
+    )
+    .await;
+    let ok = xstatus(&files) == Some(200)
+        && xbody(&files).get("results").and_then(Value::as_array).is_some();
+    xverdict(&mut failures, "extras-file-search", &files, ok,
+        format!("status={:?} body={}", xstatus(&files), short_json(&xbody(&files))));
+
+    let user_files = xreq(
+        rpc, rx, "sim-x-user-files", "GET", "/v1/storage/user-files", json!({}),
+    )
+    .await;
+    let ok = xstatus(&user_files) == Some(200) && xbody(&user_files).get("userBytes").is_some();
+    xverdict(&mut failures, "extras-user-files", &user_files, ok,
+        format!("status={:?} body={}", xstatus(&user_files), short_json(&xbody(&user_files))));
+
+    let prompts = xreq(
+        rpc, rx, "sim-x-prompts", "POST", "/v1/agent-prompts/list",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let ok = xstatus(&prompts) == Some(200)
+        && xbody(&prompts).get("prompts").and_then(Value::as_array).is_some();
+    xverdict(&mut failures, "extras-pending-prompts", &prompts, ok,
+        format!("status={:?} body={}", xstatus(&prompts), short_json(&xbody(&prompts))));
+
+    // History delete runs last on purpose: it drops this agent's threads, so
+    // nothing below may depend on them.
+    let history = xreq(
+        rpc, rx, "sim-x-history", "POST", "/v1/agent-history/delete",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let ok = xstatus(&history) == Some(200);
+    xverdict(&mut failures, "extras-chat-history", &history, ok,
+        format!("status={:?} (last step, drops the threads)", xstatus(&history)));
+
     if failures > 0 {
         bail!("extras failed: {failures} step(s)");
     }

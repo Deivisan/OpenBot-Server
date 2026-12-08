@@ -288,6 +288,13 @@ check_step extras-routines-once
 check_step extras-routine-flows
 check_step extras-agent-active-queues
 check_step extras-routine-results
+check_step extras-agent-access
+check_step extras-chat-colors
+check_step extras-unread-from
+check_step extras-file-search
+check_step extras-user-files
+check_step extras-pending-prompts
+check_step extras-chat-history
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true
