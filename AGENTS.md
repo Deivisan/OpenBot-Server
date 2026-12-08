@@ -144,6 +144,11 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   `_thread_activities`, `projection_thread_read_baselines` e `_provider_sessions`; e a
   fila persiste entregas pendentes (`src/queue_store.rs`), com restart reidratando como
   `queued`.
+- **ACP em Rust — decidido (2026-12-07)**: existe SDK oficial (`agent-client-protocol`
+  5.7.0) e o OpenCode 2.4.5 fala ACP v1, mas migrar não reduz RAM: o peso é o servidor TS
+  (294–354 MB) + wrapper (85–137 MB). O cliente ACP em Rust já está no host (733 linhas,
+  0 MB de ganho). Port completo custa meses e pode piorar (medido em `sphinxid/ocd`).
+  Estudo, fontes e critério do spike opcional em [`docs/acp-rust.md`](docs/acp-rust.md).
 - Controller: modelo não é mais forçado; status com `stale`/`remote_signal`/`remote_peers`/`loopback`;
   painel não pinta "Desligado" sem prova; `openbotctl` acha o host Rust no fallback.
 - Host padrão é o Rust, agora **de fato**: `bun/install.sh` semeia
