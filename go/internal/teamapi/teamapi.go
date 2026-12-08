@@ -289,10 +289,10 @@ func (r *Router) Compatibility() map[string]any {
 
 // capabilityDefs is the manifest: every capability this package knows,
 // its full route set from the pinned contracts, and whether it is
-// announced. Only markers (no routes) are announced in this batch: no
-// v1 capability is fully served yet — `agent-tasks-v1` owns seven routes
-// and only `list` has a producer, so announcing it would advertise
-// start/send/stop/close/reopen buttons that fail.
+// announced. Only capabilities whose routes all have a real producer are
+// announced; `agent-tasks-v1` owns seven routes and start/send/stop still
+// need the ACP client (P1), so it stays unannounced even though list,
+// read, close and reopen are served.
 func capabilityDefs() []CapabilityDef {
 	return []CapabilityDef{
 		{
@@ -321,6 +321,85 @@ func capabilityDefs() []CapabilityDef {
 			Routes: []RouteRef{
 				{Method: "POST", Path: "/v1/agent-threads/rename"},
 				{Method: "POST", Path: "/v1/agent-threads/delete"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "agent-thread-reads-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-threads/reads"},
+				{Method: "POST", Path: "/v1/agent-threads/read"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "agent-thread-pages-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-threads/read-older"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "thread-message-search-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/messages/search-threads"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "message-pins-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/message-pins/list"},
+				{Method: "POST", Path: "/v1/message-pins/set"},
+				{Method: "POST", Path: "/v1/message-pins/read-thread"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "agent-thread-queue-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-thread-queue/list"},
+				{Method: "POST", Path: "/v1/agent-thread-queue/reorder"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-active-queues-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-active-queues/list"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-queue-task-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-tasks/from-queued-message"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-thread-files-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-threads/start-with-files"},
+				{Method: "POST", Path: "/v1/agent-threads/send-with-files"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-session-settings-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/agents/session-settings"},
+				{Method: "POST", Path: "/v1/admin/agents/session-settings/set"},
+				{Method: "POST", Path: "/v1/admin/agents/session-settings/reset"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "routines-once-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/routines-once/list"},
+				{Method: "POST", Path: "/v1/routines-once/create"},
+				{Method: "POST", Path: "/v1/routines-once/update"},
 			},
 			Announced: false,
 		},

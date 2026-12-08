@@ -7,49 +7,6 @@ import (
 	"testing"
 )
 
-// fakeStore is an in-memory Store for tests. Agents are keyed by id in
-// insertion order; tasks are keyed by agent id. An unknown agent id in
-// ListTasks answers ErrAgentNotFound, mirroring the store contract.
-type fakeStore struct {
-	agents map[string]json.RawMessage
-	order  []string
-	tasks  map[string][]Task
-}
-
-func newFakeStore() *fakeStore {
-	return &fakeStore{
-		agents: map[string]json.RawMessage{},
-		tasks:  map[string][]Task{},
-	}
-}
-
-func (f *fakeStore) addAgent(id string, bot string) {
-	if _, ok := f.agents[id]; !ok {
-		f.order = append(f.order, id)
-	}
-	f.agents[id] = json.RawMessage(bot)
-}
-
-func (f *fakeStore) ListAgents(ctx context.Context) ([]json.RawMessage, error) {
-	out := make([]json.RawMessage, 0, len(f.order))
-	for _, id := range f.order {
-		out = append(out, f.agents[id])
-	}
-	return out, nil
-}
-
-func (f *fakeStore) Agent(ctx context.Context, id string) (json.RawMessage, bool, error) {
-	bot, ok := f.agents[id]
-	return bot, ok, nil
-}
-
-func (f *fakeStore) ListTasks(ctx context.Context, agentID string) ([]Task, error) {
-	if _, ok := f.agents[agentID]; !ok {
-		return nil, ErrAgentNotFound
-	}
-	return f.tasks[agentID], nil
-}
-
 func encodeBody(t *testing.T, body any) string {
 	t.Helper()
 	raw, err := json.Marshal(body)
@@ -95,18 +52,39 @@ func TestDispatchWrongMethodIs405(t *testing.T) {
 func TestDispatchKnownUnservedRouteIs400(t *testing.T) {
 	router := NewRouter(newFakeStore(), "test")
 	for _, path := range []string{
-		"/v1/agent-tasks/read",
 		"/v1/agent-tasks/start",
 		"/v1/agent-tasks/send",
 		"/v1/agent-tasks/stop",
-		"/v1/agent-tasks/close",
-		"/v1/agent-tasks/reopen",
-		"/v1/agent-threads/rename",
-		"/v1/agent-threads/delete",
+		"/v1/agent-thread-queue/list",
+		"/v1/agent-thread-queue/reorder",
+		"/v1/agent-active-queues/list",
+		"/v1/agent-tasks/from-queued-message",
+		"/v1/agent-threads/start-with-files",
+		"/v1/agent-threads/send-with-files",
+		"/v1/admin/agents/session-settings",
+		"/v1/admin/agents/session-settings/set",
+		"/v1/admin/agents/session-settings/reset",
+		"/v1/routines-once/list",
+		"/v1/routines-once/create",
+		"/v1/routines-once/update",
 	} {
 		result := router.Dispatch(context.Background(), "POST", path, json.RawMessage(`{"agentId":"a1"}`))
 		if result.Status != 400 || errorCode(t, result) != "unsupported" {
 			t.Fatalf("%s: got status %d body %v, want 400 unsupported", path, result.Status, result.Body)
+		}
+	}
+	// The routines REST routes are baseline (no capability): also 400.
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/v1/agents/a1/routines"},
+		{"POST", "/v1/agents/a1/routines"},
+		{"PATCH", "/v1/agents/a1/routines/r1"},
+		{"DELETE", "/v1/agents/a1/routines/r1"},
+		{"POST", "/v1/agents/a1/routines/r1/test"},
+		{"GET", "/v1/agents/a1/routines/r1/runs"},
+	} {
+		result := router.Dispatch(context.Background(), tc.method, tc.path, json.RawMessage(`{}`))
+		if result.Status != 400 || errorCode(t, result) != "unsupported" {
+			t.Fatalf("%s %s: got status %d body %v, want 400 unsupported", tc.method, tc.path, result.Status, result.Body)
 		}
 	}
 }
@@ -259,15 +237,35 @@ func TestGuardFailsWhenAnnouncedCapabilityLacksHandler(t *testing.T) {
 	}
 }
 
-func TestCompatibilityAnnouncesOnlyMarkers(t *testing.T) {
+func TestCompatibilityAnnouncesServedCapabilities(t *testing.T) {
 	router := NewRouter(newFakeStore(), "test")
 	compat := router.Compatibility()
 	caps, ok := compat["capabilities"].([]string)
 	if !ok {
 		t.Fatalf("compatibility capabilities: %T, want []string", compat["capabilities"])
 	}
-	if len(caps) != 2 || caps[0] != "capability-baseline-v1" || caps[1] != "long-capability-lists-v1" {
-		t.Fatalf("compatibility capabilities: %v, want exactly the two baseline markers", caps)
+	want := []string{
+		"capability-baseline-v1",
+		"long-capability-lists-v1",
+		"agent-threads-v1",
+		"agent-thread-reads-v1",
+		"agent-thread-pages-v1",
+		"thread-message-search-v1",
+		"message-pins-v1",
+	}
+	if len(caps) != len(want) {
+		t.Fatalf("compatibility capabilities: %v, want %v", caps, want)
+	}
+	for i, name := range want {
+		if caps[i] != name {
+			t.Fatalf("compatibility capabilities[%d]: %q, want %q", i, caps[i], name)
+		}
+	}
+	// agent-tasks-v1 stays unannounced: start/send/stop need the ACP client.
+	for _, name := range caps {
+		if name == "agent-tasks-v1" {
+			t.Fatal("agent-tasks-v1 must not be announced while start/send/stop lack a producer")
+		}
 	}
 	protocol, ok := compat["protocol"].(map[string]any)
 	if !ok || protocol["minimum"] != 9 || protocol["maximum"] != 10 {
