@@ -191,6 +191,7 @@ struct LoopState {
     bound_kinds: HashSet<String>,
     ever_bound: bool,
     authenticated: bool,
+    event_reset_pending: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1767,16 +1768,73 @@ fn ready_deadline_expired(sent_at: Option<Instant>, now: Instant) -> bool {
     sent_at.is_some_and(|t| now.duration_since(t) >= READY_DEADLINE)
 }
 
+/// Sequence of an events-channel frame, when it carries one (`event` type).
+fn event_frame_sequence(text: &str) -> Option<u64> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    if value.get("type")?.as_str()? != "event" {
+        return None;
+    }
+    value.get("sequence")?.as_u64()
+}
+
+/// Send one text payload, preceding it with an `event-reset` when the events
+/// stream needs resyncing for this peer — the TS host's `#sendEvents` pump
+/// does the same: a fresh peer expects sequence 1 while the process-wide
+/// counter has long moved past it, and the client fails the peer on any gap
+/// without the reset. Err leaves `reset_pending` set so the caller queues
+/// the frame and retries the reset on the next attempt.
+async fn send_text_with_event_reset(
+    dc: &Arc<RTCDataChannel>,
+    kind: &str,
+    text: &str,
+    reset_pending: &mut bool,
+) -> Result<(), SendFail> {
+    if kind == "events" && *reset_pending {
+        if let Some(sequence) = event_frame_sequence(text) {
+            let reset = json!({
+                "version": 2,
+                "type": "event-reset",
+                "nextSequence": sequence,
+            })
+            .to_string();
+            send_app_text(dc, &reset).await?;
+            *reset_pending = false;
+        }
+    }
+    send_app_text(dc, text).await
+}
+
 async fn flush_pending(
     shared: &Shared,
     pending: &mut VecDeque<(String, String)>,
     pending_bytes: &mut usize,
     kind: &str,
+    reset_pending: &mut bool,
 ) {
     let dc = shared.channels.lock().await.get(kind).cloned();
     let Some(dc) = dc else { return };
     if dc.ready_state() != RTCDataChannelState::Open {
         return;
+    }
+    if kind == "events" && *reset_pending {
+        // Mirror the TS pump: on resync only the newest queued frame goes
+        // out (preceded by event-reset); older ones would only gap.
+        let queued = pending.iter().filter(|(k, _)| k == kind).count();
+        if queued > 1 {
+            let mut seen = 0usize;
+            let mut kept: VecDeque<(String, String)> = VecDeque::new();
+            for (queued_kind, queued_text) in pending.drain(..) {
+                if queued_kind == kind {
+                    seen += 1;
+                    if seen < queued {
+                        *pending_bytes = pending_bytes.saturating_sub(queued_text.len());
+                        continue;
+                    }
+                }
+                kept.push_back((queued_kind, queued_text));
+            }
+            *pending = kept;
+        }
     }
     while let Some(pos) = pending.iter().position(|(k, _)| k == kind) {
         let Some((kind_owned, text)) = pending.remove(pos) else {
@@ -1784,7 +1842,7 @@ async fn flush_pending(
         };
         let text_len = text.len();
         *pending_bytes = pending_bytes.saturating_sub(text_len);
-        match send_app_text(&dc, &text).await {
+        match send_text_with_event_reset(&dc, kind, &text, reset_pending).await {
             Ok(()) => {}
             Err(SendFail::TooLarge) => {
                 eprintln!("[signal] pending message too large kind={kind} len={text_len}");
@@ -1800,7 +1858,7 @@ async fn flush_pending(
 }
 
 /// Run one Signal connection until the websocket closes, every bound data
-/// channel closes, a terminal Signal error arrives, authentication fails, or
+/// channel closes, a terminal Signal error arrives, or
 /// the app drops `from_app`. On exit the host paces itself (backoff with
 /// jitter, 60 s on rate limiting) before returning; reconnecting with a
 /// fresh ticket is the caller's job.
@@ -1883,6 +1941,7 @@ pub async fn run(
         bound_kinds: HashSet::new(),
         ever_bound: false,
         authenticated: false,
+        event_reset_pending: true,
     };
     let mut pending: VecDeque<(String, String)> = VecDeque::new();
     let mut pending_bytes: usize = 0;
@@ -1965,7 +2024,15 @@ pub async fn run(
                 if let Some(dc) = &dc {
                     if dc.ready_state() == RTCDataChannelState::Open {
                         let sent = match &payload {
-                            Payload::Text(text) => send_app_text(dc, text).await,
+                            Payload::Text(text) => {
+                                send_text_with_event_reset(
+                                    dc,
+                                    &kind,
+                                    text,
+                                    &mut ls.event_reset_pending,
+                                )
+                                .await
+                            }
                             Payload::Binary(bytes) => send_app_binary(dc, bytes).await,
                         };
                         match sent {
@@ -2028,18 +2095,21 @@ pub async fn run(
                 match ev {
                     InternalEvent::Authenticated => {
                         ls.authenticated = true;
-                        flush_pending(&shared, &mut pending, &mut pending_bytes, "rpc").await;
-                        flush_pending(&shared, &mut pending, &mut pending_bytes, "events").await;
+                        flush_pending(&shared, &mut pending, &mut pending_bytes, "rpc", &mut ls.event_reset_pending).await;
+                        flush_pending(&shared, &mut pending, &mut pending_bytes, "events", &mut ls.event_reset_pending).await;
                     }
                     InternalEvent::ChannelBound(kind) => {
                         ls.ever_bound = true;
                         ls.bound_kinds.insert(kind);
                     }
                     InternalEvent::ChannelOpen(kind) => {
-                        flush_pending(&shared, &mut pending, &mut pending_bytes, &kind).await;
+                        flush_pending(&shared, &mut pending, &mut pending_bytes, &kind, &mut ls.event_reset_pending).await;
                     }
                     InternalEvent::ChannelClosed(kind) => {
                         ls.bound_kinds.remove(&kind);
+                        if kind == "events" {
+                            ls.event_reset_pending = true;
+                        }
                     }
                     InternalEvent::ConnectionGone(id) => {
                         // take_connection releases the map lock before the
@@ -2047,6 +2117,7 @@ pub async fn run(
                         if let Some(state) = take_connection(&connections, &id).await {
                             close_and_forget(&state, &shared, &connections, &mut ls).await;
                         }
+                        ls.event_reset_pending = true;
                     }
                 }
             }
@@ -2311,6 +2382,24 @@ mod tests {
         assert!(!is_rate_limited_close(1000));
         assert_eq!(reconnect_delay(9, true, 0.5), RATE_LIMIT_HOLD);
         assert_eq!(RATE_LIMIT_HOLD, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn event_frame_sequence_only_matches_sequenced_event_frames() {
+        assert_eq!(
+            event_frame_sequence(r#"{"version":2,"type":"event","sequence":5,"payload":{}}"#),
+            Some(5)
+        );
+        assert_eq!(
+            event_frame_sequence(r#"{"version":2,"type":"event-reset","nextSequence":5}"#),
+            None,
+            "reset frames carry no sequence of their own"
+        );
+        assert_eq!(
+            event_frame_sequence(r#"{"version":2,"type":"event"}"#),
+            None
+        );
+        assert_eq!(event_frame_sequence("not json"), None);
     }
 
     #[test]
