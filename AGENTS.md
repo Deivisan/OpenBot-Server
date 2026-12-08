@@ -130,7 +130,7 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   fora de escopo; o alvo em escopo caiu de 140 para ~35.
   Fora de escopo também: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
-- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **144 testes** e 9
+- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **194 testes** e 9
   blocos (shell, painel, controller, host mode, build release, `cargo test`, `smoke.sh`,
   `acp.sh`, `remote-e2e.sh`). O HEAD de referência é o último commit de `master`, que fica à
   frente de `origin/master` até o dono autorizar o push.
