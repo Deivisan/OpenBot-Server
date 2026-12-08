@@ -42,11 +42,27 @@ Separate two things that are easy to confuse:
 
 Full matrix: [`access-and-control.md`](access-and-control.md).
 
-## Not implemented here (upstream work)
+## Team-API surfaces wired in the fork (wave 2)
 
-Connectors (WhatsApp/Telegram/Discord), MCP wiring, storage/attachments, voice and vault are
-OpenBot-side features. This repository drives the host; it does not fake what the host lacks —
-the panel only shows what actually exists.
+This repository drives the host; it does not fake what the host lacks — the panel only shows
+what actually exists. The surfaces below are wired in the fork
+(`Deivisan/openbot`, branch `integration/wave2`, on top of the sync pin `cc0641efd4`);
+**device deploy follows the gate suite** — nothing here is claimed deployed until the
+orchestrator's final gates run. "Wired" means the route exists and answers the contract
+shapes; the right column is what remains honest about each one.
+
+| Front | Surface wired in the fork | Honest remainder |
+|---|---|---|
+| #12 skills + skill-learning | Local/managed skills in `AgentService`, skills on the team API, skill-learning preference and review callbacks (`issue/12-skills: d90ab00596, 8777a55dd0, 46ea39c873`) | **Not merged yet** — still on `issue/12-skills`, merge into `integration/wave2` in progress. Install-from-template (#18) depends on this landing first. |
+| #13 vault + password managers | Local vault plus Bitwarden / 1Password / Proton Pass connectors | No real account has been exercised against the device yet; until then the vault is proven hermetically, not against a live provider account. |
+| #14 connectors + messaging | GitHub connector, messaging drivers (Slack / Discord / Telegram / WhatsApp) and channels | No account is linked on the device (no WhatsApp number enrolled); drivers answer, but nothing is connected to a real workspace until credentials are provisioned. |
+| #16 voice | Voice transcription: cloud STT (Groq / ElevenLabs) and an honest local-IPC adapter when no native addon is present | No STT key is provisioned on the device, so cloud transcription is unwired in practice. TTS has an adapter ready but **no team-API consumer route** — it is not announced. |
+| #17 push | End-of-turn push via the central relay, with registration and logged send failures | Delivery depends on the relay and a registered device token; without enrolment the sender logs the failure instead of pretending to deliver. |
+| #18 extras | Dashboard / sidebar pins and layout, library folders, agent templates with preview-publish, agent import and Hermes import | Template install-from-template flows depend on #12 (above); everything else is hermetic until a device pass. |
+
+Still out of scope here, unchanged: remote desktop and the browser engine (see the #15
+section above — not repeated). MCP wiring and storage/attachments remain host-side concerns
+of the fork, not of this repository.
 
 ## Environment
 
