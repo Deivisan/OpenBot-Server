@@ -2550,6 +2550,21 @@ async fn harness_crud_extras(
     fn personality_classic_ok(body: &Value) -> bool {
         body.get("responseStyle").and_then(Value::as_str) == Some("classic")
     }
+    fn compatibility_absent_ok(body: &Value) -> bool {
+        let absent: Vec<&str> = body
+            .get("absent")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let capabilities: Vec<&str> = body
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        absent == ["mac-apps-limit-v1", "workspace-only-process-limit-v1"]
+            && !capabilities.contains(&"mac-apps-limit-v1")
+            && !capabilities.contains(&"workspace-only-process-limit-v1")
+    }
     let checks = vec![
         RouteCheck {
             name: "extras-memory-page",
@@ -3758,6 +3773,18 @@ async fn harness_crud_extras(
             status: 200,
             key: "earlyAccess",
             extra: None,
+        },
+        // V10 `absent` (HA-11): the two baseline markers this host never
+        // serves (not macOS, no process confinement) — declared absent,
+        // never announced.
+        RouteCheck {
+            name: "extras-compatibility-absent",
+            method: "GET",
+            path: "/v1/compatibility".into(),
+            body: json!({}),
+            status: 200,
+            key: "absent",
+            extra: Some(compatibility_absent_ok),
         },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
