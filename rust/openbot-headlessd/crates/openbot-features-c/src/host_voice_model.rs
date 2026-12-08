@@ -33,6 +33,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// The nine downloadable local voice models (`LOCAL_VOICE_MODEL_IDS` in
 /// `packages/contracts/src/ipc-voice.ts`), in contract order.

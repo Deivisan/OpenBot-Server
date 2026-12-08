@@ -37,6 +37,7 @@ use openbot_core::threads::{body_id, require_agent};
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Page size cap shared by the thread listings; the delete walks at most this
 /// many thread rows per agent, like `threads::live_threads`.

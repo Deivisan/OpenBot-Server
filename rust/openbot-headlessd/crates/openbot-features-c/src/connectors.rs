@@ -28,6 +28,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Codec-shaped answer: the named connector is not configured on this
 /// host, so the contract's disconnected shape for that connector.

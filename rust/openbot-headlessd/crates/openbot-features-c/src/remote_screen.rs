@@ -21,6 +21,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// The screen runtime this host does not have.
 pub fn unavailable() -> RpcError {

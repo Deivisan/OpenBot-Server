@@ -44,6 +44,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Codec-shaped answer: the contract response is `empty` (`{}`) — this
 /// host has no push sender or registration store (see the module header).

@@ -29,6 +29,7 @@ use openbot_core::settings;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 const APPEARANCE_SECTION: &str = "host-appearance";
 const PERSONALITY_SECTION: &str = "host-personality";

@@ -44,6 +44,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Codec `count`: a non-negative safe integer. JSON numbers stop being exact
 /// past 2^53-1, so a pathological projection is clamped instead of emitting

@@ -46,6 +46,7 @@ use openbot_core::threads::{body_id, require_agent};
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `ROUTINE_RUN_COMMAND_LIMIT` in `routine-run-command-v1.ts`.
 const RUN_COMMAND_LIMIT: usize = 4096;

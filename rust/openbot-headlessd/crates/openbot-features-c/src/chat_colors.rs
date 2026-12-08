@@ -36,6 +36,7 @@ use openbot_core::threads::require_agent;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 const SECTION: &str = "chat-colors";
 /// `list(..., 1000)` limit of the codec's `agents` list.

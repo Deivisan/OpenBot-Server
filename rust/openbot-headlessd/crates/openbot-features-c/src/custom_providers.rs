@@ -44,6 +44,7 @@ use openbot_features_b::opencode_config;
 use openbot_features_b::opencode_config::{ConfigError, OpencodeConfig};
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Contract bounds (`custom-provider-harness-choice-v1.ts` and siblings):
 /// provider/name ids and headers are `identifier` / `string` decoders.

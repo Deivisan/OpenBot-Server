@@ -27,6 +27,7 @@ use openbot_core::*;
 use openbot_features_b::pending_registry;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Codec-shaped answer: the held question cards (at most 200), empty when
 /// nothing pends.

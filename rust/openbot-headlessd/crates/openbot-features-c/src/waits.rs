@@ -27,6 +27,7 @@ use openbot_core::threads::{body_id, require_agent};
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `AGENT_WAITS_SNAPSHOT_LIMIT` in the codec (`INPUT_LIMITS.agentWaits`).
 const WAITS_LIMIT: usize = 20;

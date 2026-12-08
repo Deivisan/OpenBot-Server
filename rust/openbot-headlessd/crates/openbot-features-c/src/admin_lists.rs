@@ -40,6 +40,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 fn require_object(body: &Value, what: &str) -> Result<(), RpcError> {
     if body.is_object() {

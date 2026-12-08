@@ -19,6 +19,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `AGENT_ACTIVE_QUEUES_LIMIT` in the codec (queues and `agentIds`).
 const QUEUES_LIMIT: usize = 1_000;

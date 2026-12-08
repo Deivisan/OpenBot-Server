@@ -39,6 +39,7 @@ use openbot_core::*;
 use openbot_features_b::host_update;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// The 400 for a route this host cannot serve: no voice engine, no audio
 /// path, no live-voice session to stop or transcribe.

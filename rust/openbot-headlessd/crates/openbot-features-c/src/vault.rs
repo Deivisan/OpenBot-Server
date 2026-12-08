@@ -30,6 +30,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `POST /v1/admin/vault[/v2|/v3|/v4]/list`: the unavailable state —
 // no vault store on this host, so no items and no status to report.
