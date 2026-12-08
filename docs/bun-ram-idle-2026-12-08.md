@@ -65,6 +65,35 @@ the ACP pair spawns lazily on first turn; host-to-host is the fair axis.)
   rests on the support log + controller status above, plus the owner's own
   bot messages answered during the session.
 
+## Update (same day): ACP agent swapped to OpenCode-Rodin (Rust)
+
+The ACP agent pair above was the Bun-built opencode (`/var/lib/openbot/.bun/bin/opencode`,
+user `openbot`'s global install). The same binary the owner already runs
+interactively — **OpenCode-Rodin** (`ocd v0.5.8`, opencode 2.4.5, from
+`Deivisan/opencode-rust-lts`) — speaks ACP v1 (`initialize` + `session/new`
+probed OK with the openbot user's HOME/config, 522 models listed) and is now
+the host's agent:
+
+- Conf: `OPENBOT_OPENCODE_PATH` and `OPENBOT_HEADLESS_ACP_BIN` point at the
+  shim `/var/lib/openbot/bin/opencode-rodin`.
+- Gotcha: the host resolver's `parseOpencodeVersion` only accepts
+  `opencode vX.Y.Z` output, and Rodin prints
+  `ocd v0.5.8+2a87707 (opencode 2.4.5)` — the provider died at the `cli` stage
+  until the shim answered `--version` (and `acp --version`) with
+  `opencode v2.4.5` and exec'd Rodin for everything else. No upstream file
+  was touched (overlay stays additive).
+- The Bun-built opencode was then uninstalled from the `openbot` user
+  (`/var/lib/openbot/.bun`, ~504 MB of disk). The owner's interactive CLI
+  (`/home/deivi/.local/bin/opencode` → Rodin) was not touched.
+- The Bun host does not run opencode through its own runtime: it execs the
+  external binary, whose `acp` command spawns its own `serve --stdio` child
+  (same binary re-exec'd — true for both the Bun build and Rodin).
+
+New descendant walk after the swap: Bun host 322 MB, Rodin `acp` 52 MB,
+Rodin `serve --stdio` 221 MB, wrappers ~12 MB — **tree ≈ 595–607 MB**. The
+agent pair dropped 409 MB → **273 MB** (−136 MB). Recomputed Go estimate
+below: host ~40–80 MB + Rodin pair ~273 MB ≈ **tree ~325–365 MB idle**.
+
 ## Go host estimate (planning numbers, not measured)
 
 Assumption: a **full Go host** in the Bun host's role (control socket, Team
@@ -80,8 +109,8 @@ this is an estimate anchored on measured compiled-host behaviour:
 | + WebRTC (pion) + Signal client + buffers | +10–25 MB |
 | + SQLite (page cache + projection queue) | +5–25 MB |
 | **Go host total (planning)** | **~40–80 MB** (upper bound ~120 MB untuned) |
-| ACP agent pair (unchanged, measured above) | ~410 MB |
-| **Go tree total (estimated)** | **~470–530 MB** |
+| ACP agent pair (measured above) | ~410 MB (Bun agent) / ~273 MB (Rodin agent) |
+| **Go tree total (estimated)** | **~470–530 MB** (Bun agent) / **~325–365 MB** (Rodin agent) |
 
 Versus the measured Bun tree (~760–840 MB), a Go host should save roughly
 **300 MB (~40%) at idle**, essentially all of it the host process
