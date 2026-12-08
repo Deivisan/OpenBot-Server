@@ -474,3 +474,76 @@ precisam de runtimes (ver PERGUNTA).
 5. Fixture escrita pelo Bun para a prova obk1/SQLite (pendente desde P1) —
    ainda aguardando o orquestrador.
 
+
+### 2026-12-08 — P3: Speech/TTS — serviço + rota (adendo wave2 item 3, Server #22) (Deivinho)
+
+**Implementado** (lane `deivinho/go-p3-speech`, sem merge ainda — o
+coordenador verifica e mergeia): serviço de síntese completo +
+rota, sobre o adapter TTS do `internal/voice/` (ElevenLabs), sem
+anunciar capability.
+
+- `go/internal/voice/speech_settings.go`: `SpeechSettings` e
+  `speech-preference.json` (version 1, mesmos defaults e fallbacks
+  por campo do `SpeechPreferenceStore` do Bun — voz inválida rejeita
+  o arquivo inteiro); IDs de modelo (`supertonic-3` local,
+  5 ElevenLabs + `xai-tts`); vozes faladas F1..M5 com resolução por
+  gênero (`voiceForGender`: F2→jessica, M3→george, F4 volta a alice);
+  31 línguas `SPEECH_LANGUAGES`; limite de texto 1000 unidades
+  UTF-16 (`SPEECH_LIMITS.maximumTextLength`).
+- `go/internal/voice/speech_service.go`: `SpeechService.Speak`,
+  porte de `VoiceSpeechService.speak` — cloud ElevenLabs com chave
+  (sem chave: `key-required`), `xai-tts` recusa `model-unavailable`
+  (provider xAI não portado no Go, mesma lacuna do adapter),
+  local recusa `runtime-unavailable` (sem addon sherpa-onnx;
+  linguagem nula com o modelo local falha `speech-failed` antes de
+  tocar o modelo, como o Bun), sem modelo: `not-set-up`, modelo
+  desconhecido: `model-unavailable`. Local serializado com 1 permit
+  e timeout 120 s (`SPEECH_TIMEOUT_MS`); cloud não serializado,
+  como no Bun. `Status()` e `SetSettings()` (persiste e recarrega).
+- `go/internal/teamapi/speech.go`: `POST /v1/voice/speak`
+  (host-defined — o pin não tem contrato/rota de speech e o app não
+  consome; `grep speech` em `packages/contracts/src/team-protocol/`
+  = vazio, confirmado no pin `e65d5921e7`). Request
+  `{text, language?, voice?}`; resposta
+  `{pcm: "<base64>", sampleRate: 24000}` (PCM 24 kHz como base64,
+  porque o frame Team API é JSON). Wiring por
+  `Router.WithSpeech` (espelha `WithSessionSettings`); sem
+  produtor, honest 400. **Nenhuma capability anunciada** — não há
+  nome de capability no contrato; `Validate()` verde e
+  `Capabilities()` sem nada de speech/voice.
+- Testes herméticos (adapter mockado, sem rede real):
+  `go/internal/voice/speech_service_test.go` (settings round-trip
+  e fallbacks, resolução de voz, Speak: local/cloud/sem chave/xAI/
+  validação/mapeamento de erro do provider),
+  `go/internal/teamapi/speech_test.go` (rota sem produtor, sucesso
+  base64, linguagem nula, mapeamento de erros, corpos inválidos) e
+  `go/tests/checks/voice/speech_service_check_test.go` (serviço real
+  + Router real + ElevenLabs mockado: 400 sem produtor, 409
+  runtime-unavailable local, 409 key-required cloud sem chave, 200
+  com PCM, nada anunciado; round-trip de settings). **Não
+  verificado por build nesta lane (write-only); o coordenador roda
+  `go vet` + `go test` após o merge.**
+
+**O que falta:** wiring no daemon P0 (construir o `SpeechService`
+a partir do userData e chamar `WithSpeech` no startup — tarefa do
+coordenador); prova viva contra o ElevenLabs real (chave do dono,
+depois do deploy); o contrato `voice-speech-v1` (ver PERGUNTA).
+
+**PERGUNTA ao orquestrador:**
+1. Desenho do contrato novo (fork é somente-leitura — não inventei
+   campo): propor `voice-speech-v1` com a rota
+   `POST /v1/voice/speak`, request
+   `{text: string, language?: SpeechLanguage|null, voice?: SpeechVoice}`
+   e resposta `{pcm: string (base64), sampleRate: number}`, espelhando
+   os tipos `SpeechInput`/`SpeechAudio` de
+   `packages/contracts/src/ipc-voice.ts`. Aceita esse desenho para o
+   fork, ou a rota fica host-only (sem capability) até o app pedir?
+2. `xai-tts`: o provider xAI (`api.x.ai/v1/tts`) não está portado no
+   Go (lacuna herdada da lane de voz). Portar como lane à parte, ou
+   manter `model-unavailable` honesto até haver demanda?
+3. `speech-preference.json`: o Bun lê as preferências do arquivo em
+   userData e o desktop as edita por IPC (`voice:set-speech-settings`,
+   sem rota team API). No Go, `SetSettings` persiste o arquivo e o
+   daemon o carrega no startup. Falta alguma rota team API de
+   settings (get/set) para o app editar o modelo/voz, ou o arquivo
+   + daemon bastam?
