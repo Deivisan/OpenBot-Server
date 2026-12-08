@@ -177,7 +177,7 @@ fn exact_keys(body: &Value, keys: &[&str]) -> Result<(), RpcError> {
 fn required_id(body: &Value, key: &str) -> Result<String, RpcError> {
     match body.get(key).and_then(Value::as_str) {
         Some(id) if is_identifier(id) => Ok(id.to_string()),
-        _ => Err(invalid_request(format!("{key} must be an identifier"))),
+        _ => Err(invalid_request(&format!("{key} must be an identifier"))),
     }
 }
 
@@ -186,7 +186,7 @@ fn optional_id(body: &Value, key: &str) -> Result<Option<String>, RpcError> {
         None => Ok(None),
         Some(Value::Null) => Ok(None),
         Some(Value::String(id)) if is_identifier(id) => Ok(Some(id.clone())),
-        _ => Err(invalid_request(format!(
+        _ => Err(invalid_request(&format!(
             "{key} must be an identifier or null"
         ))),
     }
@@ -195,7 +195,7 @@ fn optional_id(body: &Value, key: &str) -> Result<Option<String>, RpcError> {
 fn folder_name(body: &Value, key: &str) -> Result<String, RpcError> {
     let name = match body.get(key).and_then(Value::as_str) {
         Some(name) => name.trim().to_string(),
-        None => return Err(invalid_request(format!("{key} is required"))),
+        None => return Err(invalid_request(&format!("{key} is required"))),
     };
     if name.is_empty() || !utf16_len_ok(&name, MAX_NAME_UTF16) {
         return Err(invalid_request(
@@ -213,7 +213,7 @@ fn workflow_id_list(body: &Value, key: &str) -> Result<Vec<String>, RpcError> {
                 match id.as_str() {
                     Some(id) if is_identifier(id) => out.push(id.to_string()),
                     _ => {
-                        return Err(invalid_request(format!(
+                        return Err(invalid_request(&format!(
                             "{key} must be workflow id strings"
                         )));
                     }
@@ -221,7 +221,7 @@ fn workflow_id_list(body: &Value, key: &str) -> Result<Vec<String>, RpcError> {
             }
             Ok(out)
         }
-        _ => Err(invalid_request(format!(
+        _ => Err(invalid_request(&format!(
             "{key} must be a list of at most {MAX_ACTION_WORKFLOWS} workflow ids"
         ))),
     }
