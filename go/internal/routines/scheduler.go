@@ -1,0 +1,199 @@
+package routines
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// TickInterval is the scheduler cadence: one pass every 30 s, mirroring
+// the Rust host's scheduler_loop. AlignDelay is the initial sleep that
+// aligns the cadence to the next half minute, so a restart does not
+// shift it. Both are fields on Scheduler so tests can shorten them.
+const (
+	DefaultTickInterval = 30 * time.Second
+	DefaultAlignDelay   = 20 * time.Second
+)
+
+// MaxDuePerTick bounds how many routines one tick fires (the Rust host's
+// `LIMIT 8` on the due query).
+const MaxDuePerTick = 8
+
+// RunContext is what the scheduler hands to the Executor for one run.
+type RunContext struct {
+	// Routine is the routine's wire value at fire time.
+	Routine Routine
+	// RunID is the inserted run row.
+	RunID string
+	// Kind is "scheduled" or "manual".
+	Kind string
+	// Source is the run source (e.g. "test" for a manual test run).
+	Source *string
+	// Quiet marks a scheduled run: it persists its answer but emits no
+	// live notification event (the Rust host's routine_quiet rule: a
+	// scheduled run is quiet, a manual test is not).
+	Quiet bool
+}
+
+// Executor runs one routine's instruction as a normal agent turn. The
+// scheduler inserts the run row and drives its lifecycle
+// (queued → running → succeeded/failed); the executor only sends the
+// turn and reports its outcome. The daemon supplies the executor at
+// wiring time (the ACP turn); this package never calls the ACP itself.
+type Executor interface {
+	Execute(ctx context.Context, run RunContext) error
+}
+
+// Scheduler fires due routines on a tick. It mirrors the Rust host's
+// `scheduler_tick` / `scheduler_loop`: one pass every 30 s, serialised
+// by a lock so overlapping ticks cannot run the same routine twice, and
+// firing happens even with no app connected.
+type Scheduler struct {
+	store *Store
+	exec  Executor
+
+	mu sync.Mutex
+
+	// Align is the initial sleep before the first tick; Interval is the
+	// cadence between ticks. Defaults are DefaultAlignDelay and
+	// DefaultTickInterval; tests may shorten them.
+	Align    time.Duration
+	Interval time.Duration
+}
+
+// NewScheduler builds a Scheduler over a Store and an Executor.
+func NewScheduler(store *Store, exec Executor) *Scheduler {
+	return &Scheduler{
+		store:    store,
+		exec:     exec,
+		Align:    DefaultAlignDelay,
+		Interval: DefaultTickInterval,
+	}
+}
+
+// Tick is one scheduler pass at `now`: it fires every trigger that is
+// due. It mirrors the Rust host's `scheduler_tick`:
+//
+//   - Due means active routines whose trigger's next run is at or before
+//     now, oldest first, at most MaxDuePerTick.
+//   - The trigger is advanced FIRST (next occurrence, or retire the
+//     routine when its schedule has passed): a failing run must not make
+//     the routine fire again on the next tick.
+//   - `limitPolicy: "skip"` with a run still going drops this occurrence:
+//     a "scheduled" run is inserted and finished as "cancelled" with
+//     "the previous run was still going".
+//   - Otherwise a "scheduled" run is inserted and executed; the run
+//     finishes "succeeded" or "failed" with the executor's error.
+//
+// A tick never fails the loop: per-routine errors are skipped (the next
+// tick retries), and Tick returns nil unless the due query itself fails.
+func (sch *Scheduler) Tick(ctx context.Context, now time.Time) error {
+	sch.mu.Lock()
+	defer sch.mu.Unlock()
+
+	due, err := sch.store.DueRoutines(ctx, now)
+	if err != nil {
+		return err
+	}
+	for _, routine := range due {
+		sch.fireDue(ctx, routine, now)
+	}
+	return nil
+}
+
+func (sch *Scheduler) fireDue(ctx context.Context, routine Routine, now time.Time) {
+	// Advance the trigger first.
+	next, err := NextOccurrence(routine.Trigger.Schedule, routine.Timezone, now)
+	if err != nil {
+		// A one-off schedule that has passed: retire the routine.
+		_ = sch.store.RetireRoutine(ctx, routine.ID)
+		return
+	}
+	if err := sch.store.AdvanceTrigger(ctx, routine.ID, next); err != nil {
+		return
+	}
+	scheduledFor := ""
+	if routine.Trigger.NextRunAt != nil {
+		scheduledFor = *routine.Trigger.NextRunAt
+	}
+	// "skip" means: drop this occurrence when a run is still going.
+	if routine.LimitPolicy != nil && *routine.LimitPolicy == LimitPolicySkip {
+		busy, err := sch.store.BusyRuns(ctx, routine.ID)
+		if err == nil && busy > 0 {
+			runID, err := sch.store.InsertRun(ctx, routine, "scheduled", nil, scheduledFor)
+			if err != nil {
+				return
+			}
+			msg := "the previous run was still going"
+			_ = sch.store.FinishRun(ctx, runID, "cancelled", &msg)
+			return
+		}
+	}
+	sch.execute(ctx, routine, "scheduled", nil, scheduledFor, true)
+}
+
+// execute inserts a run row, marks it running, hands it to the Executor,
+// and records the outcome. It is shared by the tick ("scheduled") and
+// the manual test ("manual").
+func (sch *Scheduler) execute(ctx context.Context, routine Routine, kind string, source *string, scheduledFor string, quiet bool) (string, error) {
+	runID, err := sch.store.InsertRun(ctx, routine, kind, source, scheduledFor)
+	if err != nil {
+		return "", err
+	}
+	if err := sch.store.FinishRun(ctx, runID, "running", nil); err != nil {
+		return runID, err
+	}
+	err = sch.exec.Execute(ctx, RunContext{
+		Routine: routine,
+		RunID:   runID,
+		Kind:    kind,
+		Source:  source,
+		Quiet:   quiet,
+	})
+	if err != nil {
+		msg := err.Error()
+		_ = sch.store.FinishRun(ctx, runID, "failed", &msg)
+		return runID, err
+	}
+	_ = sch.store.FinishRun(ctx, runID, "succeeded", nil)
+	return runID, nil
+}
+
+// RunNow runs a routine immediately as a manual test (the `test`
+// endpoint): it inserts a "manual" run with source "test", executes it
+// (not quiet), and returns the finished run's wire value. Mirrors the
+// Rust host's `run_routine_now`.
+func (sch *Scheduler) RunNow(ctx context.Context, agentID, routineID string) (RoutineRun, error) {
+	routine, err := sch.store.LoadRoutine(ctx, agentID, routineID)
+	if err != nil {
+		return RoutineRun{}, err
+	}
+	source := "test"
+	runID, err := sch.execute(ctx, routine, "manual", &source, nowRFC3339Millis(), false)
+	if err != nil {
+		// The run row exists even when the turn failed; return it.
+		if run, loadErr := sch.store.LoadRun(ctx, runID); loadErr == nil {
+			return run, nil
+		}
+		return RoutineRun{}, err
+	}
+	return sch.store.LoadRun(ctx, runID)
+}
+
+// Loop runs ticks until ctx is done: align first, then a tick every
+// Interval. It mirrors the Rust host's `scheduler_loop`.
+func (sch *Scheduler) Loop(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(sch.Align):
+	}
+	for {
+		_ = sch.Tick(ctx, time.Now().UTC())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(sch.Interval):
+		}
+	}
+}
