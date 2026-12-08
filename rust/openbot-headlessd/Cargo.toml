@@ -33,6 +33,6 @@ ed25519-dalek = { version = "2", features = ["pkcs8"] }
 [profile.release]
 opt-level = 3
 lto = true
-codegen-units = 1
+codegen-units = 8
 panic = "abort"
 strip = true
