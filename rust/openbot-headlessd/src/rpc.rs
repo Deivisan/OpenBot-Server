@@ -228,6 +228,15 @@ mod host_files;
 // Deliberately not announced. See src/vault.rs.
 #[path = "vault.rs"]
 mod vault;
+// Full channel page (`channel-chats-v1` / `channel-delete-v1` /
+// `channel-task-cancel-v1`): read, command (save/archive/restore/
+// read/send/stop/resume/reassign/cancel), delete, memories, routines —
+// plus the scheduler wake that runs queued channel tasks and fires due
+// channel routines. The list route lives in this file (`load_channels`);
+// push/live-voice/folders/attention/rules/voices live in their own
+// modules. See src/channels.rs.
+#[path = "channels.rs"]
+mod channels;
 // Secret flows this host cannot serve: password-manager connect/cancel/
 // disconnect, routine webhook secrets, and the browser secret vault.
 // All honest 400s, deliberately not announced. See src/secrets.rs.
@@ -1077,6 +1086,9 @@ async fn dispatch_http(
                         "attention-queue-v1",
                         "channel-folders-v1",
                         "agent-voices-v1",
+                        "channel-chats-v1",
+                        "channel-delete-v1",
+                        "channel-task-cancel-v1",
                     ],
                     // V10 `absent`: baseline capabilities this host never
                     // serves (host-admin design §5; Bun
@@ -1908,6 +1920,68 @@ async fn dispatch_http(
         ("GET", ["v1", "channels"]) => {
             Ok((http_result(200, load_channels(ctx).await?), Vec::new()))
         }
+        // Full channel page (see src/channels.rs): read, command, delete,
+        // memories, routines — the other 14 routes of the channel page,
+        // next to the list route above. Announced as `channel-chats-v1`
+        // (list/read/command), `channel-delete-v1` and
+        // `channel-task-cancel-v1` (the fork's `ipc-chat-channels.ts`
+        // names; the settings routes ride with the page, ungated).
+        ("POST", ["v1", "channels", "read"]) => Ok((
+            http_result(200, channels::read_channel(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "commands"]) => Ok((
+            http_result(200, channels::command(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "delete"]) => Ok((
+            http_result(204, channels::delete_channel(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "memories"]) => Ok((
+            http_result(200, channels::list_memories(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "memories", "create"]) => Ok((
+            http_result(201, channels::create_memory(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "memories", "update"]) => Ok((
+            http_result(200, channels::update_memory(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "memories", "delete"]) => Ok((
+            http_result(204, channels::delete_memory(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "memories", "clear"]) => Ok((
+            http_result(204, channels::clear_memories(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "routines"]) => Ok((
+            http_result(200, channels::list_routines(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "routines", "create"]) => Ok((
+            http_result(201, channels::create_routine(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "routines", "update"]) => Ok((
+            http_result(200, channels::update_routine(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "routines", "delete"]) => Ok((
+            http_result(204, channels::delete_routine(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "routines", "test"]) => Ok((
+            http_result(201, channels::test_routine(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "routines", "runs"]) => Ok((
+            http_result(200, channels::list_routine_runs(ctx, &body).await?),
+            Vec::new(),
+        )),
         ("GET", ["v1", "remote-screen", "capabilities"]) => {
             Ok((http_result(200, remote_capabilities()), Vec::new()))
         }
@@ -5949,6 +6023,9 @@ pub async fn scheduler_tick(ctx: &Ctx) {
             execute_routine_run(ctx, &routine, &run_id).await;
         }
     }
+    // Channel work, after the agent routines: fire due channel routines
+    // and run queued channel tasks (the `send` route only enqueues).
+    channels::wake_channel_work(ctx).await;
 }
 
 static SCHEDULER_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
