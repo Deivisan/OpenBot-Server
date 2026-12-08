@@ -87,9 +87,9 @@ overlay rule is checked by `scripts/check-host-sync.sh` — it may only add file
 
 Percentages are the share of the app's surface this host answers today. "Daily use" weights
 what a person actually does (pair, chat, attach, search, manage agents); "every screen" counts
-each settings/admin screen as equal. The hard number behind them: **84 capabilities are
-advertised in `GET /v1/compatibility`** (73 before the 2026-12-07 chat/UI batch; 82 before
-the 2026-12-08 pending registry), and a
+each settings/admin screen as equal. The hard number behind them: **118 capabilities are
+advertised in `GET /v1/compatibility`** (84 before the 2026-12-08 Rust 100% migration;
+providers/MCP/skills admin and host admin landed in that migration), and a
 capability is only listed when every route behind it exists. A route-by-route audit on
 2026-12-07 closed the last advertised capabilities that were missing routes
 (`agent-memories-v1` pages, `agent-fast-mode-v1` models) and left
@@ -105,11 +105,11 @@ producer-less capabilities are tracked in
 | Agents — create/edit/delete, model, memories, routines + scheduler, pins, threads, folders, session settings, limits | 94% |
 | Sidebar & UI state — folders, pins, colours, hidden agents, notification levels | 100% |
 | Search, reactions, message delete, pinned messages, "new chat" | 99% |
-| Threads / tasks / queue — branches, archived paging, task start/send/stop/close, queue→task | 74% |
-| Server config — usage, machine metrics, timezone, storage, cache/compaction, background processes | 62% |
+| Threads / tasks / queue — branches, archived paging, task start/send/stop/close, queue→task | ~95% |
+| Server config — usage, machine metrics, timezone, storage, cache/compaction, background processes | ~90% |
 | Channels, voice, browser, remote desktop | 5% |
-| **Overall — daily use** | **85%** |
-| **Overall — every screen in the app** | **63%** |
+| **Overall — daily use** | **~90%** |
+| **Overall — every screen in the app** | **~75%** |
 
 What is missing is listed under [What does not work yet](#what-does-not-work-yet); a capability
 is only advertised in `GET /v1/compatibility` when the route behind it exists, so the app hides
@@ -222,16 +222,12 @@ with the routes and the effort behind each item, is in [ROADMAP.md](ROADMAP.md).
   capability is not advertised, so the app hides the screen.
 - **Browser control** — the host exposes an empty tab list and does not advertise
   `browser-control`.
-- **Thread replies and files** — rename/delete/read state/paging, branches, task
-  start/send/stop/close/reopen and queue→task exist; thread replies, start/send with files,
-  cross-agent thread requests and waits do not.
-- **Routine extras and chat niceties** — routine flows/results/run-command, notification
-  rules, queue UI details and plan cards are still missing.
-- **Providers/MCP/skills admin and host restart/update/appearance — refused by decision.**
-  The agent backend is `opencode`, whose own config is the source of truth and where keys
-  stay, and the phone is managed through the panel, `openbotctl` and the module updater.
-  Those screens stay hidden; ~183 of the 248 app codecs this host does not serve are out of
-  scope for that and for the enterprise reasons below.
+- **Routine extras and chat niceties** — routine flows/results/run-command, plan cards and
+  queue UI details are served; notification rules are still missing (they only make sense
+  with push).
+- **Host key rotation and instance transfer** — key rotation is blocked on the keystore
+  decision, and instance transfer (`apply` is destructive) needs the owner's decision; both
+  stay unannounced until then.
 - **Voice (live) and side questions** — not implemented.
 - **Protocol 4–8 adapters** — peers below protocol 9 get `client_update_required` (426) by
   design; there is no down-conversion.

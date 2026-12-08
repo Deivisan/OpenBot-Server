@@ -395,25 +395,25 @@ native dispatch in `src/rpc.rs`, not a loopback proxy.
 | Host update status | Yes (live release check; remote install disabled) | Yes |
 | Desktop channel (remote screen/browser) | No (per-stream `unsupported`) | Yes |
 | Threads: rename, delete, read state, older pages | Yes | Yes |
-| Message queue (enqueue while busy, edit, cancel, steer, reorder) | Yes (in memory, lost on restart) | Yes (persisted) |
+| Message queue (enqueue while busy, edit, cancel, steer, reorder) | Yes (persisted) | Yes (persisted) |
 | Tasks (`agent-tasks`: list/read/start/send/stop/close/reopen, queue→task) | Yes | Yes |
 | Thread branches (`agent-threads/branch`, provenance + history copy) | Yes | Yes |
-| Thread replies, start/send with files, cross-agent thread requests, waits | No | Yes |
+| Thread replies, start/send with files, cross-agent thread requests, waits | Yes | Yes |
 | Direct member threads, identity routes | No | Yes |
 | Storage (usage/clear/delete-file/disk), machine metrics, host timezone | Yes (timezone writes need `OPENBOT_HEADLESS_ALLOW_HOST_WRITES=1`) | Yes |
 | Agent admin: folders, session settings, per-agent limits, backup models, instructions, admin/host settings | Yes | Yes |
-| Host admin: restart/update/release, appearance, personality, turn limits, voice model, key rotation, notification rules | No | Yes |
-| Providers/MCP/skills/plugins admin (`provider-*`, `mcp-*`, `skills-*`) | No | Yes |
+| Host admin: restart/update/release, appearance, personality, turn limits, voice model, key rotation, notification rules | Partial (all served except key rotation, blocked on the keystore, and notification rules, deferred to push) | Yes |
+| Providers/MCP/skills/plugins admin (`provider-*`, `mcp-*`, `skills-*`) | Yes | Yes |
 | Protocol 4–8 wire adapters | No (426 below protocol 9) | Yes |
 | Home moves (`go-away`), reconnect backoff/jitter, `resumed` peer-ready | Yes | Yes |
 
-**Reading the scoreboard:** 32 areas, Rust completes 24, 2 are partial (channels list,
-host update status) and 6 are not served at all. Against the *chosen* scope — `opencode`
-is the only backend and the phone is managed by the panel/`openbotctl`/module updater —
-25 of those areas are in scope and **24 are served (96%)**; the only in-scope gap is thread
-replies/with-files/requests/waits. The other six (desktop, direct/identity, providers/MCP/
-skills, host admin, protocol 4–8 and the two partials) are refused on purpose in
-[`ROADMAP.md`](../ROADMAP.md).
+**Reading the scoreboard:** 32 areas, Rust completes 26, 3 are partial (channels list,
+host update status, host admin) and 3 are not served at all. The scope is now Rust 100%
+— every area — after the owner reversed the 2026-12-07 P2 refusal on 2026-12-08:
+providers/MCP/skills and host admin landed in that migration. The remaining gaps are the
+desktop channel, direct/identity routes and protocol 4–8 adapters (lanes running), plus
+the three partials (channels list counters are zero until Rust traffic populates the
+projections; host update has no install path; host admin waits on the keystore and push).
 
 ## Decision (2026-12-06, revised): Rust is the shipped host
 

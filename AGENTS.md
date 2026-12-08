@@ -121,8 +121,8 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **84 capabilities anunciadas** (73 antes da leva de chat/UI de 2026-12-07;
-  82 antes do registro de pendentes de 2026-12-08; array em `src/rpc.rs`), de 294 codecs v1 do app. Entraram em 2026-12-07 com teste
+- Rust — **118 capabilities anunciadas** (84 antes da migração Rust 100% de 2026-12-08;
+  array em `src/rpc.rs`), de 294 codecs v1 do app. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
   `agent-plan-card-v1`, `routine-recovery-v1`, flow-stop/run-command/pause-reasons/
   run-places, `routines-once-v1`, `routine-flows-v1`, `routine-results-v1`,
@@ -140,18 +140,17 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   registro de pendentes (`src/pending_registry.rs`).
   **Guarda**: `scripts/check-capability-routes.py` (step do gate) falha se uma
   capability anunciada tiver rota de codec sem handler.
-  **Completude: 85% do uso diário, 63% de todas as telas** —
+  **Completude: ~90% do uso diário, ~75% de todas as telas** —
   tabela por área no `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
-- Rust — **escopo fechado em 2026-12-07**: o backend é só `opencode` e o aparelho é
-  gerenciado pelo painel/`openbotctl`/updater do módulo, então **providers/MCP/skills
-  admin (45 codecs) e host admin (30) saem de escopo por decisão** (ROADMAP P2). Extras de
-  task/thread e de rotina estão **fechados** (2026-12-07). Restam ~22 miúdos de
-  chat/notificação (notification rules, queue-hold, plan cards — feito —, ui-blocks,
-  context-usage), e parte deles **não tem produtor no host** (ex.: `queue-hold-v1`
+- Rust — **escopo revertido em 2026-12-08 (Rust 100%)**: o dono mandou migrar tudo, inclusive
+  o que o P2 de 2026-12-07 tinha recusado — **providers/MCP/skills admin (45 codecs) e host
+  admin (30) estão implementados** (ROADMAP P2). Extras de
+  task/thread e de rotina estão **fechados** (2026-12-07). Restam as áreas §5.6–§5.10
+  (canais/push/voz, desktop/browser/protocolo, CRM/email/vault/workflows/credits/mailbox,
+  segurança, release/docs), e parte delas **não tem produtor no host** (ex.: `queue-hold-v1`
   depende de restart de provider; `ui-blocks-v1` de tool calls do agente), então a
-  resposta honesta é não anunciar até existir fonte. Dos 248 codecs ausentes, ~183 são
-  fora de escopo; o alvo em escopo caiu de 140 para ~35.
-  Fora de escopo também: canais/conectores, push/live-activity, browser, voz live, desktop
+  resposta honesta é não anunciar até existir fonte. O alvo agora é 100% das 294 codecs.
+  Em andamento: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
 - Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **238 testes**;
   blocos: shell, painel, controller, host mode, build release, **clippy `-D warnings`**,
@@ -229,9 +228,10 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 - **Rotas ainda faltantes** (app chama, host responde 400 honesto — inventário
   e contagens em [`docs/device-bugs-2026-12-08.md`](docs/device-bugs-2026-12-08.md)):
   `push-notifications/android-registration` (a cada burst!), `workflows/list`,
-  `admin/host/local-servers`, `GET analytics`, `admin/skills/list`,
-  `usage-credits/list`, `admin/providers/accounts/*`, `mcp-servers`,
-  `host/personality`, `connectors/*`. Latência sob rajada: spawn de `sqlite3`
+  `usage-credits/list`. Já servidas desde 2026-12-08 e fora desta lista:
+  `admin/host/local-servers` (HA-6), `GET analytics` (HA-9), `admin/skills/list`
+  (Lane E), `admin/providers/accounts/*` (Lane F), `mcp-servers` (Lane B),
+  `host/personality` (HA-1), `connectors/*` (routes-400-fix). Latência sob rajada: spawn de `sqlite3`
   por query (mitigado com busy-timeout; fix estrutural = conexão persistente).
 - Endpoints locais sem WebRTC:
   `curl --unix-socket /run/openbot-headless/control.sock http://openbot/v1/{status,metrics,models,logs}`.
