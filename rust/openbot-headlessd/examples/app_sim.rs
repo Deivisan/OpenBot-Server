@@ -2671,6 +2671,33 @@ async fn harness_crud_extras(
             key: "prompts",
             extra: None,
         },
+        RouteCheck {
+            name: "extras-pending-approval-read",
+            method: "POST",
+            path: "/v1/agent-approvals/read".into(),
+            body: json!({"agentId": agent_id, "requestId": "no-such-request"}),
+            status: 409,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-pending-approval-respond",
+            method: "POST",
+            path: "/v1/approvals/respond".into(),
+            body: json!({"requestId": "no-such-request", "decision": "accept"}),
+            status: 409,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-pending-prompt-respond",
+            method: "POST",
+            path: "/v1/prompts/respond".into(),
+            body: json!({"requestId": "no-such-request", "answers": {}}),
+            status: 409,
+            key: "",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 
