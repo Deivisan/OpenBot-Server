@@ -74,7 +74,7 @@ impl RpcError {
             status,
         }
     }
-    fn unsupported(message: &str) -> Self {
+    pub fn unsupported(message: &str) -> Self {
         Self::new("unsupported_operation", message, 400)
     }
     pub fn host_error(message: &str) -> Self {
@@ -130,7 +130,7 @@ pub struct IdempotencySlot {
 }
 
 impl IdempotencySlot {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (result, anchor) = tokio::sync::watch::channel(None);
         Self {
             result,
@@ -138,11 +138,11 @@ impl IdempotencySlot {
         }
     }
 
-    fn finish(&self, frame: Option<String>) {
+    pub fn finish(&self, frame: Option<String>) {
         let _ = self.result.send(frame);
     }
 
-    async fn wait(&self) -> Option<String> {
+    pub async fn wait(&self) -> Option<String> {
         let mut rx = self.result.subscribe();
         if rx.borrow().is_none() {
             let _ = rx.changed().await;
@@ -168,9 +168,9 @@ pub fn frame_turn_id(frame: &str) -> Option<String> {
 #[derive(Default)]
 pub struct Idempotency {
     /// Completed non-GET responses, oldest first (LRU by insertion).
-    entries: std::collections::VecDeque<(String, String)>,
-    chars: usize,
-    in_flight: std::collections::HashMap<String, Arc<IdempotencySlot>>,
+    pub entries: std::collections::VecDeque<(String, String)>,
+    pub chars: usize,
+    pub in_flight: std::collections::HashMap<String, Arc<IdempotencySlot>>,
 }
 
 pub fn idempotency() -> &'static std::sync::Mutex<Idempotency> {
