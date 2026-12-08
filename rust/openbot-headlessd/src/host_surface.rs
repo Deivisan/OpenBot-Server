@@ -7,10 +7,6 @@
 //!   empty date strings, null totals, zero counters and empty arrays.
 //!   `{}` would throw "Invalid analytics rows" in the app decoder. The
 //!   body is ignored (GETs from minimal clients often omit it).
-//! - `GET /v1/mcp-servers` (6 probes): this host exposes no MCP servers to
-//!   the app (`credentials.mcpServers: () => []` in the Bun host too). The
-//!   contract answers a bare array, so the honest answer is `[]`. The body
-//!   is ignored.
 //! - `POST /v1/host/personality` (5 probes): no host personality is
 //!   configured on this host, so the honest answer is the contract
 //!   snapshot with the default style: `{"responseStyle": "natural"}`.
@@ -18,12 +14,15 @@
 //!   the client focused/unfocused; the host takes no action on it, so the
 //!   honest answer is the empty acknowledgement `{}`.
 //!
+//! `GET /v1/mcp-servers` used to live here as an empty shape; it now
+//! serves the real list from `src/mcp_servers.rs`.
+//!
 //! None of these is an announced capability: a client that does not see
 //! them will not offer UI for data that can never appear. The routes exist
 //! and are unit-tested so the contract shapes are pinned.
 //!
 //! Shapes confirmed against `packages/contracts` (fork-recon §2.2):
-//! `host-analytics-v1.ts` (full report), `mcp-v1.ts` (bare array),
+//! `host-analytics-v1.ts` (full report),
 //! `host-personality-v1.ts` (responseStyle), `focus-use-v1.ts` (empty).
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
@@ -64,13 +63,6 @@ pub(super) async fn analytics(ctx: &Ctx, _body: &Value) -> Result<Value, RpcErro
         "agents": [],
         "providerDaily": [],
     }))
-}
-
-/// Codec-shaped answer: no MCP servers are exposed to the app. The
-/// contract answers a bare array, not an envelope object.
-pub(super) async fn mcp_servers(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    Ok(json!([]))
 }
 
 /// Codec-shaped answer: no host personality is configured, so the
@@ -185,9 +177,8 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         // GETs carry no body (the dispatcher passes null); POSTs take {}.
-        let cases: [(&str, &str, Value, Value); 4] = [
+        let cases: [(&str, &str, Value, Value); 3] = [
             ("GET", "/v1/analytics", json!(null), expected_analytics()),
-            ("GET", "/v1/mcp-servers", json!(null), json!([])),
             (
                 "POST",
                 "/v1/host/personality",
