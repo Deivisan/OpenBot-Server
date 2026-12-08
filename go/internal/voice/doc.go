@@ -38,9 +38,15 @@
 //     (the Bun host deliberately does not instantiate VoiceSpeechService),
 //     so nothing calls Synthesize yet. The adapter is ready for the slice
 //     that adds a consumer.
-//   - Live voice is omitted (it hard-requires the codex provider, which
-//     this host runs off) and voice-server remote dictation is unwired
-//     (no settings surface here) — same as the Bun host.
+//   - Live voice is the Codex relay in livevoice.go (P3 addendum item
+//     5, Server #23): one `codex app-server` process per session,
+//     thread/realtime/* with the phone's SDP, transcript deltas, and
+//     the ask_agent bridge to the opencode agent. Codex is voice-only
+//     here — never an agent/chat provider. The routes stay honest-400
+//     and live-voice-v1 unannounced until LiveVoice.Ready reports a
+//     signed-in ChatGPT account (see Router.WithLiveVoice).
+//   - Voice-server remote dictation is unwired (no settings surface
+//     here) — same as the Bun host.
 //
 // This package is stdlib only. It imports internal/store only for the
 // obk1 key stores; it never touches the SQLite database.
