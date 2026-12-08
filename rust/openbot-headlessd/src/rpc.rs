@@ -252,6 +252,32 @@ mod library_folders;
 mod mcp_access;
 #[path = "skills.rs"]
 mod skills;
+// Browser surfaces (`browser-navigation`, `browser-user-control`,
+// `browser-teach-v1`, `browser-page-state-v1`, `browser-permissions-v1`,
+// `browser-http-sign-in-v1`, `browser-element-notes-v1`,
+// `browser-sign-in-v1`, `browser-sign-in-storage-v1`, `browser-view`,
+// `browser-secret-vault-v1`, `client-browser-v1`,
+// `computer-activity-v1`): empty reads and honest 400s — this host has
+// no browser engine. None is announced. See src/browser.rs.
+#[path = "browser.rs"]
+mod browser;
+// Browser profiles (`browser-profiles-v1`,
+// `browser-profiles-events-v1`): real store over the `browser_profiles`
+// table, with the agent's choice on the agent record. Both announced —
+// every route works. See src/browser_profiles.rs.
+#[path = "browser_profiles.rs"]
+mod browser_profiles;
+// Browser proxies (`browser-proxies-v1`): real store over the
+// `browser_proxies` tables, passwords in the 0600 settings section.
+// Not announced — the `computer` route refuses (no member model).
+// See src/browser_proxies.rs.
+#[path = "browser_proxies.rs"]
+mod browser_proxies;
+// Remote screen (`remote-desktop-setup-v1`): the real unavailable status
+// for `setup`, honest 400s for the session actions — no screen runtime
+// on this host. Nothing announced. See src/remote_screen.rs.
+#[path = "remote_screen.rs"]
+mod remote_screen;
 // Provider settings (`provider-default-v1`, `provider-use-v1`,
 // `provider-environment-v1`, `provider-detection-v1`,
 // `provider-model-source-v1`): host state in `settings.rs` sections,
@@ -1077,6 +1103,8 @@ async fn dispatch_http(
                         "attention-queue-v1",
                         "channel-folders-v1",
                         "agent-voices-v1",
+                        "browser-profiles-v1",
+                        "browser-profiles-events-v1",
                     ],
                     // V10 `absent`: baseline capabilities this host never
                     // serves (host-admin design §5; Bun
@@ -1905,12 +1933,76 @@ async fn dispatch_http(
             }
         }
         ("GET", ["v1", "browser", "tabs"]) => Ok((http_result(200, json!([])), Vec::new())),
+        // Browser (`browser-navigation`, `browser-user-control`,
+        // `browser-teach-v1`, `browser-page-state-v1`,
+        // `browser-permissions-v1`, `browser-http-sign-in-v1`,
+        // `browser-element-notes-v1`, `browser-sign-in-v1`,
+        // `browser-sign-in-storage-v1`, `browser-view`,
+        // `browser-secret-vault-v1`, `client-browser-v1`): the reads
+        // answer the empty shapes and every action refuses — this host has
+        // no browser engine, mirroring the Bun headless host. None is
+        // announced. See src/browser.rs.
+        ("GET", ["v1", "browser", "display"]) => Ok((
+            http_result(200, browser::display(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("GET", ["v1", "browser", "control"]) => Ok((
+            http_result(200, browser::control(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "browser", "open"])
+        | ("POST", ["v1", "browser", "activate"])
+        | ("POST", ["v1", "browser", "navigate"])
+        | ("POST", ["v1", "browser", "load"])
+        | ("POST", ["v1", "browser", "reload"])
+        | ("POST", ["v1", "browser", "close"])
+        | ("POST", ["v1", "browser", "preview"])
+        | ("POST", ["v1", "browser", "visible"])
+        | ("POST", ["v1", "browser", "user-control"])
+        | ("POST", ["v1", "browser", "user-control", "take"])
+        | ("POST", ["v1", "browser", "user-control", "release"])
+        | ("POST", ["v1", "browser", "teach", "start"])
+        | ("POST", ["v1", "browser", "teach", "stop"])
+        | ("POST", ["v1", "browser", "page-state"])
+        | ("POST", ["v1", "browser", "stop"])
+        | ("POST", ["v1", "browser", "permissions"])
+        | ("POST", ["v1", "browser", "permissions", "answer"])
+        | ("POST", ["v1", "browser", "http-sign-in"])
+        | ("POST", ["v1", "browser", "http-sign-in", "answer"])
+        | ("POST", ["v1", "browser", "element-notes"])
+        | ("POST", ["v1", "browser", "element-notes", "take"])
+        | ("POST", ["v1", "browser", "element-notes", "change"])
+        | ("POST", ["v1", "browser", "sign-in"])
+        | ("POST", ["v1", "browser", "sign-in", "storage"])
+        | ("POST", ["v1", "browser", "view", "sessions"])
+        | ("DELETE", ["v1", "browser", "view", "sessions", _])
+        | ("POST", ["v1", "browser-secrets", "respond-and-save"])
+        | ("POST", ["v1", "client-browser", "presence"])
+        | ("POST", ["v1", "client-browser", "result"]) => Err(browser::unavailable()),
+        // `computer-activity-v1`: no push service to notify, so no phone
+        // is ever woken. See src/browser.rs.
+        ("POST", ["v1", "client", "activity"]) => Ok((
+            http_result(200, browser::activity(ctx, &body).await?),
+            Vec::new(),
+        )),
         ("GET", ["v1", "channels"]) => {
             Ok((http_result(200, load_channels(ctx).await?), Vec::new()))
         }
         ("GET", ["v1", "remote-screen", "capabilities"]) => {
             Ok((http_result(200, remote_capabilities()), Vec::new()))
         }
+        // Remote screen (`remote-desktop-setup-v1`): `setup` answers the
+        // real unavailable status of this machine; the session actions
+        // refuse — no screen runtime on this host. Nothing announced.
+        // See src/remote_screen.rs.
+        ("POST", ["v1", "remote-screen", "setup"]) => Ok((
+            http_result(200, remote_screen::setup(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "remote-screen", "test"])
+        | ("POST", ["v1", "remote-screen", "sessions"])
+        | ("PUT", ["v1", "remote-screen", "display"])
+        | ("DELETE", ["v1", "remote-screen", "sessions", _]) => Err(remote_screen::unavailable()),
         ("GET" | "POST", ["v1", "admin", "host", "update", "status"]) => Ok((
             http_result(200, host_update::status_snapshot(ctx)),
             Vec::new(),
@@ -3021,6 +3113,66 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "admin", "host", "local-servers", "delete"]) => Ok((
             http_result(200, host_files::local_servers_delete(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Browser profiles (`browser-profiles-v1`,
+        // `browser-profiles-events-v1`): real store over the
+        // `browser_profiles` table. Announced — every route works.
+        // See src/browser_profiles.rs.
+        ("POST", ["v1", "admin", "browser-profiles"]) => Ok((
+            http_result(200, browser_profiles::list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "browser-profiles", "create"]) => Ok((
+            http_result(200, browser_profiles::create(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "browser-profiles", "update"]) => Ok((
+            http_result(200, browser_profiles::update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "browser-profiles", "clear"]) => Ok((
+            http_result(200, browser_profiles::clear(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "browser-profiles", "delete"]) => Ok((
+            http_result(200, browser_profiles::delete(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "browser-profile"]) => Ok((
+            http_result(200, browser_profiles::agent(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "browser-profile", "update"]) => Ok((
+            http_result(200, browser_profiles::update_agent(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "browser", "tab-profiles"]) => Ok((
+            http_result(200, browser_profiles::tabs(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Browser proxies (`browser-proxies-v1`): real store over the
+        // `browser_proxies` tables, passwords in the 0600 settings
+        // section. Not announced — the `computer` route refuses (no
+        // member model). See src/browser_proxies.rs.
+        ("POST", ["v1", "admin", "browser-proxies"]) => Ok((
+            http_result(200, browser_proxies::list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "browser-proxies", "save"]) => Ok((
+            http_result(200, browser_proxies::save(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "browser-proxies", "delete"]) => Ok((
+            http_result(200, browser_proxies::delete(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "browser-profiles", "proxy"]) => Ok((
+            http_result(200, browser_proxies::set_profile_proxy(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "browser-proxies", "computer"]) => Ok((
+            http_result(200, browser_proxies::computer(ctx, &body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "skills", "list"]) => Ok((
