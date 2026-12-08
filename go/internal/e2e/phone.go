@@ -482,6 +482,29 @@ func (p *Phone) RPC(requestID, method, path string, body any) (*RPCResponse, err
 	return &resp, nil
 }
 
+// sendBinaryOn sends one already-encoded binary payload on a data channel
+// (OBW2-framed via EncodePayload, like the bridge does — a raw dc.Send
+// would bypass the framing and the bridge's decoder would drop it).
+func (p *Phone) sendBinaryOn(kind webrtc.ChannelKind, data []byte) error {
+	frames, err := webrtc.EncodePayload(data, 64*1024)
+	if err != nil {
+		return fmt.Errorf("e2e: phone encode payload: %w", err)
+	}
+	dc := p.channels[kind]
+	for _, fr := range frames {
+		if fr.IsText {
+			if err := dc.SendText(fr.Text); err != nil {
+				return fmt.Errorf("e2e: phone send text: %w", err)
+			}
+		} else {
+			if err := dc.Send(fr.Binary); err != nil {
+				return fmt.Errorf("e2e: phone send binary: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
 // sendRawOn sends one already-marshaled text frame on a data channel.
 func (p *Phone) sendRawOn(kind webrtc.ChannelKind, text string) error {
 	frames, err := webrtc.EncodePayload(text, 64*1024)
@@ -683,7 +706,7 @@ func (p *Phone) UploadAttachment(name, mimeType string, data []byte) (string, er
 			end = len(data)
 		}
 		chunk := encodeFileChunk(transferID, uint64(off), data[off:end])
-		if err := p.channels[webrtc.ChannelFiles].Send(chunk); err != nil {
+		if err := p.sendBinaryOn(webrtc.ChannelFiles, chunk); err != nil {
 			return "", fmt.Errorf("e2e: phone file chunk: %w", err)
 		}
 	}
