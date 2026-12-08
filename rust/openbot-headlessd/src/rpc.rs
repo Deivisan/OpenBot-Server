@@ -204,6 +204,17 @@ mod host_voice_model;
 // See src/host_files.rs.
 #[path = "host_files.rs"]
 mod host_files;
+// Vault (`vault-v1`..`vault-v4`, `vault-import-v1`): the list answers
+// the honest unavailable state and every mutation an honest 400 — this
+// host has no encrypted vault store and no keystore for its key.
+// Deliberately not announced. See src/vault.rs.
+#[path = "vault.rs"]
+mod vault;
+// Secret flows this host cannot serve: password-manager connect/cancel/
+// disconnect, routine webhook secrets, and the browser secret vault.
+// All honest 400s, deliberately not announced. See src/secrets.rs.
+#[path = "secrets.rs"]
+mod secrets;
 // Connector status (`POST /v1/admin/connectors/<name>/status`, WhatsApp
 // `link/state` instead of `status`): each connector's honest
 // disconnected shape, deliberately not announced — no connector is
@@ -3300,6 +3311,58 @@ async fn dispatch_http(
             http_result(200, admin_lists::password_managers(ctx, &body).await?),
             Vec::new(),
         )),
+        // Password-manager flows (`password-managers-v1` connect/cancel/
+        // disconnect): no password-manager integration on this host, so
+        // every flow is an honest 400. Deliberately not announced.
+        // See src/secrets.rs.
+        ("POST", ["v1", "admin", "password-managers", "connect"])
+        | ("POST", ["v1", "admin", "password-managers", "cancel"])
+        | ("POST", ["v1", "admin", "password-managers", "disconnect"]) => {
+            Err(secrets::password_managers_unavailable())
+        }
+        // Vault (`vault-v1`..`vault-v4`, `vault-import-v1`): the list
+        // answers the honest unavailable state and every mutation an
+        // honest 400 — no encrypted vault store on this host.
+        // Deliberately not announced. See src/vault.rs.
+        ("POST", ["v1", "admin", "vault", "list"])
+        | ("POST", ["v1", "admin", "vault", "v2", "list"])
+        | ("POST", ["v1", "admin", "vault", "v3", "list"])
+        | ("POST", ["v1", "admin", "vault", "v4", "list"]) => {
+            Ok((http_result(200, vault::list()), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "vault", "save"])
+        | ("POST", ["v1", "admin", "vault", "delete"])
+        | ("POST", ["v1", "admin", "vault", "reveal"])
+        | ("POST", ["v1", "admin", "vault", "reset"])
+        | ("POST", ["v1", "admin", "vault", "v2", "save"])
+        | ("POST", ["v1", "admin", "vault", "v2", "delete"])
+        | ("POST", ["v1", "admin", "vault", "v2", "reveal"])
+        | ("POST", ["v1", "admin", "vault", "v2", "reset"])
+        | ("POST", ["v1", "admin", "vault", "v3", "save"])
+        | ("POST", ["v1", "admin", "vault", "v3", "delete"])
+        | ("POST", ["v1", "admin", "vault", "v3", "reveal"])
+        | ("POST", ["v1", "admin", "vault", "v3", "reset"])
+        | ("POST", ["v1", "admin", "vault", "v3", "codes"])
+        | ("POST", ["v1", "admin", "vault", "v4", "save"])
+        | ("POST", ["v1", "admin", "vault", "v4", "delete"])
+        | ("POST", ["v1", "admin", "vault", "v4", "reveal"])
+        | ("POST", ["v1", "admin", "vault", "v4", "reset"])
+        | ("POST", ["v1", "admin", "vault", "v4", "codes"])
+        | ("POST", ["v1", "admin", "vault", "import"]) => Err(vault::unavailable()),
+        // Routine webhook secrets (`webhook-agent-secret-v1`,
+        // `webhook-sender-secret-v1`): no webhook routines are stored on
+        // this host, so both routes are honest 400s. Deliberately not
+        // announced. See src/secrets.rs.
+        ("POST", ["v1", "admin", "events", "routines", "give-secret-to-agent"])
+        | ("POST", ["v1", "admin", "events", "routines", "set-secret"]) => {
+            Err(secrets::webhook_unavailable())
+        }
+        // Browser secret vault (`browser-secret-vault-v1`): no browser
+        // engine on this host, so the respond-and-save route is an honest
+        // 400. Deliberately not announced. See src/secrets.rs.
+        ("POST", ["v1", "browser-secrets", "respond-and-save"]) => {
+            Err(secrets::browser_vault_unavailable())
+        }
         // Host surface: host/personality (5) answers the stored response
         // style (default natural) and client/focus (2-3) is a POST answered
         // with the empty object because focus takes no action. Client/focus
