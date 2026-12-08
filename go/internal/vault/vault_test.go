@@ -126,12 +126,12 @@ func TestSaveCardBrand(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		st, err := v.Save(SaveInput{
-			Kind:       KindCard,
+			Kind:          KindCard,
 			ContactFields: ContactFields{Label: "card"},
-			NameOnCard: "Deivi",
-			ExpMonth:   12,
-			ExpYear:    2030,
-			Number:     ptr(tc.number),
+			NameOnCard:    "Deivi",
+			ExpMonth:      12,
+			ExpYear:       2030,
+			Number:        ptr(tc.number),
 		})
 		if err != nil {
 			t.Fatalf("Save %s: %v", tc.number, err)
