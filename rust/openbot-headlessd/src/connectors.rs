@@ -121,7 +121,10 @@ mod tests {
             let path = format!("/v1/connectors/{name}/status");
             for body in [json!(null), json!([]), json!("x"), json!(7)] {
                 let frame = rpc(&ctx, &path, body.clone()).await;
-                assert_eq!(frame["error"]["code"], "invalid_request", "{path} {body}: {frame}");
+                assert_eq!(
+                    frame["error"]["code"], "invalid_request",
+                    "{path} {body}: {frame}"
+                );
                 assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
             }
         }

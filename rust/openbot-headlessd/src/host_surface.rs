@@ -125,13 +125,22 @@ mod tests {
         // GETs carry no body (the dispatcher passes null); POSTs take {}.
         let cases: [(&str, &str, Value, Value); 4] = [
             ("GET", "/v1/analytics", json!(null), json!({})),
-            ("GET", "/v1/mcp-servers", json!(null), json!({"servers": []})),
+            (
+                "GET",
+                "/v1/mcp-servers",
+                json!(null),
+                json!({"servers": []}),
+            ),
             ("POST", "/v1/host/personality", json!({}), json!({})),
             ("POST", "/v1/client/focus", json!({}), json!({})),
         ];
         for (method, path, body, expected) in cases {
             let frame = rpc(&ctx, method, path, body).await;
-            assert_eq!(result_body(&frame).clone(), expected, "{method} {path}: {frame}");
+            assert_eq!(
+                result_body(&frame).clone(),
+                expected,
+                "{method} {path}: {frame}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -145,7 +154,10 @@ mod tests {
         for path in ["/v1/host/personality", "/v1/client/focus"] {
             for body in [json!(null), json!([]), json!("x"), json!(7)] {
                 let frame = rpc(&ctx, "POST", path, body.clone()).await;
-                assert_eq!(frame["error"]["code"], "invalid_request", "{path} {body}: {frame}");
+                assert_eq!(
+                    frame["error"]["code"], "invalid_request",
+                    "{path} {body}: {frame}"
+                );
                 assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
             }
         }

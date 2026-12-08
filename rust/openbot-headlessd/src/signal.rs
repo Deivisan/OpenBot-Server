@@ -2660,9 +2660,8 @@ mod tests {
 
     #[test]
     fn redact_secrets_masks_credential_values() {
-        let redacted = redact_secrets(
-            r#"{"op":"x","config":{"apiKey":"sk-live-123","token":"abc"},"n":1}"#,
-        );
+        let redacted =
+            redact_secrets(r#"{"op":"x","config":{"apiKey":"sk-live-123","token":"abc"},"n":1}"#);
         assert!(redacted.contains("\"apiKey\":\"***\""));
         assert!(redacted.contains("\"token\":\"***\""));
         assert!(redacted.contains("\"n\":1"));

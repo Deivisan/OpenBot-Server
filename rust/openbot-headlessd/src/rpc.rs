@@ -3594,8 +3594,8 @@ fn db_connection(
     if readonly && !db.is_file() {
         return Err(());
     }
-    let cache = DB_CONNECTIONS
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache =
+        DB_CONNECTIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = cache.lock().map_err(|_| ())?;
     if let Some(cached) = guard.get(db) {
         if let Ok(meta) = std::fs::metadata(db) {
@@ -3614,7 +3614,11 @@ fn db_connection(
     let conn = Arc::new(std::sync::Mutex::new(conn));
     guard.insert(
         db.to_path_buf(),
-        CachedDb { conn: Arc::clone(&conn), dev, ino },
+        CachedDb {
+            conn: Arc::clone(&conn),
+            dev,
+            ino,
+        },
     );
     Ok(conn)
 }
@@ -3691,8 +3695,11 @@ pub(super) fn run_sqlite_cli_sync(
     };
     if as_json {
         let mut stmt = guard.prepare(sql).map_err(|_| ())?;
-        let columns: Vec<String> =
-            stmt.column_names().iter().map(|name| name.to_string()).collect();
+        let columns: Vec<String> = stmt
+            .column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
         let mut rows = stmt.query([]).map_err(|_| ())?;
         let mut out: Vec<Value> = Vec::new();
         while let Some(row) = rows.next().map_err(|_| ())? {
@@ -9793,7 +9800,10 @@ mod tests {
             )
             .await,
         );
-        assert_eq!(undisturbed["result"]["body"]["hold"]["provider"], "opencode", "{undisturbed}");
+        assert_eq!(
+            undisturbed["result"]["body"]["hold"]["provider"], "opencode",
+            "{undisturbed}"
+        );
 
         // Cancelling clears the hold; a second cancel is a no-op, not a 404.
         let cleared = only_rpc_frame(

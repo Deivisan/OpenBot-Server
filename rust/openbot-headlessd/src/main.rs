@@ -278,12 +278,8 @@ async fn v1_chat_stream(app: Arc<App>, text: String, timeout: u64) -> Response {
         let _ = forward.await;
         let ms = started.elapsed().as_millis() as u64;
         let event = match result {
-            Ok((_reply, stop)) => {
-                Event::default().data(chat_done_payload(&stop, ms).to_string())
-            }
-            Err(e) => {
-                Event::default().data(chat_error_payload(&e.to_string(), ms).to_string())
-            }
+            Ok((_reply, stop)) => Event::default().data(chat_done_payload(&stop, ms).to_string()),
+            Err(e) => Event::default().data(chat_error_payload(&e.to_string(), ms).to_string()),
         };
         let _ = event_tx.send(event);
         drop(turn_guard);

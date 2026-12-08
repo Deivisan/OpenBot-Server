@@ -158,22 +158,13 @@ mod tests {
         ("/v1/admin/host/local-servers", r#"{"servers": []}"#),
         ("/v1/admin/skills/list", r#"{"skills": []}"#),
         ("/v1/usage-credits/list", r#"{"credits": []}"#),
-        (
-            "/v1/admin/providers/accounts/list",
-            r#"{"accounts": []}"#,
-        ),
-        (
-            "/v1/admin/providers/accounts/usage",
-            r#"{"usage": {}}"#,
-        ),
+        ("/v1/admin/providers/accounts/list", r#"{"accounts": []}"#),
+        ("/v1/admin/providers/accounts/usage", r#"{"usage": {}}"#),
         (
             "/v1/admin/connectors/messaging/overview",
             r#"{"connectors": []}"#,
         ),
-        (
-            "/v1/admin/password-managers/list",
-            r#"{"managers": []}"#,
-        ),
+        ("/v1/admin/password-managers/list", r#"{"managers": []}"#),
     ];
 
     #[tokio::test]
@@ -198,7 +189,10 @@ mod tests {
         for (path, _) in CASES {
             for body in [json!(null), json!([]), json!("x"), json!(7)] {
                 let frame = rpc(&ctx, path, body.clone()).await;
-                assert_eq!(frame["error"]["code"], "invalid_request", "{path} {body}: {frame}");
+                assert_eq!(
+                    frame["error"]["code"], "invalid_request",
+                    "{path} {body}: {frame}"
+                );
                 assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
             }
         }

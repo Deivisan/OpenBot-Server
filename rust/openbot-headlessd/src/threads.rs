@@ -492,12 +492,7 @@ async fn batch_thread_read_states(
         .iter()
         .enumerate()
         .map(|(ord, (thread_id, task_id))| {
-            format!(
-                "({}, {}, {})",
-                sql_lit(task_id),
-                sql_lit(thread_id),
-                ord
-            )
+            format!("({}, {}, {})", sql_lit(task_id), sql_lit(thread_id), ord)
         })
         .collect::<Vec<_>>()
         .join(", ");
