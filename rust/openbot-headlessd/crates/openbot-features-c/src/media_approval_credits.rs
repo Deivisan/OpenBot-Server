@@ -20,6 +20,7 @@ use openbot_core::settings;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 const SECTION: &str = "media-approval-credits";
 const MIN_CREDITS: u64 = 0;

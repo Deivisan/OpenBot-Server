@@ -39,6 +39,7 @@ use openbot_core::settings;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
 const SECTION: &str = "workflow-folders";
@@ -138,7 +139,7 @@ impl From<Refusal> for RpcError {
         };
         RpcError::new(
             code,
-            format!("workflow folder change refused: {}", refusal.0),
+            &format!("workflow folder change refused: {}", refusal.0),
             refusal.1,
         )
     }

@@ -27,6 +27,7 @@ use openbot_core::*;
 use openbot_features_b::pending_registry;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Codec-shaped answer: the held question cards (at most 200), empty when
 /// nothing pends.
@@ -56,7 +57,7 @@ pub async fn list(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .filter(|entry| entry.is_question())
         .filter(|entry| agent_filter.is_none_or(|agent| entry.agent_id == agent))
         .take(200)
-        .map(super::pending_registry::prompt_value)
+        .map(pending_registry::prompt_value)
         .collect();
     Ok(json!({ "prompts": prompts }))
 }

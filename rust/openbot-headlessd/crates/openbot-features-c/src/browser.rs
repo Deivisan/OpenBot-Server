@@ -46,6 +46,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 pub fn unavailable() -> RpcError {
     invalid_request("browser is unavailable on this host")

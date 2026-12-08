@@ -29,7 +29,9 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 /// Read cap from the contract codec (`string(256_000)`); reads truncate.
 const READ_LIMIT: usize = 256_000;

@@ -31,6 +31,7 @@ use crate::host_admin;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Codec-shaped answer: the stored response style (default "natural").
 pub async fn personality(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {

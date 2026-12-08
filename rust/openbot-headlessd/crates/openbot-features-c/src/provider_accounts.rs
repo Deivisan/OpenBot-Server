@@ -36,6 +36,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// Contract bound (`provider-accounts-v1.ts`): provider ids are strings of
 /// at most 64 UTF-16 units.

@@ -33,6 +33,7 @@ use openbot_core::*;
 use openbot_features_b::opencode_config;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

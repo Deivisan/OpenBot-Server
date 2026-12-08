@@ -27,6 +27,7 @@ use openbot_core::*;
 use openbot_features_a::tasks;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::Value;
 
 /// `AGENT_THREAD_FILES_LIMIT` in the codec.
 const FILES_LIMIT: usize = 10;

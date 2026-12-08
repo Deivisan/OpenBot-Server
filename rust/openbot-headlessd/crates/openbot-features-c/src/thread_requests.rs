@@ -28,6 +28,7 @@ use openbot_core::threads::{body_id, canonical_task_id, require_agent};
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `AGENT_THREAD_REQUESTS_LIMIT` in the codec.
 const REQUESTS_LIMIT: usize = 50;
