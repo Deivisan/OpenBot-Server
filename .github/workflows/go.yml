@@ -1,0 +1,97 @@
+name: go
+
+# Go front of the headless host (branch `go`). The orchestrator pulls the
+# linux/arm64 artifact from the aarch64 job and deploys it on the device
+# with `openbot-host-mode go`; this workflow never deploys anything.
+# Go builds are light (no Rust OOM workarounds needed): no linker flags,
+# no single-job limits, short timeouts.
+on:
+  push:
+    branches: [go]
+  pull_request:
+    branches: [go]
+  # Manual runs on any branch (the device-binary job is the deploy path:
+  # dispatch on the target branch, then `gh run download` the artifact).
+  workflow_dispatch:
+  # TODO: add `master` to the push/pull_request branch lists when the Go
+  # front merges to master.
+
+# Fast pushes/re-runs must not stack multiple jobs.
+concurrency:
+  group: go-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: go host
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: go
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned to the go.mod minimum (1.23): the strictest check — code
+      # must build on the oldest toolchain the module declares. The local
+      # toolchain is 1.27.5; if the module ever needs newer stdlib, bump
+      # go.mod and this pin together. No module cache yet: the module has
+      # zero external deps, so there is nothing to cache; add
+      # `cache-dependency-path: go/go.sum` to setup-go once deps land
+      # (pion, modernc sqlite).
+      - name: toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: gofmt
+        run: |
+          test -z "$(gofmt -l .)" || { echo "unformatted files:"; gofmt -l .; exit 1; }
+
+      - name: build
+        run: go build ./...
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test
+        run: go test ./...
+
+  go-aarch64:
+    name: go host (aarch64 device binary)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: go
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: build aarch64 (device binary)
+        run: |
+          start=$(date +%s)
+          GOOS=linux GOARCH=arm64 go build -o "$RUNNER_TEMP/openbot-go-hostd" ./cmd/openbot-go-hostd
+          secs=$(( $(date +%s) - start ))
+          bin="$RUNNER_TEMP/openbot-go-hostd"
+          {
+            echo "## go host aarch64 (device binary)"
+            echo "- build: ${secs}s"
+            echo "- size: $(stat -c %s "$bin") bytes"
+            echo "- sha256: $(sha256sum "$bin" | cut -d' ' -f1)"
+            echo "- type: $(file -b "$bin")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload device binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbot-go-hostd-arm64
+          path: ${{ runner.temp }}/openbot-go-hostd
+          if-no-files-found: error
