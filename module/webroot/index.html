@@ -187,6 +187,7 @@
   .ram-legend .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
   .ram-legend .dot.host{background:var(--lav)}
   .ram-legend .dot.agent{background:var(--accent3)}
+  #ram-host-val,#ram-agent-val{color:var(--fg);font-weight:700;font-size:11px}
   .mini-grid{grid-template-columns:repeat(4,1fr);flex:none;margin-top:9px}
   .mini-grid .tile{padding:8px 9px 9px;border-radius:15px}
   .mini-grid .tile b{font-size:14px;margin-top:3px}
@@ -292,7 +293,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
         <strong id="state">Verificando…</strong>
         <span id="state-sub">lendo o host</span>
       </div>
-      <span class="pill" id="pill">0.0.6</span>
+      <span class="pill" id="pill">0.0.7</span>
     </div>
 
     <button class="toggle" id="toggle">
@@ -312,7 +313,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
 
   <section class="card health">
     <div class="card-head"><span class="t">saúde do aparelho</span><span class="hdot" id="health-dot"></span></div>
-    <div class="ram-top"><span class="k">ram</span><b id="m-rss">—</b><span class="pct" id="m-ram-pct"></span></div>
+    <div class="ram-top"><span class="k">ram do OpenBot</span><b id="m-rss">—</b><span class="pct" id="m-ram-pct"></span></div>
     <div class="ram-bar"><i class="seg-host" id="ram-seg-host"></i><i class="seg-agent" id="ram-seg-agent"></i></div>
     <div class="ram-legend">
       <span><i class="dot host"></i><span id="ram-host-val">—</span></span>
@@ -382,7 +383,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   var STATE = CFG.state || '/data/adb/openbot';
   var bridge = (typeof ksu !== 'undefined' && ksu) ? ksu : (window.ksu || null);
   var seq = 0;
-  var UI_VERSION = '0.0.6';
+  var UI_VERSION = '0.0.7';
   var LANG_KEY = 'openbot.lang';
   var I18N = {
     'pt-BR': {},
@@ -442,7 +443,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'ksu.exec indisponível': 'ksu.exec unavailable',
       'sem resposta do host (timeout)': 'no response from host (timeout)',
       'agentes simultâneos': 'simultaneous agents',
-      'ram': 'ram',
+      'ram do OpenBot': 'OpenBot RAM',
       'saúde do aparelho': 'device health',
       'temp. CPU': 'CPU temp',
       'temp. da bateria': 'battery temp',
@@ -507,7 +508,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'ksu.exec indisponível': 'ksu.exec 不可用',
       'sem resposta do host (timeout)': '主机无响应（超时）',
       'agentes simultâneos': '同时代理数',
-      'ram': '内存',
+      'ram do OpenBot': 'OpenBot 内存',
       'saúde do aparelho': '设备健康',
       'temp. CPU': 'CPU 温度',
       'temp. da bateria': '电池温度',
@@ -743,15 +744,15 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     text($('#f-pid'), unknown ? '—' : (running ? p.pid : '—'));
     text($('#f-ver'), (p.version || '').replace('-headless', ''));
 
-    var totalMb = Number(p.total_rss_mb || p.rss_mb || 0);
+    var totalMb = Number(p.tree_rss_mb || p.rss_mb || 0);
     var hostMb = Number(p.host_rss_mb || 0);
-    var agentMb = Math.max(0, Number(p.tree_rss_mb || p.rss_mb || 0) - hostMb);
+    var agentMb = Math.max(0, totalMb - hostMb);
     var deviceMb = Number(p.ram_total_mb || 0);
     text($('#m-rss'), unknown || !totalMb ? '—' : Math.round(totalMb) + 'M', true);
     text($('#m-ram-pct'), unknown || !deviceMb ? '' : t('{p}% do aparelho', { p: Math.round(totalMb * 100 / deviceMb) }));
     text($('#ram-host-val'), unknown ? '—' : t('host {h}M', { h: Math.round(hostMb) }));
     text($('#ram-agent-val'), unknown ? '—' : t('OpenCode {a}M', { a: Math.round(agentMb) }));
-    var segBase = deviceMb || totalMb || 1;
+    var segBase = totalMb || 1;
     $('#ram-seg-host').style.width = unknown ? '0%' : Math.min(100, hostMb * 100 / segBase) + '%';
     $('#ram-seg-agent').style.width = unknown ? '0%' : Math.min(100, agentMb * 100 / segBase) + '%';
     var fmtTemp = function (v) { return isNaN(v) ? '—' : v.toFixed(1).replace('.', ',') + '°'; };
