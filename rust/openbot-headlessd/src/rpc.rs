@@ -272,6 +272,28 @@ fn truncate_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+/// Truncate to a UTF-16 code-unit budget. The client validators measure
+/// string length in UTF-16 units (JS `.length`), so a char-count cut still
+/// overflows when the text carries surrogate pairs (emoji): 240 chars with
+/// one emoji is 241 units and the client rejects the whole event frame.
+fn truncate_utf16(text: &str, max_units: usize) -> String {
+    let mut units = 0usize;
+    let mut end = text.len();
+    for (idx, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > max_units {
+            end = idx;
+            break;
+        }
+        units += width;
+    }
+    text[..end].to_string()
+}
+
+fn utf16_len_ok(text: &str, max_units: usize) -> bool {
+    text.chars().map(char::len_utf16).sum::<usize>() <= max_units
+}
+
 /// `requestId`/`transferId` identifier: `[A-Za-z0-9:_-]{1,128}`.
 pub(super) fn is_identifier(value: &str) -> bool {
     !value.is_empty()
@@ -7283,11 +7305,11 @@ async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
     let mut thread_ids: Vec<String> = Vec::new();
     for agent in &agents {
         let updated_at: Value = match agent.bot.get("updatedAt") {
-            Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 160 => json!(s),
+            Some(Value::String(s)) if !s.is_empty() && utf16_len_ok(s, 160) => json!(s),
             _ => Value::Null,
         };
         let avatar_url: Value = match agent.bot.get("avatarUrl") {
-            Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 2_048 => json!(s),
+            Some(Value::String(s)) if !s.is_empty() && utf16_len_ok(s, 2_048) => json!(s),
             _ => Value::Null,
         };
         let avatar_hue = agent
@@ -7296,13 +7318,13 @@ async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
             .map(snapshot_avatar_hue)
             .unwrap_or(Value::Null);
         bots.push(json!({
-            "id": truncate_chars(&agent.id, 128),
-            "name": truncate_chars(
+            "id": truncate_utf16(&agent.id, 128),
+            "name": truncate_utf16(
                 agent.bot.get("name").and_then(Value::as_str).unwrap_or(&agent.id),
                 80,
             ),
             "notifications": agent.bot.get("notifications").and_then(Value::as_bool).unwrap_or(true),
-            "preview": truncate_chars(
+            "preview": truncate_utf16(
                 agent.bot.get("preview").and_then(Value::as_str).unwrap_or(""),
                 240,
             ),
@@ -7357,9 +7379,9 @@ async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
                 }
                 latest_messages.push(json!({
                     "botId": agent_id,
-                    "id": truncate_chars(message_id, 128),
-                    "text": truncate_chars(row.get("text").and_then(Value::as_str).unwrap_or(""), 240),
-                    "createdAt": truncate_chars(row.get("created_at").and_then(Value::as_str).unwrap_or(""), 160),
+                    "id": truncate_utf16(message_id, 128),
+                    "text": truncate_utf16(row.get("text").and_then(Value::as_str).unwrap_or(""), 240),
+                    "createdAt": truncate_utf16(row.get("created_at").and_then(Value::as_str).unwrap_or(""), 160),
                 }));
             }
         }
@@ -7644,6 +7666,20 @@ mod tests {
         assert_eq!(truncate_chars("banana", 3), "ban");
         assert_eq!(truncate_chars("padrão", 4), "padr");
         assert_eq!(truncate_chars("🙂🙂", 1), "🙂");
+    }
+
+    #[test]
+    fn truncate_utf16_respects_the_client_length_budget() {
+        // 240 UTF-16 units fit exactly: 120 emoji.
+        assert_eq!(truncate_utf16(&"🙂".repeat(120), 240), "🙂".repeat(120));
+        // 239 ascii + one surrogate pair = 241 units: the emoji must go,
+        // which is exactly the snapshot text that failed client validation.
+        assert_eq!(
+            truncate_utf16(&format!("{}🙂", "a".repeat(239)), 240),
+            "a".repeat(239)
+        );
+        assert!(utf16_len_ok("padrão", 6));
+        assert!(!utf16_len_ok("🙂🙂", 3));
     }
 
     #[test]
