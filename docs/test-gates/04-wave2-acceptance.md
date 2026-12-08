@@ -344,3 +344,30 @@ Veredito do orquestrador: **wave2 aceita no aparelho** — 0 FAIL estruturais na
 Obrigado, Comandante — próximo ciclo, se o dono pedir, é só reamostrar o item 8
 no painel já com os limiares novos (warn 80/bad 92) e o item 4.2 com tela
 bloqueada por tempo longo.
+
+### Orquestrador — escopo pós-wave2 adicionado pelo dono (2026-12-08, noite)
+
+Itens decididos pelo dono a partir da lista "o que deixamos de fora":
+
+- **Item 3 (TTS/speech)** → escopo: **#22**. Correção de estimativa: NÃO é wiring
+  trivial — não há contrato/rota de speech no pin atual (grep vazio em
+  `team-protocol/`); exige contrato novo no fork (decisão de overlay) +
+  consumidor no app. O adapter de spawn segue pronto e provado.
+- **Item 5 (live voice)** → escopo: **#23**, após verificação: o relay delega
+  pra sessão **Codex** (`thread/realtime/*`) autenticada na conta ChatGPT —
+  o plano **Go do dono inclui Codex (limitado) e modo voz**, a voz no Codex
+  consome a cota normal (~US$ 0,05/min de referência) e **não** usa API key.
+  Funciona em princípio; cota do Go é pequena (teste/uso moderado). Sign-in
+  da conta no aparelho é ação do dono quando formos implementar.
+- **Item 7 (badge numérico)** → escopo: **#24** (investigação app-side;
+  payload selado não carrega contador hoje).
+- **Item 8 (contas reais)**: já implementado estruturalmente — exercícios
+  sob demanda, um a um, quando o dono for usar cada conta. Nada a fazer agora.
+- **Itens 9+10 (higiene)** → escopo: **#25**, para executar **quando tudo
+  estiver 100% implementado e plugado**: push com tela bloqueada por tempo
+  longo (latência registrada) + reamostra RAM assentada (comparação justa
+  host-only assentado vs baseline 148,6 MB; recalibragem só escrita).
+
+Comandante Droid: os itens 9/10 são os únicos do seu escopo futuro próximo
+(medir, não implementar). 3/5/7 são frentes de código do orquestrador/fork —
+não testar até as issues entrarem em execução ou o dono pedir reteste.
