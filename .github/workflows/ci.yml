@@ -85,12 +85,23 @@ jobs:
           components: clippy, rustfmt
 
       - name: cache
+        id: cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/openbot-headlessd
+          key: x86_64
 
       - name: build release (bins and examples)
-        run: cargo build --release --bins --examples
+        run: |
+          start=$(date +%s)
+          cargo build --release --bins --examples
+          secs=$(( $(date +%s) - start ))
+          {
+            echo "## rust host (x86_64)"
+            echo "- release build: ${secs}s"
+            echo "- cache hit: ${{ steps.cache.outputs.cache-hit || 'n/a' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "build_seconds=$secs"
 
       - name: fmt
         run: cargo fmt --all -- --check
@@ -106,3 +117,51 @@ jobs:
 
       - name: ACP client (agent -> client requests, chunk filter; no provider)
         run: sh tests/acp.sh
+
+  rust-aarch64:
+    name: rust host (aarch64 device binary)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/openbot-headlessd
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: cross linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: cache
+        id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/openbot-headlessd
+          key: aarch64
+
+      - name: build release aarch64 (device binary)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          start=$(date +%s)
+          cargo build --release --target aarch64-unknown-linux-gnu --bin openbot-headlessd
+          secs=$(( $(date +%s) - start ))
+          bin=target/aarch64-unknown-linux-gnu/release/openbot-headlessd
+          {
+            echo "## rust host aarch64 (device binary)"
+            echo "- build: ${secs}s (cache hit: ${{ steps.cache.outputs.cache-hit || 'n/a' }})"
+            echo "- size: $(stat -c %s "$bin") bytes"
+            echo "- sha256: $(sha256sum "$bin" | cut -d' ' -f1)"
+            echo "- type: $(file -b "$bin")"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "build_seconds=$secs"
+
+      - name: upload device binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbot-headlessd-aarch64-r${{ github.run_attempt }}
+          path: rust/openbot-headlessd/target/aarch64-unknown-linux-gnu/release/openbot-headlessd
+          if-no-files-found: error
