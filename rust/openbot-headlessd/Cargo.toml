@@ -36,11 +36,12 @@ ed25519-dalek = { version = "2", features = ["pkcs8"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.release]
-opt-level = 3
-# Thin LTO + 2 codegen units: fat LTO with 8 units OOM-killed the release
-# build on GitHub's 7 GB runners (exit 143, run 48022721665). Thin LTO keeps
-# most of the optimization with a fraction of the link/codegen memory.
-lto = "thin"
+# Kept lean on purpose: the release build OOM-killed GitHub's 7 GB runners
+# (exit 143) with fat LTO + 8 codegen units (run 48022721665) and again with
+# thin LTO + 2 units at opt-level 3 (run 48027749992, died at ~30 min while
+# compiling the main crate). opt-level 2 + no LTO is the profile that fits.
+opt-level = 2
+lto = false
 codegen-units = 2
 panic = "abort"
 strip = true
