@@ -522,6 +522,24 @@ func (p *Phone) RPCBody(requestID, method, path string, body any) (json.RawMessa
 	return resp.Result.Body, nil
 }
 
+// SendMessageAsync sends one chat message (POST /v1/agents/{id}/messages)
+// and returns the requestId without waiting for the reply. The caller
+// waits for the reply / marker separately (used by the interrupt test,
+// where the turn hangs and the reply only arrives after the interrupt).
+func (p *Phone) SendMessageAsync(agentID, text string) (string, error) {
+	requestID := "sim-msg-" + randHex(6)
+	raw, err := MarshalRPCRequest(requestID, "POST", "/v1/agents/"+agentID+"/messages", map[string]any{
+		"text": text,
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := p.sendRawOn(webrtc.ChannelRPC, string(raw)); err != nil {
+		return "", err
+	}
+	return requestID, nil
+}
+
 // SendMessage sends one chat message (POST /v1/agents/{id}/messages) and
 // waits for the marker text (REPLY-OK in harness mode) to arrive either in
 // the RPC response or in an events-channel chunk (app_sim semantics: the
