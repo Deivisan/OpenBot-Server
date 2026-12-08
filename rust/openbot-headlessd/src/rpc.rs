@@ -182,6 +182,13 @@ mod pending_registry;
 mod plan_card;
 #[path = "provider_settings.rs"]
 mod provider_settings;
+// Host admin settings B (`host-turn-limits-v1` +
+// `host-turn-limits-events-v1`, `host-agent-limit-v1`,
+// `host-signal-home-v1`, `host-update-early-access-v1`): host state in
+// `settings.rs` sections, all five announced.
+// See src/host_admin_settings.rs.
+#[path = "host_admin_settings.rs"]
+mod host_admin_settings;
 #[path = "routine_actions.rs"]
 mod routine_actions;
 #[path = "routine_recovery.rs"]
@@ -968,6 +975,11 @@ async fn dispatch_http(
                         "host-admin-v1",
                         "mcp-servers-v1",
                         "mcp-many-servers-v1",
+                        "host-turn-limits-v1",
+                        "host-turn-limits-events-v1",
+                        "host-agent-limit-v1",
+                        "host-signal-home-v1",
+                        "host-update-early-access-v1",
                     ],
                     "absent": [],
                 }),
@@ -2419,6 +2431,67 @@ async fn dispatch_http(
                 .map_err(|error| RpcError::new(&error.code, &error.message, error.status))?;
             Ok((http_result(200, snapshot), Vec::new()))
         }
+        // Host admin settings B (host-turn-limits-v1 +
+        // host-turn-limits-events-v1, host-agent-limit-v1,
+        // host-signal-home-v1, host-update-early-access-v1): host state in
+        // `settings.rs` sections; the turn-limits update emits
+        // `host-turn-limits-changed`.
+        ("POST", ["v1", "admin", "host", "turn-limits"]) => Ok((
+            http_result(
+                200,
+                host_admin_settings::turn_limits_settings(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "turn-limits", "update"]) => Ok((
+            http_result(
+                200,
+                host_admin_settings::update_turn_limits(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "agent-limit"]) => Ok((
+            http_result(
+                200,
+                host_admin_settings::agent_limit_settings(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "agent-limit", "update"]) => Ok((
+            http_result(
+                200,
+                host_admin_settings::update_agent_limit(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "signal-home"]) => Ok((
+            http_result(
+                200,
+                host_admin_settings::signal_home_settings(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "signal-home", "update"]) => Ok((
+            http_result(
+                200,
+                host_admin_settings::update_signal_home(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "update", "early-access"]) => Ok((
+            http_result(
+                200,
+                host_admin_settings::early_access_read(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "update", "early-access", "set"]) => Ok((
+            http_result(
+                200,
+                host_admin_settings::set_early_access(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
         // Storage (storage-v1 + storage-disk-v1): usage/clear/delete-file
         // live in `storage.rs`; only host-created staging/drafts/logs are
         // ever removed there, never the database.
