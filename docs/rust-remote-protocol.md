@@ -809,7 +809,7 @@ GET or POST, mutations are the `/set`, `/actions`, `/seed`, `/server` subroutes)
 | `GET /v1/channels` | `projection_channels` rows with real counters from the channel projections (unread after the read cursor, running tasks, latest-message preview) |
 | `GET /v1/browser/tabs` | `[]` (no browser in headless mode) |
 | `GET /v1/remote-screen/capabilities` | `{ready:false, platform:"linux", runtime:"sunshine-moonlight", protocolVersion:2, displays:[], activeSessions:0, maxSessions:1}` |
-| `GET\|POST /v1/admin/host/update/status` | up-to-date snapshot with remote updates disabled (restart/update/release are not implemented; the config routes are listed above) |
+| `GET\|POST /v1/admin/host/update/status`, `POST /v1/admin/host/update/check` | live release check against GitHub `vX.Y.Z-rust` tags (hourly background poll, on-demand check); remote install disabled, no download/restart staged |
 
 On the `events` channel, `runtime-snapshot-request` is answered with a full
 `runtime-snapshot` event built from the database; `event-ack` is advisory and
@@ -820,7 +820,7 @@ ignored. The `desktop` channel is **not** proxied: frames get a per-stream
 channel/streams, thread replies and start/send-with-files, cross-agent thread
 requests and waits, `agent-waits`, direct member threads (`/v1/direct/*`),
 identity routes (`/v1/identity`, `/v1/me`), providers/MCP/skills admin, host
-restart/update/release/appearance/personality/turn-limits/voice-model, and the
+restart/release, update start/cancel/settings, appearance/personality/turn-limits/voice-model, and the
 protocol 4–8 wire adapters (§4.4).
 
 ---

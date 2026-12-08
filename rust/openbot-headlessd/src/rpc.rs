@@ -51,7 +51,7 @@
 //! * `GET  /v1/channels` -> `projection_channels` rows + real counters from the channel projections
 //! * `GET  /v1/browser/tabs` -> `[]` (no browser headless; valid per contract)
 //! * `GET  /v1/remote-screen/capabilities` -> ready:false, no displays
-//! * `POST /v1/admin/host/update/status` -> up-to-date/disabled snapshot
+//! * `POST /v1/admin/host/update/status` + `/check` -> live release check (remote install disabled)
 //! * `GET  /v1/agents/models`, `POST /v1/agent-speed/models`,
 //!   `POST /v1/model-steering/list` -> ACP model list (`Acp::models`)
 //!
@@ -155,6 +155,9 @@ mod backup_models;
 mod instructions;
 #[path = "models.rs"]
 mod models;
+
+#[path = "host_update.rs"]
+pub(crate) mod host_update;
 
 #[path = "cache_settings.rs"]
 mod cache_settings;
@@ -1712,7 +1715,10 @@ async fn dispatch_http(
             Ok((http_result(200, remote_capabilities()), Vec::new()))
         }
         ("GET" | "POST", ["v1", "admin", "host", "update", "status"]) => {
-            Ok((http_result(200, host_update_status()), Vec::new()))
+            Ok((http_result(200, host_update::status_snapshot()), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "host", "update", "check"]) => {
+            Ok((http_result(200, host_update::check_now().await), Vec::new()))
         }
         ("GET", ["v1", "agents", "models"]) => {
             Ok((http_result(200, agent_models(ctx).await), Vec::new()))
@@ -7251,22 +7257,9 @@ fn remote_capabilities() -> Value {
     })
 }
 
-/// `POST /v1/admin/host/update/status` (host-update-v1.ts snapshot): this
-/// headless host never self-updates, so the honest answer is up-to-date
-/// with remote updates disabled.
-fn host_update_status() -> Value {
-    json!({
-        "phase": "up-to-date",
-        "currentVersion": env!("CARGO_PKG_VERSION"),
-        "availableVersion": Value::Null,
-        "progress": Value::Null,
-        "errorCode": Value::Null,
-        "remoteUpdates": "disabled",
-        "autoDownload": false,
-        "autoInstall": false,
-        "restart": Value::Null,
-    })
-}
+// `POST /v1/admin/host/update/status` + `/check` live in `host_update`:
+// the status is the cached release check (see the module header), and
+// `check` polls GitHub releases on demand.
 
 /// ACP model entries as `(id, name)`, tolerating both cached shapes
 /// (`Acp::models`: `{availableModels:[{modelId,name}], currentModelId}` or a
@@ -10471,6 +10464,55 @@ mod tests {
         assert_eq!(
             list[2]["lastMessage"],
             json!({"authorName": "Owner", "text": "own post", "at": "2026-01-02T00:00:00Z"}),
+            "{frame}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_update_status_reports_the_contract_shape() {
+        let dir = scratch("rpc-host-update-status");
+        let ctx = ctx_for(&dir);
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("hu-1", "POST", "/v1/admin/host/update/status", json!({})),
+            )
+            .await,
+        );
+        let body = &frame["result"]["body"];
+        // The phase depends on whether a release poll has run; the shape
+        // does not: exactly the nine contract keys, with the no-self-update
+        // policy constant.
+        assert_eq!(body["currentVersion"], env!("CARGO_PKG_VERSION"), "{frame}");
+        assert!(
+            body["availableVersion"].is_null() || body["availableVersion"].is_string(),
+            "{frame}"
+        );
+        assert!(body["progress"].is_null(), "{frame}");
+        assert!(
+            body["errorCode"].is_null() || body["errorCode"].is_string(),
+            "{frame}"
+        );
+        assert_eq!(body["remoteUpdates"], "disabled", "{frame}");
+        assert_eq!(body["autoDownload"], false, "{frame}");
+        assert_eq!(body["autoInstall"], false, "{frame}");
+        assert!(body["restart"].is_null(), "{frame}");
+        assert!(
+            [
+                "idle",
+                "checking",
+                "available",
+                "downloading",
+                "ready",
+                "installing",
+                "up-to-date",
+                "error",
+                "unsupported",
+            ]
+            .contains(&body["phase"].as_str().unwrap_or("")),
             "{frame}"
         );
 

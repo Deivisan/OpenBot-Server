@@ -2683,6 +2683,24 @@ async fn harness_crud_extras(
             key: "",
             extra: Some(channels_list_ok),
         },
+        RouteCheck {
+            name: "extras-host-update-status",
+            method: "POST",
+            path: "/v1/admin/host/update/status".into(),
+            body: json!({}),
+            status: 200,
+            key: "phase",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-host-update-check",
+            method: "POST",
+            path: "/v1/admin/host/update/check".into(),
+            body: json!({}),
+            status: 200,
+            key: "phase",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 

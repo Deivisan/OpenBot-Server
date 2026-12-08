@@ -444,6 +444,13 @@ async fn run() -> anyhow::Result<()> {
         });
     }
 
+    // Poll GitHub releases for a newer Rust host in the background: the
+    // update status route serves the cached outcome, never the network.
+    // OPENBOT_HEADLESS_UPDATE_CHECK=0 disables the poll.
+    if crate::rpc::host_update::check_enabled() {
+        tokio::spawn(crate::rpc::host_update::refresh_loop());
+    }
+
     let result = tokio::select! {
         served = axum::serve(listener, router) => served.map_err(anyhow::Error::from),
         _ = shutdown_signal() => {

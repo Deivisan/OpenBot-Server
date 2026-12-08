@@ -392,7 +392,7 @@ native dispatch in `src/rpc.rs`, not a loopback proxy.
 | Routines (CRUD, test run, history) | Yes, with a 30 s scheduler | Yes |
 | "New chat" (context reset) | Yes | Yes |
 | Channels list | Yes (rows + real counters from the channel projections) | Yes |
-| Host update status | Stub snapshot only | Yes |
+| Host update status | Yes (live release check; remote install disabled) | Yes |
 | Desktop channel (remote screen/browser) | No (per-stream `unsupported`) | Yes |
 | Threads: rename, delete, read state, older pages | Yes | Yes |
 | Message queue (enqueue while busy, edit, cancel, steer, reorder) | Yes (in memory, lost on restart) | Yes (persisted) |
