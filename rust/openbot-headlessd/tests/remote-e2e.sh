@@ -287,6 +287,7 @@ check_step extras-routine-run-places
 check_step extras-routines-once
 check_step extras-routine-flows
 check_step extras-agent-active-queues
+check_step extras-routine-results
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true

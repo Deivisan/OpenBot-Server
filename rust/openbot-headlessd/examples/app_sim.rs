@@ -1291,6 +1291,41 @@ fn short_json(value: &Value) -> String {
     text.chars().take(240).collect()
 }
 
+/// `xreq` for a route that legitimately answers 4xx: a non-unsupported error
+/// frame becomes a `Result` carrying the error's `status`, so the check can
+/// assert the rejection (`xstatus` → 400/404). A missing route still reads as
+/// `SKIP`; a transport failure still reads as `Fail`.
+async fn xreject(
+    dc: &Arc<webrtc::data_channel::RTCDataChannel>,
+    rx: &mut mpsc::Receiver<Incoming>,
+    request_id: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> XResp {
+    let payload = json!({
+        "method": method,
+        "path": path,
+        "body": body,
+        "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"],
+    });
+    match rpc_frame(dc, rx, request_id, payload).await {
+        Ok(frame) => {
+            if let Some(result) = frame.get("result") {
+                return XResp::Result(result.clone());
+            }
+            let error = frame.get("error").cloned().unwrap_or(Value::Null);
+            let code = error.get("code").and_then(Value::as_str).unwrap_or("");
+            if code == "unsupported_operation" {
+                XResp::Skip(format!("route not implemented by host: {}", short_json(&error)))
+            } else {
+                XResp::Result(json!({"status": error.get("status"), "error": error}))
+            }
+        }
+        Err(e) => XResp::Fail(format!("{e:#}")),
+    }
+}
+
 fn xstatus(resp: &XResp) -> Option<u64> {
     match resp {
         XResp::Result(result) => result.get("status").and_then(Value::as_u64),
@@ -1899,7 +1934,7 @@ async fn harness_crud_extras(
     // `start-with-files` validates the attachment list before it starts the
     // turn, so one id past the codec cap is a 400 and never creates a task.
     let too_many_drafts: Vec<String> = (0..11).map(|i| format!("draft-{i}")).collect();
-    let thread_files = xreq(
+    let thread_files = xreject(
         rpc,
         rx,
         "sim-x-thread-files",
@@ -1926,7 +1961,7 @@ async fn harness_crud_extras(
     );
 
     // An unknown task id is a 404 before any reply row is written.
-    let thread_replies = xreq(
+    let thread_replies = xreject(
         rpc,
         rx,
         "sim-x-thread-replies",
@@ -2060,7 +2095,7 @@ async fn harness_crud_extras(
 
     // run-command on a routine that does not exist: the host answers 404
     // after building the command from the automation settings.
-    let action = xreq(
+    let action = xreject(
         rpc,
         rx,
         "sim-x-routine-actions",
@@ -2171,6 +2206,27 @@ async fn harness_crud_extras(
         &active,
         ok,
         format!("status={:?} body={}", xstatus(&active), short_json(&xbody(&active))),
+    );
+
+    // Routine results: destinations this host can post into (honestly empty
+    // without a messaging connector) and the per-routine preference.
+    let results = xreq(
+        rpc,
+        rx,
+        "sim-x-routine-results",
+        "POST",
+        "/v1/admin/routine-results/options",
+        json!({}),
+    )
+    .await;
+    let ok = xstatus(&results) == Some(200)
+        && xbody(&results).get("connections").and_then(Value::as_array).is_some();
+    xverdict(
+        &mut failures,
+        "extras-routine-results",
+        &results,
+        ok,
+        format!("status={:?} body={}", xstatus(&results), short_json(&xbody(&results))),
     );
 
     if failures > 0 {
