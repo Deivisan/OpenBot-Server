@@ -17,5 +17,7 @@ sha2 = "0.10"
 rusqlite = { version = "0.37", features = ["bundled"] }
 base64 = "0.22"
 
-[dev-dependencies]
-openbot-rpc = { path = "../openbot-rpc" }
+# No [dev-dependencies] on openbot-rpc: core is a dependency of rpc, so a
+# dev back-edge makes cargo compile core twice under `cargo test` (harness
+# copy vs dependency copy) and its types stop matching (E0308). The HTTP
+# tests that need the dispatcher live in openbot-rpc (core_http_tests.rs).

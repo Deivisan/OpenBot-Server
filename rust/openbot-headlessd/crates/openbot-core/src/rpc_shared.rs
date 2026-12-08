@@ -60,6 +60,7 @@ pub async fn emit_event(
     tx.send(("events".to_string(), frame)).is_ok()
 }
 
+#[derive(Debug)]
 pub struct RpcError {
     pub code: String,
     pub message: String,
@@ -149,6 +150,12 @@ impl IdempotencySlot {
         }
         let current = rx.borrow().clone();
         current
+    }
+}
+
+impl Default for IdempotencySlot {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

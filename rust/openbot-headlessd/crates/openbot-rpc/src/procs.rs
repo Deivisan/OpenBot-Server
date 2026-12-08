@@ -339,12 +339,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         let ctx = openbot_core::Ctx {
-            acp: Arc::new(crate::acp::Acp::new("/nonexistent-acp-agent".to_string())),
+            acp: Arc::new(openbot_core::acp::Acp::new(
+                "/nonexistent-acp-agent".to_string(),
+            )),
             workdir: dir.clone(),
             user_data: dir.clone(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             events: None,
-            files: Arc::new(crate::files::Store::new(&dir)),
+            files: Arc::new(openbot_core::files::Store::new(&dir)),
         };
         (ctx, dir)
     }

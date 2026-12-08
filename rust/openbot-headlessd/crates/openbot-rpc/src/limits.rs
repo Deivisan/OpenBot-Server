@@ -512,12 +512,14 @@ mod tests {
 
     fn ctx_for(dir: &Path) -> Ctx {
         Ctx {
-            acp: Arc::new(crate::acp::Acp::new("/nonexistent-acp-agent".to_string())),
+            acp: Arc::new(openbot_core::acp::Acp::new(
+                "/nonexistent-acp-agent".to_string(),
+            )),
             workdir: dir.to_path_buf(),
             user_data: dir.to_path_buf(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             events: None,
-            files: Arc::new(crate::files::Store::new(dir)),
+            files: Arc::new(openbot_core::files::Store::new(dir)),
         }
     }
 
