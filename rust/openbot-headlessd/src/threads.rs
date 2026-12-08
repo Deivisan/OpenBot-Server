@@ -421,25 +421,6 @@ pub(super) async fn delete_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     Ok(json!({}))
 }
 
-/// Latest stored `through_message_id` of a thread (newest reads row wins).
-async fn stored_through(ctx: &Ctx, thread_id: &str) -> Option<String> {
-    let rows = sqlite_json_rows(
-        ctx,
-        &format!(
-            "SELECT through_message_id FROM projection_thread_reads \
-             WHERE thread_id = {} ORDER BY updated_at DESC LIMIT 1;",
-            sql_lit(thread_id)
-        ),
-    )
-    .await
-    .ok()?;
-    rows.first()
-        .and_then(|row| row.get("through_message_id"))
-        .and_then(Value::as_str)
-        .filter(|value| is_identifier(value))
-        .map(str::to_string)
-}
-
 pub(super) async fn latest_message_id(ctx: &Ctx, thread_id: &str) -> Option<String> {
     let rows = sqlite_json_rows(
         ctx,
@@ -473,75 +454,141 @@ fn mark_read_key_sql(thread_id: &str, message_id_column: &str) -> String {
     )
 }
 
+/// Read state of many threads in ONE `sqlite3` spawn: `{taskId,
+/// unreadCount, firstUnreadMessageId, throughMessageId}` per thread, in
+/// the order the `(thread_id, task_id)` pairs were given (the
+/// `live_threads` order for the list route). This is the P0.2 batch for
+/// `list_thread_reads`: the old loop called `thread_read_state` once per
+/// thread and each call spawned up to three `sqlite3` processes (stored
+/// cursor, cursor row, aggregate), so a 1000-thread sidebar burst
+/// spawned thousands. The whole computation now rides one query:
+///
+/// * the wanted threads arrive as a `VALUES` list (input order kept in
+///   `ord`);
+/// * the stored cursor is the newest `projection_thread_reads` row per
+///   thread — the same "latest row wins" read, with its identifier
+///   filter (`[A-Za-z0-9:_-]{1,128}`, the `is_identifier` shape)
+///   applied in SQL, so a stored value outside it reads as no cursor;
+/// * a cursor whose message is gone from the projections resets to the
+///   thread's latest message, and no cursor means every visible agent
+///   message is unread — the same two rules the single-thread path
+///   applied;
+/// * unread is the shared `READ_VISIBLE_FILTER` strictly after the
+///   cursor in `PAGE_ORDER_KEY` order, counted and first-id'd by the
+///   same two scalar subselects the single-thread path used.
+///
+/// A missing core projection table fails the whole query (host error),
+/// the same as the sibling `unread-from` route: a DB without those
+/// tables cannot answer reads at all, and a silent zero state would
+/// hide it.
+async fn batch_thread_read_states(
+    ctx: &Ctx,
+    threads: &[(String, String)],
+) -> Result<Vec<Value>, RpcError> {
+    if threads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wanted = threads
+        .iter()
+        .enumerate()
+        .map(|(ord, (thread_id, task_id))| {
+            format!(
+                "({}, {}, {})",
+                sql_lit(task_id),
+                sql_lit(thread_id),
+                ord
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "WITH wanted(task_id, thread_id, ord) AS (VALUES {wanted}), \
+             stored AS ( \
+               SELECT w.task_id AS task_id, w.thread_id AS thread_id, w.ord AS ord, \
+                 (SELECT r.through_message_id FROM projection_thread_reads r \
+                  WHERE r.thread_id = w.thread_id ORDER BY r.updated_at DESC LIMIT 1) AS stored \
+               FROM wanted w \
+             ), \
+             effective AS ( \
+               SELECT s.task_id AS task_id, s.thread_id AS thread_id, s.ord AS ord, \
+                 CASE \
+                   WHEN s.stored IS NULL THEN NULL \
+                   WHEN length(s.stored) NOT BETWEEN 1 AND 128 \
+                     OR s.stored GLOB '*[^A-Za-z0-9:_-]*' THEN NULL \
+                   WHEN EXISTS (SELECT 1 FROM projection_thread_messages m \
+                                WHERE m.thread_id = s.thread_id AND m.message_id = s.stored) \
+                     THEN s.stored \
+                   ELSE (SELECT m.message_id FROM projection_thread_messages m \
+                         WHERE m.thread_id = s.thread_id \
+                         ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT 1) \
+                 END AS through_message_id \
+               FROM stored s \
+             ) \
+             SELECT e.task_id AS task_id, e.through_message_id AS through_message_id, \
+               (SELECT COUNT(*) FROM projection_thread_messages m \
+                WHERE m.thread_id = e.thread_id AND {READ_VISIBLE_FILTER} \
+                  AND (e.through_message_id IS NULL \
+                    OR ({PAGE_ORDER_KEY}) > (SELECT {PAGE_ORDER_KEY} FROM projection_thread_messages \
+                                             WHERE thread_id = e.thread_id \
+                                               AND message_id = e.through_message_id))) \
+                 AS unread_count, \
+               (SELECT m.message_id FROM projection_thread_messages m \
+                WHERE m.thread_id = e.thread_id AND {READ_VISIBLE_FILTER} \
+                  AND (e.through_message_id IS NULL \
+                    OR ({PAGE_ORDER_KEY}) > (SELECT {PAGE_ORDER_KEY} FROM projection_thread_messages \
+                                             WHERE thread_id = e.thread_id \
+                                               AND message_id = e.through_message_id)) \
+                ORDER BY {PAGE_ORDER_KEY} ASC LIMIT 1) AS first_unread \
+             FROM effective e \
+             ORDER BY e.ord ASC;"
+        ),
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            json!({
+                "taskId": row.get("task_id").and_then(Value::as_str).unwrap_or(""),
+                "unreadCount": row.get("unread_count").and_then(Value::as_i64).unwrap_or(0),
+                "firstUnreadMessageId": row.get("first_unread").cloned().unwrap_or(Value::Null),
+                "throughMessageId": row.get("through_message_id").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect())
+}
+
 /// Read state of one thread: `{taskId, unreadCount, firstUnreadMessageId,
 /// throughMessageId}`. Unread means visible non-user messages after the
 /// stored cursor (thought rows and commentary excluded, mirroring the Bun
 /// unread filter); a cursor pointing at a gone message resets to the
-/// latest message, and no cursor means everything is unread.
+/// latest message, and no cursor means everything is unread. Rides
+/// [`batch_thread_read_states`] so the single-thread callers
+/// (`mark_thread_read`) pay one `sqlite3` spawn instead of three; a
+/// database failure reads as the zero state, the same answer the old
+/// per-thread probes gave.
 async fn thread_read_state(ctx: &Ctx, task_id: &str, thread_id: &str) -> Value {
-    let through = match stored_through(ctx, thread_id).await {
-        Some(id) => match fetch_message_row(ctx, thread_id, &id).await {
-            Ok(Some(_)) => Some(id),
-            _ => latest_message_id(ctx, thread_id).await,
-        },
-        None => None,
-    };
-    let tid = sql_lit(thread_id);
-    let mut condition = format!(
-        "thread_id = {tid} AND author IN ('assistant', 'agent') \
-         AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' \
-         AND COALESCE(json_extract(message_json, '$.text'), '') <> '' \
-         AND COALESCE(item_type, '') != 'commentary'"
-    );
-    if let Some(through_id) = through.as_deref() {
-        if let Ok(Some(row)) = fetch_message_row(ctx, thread_id, through_id).await {
-            condition.push_str(&format!(
-                " AND ({PAGE_ORDER_KEY}) > ({})",
-                row_key_tuple(&row)
-            ));
-        }
-    }
-    let rows = sqlite_json_rows(
-        ctx,
-        &format!(
-            "SELECT \
-               (SELECT COUNT(*) FROM projection_thread_messages WHERE {condition}) AS unread_count, \
-               (SELECT message_id FROM projection_thread_messages WHERE {condition} \
-                ORDER BY {PAGE_ORDER_KEY} ASC LIMIT 1) AS first_unread;"
-        ),
-    )
-    .await
-    .unwrap_or_default();
-    let (unread_count, first_unread) = match rows.first() {
-        Some(row) => (
-            row.get("unread_count").and_then(Value::as_i64).unwrap_or(0),
-            row.get("first_unread")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string),
-        ),
-        None => (0, None),
-    };
-    json!({
+    let zero = json!({
         "taskId": task_id,
-        "unreadCount": unread_count,
-        "firstUnreadMessageId": first_unread,
-        "throughMessageId": through,
-    })
+        "unreadCount": 0,
+        "firstUnreadMessageId": Value::Null,
+        "throughMessageId": Value::Null,
+    });
+    match batch_thread_read_states(ctx, &[(thread_id.to_string(), task_id.to_string())]).await {
+        Ok(mut states) => states.pop().unwrap_or_else(|| zero.clone()),
+        Err(_) => zero,
+    }
 }
 
 /// `POST /v1/agent-threads/reads` `{agentId}` -> `{reads: [...]}`.
 pub(super) async fn list_thread_reads(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_id(body, "agentId")?;
     require_agent(ctx, &agent_id).await?;
-    let mut reads = Vec::new();
-    for (thread_id, task_id) in live_threads(ctx, &agent_id, None)
-        .await?
-        .into_iter()
-        .take(1000)
-    {
-        reads.push(thread_read_state(ctx, &task_id, &thread_id).await);
-    }
+    // One query for the live threads, one for every read state: the old
+    // loop paid up to three `sqlite3` spawns per thread (P0.2).
+    let threads = live_threads(ctx, &agent_id, None).await?;
+    let reads = batch_thread_read_states(ctx, &threads).await?;
     Ok(json!({"reads": reads}))
 }
 
@@ -1227,6 +1274,87 @@ mod tests {
         .await;
         assert_eq!(unknown["result"]["status"], 200, "{unknown}");
         assert_eq!(unknown["result"]["body"]["throughMessageId"], "m-3");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The list route answers every thread state in one call: a stored
+    /// cursor, a thread never read, a cursor whose message is gone
+    /// (reset to the latest message), and the visibility filter (thought
+    /// rows, commentary and empty text never count).
+    #[tokio::test]
+    async fn thread_reads_batch_covers_every_thread_state() {
+        let dir = scratch("threads-reads-batch");
+        thread_fixture_db(&dir);
+        db_query(
+            &dir,
+            "INSERT INTO projection_threads VALUES ('t-3','agent-1','Filtro',NULL,\
+             '2025-12-01T00:00:00.000Z','2025-12-01T00:00:00.000Z',6);\
+             INSERT INTO projection_threads VALUES ('t-4','agent-1','Sumido',NULL,\
+             '2025-11-01T00:00:00.000Z','2025-11-01T00:00:00.000Z',2);\
+             INSERT INTO projection_thread_messages VALUES \
+             ('t-3','u-1',NULL,'user','completed',NULL,'2025-12-01T00:00:00.000Z',1,\
+             '{\"id\":\"u-1\",\"text\":\"oi\"}',1,NULL,NULL,NULL,NULL),\
+             ('t-3','a-1',NULL,'assistant','completed','final_answer','2025-12-01T00:01:00.000Z',2,\
+             '{\"id\":\"a-1\",\"text\":\"primeira\"}',2,NULL,NULL,NULL,NULL),\
+             ('t-3','t3:thought:1',NULL,'assistant','completed',NULL,'2025-12-01T00:02:00.000Z',3,\
+             '{\"id\":\"t3:thought:1\",\"text\":\"pensando\"}',3,NULL,NULL,NULL,NULL),\
+             ('t-3','c-1',NULL,'assistant','completed','commentary','2025-12-01T00:03:00.000Z',4,\
+             '{\"id\":\"c-1\",\"text\":\"comentario\"}',4,NULL,NULL,NULL,NULL),\
+             ('t-3','e-1',NULL,'assistant','completed','final_answer','2025-12-01T00:04:00.000Z',5,\
+             '{\"id\":\"e-1\",\"text\":\"\"}',5,NULL,NULL,NULL,NULL),\
+             ('t-3','a-2',NULL,'assistant','completed','final_answer','2025-12-01T00:05:00.000Z',6,\
+             '{\"id\":\"a-2\",\"text\":\"segunda\"}',6,NULL,NULL,NULL,NULL),\
+             ('t-4','u-1',NULL,'user','completed',NULL,'2025-11-01T00:00:00.000Z',1,\
+             '{\"id\":\"u-1\",\"text\":\"oi\"}',1,NULL,NULL,NULL,NULL),\
+             ('t-4','a-1',NULL,'assistant','completed','final_answer','2025-11-01T00:01:00.000Z',2,\
+             '{\"id\":\"a-1\",\"text\":\"unica\"}',2,NULL,NULL,NULL,NULL);\
+             INSERT INTO projection_thread_reads VALUES \
+             ('t-3','local','a-1','2025-12-01T06:00:00.000Z'),\
+             ('t-4','local','gone-msg','2025-11-01T06:00:00.000Z');",
+        );
+        let ctx = ctx_for(&dir);
+
+        let listed = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-threads/reads",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
+        assert_eq!(listed["result"]["status"], 200, "{listed}");
+        let reads = listed["result"]["body"]["reads"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let task_ids: Vec<&str> = reads
+            .iter()
+            .filter_map(|read| read["taskId"].as_str())
+            .collect();
+        assert_eq!(task_ids, vec!["t-1", "t-2", "t-3", "t-4"], "{reads:?}");
+        let state = |id: &str| {
+            reads
+                .iter()
+                .find(|read| read["taskId"] == id)
+                .expect("read state")
+        };
+
+        // Stored cursor: the two assistant messages after m-1.
+        assert_eq!(state("t-1")["unreadCount"], 2);
+        assert_eq!(state("t-1")["firstUnreadMessageId"], "m-2");
+        assert_eq!(state("t-1")["throughMessageId"], "m-1");
+        // Never read: every visible agent message is unread.
+        assert_eq!(state("t-2")["unreadCount"], 1);
+        assert_eq!(state("t-2")["firstUnreadMessageId"], "x-2");
+        assert_eq!(state("t-2")["throughMessageId"], Value::Null);
+        // Thought, commentary and empty text after the cursor never count.
+        assert_eq!(state("t-3")["unreadCount"], 1);
+        assert_eq!(state("t-3")["firstUnreadMessageId"], "a-2");
+        assert_eq!(state("t-3")["throughMessageId"], "a-1");
+        // Gone cursor resets to the latest message: nothing unread.
+        assert_eq!(state("t-4")["unreadCount"], 0);
+        assert_eq!(state("t-4")["firstUnreadMessageId"], Value::Null);
+        assert_eq!(state("t-4")["throughMessageId"], "a-1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

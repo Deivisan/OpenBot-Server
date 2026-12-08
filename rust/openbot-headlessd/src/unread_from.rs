@@ -146,10 +146,7 @@ async fn unread_after(
     cursor: Option<&Value>,
 ) -> Result<(i64, Option<String>), RpcError> {
     let mut condition = format!(
-        "thread_id = {tid} AND author IN ('assistant', 'agent') \
-         AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' \
-         AND COALESCE(json_extract(message_json, '$.text'), '') <> '' \
-         AND COALESCE(item_type, '') != 'commentary'",
+        "thread_id = {tid} AND {READ_VISIBLE_FILTER}",
         tid = sql_lit(thread_id)
     );
     if let Some(row) = cursor {
