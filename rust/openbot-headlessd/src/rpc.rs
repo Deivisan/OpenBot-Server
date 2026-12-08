@@ -116,6 +116,8 @@ mod agent_access;
 mod file_search;
 #[path = "user_files.rs"]
 mod user_files;
+#[path = "unread_from.rs"]
+mod unread_from;
 #[path = "active_queues.rs"]
 mod active_queues;
 #[path = "plan_card.rs"]
@@ -829,6 +831,7 @@ async fn dispatch_http(
                         "agent-access-v1",
                         "conversation-file-search-v1",
                         "storage-user-files-v1",
+                        "conversation-unread-from-v1",
                         "agent-active-queues-v1",
                         "agent-plan-card-v1",
                         "routine-recovery-v1",
@@ -1887,6 +1890,14 @@ async fn dispatch_http(
         // `<userData>/attachment-drafts` (see `user_files.rs`).
         ("GET" | "POST", ["v1", "storage", "user-files"]) => Ok((
             http_result(200, user_files::user_files(ctx).await),
+        // conversation-unread-from-v1: the read state a chat would have with
+        // its cursor at `fromMessageId` — unread count strictly after it,
+        // first unread id and the through cursor, over the same projections
+        // and predicate `agent-thread-reads-v1` uses. No request cursor
+        // falls back to the stored read state; a vanished cursor answers the
+        // honest zero state (src/unread_from.rs).
+        ("POST", ["v1", "conversations", "unread-from"]) => Ok((
+            http_result(200, unread_from::unread_from(ctx, &body).await?),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
