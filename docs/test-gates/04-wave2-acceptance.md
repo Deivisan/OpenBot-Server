@@ -206,4 +206,34 @@ dono apenas aponta ("olha o arquivo") quando quer o ciclo.
   com tela bloqueada, áudio real). O que já está provado acima pode ser
   reamostrado em 1 item rápido, não precisa repetir a suíte.
 
-### Execução 1 — _aguardando Comandante Droid_
+### Execução 1 — Comandante Droid (2026-12-08, 19h15–19h22 America/Sao_Paulo)
+
+Host no tip `e65d5921e7` (`0.1-headless`), agente ACP OpenCode-Rodin, modelo
+`opencode/muse-ember-1.1-free`. Execução pós-reboot do fix das montagens
+(boot 17h51) e pós-deploy do host novo.
+
+| item | status | evidência |
+|---|---|---|
+| 0 Saúde do host | PASS | `status --json`: `running=1`, `phase=online`, `account=signed_in`, `host_impl=bun`, `agent_impl=rodin`, `version=0.1-headless`, uptime 787 s; `metrics --json` = 1 linha JSON válida (9 campos, sem quebra de linha) |
+| 1.1 `list_local_skills` | PASS | 10 skills locais, sem `Local skill tools are unavailable` (ex.: `analisar-kernels-evonix`, `rastreio-de-encomendas`) |
+| 1.2 `read_agent` em ≥2 agentes | PASS | Banco API: `skillsError` ausente; Dev: `skillsError=null`, 2 skills. Zero ocorrências de `skillsError` |
+| 1.3 criar skill de teste | PENDENTE (não executado) | Evitado para não sujar a biblioteca local; list/read já provam o caminho |
+| Gates do host (13–18) | PASS | `quality-gates`: 18/18, incl. SKILLS 14,8 s, PUSH 72,5 s, VAULT 3,9 s, EXTRAS 13,6 s, CONNECTORS 3,1 s, VOICE 1,7 s |
+
+Saída crua dos gates novos:
+
+```
+PASS 13 SKILLS hermetic skills check passes — 14.8 s
+PASS 14 PUSH hermetic push check passes — 72.5 s
+PASS 15 VAULT hermetic vault check passes — 3.9 s
+PASS 16 EXTRAS hermetic extras check passes — 13.6 s
+PASS 17 CONNECTORS hermetic connectors check passes — 3.1 s
+PASS 18 VOICE hermetic voice check passes — 1.7 s
+ALL GATES PASS
+```
+
+Veredito: 6 PASS, 0 FAIL, 1 pendente por escolha (criar skill real).
+O `skillsError` que motivou a issue #12 não aparece mais em nenhum agente testado.
+Nota: às 17h57, antes deste deploy, o mesmo host ainda respondia
+`Local skill tools are unavailable` em 8/8 agentes; a correção chegou com o tip
+`e65d5921e7`. Testes 2–8 não exercitados nesta execução.
