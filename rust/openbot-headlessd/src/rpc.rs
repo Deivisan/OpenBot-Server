@@ -91,6 +91,12 @@ mod agent_folders;
 mod agent_settings;
 #[path = "settings.rs"]
 mod settings;
+// `opencode.json` read/write — the source of truth for provider API keys,
+// custom providers and MCP servers (providers-design.md phase A). Atomic
+// 0600 writes, unknown keys preserved, never logs key values. See the
+// module header.
+#[path = "opencode_config.rs"]
+mod opencode_config;
 #[path = "tasks.rs"]
 mod tasks;
 #[path = "thread_archive.rs"]
