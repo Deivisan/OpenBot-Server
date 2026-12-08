@@ -15,6 +15,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+#[derive(Clone)]
 pub struct Ctx {
     pub acp: Arc<crate::acp::Acp>,
     pub workdir: PathBuf,
@@ -2341,10 +2342,10 @@ pub struct AttachmentRow {
 
 pub struct SentChat {
     /// User message id (the turn uuid; Bun receipts carry the user message).
-    message_id: String,
-    delivery_id: String,
-    agent_id: String,
-    event_frames: Vec<(String, String)>,
+    pub message_id: String,
+    pub delivery_id: String,
+    pub agent_id: String,
+    pub event_frames: Vec<(String, String)>,
 }
 
 pub struct AgentRow {
