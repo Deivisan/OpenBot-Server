@@ -52,7 +52,7 @@ scripts/verify-headless.sh --with-agent       # opt-in: provider real
 
 # host Rust direto
 cd rust/openbot-headlessd && cargo build --release
-sh tests/smoke.sh && sh tests/acp.sh
+sh crates/openbot-headlessd/tests/smoke.sh && sh crates/openbot-headlessd/tests/acp.sh
 
 # controller
 bash bun/openbot-headless status --json

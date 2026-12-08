@@ -1,0 +1,23 @@
+[package]
+name = "openbot-features-c"
+version = "0.0.5"
+edition = "2021"
+description = "Headless host feature routes, chunk C (admin, chat, providers, MCP, CRM, voice, host surface)."
+license = "MIT"
+
+
+[dependencies]
+openbot-core = { path = "../openbot-core" }
+openbot-signal = { path = "../openbot-signal" }
+openbot-queue = { path = "../openbot-queue" }
+openbot-features-a = { path = "../openbot-features-a" }
+openbot-features-b = { path = "../openbot-features-b" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+openbot-rpc = { path = "../openbot-rpc" }

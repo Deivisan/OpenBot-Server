@@ -1,0 +1,23 @@
+[package]
+name = "openbot-features-a"
+version = "0.0.5"
+edition = "2021"
+description = "Headless host feature routes, chunk A (channels, providers, skills, routines, folders, tasks)."
+license = "MIT"
+
+
+[dependencies]
+openbot-core = { path = "../openbot-core" }
+openbot-signal = { path = "../openbot-signal" }
+openbot-queue = { path = "../openbot-queue" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono-tz = "0.10"
+base64 = "0.22"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+openbot-rpc = { path = "../openbot-rpc" }
