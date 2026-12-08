@@ -2645,6 +2645,15 @@ async fn harness_crud_extras(
             extra: None,
         },
         RouteCheck {
+            name: "extras-model-visibility-kept",
+            method: "POST",
+            path: "/v1/model-visibility/kept".into(),
+            body: json!({}),
+            status: 200,
+            key: "models",
+            extra: None,
+        },
+        RouteCheck {
             name: "extras-file-search",
             method: "POST",
             path: "/v1/conversation-files/search".into(),

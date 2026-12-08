@@ -859,6 +859,7 @@ async fn dispatch_http(
                         "message-pins-v1",
                         "agent-model-inputs-v1",
                         "model-visibility-v1",
+                        "model-visibility-kept-v1",
                         "agent-archived-threads-v1",
                         "agent-thread-branches-v1",
                         "agent-tasks-v1",
@@ -1775,6 +1776,13 @@ async fn dispatch_http(
             let catalog = models::route_catalog(ctx).await;
             Ok((
                 http_result(200, models::visibility_listing_from(ctx, &catalog)),
+                Vec::new(),
+            ))
+        }
+        ("POST", ["v1", "model-visibility", "kept"]) => {
+            let catalog = models::route_catalog(ctx).await;
+            Ok((
+                http_result(200, models::visibility_kept_from(ctx, &catalog)),
                 Vec::new(),
             ))
         }
