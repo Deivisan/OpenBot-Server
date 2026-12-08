@@ -33,7 +33,10 @@ contêm código de servidor.
 
 ## Pin e verificação
 
-O fork é **pinado por commit**, não por "última versão": `7ca17a9b41` (2026-12-07). Para
+O fork é **pinado por commit**, não por "última versão": `cc0641efd4` (2026-12-08,
+merge do upstream v0.87 + bridge P0s, promovido e deployado no aparelho — gates Bun
+verdes, tsc JS 0 erros, `check-host-sync` ok c/ overlay 22 e exceções limitadas acima).
+Rollback no aparelho = voltar a árvore para `acfd6bb64c` + `bun install` + restart. Para
 subir o pin:
 
 ```sh
@@ -60,7 +63,7 @@ condição de saída — nenhum é cheque em branco:
 O `package.json` raiz **não** é exceção: o fork chama o typecheck direto
 (`bun run --cwd packages/server-headless typecheck` no `headless.yml`).
 
-O logo do resultado: `ahead=12, behind=0, overlay=18 arquivos, foreign=0`.
+O logo do resultado (pós-promoção): `ahead=30, behind=0, overlay=22 arquivos, foreign=0`.
 
 ## Se você procurar "openbot" no GitHub
 
