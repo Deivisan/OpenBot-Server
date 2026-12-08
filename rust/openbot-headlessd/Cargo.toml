@@ -37,11 +37,14 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.release]
 # Kept lean on purpose: the release build OOM-killed GitHub's 7 GB runners
-# (exit 143) with fat LTO + 8 codegen units (run 48022721665) and again with
-# thin LTO + 2 units at opt-level 3 (run 48027749992, died at ~30 min while
-# compiling the main crate). opt-level 2 + no LTO is the profile that fits.
-opt-level = 2
+# (exit 143) three times — fat LTO + 8 units (run 48022721665, died ~14 min),
+# thin LTO + 2 units at opt-level 3 (run 48027749992, ~30 min), and no LTO +
+# 2 units at opt-level 2 (run 48033745731, ~31 min), all while compiling the
+# main crate. Fewer codegen units was the only change that bought time
+# (8 -> 2 gave +16 min); opt-level and LTO barely moved it. So: 1 unit and
+# opt-level 1. Revisit once the binary ships and the crate is split.
+opt-level = 1
 lto = false
-codegen-units = 2
+codegen-units = 1
 panic = "abort"
 strip = true
