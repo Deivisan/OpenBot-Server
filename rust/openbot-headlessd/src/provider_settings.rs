@@ -548,11 +548,13 @@ pub(super) async fn update_provider_environment(
             names.push(name.clone());
             let value = match (&input.value, input.sensitive) {
                 (Some(value), _) => Some(value.clone()),
-                (None, true) => previous
-                    .iter()
-                    .find(|prev| prev.name == name && prev.sensitive)
-                    .and_then(|prev| prev.value.clone())
-                    .ok_or_else(|| invalid_request("missing variable value"))?,
+                (None, true) => Some(
+                    previous
+                        .iter()
+                        .find(|prev| prev.name == name && prev.sensitive)
+                        .and_then(|prev| prev.value.clone())
+                        .ok_or_else(|| invalid_request("missing variable value"))?,
+                ),
                 (None, false) => return Err(invalid_request("missing variable value")),
             };
             next.push(StoredVariable {
