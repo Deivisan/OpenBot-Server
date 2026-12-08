@@ -2992,6 +2992,15 @@ async fn harness_crud_extras(
             key: "responseStyle",
             extra: Some(personality_classic_ok),
         },
+        RouteCheck {
+            name: "extras-host-identity",
+            method: "POST",
+            path: "/v1/admin/host/identity".into(),
+            body: json!({"serverName": "DeiviCel"}),
+            status: 200,
+            key: "",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 

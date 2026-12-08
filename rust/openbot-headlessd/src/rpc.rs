@@ -949,6 +949,7 @@ async fn dispatch_http(
                         "pending-prompts-v1",
                         "host-appearance-v1",
                         "host-personality-v1",
+                        "host-admin-v1",
                     ],
                     "absent": [],
                 }),
@@ -2659,6 +2660,13 @@ async fn dispatch_http(
         // section. See src/host_admin.rs.
         ("POST", ["v1", "admin", "host", "personality", "update"]) => Ok((
             http_result(200, host_admin::personality_update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Host admin identity (`host-admin-v1`): the app sets the server
+        // name and logo; the values are merged into a settings section.
+        // See src/host_admin.rs.
+        ("POST", ["v1", "admin", "host", "identity"]) => Ok((
+            http_result(200, host_admin::identity(ctx, &body).await?),
             Vec::new(),
         )),
         // Connector status (`POST /v1/admin/connectors/<name>/status`, 1

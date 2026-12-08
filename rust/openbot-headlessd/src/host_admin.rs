@@ -11,6 +11,11 @@
 //!   snapshot. The settings route (`POST /v1/host/personality`, in
 //!   `host_surface.rs`) reads the same section, so a stored style is what
 //!   the app sees there too.
+//! - `POST /v1/admin/host/identity` (`host-admin-v1`): the app sets the
+//!   server name and logo — `{serverName?: ≤32, logo?: {mimeType, data} |
+//!   null}` — merged into the `host-admin` section. The response is `{}`.
+//!   The name and logo are stored; nothing in this host reads them yet
+//!   (no server-name consumer exists), so the route is a durable store.
 //!
 //! All three capabilities are announced: every route of each codec is
 //! served. Shapes confirmed against `packages/contracts` (fork-recon §2):
@@ -25,6 +30,7 @@ use super::*;
 
 const APPEARANCE_SECTION: &str = "host-appearance";
 const PERSONALITY_SECTION: &str = "host-personality";
+const IDENTITY_SECTION: &str = "host-admin";
 
 /// The ten server appearance shapes (`SERVER_APPEARANCE_SHAPES`).
 const APPEARANCE_SHAPES: [&str; 10] = [
@@ -126,6 +132,62 @@ pub(super) async fn personality_update(ctx: &Ctx, body: &Value) -> Result<Value,
     })
     .await?;
     Ok(json!({"responseStyle": style}))
+}
+
+/// `serverName` is at most 32 UTF-16 units (`string(32)` in the codec);
+/// the logo data at most 699052 (`LOGO_BASE64_LIMIT`).
+const SERVER_NAME_LIMIT: usize = 32;
+const LOGO_DATA_LIMIT: usize = 699_052;
+
+const LOGO_MIME_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
+
+/// `POST /v1/admin/host/identity`: merge the provided name/logo into
+/// the `host-admin` section and answer `{}`.
+pub(super) async fn identity(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let updates = parse_identity(body)?;
+    settings::mutate(ctx, IDENTITY_SECTION, |doc| {
+        let root = doc.as_object_mut().expect("settings doc is an object");
+        for (key, value) in updates {
+            root.insert(key, value);
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(json!({}))
+}
+
+/// Optional `serverName` (≤32 UTF-16 units) and `logo` (null or
+/// `{mimeType, data}`); unknown keys are dropped, like the codec.
+fn parse_identity(body: &Value) -> Result<Vec<(String, Value)>, RpcError> {
+    let body = body
+        .as_object()
+        .ok_or_else(|| invalid_request("host identity body must be an object"))?;
+    let mut updates = Vec::new();
+    if let Some(name) = body.get("serverName") {
+        let name = name
+            .as_str()
+            .filter(|name| utf16_len_ok(name, SERVER_NAME_LIMIT))
+            .ok_or_else(|| invalid_request("host identity serverName is invalid"))?;
+        updates.push(("serverName".to_string(), json!(name)));
+    }
+    if let Some(logo) = body.get("logo") {
+        if logo.is_null() {
+            updates.push(("logo".to_string(), json!(null)));
+        } else {
+            let mime = logo
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .filter(|mime| LOGO_MIME_TYPES.contains(mime))
+                .ok_or_else(|| invalid_request("host identity logo mimeType is invalid"))?;
+            let data = logo
+                .get("data")
+                .and_then(Value::as_str)
+                .filter(|data| utf16_len_ok(data, LOGO_DATA_LIMIT))
+                .ok_or_else(|| invalid_request("host identity logo data is invalid"))?;
+            updates.push(("logo".to_string(), json!({"mimeType": mime, "data": data})));
+        }
+    }
+    Ok(updates)
 }
 
 // ---------------------------------------------------------------------------
@@ -301,6 +363,85 @@ mod tests {
             frame["result"]["body"],
             json!({"responseStyle": "natural"}),
             "a rejected update must not touch the stored style"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn identity_stores_name_and_logo_and_rejects_bad_values() {
+        let dir = scratch("host-admin-identity");
+        let ctx = ctx_for(&dir);
+
+        // Name and logo together; the stored section mirrors them.
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/host/identity",
+            json!({
+                "serverName": "DeiviCel",
+                "logo": {"mimeType": "image/png", "data": "iVBORw0KGgo="},
+            }),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
+        assert_eq!(frame["result"]["body"], json!({}));
+        assert_eq!(
+            settings::load(&ctx, IDENTITY_SECTION),
+            json!({
+                "serverName": "DeiviCel",
+                "logo": {"mimeType": "image/png", "data": "iVBORw0KGgo="},
+            })
+        );
+
+        // Clearing the logo leaves the name untouched (merge, not replace).
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/host/identity",
+            json!({"logo": null}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
+        assert_eq!(
+            settings::load(&ctx, IDENTITY_SECTION),
+            json!({"serverName": "DeiviCel", "logo": null})
+        );
+
+        // An empty update changes nothing.
+        let frame = rpc(&ctx, "POST", "/v1/admin/host/identity", json!({})).await;
+        assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
+        assert_eq!(
+            settings::load(&ctx, IDENTITY_SECTION),
+            json!({"serverName": "DeiviCel", "logo": null})
+        );
+
+        // Malformed bodies are 400 and leave the stored identity untouched.
+        let long_name = "x".repeat(33);
+        let long_data = "A".repeat(699_053);
+        let emoji_name = "😀".repeat(17);
+        for body in [
+            json!(null),
+            json!([]),
+            json!("x"),
+            json!(7),
+            json!({"serverName": 7}),
+            json!({"serverName": long_name}),
+            json!({"serverName": emoji_name}),
+            json!({"logo": 7}),
+            json!({"logo": {"mimeType": "image/gif", "data": "AAAA"}}),
+            json!({"logo": {"mimeType": "image/png"}}),
+            json!({"logo": {"data": "AAAA"}}),
+            json!({"logo": {"mimeType": "image/png", "data": long_data}}),
+        ] {
+            let frame = rpc(&ctx, "POST", "/v1/admin/host/identity", body.clone()).await;
+            assert_eq!(frame["error"]["code"], "invalid_request", "{body}: {frame}");
+            assert_eq!(frame["error"]["status"], 400, "{body}: {frame}");
+        }
+        assert_eq!(
+            settings::load(&ctx, IDENTITY_SECTION),
+            json!({"serverName": "DeiviCel", "logo": null}),
+            "a rejected write must not touch the stored identity"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
