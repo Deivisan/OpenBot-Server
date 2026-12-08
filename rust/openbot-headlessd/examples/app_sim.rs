@@ -2015,6 +2015,164 @@ async fn harness_crud_extras(
         ),
     );
 
+    // --- routine batch: plan card, recovery, actions, run places, once, flows --
+    let plan_card = xreq(
+        rpc,
+        rx,
+        "sim-x-plan-card",
+        "POST",
+        "/v1/admin/agents/plan-card",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let plan_body = xbody(&plan_card);
+    let ok = xstatus(&plan_card) == Some(200)
+        && plan_body
+            .get("quickAcknowledgement")
+            .and_then(Value::as_bool)
+            .is_some();
+    xverdict(
+        &mut failures,
+        "extras-plan-card",
+        &plan_card,
+        ok,
+        format!("status={:?} body={}", xstatus(&plan_card), short_json(&plan_body)),
+    );
+
+    let owner = json!({"kind": "agent", "id": agent_id});
+    let recovery = xreq(
+        rpc,
+        rx,
+        "sim-x-routine-recovery",
+        "POST",
+        "/v1/admin/routine-recovery/routines/list",
+        json!({"owner": owner.clone()}),
+    )
+    .await;
+    let ok = xstatus(&recovery) == Some(200) && xbody(&recovery).is_array();
+    xverdict(
+        &mut failures,
+        "extras-routine-recovery",
+        &recovery,
+        ok,
+        format!("status={:?} body={}", xstatus(&recovery), short_json(&xbody(&recovery))),
+    );
+
+    // run-command on a routine that does not exist: the host answers 404
+    // after building the command from the automation settings.
+    let action = xreq(
+        rpc,
+        rx,
+        "sim-x-routine-actions",
+        "POST",
+        "/v1/admin/routines/run-command",
+        json!({"agentId": agent_id, "routineId": "routine-e2e-unknown"}),
+    )
+    .await;
+    let ok = xstatus(&action) == Some(404);
+    xverdict(
+        &mut failures,
+        "extras-routine-actions",
+        &action,
+        ok,
+        format!("status={:?} (unknown routine → 404)", xstatus(&action)),
+    );
+
+    let place_set = xreq(
+        rpc,
+        rx,
+        "sim-x-routine-place-set",
+        "POST",
+        "/v1/routine-run-places/set",
+        json!({"agentId": agent_id, "routineId": "routine-e2e", "runIn": "thread"}),
+    )
+    .await;
+    let places = xreq(
+        rpc,
+        rx,
+        "sim-x-routine-places",
+        "POST",
+        "/v1/routine-run-places",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let has_place = xbody(&places)
+        .get("routines")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row.get("routineId").and_then(Value::as_str) == Some("routine-e2e"))
+        });
+    let ok = xstatus(&place_set) == Some(200) && xstatus(&places) == Some(200) && has_place;
+    xverdict(
+        &mut failures,
+        "extras-routine-run-places",
+        &places,
+        ok,
+        format!(
+            "set={:?} list={:?} present={has_place}",
+            xstatus(&place_set),
+            xstatus(&places)
+        ),
+    );
+
+    let once = xreq(
+        rpc,
+        rx,
+        "sim-x-routines-once",
+        "POST",
+        "/v1/routines-once/list",
+        json!({"owner": owner}),
+    )
+    .await;
+    let ok = xstatus(&once) == Some(200)
+        && xbody(&once).get("routines").and_then(Value::as_array).is_some();
+    xverdict(
+        &mut failures,
+        "extras-routines-once",
+        &once,
+        ok,
+        format!("status={:?} body={}", xstatus(&once), short_json(&xbody(&once))),
+    );
+
+    let flows = xreq(
+        rpc,
+        rx,
+        "sim-x-routine-flows",
+        "POST",
+        "/v1/routine-flows/canvas",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    let ok = xstatus(&flows) == Some(200) && xbody(&flows).is_object();
+    xverdict(
+        &mut failures,
+        "extras-routine-flows",
+        &flows,
+        ok,
+        format!("status={:?} body={}", xstatus(&flows), short_json(&xbody(&flows))),
+    );
+
+    // Active queues: shape only (the harness has no delivery in flight).
+    let active = xreq(
+        rpc,
+        rx,
+        "sim-x-active-queues",
+        "POST",
+        "/v1/agent-active-queues/list",
+        json!({}),
+    )
+    .await;
+    let ok = xstatus(&active) == Some(200)
+        && xbody(&active).get("queues").and_then(Value::as_array).is_some();
+    xverdict(
+        &mut failures,
+        "extras-agent-active-queues",
+        &active,
+        ok,
+        format!("status={:?} body={}", xstatus(&active), short_json(&xbody(&active))),
+    );
+
     if failures > 0 {
         bail!("extras failed: {failures} step(s)");
     }

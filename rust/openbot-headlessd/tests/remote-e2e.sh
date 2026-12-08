@@ -280,6 +280,13 @@ check_step extras-thread-files
 check_step extras-thread-replies
 check_step extras-thread-requests
 check_step extras-waits
+check_step extras-plan-card
+check_step extras-routine-recovery
+check_step extras-routine-actions
+check_step extras-routine-run-places
+check_step extras-routines-once
+check_step extras-routine-flows
+check_step extras-agent-active-queues
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true
