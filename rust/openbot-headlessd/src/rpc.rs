@@ -134,6 +134,24 @@ mod pending_prompts;
 // store. See src/push_notifications.rs.
 #[path = "push_notifications.rs"]
 mod push_notifications;
+// Live voice and transcription (`live-voice-v1`, `live-voice-account-v1`,
+// `voice-transcription-v1`): honest 400s (no voice engine, no audio path)
+// plus the always-null live-voice account; none announced.
+// See src/live_voice.rs.
+#[path = "live_voice.rs"]
+mod live_voice;
+// Channel folders (`channel-folders-v1`): read/add/remove/browse over the
+// `channel-folders` settings section plus a directory browser; announced.
+// See src/channel_folders.rs.
+#[path = "channel_folders.rs"]
+mod channel_folders;
+// Channel extras: the attention queue (`attention-queue-v1`, announced),
+// notification rules (`notification-rules-v1`, served but not announced —
+// no push sender), agent voices (`agent-voices-v1`, announced) and
+// channel compact availability (served, always false, not announced).
+// See src/channel_extras.rs.
+#[path = "channel_extras.rs"]
+mod channel_extras;
 // Workflows (`POST /v1/workflows/list`): honest empty shape, deliberately
 // not announced — this host has no workflow store. See src/workflows.rs.
 #[path = "workflows.rs"]
@@ -1056,6 +1074,9 @@ async fn dispatch_http(
                         "mcp-access-v1",
                         "local-servers-v1",
                         "workspace-directory-v1",
+                        "attention-queue-v1",
+                        "channel-folders-v1",
+                        "agent-voices-v1",
                     ],
                     // V10 `absent`: baseline capabilities this host never
                     // serves (host-admin design §5; Bun
@@ -2819,15 +2840,145 @@ async fn dispatch_http(
         }
         // Push notifications (`push-notifications/*`): the app probes these
         // every sync burst (android-registration 124x in the 2026-12-08
-        // measurement). Both answer the codec's empty shape because this
-        // host has no push sender or registration store; neither is an
+        // measurement). All answer the codec's empty shape because this
+        // host has no push sender or registration store; none is an
         // announced capability. See src/push_notifications.rs.
         ("POST", ["v1", "push-notifications", "android-registration"]) => Ok((
             http_result(200, push_notifications::register(ctx, &body).await?),
             Vec::new(),
         )),
+        ("POST", ["v1", "push-notifications", "android-registration", "remove"]) => Ok((
+            http_result(200, push_notifications::remove(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "push-notifications", "registration"]) => Ok((
+            http_result(200, push_notifications::register(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "push-notifications", "registration", "remove"]) => Ok((
+            http_result(200, push_notifications::remove(ctx, &body).await?),
+            Vec::new(),
+        )),
         ("POST", ["v1", "push-notifications", "threads"]) => Ok((
             http_result(200, push_notifications::threads(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "push-notifications", "voice-call"]) => Ok((
+            http_result(200, push_notifications::voice_call(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Live-activity registrations (`live-activity-push-v1`,
+        // `live-activity-push-android-v1`): same honest empty shape as
+        // push registrations — no sender, no store. Not announced.
+        // See src/push_notifications.rs.
+        ("POST", ["v1", "live-activity", "android-registration"]) => Ok((
+            http_result(200, push_notifications::register(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "live-activity", "android-registration", "remove"]) => Ok((
+            http_result(200, push_notifications::remove(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "live-activity", "registration"]) => Ok((
+            http_result(200, push_notifications::register(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "live-activity", "registration", "remove"]) => Ok((
+            http_result(200, push_notifications::remove(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Live voice (`live-voice-v1`, `live-voice-account-v1`) and voice
+        // transcription (`voice-transcription-v1`): no voice engine and no
+        // audio path, so start/stop/transcribe are honest 400s; the live
+        // voice account is always null (no provider accounts). None is an
+        // announced capability. See src/live_voice.rs.
+        ("POST", ["v1", "live-voice", "start"]) => Ok((
+            http_result(200, live_voice::start(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "live-voice", "stop"]) => Ok((
+            http_result(200, live_voice::stop(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "accounts", "live-voice"]) => Ok((
+            http_result(200, live_voice::account_settings(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "accounts", "live-voice", "update"]) => Ok((
+            http_result(200, live_voice::account_update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "voice", "transcribe"]) => Ok((
+            http_result(200, live_voice::transcribe(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Channel folders (`channel-folders-v1`): read/add/remove/browse;
+        // announced. See src/channel_folders.rs.
+        ("POST", ["v1", "admin", "channels", "folders"]) => Ok((
+            http_result(200, channel_folders::read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "channels", "folders", "add"]) => Ok((
+            http_result(200, channel_folders::add(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "channels", "folders", "remove"]) => Ok((
+            http_result(200, channel_folders::remove(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "channels", "folders", "browse"]) => Ok((
+            http_result(200, channel_folders::browse(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Channel extras: the attention queue (`attention-queue-v1`,
+        // announced — real items from the held permission registry),
+        // notification rules (`notification-rules-v1`, served but not
+        // announced — no push sender), agent voices
+        // (`agent-voices-v1`, announced) and channel compact
+        // availability (served, always false, not announced).
+        // See src/channel_extras.rs.
+        ("POST", ["v1", "attention-queue", "list"]) => Ok((
+            http_result(200, channel_extras::attention_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "notification-rules"]) => Ok((
+            http_result(
+                200,
+                channel_extras::notification_rules_read(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "notification-rules", "defaults"]) => Ok((
+            http_result(
+                200,
+                channel_extras::notification_rules_defaults(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "notification-rules", "exception"]) => Ok((
+            http_result(
+                200,
+                channel_extras::notification_rules_exception(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "notification-rules", "exception", "remove"]) => Ok((
+            http_result(
+                200,
+                channel_extras::notification_rules_remove_exception(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-voices"]) => Ok((
+            http_result(200, channel_extras::agent_voices_read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-voices", "set"]) => Ok((
+            http_result(200, channel_extras::agent_voices_set(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "context", "compact-availability"]) => Ok((
+            http_result(200, channel_extras::compact_availability(ctx, &body).await?),
             Vec::new(),
         )),
         // Workflows (`POST /v1/workflows/list`, 66 probes): answers the
