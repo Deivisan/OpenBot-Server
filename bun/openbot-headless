@@ -283,6 +283,9 @@ cmd_start() {
   [ -n "${OPENBOT_HEADLESS_PUBLISH:-}" ] && host_env+=("OPENBOT_HEADLESS_PUBLISH=$OPENBOT_HEADLESS_PUBLISH")
   [ -n "${OPENBOT_HEADLESS_SIGNAL:-}" ] && host_env+=("OPENBOT_HEADLESS_SIGNAL=$OPENBOT_HEADLESS_SIGNAL")
   [ -n "${OPENBOT_HEADLESS_DEBUG_FRAMES:-}" ] && host_env+=("OPENBOT_HEADLESS_DEBUG_FRAMES=$OPENBOT_HEADLESS_DEBUG_FRAMES")
+  # The Rust host skips the boot warm-up when this is 0 (tree stays ~1 MB until
+  # the first turn); forward it so the conf value reaches the host.
+  [ -n "${OPENBOT_HEADLESS_WARMUP:-}" ] && host_env+=("OPENBOT_HEADLESS_WARMUP=$OPENBOT_HEADLESS_WARMUP")
   if [ -n "$HOST_BIN" ]; then
     launch="cd '$WORKDIR' && '$HOST_BIN'; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
   else
