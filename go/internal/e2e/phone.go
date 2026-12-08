@@ -15,22 +15,22 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
 
-	"openbot/internal/webrtc"
+	obwebrtc "github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
 
 // Channel labels are part of the Team v2 wire protocol (webrtc package
 // doc.go). The bridge exposes them only as unexported labels, so the
 // simulator re-declares them here (byte-identical).
-var phoneChannelLabels = map[webrtc.ChannelKind]string{
-	webrtc.ChannelRPC:     "openbot-team-v2-rpc",
-	webrtc.ChannelEvents:  "openbot-team-v2-events",
-	webrtc.ChannelFiles:   "openbot-team-v2-files",
-	webrtc.ChannelDesktop: "openbot.remote-desktop.signal.v1",
+var phoneChannelLabels = map[obwebrtc.ChannelKind]string{
+	obwebrtc.ChannelRPC:     "openbot-team-v2-rpc",
+	obwebrtc.ChannelEvents:  "openbot-team-v2-events",
+	obwebrtc.ChannelFiles:   "openbot-team-v2-files",
+	obwebrtc.ChannelDesktop: "openbot.remote-desktop.signal.v1",
 }
 
 // phonePayload is one reassembled message from a data channel.
 type phonePayload struct {
-	kind webrtc.ChannelKind
+	kind obwebrtc.ChannelKind
 	data any // string or []byte
 }
 
@@ -72,8 +72,8 @@ type Phone struct {
 	clientNonce string
 
 	pc        *webrtc.PeerConnection
-	channels  map[webrtc.ChannelKind]*webrtc.DataChannel
-	decoders  map[webrtc.ChannelKind]*webrtc.PayloadDecoder
+	channels  map[obwebrtc.ChannelKind]*webrtc.DataChannel
+	decoders  map[obwebrtc.ChannelKind]*obwebrtc.PayloadDecoder
 	connected bool
 
 	sigConn    *websocket.Conn
@@ -84,7 +84,7 @@ type Phone struct {
 
 	received chan phonePayload
 	pending  []phonePayload
-	opened   chan webrtc.ChannelKind
+	opened   chan obwebrtc.ChannelKind
 
 	localSDP  string
 	answerSDP string
@@ -119,20 +119,20 @@ func NewPhone(t *testing.T, cfg PhoneConfig) *Phone {
 		signalURL:  cfg.SignalURL,
 		privKey:    ed25519.NewKeyFromSeed(cfg.Seed),
 		pc:         pc,
-		channels:   make(map[webrtc.ChannelKind]*webrtc.DataChannel),
-		decoders:   make(map[webrtc.ChannelKind]*webrtc.PayloadDecoder),
+		channels:   make(map[obwebrtc.ChannelKind]*webrtc.DataChannel),
+		decoders:   make(map[obwebrtc.ChannelKind]*obwebrtc.PayloadDecoder),
 		readyCh:    make(chan struct{}),
 		answerCh:   make(chan string, 1),
 		sigErr:     make(chan error, 1),
 		received:   make(chan phonePayload, 64),
-		opened:     make(chan webrtc.ChannelKind, len(webrtc.ChannelKinds)),
+		opened:     make(chan obwebrtc.ChannelKind, len(obwebrtc.ChannelKinds)),
 	}
 	p.pubPEM = spkiPEM(p.privKey.Public().(ed25519.PublicKey))
 	nonce := randBytes(16)
 	p.clientNonce = base64.RawURLEncoding.EncodeToString(nonce)
 
-	for _, kind := range webrtc.ChannelKinds {
-		dec := webrtc.NewPayloadDecoder()
+	for _, kind := range obwebrtc.ChannelKinds {
+		dec := obwebrtc.NewPayloadDecoder()
 		p.decoders[kind] = dec
 		dc, err := pc.CreateDataChannel(phoneChannelLabels[kind], nil)
 		if err != nil {
@@ -307,9 +307,9 @@ func (p *Phone) Offer() error {
 
 // WaitChannelsOpen waits for all four data channels to open (30s deadline).
 func (p *Phone) WaitChannelsOpen() error {
-	seen := map[webrtc.ChannelKind]bool{}
+	seen := map[obwebrtc.ChannelKind]bool{}
 	deadline := time.After(30 * time.Second)
-	for len(seen) < len(webrtc.ChannelKinds) {
+	for len(seen) < len(obwebrtc.ChannelKinds) {
 		select {
 		case kind := <-p.opened:
 			seen[kind] = true
@@ -360,7 +360,7 @@ func (p *Phone) waitRPCFrame(pred func(map[string]any) bool, timeout time.Durati
 		if !ok {
 			return nil, fmt.Errorf("e2e: phone: rpc frame timeout")
 		}
-		if pay.kind != webrtc.ChannelRPC {
+		if pay.kind != obwebrtc.ChannelRPC {
 			stash = append(stash, pay)
 			continue
 		}
@@ -383,12 +383,12 @@ func (p *Phone) waitRPCFrame(pred func(map[string]any) bool, timeout time.Durati
 
 // sendOn sends one JSON text frame on a data channel (framed via
 // EncodePayload, like the bridge does).
-func (p *Phone) sendOn(kind webrtc.ChannelKind, v any) error {
+func (p *Phone) sendOn(kind obwebrtc.ChannelKind, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("e2e: phone marshal: %w", err)
 	}
-	frames, err := webrtc.EncodePayload(string(raw), 64*1024)
+	frames, err := obwebrtc.EncodePayload(string(raw), 64*1024)
 	if err != nil {
 		return fmt.Errorf("e2e: phone encode payload: %w", err)
 	}
@@ -420,7 +420,7 @@ func (p *Phone) Auth() error {
 	}
 	transcript := authTranscript(p.hostID, p.sessionID, p.ticket, p.pubPEM, p.clientNonce, "", p.clientFP, p.hostFP)
 	sig := signTranscript(p.privKey, transcript)
-	if err := p.sendOn(webrtc.ChannelRPC, map[string]any{
+	if err := p.sendOn(obwebrtc.ChannelRPC, map[string]any{
 		"version":         2,
 		"type":            "auth-init",
 		"ticket":          p.ticket,
@@ -440,7 +440,7 @@ func (p *Phone) Auth() error {
 	if p.hostPubPEM == "" || !verifyTranscript(p.hostPubPEM, hostTranscript, hostSig) {
 		return fmt.Errorf("e2e: phone: host auth signature did not verify")
 	}
-	if err := p.sendOn(webrtc.ChannelRPC, map[string]any{
+	if err := p.sendOn(obwebrtc.ChannelRPC, map[string]any{
 		"version":     2,
 		"type":        "auth-complete",
 		"clientNonce": p.clientNonce,
@@ -462,7 +462,7 @@ func (p *Phone) RPC(requestID, method, path string, body any) (*RPCResponse, err
 	if err != nil {
 		return nil, err
 	}
-	if err := p.sendRawOn(webrtc.ChannelRPC, string(raw)); err != nil {
+	if err := p.sendRawOn(obwebrtc.ChannelRPC, string(raw)); err != nil {
 		return nil, err
 	}
 	frame, err := p.waitRPCFrame(func(f map[string]any) bool {
@@ -485,8 +485,8 @@ func (p *Phone) RPC(requestID, method, path string, body any) (*RPCResponse, err
 // sendBinaryOn sends one already-encoded binary payload on a data channel
 // (OBW2-framed via EncodePayload, like the bridge does — a raw dc.Send
 // would bypass the framing and the bridge's decoder would drop it).
-func (p *Phone) sendBinaryOn(kind webrtc.ChannelKind, data []byte) error {
-	frames, err := webrtc.EncodePayload(data, 64*1024)
+func (p *Phone) sendBinaryOn(kind obwebrtc.ChannelKind, data []byte) error {
+	frames, err := obwebrtc.EncodePayload(data, 64*1024)
 	if err != nil {
 		return fmt.Errorf("e2e: phone encode payload: %w", err)
 	}
@@ -506,8 +506,8 @@ func (p *Phone) sendBinaryOn(kind webrtc.ChannelKind, data []byte) error {
 }
 
 // sendRawOn sends one already-marshaled text frame on a data channel.
-func (p *Phone) sendRawOn(kind webrtc.ChannelKind, text string) error {
-	frames, err := webrtc.EncodePayload(text, 64*1024)
+func (p *Phone) sendRawOn(kind obwebrtc.ChannelKind, text string) error {
+	frames, err := obwebrtc.EncodePayload(text, 64*1024)
 	if err != nil {
 		return fmt.Errorf("e2e: phone encode payload: %w", err)
 	}
@@ -557,7 +557,7 @@ func (p *Phone) SendMessageAsync(agentID, text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := p.sendRawOn(webrtc.ChannelRPC, string(raw)); err != nil {
+	if err := p.sendRawOn(obwebrtc.ChannelRPC, string(raw)); err != nil {
 		return "", err
 	}
 	return requestID, nil
@@ -575,7 +575,7 @@ func (p *Phone) SendMessage(agentID, text, marker string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := p.sendRawOn(webrtc.ChannelRPC, string(raw)); err != nil {
+	if err := p.sendRawOn(obwebrtc.ChannelRPC, string(raw)); err != nil {
 		return "", err
 	}
 	deadline := time.Now().Add(240 * time.Second)
@@ -597,7 +597,7 @@ func (p *Phone) SendMessage(agentID, text, marker string) (string, error) {
 		if text, ok := pay.data.(string); ok && strings.Contains(text, marker) {
 			return "events", nil
 		}
-		if pay.kind == webrtc.ChannelRPC {
+		if pay.kind == obwebrtc.ChannelRPC {
 			var frame map[string]any
 			if err := json.Unmarshal([]byte(pay.data.(string)), &frame); err == nil {
 				if frame["type"] == "response" && frame["requestId"] == requestID {
@@ -662,7 +662,7 @@ func (p *Phone) WaitTurnCompleted(status string, timeout time.Duration) error {
 		if !ok {
 			return fmt.Errorf("e2e: phone: turn-completed %q not seen", status)
 		}
-		if pay.kind == webrtc.ChannelEvents {
+		if pay.kind == obwebrtc.ChannelEvents {
 			if text, ok := pay.data.(string); ok {
 				var frame map[string]any
 				if err := json.Unmarshal([]byte(text), &frame); err == nil {
@@ -682,7 +682,7 @@ func (p *Phone) WaitTurnCompleted(status string, timeout time.Duration) error {
 func (p *Phone) UploadAttachment(name, mimeType string, data []byte) (string, error) {
 	transferID := "sim-transfer-" + randHex(6)
 	h := sha256.Sum256(data)
-	if err := p.sendOn(webrtc.ChannelFiles, map[string]any{
+	if err := p.sendOn(obwebrtc.ChannelFiles, map[string]any{
 		"version":    2,
 		"type":       "file-open",
 		"transferId": transferID,
@@ -706,14 +706,14 @@ func (p *Phone) UploadAttachment(name, mimeType string, data []byte) (string, er
 			end = len(data)
 		}
 		chunk := encodeFileChunk(transferID, uint64(off), data[off:end])
-		if err := p.sendBinaryOn(webrtc.ChannelFiles, chunk); err != nil {
+		if err := p.sendBinaryOn(obwebrtc.ChannelFiles, chunk); err != nil {
 			return "", fmt.Errorf("e2e: phone file chunk: %w", err)
 		}
 	}
 	// The host dispatches channel frames on separate tasks; chunk and
 	// file-complete can race, so wait 700ms before completing (app_sim).
 	time.Sleep(700 * time.Millisecond)
-	if err := p.sendOn(webrtc.ChannelFiles, map[string]any{
+	if err := p.sendOn(obwebrtc.ChannelFiles, map[string]any{
 		"version":    2,
 		"type":       "file-complete",
 		"transferId": transferID,
@@ -769,7 +769,7 @@ func (p *Phone) waitFilesFrame(pred func(map[string]any) bool, timeout time.Dura
 		if !ok {
 			return fmt.Errorf("e2e: phone: files frame timeout")
 		}
-		if pay.kind != webrtc.ChannelFiles {
+		if pay.kind != obwebrtc.ChannelFiles {
 			stash = append(stash, pay)
 			continue
 		}
@@ -823,7 +823,7 @@ func (p *Phone) DownloadAttachment(id string) ([]byte, error) {
 		if !ok {
 			return nil, fmt.Errorf("e2e: phone download: timeout after %d/%d bytes", len(buf), want)
 		}
-		if pay.kind != webrtc.ChannelFiles {
+		if pay.kind != obwebrtc.ChannelFiles {
 			stash = append(stash, pay)
 			continue
 		}

@@ -16,10 +16,10 @@ import (
 	"sync"
 	"time"
 
-	"openbot/internal/acp"
-	"openbot/internal/store"
-	"openbot/internal/teamapi"
-	"openbot/internal/webrtc"
+	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
+	"github.com/Deivisan/OpenBot-Server/go/internal/store"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
 
 // HostConfig is the identity and wiring of one Host under test.

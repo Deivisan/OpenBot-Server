@@ -565,16 +565,16 @@ func applyFlatSidebarLayoutAction(current SidebarLayout, action SidebarLayoutAct
 		if !agentExists(action.AgentID) {
 			return SidebarLayout{}, false, errInvalid("unknown agent")
 		}
-		if action.SectionID != nil {
-			if _, err := requireCustomSection(current, *action.SectionID); err != nil {
+		if action.SectionID != "" {
+			if _, err := requireCustomSection(current, action.SectionID); err != nil {
 				return SidebarLayout{}, false, err
 			}
 		}
 		next := cloneLayout(current)
-		if action.SectionID == nil {
+		if action.SectionID == "" {
 			delete(next.AgentAssignments, action.AgentID)
 		} else {
-			next.AgentAssignments[action.AgentID] = *action.SectionID
+			next.AgentAssignments[action.AgentID] = action.SectionID
 		}
 		old, hadOld := current.AgentAssignments[action.AgentID]
 		newVal, hasNew := next.AgentAssignments[action.AgentID]
@@ -587,8 +587,8 @@ func applyFlatSidebarLayoutAction(current SidebarLayout, action SidebarLayoutAct
 		if !agentExists(action.AgentID) {
 			return SidebarLayout{}, false, errInvalid("unknown agent")
 		}
-		if action.SectionID != nil {
-			if _, err := requireCustomSection(current, *action.SectionID); err != nil {
+		if action.SectionID != "" {
+			if _, err := requireCustomSection(current, action.SectionID); err != nil {
 				return SidebarLayout{}, false, err
 			}
 		}
@@ -598,8 +598,8 @@ func applyFlatSidebarLayoutAction(current SidebarLayout, action SidebarLayoutAct
 			}
 			targetSection := current.AgentAssignments[*action.BeforeAgentID]
 			var wantSection string
-			if action.SectionID != nil {
-				wantSection = *action.SectionID
+			if action.SectionID != "" {
+				wantSection = action.SectionID
 			}
 			if targetSection != wantSection {
 				return SidebarLayout{}, false, errInvalid("agent order target belongs to another section")
@@ -626,7 +626,7 @@ func applyFlatSidebarLayoutAction(current SidebarLayout, action SidebarLayoutAct
 			}
 		} else {
 			for i, id := range rest {
-				if current.AgentAssignments[id] == stringOrEmpty(action.SectionID) {
+				if current.AgentAssignments[id] == action.SectionID {
 					insertAt = i + 1
 				}
 			}
@@ -636,10 +636,10 @@ func applyFlatSidebarLayoutAction(current SidebarLayout, action SidebarLayoutAct
 		for k, v := range current.AgentAssignments {
 			assignments[k] = v
 		}
-		if action.SectionID == nil {
+		if action.SectionID == "" {
 			delete(assignments, action.AgentID)
 		} else {
-			assignments[action.AgentID] = *action.SectionID
+			assignments[action.AgentID] = action.SectionID
 		}
 		oldVal, hadOld := current.AgentAssignments[action.AgentID]
 		newVal, hasNew := assignments[action.AgentID]
@@ -1197,7 +1197,7 @@ func ApplyLibraryFolderAction(current LibraryFoldersSnapshot, action LibraryFold
 			return LibraryFoldersSnapshot{}, libraryRefuse(LibraryRefusalFileLimit)
 		}
 		var placement map[string]string
-		if action.FolderID == nil {
+		if action.FolderID == "" {
 			placement = make(map[string]string, len(current.Placement))
 			for fileID, folderID := range current.Placement {
 				placement[fileID] = folderID
@@ -1206,7 +1206,7 @@ func ApplyLibraryFolderAction(current LibraryFoldersSnapshot, action LibraryFold
 				delete(placement, fileID)
 			}
 		} else {
-			folder, err := requireLibraryFolder(current, *action.FolderID)
+			folder, err := requireLibraryFolder(current, action.FolderID)
 			if err != nil {
 				return LibraryFoldersSnapshot{}, err
 			}

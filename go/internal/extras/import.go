@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -380,6 +379,9 @@ var hermesProfileKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // ValidHermesProfileKey reports whether a key is a valid Hermes profile key.
 func ValidHermesProfileKey(key string) bool {
+	if strings.Contains(key, "--") {
+		return false
+	}
 	return hermesProfileKeyPattern.MatchString(key)
 }
 

@@ -440,7 +440,7 @@ func TestSidebarLayoutActions(t *testing.T) {
 		t.Error("rename to same name bumped revision")
 	}
 	// Assign an agent.
-	next, err = ApplySidebarLayoutAction(next, SidebarLayoutAction{Type: "assign", AgentID: "agent-1", SectionID: &sectionID}, testAgentExists, nil)
+	next, err = ApplySidebarLayoutAction(next, SidebarLayoutAction{Type: "assign", AgentID: "agent-1", SectionID: sectionID}, testAgentExists, nil)
 	if err != nil {
 		t.Fatalf("assign: %v", err)
 	}
@@ -448,7 +448,7 @@ func TestSidebarLayoutActions(t *testing.T) {
 		t.Errorf("assign: %v", next.AgentAssignments)
 	}
 	// Assign an unknown agent is refused.
-	if _, err := ApplySidebarLayoutAction(next, SidebarLayoutAction{Type: "assign", AgentID: "ghost", SectionID: &sectionID}, testAgentExists, nil); err == nil {
+	if _, err := ApplySidebarLayoutAction(next, SidebarLayoutAction{Type: "assign", AgentID: "ghost", SectionID: sectionID}, testAgentExists, nil); err == nil {
 		t.Error("unknown agent assignment accepted")
 	}
 	// Move the section up (from last to middle).
@@ -542,7 +542,7 @@ func TestLibraryFoldersActions(t *testing.T) {
 	}
 	// Place a file of the same agent.
 	next, err = ApplyLibraryFolderAction(next, LibraryFolderAction{
-		Type: "place", FileIDs: []string{"file-1"}, FolderID: strptr("f1"),
+		Type: "place", FileIDs: []string{"file-1"}, FolderID: "f1",
 	}, ctx)
 	if err != nil {
 		t.Fatalf("place: %v", err)
@@ -552,7 +552,7 @@ func TestLibraryFoldersActions(t *testing.T) {
 	}
 	// Place a file of another agent is refused.
 	if _, err := ApplyLibraryFolderAction(next, LibraryFolderAction{
-		Type: "place", FileIDs: []string{"file-2"}, FolderID: strptr("f1"),
+		Type: "place", FileIDs: []string{"file-2"}, FolderID: "f1",
 	}, ctx); err == nil {
 		t.Error("other-agent place accepted")
 	} else if r, ok := err.(*LibraryFolderRefusal); !ok || r.Reason != LibraryRefusalOtherAgent {
@@ -560,7 +560,7 @@ func TestLibraryFoldersActions(t *testing.T) {
 	}
 	// Unknown file is refused.
 	if _, err := ApplyLibraryFolderAction(next, LibraryFolderAction{
-		Type: "place", FileIDs: []string{"ghost"}, FolderID: strptr("f1"),
+		Type: "place", FileIDs: []string{"ghost"}, FolderID: "f1",
 	}, ctx); err == nil {
 		t.Error("unknown file place accepted")
 	} else if r, ok := err.(*LibraryFolderRefusal); !ok || r.Reason != LibraryRefusalUnknownFile {

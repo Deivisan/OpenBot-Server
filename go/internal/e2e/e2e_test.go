@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"openbot/internal/store"
-	"openbot/internal/teamapi"
+	"github.com/Deivisan/OpenBot-Server/go/internal/store"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
 
 // TestMain gates the stub ACP server: when the test binary is re-executed
@@ -441,7 +441,7 @@ func TestRPCDispatch(t *testing.T) {
 		t.Fatalf("agents: agent-sim not in %s", raw)
 	}
 
-	body, _ := json.Marshal(map[string]any{"agentId": "agent-sim", "threadId": "openbot-thread-agent-sim"})
+	body, _ := json.Marshal(map[string]any{"agentId": "agent-sim", "taskId": "openbot-thread-agent-sim"})
 	res = router.Dispatch(ctx, "POST", "/v1/agent-tasks/read", body)
 	if res.Status != 200 {
 		t.Fatalf("read: status %d (%v)", res.Status, res.Body)
