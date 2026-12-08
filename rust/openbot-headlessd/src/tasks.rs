@@ -41,12 +41,7 @@ async fn has_pending_delivery(agent_id: &str) -> bool {
 /// Projects one registry row (+ its thread meta, when known) to the wire
 /// task shape of `agent-tasks-v1`. `pending` is the per-agent queue flag
 /// computed once by the caller.
-fn task_value(
-    agent_id: &str,
-    row: &Value,
-    active_turn_id: Option<String>,
-    pending: bool,
-) -> Value {
+fn task_value(agent_id: &str, row: &Value, active_turn_id: Option<String>, pending: bool) -> Value {
     let thread_id = row
         .get("thread_id")
         .and_then(Value::as_str)
@@ -197,7 +192,11 @@ async fn emit_tasks_changed(ctx: &Ctx, agent_id: &str) {
         ctx.events.as_ref(),
         list(ctx, &json!({"agentId": agent_id})).await,
     ) {
-        let _ = emit_event(events, json!({"type": "agent-tasks-changed", "snapshot": snapshot})).await;
+        let _ = emit_event(
+            events,
+            json!({"type": "agent-tasks-changed", "snapshot": snapshot}),
+        )
+        .await;
     }
 }
 
@@ -309,10 +308,12 @@ fn body_text_or_draft_title(ctx: &Ctx, body: &Value) -> Result<String, RpcError>
     }
     let ids = body.get("attachmentDraftIds").and_then(Value::as_array);
     for id in ids.into_iter().flatten().filter_map(Value::as_str) {
-        let name = ctx
-            .files
-            .summary(id)
-            .and_then(|summary| summary.get("name").and_then(Value::as_str).map(str::to_string));
+        let name = ctx.files.summary(id).and_then(|summary| {
+            summary
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
         if let Some(name) = name {
             let name = name.trim();
             if !name.is_empty() {
@@ -450,7 +451,10 @@ pub(super) async fn start(
     let frames = match dispatch_task_message(ctx, &agent_id, &message_body).await {
         Ok((_, frames)) => frames,
         Err(error) => {
-            eprintln!("rpc: task start turn failed code={} status={}", error.code, error.status);
+            eprintln!(
+                "rpc: task start turn failed code={} status={}",
+                error.code, error.status
+            );
             emit_tasks_changed(ctx, &agent_id).await;
             let task = load_task_value(ctx, &agent_id, &task_id, &thread_id).await;
             return Ok((task, Vec::new()));
@@ -490,9 +494,7 @@ pub(super) async fn from_queued_message(
     // created. Once `start` returns the task exists, so a cancel that
     // no longer finds the delivery is not an error.
     if !crate::queue::cancel(&agent_id, &delivery_id).await {
-        eprintln!(
-            "rpc: queued delivery cancel failed agent={agent_id} delivery={delivery_id}"
-        );
+        eprintln!("rpc: queued delivery cancel failed agent={agent_id} delivery={delivery_id}");
     }
     let (task, frames) = match start(ctx, &start_body).await {
         Ok(result) => result,
@@ -680,7 +682,13 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         // List brings only the live task, idle, with the contract keys.
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-tasks/list", json!({"agentId": "agent-1"})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/list",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         let body = &frame["result"]["body"];
         assert_eq!(body["agentId"], "agent-1", "{frame}");
@@ -713,7 +721,9 @@ mod tests {
         )
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
-        let messages = frame["result"]["body"]["messages"].as_array().expect("messages");
+        let messages = frame["result"]["body"]["messages"]
+            .as_array()
+            .expect("messages");
         assert_eq!(messages.len(), 1, "{frame}");
         assert_eq!(messages[0]["text"], "oi", "{frame}");
 
@@ -735,7 +745,13 @@ mod tests {
             ),
             "completed|1"
         );
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-tasks/list", json!({"agentId": "agent-1"})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/list",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(frame["result"]["body"]["tasks"], json!([]), "{frame}");
 
         // Reopen brings it back as idle with no outcome/closedAt.
@@ -755,8 +771,16 @@ mod tests {
             ),
             "1|1"
         );
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-tasks/list", json!({"agentId": "agent-1"})).await;
-        let tasks = frame["result"]["body"]["tasks"].as_array().expect("tasks array");
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/list",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
+        let tasks = frame["result"]["body"]["tasks"]
+            .as_array()
+            .expect("tasks array");
         assert_eq!(tasks.len(), 1, "{frame}");
         assert_eq!(tasks[0]["state"], "idle", "{frame}");
         assert_eq!(tasks[0]["closedAt"], Value::Null, "{frame}");
@@ -833,8 +857,20 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "activeTurnId", "agentId", "closedAt", "createdAt", "error", "hold", "id",
-                "origin", "outcome", "progress", "queuedMessages", "state", "threadId", "title",
+                "activeTurnId",
+                "agentId",
+                "closedAt",
+                "createdAt",
+                "error",
+                "hold",
+                "id",
+                "origin",
+                "outcome",
+                "progress",
+                "queuedMessages",
+                "state",
+                "threadId",
+                "title",
                 "updatedAt",
             ],
             "{frame}"
@@ -872,9 +908,7 @@ mod tests {
         assert_eq!(
             db_query(
                 &dir,
-                &format!(
-                    "SELECT thread_id FROM projection_agents WHERE agent_id = '{agent}';"
-                )
+                &format!("SELECT thread_id FROM projection_agents WHERE agent_id = '{agent}';")
             ),
             thread_id
         );
@@ -888,7 +922,13 @@ mod tests {
             "2"
         );
         // The thread is listed with the returned task id.
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-tasks/list", json!({"agentId": &agent})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/list",
+            json!({"agentId": &agent}),
+        )
+        .await;
         let listed = frame["result"]["body"]["tasks"]
             .as_array()
             .expect("tasks array")
@@ -963,7 +1003,10 @@ mod tests {
         };
         let position = crate::queue::enqueue(&agent, entry.clone()).await;
         assert_eq!(position, 1);
-        assert_eq!(crate::queue::get(&agent, &delivery_id).await.unwrap().id, delivery_id);
+        assert_eq!(
+            crate::queue::get(&agent, &delivery_id).await.unwrap().id,
+            delivery_id
+        );
 
         let frame = rpc_frame(
             &ctx,
@@ -984,8 +1027,20 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "activeTurnId", "agentId", "closedAt", "createdAt", "error", "hold", "id",
-                "origin", "outcome", "progress", "queuedMessages", "state", "threadId", "title",
+                "activeTurnId",
+                "agentId",
+                "closedAt",
+                "createdAt",
+                "error",
+                "hold",
+                "id",
+                "origin",
+                "outcome",
+                "progress",
+                "queuedMessages",
+                "state",
+                "threadId",
+                "title",
                 "updatedAt",
             ],
             "{frame}"
@@ -999,7 +1054,13 @@ mod tests {
         assert_eq!(snapshot["deliveries"], json!([]), "{snapshot}");
 
         // The new task is listed and its thread holds the queued text.
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-tasks/list", json!({"agentId": &agent})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-tasks/list",
+            json!({"agentId": &agent}),
+        )
+        .await;
         let listed = frame["result"]["body"]["tasks"]
             .as_array()
             .expect("tasks array")
@@ -1080,22 +1141,26 @@ mod tests {
         .await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
         let receipt = &frame["result"]["body"];
-        let message_id = receipt["messageId"].as_str().expect("messageId").to_string();
+        let message_id = receipt["messageId"]
+            .as_str()
+            .expect("messageId")
+            .to_string();
         assert!(!message_id.is_empty(), "{frame}");
         let deliveries = receipt["deliveries"].as_array().expect("deliveries");
         assert_eq!(deliveries.len(), 1, "{frame}");
         assert_eq!(deliveries[0]["recipientAgentId"], agent, "{frame}");
         assert_eq!(deliveries[0]["status"], "completed", "{frame}");
         assert_eq!(deliveries[0]["position"], 1, "{frame}");
-        assert!(!deliveries[0]["id"].as_str().unwrap_or("").is_empty(), "{frame}");
+        assert!(
+            !deliveries[0]["id"].as_str().unwrap_or("").is_empty(),
+            "{frame}"
+        );
 
         // Repointed at the task thread and the conversation grew.
         assert_eq!(
             db_query(
                 &dir,
-                &format!(
-                    "SELECT thread_id FROM projection_agents WHERE agent_id = '{agent}';"
-                )
+                &format!("SELECT thread_id FROM projection_agents WHERE agent_id = '{agent}';")
             ),
             "t-send"
         );
@@ -1172,16 +1237,21 @@ mod tests {
         .await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
         let receipt = &frame["result"]["body"];
-        assert!(!receipt["messageId"].as_str().unwrap_or("").is_empty(), "{frame}");
+        assert!(
+            !receipt["messageId"].as_str().unwrap_or("").is_empty(),
+            "{frame}"
+        );
         let deliveries = receipt["deliveries"].as_array().expect("deliveries");
         assert_eq!(deliveries[0]["status"], "queued", "{frame}");
         assert_eq!(deliveries[0]["position"], 2, "{frame}");
         // The receipt mirrors the queue snapshot entry.
         let snapshot = crate::queue::snapshot(&agent).await;
-        assert_eq!(snapshot["deliveries"][1]["id"], deliveries[0]["id"], "{frame}");
         assert_eq!(
-            snapshot["deliveries"][1]["messageId"],
-            receipt["messageId"],
+            snapshot["deliveries"][1]["id"], deliveries[0]["id"],
+            "{frame}"
+        );
+        assert_eq!(
+            snapshot["deliveries"][1]["messageId"], receipt["messageId"],
             "{frame}"
         );
 
@@ -1214,11 +1284,26 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         for (path, body) in [
-            ("/v1/agent-tasks/read", json!({"agentId": "agent-1", "taskId": "nope"})),
-            ("/v1/agent-tasks/close", json!({"agentId": "agent-1", "taskId": "nope"})),
-            ("/v1/agent-tasks/reopen", json!({"agentId": "agent-1", "taskId": "nope"})),
-            ("/v1/agent-tasks/stop", json!({"agentId": "agent-1", "taskId": "nope"})),
-            ("/v1/agent-tasks/read", json!({"agentId": "nope", "taskId": "task-1"})),
+            (
+                "/v1/agent-tasks/read",
+                json!({"agentId": "agent-1", "taskId": "nope"}),
+            ),
+            (
+                "/v1/agent-tasks/close",
+                json!({"agentId": "agent-1", "taskId": "nope"}),
+            ),
+            (
+                "/v1/agent-tasks/reopen",
+                json!({"agentId": "agent-1", "taskId": "nope"}),
+            ),
+            (
+                "/v1/agent-tasks/stop",
+                json!({"agentId": "agent-1", "taskId": "nope"}),
+            ),
+            (
+                "/v1/agent-tasks/read",
+                json!({"agentId": "nope", "taskId": "task-1"}),
+            ),
             ("/v1/agent-tasks/list", json!({"agentId": "nope"})),
         ] {
             let frame = rpc_frame(&ctx, "POST", path, body).await;

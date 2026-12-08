@@ -156,7 +156,12 @@ mod tests {
         apply(&mut scalar, Some(&json!("provider-restart")), false, true);
         assert_eq!(scalar.get("hold"), None);
         let mut missing = snapshot();
-        apply(&mut missing, Some(&json!({"provider": "opencode"})), false, true);
+        apply(
+            &mut missing,
+            Some(&json!({"provider": "opencode"})),
+            false,
+            true,
+        );
         assert_eq!(missing.get("hold"), None);
     }
 

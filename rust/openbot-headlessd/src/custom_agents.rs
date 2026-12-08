@@ -91,7 +91,10 @@ mod tests {
             ] {
                 let frame = rpc_frame(&ctx, "POST", path, body.clone()).await;
                 assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
-                assert_eq!(frame["error"]["code"], "invalid_request", "{path} {body}: {frame}");
+                assert_eq!(
+                    frame["error"]["code"], "invalid_request",
+                    "{path} {body}: {frame}"
+                );
                 assert_eq!(
                     frame["error"]["message"], "custom agents are unavailable on this host",
                     "{path} {body}: {frame}"

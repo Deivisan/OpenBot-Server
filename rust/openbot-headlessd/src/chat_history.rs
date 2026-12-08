@@ -57,11 +57,7 @@ pub(super) async fn delete_agent_history(ctx: &Ctx, body: &Value) -> Result<Valu
             .ok_or_else(|| invalid_request("taskId is invalid"))?;
         // `delete_thread` re-checks that the agent exists and that the task
         // belongs to it, and answers the `{}` this codec expects.
-        return threads::delete_thread(
-            ctx,
-            &json!({"agentId": agent_id, "taskId": task_id}),
-        )
-        .await;
+        return threads::delete_thread(ctx, &json!({"agentId": agent_id, "taskId": task_id})).await;
     }
     // Agent-wide delete: unknown agent 404s here; a known agent with no
     // thread rows already has no history and answers `{}`.
@@ -91,11 +87,7 @@ pub(super) async fn delete_agent_history(ctx: &Ctx, body: &Value) -> Result<Valu
         }
     }
     for thread_id in thread_ids {
-        threads::delete_thread(
-            ctx,
-            &json!({"agentId": agent_id, "taskId": thread_id}),
-        )
-        .await?;
+        threads::delete_thread(ctx, &json!({"agentId": agent_id, "taskId": thread_id})).await?;
     }
     Ok(json!({}))
 }
@@ -105,11 +97,7 @@ pub(super) async fn delete_agent_history(ctx: &Ctx, body: &Value) -> Result<Valu
 /// store on this host, so no request can name a channel that exists here.
 pub(super) fn channel_history_unsupported(body: &Value) -> RpcError {
     match body_id(body, "channelId") {
-        Ok(_) => RpcError::new(
-            "not_found",
-            "this host keeps no channel history",
-            404,
-        ),
+        Ok(_) => RpcError::new("not_found", "this host keeps no channel history", 404),
         Err(error) => error,
     }
 }
@@ -244,32 +232,53 @@ mod tests {
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         assert_eq!(frame["result"]["body"], json!({}), "{frame}");
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-1';"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-1';"
+            ),
             "0"
         );
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-1';"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-1';"
+            ),
             "0"
         );
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_pinned_thread_messages WHERE thread_id = 't-1';"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM projection_pinned_thread_messages WHERE thread_id = 't-1';"
+            ),
             "0"
         );
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_agent_threads WHERE thread_id = 't-1';"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM projection_agent_threads WHERE thread_id = 't-1';"
+            ),
             "0"
         );
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_turns WHERE thread_id = 't-1';"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM projection_turns WHERE thread_id = 't-1';"
+            ),
             "0"
         );
         // The other thread and the agent itself are untouched.
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-2';"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-2';"
+            ),
             "1"
         );
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-1';"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-1';"
+            ),
             "1"
         );
         // The other live thread is kept and becomes current: no rotation.
@@ -290,14 +299,22 @@ mod tests {
         history_fixture(&dir);
         let ctx = ctx_for(&dir);
 
-        let frame = rpc_frame(&ctx, "/v1/agent-history/delete", json!({"agentId": "agent-1"})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "/v1/agent-history/delete",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         assert_eq!(
             sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_thread_messages;"),
             "0"
         );
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_pinned_thread_messages;"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM projection_pinned_thread_messages;"
+            ),
             "0"
         );
         assert_eq!(
@@ -309,7 +326,10 @@ mod tests {
             "0"
         );
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-1';"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-1';"
+            ),
             "1"
         );
         // Exactly one live thread is rotated in for the agent.
@@ -322,7 +342,12 @@ mod tests {
         );
 
         // An unknown agent 404s and touches nothing.
-        let frame = rpc_frame(&ctx, "/v1/agent-history/delete", json!({"agentId": "agent-none"})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "/v1/agent-history/delete",
+            json!({"agentId": "agent-none"}),
+        )
+        .await;
         assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
         assert_eq!(
             sqlite_scalar(&dir, "SELECT COUNT(*) FROM projection_threads;"),
@@ -369,7 +394,10 @@ mod tests {
         for (path, body) in [
             ("/v1/agent-history/delete", json!({})),
             ("/v1/agent-history/delete", json!({"agentId": ""})),
-            ("/v1/agent-history/delete", json!({"agentId": "agent-1", "taskId": 42})),
+            (
+                "/v1/agent-history/delete",
+                json!({"agentId": "agent-1", "taskId": 42}),
+            ),
             ("/v1/channels/context/clear", json!({})),
             ("/v1/channels/context/compact", json!({"channelId": ""})),
             ("/v1/channels/history/delete", json!({"channelId": 7})),

@@ -15,7 +15,10 @@ use std::time::Duration;
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use anyhow::{bail, Context, Result};
-use base64::{engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
+use base64::{
+    engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD as B64URL,
+    Engine,
+};
 use bytes::Bytes;
 use ed25519_dalek::pkcs8::DecodePublicKey;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -33,7 +36,12 @@ fn user_data() -> String {
 }
 
 fn step(name: &str, ok: bool, detail: &str) {
-    println!("[sim] {} {} {}", if ok { "PASS" } else { "FAIL" }, name, detail);
+    println!(
+        "[sim] {} {} {}",
+        if ok { "PASS" } else { "FAIL" },
+        name,
+        detail
+    );
 }
 
 fn load_session_token() -> Result<(String, String)> {
@@ -76,7 +84,10 @@ fn team_host() -> Result<(String, String, String)> {
     // (host_id, host_name, host_public_key_pem)
     let text = std::fs::read_to_string(format!("{}/openbot-team-server-v2.json", user_data()))?;
     let value: Value = serde_json::from_str(&text)?;
-    let active = value.get("activeAccountId").and_then(Value::as_str).unwrap_or("");
+    let active = value
+        .get("activeAccountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let hosts = value
         .get("hosts")
         .and_then(Value::as_array)
@@ -87,21 +98,35 @@ fn team_host() -> Result<(String, String, String)> {
             !active.is_empty()
                 && h.get("members")
                     .and_then(Value::as_array)
-                    .map(|ms| ms.iter().any(|m| m.get("accountId").and_then(Value::as_str) == Some(active)))
+                    .map(|ms| {
+                        ms.iter()
+                            .any(|m| m.get("accountId").and_then(Value::as_str) == Some(active))
+                    })
                     .unwrap_or(false)
         })
         .or_else(|| hosts.first())
         .ok_or_else(|| anyhow::anyhow!("no host"))?;
     Ok((
-        host.get("serverId").and_then(Value::as_str).unwrap_or_default().to_string(),
-        host.get("serverName").and_then(Value::as_str).unwrap_or_default().to_string(),
-        host.get("publicKey").and_then(Value::as_str).unwrap_or_default().to_string(),
+        host.get("serverId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        host.get("serverName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        host.get("publicKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     ))
 }
 
 fn spki_pem(pubkey: &[u8; 32]) -> String {
     // Ed25519 SubjectPublicKeyInfo DER prefix + 32 raw key bytes, PEM wrapped.
-    let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    let mut der = vec![
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
     der.extend_from_slice(pubkey);
     let b64 = B64.encode(&der);
     let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
@@ -119,7 +144,10 @@ fn spki_pem(pubkey: &[u8; 32]) -> String {
 fn sdp_fingerprint(sdp: &str) -> Option<String> {
     for line in sdp.lines() {
         let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.to_ascii_lowercase().strip_prefix("a=fingerprint:sha-256") {
+        if let Some(rest) = line
+            .to_ascii_lowercase()
+            .strip_prefix("a=fingerprint:sha-256")
+        {
             let fp = rest.trim().to_ascii_uppercase();
             if !fp.is_empty() {
                 return Some(fp);
@@ -170,7 +198,9 @@ fn decode_frame(
     if !matches!(ty, 1 | 2) || total > 2 * 1024 * 1024 {
         return None;
     }
-    let entry = assemblies.entry(message_id).or_insert_with(|| (total, Vec::new()));
+    let entry = assemblies
+        .entry(message_id)
+        .or_insert_with(|| (total, Vec::new()));
     if offset != entry.1.len() {
         return None;
     }
@@ -258,7 +288,11 @@ async fn main() {
 
 async fn run() -> Result<()> {
     let (host_id, host_name, host_pub_pem) = team_host().context("load identity")?;
-    step("identity", !host_id.is_empty(), &format!("host={host_name}"));
+    step(
+        "identity",
+        !host_id.is_empty(),
+        &format!("host={host_name}"),
+    );
 
     // Harness mode: a local fake account/Signal (examples/fake_account_signal.rs)
     // supplies the ticket, the signal URL and the client identity, so no real
@@ -272,7 +306,10 @@ async fn run() -> Result<()> {
     let harness_mode = harness_ticket.is_some() && harness_signal.is_some();
 
     let seed_vec = if harness_mode {
-        match std::env::var("OPENBOT_SIM_CLIENT_SEED").ok().filter(|v| !v.is_empty()) {
+        match std::env::var("OPENBOT_SIM_CLIENT_SEED")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
             Some(encoded) => {
                 let bytes = B64URL.decode(encoded.trim_end_matches('='))?;
                 if bytes.len() != 32 {
@@ -325,13 +362,21 @@ async fn run() -> Result<()> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("start session: no sessionId"))?
             .to_string();
-        step("session", true, &format!("session={}", &session_id[..8.min(session_id.len())]));
+        step(
+            "session",
+            true,
+            &format!("session={}", &session_id[..8.min(session_id.len())]),
+        );
         let sim_state_path = "/tmp/opencode/app-sim-state.json";
         let saved_resume: Option<String> = std::fs::read_to_string(sim_state_path)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .filter(|v| v.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str()))
-            .and_then(|v| v.get("resumeToken").and_then(Value::as_str).map(|s| s.to_string()));
+            .and_then(|v| {
+                v.get("resumeToken")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string())
+            });
 
         let ticket_resp: Value = client
             .post(format!("{api}/v2/remote/sessions/{session_id}/ticket"))
@@ -384,7 +429,6 @@ async fn run() -> Result<()> {
     use webrtc::peer_connection::configuration::RTCConfiguration;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
-
     let connection_id = Arc::new(tokio::sync::Mutex::new(new_uuid()));
     let (app_tx, mut app_rx) = mpsc::channel::<Incoming>(128);
 
@@ -407,12 +451,18 @@ async fn run() -> Result<()> {
         match tokio::time::timeout(Duration::from_secs(20), ws_rx.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
                 let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                eprintln!("[sim] signal type={}", value.get("type").and_then(Value::as_str).unwrap_or("?"));
+                eprintln!(
+                    "[sim] signal type={}",
+                    value.get("type").and_then(Value::as_str).unwrap_or("?")
+                );
                 match value.get("type").and_then(Value::as_str).unwrap_or("") {
                     "ready" => {
                         if !harness_mode {
                             if let Some(rt) = value.get("resumeToken").and_then(Value::as_str) {
-                                let _ = std::fs::write("/tmp/opencode/app-sim-state.json", json!({"sessionId": session_id, "resumeToken": rt}).to_string());
+                                let _ = std::fs::write(
+                                    "/tmp/opencode/app-sim-state.json",
+                                    json!({"sessionId": session_id, "resumeToken": rt}).to_string(),
+                                );
                             }
                         }
                         ready_ice = parse_ice_servers_sim(&value);
@@ -466,10 +516,15 @@ async fn run() -> Result<()> {
         ("files", "openbot-team-v2-files"),
         ("desktop", "openbot.remote-desktop.signal.v1"),
     ] {
-        let dc = pc.create_data_channel(label, None).await.context("create channel")?;
+        let dc = pc
+            .create_data_channel(label, None)
+            .await
+            .context("create channel")?;
         let tx = app_tx.clone();
         let kind_owned = kind.to_string();
-        let assemblies = Arc::new(tokio::sync::Mutex::new(HashMap::<u32, (usize, Vec<u8>)>::new()));
+        let assemblies = Arc::new(tokio::sync::Mutex::new(
+            HashMap::<u32, (usize, Vec<u8>)>::new(),
+        ));
         let assemblies2 = assemblies.clone();
         dc.on_message(Box::new(move |msg| {
             let tx = tx.clone();
@@ -528,7 +583,9 @@ async fn run() -> Result<()> {
         })
     }));
     let offer = pc.create_offer(None).await.context("create offer")?;
-    pc.set_local_description(offer).await.context("set local offer")?;
+    pc.set_local_description(offer)
+        .await
+        .context("set local offer")?;
     let local_sdp = pc
         .local_description()
         .await
@@ -588,9 +645,11 @@ async fn run() -> Result<()> {
     }
     let _ = ready_seen;
     let answer_sdp = answer_sdp.unwrap();
-    pc.set_remote_description(RTCSessionDescription::answer(answer_sdp.clone()).context("parse answer sdp")?)
-        .await
-        .context("set remote answer")?;
+    pc.set_remote_description(
+        RTCSessionDescription::answer(answer_sdp.clone()).context("parse answer sdp")?,
+    )
+    .await
+    .context("set remote answer")?;
     step("answer", true, "applied");
     // Keep forwarding trickled ICE candidates from the host after the answer:
     // the answer SDP itself carries none yet (gathering finishes async).
@@ -611,19 +670,27 @@ async fn run() -> Result<()> {
     }
 
     // wait for rpc channel open
-    let rpc_dc = channels.get("rpc").cloned().ok_or_else(|| anyhow::anyhow!("no rpc channel"))?;
+    let rpc_dc = channels
+        .get("rpc")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no rpc channel"))?;
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while rpc_dc.ready_state() != RTCDataChannelState::Open {
         if tokio::time::Instant::now() > wait_deadline {
-            bail!("rpc channel not open in 30s (state={:?})", rpc_dc.ready_state());
+            bail!(
+                "rpc channel not open in 30s (state={:?})",
+                rpc_dc.ready_state()
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     step("channels", true, "rpc open");
 
     // --- auth handshake -------------------------------------------------------
-    let client_fp = sdp_fingerprint(&local_sdp).ok_or_else(|| anyhow::anyhow!("no client fingerprint"))?;
-    let host_fp = sdp_fingerprint(&answer_sdp).ok_or_else(|| anyhow::anyhow!("no host fingerprint"))?;
+    let client_fp =
+        sdp_fingerprint(&local_sdp).ok_or_else(|| anyhow::anyhow!("no client fingerprint"))?;
+    let host_fp =
+        sdp_fingerprint(&answer_sdp).ok_or_else(|| anyhow::anyhow!("no host fingerprint"))?;
     let transcript = serde_json::to_string(&vec![
         "openbot-team-v2-auth".to_string(),
         host_id.clone(),
@@ -643,7 +710,10 @@ async fn run() -> Result<()> {
         "clientNonce": client_nonce,
         "signature": signature,
     });
-    rpc_dc.send_text(auth_init.to_string()).await.context("send auth-init")?;
+    rpc_dc
+        .send_text(auth_init.to_string())
+        .await
+        .context("send auth-init")?;
 
     let mut host_nonce: Option<String> = None;
     let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -654,7 +724,10 @@ async fn run() -> Result<()> {
         let value: Value = serde_json::from_str(&frame.text).unwrap_or(Value::Null);
         let ty = value.get("type").and_then(Value::as_str).unwrap_or("");
         if ty == "auth-ready" {
-            host_nonce = value.get("hostNonce").and_then(Value::as_str).map(|s| s.to_string());
+            host_nonce = value
+                .get("hostNonce")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
             // verify host signature over transcript with hostNonce filled
             let hn = host_nonce.clone().unwrap_or_default();
             let host_transcript = serde_json::to_string(&vec![
@@ -682,7 +755,10 @@ async fn run() -> Result<()> {
                 "clientNonce": client_nonce,
                 "hostNonce": hn,
             });
-            rpc_dc.send_text(complete.to_string()).await.context("send auth-complete")?;
+            rpc_dc
+                .send_text(complete.to_string())
+                .await
+                .context("send auth-complete")?;
         } else {
             bail!("unexpected frame before auth-ready: type={ty}");
         }
@@ -701,26 +777,80 @@ async fn run() -> Result<()> {
     step("auth", true, "confirmed");
 
     // --- rpc probes ------------------------------------------------------------
-    let compat = rpc_request(&rpc_dc, &mut app_rx, "sim-compat", "GET", "/v1/compatibility", json!(null)).await?;
-    step("compatibility", compat.get("status").and_then(Value::as_u64) == Some(200), &format!("status={}", compat.get("status").map(|v| v.to_string()).unwrap_or_default()));
+    let compat = rpc_request(
+        &rpc_dc,
+        &mut app_rx,
+        "sim-compat",
+        "GET",
+        "/v1/compatibility",
+        json!(null),
+    )
+    .await?;
+    step(
+        "compatibility",
+        compat.get("status").and_then(Value::as_u64) == Some(200),
+        &format!(
+            "status={}",
+            compat
+                .get("status")
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        ),
+    );
 
-    let agents = rpc_request(&rpc_dc, &mut app_rx, "sim-agents", "GET", "/v1/agents", json!(null)).await?;
+    let agents = rpc_request(
+        &rpc_dc,
+        &mut app_rx,
+        "sim-agents",
+        "GET",
+        "/v1/agents",
+        json!(null),
+    )
+    .await?;
     let agents_body = agents.get("body").cloned().unwrap_or(Value::Null);
     let agent_id = find_first_agent_id(&agents_body);
-    step("agents", agents.get("status").and_then(Value::as_u64) == Some(200) && agent_id.is_some(), &format!("status={} first={}", agents.get("status").map(|v| v.to_string()).unwrap_or_default(), agent_id.clone().unwrap_or_default()));
+    step(
+        "agents",
+        agents.get("status").and_then(Value::as_u64) == Some(200) && agent_id.is_some(),
+        &format!(
+            "status={} first={}",
+            agents
+                .get("status")
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            agent_id.clone().unwrap_or_default()
+        ),
+    );
     let agent_id = agent_id.ok_or_else(|| anyhow::anyhow!("no agent id in list"))?;
 
-    let layout = rpc_request(&rpc_dc, &mut app_rx, "sim-layout", "POST", "/v1/sidebar-folders", json!({})).await?;
+    let layout = rpc_request(
+        &rpc_dc,
+        &mut app_rx,
+        "sim-layout",
+        "POST",
+        "/v1/sidebar-folders",
+        json!({}),
+    )
+    .await?;
     let layout_body = layout.get("body").cloned().unwrap_or(Value::Null);
     let order: Vec<String> = layout_body
         .get("order")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.to_string()).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_string())
+                .collect()
+        })
         .unwrap_or_default();
     let sections: Vec<String> = layout_body
         .get("sections")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|s| s.get("id").and_then(Value::as_str).map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.get("id").and_then(Value::as_str).map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     let mut expected: Vec<String> = vec!["people".into(), "unassigned".into()];
     expected.extend(sections.iter().cloned());
@@ -745,7 +875,10 @@ async fn run() -> Result<()> {
         "payload": {"method": "POST", "path": format!("/v1/agents/{agent_id}/messages"), "body": send_body,
                     "capabilities": ["capability-baseline-v1", "long-capability-lists-v1"]},
     });
-    rpc_dc2.send_text(frame.to_string()).await.context("send messages frame")?;
+    rpc_dc2
+        .send_text(frame.to_string())
+        .await
+        .context("send messages frame")?;
     let mut found = String::new();
     let chat_deadline = tokio::time::Instant::now() + Duration::from_secs(240);
     let mut responses = 0usize;
@@ -761,15 +894,21 @@ async fn run() -> Result<()> {
                     let v: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
                     if v.get("requestId").and_then(Value::as_str) == Some("sim-msg") {
                         responses += 1;
-                        if responses >= 1 && tokio::time::Instant::now() + Duration::from_secs(10) > chat_deadline {
+                        if responses >= 1
+                            && tokio::time::Instant::now() + Duration::from_secs(10) > chat_deadline
+                        {
                             break;
                         }
                         if responses >= 1 {
                             // give events a short grace window, then stop
                             let grace = tokio::time::Instant::now() + Duration::from_secs(10);
                             while tokio::time::Instant::now() < grace {
-                                match tokio::time::timeout(Duration::from_secs(2), app_rx.recv()).await {
-                                    Ok(Some(extra)) if extra.text.to_lowercase().contains(marker) => {
+                                match tokio::time::timeout(Duration::from_secs(2), app_rx.recv())
+                                    .await
+                                {
+                                    Ok(Some(extra))
+                                        if extra.text.to_lowercase().contains(marker) =>
+                                    {
                                         found = extra.kind;
                                         break;
                                     }
@@ -826,10 +965,7 @@ async fn recv_until(
     Ok(None)
 }
 
-
-fn parse_ice_servers_sim(
-    value: &Value,
-) -> Vec<webrtc::ice_transport::ice_server::RTCIceServer> {
+fn parse_ice_servers_sim(value: &Value) -> Vec<webrtc::ice_transport::ice_server::RTCIceServer> {
     let mut out = Vec::new();
     if let Some(servers) = value.get("iceServers").and_then(Value::as_array) {
         for server in servers {
@@ -847,25 +983,38 @@ fn parse_ice_servers_sim(
             }
             out.push(webrtc::ice_transport::ice_server::RTCIceServer {
                 urls,
-                username: server.get("username").and_then(Value::as_str).unwrap_or("").to_string(),
+                username: server
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 credential: server
                     .get("credential")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
-                credential_type: webrtc::ice_transport::ice_credential_type::RTCIceCredentialType::Password,
+                credential_type:
+                    webrtc::ice_transport::ice_credential_type::RTCIceCredentialType::Password,
             });
         }
     }
     out
 }
 
-fn parse_candidate(value: &Value) -> Option<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit> {
+fn parse_candidate(
+    value: &Value,
+) -> Option<webrtc::ice_transport::ice_candidate::RTCIceCandidateInit> {
     let candidate = value.get("candidate").and_then(Value::as_str)?.to_string();
     Some(webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
         candidate,
-        sdp_mid: value.get("sdpMid").and_then(Value::as_str).map(|s| s.to_string()),
-        sdp_mline_index: value.get("sdpMLineIndex").and_then(Value::as_u64).map(|n| n as u16),
+        sdp_mid: value
+            .get("sdpMid")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string()),
+        sdp_mline_index: value
+            .get("sdpMLineIndex")
+            .and_then(Value::as_u64)
+            .map(|n| n as u16),
         username_fragment: None,
     })
 }
@@ -899,7 +1048,10 @@ async fn rpc_request_payload(
     }
     bail!(
         "rpc error frame: {}",
-        frame.get("error").map(|e| e.to_string()).unwrap_or_default()
+        frame
+            .get("error")
+            .map(|e| e.to_string())
+            .unwrap_or_default()
     )
 }
 
@@ -914,7 +1066,9 @@ async fn rpc_frame(
         "operation": "http.request",
         "payload": payload,
     });
-    dc.send_text(frame.to_string()).await.context("send rpc frame")?;
+    dc.send_text(frame.to_string())
+        .await
+        .context("send rpc frame")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1027,7 +1181,9 @@ async fn rpc_frame_collect_files(
         "operation": "http.request",
         "payload": payload,
     });
-    dc.send_text(frame.to_string()).await.context("send rpc frame")?;
+    dc.send_text(frame.to_string())
+        .await
+        .context("send rpc frame")?;
     let mut binaries: Vec<Vec<u8>> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     let mut response: Option<Value> = None;
@@ -1102,7 +1258,10 @@ async fn harness_extras(
     )
     .await?;
     let page_ok = page.get("status").and_then(Value::as_u64) == Some(200)
-        && page.pointer("/body/messages").and_then(Value::as_array).is_some()
+        && page
+            .pointer("/body/messages")
+            .and_then(Value::as_array)
+            .is_some()
         && page.pointer("/body/pageInfo").is_some();
     step("conversation-page", page_ok, "");
 
@@ -1122,14 +1281,19 @@ async fn harness_extras(
     wait_files_text(rx, "\"file-ack\"", Duration::from_secs(10)).await?;
     let chunk = encode_file_chunk(transfer_id, 0, &payload);
     for frame in encode_binary_frames(0x51ab_cdef, &chunk) {
-        files.send(&Bytes::from(frame)).await.context("send upload chunk")?;
+        files
+            .send(&Bytes::from(frame))
+            .await
+            .context("send upload chunk")?;
     }
     // The host dispatches each channel frame on its own spawned task, so the
     // binary chunk and the file-complete control can race. Give the chunk task
     // time to record the received bytes before completing the transfer.
     tokio::time::sleep(Duration::from_millis(700)).await;
     files
-        .send_text(json!({"version": 2, "type": "file-complete", "transferId": transfer_id}).to_string())
+        .send_text(
+            json!({"version": 2, "type": "file-complete", "transferId": transfer_id}).to_string(),
+        )
         .await
         .context("send file-complete")?;
 
@@ -1176,9 +1340,7 @@ async fn harness_extras(
         let (frame, binaries, texts) =
             rpc_frame_collect_files(rpc, rx, "sim-download", download_payload).await?;
         let assembled = assemble_file_chunks(&binaries);
-        let size_ok = frame
-            .pointer("/result/file/size")
-            .and_then(Value::as_u64)
+        let size_ok = frame.pointer("/result/file/size").and_then(Value::as_u64)
             == Some(payload.len() as u64);
         let bytes_ok = assembled
             .as_ref()
@@ -1219,7 +1381,9 @@ async fn interrupt_and_check(
         "operation": "http.request",
         "payload": payload,
     });
-    rpc.send_text(frame.to_string()).await.context("send interrupt")?;
+    rpc.send_text(frame.to_string())
+        .await
+        .context("send interrupt")?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     let mut cancelled = false;
@@ -1317,7 +1481,10 @@ async fn xreject(
             let error = frame.get("error").cloned().unwrap_or(Value::Null);
             let code = error.get("code").and_then(Value::as_str).unwrap_or("");
             if code == "unsupported_operation" {
-                XResp::Skip(format!("route not implemented by host: {}", short_json(&error)))
+                XResp::Skip(format!(
+                    "route not implemented by host: {}",
+                    short_json(&error)
+                ))
             } else {
                 XResp::Result(json!({"status": error.get("status"), "error": error}))
             }
@@ -1393,7 +1560,10 @@ async fn xreq(
             let error = frame.get("error").cloned().unwrap_or(Value::Null);
             let code = error.get("code").and_then(Value::as_str).unwrap_or("");
             if code == "unsupported_operation" {
-                XResp::Skip(format!("route not implemented by host: {}", short_json(&error)))
+                XResp::Skip(format!(
+                    "route not implemented by host: {}",
+                    short_json(&error)
+                ))
             } else {
                 XResp::Fail(format!("rpc error: {}", short_json(&error)))
             }
@@ -1491,7 +1661,10 @@ async fn harness_crud_extras(
             "status={:?} messages={} pageInfo={}",
             xstatus(&page),
             page_messages.len(),
-            page_body.get("pageInfo").map(short_json).unwrap_or_default()
+            page_body
+                .get("pageInfo")
+                .map(short_json)
+                .unwrap_or_default()
         ),
     );
     // A real message of this thread for pins/reactions/delete below. The
@@ -1518,7 +1691,10 @@ async fn harness_crud_extras(
     )
     .await;
     let mem_body = xbody(&mem_create);
-    let memory_id = mem_body.get("id").and_then(Value::as_str).map(str::to_string);
+    let memory_id = mem_body
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let mem_ok = xstatus(&mem_create) == Some(200)
         && memory_id.is_some()
         && mem_body.get("text").and_then(Value::as_str) == Some("gosta de café (e2e)")
@@ -1529,7 +1705,11 @@ async fn harness_crud_extras(
         "extras-memories-create",
         &mem_create,
         mem_ok,
-        format!("status={:?} body={}", xstatus(&mem_create), short_json(&mem_body)),
+        format!(
+            "status={:?} body={}",
+            xstatus(&mem_create),
+            short_json(&mem_body)
+        ),
     );
 
     if let Some(memory_id) = memory_id.clone() {
@@ -1570,8 +1750,7 @@ async fn harness_crud_extras(
         )
         .await;
         let ok = xstatus(&mem_patch) == Some(200)
-            && xbody(&mem_patch).get("text").and_then(Value::as_str)
-                == Some("gosta de chá (e2e)");
+            && xbody(&mem_patch).get("text").and_then(Value::as_str) == Some("gosta de chá (e2e)");
         xverdict(
             &mut failures,
             "extras-memories-patch",
@@ -1643,7 +1822,10 @@ async fn harness_crud_extras(
     )
     .await;
     let routine_body = xbody(&routine_create);
-    let routine_id = routine_body.get("id").and_then(Value::as_str).map(str::to_string);
+    let routine_id = routine_body
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let next_run = routine_body
         .pointer("/trigger/nextRunAt")
         .and_then(Value::as_str)
@@ -1652,7 +1834,9 @@ async fn harness_crud_extras(
     let routine_ok = xstatus(&routine_create) == Some(200)
         && routine_id.is_some()
         && next_run.is_some()
-        && routine_body.pointer("/trigger/schedule/kind").and_then(Value::as_str)
+        && routine_body
+            .pointer("/trigger/schedule/kind")
+            .and_then(Value::as_str)
             == Some("daily")
         && routine_body.get("agentId").and_then(Value::as_str) == Some(agent_id);
     xverdict(
@@ -1709,10 +1893,11 @@ async fn harness_crud_extras(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let ok = xstatus(&routine_patch) == Some(200)
-            && patched_body.get("name").and_then(Value::as_str)
-                == Some("E2E briefing editado")
+            && patched_body.get("name").and_then(Value::as_str) == Some("E2E briefing editado")
             && patched_next.is_some()
-            && patched_body.pointer("/trigger/schedule/time").and_then(Value::as_str)
+            && patched_body
+                .pointer("/trigger/schedule/time")
+                .and_then(Value::as_str)
                 == Some("09:30");
         xverdict(
             &mut failures,
@@ -1806,11 +1991,14 @@ async fn harness_crud_extras(
     )
     .await;
     let pin_body = xbody(&pin_set);
-    let has_pin = pin_body.get("pins").and_then(Value::as_array).is_some_and(|pins| {
-        pins.iter().any(|p| {
-            p.get("messageId").and_then(Value::as_str) == Some(target_message.as_str())
-        })
-    });
+    let has_pin = pin_body
+        .get("pins")
+        .and_then(Value::as_array)
+        .is_some_and(|pins| {
+            pins.iter().any(|p| {
+                p.get("messageId").and_then(Value::as_str) == Some(target_message.as_str())
+            })
+        });
     let ok = xstatus(&pin_set) == Some(200) && has_pin;
     xverdict(
         &mut failures,
@@ -1843,7 +2031,10 @@ async fn harness_crud_extras(
         "extras-pins-unset",
         &pin_unset,
         ok,
-        format!("status={:?} still_pinned={still_pinned}", xstatus(&pin_unset)),
+        format!(
+            "status={:?} still_pinned={still_pinned}",
+            xstatus(&pin_unset)
+        ),
     );
 
     // --- message search -------------------------------------------------------
@@ -1857,14 +2048,17 @@ async fn harness_crud_extras(
     )
     .await;
     let search_body = xbody(&search);
-    let hit = search_body.get("results").and_then(Value::as_array).is_some_and(|results| {
-        results.iter().any(|r| {
-            r.pointer("/message/text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.contains("seed"))
-                && r.get("agentId").and_then(Value::as_str) == Some(agent_id)
-        })
-    });
+    let hit = search_body
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(|results| {
+            results.iter().any(|r| {
+                r.pointer("/message/text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains("seed"))
+                    && r.get("agentId").and_then(Value::as_str) == Some(agent_id)
+            })
+        });
     let ok = xstatus(&search) == Some(200)
         && hit
         && search_body.get("total").and_then(Value::as_u64).is_some();
@@ -1925,9 +2119,9 @@ async fn harness_crud_extras(
             .get("messages")
             .and_then(Value::as_array)
             .is_some_and(|messages| {
-                messages.iter().any(|m| {
-                    m.get("id").and_then(Value::as_str) == Some(target_message.as_str())
-                })
+                messages
+                    .iter()
+                    .any(|m| m.get("id").and_then(Value::as_str) == Some(target_message.as_str()))
             });
         ok = xstatus(&after) == Some(200) && !still_there;
     }
@@ -1952,12 +2146,24 @@ async fn harness_crud_extras(
     let mut ok = xstatus(&clear) == Some(200);
     if ok {
         if let Some(old_thread) = old_thread_id.clone() {
-            let agents = xreq(rpc, rx, "sim-x-clear-agents", "GET", "/v1/agents", json!(null)).await;
+            let agents = xreq(
+                rpc,
+                rx,
+                "sim-x-clear-agents",
+                "GET",
+                "/v1/agents",
+                json!(null),
+            )
+            .await;
             let new_thread = xbody(&agents).as_array().and_then(|items| {
                 items
                     .iter()
                     .find(|a| a.get("id").and_then(Value::as_str) == Some(agent_id))
-                    .and_then(|a| a.get("threadId").and_then(Value::as_str).map(str::to_string))
+                    .and_then(|a| {
+                        a.get("threadId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
             });
             ok = xstatus(&agents) == Some(200)
                 && new_thread.is_some()
@@ -2043,7 +2249,10 @@ async fn harness_crud_extras(
     let requests_body = xbody(&thread_requests);
     let ok = xstatus(&thread_requests) == Some(200)
         && requests_body.get("agentId").and_then(Value::as_str) == Some(agent_id)
-        && requests_body.get("threads").and_then(Value::as_array).is_some();
+        && requests_body
+            .get("threads")
+            .and_then(Value::as_array)
+            .is_some();
     xverdict(
         &mut failures,
         "extras-thread-requests",
@@ -2113,7 +2322,11 @@ async fn harness_crud_extras(
         "extras-plan-card",
         &plan_card,
         ok,
-        format!("status={:?} body={}", xstatus(&plan_card), short_json(&plan_body)),
+        format!(
+            "status={:?} body={}",
+            xstatus(&plan_card),
+            short_json(&plan_body)
+        ),
     );
 
     let owner = json!({"kind": "agent", "id": agent_id});
@@ -2132,7 +2345,11 @@ async fn harness_crud_extras(
         "extras-routine-recovery",
         &recovery,
         ok,
-        format!("status={:?} body={}", xstatus(&recovery), short_json(&xbody(&recovery))),
+        format!(
+            "status={:?} body={}",
+            xstatus(&recovery),
+            short_json(&xbody(&recovery))
+        ),
     );
 
     // run-command on a routine that does not exist: the host answers 404
@@ -2203,13 +2420,20 @@ async fn harness_crud_extras(
     )
     .await;
     let ok = xstatus(&once) == Some(200)
-        && xbody(&once).get("routines").and_then(Value::as_array).is_some();
+        && xbody(&once)
+            .get("routines")
+            .and_then(Value::as_array)
+            .is_some();
     xverdict(
         &mut failures,
         "extras-routines-once",
         &once,
         ok,
-        format!("status={:?} body={}", xstatus(&once), short_json(&xbody(&once))),
+        format!(
+            "status={:?} body={}",
+            xstatus(&once),
+            short_json(&xbody(&once))
+        ),
     );
 
     let flows = xreq(
@@ -2227,7 +2451,11 @@ async fn harness_crud_extras(
         "extras-routine-flows",
         &flows,
         ok,
-        format!("status={:?} body={}", xstatus(&flows), short_json(&xbody(&flows))),
+        format!(
+            "status={:?} body={}",
+            xstatus(&flows),
+            short_json(&xbody(&flows))
+        ),
     );
 
     // Active queues: shape only (the harness has no delivery in flight).
@@ -2241,13 +2469,20 @@ async fn harness_crud_extras(
     )
     .await;
     let ok = xstatus(&active) == Some(200)
-        && xbody(&active).get("queues").and_then(Value::as_array).is_some();
+        && xbody(&active)
+            .get("queues")
+            .and_then(Value::as_array)
+            .is_some();
     xverdict(
         &mut failures,
         "extras-agent-active-queues",
         &active,
         ok,
-        format!("status={:?} body={}", xstatus(&active), short_json(&xbody(&active))),
+        format!(
+            "status={:?} body={}",
+            xstatus(&active),
+            short_json(&xbody(&active))
+        ),
     );
 
     // Routine results: destinations this host can post into (honestly empty
@@ -2262,13 +2497,20 @@ async fn harness_crud_extras(
     )
     .await;
     let ok = xstatus(&results) == Some(200)
-        && xbody(&results).get("connections").and_then(Value::as_array).is_some();
+        && xbody(&results)
+            .get("connections")
+            .and_then(Value::as_array)
+            .is_some();
     xverdict(
         &mut failures,
         "extras-routine-results",
         &results,
         ok,
-        format!("status={:?} body={}", xstatus(&results), short_json(&xbody(&results))),
+        format!(
+            "status={:?} body={}",
+            xstatus(&results),
+            short_json(&xbody(&results))
+        ),
     );
 
     // Declarative route checks: one row per route (status + a required body
@@ -2435,13 +2677,25 @@ async fn harness_crud_extras(
     // History delete runs last on purpose: it drops this agent's threads, so
     // nothing below may depend on them.
     let history = xreq(
-        rpc, rx, "sim-x-history", "POST", "/v1/agent-history/delete",
+        rpc,
+        rx,
+        "sim-x-history",
+        "POST",
+        "/v1/agent-history/delete",
         json!({"agentId": agent_id}),
     )
     .await;
     let ok = xstatus(&history) == Some(200);
-    xverdict(&mut failures, "extras-chat-history", &history, ok,
-        format!("status={:?} (last step, drops the threads)", xstatus(&history)));
+    xverdict(
+        &mut failures,
+        "extras-chat-history",
+        &history,
+        ok,
+        format!(
+            "status={:?} (last step, drops the threads)",
+            xstatus(&history)
+        ),
+    );
 
     if failures > 0 {
         bail!("extras failed: {failures} step(s)");

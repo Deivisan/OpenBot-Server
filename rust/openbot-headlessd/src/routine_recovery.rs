@@ -56,14 +56,7 @@ const RUNS_MAX_LIMIT: i64 = 100;
 
 /// `routineSchedule` variants in `events-v1.ts`; `once` is host-only.
 const SCHEDULE_KINDS: [&str; 8] = [
-    "hourly",
-    "daily",
-    "weekdays",
-    "weekly",
-    "monthly",
-    "interval",
-    "advanced",
-    "custom",
+    "hourly", "daily", "weekdays", "weekly", "monthly", "interval", "advanced", "custom",
 ];
 const LIMIT_POLICIES: [&str; 2] = ["wait", "skip"];
 const MISSED_POLICIES: [&str; 2] = ["skip", "run-once"];
@@ -223,7 +216,9 @@ fn recovery_run_json(row: &Value) -> Option<Value> {
         "updatedAt": updated_at,
     });
     let map = run.as_object_mut()?;
-    if let Some(source) = column_text(row, "run_source", 16).filter(|value| RUN_SOURCES.contains(&value.as_str())) {
+    if let Some(source) =
+        column_text(row, "run_source", 16).filter(|value| RUN_SOURCES.contains(&value.as_str()))
+    {
         map.insert("source".to_string(), json!(source));
     }
     if let Some(count) = row
@@ -249,8 +244,14 @@ pub(super) async fn list_routines(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
         Owner::Agent(id) => id,
         Owner::Channel => return Ok(Value::Array(Vec::new())),
     };
-    let tables = existing_tables(ctx, &["projection_agent_routines", "projection_routine_triggers"]).await;
-    if !has_table(&tables, "projection_agent_routines") || !has_table(&tables, "projection_routine_triggers") {
+    let tables = existing_tables(
+        ctx,
+        &["projection_agent_routines", "projection_routine_triggers"],
+    )
+    .await;
+    if !has_table(&tables, "projection_agent_routines")
+        || !has_table(&tables, "projection_routine_triggers")
+    {
         return Ok(Value::Array(Vec::new()));
     }
     let rows = sqlite_json_rows(
@@ -367,8 +368,8 @@ pub(super) async fn save_routine(ctx: &Ctx, body: &Value) -> Result<Value, RpcEr
             ))
         }
     };
-    let name = required_text(body, "name", 256)
-        .ok_or_else(|| invalid_request("name is required"))?;
+    let name =
+        required_text(body, "name", 256).ok_or_else(|| invalid_request("name is required"))?;
     let instruction = required_text(body, "instruction", 100_000)
         .ok_or_else(|| invalid_request("instruction is required"))?;
     let timezone = required_text(body, "timezone", 128)
@@ -614,7 +615,10 @@ mod tests {
         )
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
-        let routines = frame["result"]["body"].as_array().cloned().unwrap_or_default();
+        let routines = frame["result"]["body"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         // The `once` routine has no variant in this codec and is left out.
         assert_eq!(routines.len(), 1, "{frame}");
         let routine = &routines[0];
@@ -699,7 +703,10 @@ mod tests {
         assert_eq!(routine["active"], true);
         assert_eq!(routine["limitPolicy"], "wait");
         assert_eq!(routine["missedPolicy"], "run-once");
-        let created_at = routine["createdAt"].as_str().expect("createdAt").to_string();
+        let created_at = routine["createdAt"]
+            .as_str()
+            .expect("createdAt")
+            .to_string();
 
         let updated = rpc_frame(
             &ctx,
@@ -721,7 +728,10 @@ mod tests {
             json!({"owner": {"kind": "agent", "id": "agent-1"}}),
         )
         .await;
-        let routines = listed["result"]["body"].as_array().cloned().unwrap_or_default();
+        let routines = listed["result"]["body"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(routines.len(), 2, "{listed}");
         assert!(routines.iter().any(|entry| entry["id"] == id.as_str()));
 
@@ -764,15 +774,11 @@ mod tests {
             assert_eq!(frame["error"]["status"], 400, "body {body}: {frame}");
         }
 
-        let channel = rpc_frame(
-            &ctx,
-            path,
-            {
-                let mut body = save_body(None, "skip");
-                body["owner"] = json!({"kind": "channel", "id": "channel-1"});
-                body
-            },
-        )
+        let channel = rpc_frame(&ctx, path, {
+            let mut body = save_body(None, "skip");
+            body["owner"] = json!({"kind": "channel", "id": "channel-1"});
+            body
+        })
         .await;
         assert_eq!(channel["error"]["status"], 404, "{channel}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -791,7 +797,10 @@ mod tests {
         )
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
-        let runs = frame["result"]["body"].as_array().cloned().unwrap_or_default();
+        let runs = frame["result"]["body"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(runs.len(), 2, "{frame}");
         // Newest first; the failed run carries its error for diagnosis.
         assert_eq!(runs[0]["id"], "run-1");
@@ -804,7 +813,10 @@ mod tests {
         assert_eq!(runs[0]["status"], "failed");
         assert_eq!(runs[0]["error"], "boom");
         assert_eq!(runs[0]["source"], "test");
-        assert_eq!(runs[0]["missed"], json!({"count": 2, "until": "2026-01-02T13:00:00.000Z"}));
+        assert_eq!(
+            runs[0]["missed"],
+            json!({"count": 2, "until": "2026-01-02T13:00:00.000Z"})
+        );
         assert_eq!(runs[0]["triggerId"], "trigger-1");
         assert_eq!(runs[1]["id"], "run-2");
         assert_eq!(runs[1]["status"], "succeeded");
@@ -818,7 +830,11 @@ mod tests {
             json!({"owner": {"kind": "agent", "id": "agent-1"}, "routineId": "routine-1", "limit": 1}),
         )
         .await;
-        assert_eq!(limited["result"]["body"].as_array().map(Vec::len), Some(1), "{limited}");
+        assert_eq!(
+            limited["result"]["body"].as_array().map(Vec::len),
+            Some(1),
+            "{limited}"
+        );
         let bad_limit = rpc_frame(
             &ctx,
             "/v1/admin/routine-recovery/runs",

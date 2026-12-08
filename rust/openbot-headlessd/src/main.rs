@@ -102,11 +102,7 @@ fn status_text(app: &App) -> String {
         .get("currentModelId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let publish = app
-        .publish
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let publish = app.publish.lock().map(|g| g.clone()).unwrap_or_default();
     let ready = app.acp.session_ready();
     let agent_state = if ready {
         "ready"

@@ -514,7 +514,11 @@ async fn canvas_routine_rows(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
     let mut rows = sqlite_json_rows(ctx, &own).await.unwrap_or_default();
     let mut seen: HashSet<String> = rows
         .iter()
-        .filter_map(|row| row.get("routine_id").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|row| {
+            row.get("routine_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .collect();
     let touching = format!(
         "SELECT DISTINCT r.routine_id, r.agent_id, r.name, r.instruction, r.active, r.timezone, \
@@ -616,7 +620,11 @@ async fn canvas_steps(
     .await
     .unwrap_or_default();
     for row in &rows {
-        let Some(run_id) = row.get("run_id").and_then(Value::as_str).map(str::to_string) else {
+        let Some(run_id) = row
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
             continue;
         };
         let entry = steps.entry(run_id).or_default();
@@ -661,7 +669,11 @@ pub(super) async fn canvas(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let rows = canvas_routine_rows(ctx, &agent_id).await;
     let routine_ids: Vec<String> = rows
         .iter()
-        .filter_map(|row| row.get("routine_id").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|row| {
+            row.get("routine_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .collect();
     let runs = canvas_runs(ctx, &routine_ids).await;
     let newest_runs: Vec<String> = routine_ids
@@ -688,7 +700,10 @@ pub(super) async fn canvas(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let active = routine.get("active").and_then(Value::as_bool).unwrap_or(false);
+        let active = routine
+            .get("active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let timezone = routine
             .get("timezone")
             .and_then(Value::as_str)
@@ -740,7 +755,10 @@ pub(super) async fn canvas(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     }))
 }
 
-async fn load_links_for_routines(ctx: &Ctx, routine_ids: &[String]) -> Result<Vec<Value>, RpcError> {
+async fn load_links_for_routines(
+    ctx: &Ctx,
+    routine_ids: &[String],
+) -> Result<Vec<Value>, RpcError> {
     if routine_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -861,11 +879,7 @@ pub(super) async fn connect(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
         eprintln!("rpc: routine flow link connect failed");
         return Err(RpcError::host_error("cannot connect the agents"));
     }
-    emit_flows_changed(
-        ctx,
-        &[owner, from_agent_id.clone(), to_agent_id.clone()],
-    )
-    .await;
+    emit_flows_changed(ctx, &[owner, from_agent_id.clone(), to_agent_id.clone()]).await;
     Ok(json!({
         "id": link_id,
         "routineId": routine_id,
@@ -924,9 +938,7 @@ pub(super) async fn disconnect(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
         .map(|id| sql_lit(id))
         .collect::<Vec<_>>()
         .join(", ");
-    let script = format!(
-        "DELETE FROM projection_routine_flow_links WHERE link_id IN ({list});"
-    );
+    let script = format!("DELETE FROM projection_routine_flow_links WHERE link_id IN ({list});");
     if sqlite_exec(ctx, &script).await.is_err() {
         eprintln!("rpc: routine flow link disconnect failed");
         return Err(RpcError::host_error("cannot disconnect the agents"));
@@ -1137,7 +1149,10 @@ mod tests {
             "{frame}"
         );
         assert_eq!(routines[0]["steps"], json!([]), "{frame}");
-        assert!(body["links"].as_array().expect("links").is_empty(), "{frame}");
+        assert!(
+            body["links"].as_array().expect("links").is_empty(),
+            "{frame}"
+        );
 
         // A second save overwrites the same node instead of adding a row.
         let frame = rpc_frame(
@@ -1174,9 +1189,16 @@ mod tests {
         )
         .await;
         assert_eq!(frame["result"]["body"]["positions"], json!([]), "{frame}");
-        assert_eq!(frame["result"]["body"]["placedAgentIds"], json!([]), "{frame}");
         assert_eq!(
-            db_query(&dir, "SELECT COUNT(*) FROM projection_routine_flow_positions;"),
+            frame["result"]["body"]["placedAgentIds"],
+            json!([]),
+            "{frame}"
+        );
+        assert_eq!(
+            db_query(
+                &dir,
+                "SELECT COUNT(*) FROM projection_routine_flow_positions;"
+            ),
             "0"
         );
 
@@ -1209,7 +1231,10 @@ mod tests {
         assert_eq!(link["fromAgentId"], "agent-1", "{frame}");
         assert_eq!(link["toAgentId"], "agent-2", "{frame}");
         assert_eq!(link["instruction"], "continue the briefing", "{frame}");
-        assert!(!link["createdAt"].as_str().unwrap_or("").is_empty(), "{frame}");
+        assert!(
+            !link["createdAt"].as_str().unwrap_or("").is_empty(),
+            "{frame}"
+        );
 
         // It shows on the affected canvases, with the exact contract keys.
         for agent in ["agent-1", "agent-2"] {
@@ -1232,7 +1257,14 @@ mod tests {
             keys.sort_unstable();
             assert_eq!(
                 keys,
-                ["createdAt", "fromAgentId", "id", "instruction", "routineId", "toAgentId"],
+                [
+                    "createdAt",
+                    "fromAgentId",
+                    "id",
+                    "instruction",
+                    "routineId",
+                    "toAgentId"
+                ],
                 "{frame}"
             );
             assert_eq!(links[0]["id"], link_id, "{frame}");
@@ -1247,7 +1279,10 @@ mod tests {
         )
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
-        assert_eq!(frame["result"]["body"]["instruction"], "now with sources", "{frame}");
+        assert_eq!(
+            frame["result"]["body"]["instruction"], "now with sources",
+            "{frame}"
+        );
         assert_eq!(frame["result"]["body"]["id"], link_id, "{frame}");
 
         // Disconnect removes it; the canvas lists no links.

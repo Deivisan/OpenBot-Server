@@ -85,8 +85,8 @@ fn required_id(value: Option<&Value>) -> Option<String> {
 
 /// `{agentId, routineId}` of a request (or of a stored destination key).
 fn routine_ref(body: &Value) -> Result<(String, String), RpcError> {
-    let agent_id = required_id(body.get("agentId"))
-        .ok_or_else(|| invalid_request("agentId is required"))?;
+    let agent_id =
+        required_id(body.get("agentId")).ok_or_else(|| invalid_request("agentId is required"))?;
     let routine_id = required_id(body.get("routineId"))
         .ok_or_else(|| invalid_request("routineId is required"))?;
     Ok((agent_id, routine_id))
@@ -267,7 +267,10 @@ mod tests {
     fn ok(result: Result<Value, RpcError>) -> Value {
         match result {
             Ok(value) => value,
-            Err(error) => panic!("expected Ok, got {} ({}): {}", error.status, error.code, error.message),
+            Err(error) => panic!(
+                "expected Ok, got {} ({}): {}",
+                error.status, error.code, error.message
+            ),
         }
     }
 
@@ -286,8 +289,13 @@ mod tests {
     fn options_advertise_no_invented_connection() {
         let snapshot = options();
         // This host ships no Slack/Discord/Telegram connector: nothing to post to.
-        let connections = snapshot["connections"].as_array().expect("connections is an array");
-        assert!(connections.is_empty(), "no connection can be advertised: {snapshot}");
+        let connections = snapshot["connections"]
+            .as_array()
+            .expect("connections is an array");
+        assert!(
+            connections.is_empty(),
+            "no connection can be advertised: {snapshot}"
+        );
         // The declared platform set is present, unique and knows only the codec's values.
         let platforms: Vec<&str> = snapshot["platforms"]
             .as_array()
@@ -300,7 +308,9 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), platforms.len(), "platforms must not repeat");
-        assert!(platforms.iter().all(|platform| PLATFORMS.contains(platform)));
+        assert!(platforms
+            .iter()
+            .all(|platform| PLATFORMS.contains(platform)));
     }
 
     #[test]

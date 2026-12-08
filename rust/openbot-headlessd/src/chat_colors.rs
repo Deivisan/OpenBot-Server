@@ -93,10 +93,7 @@ fn parse_set_body(body: &Value) -> Result<(String, Option<String>), RpcError> {
     let object = body
         .as_object()
         .ok_or_else(|| invalid_request("invalid chat color request"))?;
-    if object
-        .keys()
-        .any(|key| key != "agentId" && key != "color")
-    {
+    if object.keys().any(|key| key != "agentId" && key != "color") {
         return Err(invalid_request("invalid chat color request"));
     }
     let agent_id = object
@@ -244,10 +241,16 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         let frame = rpc(&ctx, "POST", "/v1/chat-colors", json!({})).await;
-        assert_eq!(result_body(&frame).clone(), json!({"agents": [], "members": []}));
+        assert_eq!(
+            result_body(&frame).clone(),
+            json!({"agents": [], "members": []})
+        );
         // The read also answers to GET.
         let frame = rpc(&ctx, "GET", "/v1/chat-colors", json!({})).await;
-        assert_eq!(result_body(&frame).clone(), json!({"agents": [], "members": []}));
+        assert_eq!(
+            result_body(&frame).clone(),
+            json!({"agents": [], "members": []})
+        );
         // Nothing was written by a read.
         assert!(!dir.join("settings/chat-colors.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -282,8 +285,14 @@ mod tests {
         let frame = rpc(&ctx, "POST", "/v1/chat-colors", json!({})).await;
         let body = result_body(&frame).clone();
         assert_eq!(body["agents"].as_array().map(Vec::len), Some(2), "{frame}");
-        assert_eq!(body["agents"][0], json!({"agentId": "agent-1", "color": "#a1b2c3"}));
-        assert_eq!(body["agents"][1], json!({"agentId": "agent-2", "color": "#00ff10"}));
+        assert_eq!(
+            body["agents"][0],
+            json!({"agentId": "agent-1", "color": "#a1b2c3"})
+        );
+        assert_eq!(
+            body["agents"][1],
+            json!({"agentId": "agent-2", "color": "#00ff10"})
+        );
 
         // Null clears just that chat.
         let frame = rpc(

@@ -274,7 +274,15 @@ fn mime_for_name(name: &str) -> &'static str {
     }
 }
 
-fn file_row(id: &str, name: &str, size: u64, mime: &str, created_at: &str, status: &str, deletable: bool) -> Value {
+fn file_row(
+    id: &str,
+    name: &str,
+    size: u64,
+    mime: &str,
+    created_at: &str,
+    status: &str,
+    deletable: bool,
+) -> Value {
     let name = bounded(name, 255);
     let mime = bounded(mime, 255);
     let summary = crate::files::attachment_json(id, &name, size, &mime);
@@ -339,7 +347,15 @@ pub(super) fn list_files(base: &Path) -> Vec<Value> {
                 .unwrap_or_else(|_| EPOCH_AT.to_string());
             rows.insert(
                 id.clone(),
-                file_row(&id, &fname, md.len(), mime_for_name(&fname), &created, "available", true),
+                file_row(
+                    &id,
+                    &fname,
+                    md.len(),
+                    mime_for_name(&fname),
+                    &created,
+                    "available",
+                    true,
+                ),
             );
             break;
         }
@@ -415,16 +431,12 @@ fn nearest_existing(path: &Path) -> PathBuf {
 /// canonicalisation failure, reports "not deletable" (`false`): never
 /// treated as allowed.
 fn is_deletable_attachment(path: &Path, drafts: &Path, id: &str) -> bool {
-    let (Ok(real_path), Ok(real_drafts)) =
-        (fs::canonicalize(path), fs::canonicalize(drafts))
+    let (Ok(real_path), Ok(real_drafts)) = (fs::canonicalize(path), fs::canonicalize(drafts))
     else {
         return false;
     };
     let parent = real_path.parent();
-    parent.is_some_and(|p| {
-        p.starts_with(&real_drafts)
-            && p.file_name().is_some_and(|n| n == id)
-    })
+    parent.is_some_and(|p| p.starts_with(&real_drafts) && p.file_name().is_some_and(|n| n == id))
 }
 
 /// Parses `df -k -P` output: `Filesystem 1K-blocks Used Available ...`.
@@ -437,8 +449,14 @@ fn parse_df_k(text: &str) -> (Option<u64>, Option<u64>) {
         if fields.len() < 4 {
             continue;
         }
-        let total = fields[1].parse::<u64>().ok().and_then(|k| k.checked_mul(1024));
-        let free = fields[3].parse::<u64>().ok().and_then(|k| k.checked_mul(1024));
+        let total = fields[1]
+            .parse::<u64>()
+            .ok()
+            .and_then(|k| k.checked_mul(1024));
+        let free = fields[3]
+            .parse::<u64>()
+            .ok()
+            .and_then(|k| k.checked_mul(1024));
         if total.is_some() || free.is_some() {
             return (free, total);
         }
@@ -448,11 +466,7 @@ fn parse_df_k(text: &str) -> (Option<u64>, Option<u64>) {
 
 fn disk_usage(path: &Path) -> (Option<u64>, Option<u64>) {
     let probe = nearest_existing(path);
-    let Ok(output) = Command::new("df")
-        .args(["-k", "-P"])
-        .arg(&probe)
-        .output()
-    else {
+    let Ok(output) = Command::new("df").args(["-k", "-P"]).arg(&probe).output() else {
         return (None, None);
     };
     if !output.status.success() {
@@ -484,7 +498,9 @@ struct UsageRequest {
 
 fn parse_usage_request(body: &Value) -> Result<UsageRequest, StorageError> {
     if body.as_object().is_none() {
-        return Err(StorageError::invalid("storage usage request must be an object"));
+        return Err(StorageError::invalid(
+            "storage usage request must be an object",
+        ));
     }
     let scope = body
         .get("scope")
@@ -515,12 +531,7 @@ fn parse_usage_request(body: &Value) -> Result<UsageRequest, StorageError> {
 /// Blocking half of `usage` (P0.1): recursive scans, draft listing and the
 /// `df` probe — filesystem and subprocess work that must never run on the
 /// async runtime.
-fn usage_blocking(
-    base: &Path,
-    workdir: &Path,
-    db: &Path,
-    request: &UsageRequest,
-) -> Value {
+fn usage_blocking(base: &Path, workdir: &Path, db: &Path, request: &UsageRequest) -> Value {
     let UsageRequest {
         scope,
         agent_id,
@@ -606,7 +617,11 @@ fn usage_blocking(
             (
                 vec![
                     breakdown_row("workspaces", workspace_scan(workdir, base, db).bytes, false),
-                    breakdown_row("attachments", scan_dir(&base.join("attachment-drafts")).bytes, false),
+                    breakdown_row(
+                        "attachments",
+                        scan_dir(&base.join("attachment-drafts")).bytes,
+                        false,
+                    ),
                     breakdown_row("generated", scan_dir(&base.join("generated")).bytes, false),
                     breakdown_row("chats", db_bytes(db), false),
                     breakdown_row("downloads", scan_dir(&base.join("downloads")).bytes, false),
@@ -723,10 +738,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).expect("create scratch dir");
         dir
     }
@@ -776,8 +788,7 @@ mod tests {
             .expect("breakdown array")
             .iter()
             .find(|row| row["category"] == category)
-            .unwrap_or_else(|| panic!("category {category} present"))
-            ["bytes"]
+            .unwrap_or_else(|| panic!("category {category} present"))["bytes"]
             .as_u64()
             .expect("bytes is a number")
     }
@@ -799,7 +810,14 @@ mod tests {
         write(&dir.join("logs/app.log"), 5);
         write(&dir.join("extra.txt"), 3);
 
-        let frame = rpc(&ctx, "s1", "POST", "/v1/storage/usage", json!({"scope": "host"})).await;
+        let frame = rpc(
+            &ctx,
+            "s1",
+            "POST",
+            "/v1/storage/usage",
+            json!({"scope": "host"}),
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         let body = &frame["result"]["body"];
         assert_eq!(body["scope"], "host");
@@ -852,7 +870,14 @@ mod tests {
         assert_eq!(agents[0]["fileCount"], 1);
 
         // Agent scope without agentId is invalid (ipc-storage parse rule).
-        let frame = rpc(&ctx, "s3", "POST", "/v1/storage/usage", json!({"scope": "agent"})).await;
+        let frame = rpc(
+            &ctx,
+            "s3",
+            "POST",
+            "/v1/storage/usage",
+            json!({"scope": "agent"}),
+        )
+        .await;
         assert_eq!(frame["error"]["code"], "invalid_request");
         assert_eq!(frame["error"]["status"], 400);
         let _ = fs::remove_dir_all(&dir);
@@ -1003,7 +1028,12 @@ mod tests {
             Ok(body) => body,
             Err(error) => panic!("usage answers: {} ({})", error.message, error.status),
         };
-        let mut keys: Vec<&str> = body.as_object().expect("object").keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort_unstable();
         assert_eq!(
             keys,
@@ -1026,7 +1056,9 @@ mod tests {
         assert!(body["conversationId"].is_null());
         assert!(body["scannedAt"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(body["freeBytes"].as_u64().is_some_and(|n| n > 0));
-        assert!(body["conversations"].as_array().is_some_and(|c| c.is_empty()));
+        assert!(body["conversations"]
+            .as_array()
+            .is_some_and(|c| c.is_empty()));
         assert_eq!(body["truncated"], false);
         let categories: Vec<&str> = body["breakdown"]
             .as_array()
@@ -1054,7 +1086,12 @@ mod tests {
         assert_eq!(body["agents"].as_array().expect("agents array").len(), 0);
         let files = body["files"].as_array().expect("files array");
         assert_eq!(files.len(), 1, "{body}");
-        let mut file_keys: Vec<&str> = files[0].as_object().expect("file object").keys().map(String::as_str).collect();
+        let mut file_keys: Vec<&str> = files[0]
+            .as_object()
+            .expect("file object")
+            .keys()
+            .map(String::as_str)
+            .collect();
         file_keys.sort_unstable();
         assert_eq!(
             file_keys,
@@ -1110,14 +1147,25 @@ mod tests {
             "att9",
         ));
         write(&drafts.join("att9/real.txt"), 4);
-        assert!(is_deletable_attachment(&drafts.join("att9/real.txt"), &drafts, "att9"));
+        assert!(is_deletable_attachment(
+            &drafts.join("att9/real.txt"),
+            &drafts,
+            "att9"
+        ));
         assert!(!is_deletable_attachment(
             &drafts.join("att9/missing.txt"),
             &drafts,
             "att9",
         ));
 
-        let frame = rpc(&ctx, "l1", "POST", "/v1/storage/usage", json!({"scope": "host"})).await;
+        let frame = rpc(
+            &ctx,
+            "l1",
+            "POST",
+            "/v1/storage/usage",
+            json!({"scope": "host"}),
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         let body = &frame["result"]["body"];
         let files = body["files"].as_array().expect("files array");

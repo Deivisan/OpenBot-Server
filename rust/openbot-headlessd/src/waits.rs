@@ -137,7 +137,11 @@ async fn emit_waits_changed(ctx: &Ctx, agent_id: &str) {
         ctx.events.as_ref(),
         list(ctx, &json!({"agentId": agent_id})).await,
     ) {
-        let _ = emit_event(events, json!({"type": "waits-changed", "snapshot": snapshot})).await;
+        let _ = emit_event(
+            events,
+            json!({"type": "waits-changed", "snapshot": snapshot}),
+        )
+        .await;
     }
 }
 
@@ -280,7 +284,13 @@ mod tests {
 
         // No producer lands waits yet: the listing is honestly empty
         // (and creating the table lazily must not fail).
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-waits/list", json!({"agentId": "agent-1"})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-waits/list",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         let body = &frame["result"]["body"];
         assert_eq!(body["agentId"], "agent-1", "{frame}");
@@ -304,7 +314,13 @@ mod tests {
 
         // Unknown agent keeps the surfaces' agent_not_found 404 on both
         // routes.
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-waits/list", json!({"agentId": "nope"})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-waits/list",
+            json!({"agentId": "nope"}),
+        )
+        .await;
         assert_eq!(frame["error"]["status"], 404, "{frame}");
         assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
         let frame = rpc_frame(
@@ -327,16 +343,30 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         // The table does not exist until the first call creates it.
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-waits/list", json!({"agentId": "agent-1"})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-waits/list",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
 
         insert_wait(&dir, "wait-old", "2026-01-01T00:00:00.000Z");
         insert_wait(&dir, "wait-new", "2026-01-02T00:00:00.000Z");
 
         // Newest first, with the full wire shape.
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-waits/list", json!({"agentId": "agent-1"})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-waits/list",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
-        let waits = frame["result"]["body"]["waits"].as_array().expect("waits array");
+        let waits = frame["result"]["body"]["waits"]
+            .as_array()
+            .expect("waits array");
         assert_eq!(waits.len(), 2, "{frame}");
         assert_eq!(waits[0]["id"], "wait-new", "{frame}");
         assert_eq!(waits[0]["agentId"], "agent-1", "{frame}");
@@ -367,8 +397,16 @@ mod tests {
             ),
             "1"
         );
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-waits/list", json!({"agentId": "agent-1"})).await;
-        let waits = frame["result"]["body"]["waits"].as_array().expect("waits array");
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-waits/list",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
+        let waits = frame["result"]["body"]["waits"]
+            .as_array()
+            .expect("waits array");
         assert_eq!(waits.len(), 1, "{frame}");
         assert_eq!(waits[0]["id"], "wait-old", "{frame}");
 

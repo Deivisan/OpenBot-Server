@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::aead::KeyInit;
+use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::Aes256Gcm;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -70,7 +70,9 @@ pub(crate) fn user_data_dir() -> PathBuf {
 fn load_key(dir: &Path) -> Result<[u8; 32]> {
     let text = std::fs::read_to_string(dir.join("secret-storage.key"))
         .context("secret-storage.key unreadable")?;
-    let bytes = B64.decode(text.trim()).context("secret-storage.key is not base64")?;
+    let bytes = B64
+        .decode(text.trim())
+        .context("secret-storage.key is not base64")?;
     if bytes.len() != 32 {
         bail!("secret-storage.key has invalid length");
     }
@@ -89,19 +91,19 @@ fn decrypt_obk1(dir: &Path, blob: &[u8]) -> Result<Vec<u8>> {
     let nonce = aes_gcm::Nonce::from_slice(&blob[4..16]);
     let mut ct = blob[32..].to_vec();
     ct.extend_from_slice(&blob[16..32]);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("invalid session key"))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("invalid session key"))?;
     cipher
-        .decrypt(nonce, Payload {
-            msg: &ct,
-            aad: &[],
-        })
+        .decrypt(nonce, Payload { msg: &ct, aad: &[] })
         .map_err(|_| anyhow::anyhow!("session decrypt failed"))
 }
 
 fn load_session(dir: &Path) -> Result<Session> {
     let text = std::fs::read_to_string(dir.join("openbot-central-auth-v1.bin"))
         .context("central auth session unreadable")?;
-    let blob = B64.decode(text.trim()).context("central auth session is not base64")?;
+    let blob = B64
+        .decode(text.trim())
+        .context("central auth session is not base64")?;
     let plain = decrypt_obk1(dir, &blob)?;
     let value: Value = serde_json::from_slice(&plain).context("session plaintext is not JSON")?;
     let token = value
@@ -137,7 +139,10 @@ fn load_identity(dir: &Path) -> Result<Identity> {
     let text = std::fs::read_to_string(dir.join("openbot-team-server-v2.json"))
         .context("team store unreadable")?;
     let value: Value = serde_json::from_str(&text).context("team store is not JSON")?;
-    let active = value.get("activeAccountId").and_then(Value::as_str).unwrap_or("");
+    let active = value
+        .get("activeAccountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let hosts = value
         .get("hosts")
         .and_then(Value::as_array)
@@ -148,7 +153,10 @@ fn load_identity(dir: &Path) -> Result<Identity> {
             !active.is_empty()
                 && h.get("members")
                     .and_then(Value::as_array)
-                    .map(|ms| ms.iter().any(|m| m.get("accountId").and_then(Value::as_str) == Some(active)))
+                    .map(|ms| {
+                        ms.iter()
+                            .any(|m| m.get("accountId").and_then(Value::as_str) == Some(active))
+                    })
                     .unwrap_or(false)
         })
         .or_else(|| hosts.first())
@@ -194,11 +202,7 @@ fn load_identity(dir: &Path) -> Result<Identity> {
 
 async fn fetch_bearer(client: &reqwest::Client, session: &Session) -> String {
     let url = format!("{}/v1/auth/access-token", session.api_url);
-    let issued = client
-        .post(&url)
-        .bearer_auth(&session.token)
-        .send()
-        .await;
+    let issued = client.post(&url).bearer_auth(&session.token).send().await;
     if let Ok(resp) = issued {
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
@@ -335,7 +339,12 @@ async fn prepare(dir: &Path) -> Result<(Session, Identity, reqwest::Client, Stri
 
 /// Register + ticket once, then (with OPENBOT_HEADLESS_SIGNAL=1) hold the
 /// Signal socket open, re-issuing a ticket on every reconnect.
-pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBuf, turn: Arc<tokio::sync::Mutex<()>>) {
+pub async fn run(
+    state: Arc<Mutex<PublishState>>,
+    acp: Arc<Acp>,
+    workdir: PathBuf,
+    turn: Arc<tokio::sync::Mutex<()>>,
+) {
     let dir = user_data_dir();
     let (session, identity, client, machine_token) = loop {
         match prepare(&dir).await {
@@ -369,14 +378,15 @@ pub async fn run(state: Arc<Mutex<PublishState>>, acp: Arc<Acp>, workdir: PathBu
     tokio::spawn(crate::rpc::scheduler_loop(std::sync::Arc::new(ctx.clone())));
     loop {
         let bearer = fetch_bearer(&client, &session).await;
-        let (signal_url, ticket) = match ticket(&client, &session, &identity, &bearer, &machine_token).await {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("[remote] ticket failed: {e:#}");
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                continue;
-            }
-        };
+        let (signal_url, ticket) =
+            match ticket(&client, &session, &identity, &bearer, &machine_token).await {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("[remote] ticket failed: {e:#}");
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+            };
         eprintln!(
             "[remote] ticket ok signalUrl_present={} ticket_len={}",
             !signal_url.is_empty(),

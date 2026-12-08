@@ -124,8 +124,7 @@ fn reclaim_stale(guard: &mut HashMap<String, QueueState>) {
     }
 }
 
-static QUEUES: std::sync::OnceLock<Mutex<HashMap<String, QueueState>>> =
-    std::sync::OnceLock::new();
+static QUEUES: std::sync::OnceLock<Mutex<HashMap<String, QueueState>>> = std::sync::OnceLock::new();
 
 fn queues() -> &'static Mutex<HashMap<String, QueueState>> {
     QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -356,7 +355,10 @@ pub async fn finish(agent_id: &str, delivery_id: &str) {
     if let Some(state) = guard.get_mut(agent_id) {
         state.entries.retain(|entry| entry.id != delivery_id);
     }
-    if crate::queue_store::delete(agent_id, delivery_id).await.is_err() {
+    if crate::queue_store::delete(agent_id, delivery_id)
+        .await
+        .is_err()
+    {
         eprintln!("queue: mirror delete failed; the row may survive a restart");
     }
 }
@@ -370,7 +372,11 @@ pub async fn cancel(agent_id: &str, delivery_id: &str) -> bool {
         .entries
         .retain(|entry| !(entry.id == delivery_id && entry.status == "queued"));
     let removed = state.entries.len() != before;
-    if removed && crate::queue_store::delete(agent_id, delivery_id).await.is_err() {
+    if removed
+        && crate::queue_store::delete(agent_id, delivery_id)
+            .await
+            .is_err()
+    {
         eprintln!("queue: mirror delete failed; the row may survive a restart");
     }
     removed
@@ -689,7 +695,10 @@ mod tests {
         enqueue(&agent, entry("d1")).await;
         assert!(edit_begin(&agent, "d1", "e1").await);
 
-        assert!(!mark_running(&agent, "d1").await, "edited entry must not run");
+        assert!(
+            !mark_running(&agent, "d1").await,
+            "edited entry must not run"
+        );
         assert_eq!(snapshot(&agent).await["deliveries"][0]["status"], "queued");
 
         // The edit completes, then the entry is runnable again.
@@ -711,7 +720,10 @@ mod tests {
 
         // Stale note from a *previous* worker: the slot stays with us.
         note_stale_worker(&agent, epoch.wrapping_sub(1), Some("d1"));
-        assert!(claim_worker_epoch(&agent).await.is_none(), "slot still held");
+        assert!(
+            claim_worker_epoch(&agent).await.is_none(),
+            "slot still held"
+        );
         assert_eq!(snapshot(&agent).await["deliveries"][0]["status"], "running");
 
         // Our own note: the running entry goes back to queued and the next
@@ -745,7 +757,10 @@ mod tests {
         assert_eq!(deliveries[0]["text"], "persisted text", "{snapshot}");
         assert_eq!(deliveries[0]["position"], 1, "{snapshot}");
         assert_eq!(deliveries[0]["status"], "queued", "{snapshot}");
-        assert_eq!(deliveries[0]["clientMessageId"], "client-persist", "{snapshot}");
+        assert_eq!(
+            deliveries[0]["clientMessageId"], "client-persist",
+            "{snapshot}"
+        );
 
         // The worker's replay body is rebuilt from the stored fields.
         let reloaded = get(&agent, "d-persist").await.expect("rehydrated entry");
@@ -808,12 +823,10 @@ mod tests {
         assert_eq!(deliveries[1]["id"], "d2", "{snapshot}");
         assert_eq!(deliveries[1]["position"], 2, "{snapshot}");
         assert_eq!(deliveries[1]["clientMessageId"], "client-2", "{snapshot}");
-        assert!(
-            get(&agent, "d1")
-                .await
-                .expect("rehydrated entry")
-                .client_message_id
-                .is_none()
-        );
+        assert!(get(&agent, "d1")
+            .await
+            .expect("rehydrated entry")
+            .client_message_id
+            .is_none());
     }
 }

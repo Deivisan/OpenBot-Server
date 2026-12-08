@@ -380,7 +380,9 @@ fn alerts_value(alerts: &Alerts) -> Value {
 }
 
 pub fn alerts() -> Value {
-    let guard = alerts_state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guard = alerts_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     alerts_value(&guard)
 }
 
@@ -400,7 +402,9 @@ pub fn update_alerts(body: &Value) -> Result<Value, HostInfoError> {
         Some(Value::String(id)) if !id.is_empty() && id.len() <= 128 => Some(id.clone()),
         _ => return Err(HostInfoError::invalid("responsibleMemberId is invalid")),
     };
-    let mut guard = alerts_state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = alerts_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Alerts {
         disk_percent: disk,
         memory_percent: memory,

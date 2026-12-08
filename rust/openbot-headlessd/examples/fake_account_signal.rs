@@ -70,7 +70,9 @@ fn rand_hex(n: usize) -> String {
 
 /// SPKI PEM for a raw Ed25519 public key, byte-identical to app_sim's helper.
 fn spki_pem(pubkey: &[u8; 32]) -> String {
-    let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    let mut der = vec![
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
     der.extend_from_slice(pubkey);
     let b64 = B64.encode(&der);
     let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
@@ -104,8 +106,7 @@ fn now_secs() -> u64 {
 }
 
 fn sign_jwt(claims: &Value) -> Result<String> {
-    let key = EncodingKey::from_ec_pem(EC_PRIVATE_PEM.as_bytes())
-        .context("ec private key pem")?;
+    let key = EncodingKey::from_ec_pem(EC_PRIVATE_PEM.as_bytes()).context("ec private key pem")?;
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some(KID.to_string());
     encode(&header, claims, &key).context("encode jwt")
@@ -432,7 +433,9 @@ async fn shutdown_signal() {
 fn write_session(dir: &str, token: &str) -> Result<()> {
     let key_text = std::fs::read_to_string(format!("{dir}/secret-storage.key"))
         .context("read secret-storage.key")?;
-    let key = B64.decode(key_text.trim()).context("secret-storage.key base64")?;
+    let key = B64
+        .decode(key_text.trim())
+        .context("secret-storage.key base64")?;
     if key.len() != 32 {
         anyhow::bail!("secret-storage.key must be 32 bytes");
     }

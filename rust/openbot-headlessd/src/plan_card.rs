@@ -72,7 +72,9 @@ fn snapshot(doc: &Value, agent_id: &str) -> Value {
 /// Set `agents.<id>.own.quickAcknowledgement`, creating the path in place.
 fn set_own_quick_acknowledgement(doc: &mut Value, agent_id: &str, value: bool) {
     let root = doc.as_object_mut().expect("settings doc is an object");
-    let agents = root.entry("agents".to_string()).or_insert_with(|| json!({}));
+    let agents = root
+        .entry("agents".to_string())
+        .or_insert_with(|| json!({}));
     if !agents.is_object() {
         *agents = json!({});
     }
@@ -202,8 +204,16 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         // Nothing saved yet: the contract default (false) and nothing else.
-        let frame = rpc(&ctx, "/v1/admin/agents/plan-card", json!({"agentId": "agent-1"})).await;
-        assert_eq!(result_body(&frame).clone(), json!({"quickAcknowledgement": false}));
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/plan-card",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
+        assert_eq!(
+            result_body(&frame).clone(),
+            json!({"quickAcknowledgement": false})
+        );
 
         // Update true -> the response and the next read both say true.
         let frame = rpc(
@@ -212,13 +222,27 @@ mod tests {
             json!({"agentId": "agent-1", "quickAcknowledgement": true}),
         )
         .await;
-        assert_eq!(result_body(&frame).clone(), json!({"quickAcknowledgement": true}));
-        let frame = rpc(&ctx, "/v1/admin/agents/plan-card", json!({"agentId": "agent-1"})).await;
-        assert_eq!(result_body(&frame).clone(), json!({"quickAcknowledgement": true}));
+        assert_eq!(
+            result_body(&frame).clone(),
+            json!({"quickAcknowledgement": true})
+        );
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/plan-card",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
+        assert_eq!(
+            result_body(&frame).clone(),
+            json!({"quickAcknowledgement": true})
+        );
 
         // And it lands in the shared agent settings section (own value).
         let stored = settings::load(&ctx, SECTION);
-        assert_eq!(stored["agents"]["agent-1"]["own"]["quickAcknowledgement"], true);
+        assert_eq!(
+            stored["agents"]["agent-1"]["own"]["quickAcknowledgement"],
+            true
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -229,7 +253,12 @@ mod tests {
         fixture_db(&dir);
         let ctx = ctx_for(&dir);
 
-        let frame = rpc(&ctx, "/v1/admin/agents/plan-card", json!({"agentId": "ghost"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/plan-card",
+            json!({"agentId": "ghost"}),
+        )
+        .await;
         assert_eq!(frame["error"]["status"], 404, "{frame}");
         assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
 
@@ -255,7 +284,10 @@ mod tests {
             // Missing/invalid agentId on both routes.
             ("/v1/admin/agents/plan-card", json!({})),
             ("/v1/admin/agents/plan-card", json!({"agentId": ""})),
-            ("/v1/admin/agents/plan-card/update", json!({"agentId": "agent-1"})),
+            (
+                "/v1/admin/agents/plan-card/update",
+                json!({"agentId": "agent-1"}),
+            ),
             // The boolean is required, not coercible.
             (
                 "/v1/admin/agents/plan-card/update",

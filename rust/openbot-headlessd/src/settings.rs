@@ -79,8 +79,11 @@ where
 /// same directory, fsync, rename over the target.
 pub(super) fn save(ctx: &Ctx, section: &str, value: &Value) -> Result<(), RpcError> {
     let path = section_path(ctx, section);
-    let text = serde_json::to_string(value).map_err(|_| RpcError::host_error("settings unavailable"))?;
-    let dir = path.parent().ok_or_else(|| RpcError::host_error("settings unavailable"))?;
+    let text =
+        serde_json::to_string(value).map_err(|_| RpcError::host_error("settings unavailable"))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| RpcError::host_error("settings unavailable"))?;
     let create = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
@@ -151,8 +154,17 @@ mod tests {
         let dir = scratch("settings-section");
         let ctx = ctx_for(&dir);
         assert_eq!(load(&ctx, "agent-settings"), json!({}));
-        save(&ctx, "agent-settings", &json!({"agents": {"a1": {"autoApprove": true}}})).map_err(|e| e.code).unwrap();
-        assert_eq!(load(&ctx, "agent-settings")["agents"]["a1"]["autoApprove"], true);
+        save(
+            &ctx,
+            "agent-settings",
+            &json!({"agents": {"a1": {"autoApprove": true}}}),
+        )
+        .map_err(|e| e.code)
+        .unwrap();
+        assert_eq!(
+            load(&ctx, "agent-settings")["agents"]["a1"]["autoApprove"],
+            true
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -197,7 +209,9 @@ mod tests {
     async fn mutate_error_leaves_file_untouched() {
         let dir = scratch("settings-mutate-error");
         let ctx = ctx_for(&dir);
-        save(&ctx, "mutate-error", &json!({"keep": true})).map_err(|e| e.code).unwrap();
+        save(&ctx, "mutate-error", &json!({"keep": true}))
+            .map_err(|e| e.code)
+            .unwrap();
         let path = section_path(&ctx, "mutate-error");
         let before = std::fs::read_to_string(&path).unwrap();
         let result = mutate(&ctx, "mutate-error", |doc| {

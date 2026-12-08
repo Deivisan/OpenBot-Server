@@ -807,11 +807,7 @@ mod tests {
         for path in [&a, &a_sub, &b, &c] {
             std::fs::create_dir_all(path).expect("mkdir");
         }
-        let (a_s, b_s, c_s) = (
-            dir_string(&a),
-            dir_string(&b),
-            dir_string(&c),
-        );
+        let (a_s, b_s, c_s) = (dir_string(&a), dir_string(&b), dir_string(&c));
         let a_sub_s = dir_string(&a_sub);
 
         // Empty read first: workspace is the workdir, shared is user-data.
@@ -845,7 +841,10 @@ mod tests {
         .await;
         let body = result_body(&frame);
         assert_eq!(body["outcome"], "covered");
-        assert_eq!(body["coverage"], json!({"reason": "already-added", "folder": a_s}));
+        assert_eq!(
+            body["coverage"],
+            json!({"reason": "already-added", "folder": a_s})
+        );
 
         let frame = rpc(
             &ctx,
@@ -972,7 +971,8 @@ mod tests {
             )
             .await;
             assert_eq!(
-                result_body(&frame)["outcome"], "added",
+                result_body(&frame)["outcome"],
+                "added",
                 "add {path} failed: {frame}"
             );
         }
@@ -1006,7 +1006,8 @@ mod tests {
             )
             .await;
             assert_eq!(
-                result_body(&frame)["outcome"], "excluded",
+                result_body(&frame)["outcome"],
+                "excluded",
                 "exclude {path} failed: {frame}"
             );
         }
@@ -1036,13 +1037,22 @@ mod tests {
         // Codec shape: required agentId, exact key sets, path bounds.
         assert_invalid(&rpc(&ctx, "/v1/admin/agents/folders", json!({})).await);
         assert_invalid(
-            &rpc(&ctx, "/v1/admin/agents/folders", json!({"agentId": "a1", "extra": 1}))
-                .await,
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/folders",
+                json!({"agentId": "a1", "extra": 1}),
+            )
+            .await,
         );
         assert_invalid(&rpc(&ctx, "/v1/admin/agents/folders", json!({"agentId": ""})).await);
         assert_invalid(&rpc(&ctx, "/v1/admin/agents/folders", json!({"agentId": 123})).await);
         assert_invalid(
-            &rpc(&ctx, "/v1/admin/agents/folders/add", json!({"agentId": "a1"})).await,
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/folders/add",
+                json!({"agentId": "a1"}),
+            )
+            .await,
         );
         assert_invalid(
             &rpc(
@@ -1069,7 +1079,12 @@ mod tests {
             .await,
         );
         assert_invalid(
-            &rpc(&ctx, "/v1/admin/agents/folders/browse", json!({"agentId": "a1"})).await,
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/folders/browse",
+                json!({"agentId": "a1"}),
+            )
+            .await,
         );
         assert_invalid(
             &rpc(
@@ -1209,7 +1224,12 @@ mod tests {
 
         // The codec defines no existence error: an unknown agent reads an
         // empty state (200), never a 404.
-        let frame = rpc(&ctx, "/v1/admin/agents/folders", json!({"agentId": "ghost"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/folders",
+            json!({"agentId": "ghost"}),
+        )
+        .await;
         let body = result_body(&frame);
         assert_eq!(body["folders"], json!([]));
         assert_eq!(body["excluded"], json!([]));
@@ -1322,10 +1342,7 @@ mod tests {
         )
         .await;
         let body = result_body(&frame);
-        assert_eq!(
-            body["entries"].as_array().map(Vec::len),
-            Some(BROWSE_LIMIT)
-        );
+        assert_eq!(body["entries"].as_array().map(Vec::len), Some(BROWSE_LIMIT));
         assert_eq!(body["truncated"], true);
         assert_eq!(body["entries"][0]["name"], "d000");
 

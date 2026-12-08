@@ -85,75 +85,75 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-#[path = "tasks.rs"]
-mod tasks;
+#[path = "agent_folders.rs"]
+mod agent_folders;
 #[path = "agent_settings.rs"]
 mod agent_settings;
 #[path = "settings.rs"]
 mod settings;
-#[path = "agent_folders.rs"]
-mod agent_folders;
-#[path = "threads.rs"]
-mod threads;
+#[path = "tasks.rs"]
+mod tasks;
 #[path = "thread_archive.rs"]
 mod thread_archive;
 #[path = "thread_requests.rs"]
 mod thread_requests;
-#[path = "waits.rs"]
-mod waits;
 #[path = "thread_send.rs"]
 mod thread_send;
+#[path = "threads.rs"]
+mod threads;
+#[path = "waits.rs"]
+mod waits;
 // `pending-prompts-v1`: codec-shaped empty list, deliberately not announced —
 // this host's ACP client never holds a user-question request (it answers every
 // agent -> client call immediately). See the module header.
-#[path = "pending_prompts.rs"]
-mod pending_prompts;
-#[path = "chat_colors.rs"]
-mod chat_colors;
-#[path = "agent_access.rs"]
-mod agent_access;
-#[path = "file_search.rs"]
-mod file_search;
-#[path = "thread_search.rs"]
-mod thread_search;
-#[path = "user_files.rs"]
-mod user_files;
-#[path = "agent_memories.rs"]
-mod agent_memories;
-#[path = "unread_from.rs"]
-mod unread_from;
-#[path = "chat_history.rs"]
-mod chat_history;
 #[path = "active_queues.rs"]
 mod active_queues;
-#[path = "plan_card.rs"]
-mod plan_card;
+#[path = "agent_access.rs"]
+mod agent_access;
+#[path = "agent_memories.rs"]
+mod agent_memories;
+#[path = "chat_colors.rs"]
+mod chat_colors;
+#[path = "chat_history.rs"]
+mod chat_history;
 #[path = "custom_agents.rs"]
 mod custom_agents;
-#[path = "routine_recovery.rs"]
-mod routine_recovery;
+#[path = "file_search.rs"]
+mod file_search;
+#[path = "pending_prompts.rs"]
+mod pending_prompts;
+#[path = "plan_card.rs"]
+mod plan_card;
 #[path = "routine_actions.rs"]
 mod routine_actions;
+#[path = "routine_recovery.rs"]
+mod routine_recovery;
+#[path = "thread_search.rs"]
+mod thread_search;
+#[path = "unread_from.rs"]
+mod unread_from;
+#[path = "user_files.rs"]
+mod user_files;
 
 // `queue-hold-v1` projection, compiled and unit-tested but deliberately not
 // called and not announced: this host has no provider-restart/sign-in hold
 // source, so the field would never appear. See the module header.
 #[path = "queue_hold.rs"]
 mod queue_hold;
-#[path = "routines_once.rs"]
-mod routines_once;
 #[path = "routine_flows.rs"]
 mod routine_flows;
+#[path = "routines_once.rs"]
+mod routines_once;
 
 #[path = "routine_results.rs"]
 mod routine_results;
 
+#[path = "backup_models.rs"]
+mod backup_models;
 #[path = "instructions.rs"]
 mod instructions;
 #[path = "models.rs"]
 mod models;
-#[path = "backup_models.rs"]
-mod backup_models;
 
 #[path = "cache_settings.rs"]
 mod cache_settings;
@@ -289,7 +289,11 @@ fn is_operation(value: &str) -> bool {
         _ => return false,
     }
     value.len() <= 128
-        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+        && bytes.all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
+        })
 }
 
 /// Spec §4.4 floor: a peer without the v10 baseline marker or the v9
@@ -391,7 +395,10 @@ pub async fn handle(
                 Ok(frame) => match valid_request_id(&frame) {
                     Some(request_id) => {
                         let error = RpcError::unsupported("unsupported channel");
-                        vec![(channel.to_string(), Payload::Text(error_frame(&request_id, &error)))]
+                        vec![(
+                            channel.to_string(),
+                            Payload::Text(error_frame(&request_id, &error)),
+                        )]
                     }
                     None => Vec::new(),
                 },
@@ -442,11 +449,15 @@ fn handle_file_chunk(ctx: &Ctx, bytes: &[u8]) -> Vec<(String, crate::signal::Pay
 /// Text-only convenience wrapper (tests).
 #[cfg(test)]
 pub async fn handle_text(ctx: &Ctx, channel: &str, payload: &str) -> Vec<(String, String)> {
-    handle(ctx, channel, crate::signal::Payload::Text(payload.to_string()))
-        .await
-        .into_iter()
-        .filter_map(|(kind, payload)| payload.text().map(|text| (kind, text.to_string())))
-        .collect()
+    handle(
+        ctx,
+        channel,
+        crate::signal::Payload::Text(payload.to_string()),
+    )
+    .await
+    .into_iter()
+    .filter_map(|(kind, payload)| payload.text().map(|text| (kind, text.to_string())))
+    .collect()
 }
 
 /// One in-flight request: waiters subscribe and receive the same response
@@ -520,7 +531,9 @@ fn idempotency_begin(request_id: &str) -> IdempotencyStart {
         return IdempotencyStart::Wait(Arc::clone(slot));
     }
     let slot = Arc::new(IdempotencySlot::new());
-    guard.in_flight.insert(request_id.to_string(), Arc::clone(&slot));
+    guard
+        .in_flight
+        .insert(request_id.to_string(), Arc::clone(&slot));
     IdempotencyStart::Run(slot)
 }
 
@@ -531,7 +544,9 @@ fn idempotency_finish(request_id: &str, slot: &Arc<IdempotencySlot>, frame: Stri
     if !cache {
         return;
     }
-    guard.entries.push_back((request_id.to_string(), frame.clone()));
+    guard
+        .entries
+        .push_back((request_id.to_string(), frame.clone()));
     guard.chars = guard.chars.saturating_add(frame.len());
     while guard.entries.len() > KEPT_RESPONSES || guard.chars > KEPT_RESPONSE_CHARS {
         let Some((_, old)) = guard.entries.pop_front() else {
@@ -600,19 +615,14 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, crate::signal::Pay
         match idempotency_begin(key) {
             IdempotencyStart::Cached(frame) => {
                 eprintln!("rpc: op={operation} result=cached");
-                return vec![(
-                    "rpc".to_string(),
-                    crate::signal::Payload::Text(frame),
-                )];
+                return vec![("rpc".to_string(), crate::signal::Payload::Text(frame))];
             }
             IdempotencyStart::Wait(slot) => {
                 eprintln!("rpc: op={operation} result=joined");
                 return slot
                     .wait()
                     .await
-                    .map(|frame| {
-                        text_frames(vec![("rpc".to_string(), frame)])
-                    })
+                    .map(|frame| text_frames(vec![("rpc".to_string(), frame)]))
                     .unwrap_or_default();
             }
             IdempotencyStart::Run(slot) => run_slot = Some(slot),
@@ -635,8 +645,11 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, crate::signal::Pay
             // Spec SS3.2/SS4.1: a logical frame over the 2 MiB JSON limit
             // is never sent; answer `response_too_large` (413) instead.
             if frame.len() > MAX_JSON_FRAME_BYTES {
-                let error =
-                    RpcError::new("response_too_large", "response frame exceeds the JSON limit", 413);
+                let error = RpcError::new(
+                    "response_too_large",
+                    "response frame exceeds the JSON limit",
+                    413,
+                );
                 text_frames(error_response(&request_id, &error))
             } else {
                 // Same bound for text frames produced alongside the response;
@@ -649,10 +662,7 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, crate::signal::Pay
                     _ => true,
                 });
                 cacheable = true;
-                frames.push((
-                    "rpc".to_string(),
-                    crate::signal::Payload::Text(frame),
-                ));
+                frames.push(("rpc".to_string(), crate::signal::Payload::Text(frame)));
                 frames
             }
         }
@@ -685,7 +695,9 @@ async fn dispatch_http(
     payload: &Value,
 ) -> Result<(Value, Vec<(String, crate::signal::Payload)>), RpcError> {
     let Some(object) = payload.as_object() else {
-        return Err(RpcError::unsupported("http.request payload is not an object"));
+        return Err(RpcError::unsupported(
+            "http.request payload is not an object",
+        ));
     };
     let method = object
         .get("method")
@@ -728,10 +740,7 @@ async fn dispatch_http(
     // Query params live in the path string (Bun handlers read them from
     // `url.searchParams`, e.g. conversation-page `before`/`around`/`limit`).
     let query = query_params(raw_path);
-    eprintln!(
-        "rpc: http {method} {}",
-        truncate_chars(&normalized, 256)
-    );
+    eprintln!("rpc: http {method} {}", truncate_chars(&normalized, 256));
     // Protocol floor (spec SS4.4): without the v10 baseline marker
     // (`capability-baseline-v1`) or the v9 long-capability-lists marker
     // (`long-capability-lists-v1`) the peer is below protocol 9, which this
@@ -874,7 +883,9 @@ async fn dispatch_http(
         }
         ("GET", ["v1", "agents"]) => {
             let agents = load_agents(ctx).await.map(|rows| {
-                rows.iter().map(|row| row.bot.clone()).collect::<Vec<Value>>()
+                rows.iter()
+                    .map(|row| row.bot.clone())
+                    .collect::<Vec<Value>>()
             })?;
             Ok((http_result(200, Value::Array(agents)), Vec::new()))
         }
@@ -902,9 +913,7 @@ async fn dispatch_http(
         // refusal Bun makes when its custom-agent service is absent.
         ("POST", ["v1", "admin", "custom-agents", "list"])
         | ("POST", ["v1", "admin", "custom-agents", "save"])
-        | ("POST", ["v1", "admin", "custom-agents", "delete"]) => {
-            Err(custom_agents::unavailable())
-        }
+        | ("POST", ["v1", "admin", "custom-agents", "delete"]) => Err(custom_agents::unavailable()),
         ("GET", ["v1", "agents", "status"]) => {
             // Minimal v1 agent-status shape (SS4.2). `fullAccess` is asserted
             // true because the ACP agent here runs with the host's full
@@ -955,8 +964,8 @@ async fn dispatch_http(
             // `queue-changed` event announces the new snapshot, and the
             // per-agent worker drains the queue in order through the same
             // `send_chat` path.
-            let idle = !crate::queue::is_busy(agent_id).await
-                && matches!(ctx.turn.try_lock(), Ok(_guard));
+            let idle =
+                !crate::queue::is_busy(agent_id).await && matches!(ctx.turn.try_lock(), Ok(_guard));
             if idle {
                 let sent = send_chat(ctx, request_id, agent_id, &body).await?;
                 // Bun `route-agent-conversation` answers 202 with the queued
@@ -974,7 +983,10 @@ async fn dispatch_http(
                         "position": 1,
                     }],
                 });
-                Ok((http_result(202, result_body), text_frames(sent.event_frames)))
+                Ok((
+                    http_result(202, result_body),
+                    text_frames(sent.event_frames),
+                ))
             } else {
                 // A queued post for an agent that does not exist would 202 and
                 // then die inside the worker; reject it here.
@@ -1004,7 +1016,10 @@ async fn dispatch_http(
             // means no session was warm (nothing to stop).
             let cancelled = ctx.acp.cancel().await;
             eprintln!("rpc: interrupt cancelled={cancelled}");
-            Ok((http_result(200, json!({"ok": true, "cancelled": cancelled})), Vec::new()))
+            Ok((
+                http_result(200, json!({"ok": true, "cancelled": cancelled})),
+                Vec::new(),
+            ))
         }
         ("POST", ["v1", "agents", agent_id, "retry-turn"])
         | ("POST", ["v1", "agents", agent_id, "retry-turn", "model"]) => {
@@ -1045,7 +1060,10 @@ async fn dispatch_http(
                         }
                     }
                     let sent = send_chat(ctx, request_id, agent_id, &json!({"text": text})).await?;
-                    Ok((http_result(200, json!({"ok": true})), text_frames(sent.event_frames)))
+                    Ok((
+                        http_result(200, json!({"ok": true})),
+                        text_frames(sent.event_frames),
+                    ))
                 }
                 None => Err(RpcError::new("not_found", "no user message to retry", 404)),
             }
@@ -1093,11 +1111,19 @@ async fn dispatch_http(
                 .and_then(Value::as_str)
                 .filter(|id| is_identifier(id))
                 .map(str::to_string);
-            match mark_conversation_read(ctx, agent_id, if read { through.as_deref() } else { None }, read)
-                .await
+            match mark_conversation_read(
+                ctx,
+                agent_id,
+                if read { through.as_deref() } else { None },
+                read,
+            )
+            .await
             {
                 Ok(state) => Ok((http_result(200, state), Vec::new())),
-                Err(_) => Ok((http_result(200, empty_read_state(Value::String(agent_id.to_string()))), Vec::new())),
+                Err(_) => Ok((
+                    http_result(200, empty_read_state(Value::String(agent_id.to_string()))),
+                    Vec::new(),
+                )),
             }
         }
         // Agent memories: list/create/update/delete (agent-memories-v1).
@@ -1153,47 +1179,66 @@ async fn dispatch_http(
         // `site`; the selection state is backed by
         // `agent_memory_selections`; `inclusion` is the revision-checked
         // toggle.
-        ("POST", ["v1", "agent-memories", "page"]) => {
-            Ok((http_result(200, agent_memories::memory_page(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-memories", "selection"]) => {
-            Ok((http_result(200, agent_memories::memory_selection(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-memories", "inclusion"]) => {
-            Ok((http_result(200, agent_memories::memory_inclusion(ctx, &body).await?), Vec::new()))
-        }
+        ("POST", ["v1", "agent-memories", "page"]) => Ok((
+            http_result(200, agent_memories::memory_page(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-memories", "selection"]) => Ok((
+            http_result(200, agent_memories::memory_selection(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-memories", "inclusion"]) => Ok((
+            http_result(200, agent_memories::memory_inclusion(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Per-agent backup model order (agent-backup-models-v1): read the
         // configured fallback chain, or replace/clear it. The settings
         // shape is `{backupModels, usageLimitReturn}`; `backupModels` is
         // `null` until configured (the codec marks it nullable).
-        ("POST", ["v1", "admin", "agents", "backup-models"]) => {
-            Ok((http_result(200, backup_models::backup_models_settings(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "backup-models", "update"]) => {
-            Ok((http_result(200, backup_models::backup_models_update(ctx, &body).await?), Vec::new()))
-        }
+        ("POST", ["v1", "admin", "agents", "backup-models"]) => Ok((
+            http_result(
+                200,
+                backup_models::backup_models_settings(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "backup-models", "update"]) => Ok((
+            http_result(200, backup_models::backup_models_update(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Agent session settings (agent-session-settings-v1): the ACP
         // `configOptions` snapshot plus this agent's persisted overrides.
         ("POST", ["v1", "admin", "agents", "session-settings"]) => {
             let agent_id = session_settings_agent_id(ctx, &body).await?;
-            Ok((http_result(200, session_settings_body(ctx, &agent_id).await), Vec::new()))
+            Ok((
+                http_result(200, session_settings_body(ctx, &agent_id).await),
+                Vec::new(),
+            ))
         }
         ("POST", ["v1", "admin", "agents", "session-settings", "set"]) => {
             let agent_id = session_settings_agent_id(ctx, &body).await?;
             let setting_id = session_setting_id(&body)?;
             let value = match body.get("value") {
                 Some(Value::Bool(flag)) => Value::Bool(*flag),
-                Some(Value::String(text)) if text.chars().count() <= 4096 => Value::String(text.clone()),
+                Some(Value::String(text)) if text.chars().count() <= 4096 => {
+                    Value::String(text.clone())
+                }
                 _ => return Err(invalid_request("value is invalid")),
             };
             set_session_setting(ctx, &agent_id, &setting_id, &value).await?;
-            Ok((http_result(200, session_settings_body(ctx, &agent_id).await), Vec::new()))
+            Ok((
+                http_result(200, session_settings_body(ctx, &agent_id).await),
+                Vec::new(),
+            ))
         }
         ("POST", ["v1", "admin", "agents", "session-settings", "reset"]) => {
             let agent_id = session_settings_agent_id(ctx, &body).await?;
             let setting_id = session_setting_id(&body)?;
             reset_session_setting(ctx, &agent_id, &setting_id).await?;
-            Ok((http_result(200, session_settings_body(ctx, &agent_id).await), Vec::new()))
+            Ok((
+                http_result(200, session_settings_body(ctx, &agent_id).await),
+                Vec::new(),
+            ))
         }
         // New chat: rotate the agent's thread and drop the ACP session so the
         // next turn starts with an empty context (context-reset-v1).
@@ -1229,36 +1274,49 @@ async fn dispatch_http(
         // agent-speed-v1 settings): handlers and the shared
         // `<userData>/settings/limits.json` store live in `limits.rs`. The
         // speed models list above stays on the ACP cache.
-        ("POST", ["v1", "admin", "host", "agent-memory-limit"]) => {
-            Ok((http_result(200, crate::limits::memory_limit_get(&ctx.user_data)), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "host", "agent-memory-limit", "update"]) => {
-            Ok((http_result(200, crate::limits::memory_limit_update(&ctx.user_data, &body)?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "task-limit"]) => {
-            Ok((http_result(200, crate::limits::task_limit_get(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "task-limit", "update"]) => {
-            Ok((http_result(200, crate::limits::task_limit_update(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-fast-mode"]) => {
-            Ok((http_result(200, crate::limits::fast_mode_get(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-fast-mode", "update"]) => {
-            Ok((http_result(200, crate::limits::fast_mode_update(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-speed"]) => {
-            Ok((http_result(200, crate::limits::speed_get(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-speed", "update"]) => {
-            Ok((http_result(200, crate::limits::speed_update(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-usage-limit", "list"]) => {
-            Ok((http_result(200, crate::limits::usage_limit_snapshot(&ctx.user_data)), Vec::new()))
-        }
-        ("POST", ["v1", "agent-usage-limit", "switch"]) => {
-            Ok((http_result(200, crate::limits::usage_limit_switch(ctx, &body).await?), Vec::new()))
-        }
+        ("POST", ["v1", "admin", "host", "agent-memory-limit"]) => Ok((
+            http_result(200, crate::limits::memory_limit_get(&ctx.user_data)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "agent-memory-limit", "update"]) => Ok((
+            http_result(
+                200,
+                crate::limits::memory_limit_update(&ctx.user_data, &body)?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "task-limit"]) => Ok((
+            http_result(200, crate::limits::task_limit_get(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "task-limit", "update"]) => Ok((
+            http_result(200, crate::limits::task_limit_update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-fast-mode"]) => Ok((
+            http_result(200, crate::limits::fast_mode_get(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-fast-mode", "update"]) => Ok((
+            http_result(200, crate::limits::fast_mode_update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-speed"]) => Ok((
+            http_result(200, crate::limits::speed_get(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-speed", "update"]) => Ok((
+            http_result(200, crate::limits::speed_update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-usage-limit", "list"]) => Ok((
+            http_result(200, crate::limits::usage_limit_snapshot(&ctx.user_data)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-usage-limit", "switch"]) => Ok((
+            http_result(200, crate::limits::usage_limit_switch(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Delete one message (the app gates this on message-delete-v1).
         ("POST", ["v1", "messages", "delete"]) => {
             let message_id = body
@@ -1415,12 +1473,14 @@ async fn dispatch_http(
         ("POST", ["v1", "agent-tasks", "stop"]) => {
             Ok((http_result(200, tasks::stop(ctx, &body).await?), Vec::new()))
         }
-        ("POST", ["v1", "agent-tasks", "close"]) => {
-            Ok((http_result(200, tasks::close(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-tasks", "reopen"]) => {
-            Ok((http_result(200, tasks::reopen(ctx, &body).await?), Vec::new()))
-        }
+        ("POST", ["v1", "agent-tasks", "close"]) => Ok((
+            http_result(200, tasks::close(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-tasks", "reopen"]) => Ok((
+            http_result(200, tasks::reopen(ctx, &body).await?),
+            Vec::new(),
+        )),
         ("POST", ["v1", "agent-tasks", "start"]) => {
             let (task, frames) = tasks::start(ctx, &body).await?;
             Ok((http_result(200, task), frames))
@@ -1514,33 +1574,40 @@ async fn dispatch_http(
             let state = load_ui_state(ctx);
             Ok((http_result(200, state_layout_snapshot(&state)), Vec::new()))
         }
-        ("POST", ["v1", "sidebar-folders", "actions"]) => {
-            Ok((http_result(200, route_sidebar_action(ctx, &body)?), Vec::new()))
-        }
+        ("POST", ["v1", "sidebar-folders", "actions"]) => Ok((
+            http_result(200, route_sidebar_action(ctx, &body)?),
+            Vec::new(),
+        )),
         ("GET" | "POST", ["v1", "hidden-agents"]) => {
             let state = load_ui_state(ctx);
             Ok((http_result(200, state_hidden_snapshot(&state)), Vec::new()))
         }
         // Agent folders (agent-folders-v1): per-agent extra folders and
         // folder exclusions, browsing included (`agent_folders.rs`).
-        ("POST", ["v1", "admin", "agents", "folders"]) => {
-            Ok((http_result(200, agent_folders::agent_folders_list(ctx, &body)?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "folders", "add"]) => {
-            Ok((http_result(200, agent_folders::agent_folders_add(ctx, &body)?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "folders", "remove"]) => {
-            Ok((http_result(200, agent_folders::agent_folders_remove(ctx, &body)?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "folders", "exclude"]) => {
-            Ok((http_result(200, agent_folders::agent_folders_exclude(ctx, &body)?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "folders", "include"]) => {
-            Ok((http_result(200, agent_folders::agent_folders_include(ctx, &body)?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "folders", "browse"]) => {
-            Ok((http_result(200, agent_folders::agent_folders_browse(ctx, &body)?), Vec::new()))
-        }
+        ("POST", ["v1", "admin", "agents", "folders"]) => Ok((
+            http_result(200, agent_folders::agent_folders_list(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "folders", "add"]) => Ok((
+            http_result(200, agent_folders::agent_folders_add(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "folders", "remove"]) => Ok((
+            http_result(200, agent_folders::agent_folders_remove(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "folders", "exclude"]) => Ok((
+            http_result(200, agent_folders::agent_folders_exclude(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "folders", "include"]) => Ok((
+            http_result(200, agent_folders::agent_folders_include(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "folders", "browse"]) => Ok((
+            http_result(200, agent_folders::agent_folders_browse(ctx, &body)?),
+            Vec::new(),
+        )),
         ("POST", ["v1", "hidden-agents", "set"]) => {
             Ok((http_result(200, route_hidden_set(ctx, &body)?), Vec::new()))
         }
@@ -1565,18 +1632,19 @@ async fn dispatch_http(
         ("POST", ["v1", "agent-notification-levels", "set"]) => {
             Ok((http_result(200, route_level_set(ctx, &body)?), Vec::new()))
         }
-        ("POST", ["v1", "agent-notification-levels", "server"]) => {
-            Ok((http_result(200, route_level_server(ctx, &body)?), Vec::new()))
-        }
-        ("GET", ["v1", "agents", "conversation-reads"]) => {
-            Ok((http_result(200, load_conversation_reads(ctx).await?), Vec::new()))
-        }
+        ("POST", ["v1", "agent-notification-levels", "server"]) => Ok((
+            http_result(200, route_level_server(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("GET", ["v1", "agents", "conversation-reads"]) => Ok((
+            http_result(200, load_conversation_reads(ctx).await?),
+            Vec::new(),
+        )),
         ("POST", ["v1", "admin", "background-processes", "list"]) => {
             // Walks /proc: filesystem work that must not run on a worker.
-            let processes =
-                tokio::task::spawn_blocking(crate::procs::list_processes)
-                    .await
-                    .unwrap_or_default();
+            let processes = tokio::task::spawn_blocking(crate::procs::list_processes)
+                .await
+                .unwrap_or_default();
             Ok((
                 http_result(200, json!({"processes": processes})),
                 Vec::new(),
@@ -1590,28 +1658,33 @@ async fn dispatch_http(
                 .to_string();
             // SIGTERM plus up to 3 s of waiting: blocking work, off the
             // async runtime so a stubborn child cannot stall other requests.
-            let stopped = tokio::task::spawn_blocking(move || crate::procs::stop_process(&id)).await;
+            let stopped =
+                tokio::task::spawn_blocking(move || crate::procs::stop_process(&id)).await;
             let outcome = match stopped {
                 Ok(result) => result,
-                Err(_) => Err(crate::procs::ProcsError::Host("stop task failed".to_string())),
+                Err(_) => Err(crate::procs::ProcsError::Host(
+                    "stop task failed".to_string(),
+                )),
             };
             match outcome {
                 Ok(()) => Ok((http_result(200, json!({})), Vec::new())),
-                Err(crate::procs::ProcsError::NotFound) => {
-                    Err(RpcError::new("not_found", "background process not found", 404))
-                }
+                Err(crate::procs::ProcsError::NotFound) => Err(RpcError::new(
+                    "not_found",
+                    "background process not found",
+                    404,
+                )),
                 Err(crate::procs::ProcsError::Forbidden) => Err(RpcError::new(
                     "forbidden",
                     "process was not started by this host",
                     403,
                 )),
-                Err(crate::procs::ProcsError::Host(message)) => {
-                    Err(RpcError::host_error(&message))
-                }
+                Err(crate::procs::ProcsError::Host(message)) => Err(RpcError::host_error(&message)),
             }
         }
         ("GET", ["v1", "browser", "tabs"]) => Ok((http_result(200, json!([])), Vec::new())),
-        ("GET", ["v1", "channels"]) => Ok((http_result(200, load_channels(ctx).await?), Vec::new())),
+        ("GET", ["v1", "channels"]) => {
+            Ok((http_result(200, load_channels(ctx).await?), Vec::new()))
+        }
         ("GET", ["v1", "remote-screen", "capabilities"]) => {
             Ok((http_result(200, remote_capabilities()), Vec::new()))
         }
@@ -1632,20 +1705,33 @@ async fn dispatch_http(
         ("GET" | "POST", ["v1", "agent-fast-mode", "models"]) => {
             Ok((http_result(200, json!({"models": []})), Vec::new()))
         }
-        ("POST", ["v1", "agent-model-inputs", "list"]) => {
-            Ok((http_result(200, models::route_model_inputs_list(ctx).await), Vec::new()))
-        }
+        ("POST", ["v1", "agent-model-inputs", "list"]) => Ok((
+            http_result(200, models::route_model_inputs_list(ctx).await),
+            Vec::new(),
+        )),
         ("POST", ["v1", "admin", "host", "model-visibility"]) => {
             let catalog = models::route_catalog(ctx).await;
-            Ok((http_result(200, models::route_visibility_settings(ctx, &catalog, &body)?), Vec::new()))
+            Ok((
+                http_result(
+                    200,
+                    models::route_visibility_settings(ctx, &catalog, &body)?,
+                ),
+                Vec::new(),
+            ))
         }
         ("POST", ["v1", "admin", "host", "model-visibility", "update"]) => {
             let catalog = models::route_catalog(ctx).await;
-            Ok((http_result(200, models::route_visibility_update(ctx, &catalog, &body)?), Vec::new()))
+            Ok((
+                http_result(200, models::route_visibility_update(ctx, &catalog, &body)?),
+                Vec::new(),
+            ))
         }
         ("POST", ["v1", "model-visibility", "listing"]) => {
             let catalog = models::route_catalog(ctx).await;
-            Ok((http_result(200, models::visibility_listing_from(ctx, &catalog)), Vec::new()))
+            Ok((
+                http_result(200, models::visibility_listing_from(ctx, &catalog)),
+                Vec::new(),
+            ))
         }
         ("GET" | "POST", ["v1", "model-steering", "list"]) => {
             Ok((http_result(200, model_steering(ctx).await), Vec::new()))
@@ -1657,7 +1743,10 @@ async fn dispatch_http(
                 .and_then(Value::as_str)
                 .filter(|id| is_identifier(id))
                 .ok_or_else(|| invalid_request("agentId is required"))?;
-            Ok((http_result(200, pinned_snapshot(ctx, agent_id).await), Vec::new()))
+            Ok((
+                http_result(200, pinned_snapshot(ctx, agent_id).await),
+                Vec::new(),
+            ))
         }
         ("POST", ["v1", "message-pins", "set"]) => {
             let agent_id = body
@@ -1676,7 +1765,10 @@ async fn dispatch_http(
                 .ok_or_else(|| invalid_request("pinned is required"))?;
             set_message_pin(ctx, agent_id, message_id, pinned).await?;
             notify_agent(ctx, "message-pins-changed", agent_id).await;
-            Ok((http_result(200, pinned_snapshot(ctx, agent_id).await), Vec::new()))
+            Ok((
+                http_result(200, pinned_snapshot(ctx, agent_id).await),
+                Vec::new(),
+            ))
         }
         // Agent routines: CRUD, manual test and run history. The scheduler in
         // `scheduler_loop` fires the due ones even with no app connected.
@@ -1712,42 +1804,55 @@ async fn dispatch_http(
         }
         // Agent threads (agent-threads-v1 / agent-thread-reads-v1 /
         // agent-thread-pages-v1): rename/delete, read state, older pages.
-        ("POST", ["v1", "agent-threads", "list-archived"]) => {
-            Ok((http_result(200, thread_archive::list_archived_threads(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-threads", "branches"]) => {
-            Ok((http_result(200, thread_archive::list_thread_branches(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-threads", "branch"]) => {
-            Ok((http_result(200, thread_archive::branch_thread(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-threads", "rename"]) => {
-            Ok((http_result(200, threads::rename_thread(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-threads", "delete"]) => {
-            Ok((http_result(200, threads::delete_thread(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-threads", "reads"]) => {
-            Ok((http_result(200, threads::list_thread_reads(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-threads", "read"]) => {
-            Ok((http_result(200, threads::mark_thread_read(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-threads", "read-older"]) => {
-            Ok((http_result(200, threads::read_older(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "agent-thread-requests", "list"]) => {
-            Ok((http_result(200, thread_requests::list(ctx, &body).await?), Vec::new()))
-        }
+        ("POST", ["v1", "agent-threads", "list-archived"]) => Ok((
+            http_result(
+                200,
+                thread_archive::list_archived_threads(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-threads", "branches"]) => Ok((
+            http_result(200, thread_archive::list_thread_branches(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-threads", "branch"]) => Ok((
+            http_result(200, thread_archive::branch_thread(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-threads", "rename"]) => Ok((
+            http_result(200, threads::rename_thread(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-threads", "delete"]) => Ok((
+            http_result(200, threads::delete_thread(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-threads", "reads"]) => Ok((
+            http_result(200, threads::list_thread_reads(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-threads", "read"]) => Ok((
+            http_result(200, threads::mark_thread_read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-threads", "read-older"]) => Ok((
+            http_result(200, threads::read_older(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-thread-requests", "list"]) => Ok((
+            http_result(200, thread_requests::list(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Agent waits (agent-waits-v1): open waits of an agent. No
         // producer lands waits yet, so the listing is honestly empty;
         // cancel stamps woken_at (unknown/already woken waits 404).
         ("POST", ["v1", "agent-waits", "list"]) => {
             Ok((http_result(200, waits::list(ctx, &body).await?), Vec::new()))
         }
-        ("POST", ["v1", "agent-waits", "cancel"]) => {
-            Ok((http_result(200, waits::cancel(ctx, &body).await?), Vec::new()))
-        }
+        ("POST", ["v1", "agent-waits", "cancel"]) => Ok((
+            http_result(200, waits::cancel(ctx, &body).await?),
+            Vec::new(),
+        )),
         // agent-thread-replies-v1 / agent-thread-files-v1: send into a
         // thread with attachment drafts and an optional reply target.
         // They validate and delegate to the one task turn (`tasks::start`
@@ -1826,15 +1931,18 @@ async fn dispatch_http(
         // One-shot routines (routines-once-v1): own lazy table
         // `projection_routine_once`. Create/update validate the instant and
         // the codec caps, the list stops at ROUTINES_ONCE_LIST_LIMIT.
-        ("POST", ["v1", "routines-once", "list"]) => {
-            Ok((http_result(200, routines_once::list(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "routines-once", "create"]) => {
-            Ok((http_result(200, routines_once::create(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "routines-once", "update"]) => {
-            Ok((http_result(200, routines_once::update(ctx, &body).await?), Vec::new()))
-        }
+        ("POST", ["v1", "routines-once", "list"]) => Ok((
+            http_result(200, routines_once::list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "routines-once", "create"]) => Ok((
+            http_result(200, routines_once::create(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "routines-once", "update"]) => Ok((
+            http_result(200, routines_once::update(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Routine flows (routine-flows-v1): the canvas snapshot, its node
         // positions and the handoff links between agents. Positions and
         // links persist in the lazily created `projection_routine_flow_*`
@@ -1877,10 +1985,9 @@ async fn dispatch_http(
         // not have is a 400 (`invalid_request`). The two reads also answer to
         // GET for plain clients (routine refs from the query string).
         ("GET", ["v1", "admin", "routine-results", "options"])
-        | ("POST", ["v1", "admin", "routine-results", "options"]) => Ok((
-            http_result(200, routine_results::options()),
-            Vec::new(),
-        )),
+        | ("POST", ["v1", "admin", "routine-results", "options"]) => {
+            Ok((http_result(200, routine_results::options()), Vec::new()))
+        }
         ("POST", ["v1", "admin", "routine-results", "destination"]) => Ok((
             http_result(200, routine_results::destination(ctx, &body)?),
             Vec::new(),
@@ -1896,10 +2003,7 @@ async fn dispatch_http(
             ))
         }
         ("POST", ["v1", "admin", "routine-results", "destination", "update"]) => Ok((
-            http_result(
-                200,
-                routine_results::update_destination(ctx, &body).await?,
-            ),
+            http_result(200, routine_results::update_destination(ctx, &body).await?),
             Vec::new(),
         )),
         // pending-prompts-v1 (`POST /v1/agent-prompts/list`): answers the
@@ -1914,10 +2018,9 @@ async fn dispatch_http(
         // edits, stored under <userData>/settings/; both routes are POST
         // adminRoutes in the codec (GET accepted for the read), and a
         // write for an agent this host does not list is a 404.
-        ("GET" | "POST", ["v1", "chat-colors"]) => Ok((
-            http_result(200, chat_colors::read(ctx).await?),
-            Vec::new(),
-        )),
+        ("GET" | "POST", ["v1", "chat-colors"]) => {
+            Ok((http_result(200, chat_colors::read(ctx).await?), Vec::new()))
+        }
         ("POST", ["v1", "chat-colors", "set"]) => Ok((
             http_result(200, chat_colors::set(ctx, &body).await?),
             Vec::new(),
@@ -2022,9 +2125,10 @@ async fn dispatch_http(
         // subscription plan, so the limits list is legitimately empty.
         // The scoped per-agent route exists in the current contract
         // (`scopedUsageRoute`) with the same shape.
-        ("GET", ["v1", "agents", "usage"]) | ("GET", ["v1", "agents", _, "usage"]) => {
-            Ok((http_result(200, crate::hostinfo::account_usage()), Vec::new()))
-        }
+        ("GET", ["v1", "agents", "usage"]) | ("GET", ["v1", "agents", _, "usage"]) => Ok((
+            http_result(200, crate::hostinfo::account_usage()),
+            Vec::new(),
+        )),
         // Machine metrics (machine-resources-v1): the app reads with POST;
         // GET is accepted like the other admin reads.
         ("GET" | "POST", ["v1", "admin", "host", "machine", "metrics"]) => {
@@ -2052,27 +2156,43 @@ async fn dispatch_http(
         // Agent admin/host settings + agent defaults (agent-admin-v1,
         // agent-host-settings-v1, agent-defaults-v1): POST admin reads and
         // updates over one own settings file (`agent_settings.rs`).
-        ("POST", ["v1", "admin", "agents", "settings"]) => {
-            Ok((http_result(200, agent_settings::agent_settings_read(ctx, &body)?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "settings", "update"]) => {
-            Ok((http_result(200, agent_settings::agent_settings_update(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "host-settings"]) => {
-            Ok((http_result(200, agent_settings::host_settings_read(ctx, &body)?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "host-settings", "update"]) => {
-            Ok((http_result(200, agent_settings::host_settings_update(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "defaults"]) => {
-            Ok((http_result(200, agent_settings::agent_defaults_read(ctx)), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "defaults", "update"]) => {
-            Ok((http_result(200, agent_settings::agent_defaults_update(ctx, &body).await?), Vec::new()))
-        }
-        ("POST", ["v1", "admin", "agents", "defaults", "choice"]) => {
-            Ok((http_result(200, agent_settings::agent_defaults_choice(ctx, &body).await?), Vec::new()))
-        }
+        ("POST", ["v1", "admin", "agents", "settings"]) => Ok((
+            http_result(200, agent_settings::agent_settings_read(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "settings", "update"]) => Ok((
+            http_result(
+                200,
+                agent_settings::agent_settings_update(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "host-settings"]) => Ok((
+            http_result(200, agent_settings::host_settings_read(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "host-settings", "update"]) => Ok((
+            http_result(200, agent_settings::host_settings_update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "defaults"]) => Ok((
+            http_result(200, agent_settings::agent_defaults_read(ctx)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "defaults", "update"]) => Ok((
+            http_result(
+                200,
+                agent_settings::agent_defaults_update(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "agents", "defaults", "choice"]) => Ok((
+            http_result(
+                200,
+                agent_settings::agent_defaults_choice(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
         // agent-new-chat-v1 / agent-builtin-memory-v1: per-agent app settings
         // on the same section file. The new-chat flag is the effective
         // own ?? host default; builtin memory is a host flag defaulting to
@@ -2096,20 +2216,21 @@ async fn dispatch_http(
         // Host timezone (host-timezone-v1): POST read in the app, GET
         // accepted as well; updates rewrite /etc/localtime only when the
         // host opted in with OPENBOT_HEADLESS_ALLOW_HOST_WRITES=1.
-        ("GET" | "POST", ["v1", "admin", "host", "timezone"]) => {
-            Ok((http_result(200, crate::hostinfo::host_timezone()), Vec::new()))
-        }
+        ("GET" | "POST", ["v1", "admin", "host", "timezone"]) => Ok((
+            http_result(200, crate::hostinfo::host_timezone()),
+            Vec::new(),
+        )),
         ("POST", ["v1", "admin", "host", "timezone", "update"]) => {
-            let snapshot = crate::hostinfo::update_host_timezone(&body).map_err(|error| {
-                RpcError::new(&error.code, &error.message, error.status)
-            })?;
+            let snapshot = crate::hostinfo::update_host_timezone(&body)
+                .map_err(|error| RpcError::new(&error.code, &error.message, error.status))?;
             Ok((http_result(200, snapshot), Vec::new()))
         }
         // Storage (storage-v1 + storage-disk-v1): usage/clear/delete-file
         // live in `storage.rs`; only host-created staging/drafts/logs are
         // ever removed there, never the database.
         ("POST", ["v1", "storage", "usage"]) => {
-            let usage = crate::storage::usage(ctx, &body).await
+            let usage = crate::storage::usage(ctx, &body)
+                .await
                 .map_err(|e| RpcError::new(e.code.as_str(), &e.message, e.status))?;
             Ok((http_result(200, usage), Vec::new()))
         }
@@ -2128,9 +2249,10 @@ async fn dispatch_http(
                 .map_err(|e| RpcError::new(e.code.as_str(), &e.message, e.status))?;
             Ok((http_result(200, files), Vec::new()))
         }
-        ("GET" | "POST", ["v1", "storage", "disk"]) => {
-            Ok((http_result(200, crate::storage::disk(ctx).await), Vec::new()))
-        }
+        ("GET" | "POST", ["v1", "storage", "disk"]) => Ok((
+            http_result(200, crate::storage::disk(ctx).await),
+            Vec::new(),
+        )),
         // Message queue (queue-edit-v1 + agent-thread-queue-v1): the
         // per-agent queue filled by busy `messages` posts. Mutations answer
         // the shapes the app decodes (ignoreResponse for cancel/steer/
@@ -2196,24 +2318,15 @@ async fn dispatch_http(
                 .and_then(Value::as_str)
                 .filter(|id| is_identifier(id))
                 .ok_or_else(|| invalid_request("editId is required"))?;
-            let action = body
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let action = body.get("action").and_then(Value::as_str).unwrap_or("");
             let applied = match action {
                 "begin" => crate::queue::edit_begin(agent_id, &delivery_id, edit_id).await,
                 "cancel" => crate::queue::edit_cancel(agent_id, &delivery_id, edit_id).await,
                 "retain-attachments" => {
                     let drafts = queue_id_list(&body, "attachmentDraftIds", 10)?;
                     let (summaries, draft_ids) = resolve_draft_summaries(ctx, &drafts)?;
-                    crate::queue::edit_retain(
-                        agent_id,
-                        &delivery_id,
-                        edit_id,
-                        summaries,
-                        draft_ids,
-                    )
-                    .await
+                    crate::queue::edit_retain(agent_id, &delivery_id, edit_id, summaries, draft_ids)
+                        .await
                 }
                 "save" => {
                     let text = queue_required_text(&body)?;
@@ -2288,7 +2401,9 @@ async fn dispatch_http(
             let frames = queue_changed_frames(ctx, list_agent).await;
             Ok((http_result(200, json!({})), frames))
         }
-        _ => Err(RpcError::unsupported("route not supported by the Rust host yet")),
+        _ => Err(RpcError::unsupported(
+            "route not supported by the Rust host yet",
+        )),
     }
 }
 
@@ -2365,10 +2480,7 @@ fn build_queued_entry(
 /// synchronous turn frames `send_chat` collects. The payload carries
 /// `botId` (wire key) at the top and the full snapshot (which itself
 /// carries `botId`/`agentId` plus both recipient keys per delivery).
-async fn queue_changed_frames(
-    ctx: &Ctx,
-    agent_id: &str,
-) -> Vec<(String, crate::signal::Payload)> {
+async fn queue_changed_frames(ctx: &Ctx, agent_id: &str) -> Vec<(String, crate::signal::Payload)> {
     let snapshot = crate::queue::snapshot(agent_id).await;
     let payload = json!({
         "type": "queue-changed",
@@ -2493,12 +2605,13 @@ fn drain_reported_turn_id(
                     continue;
                 }
                 if !saw_error {
-                    saw_error = serde_json::from_str::<Value>(&text).is_ok_and(|value| {
-                        value.get("type").and_then(Value::as_str) == Some("error")
-                            || (value.get("payload").and_then(Value::as_object).is_some_and(|p| {
-                                p.get("type").and_then(Value::as_str) == Some("error")
-                            }))
-                    });
+                    saw_error =
+                        serde_json::from_str::<Value>(&text).is_ok_and(|value| {
+                            value.get("type").and_then(Value::as_str) == Some("error")
+                                || (value.get("payload").and_then(Value::as_object).is_some_and(
+                                    |p| p.get("type").and_then(Value::as_str) == Some("error"),
+                                ))
+                        });
                 }
                 if found.is_none() {
                     found = frame_turn_id(&text);
@@ -3166,7 +3279,9 @@ async fn send_chat(
         // Size-check the payload BEFORE allocating a sequence: the client
         // treats any sequence gap as a fatal stream error, so a dropped
         // oversized frame must not burn a sequence number.
-        let payload_len = serde_json::to_string(&payload).map(|t| t.len()).unwrap_or(usize::MAX);
+        let payload_len = serde_json::to_string(&payload)
+            .map(|t| t.len())
+            .unwrap_or(usize::MAX);
         if payload_len.saturating_add(256) > MAX_JSON_FRAME_BYTES {
             eprintln!("rpc: op=event result=dropped_too_large");
             return;
@@ -3323,8 +3438,14 @@ pub(super) fn run_sqlite_cli_sync(
             Err(_) => return Err(()),
         }
     };
-    let stdout = reader.and_then(|handle| handle.join().ok()).unwrap_or_default();
-    Ok(std::process::Output { status, stdout, stderr: Vec::new() })
+    let stdout = reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 /// Run one read-only query through the `sqlite3` CLI (`-json` output) on a
@@ -3406,7 +3527,11 @@ async fn prepare_persist(ctx: &Ctx, thread_id: &str) -> PersistPrep {
     match sqlite_json_rows(ctx, &query).await {
         Ok(rows) => {
             let Some(row) = rows.first() else {
-                return PersistPrep { thread_exists: false, base_seq: 0, sender_member: None };
+                return PersistPrep {
+                    thread_exists: false,
+                    base_seq: 0,
+                    sender_member: None,
+                };
             };
             let base_seq = row.get("thread_seq").and_then(Value::as_u64).unwrap_or(0);
             let thread_exists = row.get("thread_seq").is_some_and(Value::is_number);
@@ -3421,9 +3546,17 @@ async fn prepare_persist(ctx: &Ctx, thread_id: &str) -> PersistPrep {
                         .is_some_and(is_identifier)
                         && value.get("name").and_then(Value::as_str).is_some()
                 });
-            PersistPrep { thread_exists, base_seq, sender_member }
+            PersistPrep {
+                thread_exists,
+                base_seq,
+                sender_member,
+            }
         }
-        Err(_) => PersistPrep { thread_exists: false, base_seq: 0, sender_member: None },
+        Err(_) => PersistPrep {
+            thread_exists: false,
+            base_seq: 0,
+            sender_member: None,
+        },
     }
 }
 
@@ -3435,7 +3568,12 @@ async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<String, ()> {
     let joined = tokio::time::timeout(
         SQLITE_WRITE_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            run_sqlite_cli_sync(&db, &["-bail".to_string()], Some(&owned), SQLITE_WRITE_TIMEOUT)
+            run_sqlite_cli_sync(
+                &db,
+                &["-bail".to_string()],
+                Some(&owned),
+                SQLITE_WRITE_TIMEOUT,
+            )
         }),
     )
     .await;
@@ -3735,7 +3873,12 @@ async fn pinned_snapshot(ctx: &Ctx, agent_id: &str) -> Value {
                 .get("message_json")
                 .and_then(Value::as_str)
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .and_then(|message| message.get("text").and_then(Value::as_str).map(str::to_string))
+                .and_then(|message| {
+                    message
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
                 .unwrap_or_default();
             if text.is_empty() {
                 continue;
@@ -3900,7 +4043,11 @@ fn routine_wire(row: &Value) -> Option<Value> {
         ("missedPolicy", "missed_policy"),
         ("runIn", "run_in"),
     ] {
-        if let Some(value) = row.get(column).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+        if let Some(value) = row
+            .get(column)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
             map.insert(key.to_string(), json!(value));
         }
     }
@@ -3929,7 +4076,11 @@ fn routine_run_wire(row: &Value) -> Option<Value> {
     if let Some(source) = row.get("run_source").and_then(Value::as_str) {
         map.insert("source".to_string(), json!(source));
     }
-    if let Some(count) = row.get("missed_count").and_then(Value::as_i64).filter(|n| *n >= 1) {
+    if let Some(count) = row
+        .get("missed_count")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 1)
+    {
         map.insert(
             "missed".to_string(),
             json!({
@@ -3996,7 +4147,8 @@ async fn save_routine(
     if name.chars().count() > 120 {
         return Err(invalid_request("name is too long"));
     }
-    let instruction = pick("instruction").ok_or_else(|| invalid_request("instruction is required"))?;
+    let instruction =
+        pick("instruction").ok_or_else(|| invalid_request("instruction is required"))?;
     let timezone = pick("timezone").ok_or_else(|| invalid_request("timezone is required"))?;
     let schedule = body
         .get("schedule")
@@ -4251,7 +4403,12 @@ async fn run_routine_now(
     load_routine_run(ctx, &run_id).await
 }
 
-async fn list_routine_runs(ctx: &Ctx, agent_id: &str, routine_id: &str, limit: usize) -> Vec<Value> {
+async fn list_routine_runs(
+    ctx: &Ctx,
+    agent_id: &str,
+    routine_id: &str,
+    limit: usize,
+) -> Vec<Value> {
     let rows = sqlite_json_rows(
         ctx,
         &format!(
@@ -4274,7 +4431,10 @@ async fn list_routine_runs(ctx: &Ctx, agent_id: &str, routine_id: &str, limit: u
 /// One scheduler pass: fires every trigger that is due. Serialised by
 /// [`SCHEDULER_LOCK`] so overlapping ticks cannot run the same routine twice.
 pub async fn scheduler_tick(ctx: &Ctx) {
-    let _guard = SCHEDULER_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    let _guard = SCHEDULER_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let now = Utc::now();
     let due = sqlite_json_rows(
         ctx,
@@ -4296,7 +4456,10 @@ pub async fn scheduler_tick(ctx: &Ctx) {
         let Some(routine) = routine_wire(&row) else {
             continue;
         };
-        let routine_id = routine.get("id").and_then(Value::as_str).unwrap_or_default();
+        let routine_id = routine
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let scheduled_for = routine
             .get("trigger")
             .and_then(|trigger| trigger.get("nextRunAt"))
@@ -4353,8 +4516,16 @@ pub async fn scheduler_tick(ctx: &Ctx) {
             .and_then(Value::as_i64)
             .unwrap_or(0);
             if busy > 0 {
-                if let Ok(run_id) = insert_routine_run(ctx, &routine, "scheduled", None, &scheduled_for).await {
-                    finish_routine_run(ctx, &run_id, "cancelled", Some("the previous run was still going")).await;
+                if let Ok(run_id) =
+                    insert_routine_run(ctx, &routine, "scheduled", None, &scheduled_for).await
+                {
+                    finish_routine_run(
+                        ctx,
+                        &run_id,
+                        "cancelled",
+                        Some("the previous run was still going"),
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -4386,7 +4557,11 @@ async fn notify_agents_changed(ctx: &Ctx) {
     };
     let agents = load_agents(ctx)
         .await
-        .map(|rows| rows.iter().map(|row| row.bot.clone()).collect::<Vec<Value>>())
+        .map(|rows| {
+            rows.iter()
+                .map(|row| row.bot.clone())
+                .collect::<Vec<Value>>()
+        })
         .unwrap_or_default();
     let _ = emit_event(events, json!({"type": "agents-changed", "agents": agents})).await;
 }
@@ -4455,7 +4630,11 @@ async fn save_memory(
     text: &str,
 ) -> Result<Value, RpcError> {
     let now = now_rfc3339();
-    let normalized: String = text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized: String = text
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let (id, created_at) = match memory_id {
         Some(id) => {
             let rows = sqlite_json_rows(
@@ -4737,13 +4916,7 @@ async fn create_agent(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .filter(|provider| !provider.is_empty() && provider.len() <= 128)
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            model
-                .split('/')
-                .next()
-                .unwrap_or("opencode")
-                .to_string()
-        });
+        .unwrap_or_else(|| model.split('/').next().unwrap_or("opencode").to_string());
     let effort = body
         .get("reasoningEffort")
         .and_then(Value::as_str)
@@ -5163,10 +5336,16 @@ async fn load_thread_meta(ctx: &Ctx, agent_id: &str, thread_id: &str) -> ThreadM
     match sqlite_json_rows(ctx, &query).await {
         Ok(rows) => {
             let Some(row) = rows.first() else {
-                return ThreadMeta { revision: 0, active_turn_id: None };
+                return ThreadMeta {
+                    revision: 0,
+                    active_turn_id: None,
+                };
             };
             ThreadMeta {
-                revision: row.get("last_event_sequence").and_then(Value::as_u64).unwrap_or(0),
+                revision: row
+                    .get("last_event_sequence")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
                 active_turn_id: row
                     .get("active_turn_id")
                     .and_then(Value::as_str)
@@ -5174,7 +5353,10 @@ async fn load_thread_meta(ctx: &Ctx, agent_id: &str, thread_id: &str) -> ThreadM
                     .map(str::to_string),
             }
         }
-        Err(_) => ThreadMeta { revision: 0, active_turn_id: None },
+        Err(_) => ThreadMeta {
+            revision: 0,
+            active_turn_id: None,
+        },
     }
 }
 
@@ -5209,7 +5391,10 @@ fn project_message_row(row: &Value) -> Option<(Value, Option<String>)> {
         .and_then(Value::as_str)
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .unwrap_or(Value::Null);
-    let text = truncate_chars(parsed.get("text").and_then(Value::as_str).unwrap_or(""), 50_000);
+    let text = truncate_chars(
+        parsed.get("text").and_then(Value::as_str).unwrap_or(""),
+        50_000,
+    );
     if text.is_empty() {
         return None;
     }
@@ -5366,7 +5551,10 @@ fn row_key_tuple(row: &Value) -> String {
         .filter(|v| !v.is_empty())
         .unwrap_or(created);
     let ordinal = row.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
-    let group_first = row.get("group_first").and_then(Value::as_i64).unwrap_or(ordinal);
+    let group_first = row
+        .get("group_first")
+        .and_then(Value::as_i64)
+        .unwrap_or(ordinal);
     let group_id = row.get("group_id").and_then(Value::as_str).unwrap_or("");
     let turn_rank = row.get("turn_rank").and_then(Value::as_i64).unwrap_or(0);
     let message_id = row.get("message_id").and_then(Value::as_str).unwrap_or("");
@@ -5397,11 +5585,7 @@ async fn fetch_message_row(
     Ok(rows.into_iter().next())
 }
 
-fn empty_conversation_page(
-    agent_id: &str,
-    thread_id: Option<&str>,
-    meta: &ThreadMeta,
-) -> Value {
+fn empty_conversation_page(agent_id: &str, thread_id: Option<&str>, meta: &ThreadMeta) -> Value {
     json!({
         "botId": agent_id,
         "threadId": thread_id,
@@ -5430,7 +5614,10 @@ async fn load_conversation_page(
 ) -> Result<Value, RpcError> {
     let (anchor, limit) = parse_page_params(query)?;
     let Some(thread_id) = resolve_thread(ctx, agent_id).await? else {
-        let meta = ThreadMeta { revision: 0, active_turn_id: None };
+        let meta = ThreadMeta {
+            revision: 0,
+            active_turn_id: None,
+        };
         return Ok(empty_conversation_page(agent_id, None, &meta));
     };
     let meta = load_thread_meta(ctx, agent_id, &thread_id).await;
@@ -5551,7 +5738,11 @@ async fn load_conversation_page(
         }
     }
     if !wanted.is_empty() {
-        let list = wanted.iter().map(|id| sql_lit(id)).collect::<Vec<_>>().join(", ");
+        let list = wanted
+            .iter()
+            .map(|id| sql_lit(id))
+            .collect::<Vec<_>>()
+            .join(", ");
         if let Ok(rows) = sqlite_json_rows(
             ctx,
             &format!(
@@ -5615,7 +5806,6 @@ async fn load_conversation_page(
         "readState": empty_read_state(through),
     }))
 }
-
 
 // ---------------------------------------------------------------------------
 // UI-state routes (sidebar folders, hidden agents, colours, pins and
@@ -5706,8 +5896,8 @@ fn load_ui_state(ctx: &Ctx) -> Value {
 fn save_ui_state(ctx: &Ctx, state: &Value) -> Result<(), RpcError> {
     let path = ui_state_path(ctx);
     let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string(state)
-        .map_err(|_| RpcError::host_error("ui state unavailable"))?;
+    let text =
+        serde_json::to_string(state).map_err(|_| RpcError::host_error("ui state unavailable"))?;
     let _ = std::fs::remove_file(&tmp);
     let write_result = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
@@ -5933,7 +6123,11 @@ async fn set_session_setting(
                 option
                     .get("options")
                     .and_then(Value::as_array)
-                    .map(|choices| choices.iter().any(|c| c.get("value").and_then(Value::as_str) == Some(text)))
+                    .map(|choices| {
+                        choices
+                            .iter()
+                            .any(|c| c.get("value").and_then(Value::as_str) == Some(text))
+                    })
                     .unwrap_or(false)
             })
             .unwrap_or(false),
@@ -5964,7 +6158,11 @@ async fn set_session_setting(
 /// Drop one override. Unknown setting ids are a no-op success (Bun deletes
 /// unconditionally); the response re-reads the snapshot so `currentValue`
 /// falls back to the session default on the next `read`.
-async fn reset_session_setting(ctx: &Ctx, agent_id: &str, setting_id: &str) -> Result<(), RpcError> {
+async fn reset_session_setting(
+    ctx: &Ctx,
+    agent_id: &str,
+    setting_id: &str,
+) -> Result<(), RpcError> {
     let mut all = load_session_setting_overrides(ctx);
     let mut mine = all
         .get(agent_id)
@@ -6020,7 +6218,9 @@ fn valid_level(value: &str) -> bool {
 
 fn state_array_mut<'a>(state: &'a mut Value, key: &str) -> Option<&'a mut Vec<Value>> {
     let map = state.as_object_mut()?;
-    let entry = map.entry(key.to_string()).or_insert_with(|| Value::Array(Vec::new()));
+    let entry = map
+        .entry(key.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
     if !entry.is_array() {
         *entry = Value::Array(Vec::new());
     }
@@ -6171,7 +6371,13 @@ fn state_pins_snapshot(state: &Value) -> Value {
 #[allow(clippy::type_complexity)]
 fn layout_parts(
     layout: Option<&Value>,
-) -> (Vec<Value>, Vec<String>, serde_json::Map<String, Value>, Vec<String>, u64) {
+) -> (
+    Vec<Value>,
+    Vec<String>,
+    serde_json::Map<String, Value>,
+    Vec<String>,
+    u64,
+) {
     let fallback = Value::Null;
     let layout = layout.unwrap_or(&fallback);
     let mut sections = Vec::new();
@@ -6191,7 +6397,10 @@ fn layout_parts(
             else {
                 continue;
             };
-            if sections.iter().any(|s: &Value| s.get("id").and_then(Value::as_str) == Some(id)) {
+            if sections
+                .iter()
+                .any(|s: &Value| s.get("id").and_then(Value::as_str) == Some(id))
+            {
                 continue;
             }
             let mut cleaned = json!({"id": id, "name": truncate_chars(name, 40)});
@@ -6212,11 +6421,7 @@ fn layout_parts(
             .map(|list| {
                 list.iter()
                     .take(10_000)
-                    .filter_map(|v| {
-                        v.as_str()
-                            .filter(|s| valid_state_id(s))
-                            .map(str::to_string)
-                    })
+                    .filter_map(|v| v.as_str().filter(|s| valid_state_id(s)).map(str::to_string))
                     .collect()
             })
             .unwrap_or_default()
@@ -6253,7 +6458,11 @@ fn layout_parts(
         push_complete(&id, &mut order);
     }
     for section in &sections {
-        if let Some(id) = section.get("id").and_then(Value::as_str).map(str::to_string) {
+        if let Some(id) = section
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
             push_complete(&id, &mut order);
         }
     }
@@ -6353,7 +6562,9 @@ fn notification_agents_mut(state: &mut Value) -> Option<&mut Vec<Value>> {
         *entry = json!({"server": null, "agents": []});
     }
     let levels = entry.as_object_mut()?;
-    let agents = levels.entry("agents".to_string()).or_insert_with(|| Value::Array(Vec::new()));
+    let agents = levels
+        .entry("agents".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
     if !agents.is_array() {
         *agents = Value::Array(Vec::new());
     }
@@ -6428,9 +6639,9 @@ fn route_pins_set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     };
     let folder_items: Option<Vec<Value>> = match body.get("folderItems") {
         None => None,
-        Some(value) => Some(
-            parse_pins_value(value).ok_or_else(|| invalid_request("folderItems is invalid"))?,
-        ),
+        Some(value) => {
+            Some(parse_pins_value(value).ok_or_else(|| invalid_request("folderItems is invalid"))?)
+        }
     };
     let mut state = load_ui_state(ctx);
     {
@@ -7015,7 +7226,8 @@ fn snapshot_avatar_seed(seed: &str, fallback_id: &str) -> String {
         .chars()
         .map(|c| {
             let lower = c.to_ascii_lowercase();
-            if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == ':' || lower == '-' {
+            if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == ':' || lower == '-'
+            {
                 lower
             } else {
                 '-'
@@ -7029,7 +7241,11 @@ fn snapshot_avatar_seed(seed: &str, fallback_id: &str) -> String {
                 .chars()
                 .map(|c| {
                     let lower = c.to_ascii_lowercase();
-                    if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == ':' || lower == '-' {
+                    if lower.is_ascii_lowercase()
+                        || lower.is_ascii_digit()
+                        || lower == ':'
+                        || lower == '-'
+                    {
                         lower
                     } else {
                         '-'
@@ -7127,7 +7343,8 @@ async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
                 let Some(thread_id) = row.get("thread_id").and_then(Value::as_str) else {
                     continue;
                 };
-                let Some((_, agent_id)) = thread_to_agent.iter().find(|(t, _)| t == thread_id) else {
+                let Some((_, agent_id)) = thread_to_agent.iter().find(|(t, _)| t == thread_id)
+                else {
                     continue;
                 };
                 let message_id = row.get("message_id").and_then(Value::as_str).unwrap_or("");
@@ -7158,19 +7375,33 @@ async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
     // Trim to the snapshot transport budget before allocating a sequence.
     const SNAPSHOT_BUDGET: usize = 256 * 1024;
     loop {
-        let size = serde_json::to_string(&snapshot).map(|t| t.len()).unwrap_or(usize::MAX);
+        let size = serde_json::to_string(&snapshot)
+            .map(|t| t.len())
+            .unwrap_or(usize::MAX);
         if size <= SNAPSHOT_BUDGET {
             break;
         }
         let trimmed = snapshot
             .get_mut("latestMessages")
             .and_then(Value::as_array_mut)
-            .and_then(|list| if list.is_empty() { None } else { Some(list.pop()) })
+            .and_then(|list| {
+                if list.is_empty() {
+                    None
+                } else {
+                    Some(list.pop())
+                }
+            })
             .is_some()
             || snapshot
                 .get_mut("bots")
                 .and_then(Value::as_array_mut)
-                .and_then(|list| if list.is_empty() { None } else { Some(list.pop()) })
+                .and_then(|list| {
+                    if list.is_empty() {
+                        None
+                    } else {
+                        Some(list.pop())
+                    }
+                })
                 .is_some();
         if !trimmed {
             break;
@@ -7252,7 +7483,9 @@ fn new_uuid() -> String {
         .unwrap_or(0x9E37_79B9_7F4A_7C15);
     let seed = nanos
         ^ ((std::process::id() as u64) << 32)
-        ^ UUID_COUNTER.fetch_add(1, Ordering::SeqCst).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ^ UUID_COUNTER
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let a = next_rand(seed);
     let b = next_rand(a ^ 0xA076_1D64_78BD_642F);
     // Version-4 layout: version nibble in group 3, variant bits in group 4.
@@ -7427,8 +7660,10 @@ mod tests {
 
     #[test]
     fn event_frames_are_v2_events_with_growing_sequences() {
-        let first: Value = serde_json::from_str(&event_frame(json!({"botId": "a"})).unwrap()).unwrap();
-        let second: Value = serde_json::from_str(&event_frame(json!({"botId": "b"})).unwrap()).unwrap();
+        let first: Value =
+            serde_json::from_str(&event_frame(json!({"botId": "a"})).unwrap()).unwrap();
+        let second: Value =
+            serde_json::from_str(&event_frame(json!({"botId": "b"})).unwrap()).unwrap();
         assert_eq!(first["version"], 2);
         assert_eq!(first["type"], "event");
         assert_eq!(first["payload"]["botId"], "a");
@@ -7453,7 +7688,9 @@ mod tests {
         let ctx = ctx_for(&dir);
         assert!(handle_text(&ctx, "rpc", "{not json").await.is_empty());
         let no_id = json!({"version": 2, "type": "request", "operation": "http.request"});
-        assert!(handle_text(&ctx, "rpc", &no_id.to_string()).await.is_empty());
+        assert!(handle_text(&ctx, "rpc", &no_id.to_string())
+            .await
+            .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7468,7 +7705,8 @@ mod tests {
         assert_eq!(frame["error"]["code"], "protocol_error");
         assert_eq!(frame["error"]["status"], 400);
 
-        let bad_op = json!({"version": 2, "type": "request", "requestId": "r2", "operation": "UPPER"});
+        let bad_op =
+            json!({"version": 2, "type": "request", "requestId": "r2", "operation": "UPPER"});
         let frame = only_rpc_frame(&handle_text(&ctx, "rpc", &bad_op.to_string()).await);
         assert_eq!(frame["error"]["code"], "unsupported_operation");
         let _ = std::fs::remove_dir_all(&dir);
@@ -7498,7 +7736,12 @@ mod tests {
         let dir = scratch("rpc-compat");
         let ctx = ctx_for(&dir);
         let frame = only_rpc_frame(
-            &handle_text(&ctx, "rpc", &http_request("c1", "GET", "/v1/compatibility", Value::Null)).await,
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("c1", "GET", "/v1/compatibility", Value::Null),
+            )
+            .await,
         );
         assert_eq!(frame["type"], "response");
         assert_eq!(frame["result"]["status"], 200);
@@ -7513,13 +7756,23 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         let frame = only_rpc_frame(
-            &handle_text(&ctx, "rpc", &http_request("u1", "GET", "/v1/nope", Value::Null)).await,
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("u1", "GET", "/v1/nope", Value::Null),
+            )
+            .await,
         );
         assert_eq!(frame["error"]["code"], "unsupported_operation");
         assert_eq!(frame["error"]["status"], 400);
 
         let outside = only_rpc_frame(
-            &handle_text(&ctx, "rpc", &http_request("u2", "GET", "/etc/passwd", Value::Null)).await,
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("u2", "GET", "/etc/passwd", Value::Null),
+            )
+            .await,
         );
         assert_eq!(outside["error"]["code"], "invalid_operation_path");
 
@@ -7615,7 +7868,10 @@ mod tests {
         let (tx, mut rx) = tokio::sync::broadcast::channel::<(String, String)>(8);
         let big = "x".repeat(MAX_JSON_FRAME_BYTES);
         assert!(!emit_event(&tx, json!({"type": "test", "delta": big})).await);
-        assert!(rx.try_recv().is_err(), "nothing may be sent for an oversized frame");
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing may be sent for an oversized frame"
+        );
         assert!(emit_event(&tx, json!({"type": "small"})).await);
         let (_, text) = rx.try_recv().unwrap();
         let frame: Value = serde_json::from_str(&text).unwrap();
@@ -7725,7 +7981,10 @@ mod tests {
             )
             .await,
         );
-        let hidden = state["result"]["body"]["agents"].as_array().cloned().unwrap_or_default();
+        let hidden = state["result"]["body"]["agents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let ids: Vec<Option<&str>> = hidden
             .iter()
             .map(|entry| entry.get("agentId").and_then(Value::as_str))
@@ -7830,7 +8089,10 @@ mod tests {
             )
             .await,
         );
-        let pins = pinned["result"]["body"]["pins"].as_array().cloned().unwrap_or_default();
+        let pins = pinned["result"]["body"]["pins"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(pins.len(), 1, "{pinned}");
         assert_eq!(pins[0]["messageId"], "m-1");
         assert_eq!(pins[0]["text"], "fixar isto");
@@ -7880,7 +8142,10 @@ mod tests {
             )
             .await,
         );
-        assert_eq!(unpinned["result"]["body"]["pins"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            unpinned["result"]["body"]["pins"].as_array().unwrap().len(),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7917,13 +8182,21 @@ mod tests {
         assert_eq!(updated["result"]["status"], 200, "{updated}");
         assert_eq!(updated["result"]["body"]["diskPercent"], 85);
         assert_eq!(updated["result"]["body"]["cpuPercent"], 95);
-        assert_eq!(updated["result"]["body"]["responsibleMemberId"], Value::Null);
+        assert_eq!(
+            updated["result"]["body"]["responsibleMemberId"],
+            Value::Null
+        );
 
         let read = only_rpc_frame(
             &handle_text(
                 &ctx,
                 "rpc",
-                &http_request("alerts-2", "GET", "/v1/admin/host/machine/alerts", Value::Null),
+                &http_request(
+                    "alerts-2",
+                    "GET",
+                    "/v1/admin/host/machine/alerts",
+                    Value::Null,
+                ),
             )
             .await,
         );
@@ -8030,11 +8303,19 @@ mod tests {
             &handle_text(
                 &ctx,
                 "rpc",
-                &http_request("routine-2", "GET", "/v1/agents/agent-1/routines", Value::Null),
+                &http_request(
+                    "routine-2",
+                    "GET",
+                    "/v1/agents/agent-1/routines",
+                    Value::Null,
+                ),
             )
             .await,
         );
-        let routines = listed["result"]["body"].as_array().cloned().unwrap_or_default();
+        let routines = listed["result"]["body"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(routines.len(), 1);
         assert_eq!(routines[0]["id"], routine_id);
 
@@ -8062,8 +8343,14 @@ mod tests {
             .await,
         );
         assert_eq!(patched["result"]["body"]["name"], "Briefing da noite");
-        assert_eq!(patched["result"]["body"]["trigger"]["schedule"]["kind"], "hourly");
-        assert_eq!(patched["result"]["body"]["instruction"], "Resuma as notícias");
+        assert_eq!(
+            patched["result"]["body"]["trigger"]["schedule"]["kind"],
+            "hourly"
+        );
+        assert_eq!(
+            patched["result"]["body"]["instruction"],
+            "Resuma as notícias"
+        );
 
         let bad = only_rpc_frame(
             &handle_text(
@@ -8158,7 +8445,10 @@ mod tests {
             .await,
         );
         assert_eq!(created["result"]["status"], 200, "{created}");
-        let memory_id = created["result"]["body"]["id"].as_str().unwrap().to_string();
+        let memory_id = created["result"]["body"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(created["result"]["body"]["origin"], "manual");
         assert_eq!(created["result"]["body"]["agentId"], "agent-1");
 
@@ -8170,7 +8460,10 @@ mod tests {
             )
             .await,
         );
-        let memories = listed["result"]["body"].as_array().cloned().unwrap_or_default();
+        let memories = listed["result"]["body"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(memories.len(), 1);
         assert_eq!(memories[0]["id"], memory_id);
 
@@ -8386,7 +8679,10 @@ mod tests {
             .await,
         );
         assert_eq!(page["result"]["status"], 200);
-        let results = page["result"]["body"]["results"].as_array().cloned().unwrap_or_default();
+        let results = page["result"]["body"]["results"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(results.len(), 1, "limit honoured");
         assert_eq!(results[0]["agentId"], "agent-1");
         assert!(results[0]["message"]["text"]
@@ -8403,7 +8699,10 @@ mod tests {
             )
             .await,
         );
-        assert_eq!(empty["result"]["body"]["results"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            empty["result"]["body"]["results"].as_array().unwrap().len(),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8445,7 +8744,10 @@ mod tests {
         assert_eq!(agent["model"], "opencode/old-model");
         assert_eq!(agent["provider"], "opencode");
         assert_eq!(agent["avatarHue"], 100);
-        assert_eq!(agent["threadId"].as_str().unwrap(), format!("openbot-thread-{id}"));
+        assert_eq!(
+            agent["threadId"].as_str().unwrap(),
+            format!("openbot-thread-{id}")
+        );
 
         let listed = only_rpc_frame(
             &handle_text(
@@ -8455,7 +8757,10 @@ mod tests {
             )
             .await,
         );
-        let agents = listed["result"]["body"].as_array().cloned().unwrap_or_default();
+        let agents = listed["result"]["body"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert!(agents.iter().any(|a| a["id"] == id));
 
         let patched = only_rpc_frame(
@@ -8759,7 +9064,10 @@ mod tests {
             .await,
         );
         assert_eq!(posted["result"]["status"], 202);
-        assert_eq!(posted["result"]["body"]["deliveries"][0]["status"], "queued");
+        assert_eq!(
+            posted["result"]["body"]["deliveries"][0]["status"],
+            "queued"
+        );
         assert_eq!(posted["result"]["body"]["deliveries"][0]["position"], 1);
         let first_id = posted["result"]["body"]["deliveries"][0]["id"]
             .as_str()
@@ -8767,8 +9075,12 @@ mod tests {
             .to_string();
 
         let snapshot = only_rpc_frame(
-            &handle_text(&ctx, "rpc", &http_request(&rid("get"), "GET", &queue_path, Value::Null))
-                .await,
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&rid("get"), "GET", &queue_path, Value::Null),
+            )
+            .await,
         );
         assert_eq!(snapshot["result"]["status"], 200);
         assert_eq!(snapshot["result"]["body"]["agentId"], agent);
@@ -8817,7 +9129,10 @@ mod tests {
         );
         assert_eq!(begun["result"]["status"], 200, "{begun}");
         assert_eq!(begun["result"]["body"]["deliveries"][0]["editing"], true);
-        assert_eq!(begun["result"]["body"]["deliveries"][0]["text"], "edited text");
+        assert_eq!(
+            begun["result"]["body"]["deliveries"][0]["text"],
+            "edited text"
+        );
 
         let stale = only_rpc_frame(
             &handle_text(
@@ -8848,8 +9163,14 @@ mod tests {
             .await,
         );
         assert_eq!(saved["result"]["status"], 200, "{saved}");
-        assert_eq!(saved["result"]["body"]["deliveries"][0]["text"], "saved text");
-        assert_eq!(saved["result"]["body"]["deliveries"][0].get("editing"), None);
+        assert_eq!(
+            saved["result"]["body"]["deliveries"][0]["text"],
+            "saved text"
+        );
+        assert_eq!(
+            saved["result"]["body"]["deliveries"][0].get("editing"),
+            None
+        );
 
         // A second message queues behind the first.
         let posted_b = only_rpc_frame(
@@ -8953,7 +9274,13 @@ mod tests {
             .await,
         );
         assert_eq!(listed["result"]["status"], 200, "{listed}");
-        assert_eq!(listed["result"]["body"]["threads"][0]["deliveries"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            listed["result"]["body"]["threads"][0]["deliveries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8978,8 +9305,7 @@ mod tests {
             .status()
             .expect("sqlite3");
         assert!(status.success(), "queue-fail fixture");
-        let (events_tx, mut events_rx) =
-            tokio::sync::broadcast::channel::<(String, String)>(512);
+        let (events_tx, mut events_rx) = tokio::sync::broadcast::channel::<(String, String)>(512);
         let mut ctx = ctx_for(&dir);
         ctx.events = Some(events_tx);
 
@@ -9034,7 +9360,10 @@ mod tests {
             .as_str()
             .expect("retry.turnId")
             .to_string();
-        assert!(!retry_turn_id.is_empty(), "retry.turnId must never be empty");
+        assert!(
+            !retry_turn_id.is_empty(),
+            "retry.turnId must never be empty"
+        );
         assert_eq!(error["retry"]["attempts"], 1);
         assert_eq!(error["retry"]["models"], json!([]));
         // The retry target is the turn the app saw start (its `turn-started`
@@ -9051,11 +9380,16 @@ mod tests {
         let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let snapshot = crate::queue::snapshot(&agent).await;
-            let deliveries = snapshot["deliveries"].as_array().cloned().unwrap_or_default();
+            let deliveries = snapshot["deliveries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             let has_running = deliveries
                 .iter()
                 .any(|d| d.get("status").and_then(Value::as_str) == Some("running"));
-            let has_entry = deliveries.iter().any(|d| d.get("id").and_then(Value::as_str) == Some(entry_id.as_str()));
+            let has_entry = deliveries
+                .iter()
+                .any(|d| d.get("id").and_then(Value::as_str) == Some(entry_id.as_str()));
             if !has_running && !has_entry && !crate::queue::is_busy(&agent).await {
                 break;
             }
@@ -9066,12 +9400,20 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         let snapshot = crate::queue::snapshot(&agent).await;
-        let deliveries = snapshot["deliveries"].as_array().cloned().unwrap_or_default();
+        let deliveries = snapshot["deliveries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert!(
-            deliveries.iter().all(|d| d.get("status").and_then(Value::as_str) != Some("running")),
+            deliveries
+                .iter()
+                .all(|d| d.get("status").and_then(Value::as_str) != Some("running")),
             "no running entry may survive a failed queued turn: {snapshot}"
         );
-        assert!(!crate::queue::is_busy(&agent).await, "worker slot must be free");
+        assert!(
+            !crate::queue::is_busy(&agent).await,
+            "worker slot must be free"
+        );
 
         // The queue accepts new work afterwards (the slot is not wedged):
         // a fresh entry can be claimed and drained (and also fails fast).
@@ -9255,7 +9597,10 @@ mod tests {
             let percent = (total - available) * 100 / total;
             assert!(percent <= 100);
         }
-        if let (Some(used), Some(free)) = (body["diskUsedBytes"].as_u64(), body["diskFreeBytes"].as_u64()) {
+        if let (Some(used), Some(free)) = (
+            body["diskUsedBytes"].as_u64(),
+            body["diskFreeBytes"].as_u64(),
+        ) {
             assert!(used + free > 0);
             assert!(used * 100 / (used + free) <= 100);
         }
@@ -9280,7 +9625,9 @@ mod tests {
         );
         assert_eq!(frame["result"]["status"], 200);
         let body = &frame["result"]["body"];
-        let system = body["systemTimezone"].as_str().expect("systemTimezone string");
+        let system = body["systemTimezone"]
+            .as_str()
+            .expect("systemTimezone string");
         assert!(!system.is_empty() && system.len() <= 128);
         assert!(
             body["timezone"].is_null() || body["timezone"].as_str().is_some(),
@@ -9307,7 +9654,11 @@ mod tests {
         // A valid zone needs OPENBOT_HEADLESS_ALLOW_HOST_WRITES=1; without
         // it the system must not be touched (501). Skipped when opted in,
         // because then the handler would really rewrite the symlink.
-        if std::env::var("OPENBOT_HEADLESS_ALLOW_HOST_WRITES").ok().as_deref() != Some("1") {
+        if std::env::var("OPENBOT_HEADLESS_ALLOW_HOST_WRITES")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
             let frame = only_rpc_frame(
                 &handle_text(
                     &ctx,
@@ -9374,9 +9725,16 @@ mod tests {
 
         // Compatibility announces the four blocks (+ the pi alias of the TTL).
         let frame = only_rpc_frame(
-            &handle_text(&ctx, "rpc", &http_request("cs-cap", "GET", "/v1/compatibility", Value::Null)).await,
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("cs-cap", "GET", "/v1/compatibility", Value::Null),
+            )
+            .await,
         );
-        let caps = frame["result"]["body"]["capabilities"].as_array().expect("capabilities");
+        let caps = frame["result"]["body"]["capabilities"]
+            .as_array()
+            .expect("capabilities");
         for cap in [
             "prompt-cache-ttl-v1",
             "prompt-cache-ttl-pi-v1",
@@ -9388,15 +9746,28 @@ mod tests {
         }
 
         // Defaults on read.
-        let frame = only_rpc_frame(&post(&ctx, "cs-1", "/v1/admin/host/prompt-cache-ttl", json!({})).await);
+        let frame =
+            only_rpc_frame(&post(&ctx, "cs-1", "/v1/admin/host/prompt-cache-ttl", json!({})).await);
         assert_eq!(frame["result"]["status"], 200);
         assert_eq!(frame["result"]["body"], json!({"ttl": "5m"}));
         let frame = only_rpc_frame(
-            &post(&ctx, "cs-2", "/v1/admin/host/claude-compact-window", json!({})).await,
+            &post(
+                &ctx,
+                "cs-2",
+                "/v1/admin/host/claude-compact-window",
+                json!({}),
+            )
+            .await,
         );
         assert_eq!(frame["result"]["body"], json!({"tokens": 200_000}));
         let frame = only_rpc_frame(
-            &post(&ctx, "cs-3", "/v1/admin/host/cache-expiry-compaction", json!({})).await,
+            &post(
+                &ctx,
+                "cs-3",
+                "/v1/admin/host/cache-expiry-compaction",
+                json!({}),
+            )
+            .await,
         );
         assert_eq!(frame["result"]["body"], json!({"enabled": true}));
 
@@ -9411,7 +9782,8 @@ mod tests {
             .await,
         );
         assert_eq!(frame["result"]["body"], json!({"ttl": "1h"}));
-        let frame = only_rpc_frame(&post(&ctx, "cs-5", "/v1/admin/host/prompt-cache-ttl", json!({})).await);
+        let frame =
+            only_rpc_frame(&post(&ctx, "cs-5", "/v1/admin/host/prompt-cache-ttl", json!({})).await);
         assert_eq!(frame["result"]["body"], json!({"ttl": "1h"}));
 
         let frame = only_rpc_frame(
@@ -9463,7 +9835,11 @@ mod tests {
 
         // Values outside the codecs are 400 invalid_request.
         for (rid, path, body) in [
-            ("cs-bad-ttl", "/v1/admin/host/prompt-cache-ttl/update", json!({"ttl": "30m"})),
+            (
+                "cs-bad-ttl",
+                "/v1/admin/host/prompt-cache-ttl/update",
+                json!({"ttl": "30m"}),
+            ),
             (
                 "cs-bad-size",
                 "/v1/admin/host/context-compaction-sizes/update",
@@ -9484,7 +9860,6 @@ mod tests {
             assert_eq!(frame["error"]["code"], "invalid_request", "{path}");
             assert_eq!(frame["error"]["status"], 400, "{path}");
         }
-
     }
 
     fn session_settings_fixture_db(dir: &Path) {
@@ -9507,11 +9882,15 @@ mod tests {
         let dir = scratch("rpc-session-settings");
         session_settings_fixture_db(&dir);
         let ctx = ctx_for(&dir);
-        let read = |id: &str, body: Value| http_request(id, "POST", "/v1/admin/agents/session-settings", body);
+        let read = |id: &str, body: Value| {
+            http_request(id, "POST", "/v1/admin/agents/session-settings", body)
+        };
 
         // Read returns the codec response shape (no live ACP session here, so
         // the options snapshot is empty and there are no overrides yet).
-        let frame = only_rpc_frame(&handle_text(&ctx, "rpc", &read("ss-1", json!({"agentId": "agent-1"}))).await);
+        let frame = only_rpc_frame(
+            &handle_text(&ctx, "rpc", &read("ss-1", json!({"agentId": "agent-1"}))).await,
+        );
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         let body = &frame["result"]["body"];
         assert_eq!(body["agentId"], "agent-1");
@@ -9521,7 +9900,9 @@ mod tests {
         assert_eq!(body["options"], json!([]));
 
         // Unknown agent is a 404.
-        let frame = only_rpc_frame(&handle_text(&ctx, "rpc", &read("ss-2", json!({"agentId": "ghost"}))).await);
+        let frame = only_rpc_frame(
+            &handle_text(&ctx, "rpc", &read("ss-2", json!({"agentId": "ghost"}))).await,
+        );
         assert_eq!(frame["error"]["status"], 404, "{frame}");
 
         // Set of an unknown setting id is a 400 (codec/Bun
@@ -9540,7 +9921,10 @@ mod tests {
             .await,
         );
         assert_eq!(frame["error"]["status"], 400, "{frame}");
-        assert!(agent_session_setting_overrides(&ctx, "agent-1").as_object().unwrap().is_empty());
+        assert!(agent_session_setting_overrides(&ctx, "agent-1")
+            .as_object()
+            .unwrap()
+            .is_empty());
 
         // Bad value shapes are rejected before touching storage.
         for bad in [json!(null), json!(42), json!([true])] {
@@ -9580,7 +9964,12 @@ mod tests {
 
         // Compatibility now advertises the capability.
         let compat = only_rpc_frame(
-            &handle_text(&ctx, "rpc", &http_request("ss-6", "GET", "/v1/compatibility", Value::Null)).await,
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("ss-6", "GET", "/v1/compatibility", Value::Null),
+            )
+            .await,
         );
         let caps: Vec<&str> = compat["result"]["body"]["capabilities"]
             .as_array()
@@ -9621,7 +10010,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).expect("metadata").permissions().mode();
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600, "session-settings.json must be 0600");
         }
 
@@ -9697,7 +10089,10 @@ mod tests {
             .await,
         );
         assert_eq!(frame["result"]["status"], 200, "{frame}");
-        assert!(frame["result"]["body"]["conversation"].is_object(), "{frame}");
+        assert!(
+            frame["result"]["body"]["conversation"].is_object(),
+            "{frame}"
+        );
         assert!(frame["result"]["body"]["hasOlder"].is_boolean(), "{frame}");
         assert!(frame["result"]["body"]["hasNewer"].is_boolean(), "{frame}");
 

@@ -63,9 +63,7 @@ pub(super) async fn existing_tables_checked(
         .join(", ");
     let rows = sqlite_json_rows(
         ctx,
-        &format!(
-            "SELECT name AS t FROM sqlite_master WHERE type = 'table' AND name IN ({list});"
-        ),
+        &format!("SELECT name AS t FROM sqlite_master WHERE type = 'table' AND name IN ({list});"),
     )
     .await?;
     Ok(rows
@@ -81,7 +79,9 @@ pub(super) async fn existing_tables_checked(
 /// [`existing_tables_checked`], because treating a failed probe as "table
 /// absent" skips the child deletes and leaves orphan rows behind.
 pub(super) async fn existing_tables(ctx: &Ctx, names: &[&str]) -> Vec<String> {
-    existing_tables_checked(ctx, names).await.unwrap_or_default()
+    existing_tables_checked(ctx, names)
+        .await
+        .unwrap_or_default()
 }
 
 /// Whether `name` was reported by [`existing_tables`].
@@ -131,7 +131,10 @@ pub(super) async fn resolve_task_thread(
     }
     let has_registry = match has_registry {
         Some(flag) => flag,
-        None => has_table(&existing_tables(ctx, &["projection_agent_threads"]).await, "projection_agent_threads"),
+        None => has_table(
+            &existing_tables(ctx, &["projection_agent_threads"]).await,
+            "projection_agent_threads",
+        ),
     };
     if has_registry {
         let rows = sqlite_json_rows(
@@ -172,7 +175,10 @@ pub(super) async fn canonical_task_id(
 ) -> String {
     let has_registry = match has_registry {
         Some(flag) => flag,
-        None => has_table(&existing_tables(ctx, &["projection_agent_threads"]).await, "projection_agent_threads"),
+        None => has_table(
+            &existing_tables(ctx, &["projection_agent_threads"]).await,
+            "projection_agent_threads",
+        ),
     };
     if has_registry {
         let rows = sqlite_json_rows(
@@ -213,7 +219,10 @@ async fn live_threads(
 ) -> Result<Vec<(String, String)>, RpcError> {
     let has_registry = match has_registry {
         Some(flag) => flag,
-        None => has_table(&existing_tables(ctx, &["projection_agent_threads"]).await, "projection_agent_threads"),
+        None => has_table(
+            &existing_tables(ctx, &["projection_agent_threads"]).await,
+            "projection_agent_threads",
+        ),
     };
     let query = if has_registry {
         format!(
@@ -297,7 +306,11 @@ pub(super) async fn rename_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
 
 /// Points `projection_agents.thread_id` (and the JSON copy) at another
 /// thread of the same agent.
-pub(super) async fn repoint_agent_thread(ctx: &Ctx, agent_id: &str, thread_id: &str) -> Result<(), RpcError> {
+pub(super) async fn repoint_agent_thread(
+    ctx: &Ctx,
+    agent_id: &str,
+    thread_id: &str,
+) -> Result<(), RpcError> {
     let now = now_rfc3339_millis();
     let script = format!(
         "BEGIN IMMEDIATE;\n\
@@ -482,7 +495,10 @@ async fn thread_read_state(ctx: &Ctx, task_id: &str, thread_id: &str) -> Value {
     );
     if let Some(through_id) = through.as_deref() {
         if let Ok(Some(row)) = fetch_message_row(ctx, thread_id, through_id).await {
-            condition.push_str(&format!(" AND ({PAGE_ORDER_KEY}) > ({})", row_key_tuple(&row)));
+            condition.push_str(&format!(
+                " AND ({PAGE_ORDER_KEY}) > ({})",
+                row_key_tuple(&row)
+            ));
         }
     }
     let rows = sqlite_json_rows(
@@ -519,7 +535,11 @@ pub(super) async fn list_thread_reads(ctx: &Ctx, body: &Value) -> Result<Value, 
     let agent_id = body_id(body, "agentId")?;
     require_agent(ctx, &agent_id).await?;
     let mut reads = Vec::new();
-    for (thread_id, task_id) in live_threads(ctx, &agent_id, None).await?.into_iter().take(1000) {
+    for (thread_id, task_id) in live_threads(ctx, &agent_id, None)
+        .await?
+        .into_iter()
+        .take(1000)
+    {
         reads.push(thread_read_state(ctx, &task_id, &thread_id).await);
     }
     Ok(json!({"reads": reads}))
@@ -581,7 +601,10 @@ pub(super) async fn mark_thread_read(ctx: &Ctx, body: &Value) -> Result<Value, R
     let has_registry = has_table(&existing, "projection_agent_threads");
     let thread_id = resolve_task_thread(ctx, &agent_id, &task_id, Some(has_registry)).await?;
     let canonical = canonical_task_id(ctx, &thread_id, &task_id, Some(has_registry)).await;
-    if fetch_message_row(ctx, &thread_id, &through_id).await?.is_none() {
+    if fetch_message_row(ctx, &thread_id, &through_id)
+        .await?
+        .is_none()
+    {
         return Ok(thread_read_state(ctx, &canonical, &thread_id).await);
     }
     let member = member_for_thread(ctx, &thread_id).await;
@@ -740,7 +763,11 @@ pub(super) async fn read_older(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
         );
     }
     let mut has_older = false;
-    if let Some(anchor_raw) = projected.first().map(|(raw, _)| raw).or_else(|| chrono_rows.first()) {
+    if let Some(anchor_raw) = projected
+        .first()
+        .map(|(raw, _)| raw)
+        .or_else(|| chrono_rows.first())
+    {
         let anchor_key = row_key_tuple(anchor_raw);
         if let Ok(rows) = sqlite_json_rows(
             ctx,
@@ -893,7 +920,10 @@ mod tests {
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         assert_eq!(
-            db_query(&dir, "SELECT title FROM projection_threads WHERE thread_id = 't-1';"),
+            db_query(
+                &dir,
+                "SELECT title FROM projection_threads WHERE thread_id = 't-1';"
+            ),
             "Novo nome"
         );
 
@@ -957,11 +987,17 @@ mod tests {
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         assert_eq!(
-            db_query(&dir, "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-2';"),
+            db_query(
+                &dir,
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-2';"
+            ),
             "0"
         );
         assert_eq!(
-            db_query(&dir, "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-2';"),
+            db_query(
+                &dir,
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-2';"
+            ),
             "0"
         );
         assert_eq!(
@@ -972,7 +1008,10 @@ mod tests {
             "0"
         );
         assert_eq!(
-            db_query(&dir, "SELECT thread_id FROM projection_agents WHERE agent_id = 'agent-1';"),
+            db_query(
+                &dir,
+                "SELECT thread_id FROM projection_agents WHERE agent_id = 'agent-1';"
+            ),
             "t-1"
         );
 
@@ -987,11 +1026,17 @@ mod tests {
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         assert_eq!(
-            db_query(&dir, "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-1';"),
+            db_query(
+                &dir,
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 't-1';"
+            ),
             "0"
         );
         assert_eq!(
-            db_query(&dir, "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-1';"),
+            db_query(
+                &dir,
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't-1';"
+            ),
             "0"
         );
         assert_eq!(
@@ -1005,7 +1050,10 @@ mod tests {
             &dir,
             "SELECT thread_id FROM projection_agents WHERE agent_id = 'agent-1';",
         );
-        assert!(!fresh.is_empty() && fresh != "t-1", "agent rotated to {fresh}");
+        assert!(
+            !fresh.is_empty() && fresh != "t-1",
+            "agent rotated to {fresh}"
+        );
         assert_eq!(
             db_query(
                 &dir,
@@ -1131,7 +1179,10 @@ mod tests {
         )
         .await;
         assert_eq!(listed["result"]["status"], 200, "{listed}");
-        let reads = listed["result"]["body"]["reads"].as_array().cloned().unwrap_or_default();
+        let reads = listed["result"]["body"]["reads"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let t1 = reads
             .iter()
             .find(|read| read["taskId"] == "t-1")
@@ -1150,7 +1201,10 @@ mod tests {
         assert_eq!(marked["result"]["status"], 200, "{marked}");
         assert_eq!(marked["result"]["body"]["taskId"], "t-1");
         assert_eq!(marked["result"]["body"]["unreadCount"], 0);
-        assert_eq!(marked["result"]["body"]["firstUnreadMessageId"], Value::Null);
+        assert_eq!(
+            marked["result"]["body"]["firstUnreadMessageId"],
+            Value::Null
+        );
         assert_eq!(marked["result"]["body"]["throughMessageId"], "m-3");
 
         // The cursor never moves backwards.
@@ -1195,7 +1249,10 @@ mod tests {
         assert_eq!(body["conversation"]["botId"], "agent-1");
         assert_eq!(body["conversation"]["threadId"], "t-1");
         assert_eq!(body["conversation"]["revision"], 3);
-        let messages = body["conversation"]["messages"].as_array().cloned().unwrap_or_default();
+        let messages = body["conversation"]["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(messages.len(), 1, "{body}");
         assert_eq!(messages[0]["id"], "m-2");
         assert_eq!(body["hasOlder"], true);
@@ -1207,7 +1264,13 @@ mod tests {
             json!({"agentId": "agent-1", "taskId": "t-1", "beforeMessageId": "m-2", "limit": 0}),
         )
         .await;
-        assert_eq!(zero["result"]["body"]["conversation"]["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            zero["result"]["body"]["conversation"]["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
         assert_eq!(zero["result"]["body"]["hasOlder"], true);
 
         let missing = rpc_frame(
@@ -1534,7 +1597,10 @@ mod delete_agent_tests {
             }
         }
         assert_eq!(
-            db_query(&dir, "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-a';"),
+            db_query(
+                &dir,
+                "SELECT COUNT(*) FROM projection_agents WHERE agent_id = 'agent-a';"
+            ),
             "0"
         );
 

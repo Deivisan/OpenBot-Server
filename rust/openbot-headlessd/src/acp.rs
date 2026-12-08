@@ -103,7 +103,10 @@ impl Acp {
     }
 
     fn store_config_options(&self, created_or_reply: &Value) {
-        if let Some(opts) = created_or_reply.get("configOptions").and_then(Value::as_array) {
+        if let Some(opts) = created_or_reply
+            .get("configOptions")
+            .and_then(Value::as_array)
+        {
             if let Ok(mut slot) = self.inner.config_options.lock() {
                 *slot = Value::Array(opts.clone());
             }
@@ -355,7 +358,12 @@ impl Acp {
     /// Apply one session config option (`session/set_config_option`) and
     /// refresh the cached raw list from the reply. Boolean options carry an
     /// explicit `"type": "boolean"` marker, mirroring the Bun host.
-    pub async fn set_config_option(&self, config_id: &str, value: &Value, cwd: &str) -> anyhow::Result<Value> {
+    pub async fn set_config_option(
+        &self,
+        config_id: &str,
+        value: &Value,
+        cwd: &str,
+    ) -> anyhow::Result<Value> {
         let session = self.ensure_session(cwd).await?;
         let params = if value.is_boolean() {
             json!({ "sessionId": session, "configId": config_id, "value": value, "type": "boolean" })
@@ -617,7 +625,11 @@ fn is_additional_setting(option: &Value) -> bool {
             return false;
         }
     }
-    let name = option.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let name = option
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let lowered = format!("{id} {category} {name}").to_ascii_lowercase();
     const RESTRICTED: [&str; 20] = [
         "permission",
@@ -647,10 +659,10 @@ fn is_additional_setting(option: &Value) -> bool {
     // `\bmode\b` in the Bun regex: a standalone "mode" token in id/category.
     // Everything else is an additional setting; the check above already
     // rejected the model/effort/security knobs.
-    if [id, category]
-        .iter()
-        .any(|text| text.split(['_', '-', ' ']).any(|word| word.eq_ignore_ascii_case("mode")))
-    {
+    if [id, category].iter().any(|text| {
+        text.split(['_', '-', ' '])
+            .any(|word| word.eq_ignore_ascii_case("mode"))
+    }) {
         return false;
     }
     true

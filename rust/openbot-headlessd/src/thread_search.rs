@@ -230,7 +230,10 @@ fn utf16_len(text: &str) -> usize {
 }
 
 fn escape_like(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// The longest term of the normalized query, used as the SQL pre-filter for
@@ -358,7 +361,9 @@ fn encode_cursor(offset: usize) -> String {
 }
 
 fn json_len(value: &Value) -> usize {
-    serde_json::to_string(value).map(|text| text.len()).unwrap_or(usize::MAX)
+    serde_json::to_string(value)
+        .map(|text| text.len())
+        .unwrap_or(usize::MAX)
 }
 
 /// Builds the page and trims it from the end until it fits the frame budget,

@@ -88,13 +88,21 @@ fn derived_inputs(entry: &Value) -> Vec<&'static str> {
             image = true;
         }
     }
-    for key in ["supportsPdf", "supportsPdfInput", "pdfInput", "documentInput"] {
+    for key in [
+        "supportsPdf",
+        "supportsPdfInput",
+        "pdfInput",
+        "documentInput",
+    ] {
         if entry.get(key).and_then(Value::as_bool) == Some(true) {
             pdf = true;
         }
     }
     // Capability-flag objects sometimes nest the same hints one level down.
-    if let Some(caps) = entry.get("capabilities").or_else(|| entry.get("capability")) {
+    if let Some(caps) = entry
+        .get("capabilities")
+        .or_else(|| entry.get("capability"))
+    {
         let nested_image = derived_inputs(caps).contains(&"image");
         let nested_pdf = derived_inputs(caps).contains(&"pdf");
         image |= nested_image;
@@ -420,8 +428,11 @@ fn apply_visibility_update(
     provider: &str,
     shown: Option<&[String]>,
 ) -> Vec<(String, Vec<String>)> {
-    let mut next: Vec<(String, Vec<String>)> =
-        prefs.iter().filter(|(name, _)| name != provider).cloned().collect();
+    let mut next: Vec<(String, Vec<String>)> = prefs
+        .iter()
+        .filter(|(name, _)| name != provider)
+        .cloned()
+        .collect();
     if let Some(shown_ids) = shown {
         let listed: Vec<&str> = catalog
             .iter()
@@ -574,7 +585,10 @@ mod tests {
         let catalog = catalog_fixture();
         let empty: Vec<(String, Vec<String>)> = Vec::new();
         let snap = visibility_snapshot(&catalog, &empty, "opencode");
-        assert_eq!(snap["shown"], json!(["vision-pro", "text-only", "doc-model"]));
+        assert_eq!(
+            snap["shown"],
+            json!(["vision-pro", "text-only", "doc-model"])
+        );
         assert_eq!(snap["changed"], false);
 
         let prefs = vec![("opencode".to_string(), vec!["text-only".to_string()])];
@@ -602,12 +616,14 @@ mod tests {
             &catalog,
             &json!({"provider": "opencode", "shown": ["vision-pro", "doc-model"]}),
         )
-        .ok().expect("update");
+        .ok()
+        .expect("update");
         assert_eq!(updated["shown"], json!(["vision-pro", "doc-model"]));
         assert_eq!(updated["changed"], true);
 
         let settings = route_visibility_settings(&ctx, &catalog, &json!({"provider": "opencode"}))
-            .ok().expect("settings");
+            .ok()
+            .expect("settings");
         assert_eq!(settings["shown"], json!(["vision-pro", "doc-model"]));
 
         // shown:null clears the preference -> read shows everything again.
@@ -616,8 +632,12 @@ mod tests {
             &catalog,
             &json!({"provider": "opencode", "shown": Value::Null}),
         )
-        .ok().expect("clear");
-        assert_eq!(cleared["shown"], json!(["vision-pro", "text-only", "doc-model"]));
+        .ok()
+        .expect("clear");
+        assert_eq!(
+            cleared["shown"],
+            json!(["vision-pro", "text-only", "doc-model"])
+        );
         assert_eq!(cleared["changed"], false);
 
         // The file on disk must be the hidden-ids encoding, mode 0600.
@@ -628,7 +648,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).expect("metadata").permissions().mode();
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -643,16 +666,27 @@ mod tests {
         std::fs::write(visibility_path(&ctx), "{not json").expect("corrupt file");
 
         let settings = route_visibility_settings(&ctx, &catalog, &json!({"provider": "opencode"}))
-            .ok().expect("settings reads defaults on corrupt file");
-        assert_eq!(settings["shown"], json!(["vision-pro", "text-only", "doc-model"]));
+            .ok()
+            .expect("settings reads defaults on corrupt file");
+        assert_eq!(
+            settings["shown"],
+            json!(["vision-pro", "text-only", "doc-model"])
+        );
         assert_eq!(settings["changed"], false);
 
         // A structurally wrong (but valid JSON) file also degrades.
-        std::fs::write(visibility_path(&ctx), json!({"version": 99, "providers": []}).to_string())
-            .expect("wrong-shape file");
+        std::fs::write(
+            visibility_path(&ctx),
+            json!({"version": 99, "providers": []}).to_string(),
+        )
+        .expect("wrong-shape file");
         let settings = route_visibility_settings(&ctx, &catalog, &json!({"provider": "opencode"}))
-            .ok().expect("settings reads defaults on wrong shape");
-        assert_eq!(settings["shown"], json!(["vision-pro", "text-only", "doc-model"]));
+            .ok()
+            .expect("settings reads defaults on wrong shape");
+        assert_eq!(
+            settings["shown"],
+            json!(["vision-pro", "text-only", "doc-model"])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

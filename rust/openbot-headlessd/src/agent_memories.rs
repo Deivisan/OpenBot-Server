@@ -181,7 +181,11 @@ async fn load_selections(ctx: &Ctx, agent_id: &str) -> Result<Vec<Selection>, Rp
             Some(Selection {
                 memory_id,
                 inclusion,
-                user_controlled: row.get("user_controlled").and_then(Value::as_i64).unwrap_or(0) == 1,
+                user_controlled: row
+                    .get("user_controlled")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    == 1,
                 revision: row.get("revision").and_then(Value::as_i64).unwrap_or(0),
             })
         })
@@ -242,7 +246,11 @@ async fn backfill_selections(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> 
             Some("automatic") => "automatic",
             _ => "manual",
         };
-        let user_controlled = row.get("user_controlled").and_then(Value::as_i64).unwrap_or(0) == 1;
+        let user_controlled = row
+            .get("user_controlled")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            == 1;
         let already_essential = row.get("inclusion").and_then(Value::as_str) == Some("essential");
         let memory = json!({"id": id, "text": text, "origin": origin});
         if user_controlled {
@@ -363,7 +371,11 @@ pub(super) async fn memory_selection(ctx: &Ctx, body: &Value) -> Result<Value, R
     let used = used_bytes(&memories, &selections);
     let remaining: Vec<Selection> = selections
         .into_iter()
-        .filter(|selection| after.as_deref().is_none_or(|after| selection.memory_id.as_str() > after))
+        .filter(|selection| {
+            after
+                .as_deref()
+                .is_none_or(|after| selection.memory_id.as_str() > after)
+        })
         .collect();
     let next_cursor = if remaining.len() > PAGE_SIZE {
         remaining
@@ -451,7 +463,10 @@ pub(super) async fn memory_inclusion(ctx: &Ctx, body: &Value) -> Result<Value, R
     let selections = load_selections(ctx, &agent_id).await?;
     let mut updated: Vec<Selection> = Vec::new();
     for change in &changes {
-        let Some(current) = selections.iter().find(|row| row.memory_id == change.memory_id) else {
+        let Some(current) = selections
+            .iter()
+            .find(|row| row.memory_id == change.memory_id)
+        else {
             return Err(selection_changed());
         };
         if current.revision != change.expected_revision {
@@ -617,7 +632,14 @@ mod tests {
         assert!(status.success(), "memories fixture");
     }
 
-    fn memory_row(id: &str, agent: &str, text: &str, origin: &str, updated: &str, site: &str) -> String {
+    fn memory_row(
+        id: &str,
+        agent: &str,
+        text: &str,
+        origin: &str,
+        updated: &str,
+        site: &str,
+    ) -> String {
         // `normalized_text` is UNIQUE per agent and nothing reads it here, so
         // the id keeps the fixture rows distinct.
         format!(
@@ -645,9 +667,30 @@ mod tests {
     async fn page_finds_paginates_and_drops_site() {
         let dir = scratch("agent-memories-page");
         let mut extra = String::new();
-        extra.push_str(&memory_row("a-1", "agent-1", "gosta de cafe", "manual", "2026-01-01T00:00:00.000Z", "example.com"));
-        extra.push_str(&memory_row("a-2", "agent-1", "mora em Recife", "automatic", "2026-01-02T00:00:00.000Z", ""));
-        extra.push_str(&memory_row("a-3", "agent-1", "usa Arch", "manual", "2026-01-03T00:00:00.000Z", ""));
+        extra.push_str(&memory_row(
+            "a-1",
+            "agent-1",
+            "gosta de cafe",
+            "manual",
+            "2026-01-01T00:00:00.000Z",
+            "example.com",
+        ));
+        extra.push_str(&memory_row(
+            "a-2",
+            "agent-1",
+            "mora em Recife",
+            "automatic",
+            "2026-01-02T00:00:00.000Z",
+            "",
+        ));
+        extra.push_str(&memory_row(
+            "a-3",
+            "agent-1",
+            "usa Arch",
+            "manual",
+            "2026-01-03T00:00:00.000Z",
+            "",
+        ));
         // 260 more memories so the page cut and the cursor are real.
         for index in 1..=260 {
             extra.push_str(&memory_row(
@@ -659,25 +702,51 @@ mod tests {
                 "",
             ));
         }
-        extra.push_str(&memory_row("z-1", "agent-2", "outra", "manual", "2026-01-01T00:00:00.000Z", ""));
+        extra.push_str(&memory_row(
+            "z-1",
+            "agent-2",
+            "outra",
+            "manual",
+            "2026-01-01T00:00:00.000Z",
+            "",
+        ));
         fixture(&dir, &extra);
         let ctx = ctx_for(&dir);
 
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-memories/page", json!({"agentId": "agent-1"})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-memories/page",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         let page = &frame["result"]["body"];
         let memories = page["memories"].as_array().expect("memories array");
         assert_eq!(memories.len(), 256);
         assert_eq!(memories[0]["id"], "a-1");
         assert_eq!(memories[255]["id"], "m-253");
-        assert!(memories[0].get("site").is_none(), "site must not travel: {frame}");
+        assert!(
+            memories[0].get("site").is_none(),
+            "site must not travel: {frame}"
+        );
         assert_eq!(page["nextCursor"], "m-253");
         assert_eq!(memories[0]["origin"], "manual");
         assert_eq!(memories[1]["origin"], "automatic");
 
         // The small agent fits in one page and pages by `after`.
-        let frame = rpc_frame(&ctx, "POST", "/v1/agent-memories/page", json!({"agentId": "agent-2"})).await;
-        assert_eq!(frame["result"]["body"]["nextCursor"], Value::Null, "{frame}");
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/agent-memories/page",
+            json!({"agentId": "agent-2"}),
+        )
+        .await;
+        assert_eq!(
+            frame["result"]["body"]["nextCursor"],
+            Value::Null,
+            "{frame}"
+        );
         let frame = rpc_frame(
             &ctx,
             "POST",
@@ -701,7 +770,11 @@ mod tests {
         assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
         assert_eq!(frame["error"]["status"], 404);
 
-        for body in [json!({}), json!({"agentId": ""}), json!({"agentId": "agent-1", "after": 42})] {
+        for body in [
+            json!({}),
+            json!({"agentId": ""}),
+            json!({"agentId": "agent-1", "after": 42}),
+        ] {
             let frame = rpc_frame(&ctx, "POST", "/v1/agent-memories/page", body).await;
             assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
             assert_eq!(frame["error"]["status"], 400);
@@ -714,11 +787,32 @@ mod tests {
     async fn selection_backfills_essential_and_counts_bytes() {
         let dir = scratch("agent-memories-selection");
         let mut extra = String::new();
-        extra.push_str(&memory_row("m-1", "agent-1", "gosta de cafe", "manual", "2026-01-01T00:00:00.000Z", ""));
-        extra.push_str(&memory_row("m-2", "agent-1", "mora em Recife", "automatic", "2026-01-02T00:00:00.000Z", ""));
+        extra.push_str(&memory_row(
+            "m-1",
+            "agent-1",
+            "gosta de cafe",
+            "manual",
+            "2026-01-01T00:00:00.000Z",
+            "",
+        ));
+        extra.push_str(&memory_row(
+            "m-2",
+            "agent-1",
+            "mora em Recife",
+            "automatic",
+            "2026-01-02T00:00:00.000Z",
+            "",
+        ));
         // 9000 chars cannot fit the 8192-byte block and stays searchable.
         let huge = "x".repeat(9000);
-        extra.push_str(&memory_row("m-3", "agent-1", &huge, "automatic", "2026-01-03T00:00:00.000Z", ""));
+        extra.push_str(&memory_row(
+            "m-3",
+            "agent-1",
+            &huge,
+            "automatic",
+            "2026-01-03T00:00:00.000Z",
+            "",
+        ));
         fixture(&dir, &extra);
         let ctx = ctx_for(&dir);
 
@@ -767,7 +861,10 @@ mod tests {
             json!({"agentId": "agent-1"}),
         )
         .await;
-        assert_eq!(frame["result"]["body"]["selections"][0]["revision"], 0, "{frame}");
+        assert_eq!(
+            frame["result"]["body"]["selections"][0]["revision"], 0,
+            "{frame}"
+        );
 
         let frame = rpc_frame(
             &ctx,
@@ -825,10 +922,31 @@ mod tests {
     async fn inclusion_round_trips_and_rejections_write_nothing() {
         let dir = scratch("agent-memories-inclusion");
         let mut extra = String::new();
-        extra.push_str(&memory_row("m-1", "agent-1", "gosta de cafe", "manual", "2026-01-01T00:00:00.000Z", ""));
-        extra.push_str(&memory_row("m-2", "agent-1", "mora em Recife", "automatic", "2026-01-02T00:00:00.000Z", ""));
+        extra.push_str(&memory_row(
+            "m-1",
+            "agent-1",
+            "gosta de cafe",
+            "manual",
+            "2026-01-01T00:00:00.000Z",
+            "",
+        ));
+        extra.push_str(&memory_row(
+            "m-2",
+            "agent-1",
+            "mora em Recife",
+            "automatic",
+            "2026-01-02T00:00:00.000Z",
+            "",
+        ));
         let huge = "x".repeat(9000);
-        extra.push_str(&memory_row("m-3", "agent-1", &huge, "automatic", "2026-01-03T00:00:00.000Z", ""));
+        extra.push_str(&memory_row(
+            "m-3",
+            "agent-1",
+            &huge,
+            "automatic",
+            "2026-01-03T00:00:00.000Z",
+            "",
+        ));
         // m-2 has no row: the route must reject it when named.
         extra.push_str(&selections_schema());
         extra.push_str(&selection_row("m-1", "searchable", 0, 0));
@@ -911,7 +1029,10 @@ mod tests {
             assert_eq!(frame["error"]["status"], 400);
         }
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COUNT(*) FROM agent_memory_selections WHERE revision <> 0;"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COUNT(*) FROM agent_memory_selections WHERE revision <> 0;"
+            ),
             "1"
         );
 
@@ -926,7 +1047,10 @@ mod tests {
         assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
         assert_eq!(frame["error"]["status"], 400);
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT inclusion FROM agent_memory_selections WHERE memory_id = 'm-3';"),
+            sqlite_scalar(
+                &dir,
+                "SELECT inclusion FROM agent_memory_selections WHERE memory_id = 'm-3';"
+            ),
             "searchable"
         );
 
@@ -967,9 +1091,30 @@ mod tests {
     async fn clear_all_deletes_memories_and_orphan_selections() {
         let dir = scratch("agent-memories-clear");
         let mut extra = String::new();
-        extra.push_str(&memory_row("m-1", "agent-1", "um", "manual", "2026-01-01T00:00:00.000Z", ""));
-        extra.push_str(&memory_row("m-2", "agent-1", "dois", "automatic", "2026-01-02T00:00:00.000Z", ""));
-        extra.push_str(&memory_row("m-9", "agent-2", "outra", "manual", "2026-01-01T00:00:00.000Z", ""));
+        extra.push_str(&memory_row(
+            "m-1",
+            "agent-1",
+            "um",
+            "manual",
+            "2026-01-01T00:00:00.000Z",
+            "",
+        ));
+        extra.push_str(&memory_row(
+            "m-2",
+            "agent-1",
+            "dois",
+            "automatic",
+            "2026-01-02T00:00:00.000Z",
+            "",
+        ));
+        extra.push_str(&memory_row(
+            "m-9",
+            "agent-2",
+            "outra",
+            "manual",
+            "2026-01-01T00:00:00.000Z",
+            "",
+        ));
         extra.push_str(&selections_schema());
         extra.push_str(&selection_row("m-1", "essential", 1, 3));
         extra.push_str(&selection_row("m-2", "searchable", 0, 0));
@@ -982,11 +1127,17 @@ mod tests {
         let frame = rpc_frame(&ctx, "DELETE", "/v1/agents/agent-1/memories", Value::Null).await;
         assert_eq!(frame["result"]["status"], 204, "{frame}");
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COALESCE(group_concat(memory_id), '') FROM projection_agent_memories;"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COALESCE(group_concat(memory_id), '') FROM projection_agent_memories;"
+            ),
             "m-9"
         );
         assert_eq!(
-            sqlite_scalar(&dir, "SELECT COALESCE(group_concat(memory_id), '') FROM agent_memory_selections;"),
+            sqlite_scalar(
+                &dir,
+                "SELECT COALESCE(group_concat(memory_id), '') FROM agent_memory_selections;"
+            ),
             "m-9"
         );
 

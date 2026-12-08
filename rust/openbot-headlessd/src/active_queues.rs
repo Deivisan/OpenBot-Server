@@ -232,7 +232,9 @@ mod tests {
         let queues = body["queues"].as_array().expect("queues array");
         assert_eq!(queues.len(), 1, "{frame}");
         assert_eq!(queues[0]["agentId"], agent, "{frame}");
-        let deliveries = queues[0]["deliveries"].as_array().expect("deliveries array");
+        let deliveries = queues[0]["deliveries"]
+            .as_array()
+            .expect("deliveries array");
         assert_eq!(deliveries.len(), 1, "{frame}");
         let delivery = &deliveries[0];
         assert_eq!(delivery["id"], delivery_id, "{frame}");
@@ -246,9 +248,15 @@ mod tests {
         assert_eq!(delivery["error"], Value::Null, "{frame}");
         assert_eq!(delivery["editing"], true, "{frame}");
         assert_eq!(delivery["attachments"][0]["previewKind"], "text", "{frame}");
-        assert_eq!(delivery["attachments"][0]["previewUrl"], Value::Null, "{frame}");
+        assert_eq!(
+            delivery["attachments"][0]["previewUrl"],
+            Value::Null,
+            "{frame}"
+        );
         assert!(
-            delivery["createdAt"].as_str().is_some_and(|value| !value.is_empty()),
+            delivery["createdAt"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty()),
             "{frame}"
         );
 

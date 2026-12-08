@@ -141,8 +141,8 @@ fn request_cursor(body: &Value) -> Result<usize, RpcError> {
     let decoded = URL_SAFE_NO_PAD
         .decode(cursor)
         .map_err(|_| invalid_request("cursor is invalid"))?;
-    let parsed: Value = serde_json::from_slice(&decoded)
-        .map_err(|_| invalid_request("cursor is invalid"))?;
+    let parsed: Value =
+        serde_json::from_slice(&decoded).map_err(|_| invalid_request("cursor is invalid"))?;
     let offset = parsed
         .get("version")
         .and_then(Value::as_u64)
@@ -169,7 +169,10 @@ fn request_limit(body: &Value) -> Result<usize, RpcError> {
 }
 
 fn normalize(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 fn utf16_len(text: &str) -> usize {
@@ -212,9 +215,7 @@ async fn thread_exclusions(ctx: &Ctx) -> String {
         sql.push_str(" AND m.thread_id NOT IN (SELECT thread_id FROM projection_agent_threads)");
     }
     if threads::has_table(&tables, "projection_channel_contexts") {
-        sql.push_str(
-            " AND m.thread_id NOT IN (SELECT thread_id FROM projection_channel_contexts)",
-        );
+        sql.push_str(" AND m.thread_id NOT IN (SELECT thread_id FROM projection_channel_contexts)");
     }
     sql
 }
@@ -370,7 +371,11 @@ async fn collect_message_rows(ctx: &Ctx, exclusions: &str, out: &mut Vec<Candida
 /// metadata JSON is trusted where it is valid; missing pieces come from
 /// `attachment_json` (which derives `kind`/`previewKind` from the name and
 /// MIME type), so a partly written row still answers honestly.
-fn build_summary(metadata: Option<&Value>, fallback_id: &str, fallback_name: &str) -> Option<Value> {
+fn build_summary(
+    metadata: Option<&Value>,
+    fallback_id: &str,
+    fallback_name: &str,
+) -> Option<Value> {
     let meta = metadata.and_then(Value::as_object);
     let id = meta
         .and_then(|object| object.get("id"))
@@ -547,7 +552,11 @@ mod tests {
         fixture_db(&dir);
         let ctx = ctx_for(&dir);
 
-        for body in [json!({"query": "", "cursor": null}), json!({"query": "   ", "cursor": null}), json!({"cursor": null})] {
+        for body in [
+            json!({"query": "", "cursor": null}),
+            json!({"query": "   ", "cursor": null}),
+            json!({"cursor": null}),
+        ] {
             let frame = rpc_frame(&ctx, body).await;
             assert_eq!(frame["error"]["status"], 400, "{frame}");
             assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");

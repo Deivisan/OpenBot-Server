@@ -104,7 +104,9 @@ fn decode_tokens(value: &Value) -> Option<Option<i64>> {
         Value::Null => Some(None),
         Value::Number(number) => {
             let tokens = number.as_i64()?;
-            (MIN_TOKENS..=MAX_TOKENS).contains(&tokens).then_some(Some(tokens))
+            (MIN_TOKENS..=MAX_TOKENS)
+                .contains(&tokens)
+                .then_some(Some(tokens))
         }
         _ => None,
     }
@@ -147,7 +149,10 @@ fn load_settings(ctx: &Ctx) -> CacheSettings {
     if let Some(enabled) = parsed.get("cacheExpiryCompaction").and_then(Value::as_bool) {
         settings.cache_expiry_enabled = enabled;
     }
-    if let Some(list) = parsed.get("contextCompactionSizes").and_then(Value::as_array) {
+    if let Some(list) = parsed
+        .get("contextCompactionSizes")
+        .and_then(Value::as_array)
+    {
         let mut sizes: Vec<(String, Option<i64>)> = Vec::new();
         for item in list.iter().take(MAX_SIZES) {
             if let Some((provider, tokens)) = saved_size(item) {
@@ -293,7 +298,11 @@ pub(crate) fn update_context_compaction_size(ctx: &Ctx, body: &Value) -> Result<
     let mut settings = load_settings(ctx);
     if provider == "claude" {
         settings.claude_tokens = tokens;
-    } else if let Some(entry) = settings.sizes.iter_mut().find(|(saved, _)| saved == provider) {
+    } else if let Some(entry) = settings
+        .sizes
+        .iter_mut()
+        .find(|(saved, _)| saved == provider)
+    {
         entry.1 = tokens;
     } else {
         settings.sizes.push((provider.to_string(), tokens));
@@ -369,7 +378,10 @@ mod tests {
     fn ok(result: Result<Value, RpcError>) -> Value {
         match result {
             Ok(value) => value,
-            Err(error) => panic!("expected Ok, got {} ({}): {}", error.status, error.code, error.message),
+            Err(error) => panic!(
+                "expected Ok, got {} ({}): {}",
+                error.status, error.code, error.message
+            ),
         }
     }
 
@@ -412,15 +424,24 @@ mod tests {
         assert_eq!(prompt_cache_ttl(&ctx), json!({"ttl": "1h"}));
 
         assert_eq!(
-            ok(update_claude_compact_window(&ctx, &json!({"tokens": 400_000}))),
+            ok(update_claude_compact_window(
+                &ctx,
+                &json!({"tokens": 400_000})
+            )),
             json!({"tokens": 400_000})
         );
         assert_eq!(claude_compact_window(&ctx), json!({"tokens": 400_000}));
         // The sizes snapshot mirrors the claude window.
-        assert_eq!(size_of(&context_compaction_sizes(&ctx), "claude"), json!(400_000));
+        assert_eq!(
+            size_of(&context_compaction_sizes(&ctx), "claude"),
+            json!(400_000)
+        );
 
         assert_eq!(
-            ok(update_cache_expiry_compaction(&ctx, &json!({"enabled": false}))),
+            ok(update_cache_expiry_compaction(
+                &ctx,
+                &json!({"enabled": false})
+            )),
             json!({"enabled": false})
         );
         assert_eq!(cache_expiry_compaction(&ctx), json!({"enabled": false}));
@@ -430,9 +451,15 @@ mod tests {
             &json!({"provider": "codex", "tokens": 300_000}),
         ));
         assert_eq!(size_of(&updated, "codex"), json!(300_000));
-        assert_eq!(size_of(&context_compaction_sizes(&ctx), "codex"), json!(300_000));
+        assert_eq!(
+            size_of(&context_compaction_sizes(&ctx), "codex"),
+            json!(300_000)
+        );
         // Untouched providers keep the declared default.
-        assert_eq!(size_of(&context_compaction_sizes(&ctx), "pi"), json!(200_000));
+        assert_eq!(
+            size_of(&context_compaction_sizes(&ctx), "pi"),
+            json!(200_000)
+        );
 
         // A claude size update writes the claude window, not the sizes map.
         let updated = ok(update_context_compaction_size(
@@ -515,7 +542,10 @@ mod tests {
         assert_eq!(prompt_cache_ttl(&ctx), json!({"ttl": "5m"}));
         assert_eq!(claude_compact_window(&ctx), json!({"tokens": 200_000}));
         assert_eq!(cache_expiry_compaction(&ctx), json!({"enabled": true}));
-        assert_eq!(size_of(&context_compaction_sizes(&ctx), "deepseek"), json!(200_000));
+        assert_eq!(
+            size_of(&context_compaction_sizes(&ctx), "deepseek"),
+            json!(200_000)
+        );
 
         // JSON, but every field is outside its codec -> field defaults.
         std::fs::write(
@@ -535,7 +565,10 @@ mod tests {
         assert_eq!(prompt_cache_ttl(&ctx), json!({"ttl": "5m"}));
         assert_eq!(claude_compact_window(&ctx), json!({"tokens": 200_000}));
         assert_eq!(cache_expiry_compaction(&ctx), json!({"enabled": true}));
-        assert_eq!(size_of(&context_compaction_sizes(&ctx), "codex"), json!(200_000));
+        assert_eq!(
+            size_of(&context_compaction_sizes(&ctx), "codex"),
+            json!(200_000)
+        );
 
         // A later valid write recovers from the corrupt file.
         assert_eq!(
@@ -551,7 +584,10 @@ mod tests {
     fn cache_settings_file_is_private() {
         let dir = scratch("cache-perms");
         let ctx = test_ctx(&dir);
-        let _ = ok(update_cache_expiry_compaction(&ctx, &json!({"enabled": false})));
+        let _ = ok(update_cache_expiry_compaction(
+            &ctx,
+            &json!({"enabled": false}),
+        ));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

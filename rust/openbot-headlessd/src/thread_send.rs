@@ -99,7 +99,10 @@ pub(super) async fn send_reply(
     let drafts = draft_ids(body)?;
     require_text_or_drafts(body, &drafts)?;
     let thread_id = threads::resolve_task_thread(ctx, &agent_id, &task_id, None).await?;
-    if fetch_message_row(ctx, &thread_id, &reply_to).await?.is_none() {
+    if fetch_message_row(ctx, &thread_id, &reply_to)
+        .await?
+        .is_none()
+    {
         return Err(RpcError::new("not_found", "reply message not found", 404));
     }
     tasks::send(ctx, body).await

@@ -66,7 +66,9 @@ const RUN_PLACES_SCHEMA_SQL: &str = "\
 async fn ensure_run_places_table(ctx: &Ctx) -> Result<(), RpcError> {
     if sqlite_exec(ctx, RUN_PLACES_SCHEMA_SQL).await.is_err() {
         eprintln!("rpc: routine run places table create failed");
-        return Err(RpcError::host_error("cannot open the routine run places table"));
+        return Err(RpcError::host_error(
+            "cannot open the routine run places table",
+        ));
     }
     Ok(())
 }
@@ -81,7 +83,12 @@ pub(super) fn request_agent_id(
     let candidate = body
         .get("agentId")
         .and_then(Value::as_str)
-        .or_else(|| query.iter().find(|(key, _)| key == "agentId").map(|(_, value)| value.as_str()))
+        .or_else(|| {
+            query
+                .iter()
+                .find(|(key, _)| key == "agentId")
+                .map(|(_, value)| value.as_str())
+        })
         .unwrap_or_default();
     if !is_identifier(candidate) {
         return Err(invalid_request("agentId is required"));
@@ -453,7 +460,13 @@ mod tests {
         fixture_db(&dir);
         let ctx = ctx_for(&dir);
 
-        let frame = rpc_frame(&ctx, "GET", "/v1/routine-pause-reasons?agentId=agent-1", Value::Null).await;
+        let frame = rpc_frame(
+            &ctx,
+            "GET",
+            "/v1/routine-pause-reasons?agentId=agent-1",
+            Value::Null,
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         assert_eq!(frame["result"]["body"]["routines"], json!([]), "{frame}");
 
@@ -492,7 +505,13 @@ mod tests {
             "{set}"
         );
 
-        let listed = rpc_frame(&ctx, "GET", "/v1/routine-run-places?agentId=agent-1", Value::Null).await;
+        let listed = rpc_frame(
+            &ctx,
+            "GET",
+            "/v1/routine-run-places?agentId=agent-1",
+            Value::Null,
+        )
+        .await;
         assert_eq!(listed["result"]["status"], 200, "{listed}");
         assert_eq!(
             listed["result"]["body"]["routines"],

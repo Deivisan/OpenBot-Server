@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
-use webrtc::api::{API, APIBuilder};
+use webrtc::api::{APIBuilder, API};
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
@@ -260,8 +260,7 @@ impl FrameDecoder {
         }
         if offset == 0 {
             self.remove(message_id);
-            if self.assemblies.len() >= MAX_ASSEMBLIES
-                || self.buffered + total > MAX_BUFFERED_BYTES
+            if self.assemblies.len() >= MAX_ASSEMBLIES || self.buffered + total > MAX_BUFFERED_BYTES
             {
                 return Err(());
             }
@@ -771,8 +770,9 @@ async fn get_or_create_connection(
         let state = Arc::clone(&state);
         let state_cb = Arc::clone(&state);
         let shared = shared.clone();
-        state.pc.on_ice_candidate(Box::new(
-            move |candidate: Option<RTCIceCandidate>| {
+        state
+            .pc
+            .on_ice_candidate(Box::new(move |candidate: Option<RTCIceCandidate>| {
                 let state = Arc::clone(&state_cb);
                 let shared = shared.clone();
                 Box::pin(async move {
@@ -792,8 +792,7 @@ async fn get_or_create_connection(
                         }
                     }
                 })
-            },
-        ));
+            }));
     }
 
     {
@@ -830,13 +829,15 @@ async fn get_or_create_connection(
         let state = Arc::clone(&state);
         let state_cb = Arc::clone(&state);
         let shared = shared.clone();
-        state.pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
-            let state = Arc::clone(&state_cb);
-            let shared = shared.clone();
-            Box::pin(async move {
-                bind_channel(dc, state, shared).await;
-            })
-        }));
+        state
+            .pc
+            .on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+                let state = Arc::clone(&state_cb);
+                let shared = shared.clone();
+                Box::pin(async move {
+                    bind_channel(dc, state, shared).await;
+                })
+            }));
     }
 
     connections
@@ -903,17 +904,36 @@ async fn process_auth_init(
         .unwrap_or(0);
     let field = |key: &str| get_str(&claims, key).filter(|s| !s.is_empty());
     let claims_match = field("hostId") == Some(shared.auth_host_id.as_str())
-        && state.session_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        && state
+            .session_id
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
         && field("sessionId") == state.session_id.as_deref()
-        && state.peer_user_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        && state
+            .peer_user_id
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
         && field("userId") == state.peer_user_id.as_deref()
-        && state.peer_membership_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        && state
+            .peer_membership_id
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
         && field("membershipId") == state.peer_membership_id.as_deref()
-        && state.peer_role.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        && state
+            .peer_role
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
         && field("role") == state.peer_role.as_deref()
         && field("clientPublicKey") == Some(client_public_key.as_str())
         && claim_expires_match
-        && state.peer_session_expires_at_ms.map(|exp| exp > now_ms).unwrap_or(false);
+        && state
+            .peer_session_expires_at_ms
+            .map(|exp| exp > now_ms)
+            .unwrap_or(false);
     if !claims_match {
         auth_fail(&state, &shared, "claims-mismatch").await;
         return;
@@ -985,7 +1005,8 @@ async fn process_auth_init(
             return;
         }
     };
-    let host_signature = URL_SAFE_NO_PAD.encode(signing_key.sign(response_transcript.as_bytes()).to_bytes());
+    let host_signature =
+        URL_SAFE_NO_PAD.encode(signing_key.sign(response_transcript.as_bytes()).to_bytes());
     let frame = json!({
         "version": 2,
         "type": "auth-ready",
@@ -1194,13 +1215,19 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
     };
     let kind = kind.to_string();
 
-    state.channels.lock().await.insert(kind.clone(), Arc::clone(&dc));
+    state
+        .channels
+        .lock()
+        .await
+        .insert(kind.clone(), Arc::clone(&dc));
     shared
         .channels
         .lock()
         .await
         .insert(kind.clone(), Arc::clone(&dc));
-    let _ = shared.internal_tx.send(InternalEvent::ChannelBound(kind.clone()));
+    let _ = shared
+        .internal_tx
+        .send(InternalEvent::ChannelBound(kind.clone()));
     eprintln!("[signal] data channel bound kind={kind}");
 
     {
@@ -1252,8 +1279,9 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
                 // peer-ready). Closing our own channels during teardown does
                 // not reach here: they are already out of `state.channels`.
                 let current_id = state.id.lock().await.clone();
-                let _ =
-                    shared.internal_tx.send(InternalEvent::ConnectionGone(current_id));
+                let _ = shared
+                    .internal_tx
+                    .send(InternalEvent::ConnectionGone(current_id));
             })
         }));
     }
@@ -1350,7 +1378,10 @@ async fn handle_offer(state: &Arc<ConnState>, shared: &Shared, sdp: &str) {
     for init in &held {
         send_ice_candidate_signal(shared, &current_id, init);
     }
-    eprintln!("[signal] answer sent offer_len={} answer_len={answer_len}", sdp.len());
+    eprintln!(
+        "[signal] answer sent offer_len={} answer_len={answer_len}",
+        sdp.len()
+    );
 }
 
 async fn handle_answer(state: &Arc<ConnState>, sdp: &str) {
@@ -1390,7 +1421,10 @@ async fn handle_signal(
         }
     };
     if value.get("version").and_then(Value::as_u64) != Some(1) {
-        eprintln!("[signal] signal message version unsupported len={}", text.len());
+        eprintln!(
+            "[signal] signal message version unsupported len={}",
+            text.len()
+        );
         return false;
     }
     let ty = get_str(&value, "type").unwrap_or("unknown").to_string();
@@ -1402,22 +1436,24 @@ async fn handle_signal(
                 ls.ice_servers = servers;
             }
             let for_existing = get_str(&value, "connectionId")
-                .map(|id| connections.try_lock().map(|g| g.contains_key(id)).unwrap_or(false))
+                .map(|id| {
+                    connections
+                        .try_lock()
+                        .map(|g| g.contains_key(id))
+                        .unwrap_or(false)
+                })
                 .unwrap_or(false);
             if for_existing {
                 // webrtc 0.11 cannot reconfigure ICE servers on a live peer
                 // connection (set_configuration is not implemented there);
                 // new servers apply to connections created from now on.
-                eprintln!(
-                    "[signal] signal type=ready ice_servers={count} existing_connection=1"
-                );
+                eprintln!("[signal] signal type=ready ice_servers={count} existing_connection=1");
             } else {
                 eprintln!("[signal] signal type=ready ice_servers={count}");
             }
             false
         }
-        "host-waiting" | "account-profile-changed" | "account-servers-changed"
-        | "turn-refresh" => {
+        "host-waiting" | "account-profile-changed" | "account-servers-changed" | "turn-refresh" => {
             eprintln!("[signal] signal type={ty} len={}", text.len());
             false
         }
@@ -1442,22 +1478,36 @@ async fn handle_signal(
                 .lock()
                 .await
                 .values()
-                .filter(|s| s.session_id.as_deref().map(|sid| ids.iter().any(|i| i == sid)).unwrap_or(false))
+                .filter(|s| {
+                    s.session_id
+                        .as_deref()
+                        .map(|sid| ids.iter().any(|i| i == sid))
+                        .unwrap_or(false)
+                })
                 .cloned()
                 .collect();
             for state in &states {
                 close_and_forget(state, shared, connections, ls).await;
             }
-            eprintln!("[signal] signal type=sessions-ended closed={}", states.len());
+            eprintln!(
+                "[signal] signal type=sessions-ended closed={}",
+                states.len()
+            );
             false
         }
         "peer-ready" => {
             let Some(connection_id) = get_str(&value, "connectionId") else {
-                eprintln!("[signal] peer-ready without connection id len={}", text.len());
+                eprintln!(
+                    "[signal] peer-ready without connection id len={}",
+                    text.len()
+                );
                 return false;
             };
             let connection_id = connection_id.to_string();
-            let resumed = value.get("resumed").and_then(Value::as_bool).unwrap_or(false);
+            let resumed = value
+                .get("resumed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let session_id = get_str(&value, "sessionId").map(|s| s.to_string());
             // A resumed re-attach (the client's Signal socket blipped, same
             // session) keeps the live peer connection: re-key it under the
@@ -1487,8 +1537,7 @@ async fn handle_signal(
             let peer_user_id = get_str(&value, "userId").map(|s| s.to_string());
             let peer_membership_id = get_str(&value, "membershipId").map(|s| s.to_string());
             let peer_role = get_str(&value, "role").map(|s| s.to_string());
-            let peer_session_expires_at_ms =
-                value.get("sessionExpiresAt").and_then(Value::as_u64);
+            let peer_session_expires_at_ms = value.get("sessionExpiresAt").and_then(Value::as_u64);
             match get_or_create_connection(
                 api,
                 connections,
@@ -1540,7 +1589,9 @@ async fn handle_signal(
                         if new_fp.is_some() && old_fp.is_some() && new_fp != old_fp {
                             ls.authenticated = false;
                             state.auth.lock().await.phase = AuthPhase::AwaitingInit;
-                            eprintln!("[signal] renegotiation with new fingerprint; re-auth required");
+                            eprintln!(
+                                "[signal] renegotiation with new fingerprint; re-auth required"
+                            );
                         }
                     }
                     handle_offer(&state, shared, &sdp).await
@@ -1565,11 +1616,17 @@ async fn handle_signal(
         }
         "ice-candidate" => {
             let Some(connection_id) = get_str(&value, "connectionId") else {
-                eprintln!("[signal] ice-candidate missing connection id len={}", text.len());
+                eprintln!(
+                    "[signal] ice-candidate missing connection id len={}",
+                    text.len()
+                );
                 return false;
             };
             let Some(candidate) = get_str(&value, "candidate") else {
-                eprintln!("[signal] ice-candidate missing candidate len={}", text.len());
+                eprintln!(
+                    "[signal] ice-candidate missing candidate len={}",
+                    text.len()
+                );
                 return false;
             };
             let init = RTCIceCandidateInit {
@@ -1587,7 +1644,10 @@ async fn handle_signal(
             if let Some(state) = find_connection(connections, connection_id).await {
                 if state.remote_set.load(Ordering::SeqCst) {
                     if state.pc.add_ice_candidate(init).await.is_err() {
-                        eprintln!("[signal] remote ice candidate rejected len={}", candidate.len());
+                        eprintln!(
+                            "[signal] remote ice candidate rejected len={}",
+                            candidate.len()
+                        );
                     }
                 } else {
                     state.pending_remote.lock().await.push(init);
@@ -1605,7 +1665,10 @@ async fn handle_signal(
             // message it re-offers with `iceRestart: true` on the same
             // connectionId, and the normal `offer` branch answers again.
             // webrtc 0.11 has no restartIce(), so there is nothing to call.
-            eprintln!("[signal] signal type=ice-restart awaiting re-offer len={}", text.len());
+            eprintln!(
+                "[signal] signal type=ice-restart awaiting re-offer len={}",
+                text.len()
+            );
             false
         }
         "disconnect" => {
@@ -2088,23 +2151,34 @@ mod tests {
     #[test]
     fn multi_chunk_text_frame_reassembles_in_order() {
         let mut decoder = FrameDecoder::default();
-        assert!(matches!(decoder.push(&frame(1, 6, 0, FRAME_TYPE_TEXT, b"abc")), Ok(None)));
+        assert!(matches!(
+            decoder.push(&frame(1, 6, 0, FRAME_TYPE_TEXT, b"abc")),
+            Ok(None)
+        ));
         match decoder.push(&frame(1, 6, 3, FRAME_TYPE_TEXT, b"def")) {
             Ok(Some(Decoded::Text(text))) => assert_eq!(text, "abcdef"),
             _ => panic!("expected reassembled text"),
         }
         // Assembly is gone after completion: the same id can be reused.
-        assert!(matches!(decoder.push(&frame(1, 2, 0, FRAME_TYPE_TEXT, b"ok")), Ok(Some(Decoded::Text(t))) if t == "ok"));
+        assert!(
+            matches!(decoder.push(&frame(1, 2, 0, FRAME_TYPE_TEXT, b"ok")), Ok(Some(Decoded::Text(t))) if t == "ok")
+        );
     }
 
     #[test]
     fn out_of_order_and_duplicate_chunks_fail_closed() {
         let mut decoder = FrameDecoder::default();
-        assert!(decoder.push(&frame(2, 6, 0, FRAME_TYPE_TEXT, b"abc")).is_ok());
+        assert!(decoder
+            .push(&frame(2, 6, 0, FRAME_TYPE_TEXT, b"abc"))
+            .is_ok());
         // offset 4 != received 3 -> protocol error and assembly dropped
-        assert!(decoder.push(&frame(2, 6, 4, FRAME_TYPE_TEXT, b"xx")).is_err());
+        assert!(decoder
+            .push(&frame(2, 6, 4, FRAME_TYPE_TEXT, b"xx"))
+            .is_err());
         // the dropped assembly must not accept the remainder later
-        assert!(decoder.push(&frame(2, 6, 3, FRAME_TYPE_TEXT, b"def")).is_err());
+        assert!(decoder
+            .push(&frame(2, 6, 3, FRAME_TYPE_TEXT, b"def"))
+            .is_err());
     }
 
     #[test]
@@ -2117,7 +2191,9 @@ mod tests {
         // unknown payload type
         assert!(decoder.push(&frame(3, 1, 0, 9, b"a")).is_err());
         // offset beyond total
-        assert!(decoder.push(&frame(4, 2, 5, FRAME_TYPE_TEXT, b"a")).is_err());
+        assert!(decoder
+            .push(&frame(4, 2, 5, FRAME_TYPE_TEXT, b"a"))
+            .is_err());
         // declared total above the 2 MiB cap
         assert!(decoder
             .push(&frame(5, MAX_PAYLOAD_BYTES + 1, 0, FRAME_TYPE_TEXT, b"a"))
@@ -2145,7 +2221,14 @@ mod tests {
     #[test]
     fn auth_transcript_matches_the_client_byte_for_byte() {
         let transcript = auth_transcript(
-            "host-1", "sess-1", "ticket.jwt", "CLIENT-KEY", "nonce-c", "nonce-h", "FP-C", "FP-H",
+            "host-1",
+            "sess-1",
+            "ticket.jwt",
+            "CLIENT-KEY",
+            "nonce-c",
+            "nonce-h",
+            "FP-C",
+            "FP-H",
         )
         .expect("transcript");
         assert_eq!(
@@ -2160,7 +2243,10 @@ mod tests {
         use ed25519_dalek::pkcs8::EncodePublicKey;
 
         let signing = SigningKey::from_bytes(&[7u8; 32]);
-        let pem = signing.verifying_key().to_public_key_pem(Default::default()).unwrap();
+        let pem = signing
+            .verifying_key()
+            .to_public_key_pem(Default::default())
+            .unwrap();
         let from_pem = client_verifying_key(&pem).expect("pem");
         assert_eq!(from_pem, signing.verifying_key());
 
@@ -2196,7 +2282,8 @@ mod tests {
         assert!(clean[1].urls[0].starts_with("turn:"));
 
         // a TURN server without credentials cannot authenticate: dropped
-        let no_creds = parse_ice_servers(&json!({"iceServers": [{"urls": "turn:relay.example:3478"}]}));
+        let no_creds =
+            parse_ice_servers(&json!({"iceServers": [{"urls": "turn:relay.example:3478"}]}));
         assert!(sanitize_ice_servers(&no_creds).is_empty());
     }
 
@@ -2238,7 +2325,10 @@ mod tests {
             hello_at + READY_DEADLINE
         ));
         // disarmed (ready already received) never expires
-        assert!(!ready_deadline_expired(None, hello_at + Duration::from_secs(600)));
+        assert!(!ready_deadline_expired(
+            None,
+            hello_at + Duration::from_secs(600)
+        ));
     }
 
     #[test]
@@ -2304,10 +2394,9 @@ mod tests {
             registry_with_connection(&shared, "conn-old", "sess-1").await;
         assert_eq!(connections.lock().await.len(), 1);
 
-        let (rekeyed, displaced) =
-            rekey_connection_by_session(&connections, "sess-1", "conn-new")
-                .await
-                .expect("live session re-keys");
+        let (rekeyed, displaced) = rekey_connection_by_session(&connections, "sess-1", "conn-new")
+            .await
+            .expect("live session re-keys");
         assert!(displaced.is_none(), "nothing else held the new id");
         assert!(Arc::ptr_eq(&rekeyed, &original), "same live connection");
 
@@ -2322,8 +2411,7 @@ mod tests {
     #[tokio::test]
     async fn peer_ready_without_resume_creates_a_new_connection() {
         let (shared, _to_app_rx) = test_shared().await;
-        let (api, connections, first) =
-            registry_with_connection(&shared, "conn-1", "sess-1").await;
+        let (api, connections, first) = registry_with_connection(&shared, "conn-1", "sess-1").await;
 
         // Non-resumed `peer-ready` for a new attach: the branch closes the
         // displaced same-id connection and `get_or_create_connection`

@@ -49,8 +49,7 @@ fn provider_ok(value: &str) -> bool {
         Some(c) if c.is_ascii_lowercase() => {}
         _ => return false,
     }
-    value.len() <= 64
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    value.len() <= 64 && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 /// Codec `MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/[\],=-]{0,159}$/u`.
@@ -117,8 +116,7 @@ fn save_backup_models(ctx: &Ctx, map: &serde_json::Map<String, Value>) -> Result
     let dir = path
         .parent()
         .ok_or_else(|| RpcError::host_error("backup models unavailable"))?;
-    std::fs::create_dir_all(dir)
-        .map_err(|_| RpcError::host_error("backup models unavailable"))?;
+    std::fs::create_dir_all(dir).map_err(|_| RpcError::host_error("backup models unavailable"))?;
     let tmp = path.with_extension("json.tmp");
     let text = serde_json::to_string(&Value::Object(map.clone()))
         .map_err(|_| RpcError::host_error("backup models unavailable"))?;
@@ -373,17 +371,18 @@ mod tests {
             .await
             .ok()
             .expect("settings");
-        assert_eq!(fresh, json!({"backupModels": null, "usageLimitReturn": null}));
+        assert_eq!(
+            fresh,
+            json!({"backupModels": null, "usageLimitReturn": null})
+        );
 
         // Update with a full order (incl. the optional account + effort).
         let want = two_choices();
-        let saved = backup_models_update(
-            &ctx,
-            &json!({"agentId": "agent-1", "backupModels": want}),
-        )
-        .await
-        .ok()
-            .expect("update");
+        let saved =
+            backup_models_update(&ctx, &json!({"agentId": "agent-1", "backupModels": want}))
+                .await
+                .ok()
+                .expect("update");
         assert_eq!(saved["backupModels"], want);
         assert_eq!(saved["usageLimitReturn"], Value::Null);
 
@@ -395,13 +394,11 @@ mod tests {
         assert_eq!(read["backupModels"], want);
 
         // Cleared again with an explicit null.
-        let cleared = backup_models_update(
-            &ctx,
-            &json!({"agentId": "agent-1", "backupModels": null}),
-        )
-        .await
-        .ok()
-            .expect("clear");
+        let cleared =
+            backup_models_update(&ctx, &json!({"agentId": "agent-1", "backupModels": null}))
+                .await
+                .ok()
+                .expect("clear");
         assert_eq!(cleared["backupModels"], Value::Null);
         let read_again = backup_models_settings(&ctx, &json!({"agentId": "agent-1"}))
             .await
@@ -488,7 +485,7 @@ mod tests {
         let settings_err = backup_models_settings(&ctx, &json!({"agentId": "ghost"}))
             .await
             .err()
-        .expect("unknown agent must 404");
+            .expect("unknown agent must 404");
         assert_eq!(settings_err.code, "not_found");
         assert_eq!(settings_err.status, 404);
 
@@ -531,7 +528,7 @@ mod tests {
         )
         .await
         .ok()
-            .expect("update");
+        .expect("update");
         let path = dir.join("settings").join(BACKUP_MODELS_FILE);
         assert!(path.is_file(), "update wrote the settings file");
         std::fs::write(&path, "{not json").expect("corrupt the file");
@@ -544,13 +541,11 @@ mod tests {
 
         // A fresh update still works (the corrupt map is treated as empty).
         let want = two_choices();
-        let saved = backup_models_update(
-            &ctx,
-            &json!({"agentId": "agent-1", "backupModels": want}),
-        )
-        .await
-        .ok()
-            .expect("update after corruption");
+        let saved =
+            backup_models_update(&ctx, &json!({"agentId": "agent-1", "backupModels": want}))
+                .await
+                .ok()
+                .expect("update after corruption");
         assert_eq!(saved["backupModels"], want);
 
         let _ = std::fs::remove_dir_all(&dir);

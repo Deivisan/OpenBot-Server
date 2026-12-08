@@ -48,8 +48,10 @@ fn db_file() -> PathBuf {
     static TEST_DB: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     TEST_DB
         .get_or_init(|| {
-            let dir = std::env::temp_dir()
-                .join(format!("openbot-headlessd-queue-test-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!(
+                "openbot-headlessd-queue-test-{}",
+                std::process::id()
+            ));
             let _ = std::fs::create_dir_all(&dir);
             dir.join("openbot.db")
         })

@@ -43,10 +43,7 @@ fn registry_bounded(row: &Value, key: &str, max: usize) -> Option<String> {
 /// object the archived codec re-validates, forced to `state: "closed"`.
 fn archived_task_json(agent_id: &str, row: &Value) -> Value {
     let thread_id = registry_string(row, "thread_id").unwrap_or_default();
-    let title = truncate_chars(
-        &registry_string(row, "title").unwrap_or_default(),
-        120,
-    );
+    let title = truncate_chars(&registry_string(row, "title").unwrap_or_default(), 120);
     let origin = match row.get("origin").and_then(Value::as_str) {
         Some("agent") => "agent",
         _ => "user",
@@ -147,7 +144,8 @@ async fn branch_link(ctx: &Ctx, row: &Value) -> Value {
         Some(source) => Some(canonical_task_id(ctx, source, source, None).await),
         None => None,
     };
-    let source_title = registry_string(row, "source_title").map(|title| truncate_chars(&title, 120));
+    let source_title =
+        registry_string(row, "source_title").map(|title| truncate_chars(&title, 120));
     json!({
         "taskId": registry_string(row, "legacy_task_id").unwrap_or_else(|| thread_id.clone()),
         "sourceTaskId": source_task_id,
@@ -246,8 +244,10 @@ pub(super) async fn branch_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     let through_key = row_key_tuple(&through_row);
     let source_task_id = canonical_task_id(ctx, &source_thread_id, &source_thread_id, None).await;
 
-    let has_registry =
-        has_table(&existing_tables(ctx, &["projection_agent_threads"]).await, "projection_agent_threads");
+    let has_registry = has_table(
+        &existing_tables(ctx, &["projection_agent_threads"]).await,
+        "projection_agent_threads",
+    );
     let source_title = if has_registry {
         let rows = sqlite_json_rows(
             ctx,
@@ -618,7 +618,10 @@ mod tests {
             json!({"agentId": "agent-1", "before": {"updatedAt": "2025-12-02T00:00:00.000Z", "threadId": "t-old-b"}}),
         )
         .await;
-        let tasks2 = page2["result"]["body"]["tasks"].as_array().cloned().unwrap_or_default();
+        let tasks2 = page2["result"]["body"]["tasks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(tasks2.len(), 1, "{page2}");
         assert_eq!(tasks2[0]["id"], "task-old-a");
 
@@ -651,7 +654,10 @@ mod tests {
         let body = &frame["result"]["body"];
         assert_eq!(body["state"], "idle", "{body}");
         assert_eq!(body["agentId"], "agent-1");
-        let new_thread = body["threadId"].as_str().expect("new thread id").to_string();
+        let new_thread = body["threadId"]
+            .as_str()
+            .expect("new thread id")
+            .to_string();
         assert_ne!(new_thread, "t-live");
         assert_eq!(body["branch"]["sourceTaskId"], "task-live");
         assert_eq!(body["branch"]["sourceTitle"], "Viva");
@@ -690,7 +696,10 @@ mod tests {
         )
         .await;
         assert_eq!(listed["result"]["status"], 200, "{listed}");
-        let branches = listed["result"]["body"]["branches"].as_array().cloned().unwrap_or_default();
+        let branches = listed["result"]["body"]["branches"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(branches.len(), 1, "{listed}");
         assert_eq!(branches[0]["sourceTaskId"], "task-live");
         assert_eq!(branches[0]["throughMessageId"], "m-2");
@@ -703,7 +712,11 @@ mod tests {
             json!({"agentId": "agent-1", "taskId": "task-live", "messageId": "m-2", "requestId": "req-branch-1"}),
         )
         .await;
-        assert_eq!(replay["result"]["body"]["threadId"], new_thread.as_str(), "{replay}");
+        assert_eq!(
+            replay["result"]["body"]["threadId"],
+            new_thread.as_str(),
+            "{replay}"
+        );
 
         // Unknown through-message -> 404.
         let missing = rpc_frame(

@@ -54,14 +54,18 @@ fn parse_field(field: &str, min: u8, max: u8) -> Result<(Vec<u8>, bool), String>
             any = true;
             (min, max)
         } else if let Some((start, end)) = range.split_once('-') {
-            let start: u8 = start.parse().map_err(|_| "invalid cron range".to_string())?;
+            let start: u8 = start
+                .parse()
+                .map_err(|_| "invalid cron range".to_string())?;
             let end: u8 = end.parse().map_err(|_| "invalid cron range".to_string())?;
             if start < min || end > max || start > end {
                 return Err("cron range out of bounds".to_string());
             }
             (start, end)
         } else {
-            let value: u8 = range.parse().map_err(|_| "invalid cron value".to_string())?;
+            let value: u8 = range
+                .parse()
+                .map_err(|_| "invalid cron value".to_string())?;
             if value < min || value > max {
                 return Err("cron value out of bounds".to_string());
             }
@@ -113,7 +117,9 @@ impl CronSpec {
             return false;
         }
         let dom = self.days.contains(&(date.day() as u8));
-        let dow = self.weekdays.contains(&(date.weekday().num_days_from_sunday() as u8));
+        let dow = self
+            .weekdays
+            .contains(&(date.weekday().num_days_from_sunday() as u8));
         if self.days_any {
             dow
         } else if self.weekdays_any {
@@ -137,7 +143,8 @@ impl CronSpec {
             }
             for hour in &self.hours {
                 for minute in &self.minutes {
-                    let Some(naive) = date.and_hms_opt(u32::from(*hour), u32::from(*minute), 0) else {
+                    let Some(naive) = date.and_hms_opt(u32::from(*hour), u32::from(*minute), 0)
+                    else {
                         continue;
                     };
                     let Some(instant) = resolve_local(tz, naive) else {
@@ -165,7 +172,9 @@ fn resolve_local(tz: Tz, naive: NaiveDateTime) -> Option<DateTime<Utc>> {
 }
 
 fn parse_time(text: &str) -> Result<(u8, u8), String> {
-    let (hour, minute) = text.split_once(':').ok_or_else(|| "time must be HH:MM".to_string())?;
+    let (hour, minute) = text
+        .split_once(':')
+        .ok_or_else(|| "time must be HH:MM".to_string())?;
     let hour: u8 = hour.parse().map_err(|_| "invalid hour".to_string())?;
     let minute: u8 = minute.parse().map_err(|_| "invalid minute".to_string())?;
     if hour > 23 || minute > 59 {
@@ -174,7 +183,11 @@ fn parse_time(text: &str) -> Result<(u8, u8), String> {
     Ok((hour, minute))
 }
 
-fn list_of<T: Copy>(value: &Value, key: &str, map: impl Fn(&Value) -> Option<T>) -> Result<Vec<T>, String> {
+fn list_of<T: Copy>(
+    value: &Value,
+    key: &str,
+    map: impl Fn(&Value) -> Option<T>,
+) -> Result<Vec<T>, String> {
     let array = value
         .get(key)
         .and_then(Value::as_array)
@@ -187,7 +200,11 @@ fn list_of<T: Copy>(value: &Value, key: &str, map: impl Fn(&Value) -> Option<T>)
 }
 
 fn join(values: &[u8]) -> String {
-    values.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
+    values
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// `advanced` is months × days × time; it maps onto cron directly.
@@ -226,10 +243,14 @@ fn advanced_cron(value: &Value) -> Result<String, String> {
         Some("every-day") => ("*".to_string(), "*".to_string()),
         Some("days-of-week") => (
             "*".to_string(),
-            join(&list_of(days, "days", |item| item.as_u64().map(|n| n as u8))?),
+            join(&list_of(days, "days", |item| {
+                item.as_u64().map(|n| n as u8)
+            })?),
         ),
         Some("days-of-month") => (
-            join(&list_of(days, "days", |item| item.as_u64().map(|n| n as u8))?),
+            join(&list_of(days, "days", |item| {
+                item.as_u64().map(|n| n as u8)
+            })?),
             "*".to_string(),
         ),
         _ => return Err("schedule.days.kind is invalid".to_string()),
@@ -314,7 +335,11 @@ fn schedule_cron(schedule: &Value) -> Result<Option<String>, String> {
 }
 
 /// First instant after `after` at which the schedule fires.
-pub fn next_occurrence(schedule: &Value, timezone: &str, after: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+pub fn next_occurrence(
+    schedule: &Value,
+    timezone: &str,
+    after: DateTime<Utc>,
+) -> Result<DateTime<Utc>, String> {
     let tz: Tz = timezone
         .parse()
         .map_err(|_| format!("unknown timezone: {timezone}"))?;
@@ -335,7 +360,8 @@ pub fn next_occurrence(schedule: &Value, timezone: &str, after: DateTime<Utc>) -
             let naive = date
                 .and_hms_opt(u32::from(hour), u32::from(minute), 0)
                 .ok_or_else(|| "schedule time is invalid".to_string())?;
-            let instant = resolve_local(tz, naive).ok_or_else(|| "that local time does not exist".to_string())?;
+            let instant = resolve_local(tz, naive)
+                .ok_or_else(|| "that local time does not exist".to_string())?;
             if instant <= after {
                 return Err("that one-off time has already passed".to_string());
             }
@@ -387,16 +413,20 @@ mod tests {
     use serde_json::json;
 
     fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     #[test]
     fn daily_time_respects_the_timezone() {
         let schedule = json!({"kind": "daily", "time": "09:00"});
-        let next = next_occurrence(&schedule, "America/Sao_Paulo", at("2026-12-07T10:00:00Z")).unwrap();
+        let next =
+            next_occurrence(&schedule, "America/Sao_Paulo", at("2026-12-07T10:00:00Z")).unwrap();
         // 10:00Z is 07:00 in São Paulo (UTC-3), so today's 09:00 local is next.
         assert_eq!(next.to_rfc3339(), "2026-12-07T12:00:00+00:00");
-        let tomorrow = next_occurrence(&schedule, "America/Sao_Paulo", at("2026-12-07T13:00:00Z")).unwrap();
+        let tomorrow =
+            next_occurrence(&schedule, "America/Sao_Paulo", at("2026-12-07T13:00:00Z")).unwrap();
         assert_eq!(tomorrow.to_rfc3339(), "2026-12-08T12:00:00+00:00");
     }
 
@@ -466,9 +496,24 @@ mod tests {
 
     #[test]
     fn bad_schedules_are_rejected() {
-        assert!(next_occurrence(&json!({"kind": "daily", "time": "25:00"}), "UTC", Utc::now()).is_err());
-        assert!(next_occurrence(&json!({"kind": "daily", "time": "09:00"}), "Mars/Olympus", Utc::now()).is_err());
-        assert!(next_occurrence(&json!({"kind": "custom", "expression": "* * *"}), "UTC", Utc::now()).is_err());
+        assert!(next_occurrence(
+            &json!({"kind": "daily", "time": "25:00"}),
+            "UTC",
+            Utc::now()
+        )
+        .is_err());
+        assert!(next_occurrence(
+            &json!({"kind": "daily", "time": "09:00"}),
+            "Mars/Olympus",
+            Utc::now()
+        )
+        .is_err());
+        assert!(next_occurrence(
+            &json!({"kind": "custom", "expression": "* * *"}),
+            "UTC",
+            Utc::now()
+        )
+        .is_err());
         assert!(next_occurrence(&json!({"kind": "nope"}), "UTC", Utc::now()).is_err());
     }
 

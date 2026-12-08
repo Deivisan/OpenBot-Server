@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_SET_BYTES: u64 = 250 * 1024 * 1024;
@@ -172,7 +172,10 @@ impl Store {
             return Err(Fault::new("invalid_size", "empty file"));
         }
         if size > MAX_FILE_BYTES {
-            return Err(Fault::new("file_too_large", "file is over the 100 MiB limit"));
+            return Err(Fault::new(
+                "file_too_large",
+                "file is over the 100 MiB limit",
+            ));
         }
         let sha256 = value
             .get("sha256")
@@ -186,7 +189,10 @@ impl Store {
         self.sweep();
         let mut uploads = self.guard();
         if uploads.len() >= MAX_UPLOADS {
-            return Err(Fault::new("too_many_transfers", "too many concurrent uploads"));
+            return Err(Fault::new(
+                "too_many_transfers",
+                "too many concurrent uploads",
+            ));
         }
         let total: u64 = uploads
             .values()
@@ -194,7 +200,10 @@ impl Store {
             .map(|upload| upload.size)
             .sum();
         if total.saturating_add(size) > MAX_SET_BYTES {
-            return Err(Fault::new("transfer_set_too_large", "transfer set over 250 MiB"));
+            return Err(Fault::new(
+                "transfer_set_too_large",
+                "transfer set over 250 MiB",
+            ));
         }
 
         let path = self.staging.join(format!("{transfer_id}.part"));
@@ -269,12 +278,13 @@ impl Store {
             return Err(Fault::new("offset_gap", "chunk past the received offset"));
         }
         if offset.saturating_add(payload.len() as u64) > upload.size {
-            return Err(Fault::new("file_too_large", "chunk exceeds the declared size"));
+            return Err(Fault::new(
+                "file_too_large",
+                "chunk exceeds the declared size",
+            ));
         }
         let written = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .open(&upload.path)?;
+            let mut file = fs::OpenOptions::new().write(true).open(&upload.path)?;
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(payload)
         })();
@@ -305,13 +315,17 @@ impl Store {
                 return Err(Fault::new("unknown_transfer", "unknown transfer"));
             };
             if upload.received != upload.size {
-                return Err(Fault::new("incomplete", "upload did not reach the declared size"));
+                return Err(Fault::new(
+                    "incomplete",
+                    "upload did not reach the declared size",
+                ));
             }
             upload.completed = true;
             upload.updated = Instant::now();
             (upload.path.clone(), upload.size, upload.sha256.clone())
         };
-        let actual = sha256_file(&path).map_err(|_| Fault::new("host_error", "cannot hash the upload"))?;
+        let actual =
+            sha256_file(&path).map_err(|_| Fault::new("host_error", "cannot hash the upload"))?;
         if !sha256.is_empty() && !actual.eq_ignore_ascii_case(&sha256) {
             self.drop_upload(transfer_id, true);
             return Err(Fault::new("hash_mismatch", "sha256 mismatch"));
@@ -402,12 +416,11 @@ impl Store {
             .to_string();
         let id = new_uuid();
         let dir = self.drafts.join(&id);
-        fs::create_dir_all(&dir).map_err(|_| Fault::new("host_error", "cannot store the attachment"))?;
+        fs::create_dir_all(&dir)
+            .map_err(|_| Fault::new("host_error", "cannot store the attachment"))?;
         let path = dir.join(&name);
         fs::rename(&staged.path, &path)
-            .or_else(|_| {
-                fs::copy(&staged.path, &path).and_then(|_| fs::remove_file(&staged.path))
-            })
+            .or_else(|_| fs::copy(&staged.path, &path).and_then(|_| fs::remove_file(&staged.path)))
             .map_err(|_| Fault::new("host_error", "cannot store the attachment"))?;
         let sha256 = sha256_file(&path).unwrap_or_default();
         let summary = attachment_json(&id, &name, staged.size, &mime);
@@ -538,7 +551,10 @@ pub fn attachment_json(id: &str, name: &str, size: u64, mime: &str) -> Value {
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .unwrap_or_default();
     let image = mime.starts_with("image/")
-        && matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif");
+        && matches!(
+            extension.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif"
+        );
     let kind = if image { "image" } else { "file" };
     let preview = if image {
         "image"
@@ -673,7 +689,9 @@ fn new_uuid() -> String {
         .unwrap_or(0x9E37_79B9_7F4A_7C15);
     let seed = nanos
         ^ ((std::process::id() as u64) << 32)
-        ^ COUNTER.fetch_add(1, Ordering::SeqCst).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ^ COUNTER
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let a = scramble(seed);
     let b = scramble(a ^ 0xA076_1D64_78BD_642F);
     format!(
@@ -756,7 +774,9 @@ mod tests {
         let payload = b"hello attachment";
         open(&store, "t1", "nota.txt", payload);
         assert!(store.chunk(&chunk_frame("t1", 0, payload)).is_empty());
-        assert!(store.control(&json!({"type": "file-complete", "transferId": "t1"})).is_empty());
+        assert!(store
+            .control(&json!({"type": "file-complete", "transferId": "t1"}))
+            .is_empty());
         let staged = store.staged("t1").expect("staged");
         assert_eq!(staged.size, payload.len() as u64);
         assert_eq!(fs::read(&staged.path).unwrap(), payload);
@@ -831,7 +851,9 @@ mod tests {
         assert!(store.chunk(&chunk_frame("t4", 0, b"01234")).is_empty());
         assert!(store.chunk(&chunk_frame("t4", 0, b"01234")).is_empty());
         assert!(store.chunk(&chunk_frame("t4", 5, b"56789")).is_empty());
-        assert!(store.control(&json!({"type": "file-complete", "transferId": "t4"})).is_empty());
+        assert!(store
+            .control(&json!({"type": "file-complete", "transferId": "t4"}))
+            .is_empty());
         let staged = store.staged("t4").unwrap();
         assert_eq!(fs::read(&staged.path).unwrap(), payload);
         let _ = fs::remove_dir_all(root);

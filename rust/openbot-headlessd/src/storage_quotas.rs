@@ -91,7 +91,9 @@ fn force_flag(body: &Value) -> Result<bool, StorageError> {
 fn metadata_channel(drafts: &Path, id: &str) -> Option<String> {
     let text = fs::read_to_string(drafts.join(format!("{id}.json"))).ok()?;
     let meta: Value = serde_json::from_str(&text).ok()?;
-    meta.get("id").and_then(Value::as_str).filter(|v| *v == id)?;
+    meta.get("id")
+        .and_then(Value::as_str)
+        .filter(|v| *v == id)?;
     meta.get("channelId")
         .and_then(Value::as_str)
         .filter(|c| storage::is_identifier(c))
@@ -183,10 +185,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).expect("create scratch dir");
         dir
     }
@@ -273,7 +272,10 @@ mod tests {
         )
         .await;
         assert_eq!(second["result"]["status"], 200, "{second}");
-        assert_eq!(second["result"]["body"]["files"], first["result"]["body"]["files"]);
+        assert_eq!(
+            second["result"]["body"]["files"],
+            first["result"]["body"]["files"]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -316,7 +318,10 @@ mod tests {
         )
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
-        assert_eq!(frame["result"]["body"]["files"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            frame["result"]["body"]["files"].as_array().unwrap().len(),
+            0
+        );
 
         // Corrupt metadata: the bare-dir row still shows (store defaults),
         // and a garbage channelId field never matches a different channel.
@@ -343,7 +348,10 @@ mod tests {
         )
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
-        assert_eq!(frame["result"]["body"]["files"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            frame["result"]["body"]["files"].as_array().unwrap().len(),
+            0
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -393,10 +401,7 @@ mod tests {
         ));
         assert!(matches!(
             file["previewKind"].as_str(),
-            Some(PREVIEW_IMAGE)
-                | Some(PREVIEW_PDF)
-                | Some(PREVIEW_TEXT)
-                | Some(PREVIEW_NONE)
+            Some(PREVIEW_IMAGE) | Some(PREVIEW_PDF) | Some(PREVIEW_TEXT) | Some(PREVIEW_NONE)
         ));
         assert!(matches!(
             file["source"].as_str(),

@@ -212,11 +212,8 @@ mod tests {
         let dir = scratch("user-files-symlink");
         write(&dir.join("outside/secret.txt"), 9);
         fs::create_dir_all(dir.join("attachment-drafts")).expect("drafts dir");
-        std::os::unix::fs::symlink(
-            dir.join("outside"),
-            dir.join("attachment-drafts/att-out"),
-        )
-        .expect("symlink dir");
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("attachment-drafts/att-out"))
+            .expect("symlink dir");
         write(&dir.join("attachment-drafts/att-in/real.txt"), 2);
         std::os::unix::fs::symlink(
             dir.join("outside/secret.txt"),

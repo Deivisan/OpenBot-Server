@@ -70,7 +70,9 @@ fn resolve_within(dir: &Path, name: &str) -> Result<PathBuf, RpcError> {
             if canon.starts_with(&canon_dir) && canon.is_file() {
                 Ok(canon)
             } else {
-                Err(invalid_request("instruction file escapes the agent workdir"))
+                Err(invalid_request(
+                    "instruction file escapes the agent workdir",
+                ))
             }
         }
         Err(_) => {
@@ -82,7 +84,9 @@ fn resolve_within(dir: &Path, name: &str) -> Result<PathBuf, RpcError> {
             if canon_parent.starts_with(&canon_dir) {
                 Ok(target)
             } else {
-                Err(invalid_request("instruction file escapes the agent workdir"))
+                Err(invalid_request(
+                    "instruction file escapes the agent workdir",
+                ))
             }
         }
     }
@@ -90,14 +94,18 @@ fn resolve_within(dir: &Path, name: &str) -> Result<PathBuf, RpcError> {
 
 /// The existing instruction file in `dir`, preferring `AGENTS.md`.
 fn existing_file(dir: &Path) -> Option<&'static str> {
-    CANDIDATES.iter().copied().find(|name| dir.join(name).is_file())
+    CANDIDATES
+        .iter()
+        .copied()
+        .find(|name| dir.join(name).is_file())
 }
 
 /// Reads an instruction file lossily (never fails on invalid UTF-8);
 /// shared by the read and the save-conflict compare so both sides see
 /// exactly the same text.
 fn read_lossy(path: &Path) -> Result<String, RpcError> {
-    let bytes = std::fs::read(path).map_err(|_| RpcError::host_error("cannot read the instruction file"))?;
+    let bytes = std::fs::read(path)
+        .map_err(|_| RpcError::host_error("cannot read the instruction file"))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -160,9 +168,7 @@ pub(super) fn save_instructions(ctx: &Ctx, body: &Value) -> Result<Value, RpcErr
     let target = resolve_within(&dir, file_name)?;
     let tmp = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
     let write = std::fs::write(&tmp, text.as_bytes())
-        .and_then(|()| {
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
-        })
+        .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)))
         .and_then(|()| std::fs::rename(&tmp, &target));
     if write.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -188,7 +194,10 @@ mod tests {
     fn ok_or_panic(result: Result<Value, RpcError>, what: &str) -> Value {
         match result {
             Ok(value) => value,
-            Err(error) => panic!("{what}: expected ok, got {} {} ({})", error.status, error.code, error.message),
+            Err(error) => panic!(
+                "{what}: expected ok, got {} {} ({})",
+                error.status, error.code, error.message
+            ),
         }
     }
 
@@ -214,7 +223,10 @@ mod tests {
     fn read_of_missing_file_reports_agents_md_not_existing() {
         let dir = scratch("missing");
         let ctx = ctx_for(&dir);
-        let reply = ok_or_panic(read_instructions(&ctx, &json!({"agentId": "agent-1"})), "read");
+        let reply = ok_or_panic(
+            read_instructions(&ctx, &json!({"agentId": "agent-1"})),
+            "read",
+        );
         assert_eq!(reply["fileName"], "AGENTS.md");
         assert_eq!(reply["exists"], false);
         assert_eq!(reply["text"], "");
@@ -226,13 +238,19 @@ mod tests {
         let dir = scratch("prefer");
         let ctx = ctx_for(&dir);
         std::fs::write(dir.join("CLAUDE.md"), "claude text").expect("seed claude");
-        let reply = ok_or_panic(read_instructions(&ctx, &json!({"agentId": "agent-1"})), "read");
+        let reply = ok_or_panic(
+            read_instructions(&ctx, &json!({"agentId": "agent-1"})),
+            "read",
+        );
         assert_eq!(reply["fileName"], "CLAUDE.md");
         assert_eq!(reply["exists"], true);
         assert_eq!(reply["text"], "claude text");
 
         std::fs::write(dir.join("AGENTS.md"), "agents text").expect("seed agents");
-        let reply = ok_or_panic(read_instructions(&ctx, &json!({"agentId": "agent-1"})), "read");
+        let reply = ok_or_panic(
+            read_instructions(&ctx, &json!({"agentId": "agent-1"})),
+            "read",
+        );
         assert_eq!(reply["fileName"], "AGENTS.md");
         assert_eq!(reply["text"], "agents text");
         let _ = std::fs::remove_dir_all(&dir);
@@ -294,7 +312,10 @@ mod tests {
         let ctx = ctx_for(&dir);
         let big = "x".repeat(SAVE_LIMIT + 1);
         let error = err_or_panic(
-            save_instructions(&ctx, &json!({"agentId": "agent-1", "text": big, "expected": ""})),
+            save_instructions(
+                &ctx,
+                &json!({"agentId": "agent-1", "text": big, "expected": ""}),
+            ),
             "oversized text must be rejected",
         );
         assert_eq!(error.code, "invalid_request");
@@ -364,8 +385,7 @@ mod tests {
             .to_string()
         };
         let rpc_frame = |frames: &[(String, String)]| -> Value {
-            let rpc: Vec<&(String, String)> =
-                frames.iter().filter(|(k, _)| k == "rpc").collect();
+            let rpc: Vec<&(String, String)> = frames.iter().filter(|(k, _)| k == "rpc").collect();
             assert_eq!(rpc.len(), 1, "exactly one rpc frame, got {frames:?}");
             serde_json::from_str(&rpc[0].1).expect("rpc frame is JSON")
         };
@@ -374,7 +394,11 @@ mod tests {
             &handle_text(
                 &ctx,
                 "rpc",
-                &request("i1", "/v1/admin/agents/instructions", json!({"agentId": "a1"})),
+                &request(
+                    "i1",
+                    "/v1/admin/agents/instructions",
+                    json!({"agentId": "a1"}),
+                ),
             )
             .await,
         );

@@ -50,9 +50,7 @@ const INVALID: &str = "invalid agent access request";
 
 /// Codec `count`: a non-negative safe integer.
 fn valid_count(value: &Value) -> Option<u64> {
-    value
-        .as_u64()
-        .filter(|n| *n <= 9_007_199_254_740_991)
+    value.as_u64().filter(|n| *n <= 9_007_199_254_740_991)
 }
 
 /// Codec `levels`: an object of agent identifier -> `none|view|chat|manage`,
@@ -107,7 +105,11 @@ fn role(value: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .filter(|name| name.len() <= MAX_NAME_UNITS)
         .ok_or_else(|| invalid_request(INVALID))?;
-    let agents = levels(object.get("agents").ok_or_else(|| invalid_request(INVALID))?)?;
+    let agents = levels(
+        object
+            .get("agents")
+            .ok_or_else(|| invalid_request(INVALID))?,
+    )?;
     let member_ids = member_ids(
         object
             .get("memberIds")
@@ -236,8 +238,16 @@ pub(super) async fn set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .get("revision")
         .and_then(valid_count)
         .ok_or_else(|| invalid_request(INVALID))?;
-    let everyone = levels(object.get("everyone").ok_or_else(|| invalid_request(INVALID))?)?;
-    let roles = roles(object.get("roles").ok_or_else(|| invalid_request(INVALID))?)?;
+    let everyone = levels(
+        object
+            .get("everyone")
+            .ok_or_else(|| invalid_request(INVALID))?,
+    )?;
+    let roles = roles(
+        object
+            .get("roles")
+            .ok_or_else(|| invalid_request(INVALID))?,
+    )?;
 
     // Every named agent must exist in the projection (404, see the header).
     let listed = listed_agents(ctx).await?;
@@ -462,18 +472,33 @@ mod tests {
             ("/v1/agent-access/set", json!({})),
             ("/v1/agent-access/set", json!({"everyone": {}, "roles": []})),
             ("/v1/agent-access/set", json!({"revision": 0, "roles": []})),
-            ("/v1/agent-access/set", json!({"revision": 0, "everyone": {}})),
+            (
+                "/v1/agent-access/set",
+                json!({"revision": 0, "everyone": {}}),
+            ),
             // An unknown key is not part of `exact([...])`.
             (
                 "/v1/agent-access/set",
                 json!({"revision": 0, "everyone": {}, "roles": [], "extra": true}),
             ),
             // The revision is a non-negative safe integer.
-            ("/v1/agent-access/set", json!({"revision": -1, "everyone": {}, "roles": []})),
-            ("/v1/agent-access/set", json!({"revision": 1.5, "everyone": {}, "roles": []})),
-            ("/v1/agent-access/set", json!({"revision": "0", "everyone": {}, "roles": []})),
+            (
+                "/v1/agent-access/set",
+                json!({"revision": -1, "everyone": {}, "roles": []}),
+            ),
+            (
+                "/v1/agent-access/set",
+                json!({"revision": 1.5, "everyone": {}, "roles": []}),
+            ),
+            (
+                "/v1/agent-access/set",
+                json!({"revision": "0", "everyone": {}, "roles": []}),
+            ),
             // Levels: object of identifiers -> known level.
-            ("/v1/agent-access/set", json!({"revision": 0, "everyone": [], "roles": []})),
+            (
+                "/v1/agent-access/set",
+                json!({"revision": 0, "everyone": [], "roles": []}),
+            ),
             (
                 "/v1/agent-access/set",
                 json!({"revision": 0, "everyone": {"agent-1": "admin"}, "roles": []}),
@@ -487,7 +512,10 @@ mod tests {
                 json!({"revision": 0, "everyone": {"agent-1": 3}, "roles": []}),
             ),
             // Roles: list of `{id, name, agents, memberIds}`.
-            ("/v1/agent-access/set", json!({"revision": 0, "everyone": {}, "roles": {}})),
+            (
+                "/v1/agent-access/set",
+                json!({"revision": 0, "everyone": {}, "roles": {}}),
+            ),
             (
                 "/v1/agent-access/set",
                 json!({"revision": 0, "everyone": {}, "roles": [{"id": "legal"}]}),

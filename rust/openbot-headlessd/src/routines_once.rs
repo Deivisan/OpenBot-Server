@@ -110,7 +110,10 @@ async fn owner_of(ctx: &Ctx, body: &Value) -> Result<Owner, RpcError> {
     match kind {
         "agent" => {
             require_agent(ctx, id).await?;
-            Ok(Owner { kind: "agent", id: id.to_string() })
+            Ok(Owner {
+                kind: "agent",
+                id: id.to_string(),
+            })
         }
         "channel" => Err(RpcError::new("not_found", "channel not found", 404)),
         _ => Err(invalid_request("owner.kind is invalid")),
@@ -186,7 +189,10 @@ fn valid_time(text: &str) -> bool {
     if bytes.len() != 5 || bytes[2] != b':' {
         return false;
     }
-    if ![0, 1, 3, 4].iter().all(|index| bytes[*index].is_ascii_digit()) {
+    if ![0, 1, 3, 4]
+        .iter()
+        .all(|index| bytes[*index].is_ascii_digit())
+    {
         return false;
     }
     let hour = (bytes[0] - b'0') * 10 + (bytes[1] - b'0');
@@ -247,7 +253,10 @@ fn next_instant(schedule: &Value, timezone: &str) -> Result<String, RpcError> {
 /// One `projection_routine_once` row as the codec's routine object (no
 /// `agentId`/`channelId`: the client adds the owner it asked for).
 fn routine_wire(row: &Value) -> Option<Value> {
-    let id = row.get("routine_id").and_then(Value::as_str).filter(|id| !id.is_empty())?;
+    let id = row
+        .get("routine_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
     let trigger_id = row
         .get("trigger_id")
         .and_then(Value::as_str)
@@ -283,7 +292,11 @@ fn routine_wire(row: &Value) -> Option<Value> {
         ("missedPolicy", "missed_policy"),
         ("runIn", "run_in"),
     ] {
-        if let Some(value) = row.get(column).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+        if let Some(value) = row
+            .get(column)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
             map.insert(key.to_string(), json!(value));
         }
     }
@@ -342,7 +355,8 @@ struct Fields {
 }
 
 fn create_fields(body: &Value) -> Result<Fields, RpcError> {
-    let active = bool_field(body, "active")?.ok_or_else(|| invalid_request("active is required"))?;
+    let active =
+        bool_field(body, "active")?.ok_or_else(|| invalid_request("active is required"))?;
     Ok(Fields {
         name: required_text(body, "name", NAME_LIMIT)?,
         instruction: required_text(body, "instruction", INSTRUCTION_LIMIT)?,
@@ -352,7 +366,8 @@ fn create_fields(body: &Value) -> Result<Fields, RpcError> {
             .unwrap_or_else(|| "wait".to_string()),
         missed_policy: policy_field(body, "missedPolicy", &["skip", "run-once"])?
             .unwrap_or_else(|| "skip".to_string()),
-        run_in: policy_field(body, "runIn", &["chat", "thread"])?.unwrap_or_else(|| "chat".to_string()),
+        run_in: policy_field(body, "runIn", &["chat", "thread"])?
+            .unwrap_or_else(|| "chat".to_string()),
     })
 }
 
@@ -436,7 +451,10 @@ pub(super) async fn update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let routine_id = body_id(body, "id")?;
     let existing = load_row(ctx, &owner, &routine_id).await?;
     let stored = |key: &str| -> Option<String> {
-        existing.get(key).and_then(Value::as_str).map(str::to_string)
+        existing
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
     };
     let pick = |key: &str, max: usize| -> Result<String, RpcError> {
         match text_field(body, key, max)? {
@@ -651,13 +669,24 @@ mod tests {
         assert_eq!(routine["trigger"]["schedule"]["date"], date, "{frame}");
         assert_eq!(routine["trigger"]["schedule"]["time"], "09:30", "{frame}");
         assert!(
-            routine["trigger"]["nextRunAt"].as_str().is_some_and(|v| !v.is_empty()),
+            routine["trigger"]["nextRunAt"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty()),
             "{frame}"
         );
         // The table is created lazily and holds exactly the new row.
-        assert_eq!(db_query(&dir, "SELECT COUNT(*) FROM projection_routine_once;"), "1");
+        assert_eq!(
+            db_query(&dir, "SELECT COUNT(*) FROM projection_routine_once;"),
+            "1"
+        );
 
-        let frame = rpc_frame(&ctx, "POST", "/v1/routines-once/list", json!({"owner": owner()})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/routines-once/list",
+            json!({"owner": owner()}),
+        )
+        .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         let routines = frame["result"]["body"]["routines"]
             .as_array()
@@ -711,15 +740,27 @@ mod tests {
         assert_eq!(routine["timezone"], "UTC", "{frame}");
         assert_eq!(routine["trigger"]["schedule"]["time"], "18:45", "{frame}");
 
-        let frame = rpc_frame(&ctx, "POST", "/v1/routines-once/list", json!({"owner": owner()})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/routines-once/list",
+            json!({"owner": owner()}),
+        )
+        .await;
         let routines = frame["result"]["body"]["routines"]
             .as_array()
             .expect("routines array");
         assert_eq!(routines.len(), 1, "{frame}");
         assert_eq!(routines[0]["name"], "Nome novo", "{frame}");
-        assert_eq!(routines[0]["trigger"]["schedule"]["time"], "18:45", "{frame}");
+        assert_eq!(
+            routines[0]["trigger"]["schedule"]["time"], "18:45",
+            "{frame}"
+        );
         // One row, not a second one from the upsert.
-        assert_eq!(db_query(&dir, "SELECT COUNT(*) FROM projection_routine_once;"), "1");
+        assert_eq!(
+            db_query(&dir, "SELECT COUNT(*) FROM projection_routine_once;"),
+            "1"
+        );
 
         // A body without `id` is a 400 before any read.
         let frame = rpc_frame(
@@ -760,7 +801,13 @@ mod tests {
         )
         .await;
         assert_eq!(frame["error"]["status"], 400, "{frame}");
-        let frame = rpc_frame(&ctx, "POST", "/v1/routines-once/list", json!({"owner": owner()})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/routines-once/list",
+            json!({"owner": owner()}),
+        )
+        .await;
         assert_eq!(frame["result"]["body"]["routines"], json!([]), "{frame}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -773,7 +820,13 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         // Creates the table lazily, then bulk-fills one row past the cap.
-        let frame = rpc_frame(&ctx, "POST", "/v1/routines-once/list", json!({"owner": owner()})).await;
+        let frame = rpc_frame(
+            &ctx,
+            "POST",
+            "/v1/routines-once/list",
+            json!({"owner": owner()}),
+        )
+        .await;
         assert_eq!(frame["result"]["body"]["routines"], json!([]), "{frame}");
         db_exec(
             &dir,
@@ -801,7 +854,11 @@ mod tests {
         let body = json!({"owner": owner()});
         let listed = list(&ctx, &body).await.expect("list");
         let routines = listed["routines"].as_array().expect("routines array");
-        assert_eq!(routines.len(), LIST_LIMIT, "the list is capped at the codec limit");
+        assert_eq!(
+            routines.len(),
+            LIST_LIMIT,
+            "the list is capped at the codec limit"
+        );
 
         // Create past the cap is refused instead of growing the listing.
         let frame = rpc_frame(

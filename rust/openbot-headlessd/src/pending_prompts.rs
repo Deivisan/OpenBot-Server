@@ -138,7 +138,11 @@ mod tests {
         // an object with only the empty `prompts` list.
         for body in [json!({"agentId": "agent-1"}), json!({})] {
             let frame = rpc(&ctx, "/v1/agent-prompts/list", body).await;
-            assert_eq!(result_body(&frame).clone(), json!({"prompts": []}), "{frame}");
+            assert_eq!(
+                result_body(&frame).clone(),
+                json!({"prompts": []}),
+                "{frame}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);

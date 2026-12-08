@@ -289,7 +289,11 @@ fn own_busy(doc: &Value, agent_id: &str) -> Value {
 fn defaults_overview(doc: &Value) -> Value {
     let mut agents = Vec::new();
     if let Some(map) = doc.get("agents").and_then(Value::as_object) {
-        let mut ids: Vec<&str> = map.keys().map(String::as_str).filter(|id| is_identifier(id)).collect();
+        let mut ids: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|id| is_identifier(id))
+            .collect();
         ids.sort_unstable();
         ids.truncate(MAX_AGENTS);
         for agent_id in ids {
@@ -318,7 +322,9 @@ fn valid_plan_start(value: &Value) -> Result<Option<Value>, RpcError> {
     match value {
         Value::Null => Ok(Some(Value::Null)),
         Value::Number(_) => match valid_count(value) {
-            Some(ms) if (5_000..=2_147_483_647).contains(&ms) && ms % 1_000 == 0 => Ok(Some(json!(ms))),
+            Some(ms) if (5_000..=2_147_483_647).contains(&ms) && ms % 1_000 == 0 => {
+                Ok(Some(json!(ms)))
+            }
             _ => Err(invalid_request("invalid agent defaults")),
         },
         _ => Err(invalid_request("invalid agent defaults")),
@@ -341,7 +347,12 @@ pub(super) async fn agent_defaults_update(ctx: &Ctx, body: &Value) -> Result<Val
     let mut flag_updates: Vec<(&str, bool)> = Vec::new();
     for key in FLAG_KEYS {
         if let Some(value) = body.get(key) {
-            flag_updates.push((key, value.as_bool().ok_or_else(|| invalid_request("invalid agent defaults"))?));
+            flag_updates.push((
+                key,
+                value
+                    .as_bool()
+                    .ok_or_else(|| invalid_request("invalid agent defaults"))?,
+            ));
         }
     }
     let plan_start = match body.get("planStartAfterMs") {
@@ -354,13 +365,19 @@ pub(super) async fn agent_defaults_update(ctx: &Ctx, body: &Value) -> Result<Val
     };
     let commit = opt_bool(body, "commitCoAuthor")?;
     let busy = match body.get("busyMessageMode") {
-        Some(value) => Some(valid_mode(value).ok_or_else(|| invalid_request("invalid agent defaults"))?),
+        Some(value) => {
+            Some(valid_mode(value).ok_or_else(|| invalid_request("invalid agent defaults"))?)
+        }
         None => None,
     };
 
     let doc = mutate_store(ctx, |doc| {
-        let root = doc.as_object_mut().ok_or_else(|| invalid_request("invalid agent defaults"))?;
-        let defaults = root.entry("defaults".to_string()).or_insert_with(|| json!({}));
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| invalid_request("invalid agent defaults"))?;
+        let defaults = root
+            .entry("defaults".to_string())
+            .or_insert_with(|| json!({}));
         if !defaults.is_object() {
             *defaults = json!({});
         }
@@ -457,7 +474,11 @@ async fn require_known_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> 
 fn new_chat_snapshot(doc: &Value, agent_id: &str) -> Value {
     let allow_new_chat = own_flag(doc, agent_id, "allowNewChat")
         .as_bool()
-        .unwrap_or_else(|| defaults_block(doc)["allowNewChat"].as_bool().unwrap_or(false));
+        .unwrap_or_else(|| {
+            defaults_block(doc)["allowNewChat"]
+                .as_bool()
+                .unwrap_or(false)
+        });
     json!({ "allowNewChat": allow_new_chat })
 }
 
@@ -581,7 +602,10 @@ mod tests {
 
         let frame = rpc(&ctx, "/v1/admin/agents/settings", json!({"agentId": "a1"})).await;
         let body = result_body(&frame).clone();
-        assert_eq!(body, json!({"access": "full", "autoApprove": false, "autoApproveLocked": false}));
+        assert_eq!(
+            body,
+            json!({"access": "full", "autoApprove": false, "autoApproveLocked": false})
+        );
 
         let frame = rpc(
             &ctx,
@@ -603,11 +627,28 @@ mod tests {
         // Invalid: missing agentId, bad access, empty update, wrong type.
         assert_invalid(&rpc(&ctx, "/v1/admin/agents/settings", json!({})).await);
         assert_invalid(
-            &rpc(&ctx, "/v1/admin/agents/settings/update", json!({"agentId": "a1", "access": "root"})).await,
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/settings/update",
+                json!({"agentId": "a1", "access": "root"}),
+            )
+            .await,
         );
-        assert_invalid(&rpc(&ctx, "/v1/admin/agents/settings/update", json!({"agentId": "a1"})).await);
         assert_invalid(
-            &rpc(&ctx, "/v1/admin/agents/settings/update", json!({"agentId": "a1", "autoApprove": "yes"})).await,
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/settings/update",
+                json!({"agentId": "a1"}),
+            )
+            .await,
+        );
+        assert_invalid(
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/settings/update",
+                json!({"agentId": "a1", "autoApprove": "yes"}),
+            )
+            .await,
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -617,7 +658,12 @@ mod tests {
         let dir = scratch("agent-settings-host");
         let ctx = ctx_for(&dir);
 
-        let frame = rpc(&ctx, "/v1/admin/agents/host-settings", json!({"agentId": "a1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/host-settings",
+            json!({"agentId": "a1"}),
+        )
+        .await;
         assert_eq!(
             result_body(&frame).clone(),
             json!({"computerUse": false, "allowAutomation": false, "busyMessageMode": null, "defaultBusyMessageMode": "queue"})
@@ -650,7 +696,12 @@ mod tests {
         )
         .await;
         assert_eq!(result_body(&frame)["defaults"]["allowAutomation"], true);
-        let frame = rpc(&ctx, "/v1/admin/agents/host-settings", json!({"agentId": "a1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/host-settings",
+            json!({"agentId": "a1"}),
+        )
+        .await;
         assert_eq!(result_body(&frame)["allowAutomation"], true);
 
         let frame = rpc(
@@ -662,7 +713,14 @@ mod tests {
         assert_eq!(result_body(&frame)["allowAutomation"], false);
 
         // Invalid: empty update and a bogus mode.
-        assert_invalid(&rpc(&ctx, "/v1/admin/agents/host-settings/update", json!({"agentId": "a1"})).await);
+        assert_invalid(
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/host-settings/update",
+                json!({"agentId": "a1"}),
+            )
+            .await,
+        );
         assert_invalid(
             &rpc(
                 &ctx,
@@ -715,7 +773,12 @@ mod tests {
         assert_eq!(body["busyMessageMode"], "steer");
 
         // The host-wide busy default now shows on host-settings reads.
-        let frame = rpc(&ctx, "/v1/admin/agents/host-settings", json!({"agentId": "a1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/host-settings",
+            json!({"agentId": "a1"}),
+        )
+        .await;
         assert_eq!(result_body(&frame)["defaultBusyMessageMode"], "steer");
 
         // Choice: on -> true, default -> null, busy on -> steer.
@@ -731,9 +794,15 @@ mod tests {
             json!({"agentIds": ["a1"], "setting": "busyMessageMode", "choice": "on"}),
         )
         .await;
-        let agents = result_body(&frame)["agents"].as_array().expect("agents array").clone();
+        let agents = result_body(&frame)["agents"]
+            .as_array()
+            .expect("agents array")
+            .clone();
         assert_eq!(agents.len(), 2);
-        let a1 = agents.iter().find(|a| a["agentId"] == "a1").expect("a1 listed");
+        let a1 = agents
+            .iter()
+            .find(|a| a["agentId"] == "a1")
+            .expect("a1 listed");
         assert_eq!(a1["allowAutomation"], true);
         assert!(a1["allowNewChat"].is_null());
         assert_eq!(a1["busyMessageMode"], "steer");
@@ -759,13 +828,28 @@ mod tests {
 
         // Invalid: out-of-range numbers, bad mode, bad choice shape.
         assert_invalid(
-            &rpc(&ctx, "/v1/admin/agents/defaults/update", json!({"planStartAfterMs": 4999})).await,
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/defaults/update",
+                json!({"planStartAfterMs": 4999}),
+            )
+            .await,
         );
         assert_invalid(
-            &rpc(&ctx, "/v1/admin/agents/defaults/update", json!({"automationRunsPerHour": 0})).await,
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/defaults/update",
+                json!({"automationRunsPerHour": 0}),
+            )
+            .await,
         );
         assert_invalid(
-            &rpc(&ctx, "/v1/admin/agents/defaults/update", json!({"busyMessageMode": "pause"})).await,
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/defaults/update",
+                json!({"busyMessageMode": "pause"}),
+            )
+            .await,
         );
         assert_invalid(
             &rpc(
@@ -809,7 +893,12 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         // Nothing saved: the host default (false on a fresh install).
-        let frame = rpc(&ctx, "/v1/admin/agents/new-chat", json!({"agentId": "agent-1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/new-chat",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(result_body(&frame).clone(), json!({"allowNewChat": false}));
 
         // A host-wide default change is visible while there is no own value.
@@ -819,7 +908,12 @@ mod tests {
             json!({"allowNewChat": true}),
         )
         .await;
-        let frame = rpc(&ctx, "/v1/admin/agents/new-chat", json!({"agentId": "agent-1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/new-chat",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(result_body(&frame)["allowNewChat"], true);
 
         // Update -> response and next read agree, and own wins over defaults.
@@ -830,7 +924,12 @@ mod tests {
         )
         .await;
         assert_eq!(result_body(&frame).clone(), json!({"allowNewChat": false}));
-        let frame = rpc(&ctx, "/v1/admin/agents/new-chat", json!({"agentId": "agent-1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/new-chat",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(result_body(&frame)["allowNewChat"], false);
 
         // Clearing the own value makes the default effective again.
@@ -840,7 +939,12 @@ mod tests {
             json!({"agentIds": ["agent-1"], "setting": "allowNewChat", "choice": "default"}),
         )
         .await;
-        let frame = rpc(&ctx, "/v1/admin/agents/new-chat", json!({"agentId": "agent-1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/new-chat",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(result_body(&frame)["allowNewChat"], true);
         let stored = settings::load(&ctx, SECTION);
         assert!(stored["agents"]["agent-1"]["own"]["allowNewChat"].is_null());
@@ -855,7 +959,12 @@ mod tests {
         let ctx = ctx_for(&dir);
 
         // Honest default: builtin memory is on until explicitly turned off.
-        let frame = rpc(&ctx, "/v1/admin/agents/builtin-memory", json!({"agentId": "agent-1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/builtin-memory",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(result_body(&frame).clone(), json!({"memory": true}));
 
         let frame = rpc(
@@ -865,7 +974,12 @@ mod tests {
         )
         .await;
         assert_eq!(result_body(&frame).clone(), json!({"memory": false}));
-        let frame = rpc(&ctx, "/v1/admin/agents/builtin-memory", json!({"agentId": "agent-1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/builtin-memory",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
         assert_eq!(result_body(&frame)["memory"], false);
 
         let stored = settings::load(&ctx, SECTION);
@@ -894,7 +1008,10 @@ mod tests {
                 "/v1/admin/agents/new-chat/update",
                 json!({"agentId": "ghost", "allowNewChat": true}),
             ),
-            ("/v1/admin/agents/builtin-memory", json!({"agentId": "ghost"})),
+            (
+                "/v1/admin/agents/builtin-memory",
+                json!({"agentId": "ghost"}),
+            ),
             (
                 "/v1/admin/agents/builtin-memory/update",
                 json!({"agentId": "ghost", "memory": true}),
@@ -921,7 +1038,10 @@ mod tests {
             ("/v1/admin/agents/builtin-memory", json!({})),
             ("/v1/admin/agents/builtin-memory", json!({"agentId": 7})),
             // The boolean is required, not coercible or omittable.
-            ("/v1/admin/agents/new-chat/update", json!({"agentId": "agent-1"})),
+            (
+                "/v1/admin/agents/new-chat/update",
+                json!({"agentId": "agent-1"}),
+            ),
             (
                 "/v1/admin/agents/new-chat/update",
                 json!({"agentId": "agent-1", "allowNewChat": "yes"}),
@@ -930,7 +1050,10 @@ mod tests {
                 "/v1/admin/agents/new-chat/update",
                 json!({"agentId": "agent-1", "allowNewChat": null}),
             ),
-            ("/v1/admin/agents/builtin-memory/update", json!({"agentId": "agent-1"})),
+            (
+                "/v1/admin/agents/builtin-memory/update",
+                json!({"agentId": "agent-1"}),
+            ),
             (
                 "/v1/admin/agents/builtin-memory/update",
                 json!({"agentId": "agent-1", "memory": 1}),
@@ -956,7 +1079,12 @@ mod tests {
 
         let frame = rpc(&ctx, "/v1/admin/agents/settings", json!({"agentId": "a1"})).await;
         assert_eq!(result_body(&frame)["access"], "full");
-        let frame = rpc(&ctx, "/v1/admin/agents/host-settings", json!({"agentId": "a1"})).await;
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/agents/host-settings",
+            json!({"agentId": "a1"}),
+        )
+        .await;
         assert_eq!(result_body(&frame)["computerUse"], false);
         let frame = rpc(&ctx, "/v1/admin/agents/defaults", json!({})).await;
         assert_eq!(result_body(&frame)["defaults"]["automationRunsPerHour"], 30);
