@@ -542,8 +542,23 @@ host_metrics() {
 }
 
 cmd_metrics() {
-  if [ "${1:-}" = "--json" ]; then pairs_to_json < <(host_metrics)
-  else host_metrics; fi
+  # Same numeric fields as `openbotctl metrics` (issue #2): device fields from
+  # host_metrics plus the host tree RSS, host threads and tree CPU% that
+  # status already computes. Host stopped -> rss/threads/cpu are honest 0.
+  local pid stats rss_kb cpu_pct
+  metrics_pairs() {
+    host_metrics
+    if pid=$(bun_pid 2>/dev/null); then
+      stats=$(tree_metrics "$pid"); rss_kb=${stats%% *}; cpu_pct=${stats##* }
+      printf 'rss_mb=%s\n' "$(( ${rss_kb:-0} / 1024 ))"
+      printf 'threads=%s\n' "$(proc_threads "$pid")"
+      printf 'cpu_pct=%s\n' "${cpu_pct:-0}"
+    else
+      printf 'rss_mb=0\nthreads=0\ncpu_pct=0\n'
+    fi
+  }
+  if [ "${1:-}" = "--json" ]; then pairs_to_json < <(metrics_pairs)
+  else metrics_pairs; fi
 }
 
 cmd_logs() { tail -n "${1:-40}" "$LOG" 2>/dev/null || echo "(sem log em $LOG)"; }
