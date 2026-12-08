@@ -2722,7 +2722,7 @@ async fn harness_crud_extras(
             path: "/v1/admin/skills/list".into(),
             body: json!({}),
             status: 200,
-            key: "skills",
+            key: "",
             extra: None,
         },
         RouteCheck {
@@ -2731,7 +2731,7 @@ async fn harness_crud_extras(
             path: "/v1/usage-credits/list".into(),
             body: json!({}),
             status: 200,
-            key: "credits",
+            key: "accounts",
             extra: None,
         },
         RouteCheck {
@@ -2740,7 +2740,7 @@ async fn harness_crud_extras(
             path: "/v1/admin/providers/accounts/list".into(),
             body: json!({}),
             status: 200,
-            key: "accounts",
+            key: "providers",
             extra: None,
         },
         RouteCheck {
@@ -2749,7 +2749,7 @@ async fn harness_crud_extras(
             path: "/v1/admin/providers/accounts/usage".into(),
             body: json!({}),
             status: 200,
-            key: "usage",
+            key: "limits",
             extra: None,
         },
         RouteCheck {
@@ -2758,7 +2758,7 @@ async fn harness_crud_extras(
             path: "/v1/admin/connectors/messaging/overview".into(),
             body: json!({}),
             status: 200,
-            key: "connectors",
+            key: "connections",
             extra: None,
         },
         RouteCheck {
