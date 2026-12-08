@@ -25,7 +25,7 @@
 //! Implemented routes (current team-API shapes, internal dispatch only —
 //! no listening port is opened here):
 //! * `GET  /v1/compatibility`   -> `{appVersion, protocol:{minimum,maximum}, capabilities, absent}`
-//! * `GET  /v1/agents`          -> bot summaries from `projection_agents` (sqlite3 CLI, read-only)
+//! * `GET  /v1/agents`          -> bot summaries from `projection_agents` (rusqlite, read-only)
 //! * `GET  /v1/agents/status`   -> minimal v1 agent-status object
 //! * `GET  /v1/agents/<id>/conversation` -> last messages projected from
 //!   `projection_thread_messages` (v1 message keys; see load_conversation)
@@ -3530,78 +3530,164 @@ pub(super) fn db_path(user_data: &Path) -> PathBuf {
 pub(super) const SQLITE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub(super) const SQLITE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Run the `sqlite3` CLI to completion (killing it at `timeout`), returning
-/// stdout. Runs on a blocking thread; callers wrap it via `spawn_blocking`
-/// plus `tokio::time::timeout` so a hung CLI can never wedge the async
-/// runtime. Generic errors only — SQL text and paths are never logged.
+/// Persistent `rusqlite` connections, one per database path, so a burst of
+/// reads no longer spawns a `sqlite3` CLI per query. The CLI used to be the
+/// bottleneck: ~30 requests spawned 100+ processes and individual requests
+/// hit the client's 15 s deadline. A connection is reopened when the file
+/// at the path is replaced (dev/ino change), so a scratch database in tests
+/// is never read through a handle to a deleted file.
+static DB_CONNECTIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, CachedDb>>,
+> = std::sync::OnceLock::new();
+
+struct CachedDb {
+    conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    dev: u64,
+    ino: u64,
+}
+
+/// Open (or reuse) the persistent connection for `db`. A read refuses
+/// instead of creating a missing database, matching the old `-readonly`
+/// CLI invocation; a write creates it, matching `-bail`.
+fn db_connection(
+    db: &Path,
+    readonly: bool,
+) -> Result<Arc<std::sync::Mutex<rusqlite::Connection>>, ()> {
+    use std::os::unix::fs::MetadataExt;
+    if readonly && !db.is_file() {
+        return Err(());
+    }
+    let cache = DB_CONNECTIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().map_err(|_| ())?;
+    if let Some(cached) = guard.get(db) {
+        if let Ok(meta) = std::fs::metadata(db) {
+            if cached.dev == meta.dev() && cached.ino == meta.ino() {
+                return Ok(Arc::clone(&cached.conn));
+            }
+        }
+    }
+    let conn = rusqlite::Connection::open(db).map_err(|_| ())?;
+    // The 5 s busy timeout the CLI used to get via `-cmd ".timeout 5000"`.
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .map_err(|_| ())?;
+    let (dev, ino) = std::fs::metadata(db)
+        .map(|meta| (meta.dev(), meta.ino()))
+        .unwrap_or((0, 0));
+    let conn = Arc::new(std::sync::Mutex::new(conn));
+    guard.insert(
+        db.to_path_buf(),
+        CachedDb { conn: Arc::clone(&conn), dev, ino },
+    );
+    Ok(conn)
+}
+
+/// Convert one rusqlite cell to the JSON value the `sqlite3 -json` CLI
+/// would have printed for the same cell.
+fn rusqlite_value_to_json(value: rusqlite::types::Value) -> Value {
+    match value {
+        rusqlite::types::Value::Null => Value::Null,
+        rusqlite::types::Value::Integer(i) => Value::from(i),
+        rusqlite::types::Value::Real(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        rusqlite::types::Value::Text(s) => Value::String(s),
+        rusqlite::types::Value::Blob(bytes) => {
+            Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+}
+
+/// A synthetic `std::process::Output` with an exit-code status, so the
+/// callers keep parsing the exact shape they got from the CLI.
+fn sqlite_output(stdout: Vec<u8>, success: bool) -> std::process::Output {
+    use std::os::unix::process::ExitStatusExt;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),
+        stdout,
+        stderr: Vec::new(),
+    }
+}
+
+/// Run one SQL statement/script against the persistent `rusqlite`
+/// connection for `db`, returning the same `std::process::Output` shape
+/// the callers already parse. This replaces the per-query `sqlite3` CLI
+/// spawn: a burst of reads no longer forks a process per query. The
+/// `args` are the CLI flags the callers used to pass: `-json` runs the
+/// SQL as a query and returns the rows as a JSON array (an empty result
+/// set yields empty stdout, like the CLI), `-bail` runs the script and
+/// reports failure via a non-zero status, `-readonly` fails instead of
+/// creating a missing database, and `-cmd ".timeout 5000"` is a no-op
+/// (the connection carries a 5 s busy timeout). `timeout` bounds the
+/// wait for the connection lock; the SQLite lock wait itself is bounded
+/// by the busy timeout, and the callers also abandon the blocking task
+/// at the same `timeout`. Generic errors only — SQL text and paths are
+/// never logged.
 pub(super) fn run_sqlite_cli_sync(
     db: &Path,
     args: &[String],
     stdin_data: Option<&str>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, ()> {
-    use std::io::{Read, Write};
-    let mut child = std::process::Command::new("sqlite3")
-        .args(args)
-        // Concurrent CLI spawns (reads landing during turn writes) otherwise
-        // fail fast with SQLITE_BUSY instead of waiting the lock out.
-        .arg("-cmd")
-        .arg(".timeout 5000")
-        .arg(db.to_string_lossy().as_ref())
-        .stdin(if stdin_data.is_some() {
-            std::process::Stdio::piped()
-        } else {
-            std::process::Stdio::null()
-        })
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| ())?;
-    // Drain stdout on a side thread: a large `-json` result would
-    // otherwise fill the pipe buffer and deadlock against `try_wait`.
-    let reader = child.stdout.take().map(|mut stdout| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        })
-    });
-    if let Some(data) = stdin_data {
-        if let Some(mut stdin) = child.stdin.take() {
-            // A broken pipe here just means the CLI died; the exit-status
-            // check below reports the failure generically.
-            let _ = stdin.write_all(data.as_bytes());
-        }
-    }
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    eprintln!("rpc: sqlite3 timeout");
+    let as_json = args.iter().any(|arg| arg == "-json");
+    let readonly = args.iter().any(|arg| arg == "-readonly");
+    let Some(sql) = stdin_data else {
+        return Err(());
+    };
+    let conn = db_connection(db, readonly)?;
+    // Bound the wait on the connection lock: a turn write can hold it for
+    // the length of one transaction, and the callers abandon the blocking
+    // task at the same `timeout`.
+    let start = std::time::Instant::now();
+    let guard = loop {
+        match conn.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if start.elapsed() >= timeout {
+                    eprintln!("rpc: sqlite lock timeout");
                     return Err(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(_) => return Err(()),
         }
     };
-    let stdout = reader
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr: Vec::new(),
-    })
+    if as_json {
+        let mut stmt = guard.prepare(sql).map_err(|_| ())?;
+        let columns: Vec<String> =
+            stmt.column_names().iter().map(|name| name.to_string()).collect();
+        let mut rows = stmt.query([]).map_err(|_| ())?;
+        let mut out: Vec<Value> = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| ())? {
+            let mut obj = serde_json::Map::new();
+            for (i, name) in columns.iter().enumerate() {
+                let cell: rusqlite::types::Value = row.get(i).map_err(|_| ())?;
+                obj.insert(name.clone(), rusqlite_value_to_json(cell));
+            }
+            out.push(Value::Object(obj));
+        }
+        // The CLI prints nothing at all for an empty result set.
+        let stdout = if out.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&out).map_err(|_| ())?
+        };
+        Ok(sqlite_output(stdout, true))
+    } else {
+        if guard.execute_batch(sql).is_err() {
+            // A failed script must not leave the persistent connection
+            // inside an open transaction (the CLI process exited and
+            // rolled back); reset it before the next caller.
+            let _ = guard.execute_batch("ROLLBACK;");
+            return Ok(sqlite_output(Vec::new(), false));
+        }
+        Ok(sqlite_output(Vec::new(), true))
+    }
 }
 
-/// Run one read-only query through the `sqlite3` CLI (`-json` output) on a
-/// blocking thread with a timeout. On any failure the caller gets a
-/// generic host error.
+/// Run one read-only query through the persistent `rusqlite` connection
+/// (`-json` output shape) on a blocking thread with a timeout. On any
+/// failure the caller gets a generic host error.
 async fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcError> {
     let db = db_path(&ctx.user_data);
     let owned_query = query.to_string();
@@ -3711,8 +3797,9 @@ async fn prepare_persist(ctx: &Ctx, thread_id: &str) -> PersistPrep {
     }
 }
 
-/// Run a write script (BEGIN IMMEDIATE ... COMMIT) through the `sqlite3`
-/// CLI on a blocking thread with a timeout. Returns stdout on success.
+/// Run a write script (BEGIN IMMEDIATE ... COMMIT) through the persistent
+/// `rusqlite` connection on a blocking thread with a timeout. Returns
+/// stdout on success.
 async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<String, ()> {
     let db = db_path(&ctx.user_data);
     let owned = script.to_string();

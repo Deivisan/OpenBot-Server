@@ -145,6 +145,9 @@ jobs:
       - name: build release aarch64 (device binary)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          # The bundled SQLite C code (rusqlite) is built by the `cc` crate,
+          # which needs the cross compiler named explicitly.
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
         run: |
           start=$(date +%s)
           cargo build --release --target aarch64-unknown-linux-gnu --bin openbot-headlessd
