@@ -185,6 +185,20 @@ pub async fn snapshot(agent_id: &str) -> Value {
     }
 }
 
+/// Agent ids whose queue currently holds deliveries, in sorted order.
+/// Used by the `agent-active-queues-v1` listing when the request names
+/// no agents; empty queues are never returned.
+pub async fn active_agents() -> Vec<String> {
+    let guard = queues().lock().await;
+    let mut ids: Vec<String> = guard
+        .iter()
+        .filter(|(_, state)| !state.entries.is_empty())
+        .map(|(agent_id, _)| agent_id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// Appends an entry and returns its 1-based position.
 pub async fn enqueue(agent_id: &str, entry: QueuedMessage) -> usize {
     let mut guard = queues().lock().await;

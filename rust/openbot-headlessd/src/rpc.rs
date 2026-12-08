@@ -100,6 +100,8 @@ mod thread_requests;
 mod waits;
 #[path = "thread_send.rs"]
 mod thread_send;
+#[path = "active_queues.rs"]
+mod active_queues;
 #[path = "plan_card.rs"]
 mod plan_card;
 #[path = "routine_recovery.rs"]
@@ -804,6 +806,7 @@ async fn dispatch_http(
                         "agent-waits-v1",
                         "agent-thread-replies-v1",
                         "agent-thread-files-v1",
+                        "agent-active-queues-v1",
                         "agent-plan-card-v1",
                         "routine-recovery-v1",
                         "routine-flow-stop-v1",
@@ -1774,6 +1777,12 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "routine-flows", "links", "update"]) => Ok((
             http_result(200, routine_flows::update_link(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Agent active queues (agent-active-queues-v1): the real in-memory
+        // queue per agent, only for agents that hold deliveries.
+        ("POST", ["v1", "agent-active-queues", "list"]) => Ok((
+            http_result(200, active_queues::list(ctx, &body).await?),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
