@@ -13,8 +13,8 @@ solution.
                                                       ▼
                                       ┌───────────────────────────────┐
                                       │  openbotctl (POSIX sh)        │  never needs the chroot
-                                      │  status · on · off · restart  │  to answer
-                                      │  logs · autostart · action    │
+                                      │  status · metrics · on · off  │  to answer
+                                      │  restart · logs · autostart   │
                                       └───────────────┬───────────────┘
                                                       │ chroot/sh/exec
                                                       ▼
@@ -70,6 +70,11 @@ missing — not the whole thing.
 
 **CPU is 0–100 % of all cores.** Per-core percentages look like a rendering bug; the controller
 divides by the real core count and clamps.
+
+**`metrics` is `/proc`-only and always answers.** `openbotctl metrics --json` emits a single line
+of numeric JSON for scrapes without entering the chroot: device fields from `host_metrics`, host
+tree RSS, the host pid's thread count and tree CPU over a short 0.4 s tick-delta window. With the
+host stopped, `rss_mb`/`threads`/`cpu_pct` are `0` — a scrape never errors on a down host.
 
 **The host log is append-only (with rotation)** and records `host saiu rc=N`, because the one
 thing you need after a crash is why it happened.

@@ -25,6 +25,19 @@ same).
 - Actions answer in ~30 ms; the panel shows every stage it observes, and paints from the last
   known values before the first refresh.
 
+### Metrics for scrapes
+
+`openbotctl metrics --json` prints **one line** of JSON with numbers only — built for healthchecks,
+Prometheus-style scrapers and CI:
+`{"ram_total_mb":…,"ram_used_mb":…,"ram_pct":…,"swap_used_mb":…,"rss_mb":…,"threads":…,"cpu_pct":…,"load1":…,"battery_pct":…,"temp_c":…,"cores":…}`.
+Without `--json` it prints the same fields as `key=value` lines. It reads `/proc` only (never enters
+the chroot): device fields come from `host_metrics`, `rss_mb` is the host **tree** RSS
+(`host_tree_rss_mb`), `threads` is the host pid's `Threads:` count (the same definition the
+controller's `status` uses), and `cpu_pct` is the tree's tick delta over a short 0.4 s sampling
+window as a percentage of **all** cores (0–100). With the host stopped it still answers:
+`rss_mb`, `threads` and `cpu_pct` are `0` and the device fields stay real — never an error,
+never invalid JSON.
+
 ## Panel languages
 
 The panel opens in **PT-BR** and carries a **PT | EN** switch in the footer. The choice follows
@@ -44,7 +57,7 @@ post-fs-data.sh    repairs webroot owner/mode/SELinux context (blank page = bad 
 service.sh         boot: start host + watchdog
 action.sh          KernelSU "Action" button -> openbotctl diag
 uninstall.sh       stops host and watchdog before removal
-bin/openbotctl     single entry point (status/on/off/restart/logs/autostart/action/diag/version)
+bin/openbotctl     single entry point (status/metrics/on/off/restart/logs/autostart/action/diag/version)
 bin/watchdog.sh    respawns the host (respects manual-stop / Auto, never races a start)
 bin/openui.sh      opens the panel with the intent extras WebUIActivity requires
 bin/liberar-ram.sh frees RAM (kill-all + drop_caches), prints before/after
