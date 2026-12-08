@@ -27,6 +27,19 @@ fazem o mesmo).
 - As ações respondem em ~30 ms; o painel mostra cada estágio que observa e pinta com os últimos
   valores conhecidos antes do primeiro refresh.
 
+### Métricas para scrape
+
+`openbotctl metrics --json` imprime **uma linha** de JSON só com números — feito para healthcheck,
+scrapers estilo Prometheus e CI:
+`{"ram_total_mb":…,"ram_used_mb":…,"ram_pct":…,"swap_used_mb":…,"rss_mb":…,"threads":…,"cpu_pct":…,"load1":…,"battery_pct":…,"temp_c":…,"cores":…}`.
+Sem `--json`, imprime os mesmos campos como linhas `chave=valor`. Lê só o `/proc` (nunca entra no
+chroot): os campos do aparelho vêm de `host_metrics`, `rss_mb` é o RSS da **árvore** do host
+(`host_tree_rss_mb`), `threads` é a contagem `Threads:` do pid do host (a mesma definição do
+`status` do controller) e `cpu_pct` é o delta de ticks da árvore numa janela curta de amostragem
+de 0,4 s, como percentual de **todos** os núcleos (0–100). Com o host parado, responde do mesmo
+jeito: `rss_mb`, `threads` e `cpu_pct` são `0` e os campos do aparelho seguem reais — nunca erro,
+nunca JSON inválido.
+
 ## Idiomas do painel
 
 O painel abre em **PT-BR** e tem um seletor **PT | EN** no rodapé. A escolha segue
@@ -46,7 +59,7 @@ post-fs-data.sh    conserta dono/modo/contexto SELinux do webroot (página em br
 service.sh         boot: sobe o host + watchdog
 action.sh          botão "Ação" do KernelSU -> openbotctl diag
 uninstall.sh       para host e watchdog antes de remover
-bin/openbotctl     ponto de entrada único (status/on/off/restart/logs/autostart/action/diag/version)
+bin/openbotctl     ponto de entrada único (status/metrics/on/off/restart/logs/autostart/action/diag/version)
 bin/watchdog.sh    ressuscita o host (respeita manual-stop / Auto, nunca corre com um start)
 bin/openui.sh      abre o painel com os extras de intent que a WebUIActivity exige
 bin/liberar-ram.sh libera RAM (kill-all + drop_caches), imprime antes/depois
