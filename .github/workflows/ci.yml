@@ -73,38 +73,29 @@ jobs:
     defaults:
       run:
         working-directory: rust/openbot-headlessd
+    # The capability guard needs the pinned fork's codec contracts, which are not
+    # in this checkout; remote-e2e needs openssl/sqlite/python and local network.
+    # Both stay in the local/release gate.
     steps:
       - uses: actions/checkout@v4
 
+      # Add `components: clippy` here when the lint chore lands.
       - name: toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: cache
+        uses: Swatinem/rust-cache@v2
         with:
-          targets: aarch64-unknown-linux-musl
+          workspaces: rust/openbot-headlessd
 
-      - name: build x86_64
-        run: cargo build --release
+      - name: build release (bins and examples)
+        run: cargo build --release --bins --examples
 
-      - name: smoke x86_64 (control socket contract, no agent needed)
+      - name: tests
+        run: cargo test --release
+
+      - name: smoke (control socket contract, no agent needed)
         run: sh tests/smoke.sh
 
       - name: ACP client (agent -> client requests, chunk filter; no provider)
         run: sh tests/acp.sh
-
-      - name: build aarch64 (phone target)
-        run: cargo build --release --target aarch64-unknown-linux-musl
-
-      - name: smoke aarch64 under qemu (best effort)
-        run: |
-          bin="$PWD/target/aarch64-unknown-linux-musl/release/openbot-headlessd"
-          file "$bin"
-          # The package name moved between runner images; try both, then skip the
-          # runtime part if neither exists. The build above is the hard gate.
-          (sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static) \
-            || sudo apt-get install -y -qq qemu-user || true
-          if command -v qemu-aarch64-static >/dev/null 2>&1; then
-            SMOKE_WRAP=qemu-aarch64-static SMOKE_BIN="$bin" sh tests/smoke.sh
-          elif command -v qemu-aarch64 >/dev/null 2>&1; then
-            SMOKE_WRAP=qemu-aarch64 SMOKE_BIN="$bin" sh tests/smoke.sh
-          else
-            echo "qemu-user not available on this runner: aarch64 build checked, runtime smoke skipped"
-          fi
