@@ -79,6 +79,14 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 - Nunca commitar segredo, chave, `userData`, `bun.lock` gerado à mão ou caminho pessoal em
   doc público.
 - Status/JSON é contrato: campos novos são aditivos; não renomeie o que o painel lê.
+- **Política de teste (2026-12-07)**: rota nova = **1 teste unitário** (shape + erros
+  no módulo) + **1 linha** na tabela do e2e (`RouteCheck` em
+  `rust/openbot-headlessd/examples/app_sim.rs`). Não escrever bloco `xreq`+`xverdict`
+  novo para shape que o unit test já cobre. E2E profundo só quando cruza transporte:
+  chat/streaming, anexo, interrupt/retry, fila, tasks, auth, Signal/WebRTC. Loop
+  interno com `scripts/verify-headless.sh --fast`; gate completo (com `--fork`) no
+  merge. Nada de capability anunciada sem rota: o guard
+  (`scripts/check-capability-routes.py`) é step do gate.
 
 ## Estado conhecido (2026-12-07)
 
