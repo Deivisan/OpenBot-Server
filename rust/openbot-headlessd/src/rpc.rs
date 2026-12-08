@@ -137,6 +137,12 @@ mod workflows;
 // See src/admin_lists.rs.
 #[path = "admin_lists.rs"]
 mod admin_lists;
+// Host surface (`GET /v1/analytics`, `GET /v1/mcp-servers`,
+// `POST /v1/host/personality`, `POST /v1/client/focus`): honest empty
+// shapes, deliberately not announced — this host collects or configures
+// none of it. See src/host_surface.rs.
+#[path = "host_surface.rs"]
+mod host_surface;
 #[path = "plan_card.rs"]
 mod plan_card;
 #[path = "routine_actions.rs"]
@@ -2491,6 +2497,28 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "admin", "password-managers", "list"]) => Ok((
             http_result(200, admin_lists::password_managers(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Host surface: analytics (63 probes) and mcp-servers (6) are GETs
+        // that answer the empty shape because this host collects no
+        // analytics and exposes no MCP servers; host/personality (5) and
+        // client/focus (2-3) are POSTs answered with the empty object
+        // because no personality is configured and focus takes no action.
+        // None is an announced capability. See src/host_surface.rs.
+        ("GET", ["v1", "analytics"]) => Ok((
+            http_result(200, host_surface::analytics(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("GET", ["v1", "mcp-servers"]) => Ok((
+            http_result(200, host_surface::mcp_servers(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "host", "personality"]) => Ok((
+            http_result(200, host_surface::personality(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "client", "focus"]) => Ok((
+            http_result(200, host_surface::client_focus(ctx, &body).await?),
             Vec::new(),
         )),
         _ => Err(RpcError::unsupported(

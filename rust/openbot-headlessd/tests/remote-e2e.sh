@@ -314,6 +314,10 @@ check_step extras-provider-accounts
 check_step extras-provider-usage
 check_step extras-messaging-overview
 check_step extras-password-managers
+check_step extras-analytics
+check_step extras-mcp-servers
+check_step extras-host-personality
+check_step extras-client-focus
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true

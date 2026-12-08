@@ -2761,6 +2761,42 @@ async fn harness_crud_extras(
             key: "managers",
             extra: None,
         },
+        RouteCheck {
+            name: "extras-analytics",
+            method: "GET",
+            path: "/v1/analytics".into(),
+            body: json!(null),
+            status: 200,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-mcp-servers",
+            method: "GET",
+            path: "/v1/mcp-servers".into(),
+            body: json!(null),
+            status: 200,
+            key: "servers",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-host-personality",
+            method: "POST",
+            path: "/v1/host/personality".into(),
+            body: json!({}),
+            status: 200,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-client-focus",
+            method: "POST",
+            path: "/v1/client/focus".into(),
+            body: json!({}),
+            status: 200,
+            key: "",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 
