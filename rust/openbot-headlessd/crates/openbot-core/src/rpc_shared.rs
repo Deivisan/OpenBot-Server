@@ -151,6 +151,7 @@ impl IdempotencySlot {
     }
 }
 
+#[derive(Default)]
 pub struct Idempotency {
     /// Completed non-GET responses, oldest first (LRU by insertion).
     entries: std::collections::VecDeque<(String, String)>,
@@ -1495,8 +1496,8 @@ pub async fn mark_conversation_read(
 }
 
 pub struct ThreadMeta {
-    revision: u64,
-    active_turn_id: Option<String>,
+    pub revision: u64,
+    pub active_turn_id: Option<String>,
 }
 
 pub async fn load_thread_meta(ctx: &Ctx, agent_id: &str, thread_id: &str) -> ThreadMeta {
@@ -2334,9 +2335,9 @@ pub struct SentChat {
 }
 
 pub struct AgentRow {
-    id: String,
-    thread_id: Option<String>,
-    bot: Value,
+    pub id: String,
+    pub thread_id: Option<String>,
+    pub bot: Value,
 }
 
 pub struct PersistPrep {
