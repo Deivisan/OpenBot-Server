@@ -114,6 +114,8 @@ mod chat_colors;
 mod agent_access;
 #[path = "file_search.rs"]
 mod file_search;
+#[path = "user_files.rs"]
+mod user_files;
 #[path = "active_queues.rs"]
 mod active_queues;
 #[path = "plan_card.rs"]
@@ -826,6 +828,7 @@ async fn dispatch_http(
                         "chat-colors-v1",
                         "agent-access-v1",
                         "conversation-file-search-v1",
+                        "storage-user-files-v1",
                         "agent-active-queues-v1",
                         "agent-plan-card-v1",
                         "routine-recovery-v1",
@@ -1877,6 +1880,13 @@ async fn dispatch_http(
         // first, from the real attachment projection.
         ("POST", ["v1", "conversation-files", "search"]) => Ok((
             http_result(200, file_search::search(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // User files (storage-user-files-v1): free/total disk plus the real
+        // bytes held by the attachment drafts; the scan never leaves
+        // `<userData>/attachment-drafts` (see `user_files.rs`).
+        ("GET" | "POST", ["v1", "storage", "user-files"]) => Ok((
+            http_result(200, user_files::user_files(ctx).await),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
