@@ -17,7 +17,7 @@ set -u
 MODDIR=$(cd "${0%/*}/.." 2>/dev/null && pwd)
 [ -n "$MODDIR" ] || MODDIR=/data/adb/modules/OpenBot
 STATE=${OPENBOT_MODULE_STATE:-/data/adb/openbot}
-VERSION=0.0.2
+VERSION=0.0.6
 ARCH=${ARCH_ROOT:-/data/arch}
 ENTER=${OPENBOT_HEADLESS_ENTRY:-/usr/local/bin/openbot-headless}
 MODLOG=$STATE/module.log
@@ -116,6 +116,26 @@ host_metrics() {
   echo "battery_pct=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)"
   echo "charging=$(cat /sys/class/power_supply/battery/status 2>/dev/null)"
   echo "temp_c=$(awk '{printf "%.1f", $1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+  # Temperatura do processador: pico entre as zonas cpu-* (Dimensity expoe uma
+  # por cluster/core, em milicelsius). Bateria: power_supply em decimos de grau
+  # (402 = 40,2 C); valores acima de 1000 sao milicelsius em outro kernel.
+  local z zt zv cpu_max="" batt_raw
+  for z in /sys/class/thermal/thermal_zone*; do
+    [ -r "$z/type" ] || continue
+    zt=$(cat "$z/type" 2>/dev/null)
+    case "$zt" in
+      cpu-*)
+        zv=$(cat "$z/temp" 2>/dev/null)
+        case "$zv" in
+          ''|*[!0-9]*) ;;
+          *) if [ -z "$cpu_max" ] || [ "$zv" -gt "$cpu_max" ]; then cpu_max=$zv; fi ;;
+        esac
+        ;;
+    esac
+  done
+  batt_raw=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)
+  echo "temp_cpu_c=$(awk -v v="$cpu_max" 'BEGIN{if(v!="")printf "%.1f", v/1000}')"
+  echo "temp_batt_c=$(awk -v v="$batt_raw" 'BEGIN{if(v!=""){d=(v>1000)?1000:10; printf "%.1f", v/d}}')"
   echo "device_model=$(getprop ro.product.model 2>/dev/null)"
   echo "abi=$(getprop ro.product.cpu.abi 2>/dev/null)"
 }

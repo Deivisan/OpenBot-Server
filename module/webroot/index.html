@@ -171,6 +171,31 @@
   .mini{height:4px;border-radius:99px;background:rgba(0,0,0,.35);margin-top:7px;overflow:hidden}
   .mini i{display:block;height:100%;width:0;border-radius:99px;
     background:linear-gradient(90deg,var(--accent3),var(--accent));transition:width .6s ease}
+  /* ---- saúde do aparelho: RAM detalhada em barra + temperaturas ---- */
+  .health{flex:0 0 auto}
+  .ram-top{display:flex;align-items:baseline;gap:8px}
+  .ram-top .k{font-size:9px;letter-spacing:.8px;text-transform:uppercase;color:var(--dimmer);font-weight:650}
+  .ram-top b{font-size:19px;font-weight:750;letter-spacing:-.2px}
+  .ram-top .pct{margin-left:auto;font-family:ui-monospace,monospace;font-size:10.5px;color:var(--accent3)}
+  .ram-bar{display:flex;height:9px;border-radius:99px;overflow:hidden;background:rgba(0,0,0,.38);
+    margin-top:9px;box-shadow:inset 0 1px 2px rgba(0,0,0,.5)}
+  .ram-bar i{display:block;height:100%;width:0;transition:width .6s ease}
+  .ram-bar .seg-host{background:linear-gradient(90deg,var(--accent),var(--lav))}
+  .ram-bar .seg-agent{background:linear-gradient(90deg,var(--accent3),var(--ok))}
+  .ram-legend{display:flex;gap:14px;margin-top:7px;font-family:ui-monospace,monospace;
+    font-size:10px;color:var(--dim);flex-wrap:wrap}
+  .ram-legend .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
+  .ram-legend .dot.host{background:var(--lav)}
+  .ram-legend .dot.agent{background:var(--accent3)}
+  .mini-grid{grid-template-columns:repeat(4,1fr);flex:none;margin-top:9px}
+  .mini-grid .tile{padding:8px 9px 9px;border-radius:15px}
+  .mini-grid .tile b{font-size:14px;margin-top:3px}
+  .hdot{margin-left:auto;width:9px;height:9px;border-radius:50%;background:var(--dimmer)}
+  .hdot.ok{background:var(--ok);box-shadow:0 0 10px rgba(52,211,153,.8)}
+  .hdot.warn{background:var(--warn);box-shadow:0 0 10px rgba(251,191,36,.8)}
+  .hdot.bad{background:var(--bad);box-shadow:0 0 10px rgba(251,113,133,.8)}
+  .health .kv{padding:6px 0 1px}
+
   /* esqueleto enquanto não há dado nenhum */
   body.blank .tile b{color:transparent;
     background:linear-gradient(90deg,rgba(255,255,255,.06),rgba(255,255,255,.16),rgba(255,255,255,.06));background-size:200% 100%;
@@ -267,7 +292,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
         <strong id="state">Verificando…</strong>
         <span id="state-sub">lendo o host</span>
       </div>
-      <span class="pill" id="pill">0.0.5</span>
+      <span class="pill" id="pill">0.0.6</span>
     </div>
 
     <button class="toggle" id="toggle">
@@ -285,18 +310,27 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     </div>
   </section>
 
-  <section class="card">
-    <div class="card-head"><span class="t">host</span></div>
-    <div class="grid">
-      <div class="tile">
-        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg>ram total</span>
-        <b id="m-rss">—</b>
-        <span class="sub" id="m-ram-sub"></span>
-      </div>
+  <section class="card health">
+    <div class="card-head"><span class="t">saúde do aparelho</span><span class="hdot" id="health-dot"></span></div>
+    <div class="ram-top"><span class="k">ram</span><b id="m-rss">—</b><span class="pct" id="m-ram-pct"></span></div>
+    <div class="ram-bar"><i class="seg-host" id="ram-seg-host"></i><i class="seg-agent" id="ram-seg-agent"></i></div>
+    <div class="ram-legend">
+      <span><i class="dot host"></i><span id="ram-host-val">—</span></span>
+      <span><i class="dot agent"></i><span id="ram-agent-val">—</span></span>
+    </div>
+    <div class="grid mini-grid">
       <div class="tile">
         <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>cpu</span>
         <b id="m-cpu">—</b>
         <div class="mini"><i id="m-cpu-bar"></i></div>
+      </div>
+      <div class="tile">
+        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v10.3c2 .6 3.5 2.4 3.5 4.7a3.5 3.5 0 1 1-7 0c0-2.3 1.5-4.1 3.5-4.7V3z"/></svg>temp. CPU</span>
+        <b id="m-temp-cpu">—</b>
+      </div>
+      <div class="tile">
+        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h12v10H4zM16 10h3v4h-3M7 10h6v4H7z"/></svg>temp. da bateria</span>
+        <b id="m-temp-batt">—</b>
       </div>
       <div class="tile">
         <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>threads</span>
@@ -348,7 +382,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   var STATE = CFG.state || '/data/adb/openbot';
   var bridge = (typeof ksu !== 'undefined' && ksu) ? ksu : (window.ksu || null);
   var seq = 0;
-  var UI_VERSION = '0.0.5';
+  var UI_VERSION = '0.0.6';
   var LANG_KEY = 'openbot.lang';
   var I18N = {
     'pt-BR': {},
@@ -408,9 +442,14 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'ksu.exec indisponível': 'ksu.exec unavailable',
       'sem resposta do host (timeout)': 'no response from host (timeout)',
       'agentes simultâneos': 'simultaneous agents',
-      'ram total': 'total ram',
-      'Agente falhou': 'Agent failed',
-      'host {h}M · agente OpenCode {a}M': 'host {h}M · OpenCode agent {a}M'
+      'ram': 'ram',
+      'saúde do aparelho': 'device health',
+      'temp. CPU': 'CPU temp',
+      'temp. da bateria': 'battery temp',
+      '{p}% do aparelho': '{p}% of device',
+      'host {h}M': 'host {h}M',
+      'OpenCode {a}M': 'OpenCode {a}M',
+      'Agente falhou': 'Agent failed'
     },
     zh: {
       'carregando…': '加载中…',
@@ -468,9 +507,14 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'ksu.exec indisponível': 'ksu.exec 不可用',
       'sem resposta do host (timeout)': '主机无响应（超时）',
       'agentes simultâneos': '同时代理数',
-      'ram total': '总内存',
-      'Agente falhou': '代理失败',
-      'host {h}M · agente OpenCode {a}M': '主机 {h}M · OpenCode 智能体 {a}M'
+      'ram': '内存',
+      'saúde do aparelho': '设备健康',
+      'temp. CPU': 'CPU 温度',
+      'temp. da bateria': '电池温度',
+      '{p}% do aparelho': '占设备内存 {p}%',
+      'host {h}M': '主机 {h}M',
+      'OpenCode {a}M': 'OpenCode {a}M',
+      'Agente falhou': '代理失败'
     }
   };
 
@@ -699,12 +743,25 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     text($('#f-pid'), unknown ? '—' : (running ? p.pid : '—'));
     text($('#f-ver'), (p.version || '').replace('-headless', ''));
 
-    var totalMb = p.total_rss_mb || p.rss_mb;
-    text($('#m-rss'), unknown || !totalMb ? '—' : totalMb + 'M', true);
-    text($('#m-ram-sub'), unknown ? '' : t('host {h}M · agente OpenCode {a}M', {
-      h: p.host_rss_mb || 0,
-      a: Math.max(0, (p.tree_rss_mb || p.rss_mb || 0) - (p.host_rss_mb || 0))
-    }));
+    var totalMb = Number(p.total_rss_mb || p.rss_mb || 0);
+    var hostMb = Number(p.host_rss_mb || 0);
+    var agentMb = Math.max(0, Number(p.tree_rss_mb || p.rss_mb || 0) - hostMb);
+    var deviceMb = Number(p.ram_total_mb || 0);
+    text($('#m-rss'), unknown || !totalMb ? '—' : Math.round(totalMb) + 'M', true);
+    text($('#m-ram-pct'), unknown || !deviceMb ? '' : t('{p}% do aparelho', { p: Math.round(totalMb * 100 / deviceMb) }));
+    text($('#ram-host-val'), unknown ? '—' : t('host {h}M', { h: Math.round(hostMb) }));
+    text($('#ram-agent-val'), unknown ? '—' : t('OpenCode {a}M', { a: Math.round(agentMb) }));
+    var segBase = deviceMb || totalMb || 1;
+    $('#ram-seg-host').style.width = unknown ? '0%' : Math.min(100, hostMb * 100 / segBase) + '%';
+    $('#ram-seg-agent').style.width = unknown ? '0%' : Math.min(100, agentMb * 100 / segBase) + '%';
+    var fmtTemp = function (v) { return isNaN(v) ? '—' : v.toFixed(1).replace('.', ',') + '°'; };
+    var tempCpu = Number(p.temp_cpu_c), tempBatt = Number(p.temp_batt_c);
+    text($('#m-temp-cpu'), unknown ? '—' : fmtTemp(tempCpu), true);
+    text($('#m-temp-batt'), unknown ? '—' : fmtTemp(tempBatt), true);
+    var hd = $('#health-dot');
+    hd.className = 'hdot' + (!unknown && running && ((!isNaN(tempCpu) && tempCpu >= 85) || (!isNaN(tempBatt) && tempBatt >= 45)) ? ' bad'
+      : (!unknown && running && !isNaN(tempCpu) && tempCpu >= 70) ? ' warn'
+      : (!unknown && running) ? ' ok' : '');
     var cpuKnown = !unknown && p.cpu_pct !== undefined && p.cpu_pct !== '';
     var cpu = Math.min(100, Math.max(0, Number(p.cpu_pct || 0)));
     text($('#m-cpu'), cpuKnown ? (cpu < 10 ? cpu.toFixed(1).replace('.', ',') : cpu.toFixed(0)) + '%' : '—', true);

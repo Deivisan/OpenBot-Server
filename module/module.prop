@@ -1,7 +1,7 @@
 id=OpenBot
 name=OpenBot Android Server
-version=0.0.5
-versionCode=5
+version=0.0.6
+versionCode=6
 author=DeiviCel
 description=Roda o host do OpenBot (Bun + WebRTC) no celular e transforma o aparelho no servidor: o bot age direto no sistema (acesso total com root, limitado por ADB/ponte, ou isolado sem root) e os clientes (app oficial, desktop, CLI) se conectam ao celular. Este painel é apenas uma superfície de controle a mais (ligar/desligar, reiniciar, métricas, conta, logs, auto-start), em PT-BR e EN. Sem renderer de desktop.
 webuiIcon=icon.png
