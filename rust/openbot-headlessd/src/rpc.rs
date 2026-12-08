@@ -118,6 +118,8 @@ mod file_search;
 mod user_files;
 #[path = "unread_from.rs"]
 mod unread_from;
+#[path = "chat_history.rs"]
+mod chat_history;
 #[path = "active_queues.rs"]
 mod active_queues;
 #[path = "plan_card.rs"]
@@ -832,6 +834,7 @@ async fn dispatch_http(
                         "conversation-file-search-v1",
                         "storage-user-files-v1",
                         "conversation-unread-from-v1",
+                        "chat-history-v1",
                         "agent-active-queues-v1",
                         "agent-plan-card-v1",
                         "routine-recovery-v1",
@@ -1900,6 +1903,19 @@ async fn dispatch_http(
             http_result(200, unread_from::unread_from(ctx, &body).await?),
             Vec::new(),
         )),
+        // chat-history-v1: the agent delete is real and runs over the thread
+        // projections (src/chat_history.rs, reusing `threads::delete_thread`);
+        // the channel routes 404 because this host keeps no channel store, and
+        // a 200 would claim work that never happened.
+        ("POST", ["v1", "agent-history", "delete"]) => Ok((
+            http_result(200, chat_history::delete_agent_history(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "channels", "context", "clear"])
+        | ("POST", ["v1", "channels", "context", "compact"])
+        | ("POST", ["v1", "channels", "history", "delete"]) => {
+            Err(chat_history::channel_history_unsupported(&body))
+        }
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
         // prompt-cache-ttl-pi-v1 alias, context-compaction-sizes-v1,
         // claude-compact-window-v1, cache-expiry-compaction-v1): shared file
