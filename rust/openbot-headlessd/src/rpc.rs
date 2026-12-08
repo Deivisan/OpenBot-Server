@@ -872,6 +872,7 @@ async fn dispatch_http(
                         "message-pins-v1",
                         "agent-model-inputs-v1",
                         "model-visibility-v1",
+                        "model-visibility-kept-v1",
                         "agent-archived-threads-v1",
                         "agent-thread-branches-v1",
                         "agent-tasks-v1",
@@ -880,6 +881,7 @@ async fn dispatch_http(
                         "host-timezone-v1",
                         "agent-instructions-v1",
                         "background-processes-v1",
+                        "agent-background-work-v1",
                         "agent-usage-limit-v1",
                         "agent-memory-limit-v1",
                         "agent-task-limit-v1",
@@ -911,8 +913,10 @@ async fn dispatch_http(
                         "conversation-file-search-v1",
                         "storage-user-files-v1",
                         "conversation-unread-from-v1",
+                        "conversation-unread",
                         "chat-history-v1",
                         "agent-active-queues-v1",
+                        "agent-activity",
                         "agent-plan-card-v1",
                         "agent-new-chat-v1",
                         "agent-builtin-memory-v1",
@@ -1165,7 +1169,9 @@ async fn dispatch_http(
             Ok((http_result(200, json!({})), Vec::new()))
         }
         // Read state: the app marks a conversation read/unread and expects the
-        // resulting state back (badges).
+        // resulting state back (badges). Failures (unknown agent, unreadable
+        // DB) surface as errors instead of a zero state: a zero state after
+        // marking unread would clear the badge the app just asked to raise.
         ("POST", ["v1", "agents", agent_id, "conversation", "read"])
         | ("POST", ["v1", "agents", agent_id, "conversation", "unread"]) => {
             let read = normalized.ends_with("/read");
@@ -1174,20 +1180,14 @@ async fn dispatch_http(
                 .and_then(Value::as_str)
                 .filter(|id| is_identifier(id))
                 .map(str::to_string);
-            match mark_conversation_read(
+            let state = mark_conversation_read(
                 ctx,
                 agent_id,
                 if read { through.as_deref() } else { None },
                 read,
             )
-            .await
-            {
-                Ok(state) => Ok((http_result(200, state), Vec::new())),
-                Err(_) => Ok((
-                    http_result(200, empty_read_state(Value::String(agent_id.to_string()))),
-                    Vec::new(),
-                )),
-            }
+            .await?;
+            Ok((http_result(200, state), Vec::new()))
         }
         // Agent memories: list/create/update/delete (agent-memories-v1).
         ("GET", ["v1", "agents", agent_id, "memories"]) => {
@@ -1796,6 +1796,13 @@ async fn dispatch_http(
             let catalog = models::route_catalog(ctx).await;
             Ok((
                 http_result(200, models::visibility_listing_from(ctx, &catalog)),
+                Vec::new(),
+            ))
+        }
+        ("POST", ["v1", "model-visibility", "kept"]) => {
+            let catalog = models::route_catalog(ctx).await;
+            Ok((
+                http_result(200, models::visibility_kept_from(ctx, &catalog)),
                 Vec::new(),
             ))
         }
@@ -5574,7 +5581,12 @@ pub(super) async fn update_agent_runtime(
 
 /// Marks the conversation read up to `through` (latest message when absent)
 /// or clears the read state. Single-user host: any member id in the row works
-/// for our own `conversation-reads` projection.
+/// for our own `conversation-reads` projection. The answer is always the
+/// resulting state recomputed from the stored cursor
+/// (`threads::conversation_read_state`): after marking unread the cursor is
+/// gone, so every visible agent message of the thread counts as unread —
+/// the old code answered `unreadCount: 0` here, which contradicted the badge
+/// the app shows from the same state.
 async fn mark_conversation_read(
     ctx: &Ctx,
     agent_id: &str,
@@ -5591,7 +5603,7 @@ async fn mark_conversation_read(
             &format!("DELETE FROM projection_thread_reads WHERE thread_id = {tid};"),
         )
         .await;
-        return Ok(empty_read_state(Value::Null));
+        return Ok(threads::conversation_read_state(ctx, &thread_id).await);
     }
     let through_id = match through {
         Some(id) => id.to_string(),
@@ -5627,7 +5639,7 @@ async fn mark_conversation_read(
             .to_string()
     };
     if through_id.is_empty() {
-        return Ok(empty_read_state(Value::Null));
+        return Ok(threads::conversation_read_state(ctx, &thread_id).await);
     }
     let script = format!(
         "BEGIN IMMEDIATE;\n\
@@ -5645,11 +5657,7 @@ async fn mark_conversation_read(
     if sqlite_exec(ctx, &script).await.is_err() {
         eprintln!("rpc: conversation read write failed");
     }
-    Ok(json!({
-        "unreadCount": 0,
-        "firstUnreadMessageId": Value::Null,
-        "throughMessageId": through_id,
-    }))
+    Ok(threads::conversation_read_state(ctx, &thread_id).await)
 }
 
 fn empty_read_state(through: Value) -> Value {
@@ -7773,6 +7781,124 @@ fn snapshot_avatar_hue(value: &Value) -> Value {
 /// to the 256 KiB transport budget (AGENT_RUNTIME_SNAPSHOT_BYTES_LIMIT)
 /// before a sequence number is allocated, so the frame sequence stream
 /// never gains a gap from a dropped snapshot.
+/// Queue-derived activity for the runtime snapshot: the host's only live
+/// per-agent turn state is the in-memory queue (the `projection_turns` /
+/// `projection_thread_activities` tables are not written by this host, and
+/// `projection_threads.active_turn_id` is never set to a turn id), so the
+/// snapshot's `activeTurns`, `work` and `backgroundWork` are aggregated
+/// from the queue snapshots instead of the projections.
+///
+/// * `activeTurns`: one `{botId, threadId, turnId}` per running delivery
+///   whose agent has a thread; the turn id is the delivery's `turnId` or,
+///   when the worker has not recorded one yet, its `messageId` (the same
+///   fallback the queue worker uses).
+/// * `work`: one `{id, botId, turnId, status, text, error}` per delivery
+///   (running or queued); queued work reports `status: "starting"` and a
+///   null turn (no turn has started), running work `"running"`. `text` is
+///   the delivery text truncated to 240 UTF-16 units, the runtime
+///   snapshot's text budget.
+/// * `backgroundWork`: one `{botId, taskId: null, since}` per agent with
+///   pending work, `since` = the oldest delivery's creation time as epoch
+///   milliseconds. `taskId` is null because queue deliveries are not tasks
+///   (tasks live in `projection_agent_threads`); the entry exists so the
+///   app can badge an agent that owes work while it is not the active one.
+///
+/// Pure over its inputs so the shape is unit-tested without a live queue.
+fn snapshot_activity(
+    thread_by_agent: &[(String, String)],
+    queue_snapshots: &[Value],
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let mut active_turns = Vec::new();
+    let mut work = Vec::new();
+    let mut background_work = Vec::new();
+    for snap in queue_snapshots {
+        let Some(agent_id) = snap.get("botId").and_then(Value::as_str) else {
+            continue;
+        };
+        if agent_id.is_empty() || !is_identifier(agent_id) {
+            continue;
+        }
+        let Some(deliveries) = snap.get("deliveries").and_then(Value::as_array) else {
+            continue;
+        };
+        if deliveries.is_empty() {
+            continue;
+        }
+        // `since` = when this agent's background work started (oldest
+        // delivery). An agent whose deliveries carry no parseable creation
+        // time gets no background-work entry.
+        let mut since: Option<i64> = None;
+        for delivery in deliveries {
+            if let Some(created) = delivery.get("createdAt").and_then(Value::as_str) {
+                if let Ok(ts) = DateTime::parse_from_rfc3339(created) {
+                    let ms = ts.timestamp_millis();
+                    since = Some(match since {
+                        Some(prev) => prev.min(ms),
+                        None => ms,
+                    });
+                }
+            }
+        }
+        if let Some(ms) = since {
+            background_work.push(json!({
+                "botId": agent_id,
+                "taskId": Value::Null,
+                "since": ms,
+            }));
+        }
+        for delivery in deliveries {
+            let id = delivery.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() || !is_identifier(id) {
+                continue;
+            }
+            let status = delivery.get("status").and_then(Value::as_str).unwrap_or("");
+            let text = delivery.get("text").and_then(Value::as_str).unwrap_or("");
+            let turn_id = delivery
+                .get("turnId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    if status == "running" {
+                        delivery
+                            .get("messageId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                });
+            work.push(json!({
+                "id": id,
+                "botId": agent_id,
+                "turnId": turn_id.clone().map(Value::String).unwrap_or(Value::Null),
+                "status": if status == "running" { "running" } else { "starting" },
+                "text": truncate_utf16(text, 240),
+                "error": Value::Null,
+            }));
+            if status == "running" {
+                if let (Some(thread_id), Some(turn)) = (
+                    thread_by_agent
+                        .iter()
+                        .find(|(a, _)| a == agent_id)
+                        .map(|(_, t)| t.as_str()),
+                    turn_id.as_deref(),
+                ) {
+                    if is_identifier(thread_id) && is_identifier(turn) {
+                        active_turns.push(json!({
+                            "botId": agent_id,
+                            "threadId": thread_id,
+                            "turnId": turn,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    (active_turns, work, background_work)
+}
+
 async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
     let agents = load_agents(ctx).await.unwrap_or_default();
     let mut bots: Vec<Value> = Vec::new();
@@ -7861,10 +7987,25 @@ async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
         }
     }
 
+    // Queue-derived activity: the only live per-agent turn state the host
+    // has (see `snapshot_activity`). One snapshot read per agent with
+    // pending work; agents with an empty queue contribute nothing.
+    let mut queue_snapshots = Vec::new();
+    for agent_id in crate::queue::active_agents().await {
+        queue_snapshots.push(crate::queue::snapshot(&agent_id).await);
+    }
+    let thread_by_agent: Vec<(String, String)> = agents
+        .iter()
+        .filter_map(|a| a.thread_id.as_ref().map(|t| (a.id.clone(), t.clone())))
+        .collect();
+    let (active_turns, work, background_work) =
+        snapshot_activity(&thread_by_agent, &queue_snapshots);
+
     let mut snapshot = json!({
         "bots": bots,
-        "activeTurns": [],
-        "work": [],
+        "activeTurns": active_turns,
+        "work": work,
+        "backgroundWork": background_work,
         "latestMessages": latest_messages,
         "attentionComplete": true,
         "pendingPrompts": [],
@@ -8739,6 +8880,187 @@ mod tests {
             0
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conversation_unread_counts_everything_after_clearing_the_cursor() {
+        let dir = scratch("rpc-conv-unread");
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(
+                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+                 title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+                 CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, \
+                 message_id TEXT NOT NULL, turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, \
+                 item_type TEXT, created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, \
+                 message_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
+                 group_start TEXT, group_first INTEGER, group_id TEXT, turn_rank INTEGER, \
+                 PRIMARY KEY(thread_id, message_id));\
+                 CREATE TABLE projection_thread_reads (thread_id TEXT NOT NULL, \
+                 member_id TEXT NOT NULL, through_message_id TEXT, updated_at TEXT NOT NULL, \
+                 PRIMARY KEY(thread_id, member_id));\
+                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+                 '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);\
+                 INSERT INTO projection_threads VALUES ('t-1','agent-1','Conversa',NULL,\
+                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',3);\
+                 INSERT INTO projection_thread_messages VALUES \
+                 ('t-1','m-1',NULL,'assistant','completed','final_answer',\
+                 '2026-01-01T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"primeira\"}',1,\
+                 NULL,NULL,NULL,NULL),\
+                 ('t-1','m-2',NULL,'assistant','completed','final_answer',\
+                 '2026-01-01T00:01:00.000Z',2,'{\"id\":\"m-2\",\"text\":\"segunda\"}',2,\
+                 NULL,NULL,NULL,NULL),\
+                 ('t-1','m-3',NULL,'agent','completed','final_answer',\
+                 '2026-01-01T00:02:00.000Z',3,'{\"id\":\"m-3\",\"text\":\"terceira\"}',3,\
+                 NULL,NULL,NULL,NULL);\
+                 INSERT INTO projection_thread_reads VALUES \
+                 ('t-1','local','m-1','2026-01-02T00:00:00.000Z');",
+            )
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "conversation unread fixture");
+        let ctx = ctx_for(&dir);
+
+        // Marking unread clears the cursor: all three agent messages count.
+        let unread = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "conv-unread-1",
+                    "POST",
+                    "/v1/agents/agent-1/conversation/unread",
+                    json!({}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(unread["result"]["status"], 200, "{unread}");
+        assert_eq!(
+            unread["result"]["body"],
+            json!({
+                "unreadCount": 3,
+                "firstUnreadMessageId": "m-1",
+                "throughMessageId": Value::Null,
+            }),
+            "{unread}"
+        );
+
+        // Marking read through m-2 leaves only m-3 unread.
+        let read = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "conv-unread-2",
+                    "POST",
+                    "/v1/agents/agent-1/conversation/read",
+                    json!({"throughMessageId": "m-2"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(read["result"]["status"], 200, "{read}");
+        assert_eq!(
+            read["result"]["body"],
+            json!({
+                "unreadCount": 1,
+                "firstUnreadMessageId": "m-3",
+                "throughMessageId": "m-2",
+            }),
+            "{read}"
+        );
+
+        // An unknown agent is a 404, not a zero state.
+        let missing = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "conv-unread-3",
+                    "POST",
+                    "/v1/agents/nope/conversation/unread",
+                    json!({}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(missing["error"]["status"], 404, "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Queue snapshots aggregate into the runtime snapshot's activity:
+    /// a running delivery is an active turn and running work, a queued
+    /// one is starting work, and every agent with pending work gets a
+    /// background-work entry dated at its oldest delivery.
+    #[test]
+    fn snapshot_activity_aggregates_queue_deliveries() {
+        let threads = vec![
+            ("agent-1".to_string(), "t-1".to_string()),
+            ("agent-2".to_string(), "t-2".to_string()),
+        ];
+        let snapshots = vec![
+            json!({
+                "botId": "agent-1",
+                "deliveries": [
+                    {"id": "d-1", "messageId": "m-1", "status": "running",
+                     "turnId": "turn-1", "text": "hello",
+                     "createdAt": "2026-01-03T00:00:00.000Z"},
+                    {"id": "d-2", "messageId": "m-2", "status": "queued",
+                     "turnId": null, "text": "second",
+                     "createdAt": "2026-01-03T00:01:00.000Z"},
+                ],
+            }),
+            json!({
+                "botId": "agent-2",
+                "deliveries": [
+                    {"id": "d-3", "messageId": "m-3", "status": "queued",
+                     "turnId": null, "text": "third",
+                     "createdAt": "2026-01-03T00:02:00.000Z"},
+                ],
+            }),
+            // No thread for agent-3: its running delivery is work and
+            // background work, but never an active turn.
+            json!({
+                "botId": "agent-3",
+                "deliveries": [
+                    {"id": "d-4", "messageId": "m-4", "status": "running",
+                     "turnId": "turn-4", "text": "fourth",
+                     "createdAt": "2026-01-03T00:02:00.000Z"},
+                ],
+            }),
+            json!({"botId": "agent-4", "deliveries": []}),
+        ];
+        let (active_turns, work, background_work) = snapshot_activity(&threads, &snapshots);
+        assert_eq!(
+            active_turns,
+            vec![json!({"botId": "agent-1", "threadId": "t-1", "turnId": "turn-1"})]
+        );
+        assert_eq!(
+            work,
+            vec![
+                json!({"id": "d-1", "botId": "agent-1", "turnId": "turn-1",
+                       "status": "running", "text": "hello", "error": null}),
+                json!({"id": "d-2", "botId": "agent-1", "turnId": null,
+                       "status": "starting", "text": "second", "error": null}),
+                json!({"id": "d-3", "botId": "agent-2", "turnId": null,
+                       "status": "starting", "text": "third", "error": null}),
+                json!({"id": "d-4", "botId": "agent-3", "turnId": "turn-4",
+                       "status": "running", "text": "fourth", "error": null}),
+            ]
+        );
+        assert_eq!(
+            background_work,
+            vec![
+                json!({"botId": "agent-1", "taskId": null, "since": 1767398400000_i64}),
+                json!({"botId": "agent-2", "taskId": null, "since": 1767398520000_i64}),
+                json!({"botId": "agent-3", "taskId": null, "since": 1767398520000_i64}),
+            ]
+        );
     }
 
     #[tokio::test]

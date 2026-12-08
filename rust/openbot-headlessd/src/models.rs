@@ -26,6 +26,9 @@
 //!   for the models the user chose to hide (`listing: "older"`); models that
 //!   are shown carry no listing entry at all (the client treats absence as
 //!   normally listed).
+//! * `POST /v1/model-visibility/kept` -> `{models:[{provider,id}]}` for
+//!   the models the user kept visible (the catalog minus the hidden ids);
+//!   the host-side reading of `model-visibility-kept-v1`.
 //!
 //! This file is declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod models` in rpc.rs) so it can reuse the catalog helpers
@@ -417,6 +420,43 @@ fn visibility_listing(catalog: &[Value], prefs: &[(String, Vec<String>)]) -> Val
     json!({"models": models})
 }
 
+/// `POST /v1/model-visibility/kept`: one `{provider, id}` entry per catalog
+/// model the user kept visible (the catalog minus the hidden ids). This is
+/// the host-side reading of `model-visibility-kept-v1` (contract
+/// `model-visibility-kept-v1.ts`): `kept` = catalog - hidden, from the
+/// preference store that already exists. Entries with an empty provider or
+/// id are skipped (the normalized catalog never produces them).
+pub(super) fn visibility_kept_from(ctx: &Ctx, catalog: &[Value]) -> Value {
+    let prefs = load_visibility(ctx);
+    visibility_kept(catalog, &prefs)
+}
+
+fn visibility_kept(catalog: &[Value], prefs: &[(String, Vec<String>)]) -> Value {
+    let mut models = Vec::new();
+    for entry in catalog {
+        let provider = entry["provider"].as_str().unwrap_or("");
+        let id = entry["id"].as_str().unwrap_or("");
+        if provider.is_empty() || id.is_empty() {
+            continue;
+        }
+        let hidden = prefs
+            .iter()
+            .find(|(name, _)| name == provider)
+            .map(|(_, ids)| ids.iter().any(|seen| seen == id))
+            .unwrap_or(false);
+        if !hidden {
+            models.push(json!({
+                "provider": provider,
+                "id": id,
+            }));
+        }
+        if models.len() >= VISIBILITY_MAX {
+            break;
+        }
+    }
+    json!({"models": models})
+}
+
 /// Applies one update to the preference, returning the new preference.
 /// `shown: None` (wire `null`) clears the provider entirely; `Some(ids)`
 /// hides every catalog id of the provider that is not listed (ids in `shown`
@@ -601,6 +641,36 @@ mod tests {
         assert_eq!(
             listing,
             json!({"models": [{"provider": "opencode", "id": "text-only", "listing": "older"}]})
+        );
+    }
+
+    #[test]
+    fn visibility_kept_is_the_catalog_minus_hidden() {
+        let catalog = catalog_fixture();
+        let empty: Vec<(String, Vec<String>)> = Vec::new();
+        assert_eq!(
+            visibility_kept(&catalog, &empty),
+            json!({"models": [
+                {"provider": "opencode", "id": "vision-pro"},
+                {"provider": "opencode", "id": "text-only"},
+                {"provider": "opencode", "id": "doc-model"},
+                {"provider": "other", "id": "x1"},
+            ]})
+        );
+
+        // Hiding one id removes exactly that entry; a hidden id that is
+        // not in the catalog is ignored.
+        let prefs = vec![(
+            "opencode".to_string(),
+            vec!["text-only".to_string(), "not-in-catalog".to_string()],
+        )];
+        assert_eq!(
+            visibility_kept(&catalog, &prefs),
+            json!({"models": [
+                {"provider": "opencode", "id": "vision-pro"},
+                {"provider": "opencode", "id": "doc-model"},
+                {"provider": "other", "id": "x1"},
+            ]})
         );
     }
 

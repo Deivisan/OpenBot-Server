@@ -576,6 +576,21 @@ async fn thread_read_state(ctx: &Ctx, task_id: &str, thread_id: &str) -> Value {
     }
 }
 
+/// Read state of one thread as the `ConversationReadState` wire record
+/// (`{unreadCount, firstUnreadMessageId, throughMessageId}`): the same
+/// count `thread_read_state` computes, without its per-thread `taskId`
+/// key. Used by the agent-conversation read/unread routes, which answer
+/// the state of the agent's current thread (the Bun `markConversationRead`
+/// / `markConversationUnread` result).
+pub(super) async fn conversation_read_state(ctx: &Ctx, thread_id: &str) -> Value {
+    let task_id = canonical_task_id(ctx, thread_id, thread_id, None).await;
+    let mut state = thread_read_state(ctx, &task_id, thread_id).await;
+    if let Some(map) = state.as_object_mut() {
+        map.remove("taskId");
+    }
+    state
+}
+
 /// `POST /v1/agent-threads/reads` `{agentId}` -> `{reads: [...]}`.
 pub(super) async fn list_thread_reads(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_id(body, "agentId")?;
