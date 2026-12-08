@@ -138,6 +138,26 @@ entry point: one with root, one without. They do not see each other's state.
 Either way, log what runs: the module already keeps `/data/adb/openbot/module.log` and the host
 log in append mode, and the panel shows the last action.
 
+## Secrets and API keys
+
+Provider API keys live in `/var/lib/openbot/.config/opencode/opencode.json`
+in plaintext (audit 2026-12-07 §5), and the `opencode-go` key is in the host
+environment. All agents run as uid 0, so any agent can read both — treat
+this as defense in depth, not a boundary:
+
+- The module tightens `opencode.json` to mode 600 at every boot
+  (`post-fs-data.sh`, best-effort). opencode itself writes the file, so the
+  mode cannot be set at creation from this repo.
+- The Rust host writes its own settings files with mode 0600
+  (`settings.rs` and the modules that use its save helper).
+- The host and the controller never log keys: the host logs only paths,
+  counts and states, and the opt-in debug frame capture
+  (`OPENBOT_HEADLESS_DEBUG_FRAMES=1`) masks secret-looking JSON fields
+  (`apiKey`, `token`, `password`, `secret`, ...) before printing.
+- Durable fix (follow-up, not implemented here): move the keys out of the
+  JSON into the host keystore and have opencode read them from there, so a
+  plaintext file with live keys stops existing on disk.
+
 ## Running several bots
 
 The controller is per-instance by configuration, not by code:

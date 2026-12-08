@@ -1130,7 +1130,7 @@ async fn route_text(
     if debug_frames() {
         eprintln!(
             "[signal] app-in kind={kind} {}",
-            text.chars().take(400).collect::<String>()
+            redact_secrets(&text).chars().take(400).collect::<String>()
         );
     }
     match kind.as_str() {
@@ -1837,6 +1837,62 @@ fn debug_frames() -> bool {
     *DEBUG.get_or_init(|| std::env::var_os("OPENBOT_HEADLESS_DEBUG_FRAMES").is_some())
 }
 
+/// Field names whose string values must never reach the log. The debug
+/// frame capture above is opt-in, but a frame body can carry a credential
+/// (e.g. a provider key in a request), so mask those values before
+/// anything is printed. Same substring rule as the restricted-setting
+/// filter in `acp.rs`.
+const SECRET_KEYS: [&str; 9] = [
+    "apikey",
+    "api_key",
+    "api-key",
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "authorization",
+    "credential",
+];
+
+fn is_secret_key(key: &str) -> bool {
+    let lowered = key.to_ascii_lowercase();
+    SECRET_KEYS.iter().any(|needle| lowered.contains(needle))
+}
+
+fn redact_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if is_secret_key(key) && val.is_string() {
+                    *val = Value::String("***".to_string());
+                } else {
+                    redact_value(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mask secret-looking string values in a frame body before logging.
+/// Parses the text as JSON; non-JSON text is returned unchanged (frames
+/// are JSON in practice, and the fallback keeps the debug output usable).
+fn redact_secrets(text: impl AsRef<str>) -> String {
+    let text = text.as_ref();
+    match serde_json::from_str::<Value>(text) {
+        Ok(mut value) => {
+            redact_value(&mut value);
+            serde_json::to_string(&value).unwrap_or_else(|_| text.to_string())
+        }
+        Err(_) => text.to_string(),
+    }
+}
+
 async fn flush_pending(
     shared: &Shared,
     pending: &mut VecDeque<(String, String)>,
@@ -2059,7 +2115,7 @@ pub async fn run(
                         let sent = match &payload {
                             Payload::Text(text) => {
                                 if debug_frames() {
-                                    eprintln!("[signal] app-out kind={kind} {}", text.chars().take(600).collect::<String>());
+                                    eprintln!("[signal] app-out kind={kind} {}", redact_secrets(text).chars().take(600).collect::<String>());
                                 }
                                 send_text_with_event_reset(
                                     dc,
@@ -2600,5 +2656,25 @@ mod tests {
         let guard = connections.lock().await;
         assert_eq!(guard.len(), 1);
         assert!(guard.contains_key("conn-1"));
+    }
+
+    #[test]
+    fn redact_secrets_masks_credential_values() {
+        let redacted = redact_secrets(
+            r#"{"op":"x","config":{"apiKey":"sk-live-123","token":"abc"},"n":1}"#,
+        );
+        assert!(redacted.contains("\"apiKey\":\"***\""));
+        assert!(redacted.contains("\"token\":\"***\""));
+        assert!(redacted.contains("\"n\":1"));
+        assert!(!redacted.contains("sk-live-123"));
+        assert!(!redacted.contains("abc"));
+    }
+
+    #[test]
+    fn redact_secrets_leaves_plain_values_and_non_json_alone() {
+        assert_eq!(redact_secrets("not json"), "not json");
+        let redacted = redact_secrets(r#"{"name":"openbot","count":3}"#);
+        assert!(redacted.contains("\"name\":\"openbot\""));
+        assert!(redacted.contains("\"count\":3"));
     }
 }
