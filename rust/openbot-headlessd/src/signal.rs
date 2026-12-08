@@ -1127,6 +1127,12 @@ async fn route_text(
     state: Arc<ConnState>,
     shared: Shared,
 ) {
+    if debug_frames() {
+        eprintln!(
+            "[signal] app-in kind={kind} {}",
+            text.chars().take(400).collect::<String>()
+        );
+    }
     match kind.as_str() {
         "rpc" => handle_rpc_text(text, dc, state, shared).await,
         "events" | "files" | "desktop" => {
@@ -1824,6 +1830,13 @@ fn drop_pending_kind(
     *pending = kept;
 }
 
+/// Env-gated wire capture for protocol debugging (off by default): logs
+/// app-bound and app-originated data-channel frames (kind + prefix).
+fn debug_frames() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("OPENBOT_HEADLESS_DEBUG_FRAMES").is_some())
+}
+
 async fn flush_pending(
     shared: &Shared,
     pending: &mut VecDeque<(String, String)>,
@@ -2045,6 +2058,9 @@ pub async fn run(
                     if dc.ready_state() == RTCDataChannelState::Open {
                         let sent = match &payload {
                             Payload::Text(text) => {
+                                if debug_frames() {
+                                    eprintln!("[signal] app-out kind={kind} {}", text.chars().take(600).collect::<String>());
+                                }
                                 send_text_with_event_reset(
                                     dc,
                                     &kind,
