@@ -265,26 +265,38 @@ impl Acp {
         }
     }
 
+    /// Parameters for the ACP `initialize` request. The client advertises no
+    /// capabilities on purpose: the host answers `session/request_permission`
+    /// (auto-allow) but implements no `fs`/`terminal` client methods, so
+    /// advertising them would make the agent call methods that answer
+    /// -32601 (method not found).
+    fn initialize_params() -> Value {
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": { "name": "openbot-headlessd", "version": env!("CARGO_PKG_VERSION") }
+        })
+    }
+
+    /// Parameters for the ACP `session/new` request. The host contributes no
+    /// MCP servers of its own — the agent's MCPs come from the user's
+    /// opencode config — so the list is honestly empty.
+    fn session_new_params(cwd: &str) -> Value {
+        json!({ "cwd": cwd, "mcpServers": [] })
+    }
+
     pub async fn ensure_session(&self, cwd: &str) -> anyhow::Result<String> {
         let mut guard = self.inner.session.lock().await;
         if let Some(id) = guard.as_ref() {
             return Ok(id.clone());
         }
         self.ensure_started().await?;
-        self.request(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": { "name": "openbot-headlessd", "version": env!("CARGO_PKG_VERSION") }
-            }),
-            60,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("initialize failed: {e}"))?;
+        self.request("initialize", Self::initialize_params(), 60)
+            .await
+            .map_err(|e| anyhow::anyhow!("initialize failed: {e}"))?;
 
         let created = self
-            .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }), 120)
+            .request("session/new", Self::session_new_params(cwd), 120)
             .await
             .map_err(|e| anyhow::anyhow!("session/new failed: {e}"))?;
 
@@ -575,6 +587,17 @@ mod tests {
         // Not an array / empty input never panics.
         assert!(session_settings_snapshot(&json!(null)).is_empty());
         assert!(session_settings_snapshot(&json!([])).is_empty());
+    }
+
+    #[test]
+    fn initialize_and_session_new_params_are_explicit_and_honest() {
+        let init = Acp::initialize_params();
+        assert_eq!(init["protocolVersion"], 1);
+        assert_eq!(init["clientCapabilities"], json!({}));
+        assert_eq!(init["clientInfo"]["name"], "openbot-headlessd");
+        let created = Acp::session_new_params("/opt/openbot");
+        assert_eq!(created["cwd"], "/opt/openbot");
+        assert_eq!(created["mcpServers"], json!([]));
     }
 }
 
