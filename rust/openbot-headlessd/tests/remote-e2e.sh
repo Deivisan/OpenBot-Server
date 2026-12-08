@@ -304,6 +304,8 @@ check_step extras-agent-builtin-memory
 check_step extras-fast-mode-models
 check_step extras-custom-agents
 check_step extras-chat-history
+check_step extras-push-registration
+check_step extras-push-threads
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true

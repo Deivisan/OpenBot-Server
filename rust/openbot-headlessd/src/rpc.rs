@@ -122,6 +122,11 @@ mod custom_agents;
 mod file_search;
 #[path = "pending_prompts.rs"]
 mod pending_prompts;
+// Push-notification routes (`push-notifications/*`): honest empty shapes,
+// deliberately not announced — this host has no push sender or registration
+// store. See src/push_notifications.rs.
+#[path = "push_notifications.rs"]
+mod push_notifications;
 #[path = "plan_card.rs"]
 mod plan_card;
 #[path = "routine_actions.rs"]
@@ -2423,6 +2428,19 @@ async fn dispatch_http(
             let frames = queue_changed_frames(ctx, list_agent).await;
             Ok((http_result(200, json!({})), frames))
         }
+        // Push notifications (`push-notifications/*`): the app probes these
+        // every sync burst (android-registration 124x in the 2026-12-08
+        // measurement). Both answer the codec's empty shape because this
+        // host has no push sender or registration store; neither is an
+        // announced capability. See src/push_notifications.rs.
+        ("POST", ["v1", "push-notifications", "android-registration"]) => Ok((
+            http_result(200, push_notifications::register(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "push-notifications", "threads"]) => Ok((
+            http_result(200, push_notifications::threads(ctx, &body).await?),
+            Vec::new(),
+        )),
         _ => Err(RpcError::unsupported(
             "route not supported by the Rust host yet",
         )),

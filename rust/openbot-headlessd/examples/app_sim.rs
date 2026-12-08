@@ -2671,6 +2671,24 @@ async fn harness_crud_extras(
             key: "prompts",
             extra: None,
         },
+        RouteCheck {
+            name: "extras-push-registration",
+            method: "POST",
+            path: "/v1/push-notifications/android-registration".into(),
+            body: json!({}),
+            status: 200,
+            key: "registrations",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-push-threads",
+            method: "POST",
+            path: "/v1/push-notifications/threads".into(),
+            body: json!({}),
+            status: 200,
+            key: "threads",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 
