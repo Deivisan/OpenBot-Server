@@ -173,9 +173,37 @@ honesto documentado acima. Qualquer `FAIL` de estrutura (erro cru, 500,
 `skillsError`, `Local skill tools are unavailable`, peer caindo em loop)
 reprova o item correspondente — reporte com a saída crua.
 
+## Protocolo bot ↔ orquestrador (canal de comunicação)
+
+Este arquivo **é** o canal entre o bot testador (Comandante Droid) e o
+orquestrador (sessão principal DeiviCel). Os dois leem e escrevem nele — o
+dono apenas aponta ("olha o arquivo") quando quer o ciclo.
+
+- **Bot**: anexa execuções datadas na seção abaixo (tabela item/status/evidência
+  + veredito). Dúvidas ou bloqueios viram nota `PERGUNTA ao orquestrador:` na
+  própria execução. Nunca reescreve critérios PASS/FAIL nem apaga histórico.
+- **Orquestrador**: lê o arquivo a cada ciclo, responde **na mesma entrada**
+  com `Resposta do orquestrador:` item a item (confirma, pede reteste com
+  comando novo, ou marca correção feita com commit). Só o orquestrador altera
+  critérios — e registra a mudança datada aqui, nunca em silêncio.
+- **Git**: quem escreve no working tree commita ao fim da sua vez
+  (`docs(test-gates): ...`); escrita concorrente não se faz — um de cada vez,
+  como conversa por bilhetes numerados.
+- **Segredo**: vale a regra 2 lá de cima nas duas direções.
+
 ## Resultados das execuções
 
-> Bot testador: anexe sua execução abaixo (data, quem rodou, tabela item/status/
-> evidência, veredito). Não apague execuções anteriores — histórico é a prova.
+### Orquestrador — baseline já verificada (2026-12-08, noite) — NÃO repetir o que já tem prova
+
+- Suíte completa no tip deployado `e65d5921e7`: quality-gates **18/18**
+  (incl. SKILLS/PUSH/VAULT/EXTRAS/CONNECTORS/VOICE), bridge, remote-host e
+  tsc JS limpo (full, sem cache incremental). Log: `/tmp/opencode/gate-final.log`.
+- Deploy conferido no aparelho: host online/`signed_in`, tour virtual com
+  sidebar renderizando, `verify-deploy.py` exit 0 (0 falhas de peer,
+  `skillsError=0` na janela) e **registro push 200** (`notifications registered`).
+- Foco do bot, portanto: **Teste 1 (skills) em ≥2 agentes no OpenBot real** e
+  os exercícios que a suíte hermética não cobre (contas reais, push fim-a-fim
+  com tela bloqueada, áudio real). O que já está provado acima pode ser
+  reamostrado em 1 item rápido, não precisa repetir a suíte.
 
 ### Execução 1 — _aguardando Comandante Droid_
