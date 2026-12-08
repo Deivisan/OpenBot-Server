@@ -825,6 +825,7 @@ async fn dispatch_http(
                         "storage-channel-v1",
                         "queue-edit-v1",
                         "agent-thread-queue-v1",
+                        "queue-window-v1",
                         "model-steering-v1",
                         "agent-threads-v1",
                         "agent-thread-reads-v1",
@@ -7847,6 +7848,34 @@ mod tests {
         assert_eq!(frame["result"]["status"], 200);
         assert_eq!(frame["result"]["body"]["protocol"]["minimum"], 9);
         assert_eq!(frame["result"]["body"]["protocol"]["maximum"], 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compatibility_announces_queue_window_v1() {
+        // queue-window-v1 is a contract marker: the queue snapshot already
+        // carries the 1-based `position` on every delivery (queue.rs), so
+        // the capability is the announcement itself.
+        let dir = scratch("rpc-compat-queue-window");
+        let ctx = ctx_for(&dir);
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("c-qw", "GET", "/v1/compatibility", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200);
+        let capabilities = frame["result"]["body"]["capabilities"]
+            .as_array()
+            .expect("capabilities array");
+        assert!(
+            capabilities
+                .iter()
+                .any(|capability| capability.as_str() == Some("queue-window-v1")),
+            "queue-window-v1 must be announced: {capabilities:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
