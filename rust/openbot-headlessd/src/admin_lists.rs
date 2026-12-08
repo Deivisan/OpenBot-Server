@@ -57,14 +57,6 @@ pub(super) async fn local_servers(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     Ok(json!({"servers": [], "limit": 5}))
 }
 
-/// Codec-shaped answer: the skills — none (no skill store on this host).
-/// The contract answers a bare array, not an envelope object.
-pub(super) async fn skills_list(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    require_object(body, "skills list")?;
-    Ok(json!([]))
-}
-
 /// Codec-shaped answer: the usage credits — none tracked on this host.
 pub(super) async fn usage_credits(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;

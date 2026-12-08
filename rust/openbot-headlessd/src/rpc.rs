@@ -163,6 +163,17 @@ mod host_surface;
 mod connectors;
 #[path = "pending_registry.rs"]
 mod pending_registry;
+// Skills, library, folders, learning and access (`skills-admin-v1`,
+// `skill-library-v1`, `skill-learning-v1`, `library-folders-v1`,
+// `github-skills-v1`, `mcp-access-v1`): real scans of the agent
+// workspaces and the home skills dir, all six announced. See
+// src/skills.rs, src/library_folders.rs and src/mcp_access.rs.
+#[path = "library_folders.rs"]
+mod library_folders;
+#[path = "mcp_access.rs"]
+mod mcp_access;
+#[path = "skills.rs"]
+mod skills;
 // Provider settings (`provider-default-v1`, `provider-use-v1`,
 // `provider-environment-v1`, `provider-detection-v1`,
 // `provider-model-source-v1`): host state in `settings.rs` sections,
@@ -952,6 +963,12 @@ async fn dispatch_http(
                         "provider-environment-v1",
                         "provider-detection-v1",
                         "provider-model-source-v1",
+                        "skills-admin-v1",
+                        "skill-library-v1",
+                        "skill-learning-v1",
+                        "library-folders-v1",
+                        "github-skills-v1",
+                        "mcp-access-v1",
                     ],
                     "absent": [],
                 }),
@@ -2622,18 +2639,77 @@ async fn dispatch_http(
             Vec::new(),
         )),
         // Admin list routes: the app probes these every sync burst
-        // (local-servers 63x, skills 14x, usage-credits and provider
-        // accounts 7x each, messaging overview 2-3x, password managers 1x
-        // in the 2026-12-08 measurement). Each answers the codec's empty
-        // shape because this host has no source for it — and provider
-        // accounts must never travel to the app. None is an announced
-        // capability. See src/admin_lists.rs.
+        // (local-servers 63x, usage-credits and provider accounts 7x
+        // each, messaging overview 2-3x, password managers 1x in the
+        // 2026-12-08 measurement). Each answers the codec's empty shape
+        // because this host has no source for it — and provider accounts
+        // must never travel to the app. None is an announced capability.
+        // See src/admin_lists.rs. (`POST /v1/admin/skills/list` used to
+        // live here too; it is now served by src/skills.rs.)
         ("POST", ["v1", "admin", "host", "local-servers"]) => Ok((
             http_result(200, admin_lists::local_servers(ctx, &body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "skills", "list"]) => Ok((
-            http_result(200, admin_lists::skills_list(ctx, &body).await?),
+            http_result(200, skills::list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "skills", "install"]) => Ok((
+            http_result(200, skills::install(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "skills", "uninstall"]) => Ok((
+            http_result(200, skills::uninstall(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "skills", "set-enabled"]) => Ok((
+            http_result(200, skills::set_enabled(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "skills", "library", "list"]) => Ok((
+            http_result(200, skills::library_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "skills", "library", "delete"]) => Ok((
+            http_result(200, skills::library_delete(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "skill-learning"]) => Ok((
+            http_result(200, skills::learning_settings(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "skill-learning", "update"]) => Ok((
+            http_result(200, skills::learning_update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "skill-suggestions", "save"]) => Ok((
+            http_result(200, skills::learning_save(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "skills", "github", "read"]) => Ok((
+            http_result(200, skills::github_read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Library folders (`POST /v1/library-folders`, `/actions`): the
+        // snapshot lives in the `library-folders` settings section; one
+        // action mutates it. See src/library_folders.rs.
+        ("POST", ["v1", "library-folders"]) => Ok((
+            http_result(200, library_folders::read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "library-folders", "actions"]) => Ok((
+            http_result(200, library_folders::actions(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // MCP access (`POST /v1/mcp-access`, `/set`): who may use each
+        // MCP server, stored in the `mcp-access` settings section. See
+        // src/mcp_access.rs.
+        ("POST", ["v1", "mcp-access"]) => Ok((
+            http_result(200, mcp_access::read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "mcp-access", "set"]) => Ok((
+            http_result(200, mcp_access::set(ctx, &body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "usage-credits", "list"]) => Ok((
