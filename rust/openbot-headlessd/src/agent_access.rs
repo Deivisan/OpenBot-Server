@@ -196,6 +196,54 @@ fn stored_roles(doc: &Value, listed: &[String]) -> Vec<Value> {
         .collect()
 }
 
+/// Stored `everyone` as saved (validated levels only, no listed filter):
+/// the audit diff compares what was saved, not what is visible.
+fn saved_levels(doc: &Value) -> serde_json::Map<String, Value> {
+    let mut levels = serde_json::Map::new();
+    let Some(object) = doc.get("everyone").and_then(Value::as_object) else {
+        return levels;
+    };
+    for (agent_id, level) in object {
+        let Some(level) = level.as_str().filter(|level| LEVELS.contains(level)) else {
+            continue;
+        };
+        levels.insert(agent_id.clone(), json!(level));
+    }
+    levels
+}
+
+/// Stored roles as saved (a role whose shape no longer parses is skipped).
+fn saved_roles(doc: &Value) -> Vec<Value> {
+    let Some(stored) = doc.get("roles").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    stored.iter().filter_map(|value| role(value).ok()).collect()
+}
+
+/// Display names for agents in the projection (`name` from `agent_json`,
+/// falling back to the id); a failed query yields an empty map.
+async fn agent_names(ctx: &Ctx) -> std::collections::HashMap<String, String> {
+    let Ok(rows) = sqlite_json_rows(
+        ctx,
+        "SELECT agent_id, json_extract(agent_json, '$.name') AS name FROM projection_agents;",
+    )
+    .await
+    else {
+        return std::collections::HashMap::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let id = row.get("agent_id")?.as_str()?;
+            let name = row
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id);
+            Some((id.to_string(), name.to_string()))
+        })
+        .collect()
+}
+
 /// The `agent-access-v1` snapshot: the caller manages every listed agent
 /// (`mine`), plus the saved `everyone`/`roles` filtered to listed agents.
 fn snapshot(doc: &Value, listed: &[String]) -> Value {
@@ -264,6 +312,20 @@ pub(super) async fn set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         return Err(RpcError::new("agent_not_found", "agent not found", 404));
     }
 
+    // The audit diff compares the saved state being replaced with the
+    // state being written. The revision check inside `mutate` rejects a
+    // stale write, so a matching revision means this loaded document is
+    // exactly the one replaced.
+    let before_doc = settings::load(ctx, SECTION);
+    let before = super::server_audit::AgentAccessState {
+        everyone: saved_levels(&before_doc),
+        roles: saved_roles(&before_doc),
+    };
+    let after = super::server_audit::AgentAccessState {
+        everyone: everyone.clone(),
+        roles: roles.clone(),
+    };
+
     let doc = settings::mutate(ctx, SECTION, |doc| {
         let current = stored_revision(doc);
         if revision != current {
@@ -281,6 +343,11 @@ pub(super) async fn set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         Ok(())
     })
     .await?;
+    let names = agent_names(ctx).await;
+    let changes = super::server_audit::agent_access_changes(&before, &after, &|id| {
+        names.get(id).cloned().unwrap_or_else(|| id.to_string())
+    });
+    super::server_audit::record(ctx, &changes).await;
     Ok(snapshot(&doc, &listed))
 }
 
