@@ -47,12 +47,6 @@
 //! with scratch dirs); `config_file()` resolves the production path
 //! from the environment.
 
-// Foundation API for the providers/MCP/custom lanes (providers-design.md
-// phase A): nothing in production calls it yet, so it would read as dead
-// code outside tests. Remove this allow when the first production caller
-// (lane B) lands, so anything still unused warns again.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::*;
 use serde_json::Map;
 use std::io::Write;
@@ -73,6 +67,10 @@ pub(super) enum ConfigError {
     NotAnObject,
     /// A write (create dir, temp file, fsync, rename, chmod) failed.
     Io,
+    /// A mutation asked for an entry that is not in the document.
+    NotFound,
+    /// A mutation would exceed a contract limit (e.g. too many servers).
+    TooMany,
 }
 
 impl ConfigError {
@@ -82,6 +80,8 @@ impl ConfigError {
             ConfigError::Parse => "opencode config is not valid JSON",
             ConfigError::NotAnObject => "opencode config is not an object",
             ConfigError::Io => "opencode config unavailable",
+            ConfigError::NotFound => "opencode config entry not found",
+            ConfigError::TooMany => "opencode config limit reached",
         }
     }
 }
