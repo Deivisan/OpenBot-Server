@@ -3273,6 +3273,27 @@ async fn harness_crud_extras(
             key: "",
             extra: None,
         },
+        // Host voice model (host-voice-model-v1, not announced: settings
+        // is a real snapshot with every local model `missing`; `change`
+        // is an honest 400 — this host has no voice engine).
+        RouteCheck {
+            name: "extras-host-voice-model-settings",
+            method: "POST",
+            path: "/v1/admin/host/voice-model".into(),
+            body: json!({}),
+            status: 200,
+            key: "modelId",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-host-voice-model-change",
+            method: "POST",
+            path: "/v1/admin/host/voice-model/change".into(),
+            body: json!({"action": "download", "modelId": "parakeet-tdt-0.6b-v3"}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
         // Host admin settings B (host-turn-limits-v1,
         // host-turn-limits-events-v1, host-agent-limit-v1,
         // host-signal-home-v1, host-update-early-access-v1).
