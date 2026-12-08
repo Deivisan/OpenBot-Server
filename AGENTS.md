@@ -46,8 +46,9 @@ container/, termux/         execução sem root (Docker/termux)
 ```sh
 # gates de PC (sem LLM, sem rede). --fork aponta o worktree/clone do fork
 scripts/verify-headless.sh
-scripts/verify-headless.sh --fork ~/Projetos/openbot
-scripts/verify-headless.sh --with-agent      # opt-in: provider real
+scripts/verify-headless.sh --fast             # sem remote-e2e (loop interno)
+scripts/verify-headless.sh --fork <clone>     # + gates do host Bun
+scripts/verify-headless.sh --with-agent       # opt-in: provider real
 
 # host Rust direto
 cd rust/openbot-headlessd && cargo build --release
@@ -142,10 +143,12 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   fora de escopo; o alvo em escopo caiu de 140 para ~35.
   Fora de escopo também: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
-- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **194 testes** e 9
-  blocos (shell, painel, controller, host mode, build release, `cargo test`, `smoke.sh`,
-  `acp.sh`, `remote-e2e.sh`). O HEAD de referência é o último commit de `master`, que fica à
-  frente de `origin/master` até o dono autorizar o push.
+- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **238 testes**;
+  blocos: shell, painel, controller, host mode, build release, guard de rotas por
+  capability, `cargo test` (uma execução), `smoke.sh`, `acp.sh`, `remote-e2e.sh` e, com
+  `--fork`, overlay + gates Bun. `--fast` pula o remote-e2e para o loop interno; cada
+  step imprime os segundos. O HEAD de referência é o último commit de `master`, à frente
+  de `origin/master` até o dono autorizar o push.
 - Aberto, registrado e não esquecido: Mobile Connect (`getMobileConnectHost: () => null`)
   no fork. **Fechados em 2026-12-07**: `settings::mutate` serializa o read-modify-write
   por seção; `delete_thread`/`delete_agent` limpam também `projection_turns`,
