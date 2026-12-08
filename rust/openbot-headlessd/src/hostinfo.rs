@@ -156,7 +156,7 @@ async fn cpu_percent() -> Option<u64> {
     if total_delta == 0 {
         return None;
     }
-    let busy_delta = current.busy.checked_sub(previous.busy).unwrap_or(0);
+    let busy_delta = current.busy.saturating_sub(previous.busy);
     let ratio = (busy_delta as f64 / total_delta as f64).clamp(0.0, 1.0);
     Some((ratio * 100.0).round() as u64)
 }

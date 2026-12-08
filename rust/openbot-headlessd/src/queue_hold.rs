@@ -86,7 +86,7 @@ pub(super) fn apply(
     let Some(map) = projected.as_object_mut() else {
         return;
     };
-    if !map.get("deliveries").map_or(false, Value::is_array) {
+    if !map.get("deliveries").is_some_and(Value::is_array) {
         return;
     }
     let Some(source) = source_hold else {

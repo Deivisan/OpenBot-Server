@@ -75,7 +75,7 @@ fn derived_inputs(entry: &Value) -> Vec<&'static str> {
     }
     // Singular string field, e.g. `input: "text,image"`.
     if let Some(text) = entry.get("input").and_then(Value::as_str) {
-        for part in text.split(|c: char| c == ',' || c == '/' || c == '+' || c == ' ') {
+        for part in text.split([',', '/', '+', ' ']) {
             match part.trim().to_ascii_lowercase().as_str() {
                 "image" | "vision" => image = true,
                 "pdf" | "document" => pdf = true,

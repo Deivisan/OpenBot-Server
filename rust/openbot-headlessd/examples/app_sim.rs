@@ -799,7 +799,7 @@ async fn run() -> Result<()> {
         harness_crud_extras(&rpc_dc, &mut app_rx, &agent_id).await?;
     }
 
-    let _ = ws_task.abort();
+    ws_task.abort();
     if found.is_empty() {
         bail!("chat marker not seen");
     }

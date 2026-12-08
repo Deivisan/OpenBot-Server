@@ -3418,7 +3418,7 @@ async fn prepare_persist(ctx: &Ctx, thread_id: &str) -> PersistPrep {
                     value
                         .get("id")
                         .and_then(Value::as_str)
-                        .is_some_and(|id| is_identifier(id))
+                        .is_some_and(is_identifier)
                         && value.get("name").and_then(Value::as_str).is_some()
                 });
             PersistPrep { thread_exists, base_seq, sender_member }
@@ -3502,6 +3502,8 @@ fn attachment_rows_sql(
     out
 }
 
+// Flat signature mirrors the persist payload; a wrapper struct adds no clarity.
+#[allow(clippy::too_many_arguments)]
 async fn persist_turn_user(
     ctx: &Ctx,
     thread_id: &str,
@@ -3892,9 +3894,7 @@ fn routine_wire(row: &Value) -> Option<Value> {
         "createdAt": row.get("created_at").cloned().unwrap_or(Value::Null),
         "updatedAt": row.get("updated_at").cloned().unwrap_or(Value::Null),
     });
-    let Some(map) = routine.as_object_mut() else {
-        return None;
-    };
+    let map = routine.as_object_mut()?;
     for (key, column) in [
         ("limitPolicy", "limit_policy"),
         ("missedPolicy", "missed_policy"),
@@ -3925,9 +3925,7 @@ fn routine_run_wire(row: &Value) -> Option<Value> {
         "updatedAt": row.get("updated_at").cloned().unwrap_or(Value::Null),
         "deliveryId": row.get("delivery_id").cloned().filter(|v| !v.is_null()),
     });
-    let Some(map) = run.as_object_mut() else {
-        return None;
-    };
+    let map = run.as_object_mut()?;
     if let Some(source) = row.get("run_source").and_then(Value::as_str) {
         map.insert("source".to_string(), json!(source));
     }
@@ -4728,7 +4726,7 @@ async fn create_agent(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .filter(|model| !model.is_empty() && model.len() <= 160)
         .map(str::to_string)
-        .unwrap_or_else(|| "".to_string());
+        .unwrap_or_default();
     let model = if model.is_empty() {
         default_agent_model(ctx).await
     } else {
@@ -5279,7 +5277,7 @@ async fn load_conversation_for_thread(
         "SELECT {PAGE_COLUMNS} FROM projection_thread_messages \
          WHERE thread_id = {} AND {PAGE_VISIBLE_FILTER} \
          ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT 500;",
-        sql_lit(&thread_id)
+        sql_lit(thread_id)
     );
     let rows = sqlite_json_rows(ctx, &query).await?;
 
@@ -6169,6 +6167,8 @@ fn state_pins_snapshot(state: &Value) -> Value {
 }
 
 /// Sanitized sidebar layout parts: (sections, order, assignments, agentOrder, revision).
+// Tuple mirrors the sidebar wire shape; naming it would add indirection.
+#[allow(clippy::type_complexity)]
 fn layout_parts(
     layout: Option<&Value>,
 ) -> (Vec<Value>, Vec<String>, serde_json::Map<String, Value>, Vec<String>, u64) {
@@ -6344,7 +6344,7 @@ fn route_color_set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     Ok(state_colors_snapshot(&state))
 }
 
-fn notification_agents_mut<'a>(state: &'a mut Value) -> Option<&'a mut Vec<Value>> {
+fn notification_agents_mut(state: &mut Value) -> Option<&mut Vec<Value>> {
     let map = state.as_object_mut()?;
     let entry = map
         .entry("notificationLevels".to_string())

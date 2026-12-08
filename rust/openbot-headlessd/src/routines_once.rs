@@ -277,9 +277,7 @@ fn routine_wire(row: &Value) -> Option<Value> {
         "createdAt": text("created_at", TIMESTAMP_LIMIT),
         "updatedAt": text("updated_at", TIMESTAMP_LIMIT),
     });
-    let Some(map) = routine.as_object_mut() else {
-        return None;
-    };
+    let map = routine.as_object_mut()?;
     for (key, column) in [
         ("limitPolicy", "limit_policy"),
         ("missedPolicy", "missed_policy"),

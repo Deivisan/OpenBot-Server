@@ -677,7 +677,7 @@ pub(crate) fn agent_folders_browse(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
             }
         }
     }
-    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names.sort_by_key(|a| a.to_lowercase());
     let truncated = names.len() > BROWSE_LIMIT;
     let entries: Vec<Value> = names
         .iter()

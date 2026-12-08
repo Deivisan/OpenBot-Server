@@ -278,9 +278,7 @@ fn routine_info(row: &Value) -> Option<Value> {
         .get("schedule_json")
         .and_then(Value::as_str)
         .and_then(|text| serde_json::from_str(text).ok())?;
-    if schedule.get("kind").and_then(Value::as_str).is_none() {
-        return None;
-    }
+    schedule.get("kind").and_then(Value::as_str)?;
     let mut routine = json!({
         "id": id,
         "agentId": agent_id,
@@ -792,8 +790,8 @@ pub(super) async fn save_position(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
            x = excluded.x, y = excluded.y, updated_at = excluded.updated_at;",
         agent = sql_lit(&agent_id),
         node = sql_lit(&node_key),
-        x = x.to_string(),
-        y = y.to_string(),
+        x = x,
+        y = y,
         now = sql_lit(&now),
     );
     if sqlite_exec(ctx, &script).await.is_err() {

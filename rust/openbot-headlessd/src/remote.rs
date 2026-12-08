@@ -11,7 +11,7 @@
 //! module only keeps the host present (signed in, Signal connected).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,7 +67,7 @@ pub(crate) fn user_data_dir() -> PathBuf {
     PathBuf::from(home).join(".config/OpenBot")
 }
 
-fn load_key(dir: &PathBuf) -> Result<[u8; 32]> {
+fn load_key(dir: &Path) -> Result<[u8; 32]> {
     let text = std::fs::read_to_string(dir.join("secret-storage.key"))
         .context("secret-storage.key unreadable")?;
     let bytes = B64.decode(text.trim()).context("secret-storage.key is not base64")?;
@@ -81,7 +81,7 @@ fn load_key(dir: &PathBuf) -> Result<[u8; 32]> {
 
 /// The obk1 envelope the app writes: "obk1" || iv(12) || tag(16) || ciphertext,
 /// AES-256-GCM with the file key. Mirrors secret-storage-cipher.ts.
-fn decrypt_obk1(dir: &PathBuf, blob: &[u8]) -> Result<Vec<u8>> {
+fn decrypt_obk1(dir: &Path, blob: &[u8]) -> Result<Vec<u8>> {
     if blob.len() < 4 + 12 + 16 || &blob[0..4] != b"obk1" {
         bail!("session blob is not in obk1 format");
     }
@@ -98,7 +98,7 @@ fn decrypt_obk1(dir: &PathBuf, blob: &[u8]) -> Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("session decrypt failed"))
 }
 
-fn load_session(dir: &PathBuf) -> Result<Session> {
+fn load_session(dir: &Path) -> Result<Session> {
     let text = std::fs::read_to_string(dir.join("openbot-central-auth-v1.bin"))
         .context("central auth session unreadable")?;
     let blob = B64.decode(text.trim()).context("central auth session is not base64")?;
@@ -133,7 +133,7 @@ fn load_session(dir: &PathBuf) -> Result<Session> {
     })
 }
 
-fn load_identity(dir: &PathBuf) -> Result<Identity> {
+fn load_identity(dir: &Path) -> Result<Identity> {
     let text = std::fs::read_to_string(dir.join("openbot-team-server-v2.json"))
         .context("team store unreadable")?;
     let value: Value = serde_json::from_str(&text).context("team store is not JSON")?;
@@ -322,7 +322,7 @@ async fn ticket(
     Ok((signal_url, ticket))
 }
 
-async fn prepare(dir: &PathBuf) -> Result<(Session, Identity, reqwest::Client, String)> {
+async fn prepare(dir: &Path) -> Result<(Session, Identity, reqwest::Client, String)> {
     let session = load_session(dir)?;
     let identity = load_identity(dir)?;
     let client = reqwest::Client::builder()

@@ -122,7 +122,7 @@ pub(super) async fn list(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .filter(|row| {
             row.get("wait_id")
                 .and_then(Value::as_str)
-                .is_some_and(|value| is_identifier(value))
+                .is_some_and(is_identifier)
         })
         .map(|row| wait_value(&agent_id, row))
         .collect();

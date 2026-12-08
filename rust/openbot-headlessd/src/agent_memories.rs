@@ -313,7 +313,7 @@ pub(super) async fn memory_page(ctx: &Ctx, body: &Value) -> Result<Value, RpcErr
         memory
             .get("id")
             .and_then(Value::as_str)
-            .is_some_and(|id| after.as_deref().map_or(true, |after| id > after))
+            .is_some_and(|id| after.as_deref().is_none_or(|after| id > after))
     });
     memories.sort_by(|left, right| {
         left.get("id")
@@ -363,7 +363,7 @@ pub(super) async fn memory_selection(ctx: &Ctx, body: &Value) -> Result<Value, R
     let used = used_bytes(&memories, &selections);
     let remaining: Vec<Selection> = selections
         .into_iter()
-        .filter(|selection| after.as_deref().map_or(true, |after| selection.memory_id.as_str() > after))
+        .filter(|selection| after.as_deref().is_none_or(|after| selection.memory_id.as_str() > after))
         .collect();
     let next_cursor = if remaining.len() > PAGE_SIZE {
         remaining

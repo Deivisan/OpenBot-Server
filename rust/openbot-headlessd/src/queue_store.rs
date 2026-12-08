@@ -111,11 +111,9 @@ async fn run_read(query: String) -> Result<Vec<Value>, ()> {
     }
     let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
         eprintln!("queue: sqlite3 output is not JSON");
-        ()
     })?;
     parsed.as_array().cloned().ok_or_else(|| {
         eprintln!("queue: sqlite3 output shape unexpected");
-        ()
     })
 }
 

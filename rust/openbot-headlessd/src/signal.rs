@@ -468,6 +468,8 @@ async fn verify_ticket_jwt(shared: &Shared, ticket: &str) -> Option<Value> {
 /// same way `JSON.stringify` does (compact array, same string escaping for
 /// the ASCII alphabets involved). `host_nonce` is `""` for the client's
 /// auth-init signature and the generated nonce for the host's auth-ready.
+// Transcript fields stay flat to match the wire array 1:1.
+#[allow(clippy::too_many_arguments)]
 fn auth_transcript(
     host_id: &str,
     session_id: &str,
@@ -713,6 +715,8 @@ async fn rekey_connection_by_session(
 // Peer connection setup and data channel binding
 // ---------------------------------------------------------------------------
 
+// Peer fields are passed through unchanged; grouping would only add indirection.
+#[allow(clippy::too_many_arguments)]
 async fn get_or_create_connection(
     api: &API,
     connections: &Arc<Mutex<HashMap<String, Arc<ConnState>>>>,
@@ -940,7 +944,7 @@ async fn process_auth_init(
     let signature_bytes = b64url_decode(&signature);
     let signature_obj = signature_bytes
         .as_deref()
-        .and_then(|b| if b.len() == 64 { Some(b) } else { None })
+        .filter(|&b| b.len() == 64)
         .and_then(|b| Signature::from_slice(b).ok());
     let Some(signature_obj) = signature_obj else {
         auth_fail(&state, &shared, "bad-encoding").await;

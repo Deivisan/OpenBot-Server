@@ -197,15 +197,12 @@ fn workspace_scan(workdir: &Path, base: &Path, db: &Path) -> Scan {
 /// Per-agent workspace dir under `user_data`, if one exists. The id is
 /// identifier-validated by callers, so the join cannot escape `base`.
 fn agent_dir(base: &Path, agent_id: &str) -> Option<PathBuf> {
-    for cand in [
+    [
         base.join("workspaces").join(agent_id),
         base.join("agents").join(agent_id),
-    ] {
-        if cand.is_dir() {
-            return Some(cand);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|cand| cand.is_dir())
 }
 
 fn agent_scan(base: &Path, workdir: &Path, db: &Path, agent_id: &str) -> Scan {

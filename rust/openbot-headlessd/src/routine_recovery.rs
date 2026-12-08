@@ -222,9 +222,7 @@ fn recovery_run_json(row: &Value) -> Option<Value> {
         "createdAt": created_at,
         "updatedAt": updated_at,
     });
-    let Some(map) = run.as_object_mut() else {
-        return None;
-    };
+    let map = run.as_object_mut()?;
     if let Some(source) = column_text(row, "run_source", 16).filter(|value| RUN_SOURCES.contains(&value.as_str())) {
         map.insert("source".to_string(), json!(source));
     }

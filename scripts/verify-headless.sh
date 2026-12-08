@@ -99,6 +99,16 @@ rm -rf "$hm"
 step "rust build"
 if (cd "$RUST" && cargo build --release --bins --examples >/dev/null 2>&1); then ok "cargo build --release --bins --examples"; else no "cargo build --release --bins --examples"; fi
 
+step "rust clippy"
+clippy_log=$(mktemp)
+if (cd "$RUST" && cargo clippy --release --bins --examples -- -D warnings >"$clippy_log" 2>&1); then
+  ok "cargo clippy -D warnings"
+else
+  no "cargo clippy -D warnings"
+  tail -n 15 "$clippy_log"
+fi
+rm -f "$clippy_log"
+
 step "capability routes"
 if self_test_out=$(python3 "$ROOT/scripts/check-capability-routes.py" --self-test 2>&1); then
   ok "capability routes self-test"
