@@ -149,7 +149,12 @@ mod admin_lists;
 // provider accounts. See src/provider_accounts.rs.
 #[path = "provider_accounts.rs"]
 mod provider_accounts;
-// Host surface (`GET /v1/analytics`, `GET /v1/mcp-servers`,
+// MCP servers (`mcp-v1.ts`): list/save/delete/toggle/test over the
+// opencode config, plus the sign-in reads (empty) and the OAuth flows
+// (honest 400 — no browser). See src/mcp_servers.rs.
+#[path = "mcp_servers.rs"]
+mod mcp_servers;
+// Host surface (`GET /v1/analytics`,
 // `POST /v1/host/personality`, `POST /v1/client/focus`): honest empty
 // shapes, deliberately not announced — this host collects or configures
 // none of it. See src/host_surface.rs.
@@ -961,6 +966,8 @@ async fn dispatch_http(
                         "host-appearance-v1",
                         "host-personality-v1",
                         "host-admin-v1",
+                        "mcp-servers-v1",
+                        "mcp-many-servers-v1",
                     ],
                     "absent": [],
                 }),
@@ -2706,22 +2713,61 @@ async fn dispatch_http(
             http_result(200, admin_lists::password_managers(ctx, &body).await?),
             Vec::new(),
         )),
-        // Host surface: analytics (63 probes) and mcp-servers (6) are GETs
-        // that answer the empty shape because this host collects no
-        // analytics and exposes no MCP servers; host/personality (5) answers
-        // the stored response style (default natural) and client/focus (2-3)
-        // is a POST answered with the empty object because focus takes no
-        // action. Analytics, mcp-servers and client/focus are not announced
-        // capabilities; host/personality is (`host-personality-v1`, whose
-        // update lives in src/host_admin.rs). See src/host_surface.rs.
+        // Host surface: analytics (63 probes) is a GET that answers the
+        // empty shape because this host collects no analytics;
+        // host/personality (5) answers the stored response style (default
+        // natural) and client/focus (2-3) is a POST answered with the empty
+        // object because focus takes no action. Analytics and client/focus
+        // are not announced capabilities; host/personality is
+        // (`host-personality-v1`, whose update lives in src/host_admin.rs).
+        // MCP servers moved to src/mcp_servers.rs (the real list,
+        // `mcp-servers-v1` + `mcp-many-servers-v1` announced).
+        // See src/host_surface.rs.
         ("GET", ["v1", "analytics"]) => Ok((
             http_result(200, host_surface::analytics(ctx, &body).await?),
             Vec::new(),
         )),
+        // MCP servers (`mcp-v1.ts`): the list is the bare array of stored
+        // configs; save/delete/toggle answer the full list; test probes
+        // the config and counts tools. Announced as `mcp-servers-v1` and
+        // `mcp-many-servers-v1` (limit 100). See src/mcp_servers.rs.
         ("GET", ["v1", "mcp-servers"]) => Ok((
-            http_result(200, host_surface::mcp_servers(ctx, &body).await?),
+            http_result(200, mcp_servers::list(ctx, &body).await?),
             Vec::new(),
         )),
+        ("POST", ["v1", "mcp-servers", "save"]) => Ok((
+            http_result(200, mcp_servers::save(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "mcp-servers", "delete"]) => Ok((
+            http_result(200, mcp_servers::delete(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "mcp-servers", "toggle"]) => Ok((
+            http_result(200, mcp_servers::toggle(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "mcp-servers", "test"]) => Ok((
+            http_result(200, mcp_servers::test(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // MCP sign-in (`mcp-sign-in-v1.ts`): the reads answer the empty
+        // sign-ins list (nothing is signed in); the OAuth flows are an
+        // honest 400 — sign-in needs a browser this host has none of.
+        // Not an announced capability.
+        ("POST", ["v1", "admin", "mcp-servers", "sign-ins"]) => Ok((
+            http_result(200, mcp_servers::sign_ins_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "mcp-servers", "sign-out"]) => Ok((
+            http_result(200, mcp_servers::sign_out(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "mcp-servers", "sign-in", "start"])
+        | ("POST", ["v1", "admin", "mcp-servers", "sign-in", "status"])
+        | ("POST", ["v1", "admin", "mcp-servers", "sign-in", "cancel"]) => {
+            Err(mcp_servers::sign_in_unavailable())
+        }
         ("POST", ["v1", "host", "personality"]) => Ok((
             http_result(200, host_surface::personality(ctx, &body).await?),
             Vec::new(),
