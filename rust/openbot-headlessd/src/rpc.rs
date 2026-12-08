@@ -105,6 +105,8 @@ mod thread_send;
 // agent -> client call immediately). See the module header.
 #[path = "pending_prompts.rs"]
 mod pending_prompts;
+#[path = "chat_colors.rs"]
+mod chat_colors;
 #[path = "active_queues.rs"]
 mod active_queues;
 #[path = "plan_card.rs"]
@@ -814,6 +816,7 @@ async fn dispatch_http(
                         "agent-waits-v1",
                         "agent-thread-replies-v1",
                         "agent-thread-files-v1",
+                        "chat-colors-v1",
                         "agent-active-queues-v1",
                         "agent-plan-card-v1",
                         "routine-recovery-v1",
@@ -1833,6 +1836,18 @@ async fn dispatch_http(
         // See src/pending_prompts.rs.
         ("POST", ["v1", "agent-prompts", "list"]) => Ok((
             http_result(200, pending_prompts::list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Chat colors (chat-colors-v1): per-chat (agent) colors the app
+        // edits, stored under <userData>/settings/; both routes are POST
+        // adminRoutes in the codec (GET accepted for the read), and a
+        // write for an agent this host does not list is a 404.
+        ("GET" | "POST", ["v1", "chat-colors"]) => Ok((
+            http_result(200, chat_colors::read(ctx).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "chat-colors", "set"]) => Ok((
+            http_result(200, chat_colors::set(ctx, &body).await?),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
