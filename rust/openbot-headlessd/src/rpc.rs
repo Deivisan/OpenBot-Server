@@ -124,6 +124,8 @@ mod chat_history;
 mod active_queues;
 #[path = "plan_card.rs"]
 mod plan_card;
+#[path = "custom_agents.rs"]
+mod custom_agents;
 #[path = "routine_recovery.rs"]
 mod routine_recovery;
 #[path = "routine_actions.rs"]
@@ -887,6 +889,14 @@ async fn dispatch_http(
         ("POST", ["v1", "admin", "agents", "instructions", "save"]) => {
             let snapshot = instructions::save_instructions(ctx, &body)?;
             Ok((http_result(200, snapshot), Vec::new()))
+        }
+        // Custom agents (custom-agents-v1): no spawner on this host, so all
+        // three admin routes answer 400 before the body is read — the same
+        // refusal Bun makes when its custom-agent service is absent.
+        ("POST", ["v1", "admin", "custom-agents", "list"])
+        | ("POST", ["v1", "admin", "custom-agents", "save"])
+        | ("POST", ["v1", "admin", "custom-agents", "delete"]) => {
+            Err(custom_agents::unavailable())
         }
         ("GET", ["v1", "agents", "status"]) => {
             // Minimal v1 agent-status shape (SS4.2). `fullAccess` is asserted
