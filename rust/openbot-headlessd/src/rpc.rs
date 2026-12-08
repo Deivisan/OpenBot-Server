@@ -131,6 +131,12 @@ mod push_notifications;
 // not announced — this host has no workflow store. See src/workflows.rs.
 #[path = "workflows.rs"]
 mod workflows;
+// Admin list routes (`/v1/admin/*`, `/v1/usage-credits/list`): honest
+// empty shapes, deliberately not announced — this host has no source for
+// any of them (and provider accounts must never travel to the app).
+// See src/admin_lists.rs.
+#[path = "admin_lists.rs"]
+mod admin_lists;
 #[path = "plan_card.rs"]
 mod plan_card;
 #[path = "routine_actions.rs"]
@@ -2450,6 +2456,41 @@ async fn dispatch_http(
         // workflow store; not an announced capability. See src/workflows.rs.
         ("POST", ["v1", "workflows", "list"]) => Ok((
             http_result(200, workflows::list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Admin list routes: the app probes these every sync burst
+        // (local-servers 63x, skills 14x, usage-credits and provider
+        // accounts 7x each, messaging overview 2-3x, password managers 1x
+        // in the 2026-12-08 measurement). Each answers the codec's empty
+        // shape because this host has no source for it — and provider
+        // accounts must never travel to the app. None is an announced
+        // capability. See src/admin_lists.rs.
+        ("POST", ["v1", "admin", "host", "local-servers"]) => Ok((
+            http_result(200, admin_lists::local_servers(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "skills", "list"]) => Ok((
+            http_result(200, admin_lists::skills_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "usage-credits", "list"]) => Ok((
+            http_result(200, admin_lists::usage_credits(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "accounts", "list"]) => Ok((
+            http_result(200, admin_lists::provider_accounts(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "providers", "accounts", "usage"]) => Ok((
+            http_result(200, admin_lists::provider_usage(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "connectors", "messaging", "overview"]) => Ok((
+            http_result(200, admin_lists::messaging_overview(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "password-managers", "list"]) => Ok((
+            http_result(200, admin_lists::password_managers(ctx, &body).await?),
             Vec::new(),
         )),
         _ => Err(RpcError::unsupported(

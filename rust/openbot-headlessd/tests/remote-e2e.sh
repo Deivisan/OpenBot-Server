@@ -307,6 +307,13 @@ check_step extras-chat-history
 check_step extras-push-registration
 check_step extras-push-threads
 check_step extras-workflows-list
+check_step extras-local-servers
+check_step extras-skills-list
+check_step extras-usage-credits
+check_step extras-provider-accounts
+check_step extras-provider-usage
+check_step extras-messaging-overview
+check_step extras-password-managers
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true
