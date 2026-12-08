@@ -153,7 +153,11 @@ use openbot_features_c::user_files;
 use openbot_features_c::vault;
 use openbot_features_c::waits;
 use openbot_features_c::workflow_folders;
+use openbot_queue::entry::build_queued_entry;
+use openbot_queue::worker::ensure_queue_worker;
+use openbot_queue::worker::queue_changed_frames;
 use openbot_queue::worker::queue_snapshot;
+use openbot_signal::text_frames::text_frames;
 use serde_json::{json, Value};
 
 // `opencode.json` read/write — the source of truth for provider API keys,
@@ -298,8 +302,6 @@ use serde_json::{json, Value};
 // `routine-quiet-answers-v1`: quiet is decided per run from the run
 // record (scheduled/script/webhook), not per routine — see
 // src/routine_quiet.rs. A quiet run emits only `quiet-turn-completed`.
-
-#[derive(Clone)]
 
 /// Largest logical JSON frame the protocol allows (2 MiB).
 /// Chat text bound from the v1 message validator (100k chars).
