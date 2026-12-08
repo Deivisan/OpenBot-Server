@@ -127,6 +127,10 @@ mod pending_prompts;
 // store. See src/push_notifications.rs.
 #[path = "push_notifications.rs"]
 mod push_notifications;
+// Workflows (`POST /v1/workflows/list`): honest empty shape, deliberately
+// not announced — this host has no workflow store. See src/workflows.rs.
+#[path = "workflows.rs"]
+mod workflows;
 #[path = "plan_card.rs"]
 mod plan_card;
 #[path = "routine_actions.rs"]
@@ -2439,6 +2443,13 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "push-notifications", "threads"]) => Ok((
             http_result(200, push_notifications::threads(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Workflows (`POST /v1/workflows/list`, 66 probes): answers the
+        // codec's empty shape (`{workflows: []}`) because this host has no
+        // workflow store; not an announced capability. See src/workflows.rs.
+        ("POST", ["v1", "workflows", "list"]) => Ok((
+            http_result(200, workflows::list(ctx, &body).await?),
             Vec::new(),
         )),
         _ => Err(RpcError::unsupported(

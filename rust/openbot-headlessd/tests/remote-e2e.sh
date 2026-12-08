@@ -306,6 +306,7 @@ check_step extras-custom-agents
 check_step extras-chat-history
 check_step extras-push-registration
 check_step extras-push-threads
+check_step extras-workflows-list
 
 say "--- extras summary ---"
 grep -E '^\[sim\] (PASS|FAIL|SKIP) extras-' "$run/sim.log" || true

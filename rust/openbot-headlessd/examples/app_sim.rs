@@ -2689,6 +2689,15 @@ async fn harness_crud_extras(
             key: "threads",
             extra: None,
         },
+        RouteCheck {
+            name: "extras-workflows-list",
+            method: "POST",
+            path: "/v1/workflows/list".into(),
+            body: json!({}),
+            status: 200,
+            key: "workflows",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 
