@@ -40,7 +40,23 @@ use super::*;
 /// rows" in the app decoder.
 pub(super) async fn analytics(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
-    Ok(json!({
+    Ok(empty_analytics_report())
+}
+
+/// Codec-shaped answer: the minimal per-agent analytics report — the
+/// same empty report as the host one, plus the requested `agentId`
+/// (the `analytics-v1` decoder requires it; the host decoder leaves it
+/// optional). No collection on this host, so the report is empty for
+/// every agent.
+pub(super) async fn agent_analytics(ctx: &Ctx, agent_id: &str) -> Result<Value, RpcError> {
+    let _ = ctx;
+    let mut report = empty_analytics_report();
+    report["agentId"] = json!(agent_id);
+    Ok(report)
+}
+
+fn empty_analytics_report() -> Value {
+    json!({
         "startDate": "",
         "endDate": "",
         "timeZone": "",
@@ -65,7 +81,7 @@ pub(super) async fn analytics(ctx: &Ctx, _body: &Value) -> Result<Value, RpcErro
         "models": [],
         "agents": [],
         "providerDaily": [],
-    }))
+    })
 }
 
 /// Codec-shaped answer: the stored response style (default "natural").

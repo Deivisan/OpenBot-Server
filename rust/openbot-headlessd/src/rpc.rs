@@ -134,10 +134,32 @@ mod pending_prompts;
 // store. See src/push_notifications.rs.
 #[path = "push_notifications.rs"]
 mod push_notifications;
-// Workflows (`POST /v1/workflows/list`): honest empty shape, deliberately
-// not announced — this host has no workflow store. See src/workflows.rs.
+// Workflows (`workflows-v1` + step-settings/portable/pause/media/github):
+// the graph store lives in the `workflows` settings section; CRUD,
+// versions, pause, export and step-settings are real, execution is an
+// honest 400 (no engine). `workflows-step-settings-v1`,
+// `workflows-portable-v1` and `workflows-pause-v1` are announced;
+// `workflows-v1` itself is not (execution does not work), nor are the
+// media/github single-route capabilities. See src/workflows.rs.
 #[path = "workflows.rs"]
 mod workflows;
+// Workflow folders (`workflow-folders-v1`): the snapshot lives in the
+// `workflow-folders` settings section; one action mutates it. Announced.
+// See src/workflow_folders.rs.
+#[path = "workflow_folders.rs"]
+mod workflow_folders;
+// CRM + email (`crm-v1`, `email-v1`, `email-drafts-v1`,
+// `email-templates-v1`): CRM/email overview and reads are honest empty
+// shapes (no CRM/email service on this host), settings are real
+// sections, drafts and templates are real stores. Only the
+// drafts/templates capabilities are announced. See src/crm_email.rs.
+#[path = "crm_email.rs"]
+mod crm_email;
+// Media approval credits (`media-approval-credits-v1`): settings/update
+// over the `media-approval-credits` section. Announced.
+// See src/media_approval_credits.rs.
+#[path = "media_approval_credits.rs"]
+mod media_approval_credits;
 // Admin list routes (`/v1/admin/*`, `/v1/usage-credits/list`): honest
 // empty shapes, deliberately not announced — this host has no source for
 // any of them (and provider accounts must never travel to the app).
@@ -1034,6 +1056,16 @@ async fn dispatch_http(
                         "mcp-access-v1",
                         "local-servers-v1",
                         "workspace-directory-v1",
+                        "usage-credits-v1",
+                        "analytics-v1",
+                        "host-analytics-v1",
+                        "email-drafts-v1",
+                        "email-templates-v1",
+                        "workflow-folders-v1",
+                        "workflows-step-settings-v1",
+                        "workflows-portable-v1",
+                        "workflows-pause-v1",
+                        "media-approval-credits-v1",
                     ],
                     // V10 `absent`: baseline capabilities this host never
                     // serves (host-admin design §5; Bun
@@ -2808,11 +2840,126 @@ async fn dispatch_http(
             http_result(200, push_notifications::threads(ctx, &body).await?),
             Vec::new(),
         )),
-        // Workflows (`POST /v1/workflows/list`, 66 probes): answers the
-        // codec's empty shape (`{workflows: []}`) because this host has no
-        // workflow store; not an announced capability. See src/workflows.rs.
+        // Workflows (`workflows-v1`, 66 probes on list): the graph store
+        // lives in the `workflows` settings section — list/get/create/
+        // rename/delete/save-graph/versions/version-graph/restore-version
+        // are real, runs is the empty page, run is a 404 and the run
+        // lifecycle is an honest 400 (no engine). `workflows-v1` is not
+        // an announced capability (execution does not work); the
+        // step-settings/portable/pause routes below are announced, the
+        // media/github ones are not. See src/workflows.rs.
         ("POST", ["v1", "workflows", "list"]) => Ok((
             http_result(200, workflows::list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "get"]) => Ok((
+            http_result(200, workflows::get(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "create"]) => Ok((
+            http_result(200, workflows::create(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "rename"]) => Ok((
+            http_result(200, workflows::rename(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "delete"]) => Ok((
+            http_result(200, workflows::delete(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "save-graph"]) => Ok((
+            http_result(200, workflows::save_graph(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "versions"]) => Ok((
+            http_result(200, workflows::versions(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "version-graph"]) => Ok((
+            http_result(200, workflows::version_graph(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "restore-version"]) => Ok((
+            http_result(200, workflows::restore_version(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "runs"]) => Ok((
+            http_result(200, workflows::runs(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "run"]) => Ok((
+            http_result(200, workflows::run(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "start-run"]) => Ok((
+            http_result(200, workflows::start_run(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "run-step"]) => Ok((
+            http_result(200, workflows::run_step(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "stop-step"]) => Ok((
+            http_result(200, workflows::stop_step(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "stop-run"]) => Ok((
+            http_result(200, workflows::stop_run(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "retry-step"]) => Ok((
+            http_result(200, workflows::retry_step(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "decide"]) => Ok((
+            http_result(200, workflows::decide(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "rotate-webhook-secret"]) => Ok((
+            http_result(200, workflows::rotate_webhook_secret(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Workflow step settings (`workflows-step-settings-v1`): the
+        // step's stored node fields (or null). Announced.
+        ("POST", ["v1", "workflows", "step-settings"]) => Ok((
+            http_result(200, workflows::step_settings(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Workflow portable export (`workflows-portable-v1`): the stored
+        // workflow serialized as text. Announced.
+        ("POST", ["v1", "workflows", "export"]) => Ok((
+            http_result(200, workflows::export(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Workflow pause (`workflows-pause-v1`): flips the stored paused
+        // flag. Announced.
+        ("POST", ["v1", "workflows", "pause"]) => Ok((
+            http_result(200, workflows::pause(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Workflow media (`workflows-media-v1`): honest 400, no media
+        // generation on this host. Not announced.
+        ("POST", ["v1", "workflows", "media", "keep-picture"]) => Ok((
+            http_result(200, workflows::keep_picture(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Workflow GitHub (`workflows-github-v1`): honest 400s, no GitHub
+        // integration and no runs on this host. Not announced.
+        ("POST", ["v1", "workflows", "github", "catalog"]) => Ok((
+            http_result(200, workflows::github_catalog(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "github", "options"]) => Ok((
+            http_result(200, workflows::github_options(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "github", "history"]) => Ok((
+            http_result(200, workflows::github_history(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "github", "run-last-event"]) => Ok((
+            http_result(200, workflows::github_run_last_event(ctx, &body).await?),
             Vec::new(),
         )),
         // Admin list routes: the app probes these every sync burst
@@ -2820,7 +2967,8 @@ async fn dispatch_http(
         // each, messaging overview 2-3x, password managers 1x in the
         // 2026-12-08 measurement). Each answers the codec's empty shape
         // because this host has no source for it — and provider accounts
-        // must never travel to the app. None is an announced capability.
+        // must never travel to the app. None is an announced capability
+        // except `usage-credits-v1` (the empty `{"accounts": []}` decodes).
         // See src/admin_lists.rs. (`POST /v1/admin/skills/list` used to
         // live here too; it is now served by src/skills.rs.)
         // Local servers (`local-servers-v1`, 63 probes): the list answers
@@ -2890,6 +3038,18 @@ async fn dispatch_http(
             http_result(200, library_folders::actions(ctx, &body).await?),
             Vec::new(),
         )),
+        // Workflow folders (`POST /v1/workflow-folders`, `/actions`):
+        // the snapshot lives in the `workflow-folders` settings section;
+        // one action mutates it. Announced (`workflow-folders-v1`).
+        // See src/workflow_folders.rs.
+        ("POST", ["v1", "workflow-folders"]) => Ok((
+            http_result(200, workflow_folders::read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflow-folders", "actions"]) => Ok((
+            http_result(200, workflow_folders::actions(ctx, &body).await?),
+            Vec::new(),
+        )),
         // MCP access (`POST /v1/mcp-access`, `/set`): who may use each
         // MCP server, stored in the `mcp-access` settings section. See
         // src/mcp_access.rs.
@@ -2903,6 +3063,146 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "usage-credits", "list"]) => Ok((
             http_result(200, admin_lists::usage_credits(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // CRM (`crm-v1`): overview/customers/payments/activity are honest
+        // empty shapes (no CRM service on this host); apply/source-connect/
+        // disconnect/sync are honest 400s; settings/set-settings are real
+        // (the `crm` section, `{enabled}`). Not announced — the reads
+        // would show an empty CRM the user cannot act on. See
+        // src/crm_email.rs.
+        ("POST", ["v1", "crm", "overview"]) => Ok((
+            http_result(200, crm_email::crm_overview(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "crm", "customers"]) => Ok((
+            http_result(200, crm_email::crm_customers(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "crm", "payments"]) => Ok((
+            http_result(200, crm_email::crm_payments(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "crm", "activity"]) => Ok((
+            http_result(200, crm_email::crm_activity(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "crm", "apply"]) => Ok((
+            http_result(200, crm_email::crm_apply(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "crm", "source-connect"]) => Ok((
+            http_result(200, crm_email::crm_source_connect(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "crm", "source-disconnect"]) => Ok((
+            http_result(200, crm_email::crm_source_disconnect(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "crm", "sync"]) => Ok((
+            http_result(200, crm_email::crm_source_sync(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "crm", "settings"]) => Ok((
+            http_result(200, crm_email::crm_settings(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "crm", "set-settings"]) => Ok((
+            http_result(200, crm_email::crm_set_settings(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Email (`email-v1`, `email-drafts-v1`, `email-templates-v1`):
+        // settings are real (the `email` section, `{enabled}`);
+        // overview/list are honest empty shapes; detect/add/update/
+        // remove/thread/apply/send/enhance are honest 400s (no email
+        // service on this host). Drafts and templates are real stores in
+        // the `email-drafts` and `email-templates` sections. Only the
+        // drafts/templates capabilities are announced. See src/crm_email.rs.
+        ("POST", ["v1", "email", "settings"]) => Ok((
+            http_result(200, crm_email::email_settings(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "set-settings"]) => Ok((
+            http_result(200, crm_email::email_set_settings(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "overview"]) => Ok((
+            http_result(200, crm_email::email_overview(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "list"]) => Ok((
+            http_result(200, crm_email::email_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "detect"]) => Ok((
+            http_result(200, crm_email::email_detect(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "add"]) => Ok((
+            http_result(200, crm_email::email_add_account(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "update"]) => Ok((
+            http_result(200, crm_email::email_update_account(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "remove"]) => Ok((
+            http_result(200, crm_email::email_remove_account(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "thread"]) => Ok((
+            http_result(200, crm_email::email_thread(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "apply"]) => Ok((
+            http_result(200, crm_email::email_apply(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "send"]) => Ok((
+            http_result(200, crm_email::email_send(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "enhance"]) => Ok((
+            http_result(200, crm_email::email_enhance(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "save-draft"]) => Ok((
+            http_result(200, crm_email::email_save_draft(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "delete-draft"]) => Ok((
+            http_result(200, crm_email::email_delete_draft(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "templates"]) => Ok((
+            http_result(200, crm_email::email_templates(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "save-template"]) => Ok((
+            http_result(200, crm_email::email_save_template(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "remove-template"]) => Ok((
+            http_result(200, crm_email::email_remove_template(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "save-signature"]) => Ok((
+            http_result(200, crm_email::email_save_signature(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "remove-signature"]) => Ok((
+            http_result(200, crm_email::email_remove_signature(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Media approval credits (`media-approval-credits-v1`):
+        // settings/update over the `media-approval-credits` section.
+        // Announced. See src/media_approval_credits.rs.
+        ("POST", ["v1", "admin", "host", "media-approval-credits"]) => Ok((
+            http_result(200, media_approval_credits::settings(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "media-approval-credits", "update"]) => Ok((
+            http_result(200, media_approval_credits::update(ctx, &body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "accounts", "list"]) => Ok((
@@ -3290,17 +3590,24 @@ async fn dispatch_http(
             Vec::new(),
         )),
         // Host surface: analytics (63 probes) is a GET that answers the
-        // empty shape because this host collects no analytics;
-        // host/personality (5) answers the stored response style (default
-        // natural) and client/focus (2-3) is a POST answered with the empty
-        // object because focus takes no action. Analytics and client/focus
-        // are not announced capabilities; host/personality is
-        // (`host-personality-v1`, whose update lives in src/host_admin.rs).
+        // empty shape because this host collects no analytics, and the
+        // per-agent analytics route answers the same report plus the
+        // requested agentId; both are announced (`host-analytics-v1`,
+        // `analytics-v1`). host/personality (5) answers the stored
+        // response style (default natural) and client/focus (2-3) is a
+        // POST answered with the empty object because focus takes no
+        // action. client/focus is not an announced capability;
+        // host/personality is (`host-personality-v1`, whose update lives
+        // in src/host_admin.rs).
         // MCP servers moved to src/mcp_servers.rs (the real list,
         // `mcp-servers-v1` + `mcp-many-servers-v1` announced).
         // See src/host_surface.rs.
         ("GET", ["v1", "analytics"]) => Ok((
             http_result(200, host_surface::analytics(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("GET", ["v1", "agents", agent_id, "analytics"]) => Ok((
+            http_result(200, host_surface::agent_analytics(ctx, agent_id).await?),
             Vec::new(),
         )),
         // MCP servers (`mcp-v1.ts`): the list is the bare array of stored
