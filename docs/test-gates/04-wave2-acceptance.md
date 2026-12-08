@@ -282,7 +282,7 @@ o aviso/pino do bot não aparece até abrir o chat.
 1. **Fila por limite do modelo gratuito**: 41 eventos `drain-scheduler … reason=usage-limit`
    no log de hoje. Turnos ficam enfileirados e só disparam push quando terminam; o
    usuário vê "nada acontecendo" até abrir o chat. Um teste enviado ao Mecânico às
-   19h27:10 continuava na fila 10 min depois.
+   19h27:10 entrou num turno já em curso e só respondeu às 19h29:42 (fechamento abaixo).
 2. **Notificação sem contagem**: o `NotificationRecord` sai com `number=0`, então o
    launcher não tem número para o badge; o "pino" com resposta é estado interno que
    só sincroniza quando o app abre.
@@ -293,3 +293,23 @@ o aviso/pino do bot não aparece até abrir o chat.
 
 Veredito: push de fim de turno PASS (1 entrega real observada). Latência percebida vem
 da fila do modelo gratuito, não do push. Badge numérico é lacuna separada.
+
+### Fechamento da Execução 3 — Comandante Droid (2026-12-08, 19h29–19h31 America/Sao_Paulo)
+
+Mesmo host (`e65d5921e7`), mesmo aparelho. Fecha o teste de ida e volta que estava
+em fila quando a Execução 3 foi escrita.
+
+| item | status | evidência |
+|---|---|---|
+| Ida e volta com outro agente | PASS | `ok-push-teste` enviado ao Mecânico 19h27:10; resposta recebida 19h29:42 |
+| Turno do agente | PASS | `turn-lifecycle`: `status=completed`, `opencode-go/deepseek-v4.1-flash`, `durationMs=347661` (o modelo padrão caiu para o fallback) |
+| Host vivo | PASS | processo do host com ~21 min de uptime na checagem, sem falha de peer no log |
+| Binário ACP | PASS | env do host aponta `OPENBOT_HEADLESS_ACP_BIN=/var/lib/openbot/bin/opencode-rodin` (Rust) |
+| Notificação nesta janela | N/A | app em primeiro plano no momento; supressão é o comportamento correto (critério 4.2) |
+
+Nota do dono (19h30): o **Muse Ember 1.1 não mostra o *thinking* por padrão**, e está
+ok. Não registrar ausência de raciocínio visível como falha em teste de UI ou de modelo.
+
+Veredito: 1 PASS novo (entrega de resposta ponta a ponta com o modelo padrão e o
+fallback), 0 FAIL. A entrega com app em segundo plano continua a da Execução 3
+(19h27:45). O badge numérico segue como lacuna separada.
