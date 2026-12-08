@@ -182,6 +182,11 @@
   .ram-bar i{display:block;height:100%;width:0;transition:width .6s ease}
   .ram-bar .seg-host{background:linear-gradient(90deg,var(--accent),var(--lav))}
   .ram-bar .seg-agent{background:linear-gradient(90deg,var(--accent3),var(--ok))}
+  .ram-top.proc{margin-top:11px}
+  .ram-bar.dev{height:12px}
+  .ram-bar.dev i{background:linear-gradient(90deg,var(--accent3),var(--ok))}
+  .ram-bar.dev i.warn{background:linear-gradient(90deg,var(--warn),var(--accent2))}
+  .ram-bar.dev i.bad{background:linear-gradient(90deg,var(--accent2),var(--bad))}
   .ram-legend{display:flex;gap:14px;margin-top:7px;font-family:ui-monospace,monospace;
     font-size:10px;color:var(--dim);flex-wrap:wrap}
   .ram-legend .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
@@ -293,7 +298,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
         <strong id="state">Verificando…</strong>
         <span id="state-sub">lendo o host</span>
       </div>
-      <span class="pill" id="pill">0.0.8</span>
+      <span class="pill" id="pill">0.0.9</span>
     </div>
 
     <button class="toggle" id="toggle">
@@ -313,7 +318,9 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
 
   <section class="card health">
     <div class="card-head"><span class="t">saúde do aparelho</span><span class="r" id="a-hostimpl"></span><span class="hdot" id="health-dot"></span></div>
-    <div class="ram-top"><span class="k">ram do OpenBot</span><b id="m-rss">—</b><span class="pct" id="m-ram-pct"></span></div>
+    <div class="ram-top"><span class="k">ram do aparelho</span><b id="m-ram-used">—</b><span class="pct" id="m-ram-free"></span></div>
+    <div class="ram-bar dev"><i id="ram-dev-used"></i></div>
+    <div class="ram-top proc"><span class="k">OpenBot</span><b id="m-rss">—</b></div>
     <div class="ram-bar"><i class="seg-host" id="ram-seg-host"></i><i class="seg-agent" id="ram-seg-agent"></i></div>
     <div class="ram-legend">
       <span><i class="dot host"></i><span id="ram-host-val">—</span></span>
@@ -332,6 +339,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       <div class="tile">
         <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h12v10H4zM16 10h3v4h-3M7 10h6v4H7z"/></svg>temp. da bateria</span>
         <b id="m-temp-batt">—</b>
+        <span class="sub" id="m-batt-sub"></span>
       </div>
       <div class="tile">
         <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>threads host</span>
@@ -340,9 +348,9 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     </div>
     <div class="kv"><span class="k">agente OpenCode</span><span class="v" id="a-opencode">OpenCode Rodin Rs</span></div>
     <div class="kv"><span class="k">modelo do agente</span><span class="v" id="a-model">—</span></div>
+    <div class="kv"><span class="k">estado do agente</span><span class="v" id="a-agentstate">—</span></div>
+    <div class="kv"><span class="k">conta</span><span class="v" id="a-account">—</span></div>
     <div class="kv"><span class="k">servidor</span><span class="v" id="a-server">—</span></div>
-    <div class="kv"><span class="k">email</span><span class="v acc-email" id="a-email">—</span></div>
-    <div class="kv"><span class="k">agentes simultâneos</span><span class="v" id="a-agents">—</span></div>
   </section>
 
 
@@ -383,7 +391,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   var STATE = CFG.state || '/data/adb/openbot';
   var bridge = (typeof ksu !== 'undefined' && ksu) ? ksu : (window.ksu || null);
   var seq = 0;
-  var UI_VERSION = '0.0.8';
+  var UI_VERSION = '0.0.9';
   var LANG_KEY = 'openbot.lang';
   var I18N = {
     'pt-BR': {},
@@ -444,11 +452,15 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'sem resposta do host (timeout)': 'no response from host (timeout)',
       'agentes simultâneos': 'simultaneous agents',
       'threads host': 'host threads',
-      'ram do OpenBot': 'OpenBot RAM',
+      'ram do aparelho': 'device RAM',
       'saúde do aparelho': 'device health',
       'temp. CPU': 'CPU temp',
       'temp. da bateria': 'battery temp',
-      '{p}% do aparelho': '{p}% of device',
+      '{f} GB livres': '{f} GB free',
+      'carregando': 'charging',
+      'estado do agente': 'agent state',
+      'ocioso': 'idle',
+      'conta': 'account',
       'host {h}M': 'host {h}M',
       'OpenCode {a}M': 'OpenCode {a}M',
       'Agente falhou': 'Agent failed'
@@ -510,11 +522,15 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'sem resposta do host (timeout)': '主机无响应（超时）',
       'agentes simultâneos': '同时代理数',
       'threads host': '主机线程',
-      'ram do OpenBot': 'OpenBot 内存',
+      'ram do aparelho': '设备内存',
       'saúde do aparelho': '设备健康',
       'temp. CPU': 'CPU 温度',
       'temp. da bateria': '电池温度',
-      '{p}% do aparelho': '占设备内存 {p}%',
+      '{f} GB livres': '空闲 {f} GB',
+      'carregando': '充电中',
+      'estado do agente': '智能体状态',
+      'ocioso': '空闲',
+      'conta': '账号',
       'host {h}M': '主机 {h}M',
       'OpenCode {a}M': 'OpenCode {a}M',
       'Agente falhou': '代理失败'
@@ -750,8 +766,15 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     var hostMb = Number(p.host_rss_mb || 0);
     var agentMb = Math.max(0, totalMb - hostMb);
     var deviceMb = Number(p.ram_total_mb || 0);
+    var usedMb = Number(p.ram_used_mb || 0);
+    var devPct = Number(p.ram_pct || (deviceMb ? usedMb * 100 / deviceMb : NaN));
+    var fmtGb = function (mb) { return (mb / 1024).toFixed(1).replace('.', ','); };
+    text($('#m-ram-used'), unknown || !deviceMb ? '—' : fmtGb(usedMb) + ' GB', true);
+    text($('#m-ram-free'), unknown || !deviceMb ? '' : t('{f} GB livres', { f: fmtGb(Math.max(0, deviceMb - usedMb)) }));
+    var devSeg = $('#ram-dev-used');
+    devSeg.style.width = unknown || isNaN(devPct) ? '0%' : Math.min(100, Math.max(0, devPct)) + '%';
+    devSeg.className = !isNaN(devPct) && devPct >= 85 ? 'bad' : !isNaN(devPct) && devPct >= 70 ? 'warn' : '';
     text($('#m-rss'), unknown || !totalMb ? '—' : Math.round(totalMb) + 'M', true);
-    text($('#m-ram-pct'), unknown || !deviceMb ? '' : t('{p}% do aparelho', { p: Math.round(totalMb * 100 / deviceMb) }));
     text($('#ram-host-val'), unknown ? '—' : t('host {h}M', { h: Math.round(hostMb) }));
     text($('#ram-agent-val'), unknown ? '—' : t('OpenCode {a}M', { a: Math.round(agentMb) }));
     var segBase = totalMb || 1;
@@ -761,9 +784,10 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     var tempCpu = Number(p.temp_cpu_c), tempBatt = Number(p.temp_batt_c);
     text($('#m-temp-cpu'), unknown ? '—' : fmtTemp(tempCpu), true);
     text($('#m-temp-batt'), unknown ? '—' : fmtTemp(tempBatt), true);
+    text($('#m-batt-sub'), unknown ? '' : (p.battery_pct !== undefined && p.battery_pct !== '' ? p.battery_pct + '%' : '') + (p.charging && p.charging !== 'Discharging' ? ((p.battery_pct ? ' · ' : '') + t('carregando')) : ''));
     var hd = $('#health-dot');
-    hd.className = 'hdot' + (!unknown && running && ((!isNaN(tempCpu) && tempCpu >= 85) || (!isNaN(tempBatt) && tempBatt >= 45)) ? ' bad'
-      : (!unknown && running && !isNaN(tempCpu) && tempCpu >= 70) ? ' warn'
+    hd.className = 'hdot' + (!unknown && running && ((!isNaN(tempCpu) && tempCpu >= 85) || (!isNaN(tempBatt) && tempBatt >= 45) || (!isNaN(devPct) && devPct >= 92)) ? ' bad'
+      : (!unknown && running && ((!isNaN(tempCpu) && tempCpu >= 70) || (!isNaN(devPct) && devPct >= 85))) ? ' warn'
       : (!unknown && running) ? ' ok' : '');
     var cpuKnown = !unknown && p.cpu_pct !== undefined && p.cpu_pct !== '';
     var cpu = Math.min(100, Math.max(0, Number(p.cpu_pct || 0)));
@@ -774,8 +798,8 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     text($('#a-opencode'), unknown ? '—' : (p.agent_impl === 'rodin' ? 'OpenCode Rodin Rs (Rust · ACP)' : 'OpenCode (ACP)'));
     text($('#a-model'), unknown ? '—' : (p.model || '—'));
     text($('#a-server'), p.server || '—');
-    text($('#a-email'), maskEmail(p.email));
-    text($('#a-agents'), (unknown || p.turn_limit === undefined || p.turn_limit === '') ? '—' : p.turn_limit);
+    text($('#a-agentstate'), unknown ? '—' : (p.agent_state || t('ocioso')));
+    text($('#a-account'), unknown ? '—' : (p.account === 'signed_in' ? t('conta ativa') : (p.account || '—')));
 
 
     $('#boot-txt').textContent = t('Auto: {state}', { state: t(p.autostart === '1' ? 'on' : 'off') });
