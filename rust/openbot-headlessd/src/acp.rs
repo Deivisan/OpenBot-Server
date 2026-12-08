@@ -85,7 +85,6 @@ pub struct PendingRequest {
     pub thread_id: String,
     pub turn_id: String,
     pub cwd: String,
-    pub tool_call_id: String,
     /// Raw `toolCall.kind` (`execute`, `edit`, ...).
     pub tool_kind: String,
     pub title: Option<String>,
@@ -784,10 +783,7 @@ pub fn pending_reply(id: &Value, selected: Option<&str>) -> Value {
 /// The option a decision selects (Bun `bestPermissionOption`): accept
 /// takes the first `allow_once`, else `allow_always`; decline takes the
 /// first `reject_once`, else `reject_always`.
-pub fn best_permission_option<'a>(
-    options: &'a [PendingOption],
-    accepted: bool,
-) -> Option<&'a PendingOption> {
+pub fn best_permission_option(options: &[PendingOption], accepted: bool) -> Option<&PendingOption> {
     let kinds: [&str; 2] = if accepted {
         ["allow_once", "allow_always"]
     } else {
@@ -874,11 +870,13 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
     let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
         return false;
     };
-    let Some(tool_call_id) = tool_call
+    // A request without a tool call id is not holdable.
+    if tool_call
         .get("toolCallId")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
-    else {
+        .is_none()
+    {
         return false;
     };
     let mut options = Vec::new();
@@ -928,7 +926,6 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
         thread_id: context.thread_id,
         turn_id: context.turn_id,
         cwd: context.cwd,
-        tool_call_id: tool_call_id.to_string(),
         tool_kind: tool_call
             .get("kind")
             .and_then(Value::as_str)
