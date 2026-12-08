@@ -33,11 +33,13 @@ contêm código de servidor.
 
 ## Pin e verificação
 
-O fork é **pinado por commit**, não por "última versão": `cc0641efd4` (2026-12-08,
-merge do upstream v0.87 + bridge P0s, promovido e deployado no aparelho — gates Bun
-verdes, tsc JS 0 erros, `check-host-sync` ok c/ overlay 22 e exceções limitadas acima).
-Rollback no aparelho = voltar a árvore para `acfd6bb64c` + `bun install` + restart. Para
-subir o pin:
+O fork é **pinado por commit**, não por "última versão": `e65d5921e7` (2026-12-08,
+wave2 Bun 100% sobre a base v0.87: skills, push, vault, conectores, voz, extras e
+bridge P1 mergeados via `integration/wave2`, suíte completa verde — quality-gates
+18/18, bridge, remote-host, tsc JS limpo — e deployado no aparelho com tour virtual
+e push registration 200 confirmados; `check-host-sync` ok c/ overlay 29 e as
+exceções limitadas acima). Rollback no aparelho = voltar a árvore para `cc0641efd4`
+(ou `acfd6bb64c` pré-v0.87) + `bun install` + restart. Para subir o pin:
 
 ```sh
 scripts/check-host-sync.sh --json          # estado atual (ahead/behind, overlay, drift)
@@ -63,7 +65,7 @@ condição de saída — nenhum é cheque em branco:
 O `package.json` raiz **não** é exceção: o fork chama o typecheck direto
 (`bun run --cwd packages/server-headless typecheck` no `headless.yml`).
 
-O logo do resultado (pós-promoção): `ahead=30, behind=0, overlay=22 arquivos, foreign=0`.
+O logo do resultado (pós-wave2): `ahead=70, behind=0, overlay=29 arquivos, foreign=0`.
 
 ## Se você procurar "openbot" no GitHub
 
