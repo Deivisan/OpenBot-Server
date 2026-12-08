@@ -18,3 +18,14 @@ lto = false
 codegen-units = 2
 panic = "abort"
 strip = true
+
+# openbot-rpc is a ~10k-line single module (rpc.rs) whose dispatch function
+# makes rustc balloon: measured locally 2026-12-08 at 12.7 GiB RSS for that
+# one rustc process (99.7% of a single core, 15+ min) — on GitHub's runners
+# that plus a parallel crate rustc OOM-kills the whole runner ("lost
+# communication", run 48073753175, both jobs, logs lost). Raising
+# codegen-units for this crate would parallelize codegen locally but raise
+# the peak further, so it stays at the global 2 until rpc.rs is split into
+# smaller dispatch functions/crates — which is also the real multi-core fix:
+# more, smaller crates compile in parallel across cores with bounded memory
+# per rustc. Do not raise units here without re-measuring peak RSS.
