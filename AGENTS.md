@@ -128,12 +128,12 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   blocos (shell, painel, controller, host mode, build release, `cargo test`, `smoke.sh`,
   `acp.sh`, `remote-e2e.sh`). O HEAD de referência é o último commit de `master`, que fica à
   frente de `origin/master` até o dono autorizar o push.
-- Aberto, registrado e não esquecido: stores de settings fazem read-modify-write sem
-  lock por arquivo (lost update sob concorrência — conserto é `mutate` no
-  `settings.rs`); `delete_thread` não limpa tabelas escritas pelo agente (`projection_
-  turns`, `_thread_activities`, `_read_baselines`, `_provider_sessions`) porque o
-  `sqlite3` roda sem `foreign_keys`; a fila é em memória (restart descarta entregas);
-  Mobile Connect (`getMobileConnectHost: () => null`) no fork.
+- Aberto, registrado e não esquecido: a fila é em memória (restart descarta entregas —
+  persistência em curso, `src/queue_store.rs`) e Mobile Connect
+  (`getMobileConnectHost: () => null`) no fork. **Fechados em 2026-12-07**: `settings::mutate`
+  serializa o read-modify-write por seção (fim do lost update) e `delete_thread`/
+  `delete_agent` limpam também `projection_turns`, `_thread_activities`,
+  `projection_thread_read_baselines` (o nome real da tabela) e `_provider_sessions`.
 - Controller: modelo não é mais forçado; status com `stale`/`remote_signal`/`remote_peers`/`loopback`;
   painel não pinta "Desligado" sem prova; `openbotctl` acha o host Rust no fallback.
 - Host padrão é o Rust, agora **de fato**: `bun/install.sh` semeia
