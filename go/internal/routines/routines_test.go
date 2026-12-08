@@ -622,7 +622,7 @@ func TestSchedulerTickRetiresPassedSchedule(t *testing.T) {
 	// Corrupt the timezone to one the scheduler cannot load: the tick
 	// must retire the routine instead of firing it forever.
 	if _, err := s.db.Exec(ctx,
-		"UPDATE projection_routines SET timezone = ? WHERE routine_id = ?",
+		"UPDATE projection_agent_routines SET timezone = ? WHERE routine_id = ?",
 		"Mars/Olympus", created.ID); err != nil {
 		t.Fatalf("corrupt timezone: %v", err)
 	}

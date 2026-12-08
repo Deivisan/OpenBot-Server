@@ -493,7 +493,7 @@ func writeAt(path string, offset uint64, payload []byte) error {
 	if _, err := f.Seek(int64(offset), io.SeekStart); err != nil {
 		return err
 	}
-	_, err := f.Write(payload)
+	_, err = f.Write(payload)
 	return err
 }
 

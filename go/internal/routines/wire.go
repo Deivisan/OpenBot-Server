@@ -196,6 +196,12 @@ func OnceFromRow(row map[string]any) (Routine, bool) {
 	if err != nil {
 		return Routine{}, false
 	}
+	// A once row whose schedule kind is no longer "once" (e.g. updated to
+	// a recurring kind) is not a once routine: hide it from the once
+	// surface, so LoadOnce/UpdateOnce answer not_found.
+	if ScheduleKind(schedule) != "once" {
+		return Routine{}, false
+	}
 	triggerID := rowString(row, "trigger_id")
 	if triggerID == "" {
 		triggerID = id

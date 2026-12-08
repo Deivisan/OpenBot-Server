@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -407,7 +408,7 @@ func TestHoldSetClearProject(t *testing.T) {
 	}
 
 	// Provider id rules: lowercase start, [a-z0-9-], at most 64.
-	for _, id := range []string{"opencode", "a", "x-1-2", "a" + string(make([]byte, 63))} {
+	for _, id := range []string{"opencode", "a", "x-1-2", "a" + strings.Repeat("b", 63)} {
 		if !IsProviderID(id) {
 			t.Fatalf("want provider id %q to be valid", id)
 		}
