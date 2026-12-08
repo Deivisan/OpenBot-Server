@@ -8,8 +8,9 @@
 //! on the dispatcher crate).
 
 use openbot_core::{
-    emit_event, event_frame, invalid_request, is_identifier, new_uuid, now_rfc3339_millis,
-    resolve_thread, send_chat, Ctx, RpcError, DEFAULT_TIMEOUT_S, MAX_TEXT_CHARS, MAX_TIMEOUT_S,
+    emit_event, event_frame, frame_turn_id, invalid_request, is_identifier, new_uuid,
+    now_rfc3339_millis, resolve_thread, send_chat, Ctx, RpcError, SentChat, DEFAULT_TIMEOUT_S,
+    MAX_TEXT_CHARS, MAX_TIMEOUT_S,
 };
 use openbot_signal::signal::Payload;
 use openbot_signal::text_frames::text_frames;
@@ -44,7 +45,7 @@ impl QueueWorkerGuard {
 
 impl Drop for QueueWorkerGuard {
     fn drop(&mut self) {
-        openbot_queue::queue::note_stale_worker(
+        crate::queue::note_stale_worker(
             &self.agent,
             self.epoch,
             self.running_delivery.take().as_deref(),
@@ -158,7 +159,7 @@ pub async fn run_queued_turn(
 pub async fn emit_queued_turn_failure(
     ctx: &Ctx,
     agent: &str,
-    entry: &openbot_queue::queue::QueuedMessage,
+    entry: &crate::queue::QueuedMessage,
     reported_turn_id: Option<&str>,
 ) {
     let Some(events) = ctx.events.as_ref() else {

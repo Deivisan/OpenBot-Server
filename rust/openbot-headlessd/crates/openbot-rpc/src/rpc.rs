@@ -4078,18 +4078,6 @@ fn http_result(status: u64, body: Value) -> Value {
 /// / `turn-completed` payloads (and the failure frame carries it under
 /// `retry.turnId`); the worker harvests it so the `error` frame's retry
 /// target is the turn the app actually saw, not an invented id.
-fn frame_turn_id(frame: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(frame).ok()?;
-    let candidate = value
-        .pointer("/payload/turnId")
-        .or_else(|| value.pointer("/payload/retry/turnId"))
-        .or_else(|| value.get("turnId"))?;
-    candidate
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-}
-
 /// Guard held for the whole drain loop: on ANY exit path (normal break,
 /// early return, panic unwinding through the task) it releases the worker
 /// slot and puts a `running` entry back to `queued`, so a dead worker can

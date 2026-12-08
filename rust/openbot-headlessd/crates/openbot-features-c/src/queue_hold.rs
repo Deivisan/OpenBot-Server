@@ -41,19 +41,10 @@ use serde_json::{json, Value};
 
 /// `AgentProviderRef` (`agent-providers.ts`) is a known id or a foreign id.
 /// Every known id matches `PROVIDER_ID_PATTERN` (`^[a-z][a-z0-9-]{0,63}$`),
-/// so the union is exactly that pattern.
-pub fn is_provider_id(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    matches!(bytes.first(), Some(b) if b.is_ascii_lowercase())
-        && bytes.len() <= 64
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
-
-fn is_provider_ref(value: &Value) -> bool {
-    value.as_str().is_some_and(is_provider_id)
-}
+/// so the union is exactly that pattern. Lives in `openbot_queue::hold`
+/// (the queue snapshot uses it); re-exported here so the dispatcher keeps
+/// using `queue_hold::*`.
+pub use openbot_queue::hold::{is_provider_id, is_provider_ref};
 
 // Provider-restart holds, one per agent, set by the `restart-provider`
 // route and cleared by `cancel-provider-restart` (or a host restart).
