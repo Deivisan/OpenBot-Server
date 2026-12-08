@@ -114,6 +114,8 @@ mod routine_actions;
 mod queue_hold;
 #[path = "routines_once.rs"]
 mod routines_once;
+#[path = "routine_flows.rs"]
+mod routine_flows;
 
 #[path = "instructions.rs"]
 mod instructions;
@@ -809,6 +811,7 @@ async fn dispatch_http(
                         "routine-pause-reasons-v1",
                         "routine-run-place-v1",
                         "routines-once-v1",
+                        "routine-flows-v1",
                     ],
                     "absent": [],
                 }),
@@ -1745,6 +1748,34 @@ async fn dispatch_http(
         ("POST", ["v1", "routines-once", "update"]) => {
             Ok((http_result(200, routines_once::update(ctx, &body).await?), Vec::new()))
         }
+        // Routine flows (routine-flows-v1): the canvas snapshot, its node
+        // positions and the handoff links between agents. Positions and
+        // links persist in the lazily created `projection_routine_flow_*`
+        // tables; the canvas also projects the routine runners.
+        ("POST", ["v1", "routine-flows", "canvas"]) => Ok((
+            http_result(200, routine_flows::canvas(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "routine-flows", "positions", "save"]) => Ok((
+            http_result(200, routine_flows::save_position(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "routine-flows", "positions", "remove"]) => Ok((
+            http_result(200, routine_flows::remove_position(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "routine-flows", "links", "connect"]) => Ok((
+            http_result(200, routine_flows::connect(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "routine-flows", "links", "disconnect"]) => Ok((
+            http_result(200, routine_flows::disconnect(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "routine-flows", "links", "update"]) => Ok((
+            http_result(200, routine_flows::update_link(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
         // prompt-cache-ttl-pi-v1 alias, context-compaction-sizes-v1,
         // claude-compact-window-v1, cache-expiry-compaction-v1): shared file
