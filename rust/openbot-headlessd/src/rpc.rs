@@ -980,6 +980,7 @@ async fn dispatch_http(
                         "host-agent-limit-v1",
                         "host-signal-home-v1",
                         "host-update-early-access-v1",
+                        "host-release-v1",
                     ],
                     "absent": [],
                 }),
@@ -1801,12 +1802,50 @@ async fn dispatch_http(
         ("GET", ["v1", "remote-screen", "capabilities"]) => {
             Ok((http_result(200, remote_capabilities()), Vec::new()))
         }
-        ("GET" | "POST", ["v1", "admin", "host", "update", "status"]) => {
-            Ok((http_result(200, host_update::status_snapshot()), Vec::new()))
+        ("GET" | "POST", ["v1", "admin", "host", "update", "status"]) => Ok((
+            http_result(200, host_update::status_snapshot(ctx)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "update", "check"]) => Ok((
+            http_result(200, host_update::check_now(ctx).await),
+            Vec::new(),
+        )),
+        // `host-update-v1` start/cancel: this host never downloads or
+        // installs a release (remote updates are disabled), so there is
+        // never anything to start or cancel. See src/host_update.rs.
+        ("POST", ["v1", "admin", "host", "update", "start"]) => {
+            Err(host_update::remote_updates_disabled())
         }
-        ("POST", ["v1", "admin", "host", "update", "check"]) => {
-            Ok((http_result(200, host_update::check_now().await), Vec::new()))
+        ("POST", ["v1", "admin", "host", "update", "cancel"]) => {
+            Err(host_update::remote_updates_disabled())
         }
+        ("POST", ["v1", "admin", "host", "update", "settings"]) => Ok((
+            http_result(200, host_update::update_settings(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // `host-member-update-v1`: the same poller and snapshot as the
+        // admin routes, without the `/admin/` prefix (member start takes
+        // an empty request per the codec, and is disabled like admin
+        // start). See src/host_update.rs.
+        ("GET" | "POST", ["v1", "host", "update", "status"]) => Ok((
+            http_result(200, host_update::status_snapshot(ctx)),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "host", "update", "check"]) => Ok((
+            http_result(200, host_update::check_now(ctx).await),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "host", "update", "start"]) => Err(host_update::remote_updates_disabled()),
+        // `host-release-v1`: the same poller as the update snapshot, with
+        // `method: "host-manager"`. See src/host_update.rs.
+        ("GET" | "POST", ["v1", "host", "release", "status"]) => Ok((
+            http_result(200, host_update::release_snapshot()),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "host", "release", "check"]) => Ok((
+            http_result(200, host_update::release_check_now().await),
+            Vec::new(),
+        )),
         ("GET", ["v1", "agents", "models"]) => {
             Ok((http_result(200, agent_models(ctx).await), Vec::new()))
         }
@@ -11624,6 +11663,152 @@ mod tests {
             .contains(&body["phase"].as_str().unwrap_or("")),
             "{frame}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_update_settings_start_cancel_member_and_release() {
+        let dir = scratch("rpc-host-update-ha3");
+        let ctx = ctx_for(&dir);
+
+        // Settings: an empty body reads the snapshot with the defaults.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("hu-2", "POST", "/v1/admin/host/update/settings", json!({})),
+            )
+            .await,
+        );
+        let body = &frame["result"]["body"];
+        assert_eq!(body["autoDownload"], false, "{frame}");
+        assert_eq!(body["autoInstall"], false, "{frame}");
+        assert_eq!(body["remoteUpdates"], "disabled", "{frame}");
+
+        // Settings: storing one preference keeps the other at its
+        // default, and the stored value is what status reports after.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "hu-3",
+                    "POST",
+                    "/v1/admin/host/update/settings",
+                    json!({"autoDownload": true}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["body"]["autoDownload"], true, "{frame}");
+        assert_eq!(frame["result"]["body"]["autoInstall"], false, "{frame}");
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "hu-4",
+                    "POST",
+                    "/v1/admin/host/update/settings",
+                    json!({"autoInstall": true, "autoDownload": false}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["body"]["autoDownload"], false, "{frame}");
+        assert_eq!(frame["result"]["body"]["autoInstall"], true, "{frame}");
+
+        // Settings: a non-boolean preference and a non-object body are 400s.
+        for (request_id, body) in [
+            ("hu-5", json!({"autoDownload": "yes"})),
+            ("hu-6", json!("x")),
+        ] {
+            let frame = only_rpc_frame(
+                &handle_text(
+                    &ctx,
+                    "rpc",
+                    &http_request(request_id, "POST", "/v1/admin/host/update/settings", body),
+                )
+                .await,
+            );
+            assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+            assert_eq!(frame["error"]["status"], 400, "{frame}");
+        }
+
+        // Start/cancel (admin and member) are honest 400s: remote
+        // updates are disabled, so there is never anything to start or
+        // cancel. The service check comes before body parsing, so even
+        // a malformed start body gets the disabled error.
+        for (request_id, path, body) in [
+            (
+                "hu-7",
+                "/v1/admin/host/update/start",
+                json!({"restart": "when-idle"}),
+            ),
+            ("hu-8", "/v1/admin/host/update/start", json!({})),
+            ("hu-9", "/v1/admin/host/update/cancel", json!({})),
+            ("hu-10", "/v1/host/update/start", json!({})),
+        ] {
+            let frame = only_rpc_frame(
+                &handle_text(&ctx, "rpc", &http_request(request_id, "POST", path, body)).await,
+            );
+            assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+            assert_eq!(frame["error"]["status"], 400, "{frame}");
+            assert!(
+                frame["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("disabled"),
+                "{frame}"
+            );
+        }
+
+        // Member status mirrors the admin snapshot (same nine keys, same
+        // stored preferences).
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("hu-11", "POST", "/v1/host/update/status", json!({})),
+            )
+            .await,
+        );
+        let body = &frame["result"]["body"];
+        assert_eq!(body["remoteUpdates"], "disabled", "{frame}");
+        assert_eq!(body["autoDownload"], false, "{frame}");
+        assert_eq!(body["autoInstall"], true, "{frame}");
+        assert!(body["restart"].is_null(), "{frame}");
+
+        // Release status: the release snapshot — current + latest known,
+        // the phase in the release set, and the host-manager method.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("hu-12", "POST", "/v1/host/release/status", json!({})),
+            )
+            .await,
+        );
+        let body = &frame["result"]["body"];
+        assert_eq!(body["currentVersion"], env!("CARGO_PKG_VERSION"), "{frame}");
+        assert!(
+            body["latestVersion"].is_null() || body["latestVersion"].is_string(),
+            "{frame}"
+        );
+        assert!(
+            [
+                "idle",
+                "checking",
+                "available",
+                "up-to-date",
+                "error",
+                "unavailable"
+            ]
+            .contains(&body["phase"].as_str().unwrap_or("")),
+            "{frame}"
+        );
+        assert_eq!(body["method"], "host-manager", "{frame}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
