@@ -35,6 +35,7 @@ use openbot_core::threads::{body_id, require_agent};
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `ROUTINE_FLOW_STEP_TEXT_LIMIT` in the codec.
 const STEP_TEXT_LIMIT: usize = 4_000;

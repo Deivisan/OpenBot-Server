@@ -55,7 +55,9 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 /// Skill folders the opencode provider reads, in the fork's order
 /// (`agent-providers.ts`).

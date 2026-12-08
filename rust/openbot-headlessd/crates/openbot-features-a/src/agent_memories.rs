@@ -63,6 +63,7 @@ use openbot_core::threads::body_id;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 /// `AGENT_MEMORIES_PAGE_SIZE`.
 const PAGE_SIZE: usize = 256;

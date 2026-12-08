@@ -37,6 +37,7 @@ use openbot_core::settings;
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+use serde_json::{json, Value};
 
 const SECTION: &str = "agent-access";
 /// Codec bounds: `list(role, 100)`, `levels` / `list(identifier, 1000)`.
