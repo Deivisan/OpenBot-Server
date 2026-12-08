@@ -37,12 +37,8 @@ jobs:
             || { echo "o painel não deve carregar CSS/JS externos"; exit 1; }
           echo "panel ok"
 
-      - name: docs assets exist
-        run: |
-          for f in $(grep -oE 'src="[a-zA-Z0-9_./-]+\.(png|svg|html)"' docs/index.html docs/pt-br.html | cut -d'"' -f2 | sort -u); do
-            [ -e "docs/$f" ] || { echo "faltando docs/$f"; exit 1; }
-          done
-          echo "assets ok"
+      - name: docs links and assets exist
+        run: python3 scripts/check-docs-links.py
 
       - name: container files present
         run: |
