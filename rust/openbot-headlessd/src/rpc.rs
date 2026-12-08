@@ -169,10 +169,15 @@ mod custom_providers;
 // See src/provider_admin.rs.
 #[path = "provider_admin.rs"]
 mod provider_admin;
-// Host surface (`GET /v1/analytics`,
-// `POST /v1/host/personality`, `POST /v1/client/focus`): honest empty
-// shapes, deliberately not announced — this host collects or configures
-// none of it. See src/host_surface.rs.
+// Host analytics (`GET /v1/analytics`): real activity aggregation over
+// the turn/session/message projections; token fields stay null — this host
+// records no token usage. Not announced (`host-analytics`); see
+// src/host_analytics.rs.
+#[path = "host_analytics.rs"]
+mod host_analytics;
+// Host surface (`POST /v1/host/personality`, `POST /v1/client/focus`):
+// honest empty shapes, deliberately not announced — this host collects or
+// configures none of it. See src/host_surface.rs.
 #[path = "host_surface.rs"]
 mod host_surface;
 // Host admin settings (`POST /v1/admin/host/appearance`,
@@ -3175,18 +3180,18 @@ async fn dispatch_http(
             http_result(200, admin_lists::password_managers(ctx, &body).await?),
             Vec::new(),
         )),
-        // Host surface: analytics (63 probes) is a GET that answers the
-        // empty shape because this host collects no analytics;
-        // host/personality (5) answers the stored response style (default
-        // natural) and client/focus (2-3) is a POST answered with the empty
-        // object because focus takes no action. Analytics and client/focus
-        // are not announced capabilities; host/personality is
+        // Host surface: host/personality (5) answers the stored response
+        // style (default natural) and client/focus (2-3) is a POST answered
+        // with the empty object because focus takes no action. Client/focus
+        // is not an announced capability; host/personality is
         // (`host-personality-v1`, whose update lives in src/host_admin.rs).
+        // Analytics moved to src/host_analytics.rs (real activity
+        // aggregation, `host-analytics` not announced).
         // MCP servers moved to src/mcp_servers.rs (the real list,
         // `mcp-servers-v1` + `mcp-many-servers-v1` announced).
         // See src/host_surface.rs.
         ("GET", ["v1", "analytics"]) => Ok((
-            http_result(200, host_surface::analytics(ctx, &body).await?),
+            http_result(200, host_analytics::analytics(ctx, &body, &query).await?),
             Vec::new(),
         )),
         // MCP servers (`mcp-v1.ts`): the list is the bare array of stored
