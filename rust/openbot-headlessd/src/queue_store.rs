@@ -63,23 +63,15 @@ fn db_file() -> PathBuf {
     crate::rpc::db_path(&crate::remote::user_data_dir())
 }
 
-/// The write path shares the crate's `sqlite3` runner; the `.timeout` dot
-/// command keeps a concurrent host write from failing on the spot.
+/// The write path shares the crate's `sqlite3` runner; the persistent
+/// connection carries a 5 s busy timeout, so a concurrent host write
+/// waits the lock out instead of failing on the spot.
 fn read_args() -> Vec<String> {
-    vec![
-        "-readonly".to_string(),
-        "-json".to_string(),
-        "-cmd".to_string(),
-        ".timeout 5000".to_string(),
-    ]
+    vec!["-readonly".to_string(), "-json".to_string()]
 }
 
 fn write_args() -> Vec<String> {
-    vec![
-        "-bail".to_string(),
-        "-cmd".to_string(),
-        ".timeout 5000".to_string(),
-    ]
+    vec!["-bail".to_string()]
 }
 
 async fn run_read(query: String) -> Result<Vec<Value>, ()> {
