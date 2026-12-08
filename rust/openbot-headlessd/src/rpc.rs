@@ -166,6 +166,11 @@ mod host_surface;
 // is served. See src/host_admin.rs.
 #[path = "host_admin.rs"]
 mod host_admin;
+// Host voice model (`host-voice-model-v1`): settings snapshot (every local
+// model `missing`) + honest 400 on `change`; not announced — this host has
+// no voice engine and no model store. See src/host_voice_model.rs.
+#[path = "host_voice_model.rs"]
+mod host_voice_model;
 // Connector status (`POST /v1/admin/connectors/<name>/status`, WhatsApp
 // `link/state` instead of `status`): each connector's honest
 // disconnected shape, deliberately not announced — no connector is
@@ -2909,6 +2914,17 @@ async fn dispatch_http(
             http_result(200, host_admin::identity(ctx, &body).await?),
             Vec::new(),
         )),
+        // Host voice model (`host-voice-model-v1`): the settings snapshot
+        // is real (every local model is `missing` — this host has no voice
+        // engine and no model files); `change` is an honest 400 because no
+        // action can take effect. Deliberately not announced.
+        // See src/host_voice_model.rs.
+        ("POST", ["v1", "admin", "host", "voice-model"]) => {
+            Ok((http_result(200, host_voice_model::snapshot()), Vec::new()))
+        }
+        ("POST", ["v1", "admin", "host", "voice-model", "change"]) => {
+            Err(host_voice_model::change_unavailable())
+        }
         // Connector status (`POST /v1/admin/connectors/<name>/status`, 1
         // probe each): answers each connector's honest disconnected shape
         // because no connector is configured on this host; not an
