@@ -37,14 +37,15 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.release]
 # Kept lean on purpose: the release build OOM-killed GitHub's 7 GB runners
-# (exit 143) three times — fat LTO + 8 units (run 48022721665, died ~14 min),
-# thin LTO + 2 units at opt-level 3 (run 48027749992, ~30 min), and no LTO +
-# 2 units at opt-level 2 (run 48033745731, ~31 min), all while compiling the
-# main crate. Fewer codegen units was the only change that bought time
-# (8 -> 2 gave +16 min); opt-level and LTO barely moved it. So: 1 unit and
-# opt-level 1. Revisit once the binary ships and the crate is split.
+# (exit 143) four times while compiling the main crate — fat LTO + 8 units
+# (run 48022721665, ~14 min), thin LTO + 2 units opt3 (run 48027749992,
+# ~30 min), no LTO + 2 units opt2 (run 48033745731, ~31 min), and no LTO +
+# 1 unit opt1 (run 48039895969, aarch64 died ~18 min — 1 unit was WORSE, the
+# single whole-crate module uses more memory than 2 halves). 2 units is the
+# sweet spot so far. The link step is the remaining suspect, so CI now uses
+# lld (see .github/workflows/ci.yml) instead of GNU ld.
 opt-level = 1
 lto = false
-codegen-units = 1
+codegen-units = 2
 panic = "abort"
 strip = true
