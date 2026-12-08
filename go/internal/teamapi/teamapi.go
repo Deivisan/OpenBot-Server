@@ -1,0 +1,407 @@
+// Package teamapi is the Go Team API dispatcher: the HTTP route table the
+// app speaks, the capability manifest generated from that table, and the
+// guard that ties the two together.
+//
+// The wire model mirrors the Rust host (branch `rust`,
+// `crates/openbot-rpc/src/rpc.rs`): the app issues an HTTP-style request
+// `{method, path, body}` and the host answers `{status, body}`. Paths are
+// matched by method and by segments; a `{name}` segment captures one path
+// segment. A route whose capability is announced must have a handler —
+// announcing a route the host cannot serve shows the app a button that
+// always fails, so the guard ([Router.Validate]) is a startup/test gate,
+// not a suggestion.
+//
+// Route states:
+//   - served: a handler exists; the route answers with real data.
+//   - known but unserved: the route is declared in the capability manifest
+//     but has no producer yet; it answers an honest 400 `unsupported` and
+//     its capability is NOT announced.
+//   - unknown: no route matches; 404 `not_found`.
+//
+// The first batch serves the read routes agents list/read and the tasks
+// list (threads are tasks: `projection_agent_threads` is the task
+// registry). Everything else in the manifest is declared but unserved.
+package teamapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+// Error is an RPC error: code + message + HTTP status. It renders as the
+// `error` object of the Rust error frame
+// (`{code, message, retryable, status}`, `retryable` when status >= 500).
+type Error struct {
+	Code    string
+	Message string
+	Status  int
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+func errNotFound(message string) *Error {
+	return &Error{Code: "not_found", Message: message, Status: 404}
+}
+
+func errAgentNotFound() *Error {
+	return &Error{Code: "agent_not_found", Message: "agent not found", Status: 404}
+}
+
+func errUnsupported(message string) *Error {
+	return &Error{Code: "unsupported", Message: message, Status: 400}
+}
+
+func errInvalid(message string) *Error {
+	return &Error{Code: "invalid_request", Message: message, Status: 400}
+}
+
+// Result is one dispatched answer: an HTTP status and a JSON body.
+type Result struct {
+	Status int
+	Body   any
+}
+
+// errorResult renders an Error as a Result, mirroring the Rust error
+// frame's `error` object.
+func errorResult(err *Error) Result {
+	return Result{
+		Status: err.Status,
+		Body: map[string]any{
+			"error": map[string]any{
+				"code":      err.Code,
+				"message":   err.Message,
+				"retryable": err.Status >= 500,
+				"status":    err.Status,
+			},
+		},
+	}
+}
+
+// Request is one dispatched request.
+type Request struct {
+	Method string
+	Path   string
+	Params map[string]string
+	Body   json.RawMessage
+	Query  url.Values
+}
+
+// Handler serves one route. It returns a Result, or an *Error which the
+// dispatcher renders.
+type Handler func(ctx context.Context, req Request) (Result, error)
+
+// Route is one entry of the route table. Capability is the owning
+// capability name ("" for baseline routes owned by no single capability,
+// e.g. GET /v1/agents, which the base protocol decoders speak). Handler
+// nil means the route is known but has no producer yet: it answers an
+// honest 400 and its capability is not announced.
+type Route struct {
+	Method     string
+	Pattern    string
+	Capability string
+	Handler    Handler
+}
+
+// RouteRef identifies one route of a capability manifest entry.
+type RouteRef struct {
+	Method string
+	Path   string
+}
+
+// CapabilityDef is one manifest entry: the full route set a capability
+// owns (from the pinned contracts) and whether this host announces it.
+// Announced is an explicit claim; Validate fails the build when an
+// announced capability is missing a handler for any of its routes.
+type CapabilityDef struct {
+	Name      string
+	Routes    []RouteRef
+	Announced bool
+}
+
+// Router dispatches Team API requests against the route table.
+type Router struct {
+	version string
+	routes  []Route
+	defs    []CapabilityDef
+}
+
+// NewRouter builds the dispatcher for a store. Version is the
+// `appVersion` reported by /v1/compatibility (the host version).
+func NewRouter(store Store, version string) *Router {
+	return &Router{
+		version: version,
+		routes:  routes(store),
+		defs:    capabilityDefs(),
+	}
+}
+
+// matchSegments reports whether pattern segments match path segments,
+// capturing `{name}` segments into params. Pattern and path must have the
+// same segment count.
+func matchSegments(pattern, path string) (map[string]string, bool) {
+	patternSegments := splitPath(pattern)
+	pathSegments := splitPath(path)
+	if len(patternSegments) != len(pathSegments) {
+		return nil, false
+	}
+	params := make(map[string]string, len(patternSegments))
+	for i, segment := range patternSegments {
+		if strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}") {
+			params[segment[1:len(segment)-1]] = pathSegments[i]
+			continue
+		}
+		if segment != pathSegments[i] {
+			return nil, false
+		}
+	}
+	return params, true
+}
+
+func splitPath(path string) []string {
+	trimmed := strings.Trim(path, "/")
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "/")
+}
+
+// lookup finds the route for method+path. It returns the route, the path
+// params, and whether any route matches the path under another method
+// (for the 405 answer).
+func (r *Router) lookup(method, path string) (*Route, map[string]string, bool) {
+	pathKnown := false
+	for i := range r.routes {
+		params, ok := matchSegments(r.routes[i].Pattern, path)
+		if !ok {
+			continue
+		}
+		pathKnown = true
+		if r.routes[i].Method == method {
+			return &r.routes[i], params, true
+		}
+	}
+	return nil, nil, pathKnown
+}
+
+// Dispatch routes one request. Unknown path answers 404, a known path
+// under a wrong method answers 405, and a known route with no producer
+// answers an honest 400.
+func (r *Router) Dispatch(ctx context.Context, method, path string, body json.RawMessage) Result {
+	route, params, pathKnown := r.lookup(method, path)
+	if route == nil {
+		if pathKnown {
+			return errorResult(&Error{Code: "method_not_allowed", Message: "method not allowed", Status: 405})
+		}
+		return errorResult(errNotFound("route not found"))
+	}
+	if route.Handler == nil {
+		return errorResult(errUnsupported("route not served by this host"))
+	}
+	result, err := route.Handler(ctx, Request{
+		Method: method,
+		Path:   path,
+		Params: params,
+		Body:   body,
+	})
+	if err != nil {
+		if rpcErr, ok := err.(*Error); ok {
+			return errorResult(rpcErr)
+		}
+		return errorResult(&Error{Code: "host_error", Message: "internal error", Status: 500})
+	}
+	return result
+}
+
+// Validate is the capability guard: every capability the manifest claims
+// as announced must have a handler for each of its routes. It returns an
+// error naming the first offending capability and route. Run it at startup
+// and in tests; a failing Validate means the compatibility answer would
+// advertise a button that fails.
+func (r *Router) Validate() error {
+	for _, def := range r.defs {
+		if !def.Announced {
+			continue
+		}
+		for _, ref := range def.Routes {
+			route, _, _ := r.lookup(ref.Method, ref.Path)
+			if route == nil || route.Handler == nil {
+				return fmt.Errorf("capability %q announced but route %s %s has no handler", def.Name, ref.Method, ref.Path)
+			}
+		}
+	}
+	return nil
+}
+
+// Capabilities returns the announced capabilities: manifest entries
+// claimed as announced whose routes are all served. A claimed capability
+// that fails validation is never listed here; Validate is the gate that
+// reports it.
+func (r *Router) Capabilities() []string {
+	announced := make([]string, 0, len(r.defs))
+	for _, def := range r.defs {
+		if !def.Announced {
+			continue
+		}
+		served := true
+		for _, ref := range def.Routes {
+			route, _, _ := r.lookup(ref.Method, ref.Path)
+			if route == nil || route.Handler == nil {
+				served = false
+				break
+			}
+		}
+		if served {
+			announced = append(announced, def.Name)
+		}
+	}
+	return announced
+}
+
+// Absent lists baseline capabilities this host never serves (V10
+// `absent`, mirroring the Rust host and the Bun
+// `team-api-server.ts:3669-3670`): macOS-only and process-confinement
+// limits, both permanently true on a Linux chroot on Android. Deferred
+// or blocked capabilities are NOT absent: they are pending decisions,
+// not confirmed never-servable.
+func (r *Router) Absent() []string {
+	return []string{"mac-apps-limit-v1", "workspace-only-process-limit-v1"}
+}
+
+// Compatibility builds the GET /v1/compatibility answer: the protocol
+// floor (minimum 9, maximum 10, same as the Rust host), the announced
+// capabilities generated from the route table, and the absent list.
+func (r *Router) Compatibility() map[string]any {
+	return map[string]any{
+		"appVersion": r.version,
+		"protocol": map[string]any{
+			"minimum": 9,
+			"maximum": 10,
+		},
+		"capabilities": r.Capabilities(),
+		"absent":       r.Absent(),
+	}
+}
+
+// capabilityDefs is the manifest: every capability this package knows,
+// its full route set from the pinned contracts, and whether it is
+// announced. Only capabilities whose routes all have a real producer are
+// announced; `agent-tasks-v1` owns seven routes and start/send/stop still
+// need the ACP client (P1), so it stays unannounced even though list,
+// read, close and reopen are served.
+func capabilityDefs() []CapabilityDef {
+	return []CapabilityDef{
+		{
+			Name:      "capability-baseline-v1",
+			Announced: true,
+		},
+		{
+			Name:      "long-capability-lists-v1",
+			Announced: true,
+		},
+		{
+			Name: "agent-tasks-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-tasks/list"},
+				{Method: "POST", Path: "/v1/agent-tasks/read"},
+				{Method: "POST", Path: "/v1/agent-tasks/start"},
+				{Method: "POST", Path: "/v1/agent-tasks/send"},
+				{Method: "POST", Path: "/v1/agent-tasks/stop"},
+				{Method: "POST", Path: "/v1/agent-tasks/close"},
+				{Method: "POST", Path: "/v1/agent-tasks/reopen"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-threads-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-threads/rename"},
+				{Method: "POST", Path: "/v1/agent-threads/delete"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "agent-thread-reads-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-threads/reads"},
+				{Method: "POST", Path: "/v1/agent-threads/read"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "agent-thread-pages-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-threads/read-older"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "thread-message-search-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/messages/search-threads"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "message-pins-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/message-pins/list"},
+				{Method: "POST", Path: "/v1/message-pins/set"},
+				{Method: "POST", Path: "/v1/message-pins/read-thread"},
+			},
+			Announced: true,
+		},
+		{
+			Name: "agent-thread-queue-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-thread-queue/list"},
+				{Method: "POST", Path: "/v1/agent-thread-queue/reorder"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-active-queues-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-active-queues/list"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-queue-task-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-tasks/from-queued-message"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-thread-files-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-threads/start-with-files"},
+				{Method: "POST", Path: "/v1/agent-threads/send-with-files"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-session-settings-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/agents/session-settings"},
+				{Method: "POST", Path: "/v1/admin/agents/session-settings/set"},
+				{Method: "POST", Path: "/v1/admin/agents/session-settings/reset"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "routines-once-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/routines-once/list"},
+				{Method: "POST", Path: "/v1/routines-once/create"},
+				{Method: "POST", Path: "/v1/routines-once/update"},
+			},
+			Announced: false,
+		},
+	}
+}

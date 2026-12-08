@@ -1,8 +1,10 @@
 #!/system/bin/sh
-# openbot-host-mode {rust|bun|status} — escolhe qual host serve o OpenBot.
+# openbot-host-mode {rust|bun|go|status} — escolhe qual host serve o OpenBot.
 #   rust: openbot-headlessd — host padrao entregue por este repo; serve o caminho
 #         remoto completo do app (Signal/WebRTC/auth/RPC/files) e o control socket
 #   bun : packages/server-headless da branch 0850 — referencia de protocolo e rollback
+#   go  : openbot-go-hostd — candidato a host completo (migracao Go, P0: control
+#         socket); HOST_MATCH fixa o padrao do controller para o binario Go
 #
 # Funciona dentro do chroot Arch e tambem do lado Android (detecta /data/arch).
 # OPENBOT_ROOT=<dir> troca a raiz (usado pelo gate no PC); OPENBOT_HOST_MODE_NO_RESTART=1
@@ -22,30 +24,37 @@ fi
 CONF="$R/etc/openbot-headless.conf"
 
 RUST_LINE='OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd'
+GO_BIN_LINE='OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-go-hostd'
+GO_MATCH_LINE='OPENBOT_HEADLESS_HOST_MATCH=openbot-go-hostd'
 
 # A mode conf is derived from the live one (or the shipped example) so the user's
-# settings survive: rust adds the host line, bun removes it. Both are created on
-# demand — before this, `openbot-host-mode rust` failed with "sem rust.conf" on a
-# fresh install because the repo shipped neither file.
+# settings survive: rust adds the host line, bun removes it, go adds the host
+# line plus the match pattern. All three are created on demand — before this,
+# `openbot-host-mode rust` failed with "sem rust.conf" on a fresh install
+# because the repo shipped neither file.
 ensure_confs() {
   live="$R/etc/openbot-headless.conf"
   seed="$live"
   [ -f "$seed" ] || seed="$R/etc/openbot-headless.conf.example"
-  # Both files are seeded on either call: switching modes must leave the other
-  # one ready, and filtering the host line first keeps a rust->rust derivation
-  # from duplicating it (the live conf is a symlink to one of them).
-  for m in rust bun; do
+  # All files are seeded on either call: switching modes must leave the other
+  # ones ready, and filtering the host lines first keeps a mode->mode
+  # derivation from duplicating them (the live conf is a symlink to one of them).
+  for m in rust bun go; do
     target="$R/etc/openbot-headless-$m.conf"
     [ -f "$target" ] && continue
-    { [ -f "$seed" ] && grep -v '^OPENBOT_HEADLESS_HOST_BIN=' "$seed"; } >"$target" 2>/dev/null || : >"$target"
+    { [ -f "$seed" ] && grep -v -e '^OPENBOT_HEADLESS_HOST_BIN=' -e '^OPENBOT_HEADLESS_HOST_MATCH=' "$seed"; } >"$target" 2>/dev/null || : >"$target"
     [ "$m" = rust ] && printf '%s\n' "$RUST_LINE" >>"$target"
+    if [ "$m" = go ]; then
+      printf '%s\n' "$GO_BIN_LINE" >>"$target"
+      printf '%s\n' "$GO_MATCH_LINE" >>"$target"
+    fi
   done
   return 0
 }
 
 MODE="$1"
 case "$MODE" in
-  rust|bun)
+  rust|bun|go)
     mkdir -p "$R/etc" 2>/dev/null || true
     ensure_confs || { echo "nao consegui criar /etc/openbot-headless-$MODE.conf"; exit 1; }
     # Absolute target under the same root: with /data/arch (Android side) a
@@ -58,8 +67,8 @@ case "$MODE" in
     ;;
   status)
     echo "conf -> $(readlink "$CONF" 2>/dev/null || echo 'arquivo regular')"
-    echo "padrao: rust (host entregue); bun = referencia de protocolo + rollback"
-    for mode in rust bun; do
+    echo "padrao: rust (host entregue); bun = referencia de protocolo + rollback; go = candidato Go"
+    for mode in rust bun go; do
       [ -f "$R/etc/openbot-headless-$mode.conf" ] || echo "aviso: falta /etc/openbot-headless-$mode.conf (crie com: openbot-host-mode $mode)"
     done
     if command -v openbot-headless >/dev/null 2>&1; then
@@ -69,5 +78,5 @@ case "$MODE" in
     fi
     ;;
   *)
-    echo "uso: openbot-host-mode {rust|bun|status}"; exit 2 ;;
+    echo "uso: openbot-host-mode {rust|bun|go|status}"; exit 2 ;;
 esac

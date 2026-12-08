@@ -77,7 +77,8 @@ bun_pid() {
       local c ok=0
       c=""
       read -r c <"/proc/$pid/comm" 2>/dev/null || true
-      case "$c" in bun|openbot-headles|openbot-headless) ok=1 ;; esac
+      # "openbot-go-host" is the 15-char truncation of openbot-go-hostd in /proc.
+      case "$c" in bun|openbot-headles|openbot-headless|openbot-go-host) ok=1 ;; esac
       if [ "$ok" = 1 ] || tr '\0' ' ' <"/proc/$pid/cmdline" | grep -Eq "$HOST_MATCH"; then
         printf '%s\n' "$pid"; return 0
       fi
@@ -93,7 +94,7 @@ bun_pid() {
     read -r comm <"/proc/$pid/comm" 2>/dev/null || true
     # "openbot-headles" is the 15-char truncation of openbot-headlessd in /proc
     case "$comm" in
-      bun|openbot-headles|openbot-headless) ;;
+      bun|openbot-headles|openbot-headless|openbot-go-host) ;;
       *) continue ;;
     esac
     line=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
@@ -451,9 +452,16 @@ print(owner.get("email",""))
   fi
   if [ -z "$host_impl" ] && [ -n "${pid:-}" ] && [ -r "/proc/$pid/cmdline" ]; then
     if tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'openbot-headlessd'; then host_impl=rust;
+    elif tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'openbot-go-hostd'; then host_impl=go;
     elif tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'server-headless'; then host_impl=bun; fi
   fi
-  [ -n "$host_impl" ] || host_impl=$([ -n "${HOST_BIN:-}" ] && echo rust || echo bun)
+  if [ -z "$host_impl" ]; then
+    case "${HOST_BIN:-}" in
+      *openbot-go-hostd*) host_impl=go ;;
+      ?*) host_impl=rust ;;
+      *) host_impl=bun ;;
+    esac
+  fi
   printf 'running=%s\n' "$([ -n "${pid:-}" ] && echo 1 || echo 0)"
   printf 'pid=%s\n' "${pid:-}"
   printf 'phase=%s\n' "$phase"

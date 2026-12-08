@@ -1,0 +1,152 @@
+package teamapi
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+)
+
+// Conversation projection helpers, mirroring the Rust host
+// (`crates/openbot-core/src/rpc_shared.rs`: `project_message_row`,
+// `load_conversation_for_thread`, `PAGE_COLUMNS`, `PAGE_VISIBLE_FILTER`,
+// `PAGE_ORDER_KEY`).
+
+// pageColumns is the message row projection of the Rust host.
+const pageColumns = "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json"
+
+// pageVisibleFilter is the visibility filter of the chat pages: only
+// user/assistant/agent authors, no thought rows, no empty text.
+const pageVisibleFilter = "author IN ('user', 'assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> ''"
+
+// readVisibleFilter is the unread filter: like the page filter but only
+// assistant/agent authors and no commentary rows.
+const readVisibleFilter = "author IN ('assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> '' AND COALESCE(item_type, '') != 'commentary'"
+
+// pageOrderKey is the 7-component order key, ascending.
+const pageOrderKey = "COALESCE(group_start, created_at), COALESCE(group_first, ordinal), COALESCE(group_id, ''), COALESCE(turn_rank, 0), created_at, ordinal, message_id"
+
+// pageOrderKeyDesc is the order key, descending.
+const pageOrderKeyDesc = "COALESCE(group_start, created_at) DESC, COALESCE(group_first, ordinal) DESC, COALESCE(group_id, '') DESC, COALESCE(turn_rank, 0) DESC, created_at DESC, ordinal DESC, message_id DESC"
+
+// truncateChars cuts s to at most max runes. The Rust host truncates
+// message text and wire strings by char count (not bytes, not UTF-16
+// units) in the chat projections.
+func truncateChars(s string, max int) string {
+	if max < 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
+}
+
+// projectMessageRow projects one raw message row to the wire
+// `ConversationMessage`, or nil when the row is not a visible message
+// (empty id, thought row, unknown author, empty text). Text is truncated
+// at 50_000 chars; status defaults to completed.
+func projectMessageRow(row MessageRow) *ConversationMessage {
+	if row.MessageID == "" || strings.Contains(row.MessageID, ":thought") {
+		return nil
+	}
+	author := row.Author
+	switch author {
+	case "user", "assistant", "agent":
+	default:
+		return nil
+	}
+	var parsed struct {
+		Text string `json:"text"`
+	}
+	if row.MessageJSON != "" {
+		_ = json.Unmarshal([]byte(row.MessageJSON), &parsed)
+	}
+	text := truncateChars(parsed.Text, 50000)
+	if text == "" {
+		return nil
+	}
+	status := row.Status
+	switch status {
+	case "failed", "interrupted", "streaming":
+	default:
+		status = "completed"
+	}
+	createdAt := row.CreatedAt
+	if createdAt == "" {
+		createdAt = "1970-01-01T00:00:00Z"
+	} else {
+		createdAt = truncateChars(createdAt, 160)
+	}
+	message := &ConversationMessage{
+		ID:        row.MessageID,
+		Text:      text,
+		CreatedAt: createdAt,
+		Author:    author,
+		Status:    status,
+	}
+	if validIdentifier(row.TurnID) {
+		turnID := row.TurnID
+		message.TurnID = &turnID
+	}
+	return message
+}
+
+// loadConversation builds the `agent-tasks-v1` read answer for a thread:
+// the newest 100 visible messages (at most ~1.2M chars), oldest-first,
+// plus the thread meta and the read state. It mirrors the Rust
+// `load_conversation_for_thread`.
+func loadConversation(ctx context.Context, store Store, agentID, threadID string) (map[string]any, error) {
+	revision, activeTurnID, err := store.ThreadMeta(ctx, agentID, threadID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := store.ListMessages(ctx, threadID, nil, 500)
+	if err != nil {
+		return nil, err
+	}
+	newestFirst := make([]ConversationMessage, 0, 100)
+	chars := 0
+	for _, row := range rows {
+		if len(newestFirst) >= 100 || chars > 1200000 {
+			break
+		}
+		message := projectMessageRow(row)
+		if message == nil {
+			continue
+		}
+		chars += len([]rune(message.Text))
+		newestFirst = append(newestFirst, *message)
+	}
+	// Oldest-first for the wire.
+	messages := make([]ConversationMessage, 0, len(newestFirst))
+	for i := len(newestFirst) - 1; i >= 0; i-- {
+		messages = append(messages, newestFirst[i])
+	}
+	taskID, err := store.CanonicalTaskID(ctx, threadID, threadID)
+	if err != nil {
+		return nil, err
+	}
+	readState, err := store.ReadState(ctx, taskID, threadID)
+	if err != nil {
+		return nil, err
+	}
+	return conversationMap(agentID, threadID, revision, activeTurnID, messages, readState), nil
+}
+
+// conversationMap builds the `agent-tasks-v1` read answer shape for a
+// message list that is already oldest-first.
+func conversationMap(agentID, threadID string, revision uint64, activeTurnID *string, messages []ConversationMessage, readState ReadState) map[string]any {
+	return map[string]any{
+		"botId":        agentID,
+		"threadId":     threadID,
+		"activeTurnId": activeTurnID,
+		"revision":     revision,
+		"messages":     messages,
+		"readState": map[string]any{
+			"unreadCount":          readState.UnreadCount,
+			"firstUnreadMessageId": readState.FirstUnreadMessageID,
+			"throughMessageId":     readState.ThroughMessageID,
+		},
+	}
+}

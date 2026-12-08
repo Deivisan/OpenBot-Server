@@ -153,3 +153,324 @@ Na mesma ordem de entrega do Bun, cada uma com check hermético estilo
 
 <!-- Deivinho: anexe datado por fase. Última entrada do orquestrador: 2026-12-08,
      suíte Bun completa verde no aparelho (wave2 em produção). Go parte do esqueleto. -->
+
+### 2026-12-08 — P0: daemon e contrato de controle (Deivinho)
+
+**Implementado** (`go/internal/host`, `go/cmd/openbot-go-hostd`):
+- `openbot-go-hostd` sobe, escuta o control socket Unix (default
+  `/run/openbot-headless/control.sock`, `OPENBOT_HEADLESS_CONTROL_DIR` para
+  teste em tmp) e serve `/v1/status`, `/v1/health`, `/v1/metrics`,
+  `/v1/models`, `/v1/logs`.
+- `/v1/status` em key=value, dialeto Bun (`text/plain`, `formatLines`: valor
+  vazio é omitido, CR/LF colapsa para um espaço). Campos: `version`,
+  `host_impl=go`, `account`, `server`, `server_name`, `server_message`,
+  `memory_level`, `memory_limit`, `memory_available`, `turn_limit`, `agent`,
+  `agent_state`, `config_loaded`, `models`, `model`, `uptime_s`.
+- `/v1/metrics` JSON campo a campo igual ao Rust (`pid`, `host_impl`,
+  `rss_mb`, `threads`, `uptime_s`, `ram_total_mb`, `ram_available_mb`,
+  `load1` string, `cores`, `version`, `agent`, `config_loaded`).
+- `/v1/models` devolve `[]` (o `Acp::models()` do Rust sem sessão); `/v1/logs`
+  é o tail do Rust (`?n=` default 60, max 2000, últimos 256 KiB, descarta a
+  primeira linha parcial, 404 `no log configured` sem `OPENBOT_HEADLESS_LOG`).
+- Ciclo de vida espelhado do Rust: recusa socket de host vivo (pidfile +
+  probe de conexão), remove socket obsoleto, socket 0600, pidfile 0644,
+  `--version`/`--help` antes de bindar, SIGINT/SIGTERM/SIGHUP removem socket
+  e pidfile. `OPENBOT_HEADLESS_VERSION` default `0.0.1-go-headless`.
+- Controller (`bun/openbot-headless`): `bun_pid` reconhece o comm truncado
+  `openbot-go-host` (15 chars) e `host_impl` passa a detectar Go pelo cmdline
+  e pelo `HOST_BIN` (antes, parado com `HOST_BIN` setado, dizia `rust`).
+- `scripts/openbot-host-mode` ganhou o modo `go`: `ensure_confs` cria
+  `openbot-headless-go.conf` com `HOST_BIN` + `HOST_MATCH=openbot-go-hostd`.
+
+**Recon (o que o Bun realmente serve):** o `ServerMode` do fork pinado
+(`src/main/server-mode.ts` @ `e65d5921e7`) só serve `/v1/status` no control
+socket (+ login/name/mobile-connect/logout); **não existem `/v1/metrics`,
+`/v1/models` nem `/v1/logs` no Bun** — o controller calcula métricas do
+`/proc` e faz tail do arquivo de log. Os três endpoints seguem o blueprint
+Rust, único host que os serve no socket. Diff de chaves do `/v1/status`
+**ao vivo** (host Bun rodado nesta VM com o alias Electron documentado do
+fork, revertido depois; host Go no mesmo tmp):
+- Bun ao vivo: `version=0.0.4-headless`, `account=loading` (transiente;
+  depois `signed_out`), `server=online`,
+  `server_name=openbot-headless-test` (identidade do team store),
+  `server_message=the remote host is not published`,
+  `memory_level=critical`, `memory_limit=8386400256`,
+  `memory_available=443641856`, `turn_limit=8`.
+- Go ao vivo: mesmas 9 chaves (`version`, `account`, `server`,
+  `server_name`, `memory_level`, `memory_limit`, `memory_available`,
+  `turn_limit`, + `server_message` presente no código e omitida por estar
+  vazia), `memory_limit` e `turn_limit` idênticos; `account=signed_out`;
+  `server_name=openbot` (hostname — o team store chega no P2).
+- Só no Go (extras do Rust que controller/painel já leem): `host_impl`,
+  `agent`, `agent_state`, `config_loaded`, `models`, `uptime_s`.
+- Só no Bun: `email`, `account_issue`, `account_message` — dependem da
+  sessão CentralAuth, que não existe no P0 (P2); o Go responde
+  `account=signed_out` honesto.
+
+**Decisões registradas (não são PERGUNTA, seguem o blueprint Rust):**
+- `server=online` (paridade Rust). O Bun diria `idle` pré-Team-API; o P2
+  revisita quando a Team API existir.
+- `agent_state=starting`, `config_loaded=0`, `models=0`, sem `model` — sem
+  cliente ACP no P0 (P1).
+- `formatLines` omite vazios (semântica Bun); o Rust emite `model=` vazio.
+
+**Correções ao brief:** `scripts/openbot-host-mode` na branch `bun` **não**
+conhecia `go` (só `rust|bun`) e não existia `openbot-headless-go.conf` —
+ambos foram criados aqui. O header do script ainda diz que rust é o padrão;
+a reescrita do framing fica para o orquestrador.
+
+**Verificação:** `gofmt` limpo, `go vet ./...` verde, `go test ./...` verde
+(11 testes: thresholds de memória/turno, `formatLines`, shape do status,
+endpoints sobre socket Unix real incl. tail de log e 404/405). Ciclo de vida
+via controller em runtime tmp: `start` online em 1s, `status` e
+`status --json` com `host_impl=go`, `metrics`, `is-active` 0/3, `stop` em 1s
+e `status` offline com `manual_stop=1`. Segunda instância recusa
+(`another host is running`). RSS ocioso **8 MB**, 8 threads (alvo P4 ≤80 MB;
+baseline Bun host-only ~150 MB assentado, boot ~450 MB).
+
+**PERGUNTA ao orquestrador:** nenhuma nesta fase.
+
+### 2026-12-08 — P1: ACP + identidade + SQLite (Deivinho)
+
+**Implementado** (`go/internal/acp`, `go/internal/store`):
+- Cliente ACP v1 (`client.go`): NDJSON/JSON-RPC 2.0 sobre stdio com
+  `opencode acp`; `initialize` (sem client capabilities, como o Rust),
+  `session/new` (`mcpServers: []` honesto), `session/prompt` (coleta de
+  chunks + chunk sink ao vivo), `session/cancel` (não-bloqueante via
+  TryLock — nunca trava atrás de warm-up), `session/set_config_option`
+  (marcador `"type": "boolean"`), `set_model`, `reset_session`, `shutdown`.
+- Hold de permissões (`pending.go`): `session/request_permission` segura
+  p/ o usuário (TTL 600s, janela de hold 600s), distinção approval vs
+  question, `bestPermissionOption` (allow_once → allow_always / reject_once
+  → reject_always), `RespondToApproval` / `RespondToPrompt`,
+  `CancelAllPending`, expiração como `cancelled`.
+- Settings (`settings.go`): `SessionSettingsSnapshot` portado do Rust
+  (filtra model/effort/mode/security, achata selects agrupados com `group`).
+- Path (`path.go`): `ResolvePath()` espelha o Bun (`OPENBOT_OPENCODE_PATH`
+  → shim `/var/lib/openbot/bin/opencode-rodin` → runtime scan com sort
+  numérico → `"opencode"`); construtor limpo p/ o daemon:
+  `New(command, version)` e `NewFromEnv(version)`.
+- Cifra obk1 (`obk1.go`): envelope `"obk1"` + IV(12) + tag(16) +
+  ciphertext, AES-256-GCM; key file `<userData>/secret-storage.key`
+  (base64 de 32 bytes + `\n`, 0600, criado atomicamente via temp + hard
+  link + fsync, igual ao TS); `Encrypt`/`Decrypt`, `Seal`/`Open` em base64
+  (forma dos JSON stores); não-obk1 → `ErrNotObk1` (sem safeStorage no
+  headless).
+- SQLite (`db.go`): `modernc.org/sqlite` v1.64.0 (Go puro, cross-compila);
+  `DBPath` com as regras do Rust (`<userData>/openbot.db`, fallback
+  `.config/OpenBot/openbot.db`, userData-arquivo é o próprio DB); conexão
+  única serializada; `busy_timeout` 5 s; `foreign_keys` ON (igual ao
+  `DatabaseSync` do Bun); `CheckSchemaVersion` (recusa `user_version > 1`,
+  carimba 1 em DB gravável); `Query` genérica (BLOBs como base64), `Exec`,
+  `TableExists`.
+- Paths (`paths.go`): `UserDataDir()` (env `OPENBOT_HEADLESS_USER_DATA`,
+  default `~/.config/openbot-headless-test`, igual ao Bun), `KeyPath`.
+- JSON stores (`jsonstore.go`): `ReadJSON` / `WriteJSONAtomic` (temp +
+  fsync + rename + fsync do dir, perm à escolha, 0600 p/ segredos).
+- Merges em `go`: SQLite `e03082b` (`f4ad8bd` + `985bd40`), ACP `83cb417`
+  (`f174762` + `bc39650`). ACP é stdlib puro (sem dependência nova,
+  `go.mod` intocado); SQLite adiciona `modernc.org/sqlite v1.64.0` (+
+  `golang.org/x/sys v0.49.0`, `modernc.org/libc v1.80.1`, `mathutil
+  v1.7.1`, `memory v1.12.1`).
+
+**Bugs achados e corrigidos no caminho:**
+- `cmd.Env` não era passado ao filho — o stub rodava a suíte inteira
+  aninhada (fork-bomb, 388 órfãos, EAGAIN). Corrigido (e os órfãos foram
+  mortos).
+- `resetLocked`/`Shutdown` apagavam o turn context — o primeiro
+  `EnsureStarted` limpava o contexto que o chat path setou antes do
+  `Prompt`, então nada era segurado. Agora o turn context é do chamador
+  (só `ClearTurnContext` limpa); sobrevive a restart dentro do mesmo
+  turno — desvio deliberado do Rust, que perdia o hold no retry.
+- Data race no mapa `held` — `resetLocked`/`Shutdown` o trocavam sob `mu`,
+  mas `PendingRequests`/`takeHeld` leem sob `heldMu`. Agora a troca é sob
+  `heldMu` (ordem `mu`→`heldMu`, sem ciclo reverso). Criação do timer de
+  expiração movida para antes da inserção no mapa (outro race).
+
+**Decisões registradas (não são PERGUNTA, seguem as fontes):**
+- `busy_timeout` 5 s (valor provado do Rust) em vez dos 2 s default do
+  `agent-database-host` do Bun.
+- `foreign_keys = ON` (igual ao `DatabaseSync` do Bun).
+- BLOBs voltam como base64 em `Query` (shape JSON do Rust).
+
+**Verificação:** `gofmt` limpo, `go vet ./...` verde, `go test` verde
+(`-race -count=3` no acp; `./...` verde). Smoke cross-compile
+`GOOS=linux GOARCH=arm64` OK (store com `GOMAXPROCS=1 -p 1`; acp stdlib
+puro). Testes: 19 funções no acp (stub ACP via re-exec do próprio binário
+de teste, modos basic/permission/question/hang/exit-early/garbage; cobrem
+turno, sink, auto-answer, hold+resposta, cancel, reset, timeout, morte do
+agente com retry, linhas malformadas, snapshot, normalização de models,
+chaves e opções); 11 funções no store (round-trip obk1, prova de layout
+contra o TS, key file, erros, `Seal`/`Open`, `DBPath`, open/query/write,
+`user_version`, recusa de schema 2, read-only). Prova de layout
+(`TestEnvelopeLayoutMatchesTS`): reconstrói o envelope a partir da
+construção do TS com chave/IV fixos e compara byte a byte + offsets +
+abertura cruzada com GCM cru. Merge final (`83cb417`) com `go vet` +
+`go test` verdes (acp, host, store, teamapi ok), push `e03082b..83cb417`.
+
+**O que falta (para fechar P1):** turno real pelo CLI local com o agente
+Rodin em ambiente de teste (o binário opencode só existe no aparelho; sem
+teste contra o opencode real ainda); prova com fixture escrita pelo Bun —
+o codec + self-test de layout estão feitos, mas a fixture Bun→Go e Go→Bun
+nos dois sentidos depende do orquestrador fornecer uma fixture escrita
+pelo host Bun (anotado no `doc.go` do pacote). Sem ela, a compatibilidade
+é provada contra o código-fonte do TS, não contra bytes reais do Bun. Sem
+wiring no daemon/dispatcher (integração é no merge, pelo coordenador).
+
+**PERGUNTA ao orquestrador:** nenhuma nesta fase.
+
+### 2026-12-08 — P2: Team API core + bridge Signal/WebRTC (Deivinho)
+
+**Implementado** (`go/internal/teamapi`, `go/internal/webrtc`):
+- Dispatcher Team API (`teamapi.go`): por método+segmentos de path
+  (`{name}` captura 1 segmento); resultado `{status, body}` espelhando o
+  Rust (`http_result`); erro no formato do frame de erro Rust
+  (`{error:{code, message, retryable, status}}`); `Compatibility()`
+  (`{appVersion, protocol:{minimum:9, maximum:10}, capabilities, absent}`);
+  `Validate()` (guard) e `Capabilities()` gerados a partir da tabela de
+  rotas.
+- Store mínima (`store.go`): interface `Store` (`ListAgents`, `Agent`,
+  `ListTasks`), tipo `Task` no shape do `task_value` Rust, sentinela
+  `ErrAgentNotFound`, `truncateUTF16` (limites do wire em unidades UTF-16
+  do JS, com descarte de high surrogate órfão) e `validIdentifier`.
+- Primeiras rotas (`agents.go`, `tasks.go`): `GET /v1/agents` (array dos
+  `bot` JSONs de `projection_agents`; vazio responde `[]`), `GET
+  /v1/agents/{id}` (404 `agent_not_found`), `POST /v1/agent-tasks/list`
+  (`{agentId}` exato, como o decoder `exact` do contrato) →
+  `{agentId, tasks, limit: 1}`, só tarefas vivas, cap 50; validação de
+  corpo (400 `invalid_request`); rotas declaradas sem produtor.
+- Rotas restantes (`threads.go`, `conversation.go`, `pages.go`, `pins.go`,
+  `reads.go`, `search.go`, `sqlstore.go`): **35 rotas servidas com produtor
+  real** — threads rename/delete (`agent-threads-v1`: rename valida título
+  ≤120 runes, sem controle; delete faz repoint do agente p/ outra thread
+  viva ou rotate `openbot-thread-<uuid>` quando é a última; limpa
+  pins/reads/mensagens/tabelas do agente + anexos); tasks read/close/reopen
+  (`agent-tasks-v1` parcial: read devolve snapshot de conversa, 100 msgs,
+  ~1,2M chars, oldest-first, projeção Rust; close/reopen atualizam
+  `status`/`closed_at`/`updated_at`); thread reads list/mark
+  (`agent-thread-reads-v1`: unread = visíveis não-usuário após o cursor;
+  cursor inválido → null, cursor sumido → última mensagem, sem cursor →
+  tudo não lido; mark só avança, nunca retrocede); read-older
+  (`agent-thread-pages-v1`: limit 0..=100, cursor base64url `{version:1,
+  offset}`, guarda de 1,2M chars); thread-message-search
+  (`thread-message-search-v1`: LIKE pré-filtro no termo mais longo +
+  checagem in-Go dos demais termos, exclusão de ruído de eventos e threads
+  arquivadas/canal, cursor de paginação, orçamento de 2 MiB); message-pins
+  list/set/read-thread (`message-pins-v1`: cap de 50 pins, read-thread
+  devolve a página terminando no pin com `hasOlder`/`hasNewer`).
+- SQLStore (`sqlstore.go`): adaptador da interface `Store` (~20 métodos)
+  sobre `internal/store` (SQLite modernc). Queries parametrizadas,
+  transações p/ escritas multi-statement, tolerância a tabelas ausentes
+  (lê como vazio).
+- Capabilities anunciadas (7, guard `Validate()` verde): markers baseline
+  + `agent-threads-v1`, `agent-thread-reads-v1`, `agent-thread-pages-v1`,
+  `thread-message-search-v1`, `message-pins-v1`. `agent-tasks-v1` continua
+  **não** anunciada (start/send/stop sem ACP). `absent` =
+  `mac-apps-limit-v1`, `workspace-only-process-limit-v1` (igual ao Rust).
+- Honest 400 (sem produtor, não anunciados): tasks start/send/stop
+  (precisam do cliente ACP — P1); queue list/reorder, active-queues,
+  from-queued-message (precisam do runtime de fila em memória); routines
+  REST + routines-once (precisam da validação do store de rotinas +
+  scheduler); agent-thread-files start/send (precisam do ACP + caminho
+  binário de transferência); session-settings read/set/reset (precisam do
+  `configOptions` do ACP — P1); auth/peers (não existe rota de auth na Team
+  API; pareamento/auth é a camada Signal/WebRTC).
+- Framing v2 (`framing.go`): OBW2, header 17 B, string curta = 1 text
+  frame, resto chunkado (cap 64 KiB), >2 MiB rejeita, `PayloadDecoder` (16
+  assemblies, 8 MiB, expiração 30 s, UTF-8 fatal),
+  `NegotiatedMaximumFrameBytes` (remote SDP → local → 64 KiB).
+- Signal (`signal.go`): decode estrito por tipo (desconhecido = ignorado,
+  delivery = ignorado), hello com `goAway:true` + resume-token-first,
+  encoders answer/ice-candidate/turn-refresh, backoff exponencial cap 30 s
+  + jitter, hold 60 s em rate-limit/1008 (+spread 5 s), terminal =
+  `{session_revoked, authentication_required, host_busy}` —
+  `permission_denied` **não** é terminal.
+- Bridge (`bridge.go` + `peer.go`): host-only answerer (pion), 4 canais
+  (rpc/events/files/desktop, egress recusado), Signal serializado com falha
+  só do peer (handler 30 s, decode → falha o signal), `resumed` re-key por
+  sessionId sem recriar peer, ready deadline 30 s, TURN refresh 45 min,
+  re-confirmação pós-reconnect com ghost-drop (relógio só conta tempo
+  online), `moveSignal` (derruba half-open, resolve no ready, 30 s), send
+  com drain (≤1 MiB, poll 50 ms, falha após 60 s), fingerprints SHA-256 no
+  `connected`, `pathLost`/`pathRestored`.
+- Merges em `go`: TeamAPI core `98239e2` (`38ed269` + `dad0a89`), WebRTC
+  `b613ea9` (`2bdb137` + `2123364`), rotas restantes `65f8dbd`
+  (`06c9436` + `0b845a2`). WebRTC adiciona `github.com/pion/webrtc/v4
+  v4.2.29` e `github.com/gorilla/websocket v1.5.3`; o merge teve conflito
+  em `go.mod`/`go.sum` (modernc + pion) — resolvido com `go mod tidy`.
+  Rotas restantes sem dependência nova.
+
+**Bugs achados e corrigidos no caminho:**
+- Regex do fingerprint (`([^\r\n]+)$`) **nunca casava** SDP do pion (CRLF
+  — `$` não casa antes de `\r`), então `connected` jamais dispararia nem
+  no CI. Corrigido para `([^\s]+)` + teste `TestSDPFingerprintCRLF`.
+- `tableExists` dentro da transação travava — o pool tem `MaxOpenConns=1`
+  e a transação segura a única conexão (deadlock; existências agora
+  resolvidas antes do `BeginTx`).
+- `at.task_id` não existe — corrigido p/ `CASE WHEN at.thread_id IS NULL
+  THEN NULL ELSE COALESCE(at.legacy_task_id, m.thread_id) END`.
+
+**Decisões registradas (não são PERGUNTA, seguem as fontes):**
+- `GET /v1/agents/{id}` não existe nem no Rust nem no Bun (o app lê via
+  lista). Implementado como leitura baseline para não varrer a lista; é
+  servido mas não pertence a nenhuma capability.
+- "Threads list" = `POST /v1/agent-tasks/list`: no protocolo, threads
+  **são** tasks (`projection_agent_threads` é o registry de tasks; o codec
+  `agent-threads-v1` só tem rename/delete). A listagem de threads passa
+  pelo snapshot de tasks.
+- Erros de rota desconhecida/método errado seguem o daemon P0 (404
+  `not_found` / 405 `method_not_allowed`); rota conhecida sem produtor é
+  400 `unsupported` (regra do brief).
+- `RestartICE` / `ice-restart` é no-op documentado — pion v4 não tem
+  restart do lado answerer; o telefone re-offerta.
+- Validação estrita dos corpos de delivery não portada (bridge nunca
+  consome); sem chamada explícita de "start transports" (pion inicia no
+  `SetLocalDescription`); sem polling do SDP aplicado (pion disponibiliza
+  na hora, diferente do werift).
+
+**Verificação:** `gofmt` limpo, `go vet ./...` verde, `go test -count=1
+./...` verde. TeamAPI: 28 funções de teste no pacote (13 do core + 15 das
+restantes; 50 testes no módulo na verificação das restantes = host 11 +
+store 11 + teamapi 28, 0 fail/skip), incl. teste do guard
+(`TestGuardFailsWhenAnnouncedCapabilityLacksHandler`: constrói registry
+sintético que anuncia `agent-tasks-v1` com só `list` servido e assertiva
+que `Validate()` retorna erro nomeando a capability). WebRTC: 35 testes
+unitários (framing/signal) + e2e hermético com Signal falso + cliente pion
+(`TestBridgeE2E_Basic`, `TestBridgeE2E_MoveAndReconfirm`) + Signal-level sem
+ICE (handshake, erros, re-key, ghost-drop) + smoke de loopback. Smoke
+cross-compile `GOOS=linux GOARCH=arm64` OK. Merge final (`65f8dbd`) com
+`go vet` + `go test` verdes (acp, host, store, teamapi, webrtc ok), push
+`83cb417..65f8dbd`. **E2E vivo com skip neste sandbox:** o sandbox bloqueia
+`sendto` UDP (`operation not permitted`) — provado com teste de socket cru
+(UDP conectado funciona, não-conectado falha). Sem UDP o ICE não conecta;
+pion v4.2.29 **não tem ICE sobre TCP** (TCP4/TCP6 comentados como "Not
+supported yet"). Os 3 testes vivos têm guarda de sonda UDP e dão skip
+aqui, com mensagem explicando — **rodam no CI**, onde UDP funciona. A
+lógica Signal/estado está coberta pelos testes que rodam aqui.
+
+**O que falta (para fechar P2):** wiring no daemon P0 / dispatcher
+(integração pelo coordenador — pacotes prontos, não conectados); remote-e2e
+offline (Signal falso + simulador de app: parear → auth → rpc → chat com
+streaming → anexo → interrupt) como gate de saída do P2; guard como step do
+`verify-go.sh` (P4). Tasks start/send/stop, session-settings e
+agent-thread-files precisam do cliente ACP conectado (P1); fila e rotinas
+precisam de runtimes (ver PERGUNTA).
+
+**PERGUNTA ao orquestrador:**
+1. TURN "4min" vs 45 min — o prompt diz "`turn-refresh` 4min", mas o Bun
+   arma `SIGNAL_TURN_REFRESH_INTERVAL_MS` = 45 min (75% do TTL 3600 s).
+   Não existe intervalo de 4 min no bridge do Bun. A lane seguiu o Bun
+   (45 min). Confirmar 45 min, ou existe outro intervalo de 4 min?
+2. Loopback ICE em produção — a lane incluiu
+   `SetIncludeLoopbackCandidate(true)` na factory do peer (host e app
+   rodam no mesmo aparelho, e o ICE só adiciona um candidato, escolhendo o
+   melhor par). Confirmar se mantém.
+3. Confirmar que o CI roda os e2e vivos (eles são o gate P2; dão skip neste
+   sandbox por bloqueio de UDP).
+4. Routines/queue em P2 ou P3? As rotas de fila e rotinas ficaram honest
+   400 por dependerem de runtimes (fila em memória, scheduler). Se o P2
+   deve incluir o runtime mínimo de fila/scheduler em Go, isso é uma lane
+   à parte — nenhum produtor foi inventado.
+5. Fixture escrita pelo Bun para a prova obk1/SQLite (pendente desde P1) —
+   ainda aguardando o orquestrador.
+
