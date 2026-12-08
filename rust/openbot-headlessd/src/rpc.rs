@@ -155,6 +155,12 @@ mod provider_accounts;
 // none of it. See src/host_surface.rs.
 #[path = "host_surface.rs"]
 mod host_surface;
+// Host admin settings (`POST /v1/admin/host/appearance`,
+// `POST /v1/admin/host/personality/update`, `POST /v1/admin/host/identity`):
+// persisted in settings sections, announced — every route of each codec
+// is served. See src/host_admin.rs.
+#[path = "host_admin.rs"]
+mod host_admin;
 // Connector status (`POST /v1/admin/connectors/<name>/status`, WhatsApp
 // `link/state` instead of `status`): each connector's honest
 // disconnected shape, deliberately not announced — no connector is
@@ -952,6 +958,9 @@ async fn dispatch_http(
                         "provider-environment-v1",
                         "provider-detection-v1",
                         "provider-model-source-v1",
+                        "host-appearance-v1",
+                        "host-personality-v1",
+                        "host-admin-v1",
                     ],
                     "absent": [],
                 }),
@@ -2699,10 +2708,12 @@ async fn dispatch_http(
         )),
         // Host surface: analytics (63 probes) and mcp-servers (6) are GETs
         // that answer the empty shape because this host collects no
-        // analytics and exposes no MCP servers; host/personality (5) and
-        // client/focus (2-3) are POSTs answered with the empty object
-        // because no personality is configured and focus takes no action.
-        // None is an announced capability. See src/host_surface.rs.
+        // analytics and exposes no MCP servers; host/personality (5) answers
+        // the stored response style (default natural) and client/focus (2-3)
+        // is a POST answered with the empty object because focus takes no
+        // action. Analytics, mcp-servers and client/focus are not announced
+        // capabilities; host/personality is (`host-personality-v1`, whose
+        // update lives in src/host_admin.rs). See src/host_surface.rs.
         ("GET", ["v1", "analytics"]) => Ok((
             http_result(200, host_surface::analytics(ctx, &body).await?),
             Vec::new(),
@@ -2717,6 +2728,27 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "client", "focus"]) => Ok((
             http_result(200, host_surface::client_focus(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Host admin appearance (`host-appearance-v1`): the app sets the
+        // server appearance; the value is stored in a settings section.
+        // See src/host_admin.rs.
+        ("POST", ["v1", "admin", "host", "appearance"]) => Ok((
+            http_result(200, host_admin::appearance(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Host admin personality update (`host-personality-v1`): the app
+        // sets the response style; the settings route above reads the same
+        // section. See src/host_admin.rs.
+        ("POST", ["v1", "admin", "host", "personality", "update"]) => Ok((
+            http_result(200, host_admin::personality_update(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Host admin identity (`host-admin-v1`): the app sets the server
+        // name and logo; the values are merged into a settings section.
+        // See src/host_admin.rs.
+        ("POST", ["v1", "admin", "host", "identity"]) => Ok((
+            http_result(200, host_admin::identity(ctx, &body).await?),
             Vec::new(),
         )),
         // Connector status (`POST /v1/admin/connectors/<name>/status`, 1

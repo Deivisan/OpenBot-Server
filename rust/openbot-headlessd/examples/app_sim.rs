@@ -2547,6 +2547,9 @@ async fn harness_crud_extras(
     fn channels_list_ok(body: &Value) -> bool {
         body.is_array()
     }
+    fn personality_classic_ok(body: &Value) -> bool {
+        body.get("responseStyle").and_then(Value::as_str) == Some("classic")
+    }
     let checks = vec![
         RouteCheck {
             name: "extras-memory-page",
@@ -3076,12 +3079,39 @@ async fn harness_crud_extras(
             extra: None,
         },
         RouteCheck {
+            name: "extras-host-appearance",
+            method: "POST",
+            path: "/v1/admin/host/appearance".into(),
+            body: json!({"appearance": {"shape": "squircle", "color": "#00ff88"}}),
+            status: 200,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
             name: "extras-provider-model-sources",
             method: "POST",
             path: "/v1/providers/model-sources".to_string(),
             body: json!({}),
             status: 200,
             key: "sources",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-host-personality-update",
+            method: "POST",
+            path: "/v1/admin/host/personality/update".into(),
+            body: json!({"responseStyle": "classic"}),
+            status: 200,
+            key: "responseStyle",
+            extra: Some(personality_classic_ok),
+        },
+        RouteCheck {
+            name: "extras-host-identity",
+            method: "POST",
+            path: "/v1/admin/host/identity".into(),
+            body: json!({"serverName": "DeiviCel"}),
+            status: 200,
+            key: "",
             extra: None,
         },
     ];
