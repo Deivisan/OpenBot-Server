@@ -108,7 +108,8 @@ fn parse_appearance(body: &Value) -> Result<Value, RpcError> {
 /// nothing valid) is stored. The settings route in `host_surface.rs`
 /// reads through here so the stored style is what the app sees.
 pub fn personality_snapshot(ctx: &Ctx) -> Value {
-    let style = settings::load(ctx, PERSONALITY_SECTION)
+    let loaded = settings::load(ctx, PERSONALITY_SECTION);
+    let style = loaded
         .get("responseStyle")
         .and_then(Value::as_str)
         .filter(|style| *style == "natural" || *style == "classic")
