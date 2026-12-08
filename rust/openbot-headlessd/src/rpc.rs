@@ -104,9 +104,9 @@ mod thread_send;
 mod threads;
 #[path = "waits.rs"]
 mod waits;
-// `pending-prompts-v1`: codec-shaped empty list, deliberately not announced —
-// this host's ACP client never holds a user-question request (it answers every
-// agent -> client call immediately). See the module header.
+// `pending-approval-v1` / `pending-prompts-v1`: one registry of held
+// `session/request_permission` calls, read as approvals or question
+// cards. See `pending_registry.rs` (and `pending_prompts.rs`).
 #[path = "active_queues.rs"]
 mod active_queues;
 #[path = "agent_access.rs"]
@@ -150,6 +150,8 @@ mod host_surface;
 // configured on this host. See src/connectors.rs.
 #[path = "connectors.rs"]
 mod connectors;
+#[path = "pending_registry.rs"]
+mod pending_registry;
 #[path = "plan_card.rs"]
 mod plan_card;
 #[path = "routine_actions.rs"]
@@ -810,6 +812,10 @@ async fn dispatch_http(
             426,
         ));
     }
+    // Capability negotiation for the pending registry: a peer that
+    // announces the approval UI may be asked to answer permission
+    // requests (see `acp::PendingRequest`).
+    ctx.acp.note_client_capabilities(&caps);
     let segments: Vec<String> = normalized
         .split('/')
         .filter(|seg| !seg.is_empty())
@@ -918,6 +924,8 @@ async fn dispatch_http(
                         "routines-once-v1",
                         "routine-flows-v1",
                         "routine-results-v1",
+                        "pending-approval-v1",
+                        "pending-prompts-v1",
                     ],
                     "absent": [],
                 }),
@@ -2064,10 +2072,22 @@ async fn dispatch_http(
             http_result(200, routine_results::update_destination(ctx, &body).await?),
             Vec::new(),
         )),
-        // pending-prompts-v1 (`POST /v1/agent-prompts/list`): answers the
-        // codec's empty shape (`{prompts: []}`) because there is no pending
-        // question source in this host; the capability stays unannounced.
-        // See src/pending_prompts.rs.
+        // pending-approval-v1 / pending-prompts-v1: one registry of held
+        // `session/request_permission` calls, read as approvals or
+        // question cards. See src/pending_registry.rs and
+        // src/pending_prompts.rs.
+        ("POST", ["v1", "agent-approvals", "read"]) => Ok((
+            http_result(200, pending_registry::read_approval(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "approvals", "respond"]) => Ok((
+            http_result(204, pending_registry::respond_approval(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "prompts", "respond"]) => Ok((
+            http_result(204, pending_registry::respond_prompt(ctx, &body).await?),
+            Vec::new(),
+        )),
         ("POST", ["v1", "agent-prompts", "list"]) => Ok((
             http_result(200, pending_prompts::list(ctx, &body).await?),
             Vec::new(),
@@ -3386,12 +3406,26 @@ async fn send_chat(
         None
     };
 
+    // Attribute this turn's permission requests: while the turn runs, a
+    // `session/request_permission` may pend for the user instead of
+    // auto-answering (see `acp::PendingRequest`).
+    ctx.acp.set_turn_context(crate::acp::TurnContext {
+        agent_id: resolved_agent.clone(),
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        cwd: cwd.clone(),
+    });
+
     let (reply, stop_reason) = match ctx.acp.prompt(&prompt_text, &cwd, timeout_s).await {
         Ok(pair) => pair,
         Err(_) => {
             // Deliberately generic: agent errors can embed paths/prompts.
             eprintln!("rpc: op=chat.send result=error");
             ctx.acp.set_chunk_sink(None);
+            // The turn is over: release held permission requests so none
+            // stays blocked on an answer that will never come.
+            ctx.acp.cancel_all_pending().await;
+            ctx.acp.clear_turn_context();
             if let Some(task) = delta_task {
                 let _ = task.await;
             }
@@ -3430,6 +3464,10 @@ async fn send_chat(
     };
 
     ctx.acp.set_chunk_sink(None);
+    // The turn is over: release held permission requests so none stays
+    // blocked on an answer that will never come.
+    ctx.acp.cancel_all_pending().await;
+    ctx.acp.clear_turn_context();
     let streamed = match delta_task {
         Some(task) => task.await.unwrap_or(0),
         None => 0,

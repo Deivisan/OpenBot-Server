@@ -6,30 +6,18 @@
 //! at most 200 prompts. Each question is
 //! `{id, header, question, detail?, isSecret, options?, multiSelect?}`.
 //!
-//! # Why the list is always empty here (and the capability is not announced)
-//!
-//! In the Bun host these cards come from the live runtime registry: the ACP
-//! agent raises a user-question request mid-turn and the round-trip stays
-//! pending until the user answers. This host's ACP client never lets a request
-//! pend: every agent -> client call is answered immediately by
-//! `agent_request_reply` in `acp.rs` — `session/request_permission` picks the
-//! first `allow` option (or the first option), and any other method gets a
-//! JSON-RPC "method not found". The client also subscribes to nothing else:
-//! `acp.rs` only stores `configOptions`, the model list and the assistant text
-//! chunks, so there is no available-commands/questions channel to map either.
-//!
-//! With no source, inventing prompts (or turning config options into question
-//! cards) would be fabricated state the user cannot answer. The honest
-//! answer is the codec's own empty shape: `{"prompts": []}`. Because the field
-//! can never be non-empty, `pending-prompts-v1` is **not** in the
-//! `/v1/compatibility` capability array — a client that does not see it will
-//! not offer question-card UI that could never appear. The route still exists
-//! and is unit-tested so the contract shape is pinned if a source ever lands.
+//! The source is the pending registry (`acp::PendingRequest`, projected by
+//! `pending_registry::prompt_value`): when a capable client announced the
+//! approval UI, the ACP client holds `session/request_permission` calls
+//! instead of auto-answering them, and the held calls whose options are
+//! answers (not `allow_*`/`reject_*` permission options) surface here as
+//! question cards. Approval-shaped calls never appear here; they are read
+//! through `POST /v1/agent-approvals/read` instead. The capability is
+//! announced in `/v1/compatibility`.
 //!
 //! `agentId` is an optional selector (the codec ignores extra request keys):
 //! when sent it must be an identifier (400 otherwise) and a listed agent
-//! (404 otherwise). Absent, every agent is listed — which, for the reason
-//! above, is still nothing.
+//! (404 otherwise). Absent, every agent is listed.
 //!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod pending_prompts` in rpc.rs) so it can reuse the dispatch helpers
@@ -37,24 +25,37 @@
 
 use super::*;
 
-/// Codec-shaped answer: the prompt list, empty because this host has no
-/// pending-question source (see the module header).
+/// Codec-shaped answer: the held question cards (at most 200), empty when
+/// nothing pends.
 pub(super) async fn list(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let Some(object) = body.as_object() else {
         return Err(invalid_request("pending prompts body must be an object"));
     };
     // Optional selector, mirroring the other agent-scoped reads: a malformed
     // id is a 400, an unlisted agent a 404. No `agentId` lists every agent.
-    if let Some(raw) = object.get("agentId") {
-        let agent_id = raw
-            .as_str()
-            .filter(|id| is_identifier(id))
-            .ok_or_else(|| invalid_request("agentId must be an identifier"))?;
-        if !agent_exists(ctx, agent_id).await {
-            return Err(RpcError::new("agent_not_found", "agent not found", 404));
+    let agent_filter: Option<&str> = match object.get("agentId") {
+        Some(raw) => {
+            let agent_id = raw
+                .as_str()
+                .filter(|id| is_identifier(id))
+                .ok_or_else(|| invalid_request("agentId must be an identifier"))?;
+            if !agent_exists(ctx, agent_id).await {
+                return Err(RpcError::new("agent_not_found", "agent not found", 404));
+            }
+            Some(agent_id)
         }
-    }
-    Ok(json!({"prompts": []}))
+        None => None,
+    };
+    let prompts: Vec<Value> = ctx
+        .acp
+        .pending_requests()
+        .iter()
+        .filter(|entry| entry.is_question())
+        .filter(|entry| agent_filter.is_none_or(|agent| entry.agent_id == agent))
+        .take(200)
+        .map(super::pending_registry::prompt_value)
+        .collect();
+    Ok(json!({ "prompts": prompts }))
 }
 
 // ---------------------------------------------------------------------------
@@ -64,7 +65,7 @@ pub(super) async fn list(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::Acp;
+    use crate::acp::{Acp, TurnContext};
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -144,6 +145,64 @@ mod tests {
                 "{frame}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_prompts_lists_held_question() {
+        let dir = scratch("pending-prompts-held");
+        fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        ctx.acp.set_session_id_for_test("sess-1").await;
+        ctx.acp.set_turn_context(TurnContext {
+            agent_id: "agent-1".to_string(),
+            thread_id: "t-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            cwd: "/work".to_string(),
+        });
+        ctx.acp
+            .note_client_capabilities(&["pending-approval-v1", "pending-prompts-v1"]);
+        assert!(ctx.acp.register_pending(
+            &json!({
+                "sessionId": "sess-1",
+                "toolCall": {
+                    "toolCallId": "call-2",
+                    "title": "Which color?",
+                    "kind": "other",
+                },
+                "options": [
+                    {"optionId": "opt-red", "name": "Red", "kind": "answer"},
+                    {"optionId": "opt-blue", "name": "Blue", "kind": "answer"},
+                ],
+            }),
+            json!("q-req-1"),
+        ));
+
+        // The held question is listed; the agent selector keeps it.
+        let frame = rpc(&ctx, "/v1/agent-prompts/list", json!({})).await;
+        let prompts = result_body(&frame)["prompts"].as_array().expect("prompts");
+        assert_eq!(prompts.len(), 1, "{frame}");
+        assert_eq!(prompts[0]["requestId"], "q-req-1", "{frame}");
+        assert_eq!(prompts[0]["agentId"], "agent-1", "{frame}");
+        let questions = prompts[0]["questions"].as_array().expect("questions");
+        assert_eq!(questions.len(), 1, "{frame}");
+        assert_eq!(questions[0]["header"], "Which color?", "{frame}");
+
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-prompts/list",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
+        assert_eq!(
+            result_body(&frame)["prompts"]
+                .as_array()
+                .expect("prompts")
+                .len(),
+            1,
+            "{frame}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

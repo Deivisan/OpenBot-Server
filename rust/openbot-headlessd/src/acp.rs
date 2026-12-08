@@ -31,7 +31,111 @@ struct Inner {
     /// Live assistant text, forwarded per chunk while a turn runs (remote
     /// streaming). `None` means the text is only collected for the reply.
     chunk_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// Agent -> client `session/request_permission` calls held for the user
+    /// instead of auto-answered (see `PendingRequest`). Keyed by the JSON
+    /// rendering of the ACP request id.
+    held_requests: Mutex<HashMap<String, PendingRequest>>,
+    /// Monotonic sequence for held requests (list order + question ids).
+    held_seq: AtomicU64,
+    /// The turn a permission request belongs to, set by the chat path while
+    /// a turn runs so the read loop can attribute requests.
+    turn_context: Mutex<Option<TurnContext>>,
+    /// Last time a team-protocol frame announced the approval / prompt
+    /// capability: a request only pends while a client that serves the UI
+    /// was seen recently (otherwise the turn would block for nobody).
+    approval_seen: Mutex<Option<std::time::Instant>>,
+    prompts_seen: Mutex<Option<std::time::Instant>>,
 }
+
+/// One option of a held `session/request_permission` call.
+#[derive(Clone)]
+pub struct PendingOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// The turn a held permission request belongs to.
+#[derive(Clone)]
+pub struct TurnContext {
+    pub agent_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub cwd: String,
+}
+
+/// One agent -> client `session/request_permission` held for the user.
+///
+/// The agent's tool call stays blocked until the user answers (respond
+/// route), the answer window lapses (expiry), or the turn ends
+/// (cancellation). Only held while a capable client was seen recently;
+/// otherwise the call is auto-answered as before, so a turn never blocks
+/// for a UI that is not there.
+#[derive(Clone)]
+pub struct PendingRequest {
+    /// Raw ACP JSON-RPC id, echoed verbatim on the wire.
+    pub id: Value,
+    /// Registry key: the JSON rendering of `id` (numbers normalised).
+    pub key: String,
+    /// Stable question id for the prompt projection (`q<seq>`).
+    pub question_id: String,
+    /// Monotonic registration sequence (list order).
+    pub seq: u64,
+    pub agent_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub cwd: String,
+    pub tool_call_id: String,
+    /// Raw `toolCall.kind` (`execute`, `edit`, ...).
+    pub tool_kind: String,
+    pub title: Option<String>,
+    /// Raw `toolCall.rawInput` (the command for `execute`).
+    pub raw_input: Value,
+    /// `toolCall.locations` paths.
+    pub locations: Vec<String>,
+    pub options: Vec<PendingOption>,
+}
+
+impl PendingRequest {
+    /// A question when the agent offers answers instead of allow/reject:
+    /// every option kind is outside the permission set. Permission
+    /// requests (any `allow_*`/`reject_*` option, or none at all) are
+    /// approvals.
+    pub fn is_question(&self) -> bool {
+        !self.options.is_empty()
+            && self
+                .options
+                .iter()
+                .all(|option| !is_permission_option_kind(&option.kind))
+    }
+
+    /// Wire `kind` of the approval projection (Bun mapping): `execute`
+    /// is a command, `edit`/`delete`/`move` a file change, the rest a
+    /// permission grant.
+    pub fn approval_kind(&self) -> &'static str {
+        match self.tool_kind.as_str() {
+            "execute" => "command",
+            "edit" | "delete" | "move" => "file-change",
+            _ => "permissions",
+        }
+    }
+}
+
+/// Error resolving a held request: no live entry with that id (or the
+/// entry is of the other kind).
+#[derive(Debug)]
+pub enum RespondError {
+    Unknown,
+}
+
+/// How long a held request waits for the user (Bun `USER_ANSWER_LIMIT_MS`).
+const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// How recently a client must have announced the approval UI for a
+/// request to pend instead of auto-answering.
+const PENDING_HOLD_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+/// Permission option kinds (ACP): an option of any other kind is an answer.
+const PERMISSION_OPTION_KINDS: [&str; 4] =
+    ["allow_once", "allow_always", "reject_once", "reject_always"];
 
 pub struct Acp {
     inner: Arc<Inner>,
@@ -52,6 +156,11 @@ impl Acp {
                 config_options: Mutex::new(json!([])),
                 last_error: Mutex::new(None),
                 chunk_sink: Mutex::new(None),
+                held_requests: Mutex::new(HashMap::new()),
+                held_seq: AtomicU64::new(0),
+                turn_context: Mutex::new(None),
+                approval_seen: Mutex::new(None),
+                prompts_seen: Mutex::new(None),
             }),
             command,
         }
@@ -82,6 +191,131 @@ impl Acp {
 
     pub fn last_error(&self) -> Option<String> {
         self.inner.last_error.lock().ok().and_then(|s| s.clone())
+    }
+
+    /// Attribute the running turn's permission requests (called by the
+    /// chat path before `prompt`, cleared after it returns).
+    pub fn set_turn_context(&self, context: TurnContext) {
+        if let Ok(mut slot) = self.inner.turn_context.lock() {
+            *slot = Some(context);
+        }
+    }
+
+    pub fn clear_turn_context(&self) {
+        if let Ok(mut slot) = self.inner.turn_context.lock() {
+            *slot = None;
+        }
+    }
+
+    /// Record the capabilities a team-protocol frame announced: a
+    /// permission request only pends while a client that serves the
+    /// approval UI was seen recently.
+    pub fn note_client_capabilities(&self, caps: &[&str]) {
+        let now = std::time::Instant::now();
+        if caps.contains(&"pending-approval-v1") {
+            if let Ok(mut slot) = self.inner.approval_seen.lock() {
+                *slot = Some(now);
+            }
+        }
+        if caps.contains(&"pending-prompts-v1") {
+            if let Ok(mut slot) = self.inner.prompts_seen.lock() {
+                *slot = Some(now);
+            }
+        }
+    }
+
+    /// Held requests, oldest first.
+    pub fn pending_requests(&self) -> Vec<PendingRequest> {
+        let mut entries: Vec<PendingRequest> = self
+            .inner
+            .held_requests
+            .lock()
+            .map(|held| held.values().cloned().collect())
+            .unwrap_or_default();
+        entries.sort_by_key(|entry| entry.seq);
+        entries
+    }
+
+    /// One held approval for the read route: the entry must exist, belong
+    /// to the agent, and be an approval (a question is not one).
+    pub fn pending_approval(&self, agent_id: &str, request_id: &Value) -> Option<PendingRequest> {
+        let key = pending_key(request_id);
+        self.inner
+            .held_requests
+            .lock()
+            .ok()
+            .and_then(|held| held.get(&key).cloned())
+            .filter(|entry| entry.agent_id == agent_id && !entry.is_question())
+    }
+
+    /// Hold one permission request (same path the read loop uses; the
+    /// tests drive it directly since they have no live agent process).
+    #[cfg(test)]
+    pub(crate) fn register_pending(&self, params: &Value, id: Value) -> bool {
+        register_pending_request(&self.inner, Some(params), id)
+    }
+
+    /// Test-only: pretend a session is live (no agent process is spawned).
+    #[cfg(test)]
+    pub async fn set_session_id_for_test(&self, session_id: &str) {
+        *self.inner.session.lock().await = Some(session_id.to_string());
+    }
+
+    /// Answer a held approval: accept picks the first `allow_once` (else
+    /// `allow_always`), decline the first `reject_once` (else
+    /// `reject_always`); no matching option cancels. Unknown ids and
+    /// question entries are not approvals.
+    pub async fn respond_to_approval(
+        &self,
+        request_id: &Value,
+        decision: &str,
+    ) -> Result<(), RespondError> {
+        let key = pending_key(request_id);
+        let Some(entry) = self
+            .inner
+            .held_requests
+            .lock()
+            .ok()
+            .and_then(|mut held| held.remove(&key))
+            .filter(|entry| !entry.is_question())
+        else {
+            return Err(RespondError::Unknown);
+        };
+        let reply = approval_reply(&entry, decision);
+        if let Err(error) = write_message(&self.inner, &reply).await {
+            eprintln!("acp: pending approval reply failed: {error}");
+        }
+        Ok(())
+    }
+
+    /// Answer a held question: the first selected label names the option.
+    /// Unknown ids and approval entries are not prompts.
+    pub async fn respond_to_prompt(
+        &self,
+        request_id: &Value,
+        answers: &Value,
+    ) -> Result<(), RespondError> {
+        let key = pending_key(request_id);
+        let Some(entry) = self
+            .inner
+            .held_requests
+            .lock()
+            .ok()
+            .and_then(|mut held| held.remove(&key))
+            .filter(|entry| entry.is_question())
+        else {
+            return Err(RespondError::Unknown);
+        };
+        let reply = prompt_reply(&entry, answers);
+        if let Err(error) = write_message(&self.inner, &reply).await {
+            eprintln!("acp: pending prompt reply failed: {error}");
+        }
+        Ok(())
+    }
+
+    /// Release every held request as `cancelled` (turn end).
+    pub async fn cancel_all_pending(&self) {
+        cancel_all_pending_entries(&self.inner).await;
     }
 
     pub fn models(&self) -> Value {
@@ -149,6 +383,16 @@ impl Acp {
                     msg.get("method").and_then(Value::as_str),
                     msg.get("id").cloned(),
                 ) {
+                    // A permission request may pend for the user when a
+                    // capable client was seen recently; the reply then
+                    // comes from the respond route, expiry, or turn end.
+                    // Anything else (or an unheld request) is answered
+                    // immediately, as before.
+                    if method == "session/request_permission"
+                        && register_pending_request(&inner, msg.get("params"), id.clone())
+                    {
+                        continue;
+                    }
                     let reply = agent_request_reply(method, msg.get("params"), id);
                     let inner = Arc::clone(&inner);
                     let method = method.to_string();
@@ -229,8 +473,12 @@ impl Acp {
     }
 
     /// Drops the ACP session so the next prompt starts a fresh context
-    /// (`POST /v1/agent-context/clear`, the app's "new chat").
+    /// (`POST /v1/agent-context/clear`, the app's "new chat"). Held
+    /// permission requests are released as `cancelled` first: dropping the
+    /// session ends every turn on it, so no turn may stay blocked on an
+    /// answer that will never come.
     pub async fn reset_session(&self) {
+        self.cancel_all_pending().await;
         let mut guard = self.inner.session.lock().await;
         *guard = None;
     }
@@ -256,13 +504,18 @@ impl Acp {
             "method": "session/cancel",
             "params": { "sessionId": session },
         });
-        match self.write(&notice).await {
+        let sent = match self.write(&notice).await {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("acp: session/cancel write failed: {e}");
                 false
             }
-        }
+        };
+        // A stopped turn must not leave a permission request hanging: the
+        // agent's blocked tool call gets `cancelled` so it can finish
+        // stopping.
+        self.cancel_all_pending().await;
+        sent
     }
 
     /// Parameters for the ACP `initialize` request. The client advertises no
@@ -473,12 +726,285 @@ impl Acp {
         if let Ok(mut p) = self.inner.pending.lock() {
             p.clear();
         }
+        // The dead agent cannot answer anything: drop held requests and
+        // the turn they belonged to.
+        if let Ok(mut held) = self.inner.held_requests.lock() {
+            held.clear();
+        }
+        if let Ok(mut turn) = self.inner.turn_context.lock() {
+            *turn = None;
+        }
     }
 
     async fn reset_state(&self) {
         self.shutdown_now();
         *self.inner.stdin.lock().await = None;
         *self.inner.session.lock().await = None;
+    }
+}
+
+fn is_permission_option_kind(kind: &str) -> bool {
+    PERMISSION_OPTION_KINDS.contains(&kind)
+}
+
+/// Registry key for a wire request id: numbers render as integers when
+/// integral so `1` and `1.0` address the same entry.
+pub(crate) fn pending_key(id: &Value) -> String {
+    match id {
+        Value::Number(number) => {
+            if let Some(value) = number.as_u64() {
+                return value.to_string();
+            }
+            if let Some(value) = number.as_i64() {
+                return value.to_string();
+            }
+            number.to_string()
+        }
+        _ => serde_json::to_string(id).unwrap_or_default(),
+    }
+}
+
+/// JSON-RPC reply for a held request: `selected` with the option id, or
+/// `cancelled` when nothing was selected.
+pub fn pending_reply(id: &Value, selected: Option<&str>) -> Value {
+    match selected {
+        Some(option_id) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "outcome": { "outcome": "selected", "optionId": option_id } }
+        }),
+        None => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "outcome": { "outcome": "cancelled" } }
+        }),
+    }
+}
+
+/// The option a decision selects (Bun `bestPermissionOption`): accept
+/// takes the first `allow_once`, else `allow_always`; decline takes the
+/// first `reject_once`, else `reject_always`.
+pub fn best_permission_option<'a>(
+    options: &'a [PendingOption],
+    accepted: bool,
+) -> Option<&'a PendingOption> {
+    let kinds: [&str; 2] = if accepted {
+        ["allow_once", "allow_always"]
+    } else {
+        ["reject_once", "reject_always"]
+    };
+    kinds
+        .iter()
+        .find_map(|kind| options.iter().find(|option| option.kind == *kind))
+}
+
+/// The reply for an approval decision.
+pub fn approval_reply(entry: &PendingRequest, decision: &str) -> Value {
+    let selected = best_permission_option(&entry.options, decision == "accept")
+        .map(|option| option.option_id.as_str());
+    pending_reply(&entry.id, selected)
+}
+
+/// The reply for a prompt answer: the first selected label names the
+/// option; anything else (no match, no answer) cancels.
+pub fn prompt_reply(entry: &PendingRequest, answers: &Value) -> Value {
+    let selected = answers
+        .as_object()
+        .and_then(|answers| {
+            answers
+                .get(&entry.question_id)
+                .or_else(|| answers.values().next())
+        })
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+        .and_then(Value::as_str)
+        .and_then(|label| {
+            entry
+                .options
+                .iter()
+                .find(|option| option.name == label)
+                .map(|option| option.option_id.as_str())
+        });
+    pending_reply(&entry.id, selected)
+}
+
+/// True when a client announced the matching capability recently enough
+/// to be around to answer.
+fn hold_live(inner: &Inner, question: bool) -> bool {
+    let slot = if question {
+        &inner.prompts_seen
+    } else {
+        &inner.approval_seen
+    };
+    slot.lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .is_some_and(|seen| seen.elapsed() < PENDING_HOLD_WINDOW)
+}
+
+/// Hold a `session/request_permission` call for the user instead of
+/// answering it now. Returns false when the call must be auto-answered:
+/// no live session, no running turn, no capable client, or a malformed
+/// or duplicate request.
+fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Value) -> bool {
+    let Some(params) = params else {
+        return false;
+    };
+    let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+        return false;
+    };
+    // Never block the read loop on the session lock: a locked or missing
+    // session means no turn is running, so auto-answer.
+    let live = inner
+        .session
+        .try_lock()
+        .map(|guard| guard.as_deref() == Some(session_id))
+        .unwrap_or(false);
+    if !live {
+        return false;
+    }
+    let Some(context) = inner
+        .turn_context
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        return false;
+    };
+    let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(tool_call_id) = tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    let mut options = Vec::new();
+    if let Some(list) = params.get("options").and_then(Value::as_array) {
+        for option in list {
+            let Some(option_id) = option
+                .get("optionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let Some(name) = option.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(kind) = option.get("kind").and_then(Value::as_str) else {
+                continue;
+            };
+            options.push(PendingOption {
+                option_id: option_id.to_string(),
+                name: name.to_string(),
+                kind: kind.to_string(),
+            });
+        }
+    }
+    let locations: Vec<String> = tool_call
+        .get("locations")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| {
+                    entry
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let seq = inner.held_seq.fetch_add(1, Ordering::SeqCst);
+    let entry = PendingRequest {
+        id: id.clone(),
+        key: pending_key(&id),
+        question_id: format!("q{seq}"),
+        seq,
+        agent_id: context.agent_id,
+        thread_id: context.thread_id,
+        turn_id: context.turn_id,
+        cwd: context.cwd,
+        tool_call_id: tool_call_id.to_string(),
+        tool_kind: tool_call
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        title: tool_call
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        raw_input: tool_call.get("rawInput").cloned().unwrap_or(Value::Null),
+        locations,
+        options,
+    };
+    let is_question = entry.is_question();
+    if !hold_live(inner, is_question) {
+        return false;
+    }
+    let key = entry.key.clone();
+    {
+        let mut held = match inner.held_requests.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        if held.contains_key(&key) {
+            eprintln!("acp: pending duplicate id, auto-answering");
+            return false;
+        }
+        held.insert(key.clone(), entry);
+    }
+    eprintln!(
+        "acp: pending held kind={} request={}",
+        if is_question { "question" } else { "approval" },
+        key
+    );
+    let inner_for_expiry = Arc::clone(inner);
+    tokio::spawn(async move {
+        tokio::time::sleep(PENDING_TTL).await;
+        expire_pending_entry(&inner_for_expiry, &key).await;
+    });
+    true
+}
+
+/// Resolve one held request as `cancelled` (expiry): silently absent
+/// when the user already answered it.
+async fn expire_pending_entry(inner: &Arc<Inner>, key: &str) {
+    let Some(entry) = inner
+        .held_requests
+        .lock()
+        .ok()
+        .and_then(|mut held| held.remove(key))
+    else {
+        return;
+    };
+    eprintln!("acp: pending expired request={key}");
+    if let Err(error) = write_message(inner, &pending_reply(&entry.id, None)).await {
+        eprintln!("acp: pending expiry reply failed: {error}");
+    }
+}
+
+/// Resolve every held request as `cancelled` (turn end, interrupt,
+/// session reset): no turn may stay blocked on an answer that will
+/// never come.
+async fn cancel_all_pending_entries(inner: &Arc<Inner>) {
+    let entries: Vec<PendingRequest> = inner
+        .held_requests
+        .lock()
+        .map(|mut held| held.drain().map(|(_, entry)| entry).collect())
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return;
+    }
+    eprintln!("acp: pending cancelled n={}", entries.len());
+    for entry in entries {
+        if let Err(error) = write_message(inner, &pending_reply(&entry.id, None)).await {
+            eprintln!("acp: pending cancel reply failed: {error}");
+        }
     }
 }
 

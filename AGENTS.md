@@ -121,8 +121,8 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **82 capabilities anunciadas** (73 antes da leva de chat/UI de 2026-12-07;
-  array em `src/rpc.rs`), de 294 codecs v1 do app. Entraram em 2026-12-07 com teste
+- Rust — **84 capabilities anunciadas** (73 antes da leva de chat/UI de 2026-12-07;
+  82 antes do registro de pendentes de 2026-12-08; array em `src/rpc.rs`), de 294 codecs v1 do app. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
   `agent-plan-card-v1`, `routine-recovery-v1`, flow-stop/run-command/pause-reasons/
   run-places, `routines-once-v1`, `routine-flows-v1`, `routine-results-v1`,
@@ -134,8 +134,10 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   page/selection/inclusion (+ `DELETE` clear-all) e `agent-fast-mode-v1` ganhou
   `/models` (`{models: []}`: o ACP não carrega service tier). `custom-agents-v1`
   responde **400 honesto** (sem spawner; paridade com o Bun) e não é anunciada.
-  `pending-prompts-v1` tem rota (`{prompts: []}`) mas **não** é anunciada: o ACP não
-  expõe pergunta pendente.
+  `pending-prompts-v1` e `pending-approval-v1` são anunciadas desde 2026-12-08:
+  o cliente ACP segura `session/request_permission` quando um cliente capaz
+  anunciou a UI de aprovação, e as duas capabilities são projeções do mesmo
+  registro de pendentes (`src/pending_registry.rs`).
   **Guarda**: `scripts/check-capability-routes.py` (step do gate) falha se uma
   capability anunciada tiver rota de codec sem handler.
   **Completude: 85% do uso diário, 63% de todas as telas** —
