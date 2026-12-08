@@ -163,8 +163,14 @@ mod host_surface;
 mod connectors;
 #[path = "pending_registry.rs"]
 mod pending_registry;
+// Provider settings (`provider-default-v1`, `provider-use-v1`,
+// `provider-environment-v1`, `provider-detection-v1`,
+// `provider-model-source-v1`): host state in `settings.rs` sections,
+// all five announced. See src/provider_settings.rs.
 #[path = "plan_card.rs"]
 mod plan_card;
+#[path = "provider_settings.rs"]
+mod provider_settings;
 #[path = "routine_actions.rs"]
 mod routine_actions;
 #[path = "routine_recovery.rs"]
@@ -941,6 +947,11 @@ async fn dispatch_http(
                         "routine-results-v1",
                         "pending-approval-v1",
                         "pending-prompts-v1",
+                        "provider-default-v1",
+                        "provider-use-v1",
+                        "provider-environment-v1",
+                        "provider-detection-v1",
+                        "provider-model-source-v1",
                     ],
                     "absent": [],
                 }),
@@ -2215,6 +2226,77 @@ async fn dispatch_http(
                 200,
                 cache_settings::update_cache_expiry_compaction(ctx, &body)?,
             ),
+            Vec::new(),
+        )),
+        // Provider settings (provider-default-v1, provider-use-v1,
+        // provider-environment-v1, provider-detection-v1,
+        // provider-model-source-v1): host state in `settings.rs`
+        // sections; the detection scans probe the configured
+        // addresses/folders. See src/provider_settings.rs.
+        ("POST", ["v1", "admin", "host", "default-provider"]) => Ok((
+            http_result(200, provider_settings::default_provider(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "default-provider", "update"]) => Ok((
+            http_result(
+                200,
+                provider_settings::update_default_provider(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "provider-use", "list"]) => Ok((
+            http_result(200, provider_settings::provider_use_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "provider-use", "set"]) => Ok((
+            http_result(200, provider_settings::provider_use_set(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "provider-environment"]) => Ok((
+            http_result(
+                200,
+                provider_settings::provider_environment(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "provider-environment", "update"]) => Ok((
+            http_result(
+                200,
+                provider_settings::update_provider_environment(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "provider-detection", "settings"]) => Ok((
+            http_result(
+                200,
+                provider_settings::detection_settings(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "provider-detection", "settings", "update"]) => Ok((
+            http_result(
+                200,
+                provider_settings::update_detection_settings(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "provider-detection", "scan-model-servers"]) => Ok((
+            http_result(
+                200,
+                provider_settings::scan_model_servers(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "provider-detection", "scan-agents"]) => Ok((
+            http_result(200, provider_settings::scan_agents(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "provider-detection", "discover-models"]) => Ok((
+            http_result(200, provider_settings::discover_models(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "providers", "model-sources"]) => Ok((
+            http_result(200, provider_settings::model_sources(ctx, &body).await?),
             Vec::new(),
         )),
         // Account usage (`isV1AccountUsage` in v1.ts): this host has no
