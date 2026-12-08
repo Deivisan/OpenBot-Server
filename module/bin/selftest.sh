@@ -21,7 +21,8 @@ else
   ARCH=
 fi
 ENTER=${OPENBOT_HEADLESS_ENTRY:-/usr/local/bin/openbot-headless}
-HOST_BIN=${OPENBOT_HEADLESS_HOST_BIN:-/usr/local/bin/openbot-headlessd}
+# Vazio = host Bun (derivado do conf vivo no check 3); cheio = binário do host.
+HOST_BIN=${OPENBOT_HEADLESS_HOST_BIN:-}
 RUNDIR=${OPENBOT_CTL_RUNTIME:-${ARCH:+$ARCH/run/openbot-headless}}
 [ -n "$RUNDIR" ] || RUNDIR=/run/openbot-headless
 SOCK=$RUNDIR/control.sock
@@ -41,7 +42,6 @@ ok() { ok_n=$((ok_n + 1)); printf 'ok   %s\n' "$1"; }
 falha() { falha_n=$((falha_n + 1)); printf 'falha %s: %s\n' "$1" "$2"; }
 
 CTL_BIN=$(inside "$ENTER")
-HOST_PATH=$(inside "$HOST_BIN")
 
 # 1) Raiz do chroot resolvível (a prova do openbotctl é o env executável).
 if [ -n "$ARCH" ] && [ -d "$ARCH" ] && [ -x "$ARCH/usr/bin/env" ]; then
@@ -57,11 +57,31 @@ else
   falha controller "openbot-headless não executável em $CTL_BIN"
 fi
 
-# 3) Binário do host presente e executável.
-if [ -n "$ARCH" ] && [ -x "$HOST_PATH" ]; then
-  ok host
+# 3) Host presente conforme o conf vivo: com OPENBOT_HEADLESS_HOST_BIN ele é o
+#    binário (rollback Rust arquivado); sem, é o Bun — árvore do fork em
+#    OPENBOT_HEADLESS_WORKDIR com main.ts presente e bun executável.
+host_conf="$ARCH/etc/openbot-headless.conf"
+conf_host=$(grep '^OPENBOT_HEADLESS_HOST_BIN=' "$host_conf" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+conf_workdir=$(grep '^OPENBOT_HEADLESS_WORKDIR=' "$host_conf" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+conf_bun=$(grep '^OPENBOT_HEADLESS_BUN=' "$host_conf" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+eff_host=${HOST_BIN:-$conf_host}
+if [ -n "$eff_host" ]; then
+  HOST_PATH=$(inside "$eff_host")
+  if [ -n "$ARCH" ] && [ -x "$HOST_PATH" ]; then
+    ok host
+  else
+    falha host "$eff_host não executável em $HOST_PATH"
+  fi
 else
-  falha host "openbot-headlessd não executável em $HOST_PATH"
+  workdir=${conf_workdir:-/opt/openbot}
+  main_ts=$(inside "$workdir/packages/server-headless/src/main.ts")
+  bun_ok=1
+  if [ -n "$conf_bun" ] && [ ! -x "$(inside "$conf_bun")" ]; then bun_ok=0; fi
+  if [ -n "$ARCH" ] && [ -f "$main_ts" ] && [ "$bun_ok" = 1 ]; then
+    ok "host (bun: $main_ts)"
+  else
+    falha host "árvore Bun ausente ou bun não executável (WORKDIR=$workdir em $main_ts)"
+  fi
 fi
 
 # 4) control.sock existe e GET /v1/status responde em até 3 s, com o mesmo

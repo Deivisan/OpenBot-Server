@@ -18,6 +18,11 @@ no servidor do OpenBot. Entrega três coisas que saem juntas:
 
 Troca: `openbot-host-mode rust|bun`. Release só vale com os dois verdes.
 
+> **Branch `bun` (2026-12-08): host 100% Bun.** Módulo, `bun/install.sh` e
+> `openbot-host-mode` têm o Bun como padrão; o Rust está arquivado na branch
+> `rust` — não compilar (`cargo`) nem usar como host nesta branch.
+> `openbot-host-mode rust` segue só como rollback manual.
+
 ## Repositórios
 
 - **Este** = produto: módulo, controller, host Rust, docs, releases. Uma branch: `master`.

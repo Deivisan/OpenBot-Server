@@ -1,7 +1,8 @@
 # openbot-headless 0.0.2 — overrides (descomente o que precisar)
 # OPENBOT_HEADLESS_WORKDIR=/opt/openbot
 # OPENBOT_HEADLESS_BUN=/var/lib/openbot/.config/OpenBot/provider-runtimes/bun/linux-arm64/1.4.5/bin/bun
-# Host padrao: o Rust. Sem a linha abaixo, o controller sobe o host Bun.
+# Host padrao nesta branch: o Bun. Sem a linha abaixo, o controller sobe o host Bun.
+# O Rust esta arquivado na branch rust; a linha fica so como rollback manual.
 # OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd
 # OPENBOT_HEADLESS_MODEL=opencode/deepseek-v4.1-flash-free
 # OPENBOT_HEADLESS_USER_DATA=/var/lib/openbot/.config/OpenBot

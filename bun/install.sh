@@ -30,8 +30,9 @@ if [ ! -f "$root/etc/openbot-headless.conf" ] && [ -f "$conf" ]; then
   install -Dm644 "$conf" "$root/etc/openbot-headless.conf"
 fi
 
-# Rust é o host que este repo entrega. Semeia os dois confs de modo e aponta o
-# conf vivo para rust quando o daemon está instalado, para que
+# Branch bun: o host é 100% Bun. Semeia os dois confs de modo (o rust.conf fica
+# como rollback arquivado, criado sob demanda) e aponta o conf vivo para bun —
+# nunca para rust, mesmo se um binário antigo estiver instalado — para que
 # `openbot-host-mode rust|bun` funcione num aparelho novo (antes ele respondia
 # "sem rust.conf": o repo não trazia nenhum dos dois arquivos).
 live="$root/etc/openbot-headless.conf"
@@ -43,12 +44,8 @@ if [ -f "$live" ] && [ ! -L "$live" ]; then
     cat "$bun_conf" >"$rust_conf"
     printf '%s\n' 'OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd' >>"$rust_conf"
   fi
-  if [ -x "$root/usr/local/bin/openbot-headlessd" ] || [ -x /usr/local/bin/openbot-headlessd ]; then
-    ln -sf "$rust_conf" "$live"
-    mode="rust"
-  else
-    mode="bun até instalar /usr/local/bin/openbot-headlessd"
-  fi
+  ln -sf "$bun_conf" "$live"
+  mode="bun (padrao nesta branch; Rust arquivado na branch rust)"
 fi
 
 echo "openbot-headless ${version:-?} instalado em $root/usr/local/bin/openbot-headless"

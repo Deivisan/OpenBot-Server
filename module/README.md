@@ -66,16 +66,17 @@ Everything is configurable: `OPENBOT_MODULE_STATE` (state dir), `ARCH_ROOT` (chr
 
 ## Host mode
 
-The default host is the Rust `openbot-headlessd` this repository ships
-(`OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd` in
-`/etc/openbot-headless.conf`). Switch with `openbot-host-mode rust|bun|status`:
-`bun` is the rollback — the fork's `packages/server-headless`, kept as the
-protocol reference (see [`../docs/REPOS.md`](../docs/REPOS.md)).
+The default host on this branch is the Bun host — the fork's
+`packages/server-headless` (`bun run packages/server-headless/src/main.ts` in
+`OPENBOT_HEADLESS_WORKDIR`, no `OPENBOT_HEADLESS_HOST_BIN` in the live conf).
+The Rust `openbot-headlessd` is archived on the `rust` branch; switch with
+`openbot-host-mode rust|bun|status` only as a manual rollback (see
+[`../docs/REPOS.md`](../docs/REPOS.md)).
 
-`bun/install.sh` seeds `/etc/openbot-headless-rust.conf` and
-`/etc/openbot-headless-bun.conf` and points the live conf at rust as soon as
-`/usr/local/bin/openbot-headlessd` exists; `openbot-host-mode` creates both on
-demand too, so the switch never answers "sem rust.conf" on a fresh device.
+`bun/install.sh` seeds `/etc/openbot-headless-bun.conf` and
+`/etc/openbot-headless-rust.conf` (rollback) and points the live conf at bun;
+`openbot-host-mode` creates both on demand too, so the switch never answers
+"sem rust.conf" on a fresh device.
 
 ## State
 

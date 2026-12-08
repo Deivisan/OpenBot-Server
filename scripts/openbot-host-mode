@@ -1,8 +1,7 @@
 #!/system/bin/sh
 # openbot-host-mode {rust|bun|status} — escolhe qual host serve o OpenBot.
-#   rust: openbot-headlessd — host padrao entregue por este repo; serve o caminho
-#         remoto completo do app (Signal/WebRTC/auth/RPC/files) e o control socket
-#   bun : packages/server-headless da branch 0850 — referencia de protocolo e rollback
+#   bun : packages/server-headless da branch 0850 — host padrao nesta branch (100% Bun)
+#   rust: openbot-headlessd — arquivado na branch rust; rollback manual, nao padrao
 #
 # Funciona dentro do chroot Arch e tambem do lado Android (detecta /data/arch).
 # OPENBOT_ROOT=<dir> troca a raiz (usado pelo gate no PC); OPENBOT_HOST_MODE_NO_RESTART=1
@@ -58,7 +57,7 @@ case "$MODE" in
     ;;
   status)
     echo "conf -> $(readlink "$CONF" 2>/dev/null || echo 'arquivo regular')"
-    echo "padrao: rust (host entregue); bun = referencia de protocolo + rollback"
+    echo "padrao: bun (100% Bun nesta branch); rust = arquivado na branch rust (rollback manual)"
     for mode in rust bun; do
       [ -f "$R/etc/openbot-headless-$mode.conf" ] || echo "aviso: falta /etc/openbot-headless-$mode.conf (crie com: openbot-host-mode $mode)"
     done
