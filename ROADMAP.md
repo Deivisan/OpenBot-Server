@@ -1,14 +1,12 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at `1f7a0d2` (2026-12-07): the remote path is complete and validated offline
-(pairing → auth → RPC → streaming chat → attachments → interrupt → queue), the gate is
-green, and the host answers **85 % of daily use / 63 % of every screen**, advertising
-**84 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`). The task/thread remainder
-(replies, with-files, requests, waits), the routine batch (flows, results, run-command,
-flow stop, pause reasons, run places, one-shot routines, recovery) and the chat/UI batch
-(agent access, chat colors, unread-from, file search, history delete, user files, memory
-pages, thread search, new-chat, builtin memory, fast-mode models) landed on 2026-12-07,
-each with a unit test and a `remote-e2e` step; the queue persists pending deliveries and
+State at 2026-12-08 (Rust 100% migration in progress): the remote path is complete and
+validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
+queue), the gate is green, and the host answers **~90 % of daily use / ~75 % of every
+screen**, advertising **118 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`).
+The 2026-12-07 batches (task/thread remainder, routines, chat/UI) landed, and the
+2026-12-08 Rust 100% migration added providers/MCP/skills admin and host admin; each
+with a unit test and a `remote-e2e` step; the queue persists pending deliveries and
 `scripts/check-capability-routes.py` fails the gate when an advertised capability misses a
 route.
 
@@ -136,7 +134,7 @@ host has a producer for it*:
 | Context compaction | `context-compact-v1` | **no producer**: the ACP agent exposes no compaction method |
 | Queue window | `queue-window-v1` | **no route**: the contract only marks the capability; the snapshot already carries `position` |
 | Model visibility kept | `model-visibility-kept-v1` | **no producer**: `kept()` filters the app's model registry by `listing === "kept"`; the ACP catalog carries no `listing` metadata, so the only honest answer is an empty list — the capability stays unadvertised |
-| Notification rules | `notification-rules-v1` | **out of scope**: push is refused and the routes read/write per-member rules filtered by visible channels; this host has no member or channel store |
+| Notification rules | `notification-rules-v1` | **deferred to push**: the rules only make sense with push (§5.6, lane running); this host has no member or channel store yet |
 
 **No producer, so never advertised until one exists:** `queue-hold-v1` (provider restart),
 `ui-blocks-v1`/`agent-task-ui-blocks-v1`/`ui-block-*` (agent tool calls),
@@ -144,9 +142,12 @@ host has a producer for it*:
 `routine-results-whatsapp-v1`, `agent-activity`/`conversation-unread`/`queue-window`
 route variants that only aggregate analytics.
 
-Everything else in the 38 unadvertised capability files belongs to a refused family
-(marketplace/install/publish, connectors, browsing memory, claude setup, local servers,
-memory review, audit, safe mode, shared tables, events/webhooks, feedback).
+The remaining unadvertised capability files belong to families still in progress
+(channels/push, desktop/browser/protocol, CRM/email/workflows/credits/mailbox — lanes
+running) or to refused families (marketplace install/publish, browsing memory, claude
+setup, memory review, shared tables, events/webhooks, feedback). Local servers, audit,
+safe mode and connectors left this list on 2026-12-08 — they are served now (HA-4, HA-6,
+HA-8, routes-400-fix).
 
 ## P2 — providers and host admin — REVERSED (2026-12-08, Rust 100%)
 
