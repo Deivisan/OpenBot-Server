@@ -104,6 +104,39 @@ Measured effect with P1 closed: **Threads/tasks/queue ~95 %** (the Tasks tab is 
 tasks/threads/replies/with-files/requests/waits all served); the app-side measured numbers
 stay in `docs/rust-vs-bun.md`.
 
+## P1.5 — what is left in scope (audited 2026-12-07)
+
+Measured against the pinned fork: **546 route literals** in `team-protocol`, of which
+**210 survive** the refused families; **117 were served** before this batch and **zero
+advertised capabilities lacked a route**. Since the routine batch, the remaining
+in-scope surface is small and grouped by *whether the host has a producer for it*:
+
+| Area | Routes / capability | Producer |
+|---|---|---|
+| Agent access | `agent-access-v1` (`/v1/agent-access`, `/set`) | agent settings store |
+| Chat colors | `chat-colors-v1` | settings store |
+| Unread counts | `conversation-unread-from-v1` | `projection_thread_reads` + messages |
+| File search | `conversation-file-search-v1` | message/attachment projections |
+| History delete | `chat-history-v1` (channel routes → honest 404) | thread cleanup |
+| Pending prompts | `pending-prompts-v1` | ACP session (empty until the agent exposes them) |
+| User files | `storage-user-files-v1` | attachment/draft store |
+| New chat / builtin memory | `agent-new-chat-v1`, `agent-builtin-memory-v1` | agent settings |
+| Custom agents | `custom-agents-v1` | agent settings |
+| Approvals | `pending-approval-v1`, `phone-feedback-v1` | ACP permission requests |
+| Context compaction | `context-compact-v1` | ACP session |
+| Thread search | `thread-message-search-v1` | message projections |
+| Queue window | `queue-window-v1` | in-memory queue |
+
+**No producer, so never advertised until one exists:** `queue-hold-v1` (provider restart),
+`ui-blocks-v1`/`agent-task-ui-blocks-v1`/`ui-block-*` (agent tool calls),
+`context-usage-v1` (token accounting), `agent-background-work-v1`, `routine-quiet-answers-v1`,
+`routine-results-whatsapp-v1`, `agent-activity`/`conversation-unread`/`queue-window`
+route variants that only aggregate analytics.
+
+Everything else in the 38 unadvertised capability files belongs to a refused family
+(marketplace/install/publish, connectors, browsing memory, claude setup, local servers,
+memory review, audit, safe mode, shared tables, events/webhooks, feedback).
+
 ## P2 — providers and host admin — REFUSED (2026-12-07)
 
 **Decision: the agent backend is `opencode` and nothing else, and the phone is managed

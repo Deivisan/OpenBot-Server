@@ -89,7 +89,10 @@ Percentages are the share of the app's surface this host answers today. "Daily u
 what a person actually does (pair, chat, attach, search, manage agents); "every screen" counts
 each settings/admin screen as equal. The hard number behind them: **73 capabilities are
 advertised in `GET /v1/compatibility`** (63 before the 2026-12-07 routine/chat batch), and a
-capability is only listed when every route behind it exists.
+capability is only listed when every route behind it exists. An audit on 2026-12-07 found
+**no advertised capability without a route**; what is left in scope (agent access, chat
+colors, unread counts, file search, history delete, pending prompts, user files, approvals)
+is tracked in [`ROADMAP.md`](ROADMAP.md#p15--what-is-left-in-scope-audited-2026-12-07).
 
 | Area | Done |
 |---|---|
