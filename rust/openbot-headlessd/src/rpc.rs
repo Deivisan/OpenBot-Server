@@ -119,6 +119,9 @@ mod routines_once;
 #[path = "routine_flows.rs"]
 mod routine_flows;
 
+#[path = "routine_results.rs"]
+mod routine_results;
+
 #[path = "instructions.rs"]
 mod instructions;
 #[path = "models.rs"]
@@ -815,6 +818,7 @@ async fn dispatch_http(
                         "routine-run-place-v1",
                         "routines-once-v1",
                         "routine-flows-v1",
+                        "routine-results-v1",
                     ],
                     "absent": [],
                 }),
@@ -1783,6 +1787,39 @@ async fn dispatch_http(
         // queue per agent, only for agents that hold deliveries.
         ("POST", ["v1", "agent-active-queues", "list"]) => Ok((
             http_result(200, active_queues::list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Routine results (routine-results-v1): the destinations this host can
+        // post a routine answer into (none: no messaging connector ships here)
+        // and the per-routine destination preference under
+        // <userData>/settings/; all three are admin POSTs in the codec and in
+        // `packages/team-client`, and an update for a connection this host does
+        // not have is a 400 (`invalid_request`). The two reads also answer to
+        // GET for plain clients (routine refs from the query string).
+        ("GET", ["v1", "admin", "routine-results", "options"])
+        | ("POST", ["v1", "admin", "routine-results", "options"]) => Ok((
+            http_result(200, routine_results::options()),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "routine-results", "destination"]) => Ok((
+            http_result(200, routine_results::destination(ctx, &body)?),
+            Vec::new(),
+        )),
+        ("GET", ["v1", "admin", "routine-results", "destination"]) => {
+            let query_body = json!({
+                "agentId": query_get(&query, "agentId"),
+                "routineId": query_get(&query, "routineId"),
+            });
+            Ok((
+                http_result(200, routine_results::destination(ctx, &query_body)?),
+                Vec::new(),
+            ))
+        }
+        ("POST", ["v1", "admin", "routine-results", "destination", "update"]) => Ok((
+            http_result(
+                200,
+                routine_results::update_destination(ctx, &body).await?,
+            ),
             Vec::new(),
         )),
         // Cache/compaction settings the app edits (prompt-cache-ttl-v1 +
