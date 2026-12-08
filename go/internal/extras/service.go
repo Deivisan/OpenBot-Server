@@ -371,6 +371,12 @@ func (s *Service) handleHermesApply(ctx context.Context, req Request) (any, erro
 	if err := json.Unmarshal(staged.Preview, &preview); err != nil {
 		return nil, err
 	}
+	// Validate the request before the capability check: an empty (or
+	// over-max) profile selection is an invalid request, not an
+	// unsupported host.
+	if len(input.Profiles) == 0 || len(input.Profiles) > HermesMaxProfiles {
+		return nil, errInvalid("invalid Hermes profile selection")
+	}
 	if s.HermesCreator == nil {
 		return nil, errUnsupported("Hermes import is not supported by this host")
 	}

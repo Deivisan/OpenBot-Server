@@ -55,13 +55,15 @@ func TestCheckValidateGuard(t *testing.T) {
 	}
 
 	// Unannounced routes without a handler pass: they are declared,
-	// not announced.
+	// not announced. Validate checks the full manifest, so the
+	// unannounced routes ride along with the full service table
+	// (whose announced routes all have handlers).
 	unannounced := []extras.Route{
 		{Method: "POST", Path: "/v1/agent-import/stage", Capability: "agent-import-v1"},
 		{Method: "POST", Path: "/v1/hermes-import/read", Capability: "hermes-import-v1"},
 	}
-	if err := extras.Validate(unannounced); err != nil {
-		t.Errorf("Validate(unannounced, no handlers) = %v, want nil", err)
+	if err := extras.Validate(append(svc.Routes(), unannounced...)); err != nil {
+		t.Errorf("Validate(service + unannounced, no handlers) = %v, want nil", err)
 	}
 
 	// Every manifest route appears in the service route table.

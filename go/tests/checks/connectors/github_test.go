@@ -214,7 +214,7 @@ func TestCheckGitHubPollAuthorizes(t *testing.T) {
 	if _, err := svc.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	svc.StartPolling(ctx)
+	svc.StartPolling()
 
 	deadline := time.Now().Add(15 * time.Second)
 	for {
@@ -323,7 +323,7 @@ func TestCheckGitHubRepositoriesHonest(t *testing.T) {
 	if _, err := svc.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	svc.StartPolling(ctx)
+	svc.StartPolling()
 	deadline := time.Now().Add(15 * time.Second)
 	for svc.Status().State != "connected" && time.Now().Before(deadline) {
 		time.Sleep(100 * time.Millisecond)
