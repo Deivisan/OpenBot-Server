@@ -2632,6 +2632,29 @@ async fn harness_crud_extras(
             key: "",
             extra: None,
         },
+        // Host restart: the handler arms the restart signal, which the
+        // sim never waits on, so the check is safe here (the real exit
+        // only happens in main.rs).
+        RouteCheck {
+            name: "extras-host-restart",
+            method: "POST",
+            path: "/v1/admin/host/restart".into(),
+            body: json!({}),
+            status: 200,
+            key: "",
+            extra: None,
+        },
+        // Server safe-mode: this host never enters safe mode, so the
+        // honest answer is a 400 (expected 4xx rows go through xreject).
+        RouteCheck {
+            name: "extras-server-safe-mode",
+            method: "GET",
+            path: "/v1/server/safe-mode".into(),
+            body: json!({}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
         RouteCheck {
             name: "extras-agent-access",
             method: "POST",
