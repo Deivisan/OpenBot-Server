@@ -7,12 +7,11 @@ import (
 	"unicode/utf8"
 )
 
-// Store is the minimal read surface the Team API needs. It is deliberately
-// narrow: the real implementation lives in `internal/store` (built in
-// parallel by another lane) against the same SQLite projections the Bun
-// host writes. This interface is the contract the store lane must satisfy;
-// reconcile the two by making `internal/store` implement it, keeping these
-// semantics:
+// Store is the read/write surface the Team API needs. It is deliberately
+// narrow: the real implementation lives in `internal/store` (SQLite
+// projections the Bun host writes) behind the `SQLStore` adapter in
+// `sqlstore.go`; the semantics below are the contract that adapter must
+// satisfy:
 //
 //   - ListAgents reads `projection_agents` (`agent_id, thread_id, model,
 //     updated_at, agent_json`), ordered by `sort_order ASC, agent_id ASC`,
@@ -26,20 +25,237 @@ import (
 //     task values in wire shape. An unknown agent is ErrAgentNotFound; a
 //     database that predates the registry table lists as empty (no error).
 //     The public task id is COALESCE(legacy_task_id, thread_id).
-//
-// Reconciliation note (2026-12-08): the store lane owns the SQL, the
-// driver choice (modernc.org/sqlite, pure Go, cross-compiles to arm64)
-// and the obk1 envelope. If its method names differ, adapt this interface
-// (not the handlers) and keep the semantics above.
+//   - RequireAgent returns the agent's current thread id from
+//     `projection_agents` (ErrAgentNotFound when unknown). The thread id
+//     may be empty when the agent has no conversation yet; that is not
+//     an unknown agent.
+//   - ResolveTaskThread resolves a public taskId to its thread id: a
+//     direct hit on `projection_threads` first, then the registry
+//     (`legacy_task_id`, or the thread id when the legacy id is null).
+//     Unknown agent is ErrAgentNotFound; unknown task is ErrTaskNotFound.
+//   - CanonicalTaskID returns COALESCE(legacy_task_id, thread_id) for a
+//     thread, falling back to fallback when the registry has no row.
+//   - ThreadMeta reads `last_event_sequence` and `active_turn_id` from
+//     `projection_threads`; a missing thread reads as revision 0 and no
+//     active turn.
+//   - TaskRow loads one registry row by public taskId (same resolution as
+//     ResolveTaskThread); unknown agent is ErrAgentNotFound, unknown task
+//     is ErrTaskNotFound.
+//   - MessageRow loads one row of `projection_thread_messages`; nil, nil
+//     when the message is not in the thread.
+//   - ListMessages lists message rows newest-first (page order key
+//     descending). before limits the page to rows strictly below that
+//     order key (nil = from the top); limit caps the rows returned.
+//   - ReadState / ListReadStates compute the read state
+//     (`{taskId, unreadCount, firstUnreadMessageId, throughMessageId}`):
+//     unread means visible non-user messages after the stored cursor
+//     (thought rows and commentary excluded, mirroring the Bun unread
+//     filter); a cursor pointing at a gone message resets to the latest
+//     message, and no cursor means everything is unread.
+//   - MarkRead moves the read cursor forward to throughID (never
+//     backwards; an unknown boundary leaves the state unchanged) and
+//     returns the resulting state.
+//   - RenameThread renames a thread: `projection_threads` title plus the
+//     registry title (`title_source = 'user'`).
+//   - DeleteThread deletes a thread and its messages, pins, read state
+//     and agent-written child rows; when the thread is the agent's
+//     current one the agent is repointed at another live thread first
+//     (or a fresh thread is rotated when it was the only one).
+//   - CloseTask archives a task (`archived_at` = now, outcome defaults
+//     to `completed`); ReopenTask clears both.
+//   - SearchMessages searches visible message text (LIKE on the
+//     lowercased collapsed text, event/routine noise excluded, archived
+//     side threads and channel threads skipped); agentID nil searches
+//     every agent.
+//   - ListPins returns the pinned messages of the agent's current
+//     thread; SetPin pins or unpins one message there (max 50 pins).
 type Store interface {
 	ListAgents(ctx context.Context) ([]json.RawMessage, error)
 	Agent(ctx context.Context, id string) (json.RawMessage, bool, error)
 	ListTasks(ctx context.Context, agentID string) ([]Task, error)
+	RequireAgent(ctx context.Context, agentID string) (string, error)
+	ResolveTaskThread(ctx context.Context, agentID, taskID string) (string, error)
+	CanonicalTaskID(ctx context.Context, threadID, fallback string) (string, error)
+	ThreadMeta(ctx context.Context, agentID, threadID string) (uint64, *string, error)
+	TaskRow(ctx context.Context, agentID, taskID string) (Task, error)
+	MessageRow(ctx context.Context, threadID, messageID string) (*MessageRow, error)
+	ListMessages(ctx context.Context, threadID string, before *OrderKey, limit int) ([]MessageRow, error)
+	ReadState(ctx context.Context, taskID, threadID string) (ReadState, error)
+	ListReadStates(ctx context.Context, agentID string) ([]ReadState, error)
+	MarkRead(ctx context.Context, taskID, threadID, throughID string) (ReadState, error)
+	RenameThread(ctx context.Context, agentID, threadID, title string) error
+	DeleteThread(ctx context.Context, agentID, threadID string) error
+	CloseTask(ctx context.Context, agentID, threadID string) error
+	ReopenTask(ctx context.Context, agentID, threadID string) error
+	SearchMessages(ctx context.Context, query string, agentID *string, offset, limit int) (int, []SearchHit, error)
+	ListPins(ctx context.Context, agentID string) ([]Pin, error)
+	SetPin(ctx context.Context, agentID, threadID, messageID string, pinned bool) error
 }
 
 // ErrAgentNotFound marks an unknown agent id. Handlers map it to
 // 404 `agent_not_found`.
 var ErrAgentNotFound = errAgentNotFound()
+
+// ErrTaskNotFound marks an unknown task id. Handlers map it to
+// 404 `not_found`.
+var ErrTaskNotFound = &Error{Code: "not_found", Message: "task not found", Status: 404}
+
+// ErrMessageNotFound marks an unknown message id. Handlers map it to
+// 404 `not_found`.
+var ErrMessageNotFound = &Error{Code: "not_found", Message: "message not found", Status: 404}
+
+// MessageRow is one raw row of `projection_thread_messages`. Nullable
+// grouping columns are nil pointers; the order key applies the COALESCE
+// defaults of the Rust host (see OrderKey).
+type MessageRow struct {
+	MessageID   string
+	TurnID      string
+	Author      string
+	Status      string
+	CreatedAt   string
+	Ordinal     int64
+	GroupStart  *string
+	GroupFirst  *int64
+	GroupID     *string
+	TurnRank    *int64
+	MessageJSON string
+}
+
+// OrderKey is the 7-component page order key of a message row
+// (`COALESCE(group_start, created_at), COALESCE(group_first, ordinal),
+// COALESCE(group_id, ”), COALESCE(turn_rank, 0), created_at, ordinal,
+// message_id`), mirroring the Rust host's PAGE_ORDER_KEY. Comparison is
+// lexicographic, matching SQLite BINARY collation on the text fields.
+type OrderKey struct {
+	GroupStart string
+	GroupFirst int64
+	GroupID    string
+	TurnRank   int64
+	CreatedAt  string
+	Ordinal    int64
+	MessageID  string
+}
+
+// Compare orders two keys: -1 when k sorts before o, 0 when equal, 1 after.
+func (k OrderKey) Compare(o OrderKey) int {
+	if k.GroupStart != o.GroupStart {
+		if k.GroupStart < o.GroupStart {
+			return -1
+		}
+		return 1
+	}
+	if k.GroupFirst != o.GroupFirst {
+		if k.GroupFirst < o.GroupFirst {
+			return -1
+		}
+		return 1
+	}
+	if k.GroupID != o.GroupID {
+		if k.GroupID < o.GroupID {
+			return -1
+		}
+		return 1
+	}
+	if k.TurnRank != o.TurnRank {
+		if k.TurnRank < o.TurnRank {
+			return -1
+		}
+		return 1
+	}
+	if k.CreatedAt != o.CreatedAt {
+		if k.CreatedAt < o.CreatedAt {
+			return -1
+		}
+		return 1
+	}
+	if k.Ordinal != o.Ordinal {
+		if k.Ordinal < o.Ordinal {
+			return -1
+		}
+		return 1
+	}
+	if k.MessageID != o.MessageID {
+		if k.MessageID < o.MessageID {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+// OrderKey returns the page order key of the row, with the COALESCE
+// defaults applied.
+func (r MessageRow) OrderKey() OrderKey {
+	key := OrderKey{
+		CreatedAt: r.CreatedAt,
+		Ordinal:   r.Ordinal,
+		MessageID: r.MessageID,
+	}
+	if r.GroupStart != nil {
+		key.GroupStart = *r.GroupStart
+	} else {
+		key.GroupStart = r.CreatedAt
+	}
+	if r.GroupFirst != nil {
+		key.GroupFirst = *r.GroupFirst
+	} else {
+		key.GroupFirst = r.Ordinal
+	}
+	if r.GroupID != nil {
+		key.GroupID = *r.GroupID
+	}
+	if r.TurnRank != nil {
+		key.TurnRank = *r.TurnRank
+	}
+	return key
+}
+
+// ConversationMessage is one message in the wire shape the chat pages
+// serve (`ConversationMessage`): id, text (truncated at 50_000 chars),
+// createdAt, author, status, and turnId when present. Thought rows,
+// messages without text and authors outside user/assistant/agent are
+// never projected.
+type ConversationMessage struct {
+	ID        string  `json:"id"`
+	Text      string  `json:"text"`
+	CreatedAt string  `json:"createdAt"`
+	Author    string  `json:"author"`
+	Status    string  `json:"status"`
+	TurnID    *string `json:"turnId,omitempty"`
+}
+
+// ReadState is one thread's read state (`ConversationReadState`).
+type ReadState struct {
+	TaskID               string  `json:"taskId"`
+	UnreadCount          int     `json:"unreadCount"`
+	FirstUnreadMessageID *string `json:"firstUnreadMessageId"`
+	ThroughMessageID     *string `json:"throughMessageId"`
+}
+
+// Pin is one pinned message of the `message-pins-v1` snapshot. The Rust
+// host always answers taskId/sender/senderAgentId as null; pinnedBy is
+// `{kind:"person", sender:null}` or `{kind:"agent", agentId}`.
+type Pin struct {
+	MessageID     string  `json:"messageId"`
+	TaskID        *string `json:"taskId"`
+	ThreadTitle   *string `json:"threadTitle"`
+	PinnedAt      string  `json:"pinnedAt"`
+	PinnedBy      any     `json:"pinnedBy"`
+	Author        string  `json:"author"`
+	Sender        any     `json:"sender"`
+	SenderAgentID *string `json:"senderAgentId"`
+	CreatedAt     string  `json:"createdAt"`
+	Text          string  `json:"text"`
+}
+
+// SearchHit is one `thread-message-search-v1` result: the agent, the
+// projected message and the thread's task id (null when the thread has
+// no task row).
+type SearchHit struct {
+	AgentID string              `json:"agentId"`
+	Message ConversationMessage `json:"message"`
+	TaskID  *string             `json:"taskId"`
+}
 
 // Task is one live task (thread) in wire shape, mirroring the Rust
 // `task_value` (`crates/openbot-features-a/src/tasks.rs`): the fields the

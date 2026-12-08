@@ -36,6 +36,62 @@ func listTasks(store Store) Handler {
 	}
 }
 
+// readTask serves POST /v1/agent-tasks/read `{agentId, taskId}` ->
+// the conversation snapshot (task read = conversation read).
+func readTask(store Store) Handler {
+	return func(ctx context.Context, req Request) (Result, error) {
+		agentID, taskID, err := decodeTaskRef(req.Body)
+		if err != nil {
+			return Result{}, err
+		}
+		task, err := store.TaskRow(ctx, agentID, taskID)
+		if err != nil {
+			return Result{}, err
+		}
+		conversation, err := loadConversation(ctx, store, agentID, task.ThreadID)
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{Status: http.StatusOK, Body: conversation}, nil
+	}
+}
+
+// closeTask serves POST /v1/agent-tasks/close `{agentId, taskId}` -> `{}`.
+func closeTask(store Store) Handler {
+	return func(ctx context.Context, req Request) (Result, error) {
+		agentID, taskID, err := decodeTaskRef(req.Body)
+		if err != nil {
+			return Result{}, err
+		}
+		task, err := store.TaskRow(ctx, agentID, taskID)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := store.CloseTask(ctx, agentID, task.ThreadID); err != nil {
+			return Result{}, err
+		}
+		return Result{Status: http.StatusOK, Body: map[string]any{}}, nil
+	}
+}
+
+// reopenTask serves POST /v1/agent-tasks/reopen `{agentId, taskId}` -> `{}`.
+func reopenTask(store Store) Handler {
+	return func(ctx context.Context, req Request) (Result, error) {
+		agentID, taskID, err := decodeTaskRef(req.Body)
+		if err != nil {
+			return Result{}, err
+		}
+		task, err := store.TaskRow(ctx, agentID, taskID)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := store.ReopenTask(ctx, agentID, task.ThreadID); err != nil {
+			return Result{}, err
+		}
+		return Result{Status: http.StatusOK, Body: map[string]any{}}, nil
+	}
+}
+
 // decodeAgentID extracts a single `agentId` from a request body that must
 // contain exactly that key.
 func decodeAgentID(body json.RawMessage) (string, error) {
@@ -61,23 +117,56 @@ func decodeAgentID(body json.RawMessage) (string, error) {
 }
 
 // routes is the route table: the single source of truth the dispatcher
-// and the capability manifest are generated from. Handlers are real for
-// the first batch; the remaining `agent-tasks-v1` and `agent-threads-v1`
-// routes are declared with a nil handler so they answer an honest 400
-// instead of a misleading 404, and their capabilities stay unannounced
-// until a producer exists.
+// and the capability manifest are generated from. Served routes have a
+// real producer; declared routes with a nil handler answer an honest 400
+// and their capability stays unannounced until a producer exists:
+//
+//   - agent-tasks start/send/stop need the ACP client (P1).
+//   - agent-thread-queue / agent-active-queues / agent-queue-task need
+//     the in-memory queue runtime (not in the Go host yet).
+//   - agent-thread-files start/send need the ACP client plus the binary
+//     file-transfer path (attachments are staged bytes, not JSON).
+//   - agent-session-settings read/set/reset need the ACP configOptions
+//     (P1).
+//   - the routines REST routes need the routines store validation plus
+//     the scheduler runtime that makes routines fire.
 func routes(store Store) []Route {
 	return []Route{
 		{Method: "GET", Pattern: "/v1/agents", Handler: listAgents(store)},
 		{Method: "GET", Pattern: "/v1/agents/{id}", Handler: readAgent(store)},
 		{Method: "POST", Pattern: "/v1/agent-tasks/list", Capability: "agent-tasks-v1", Handler: listTasks(store)},
-		{Method: "POST", Pattern: "/v1/agent-tasks/read", Capability: "agent-tasks-v1"},
+		{Method: "POST", Pattern: "/v1/agent-tasks/read", Capability: "agent-tasks-v1", Handler: readTask(store)},
 		{Method: "POST", Pattern: "/v1/agent-tasks/start", Capability: "agent-tasks-v1"},
 		{Method: "POST", Pattern: "/v1/agent-tasks/send", Capability: "agent-tasks-v1"},
 		{Method: "POST", Pattern: "/v1/agent-tasks/stop", Capability: "agent-tasks-v1"},
-		{Method: "POST", Pattern: "/v1/agent-tasks/close", Capability: "agent-tasks-v1"},
-		{Method: "POST", Pattern: "/v1/agent-tasks/reopen", Capability: "agent-tasks-v1"},
-		{Method: "POST", Pattern: "/v1/agent-threads/rename", Capability: "agent-threads-v1"},
-		{Method: "POST", Pattern: "/v1/agent-threads/delete", Capability: "agent-threads-v1"},
+		{Method: "POST", Pattern: "/v1/agent-tasks/close", Capability: "agent-tasks-v1", Handler: closeTask(store)},
+		{Method: "POST", Pattern: "/v1/agent-tasks/reopen", Capability: "agent-tasks-v1", Handler: reopenTask(store)},
+		{Method: "POST", Pattern: "/v1/agent-threads/rename", Capability: "agent-threads-v1", Handler: renameThread(store)},
+		{Method: "POST", Pattern: "/v1/agent-threads/delete", Capability: "agent-threads-v1", Handler: deleteThread(store)},
+		{Method: "POST", Pattern: "/v1/agent-threads/reads", Capability: "agent-thread-reads-v1", Handler: listThreadReads(store)},
+		{Method: "POST", Pattern: "/v1/agent-threads/read", Capability: "agent-thread-reads-v1", Handler: markThreadRead(store)},
+		{Method: "POST", Pattern: "/v1/agent-threads/read-older", Capability: "agent-thread-pages-v1", Handler: readOlder(store)},
+		{Method: "POST", Pattern: "/v1/messages/search-threads", Capability: "thread-message-search-v1", Handler: searchMessages(store)},
+		{Method: "POST", Pattern: "/v1/message-pins/list", Capability: "message-pins-v1", Handler: listMessagePins(store)},
+		{Method: "POST", Pattern: "/v1/message-pins/set", Capability: "message-pins-v1", Handler: setMessagePin(store)},
+		{Method: "POST", Pattern: "/v1/message-pins/read-thread", Capability: "message-pins-v1", Handler: readPinnedThread(store)},
+		{Method: "POST", Pattern: "/v1/agent-thread-queue/list", Capability: "agent-thread-queue-v1"},
+		{Method: "POST", Pattern: "/v1/agent-thread-queue/reorder", Capability: "agent-thread-queue-v1"},
+		{Method: "POST", Pattern: "/v1/agent-active-queues/list", Capability: "agent-active-queues-v1"},
+		{Method: "POST", Pattern: "/v1/agent-tasks/from-queued-message", Capability: "agent-queue-task-v1"},
+		{Method: "POST", Pattern: "/v1/agent-threads/start-with-files", Capability: "agent-thread-files-v1"},
+		{Method: "POST", Pattern: "/v1/agent-threads/send-with-files", Capability: "agent-thread-files-v1"},
+		{Method: "POST", Pattern: "/v1/admin/agents/session-settings", Capability: "agent-session-settings-v1"},
+		{Method: "POST", Pattern: "/v1/admin/agents/session-settings/set", Capability: "agent-session-settings-v1"},
+		{Method: "POST", Pattern: "/v1/admin/agents/session-settings/reset", Capability: "agent-session-settings-v1"},
+		{Method: "GET", Pattern: "/v1/agents/{id}/routines"},
+		{Method: "POST", Pattern: "/v1/agents/{id}/routines"},
+		{Method: "PATCH", Pattern: "/v1/agents/{id}/routines/{routine_id}"},
+		{Method: "DELETE", Pattern: "/v1/agents/{id}/routines/{routine_id}"},
+		{Method: "POST", Pattern: "/v1/agents/{id}/routines/{routine_id}/test"},
+		{Method: "GET", Pattern: "/v1/agents/{id}/routines/{routine_id}/runs"},
+		{Method: "POST", Pattern: "/v1/routines-once/list", Capability: "routines-once-v1"},
+		{Method: "POST", Pattern: "/v1/routines-once/create", Capability: "routines-once-v1"},
+		{Method: "POST", Pattern: "/v1/routines-once/update", Capability: "routines-once-v1"},
 	}
 }
