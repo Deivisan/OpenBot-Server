@@ -1,0 +1,151 @@
+package e2e
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+)
+
+// RPCRequest is the wire frame the phone sends on the rpc channel to ask
+// the host for an HTTP-style Team API call. It mirrors the Rust app_sim
+// `http.request` frame (version 2).
+type RPCRequest struct {
+	Version   int        `json:"version"`
+	Type      string     `json:"type"`
+	RequestID string     `json:"requestId"`
+	Operation string     `json:"operation"`
+	Payload   RPCPayload `json:"payload"`
+}
+
+// RPCPayload is the http.request payload: method + path + body, plus the
+// capabilities the phone claims and, for attachment uploads, the staged
+// transfer id.
+type RPCPayload struct {
+	Method         string          `json:"method"`
+	Path           string          `json:"path"`
+	Body           json.RawMessage `json:"body"`
+	Capabilities   []string        `json:"capabilities,omitempty"`
+	BodyTransferID string          `json:"bodyTransferId,omitempty"`
+	ContentType    string          `json:"contentType,omitempty"`
+}
+
+// RPCResponse is the wire frame the host sends back on the rpc channel.
+// Exactly one of Result / Error is set.
+type RPCResponse struct {
+	Version   int        `json:"version"`
+	Type      string     `json:"type"`
+	RequestID string     `json:"requestId"`
+	Result    *RPCResult `json:"result,omitempty"`
+	Error     *RPCError  `json:"error,omitempty"`
+}
+
+// RPCResult is the host's answer: an HTTP status, a JSON body, and (for
+// attachment downloads) the file metadata.
+type RPCResult struct {
+	Status int             `json:"status"`
+	Body   json.RawMessage `json:"body,omitempty"`
+	File   *FileMeta       `json:"file,omitempty"`
+}
+
+// RPCError is the host's error frame.
+type RPCError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// FileMeta is the attachment metadata of a download result.
+type FileMeta struct {
+	Size int64  `json:"size"`
+	Name string `json:"name,omitempty"`
+}
+
+// EventFrame is one event on the events channel: a typed payload the app
+// consumes (agent_message_chunk, turn-completed, ...).
+type EventFrame struct {
+	Version int            `json:"version"`
+	Type    string         `json:"type"`
+	Payload map[string]any `json:"payload"`
+}
+
+// MarshalRPCRequest builds one http.request frame.
+func MarshalRPCRequest(requestID, method, path string, body any) ([]byte, error) {
+	bodyRaw, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("e2e: rpc body: %w", err)
+	}
+	frame := RPCRequest{
+		Version:   2,
+		Type:      "request",
+		RequestID: requestID,
+		Operation: "http.request",
+		Payload: RPCPayload{
+			Method:       method,
+			Path:         path,
+			Body:         bodyRaw,
+			Capabilities: []string{"capability-baseline-v1", "long-capability-lists-v1"},
+		},
+	}
+	return json.Marshal(frame)
+}
+
+// MarshalRPCResponse builds one http.request response frame.
+func MarshalRPCResponse(requestID string, status int, body any) ([]byte, error) {
+	bodyRaw, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("e2e: rpc response body: %w", err)
+	}
+	frame := RPCResponse{
+		Version:   2,
+		Type:      "response",
+		RequestID: requestID,
+		Result:    &RPCResult{Status: status, Body: bodyRaw},
+	}
+	return json.Marshal(frame)
+}
+
+// MarshalRPCError builds one http.request error frame.
+func MarshalRPCError(requestID, code, message string) ([]byte, error) {
+	frame := RPCResponse{
+		Version:   2,
+		Type:      "response",
+		RequestID: requestID,
+		Error:     &RPCError{Code: code, Message: message},
+	}
+	return json.Marshal(frame)
+}
+
+// MarshalEvent builds one event frame for the events channel.
+func MarshalEvent(payload map[string]any) ([]byte, error) {
+	return json.Marshal(EventFrame{Version: 2, Type: "event", Payload: payload})
+}
+
+// encodeFileChunk encodes one file-transfer chunk (app_sim
+// encode_file_chunk): [0x02, id_len, id, offset (8 bytes BE), payload].
+func encodeFileChunk(transferID string, offset uint64, data []byte) []byte {
+	id := []byte(transferID)
+	out := make([]byte, 0, 10+len(id)+len(data))
+	out = append(out, 2)
+	out = append(out, byte(len(id)))
+	out = append(out, id...)
+	var off [8]byte
+	binary.BigEndian.PutUint64(off[:], offset)
+	out = append(out, off[:]...)
+	out = append(out, data...)
+	return out
+}
+
+// decodeFileChunk parses one file-transfer chunk, mirroring
+// assemble_file_chunks in app_sim.rs.
+func decodeFileChunk(frame []byte) (transferID string, offset uint64, payload []byte, err error) {
+	if len(frame) < 12 || frame[0] != 2 {
+		return "", 0, nil, fmt.Errorf("e2e: bad file chunk (len %d, first byte %d)", len(frame), frame[0])
+	}
+	idLen := int(frame[1])
+	if idLen == 0 || len(frame) < 10+idLen {
+		return "", 0, nil, fmt.Errorf("e2e: bad file chunk id length %d", idLen)
+	}
+	transferID = string(frame[2 : 2+idLen])
+	offset = binary.BigEndian.Uint64(frame[2+idLen : 10+idLen])
+	payload = frame[10+idLen:]
+	return transferID, offset, payload, nil
+}
