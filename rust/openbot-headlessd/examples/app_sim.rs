@@ -2971,6 +2971,15 @@ async fn harness_crud_extras(
             key: "",
             extra: None,
         },
+        RouteCheck {
+            name: "extras-host-appearance",
+            method: "POST",
+            path: "/v1/admin/host/appearance".into(),
+            body: json!({"appearance": {"shape": "squircle", "color": "#00ff88"}}),
+            status: 200,
+            key: "",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 

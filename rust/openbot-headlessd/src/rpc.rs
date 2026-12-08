@@ -155,6 +155,12 @@ mod provider_accounts;
 // none of it. See src/host_surface.rs.
 #[path = "host_surface.rs"]
 mod host_surface;
+// Host admin settings (`POST /v1/admin/host/appearance`,
+// `POST /v1/admin/host/personality/update`, `POST /v1/admin/host/identity`):
+// persisted in settings sections, announced — every route of each codec
+// is served. See src/host_admin.rs.
+#[path = "host_admin.rs"]
+mod host_admin;
 // Connector status (`POST /v1/admin/connectors/<name>/status`, WhatsApp
 // `link/state` instead of `status`): each connector's honest
 // disconnected shape, deliberately not announced — no connector is
@@ -941,6 +947,7 @@ async fn dispatch_http(
                         "routine-results-v1",
                         "pending-approval-v1",
                         "pending-prompts-v1",
+                        "host-appearance-v1",
                     ],
                     "absent": [],
                 }),
@@ -2635,6 +2642,13 @@ async fn dispatch_http(
         )),
         ("POST", ["v1", "client", "focus"]) => Ok((
             http_result(200, host_surface::client_focus(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Host admin appearance (`host-appearance-v1`): the app sets the
+        // server appearance; the value is stored in a settings section.
+        // See src/host_admin.rs.
+        ("POST", ["v1", "admin", "host", "appearance"]) => Ok((
+            http_result(200, host_admin::appearance(ctx, &body).await?),
             Vec::new(),
         )),
         // Connector status (`POST /v1/admin/connectors/<name>/status`, 1
