@@ -39,6 +39,8 @@
 //! tests share exactly one shape-deriving path.
 
 use openbot_core::*;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 /// Preference file name (under `<userData>/settings/`; see permission notes in
 /// the module doc).
