@@ -1,12 +1,16 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at `72fc9a7` (2026-12-07): the remote path is complete and validated offline
+State at `1f7a0d2` (2026-12-07): the remote path is complete and validated offline
 (pairing → auth → RPC → streaming chat → attachments → interrupt → queue), the gate is
 green, and the host answers **85 % of daily use / 63 % of every screen**, advertising
-**73 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`). The task/thread remainder
-(replies, with-files, requests, waits) and the routine batch (flows, results, run-command,
-flow stop, pause reasons, run places, one-shot routines, recovery) landed on 2026-12-07,
-each with a unit test and a `remote-e2e` step; the queue now persists pending deliveries.
+**82 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`). The task/thread remainder
+(replies, with-files, requests, waits), the routine batch (flows, results, run-command,
+flow stop, pause reasons, run places, one-shot routines, recovery) and the chat/UI batch
+(agent access, chat colors, unread-from, file search, history delete, user files, memory
+pages, thread search, new-chat, builtin memory, fast-mode models) landed on 2026-12-07,
+each with a unit test and a `remote-e2e` step; the queue persists pending deliveries and
+`scripts/check-capability-routes.py` fails the gate when an advertised capability misses a
+route.
 
 This file is the queue of what is left, ordered by what a person notices first. It is
 not a wish list: every item names the route or the file it touches.
@@ -107,9 +111,12 @@ stay in `docs/rust-vs-bun.md`.
 ## P1.5 — what is left in scope (audited 2026-12-07)
 
 Measured against the pinned fork: **546 route literals** in `team-protocol`, of which
-**210 survive** the refused families; **117 were served** before this batch and **zero
-advertised capabilities lacked a route**. Since the routine batch, the remaining
-in-scope surface is small and grouped by *whether the host has a producer for it*:
+**210 survive** the refused families. A second audit (2026-12-07) checked *every* route of
+every advertised capability and found four holes (`agent-memories-v1` page/selection/
+inclusion and `agent-fast-mode-v1` models); they are served now, and
+`scripts/check-capability-routes.py` (wired into `scripts/verify-headless.sh`) keeps that
+class of bug from coming back. The remaining in-scope surface is grouped by *whether the
+host has a producer for it*:
 
 | Area | Routes / capability | Producer |
 |---|---|---|
@@ -120,12 +127,14 @@ in-scope surface is small and grouped by *whether the host has a producer for it
 | ~~History delete~~ **done** | `chat-history-v1` (channel routes → honest 404) | thread cleanup |
 | Pending prompts | `pending-prompts-v1` — route answers `{prompts: []}`, **not advertised** | ACP session exposes nothing |
 | ~~User files~~ **done** | `storage-user-files-v1` | attachment/draft store |
-| New chat / builtin memory | `agent-new-chat-v1`, `agent-builtin-memory-v1` | agent settings |
-| Custom agents | `custom-agents-v1` | agent settings |
-| Approvals | `pending-approval-v1`, `phone-feedback-v1` | ACP permission requests |
-| Context compaction | `context-compact-v1` | ACP session |
-| Thread search | `thread-message-search-v1` | message projections |
-| Queue window | `queue-window-v1` | in-memory queue |
+| ~~New chat / builtin memory~~ **done** | `agent-new-chat-v1`, `agent-builtin-memory-v1` | agent settings store |
+| Custom agents | `custom-agents-v1` → **honest 400**, not advertised (the Bun host does the same without a spawner) | no spawner |
+| ~~Thread search~~ **done** | `thread-message-search-v1` | message projections |
+| ~~Memory pages~~ **done** | `agent-memories-v1` page/selection/inclusion + `DELETE` clear-all | `projection_agent_memories` + `agent_memory_selections` |
+| ~~Fast-mode models~~ **done** | `agent-fast-mode-v1` `/models` → `{models: []}` (ACP has no service tiers) | ACP model cache |
+| Approvals | `pending-approval-v1`, `phone-feedback-v1` | **no producer**: the ACP client answers `session/request_permission` immediately and the codec has no reply route |
+| Context compaction | `context-compact-v1` | **no producer**: the ACP agent exposes no compaction method |
+| Queue window | `queue-window-v1` | **no route**: the contract only marks the capability; the snapshot already carries `position` |
 
 **No producer, so never advertised until one exists:** `queue-hold-v1` (provider restart),
 `ui-blocks-v1`/`agent-task-ui-blocks-v1`/`ui-block-*` (agent tool calls),

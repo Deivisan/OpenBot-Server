@@ -88,7 +88,7 @@ A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode 
 As porcentagens são a fatia da superfície do app que este host responde hoje. "Uso diário"
 pesa o que a pessoa realmente faz (parear, conversar, anexar, buscar, gerenciar agentes);
 "todas as telas" trata cada tela de ajuste/admin como igual. O número duro por trás delas:
-**79 capabilities anunciadas em `GET /v1/compatibility`** (73 antes da leva de chat/UI de
+**82 capabilities anunciadas em `GET /v1/compatibility`** (73 antes da leva de chat/UI de
 2026-12-07), e uma capability só é anunciada quando todas as rotas dela existem. Auditoria
 de 2026-12-07: **nenhuma capability anunciada sem rota**; o que resta em escopo (agent
 access, chat colors, unread, busca de arquivo, apagar histórico, prompts, user files,

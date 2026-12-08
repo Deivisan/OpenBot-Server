@@ -112,16 +112,24 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **79 capabilities anunciadas** (73 antes da leva de chat/UI de 2026-12-07;
+- Rust — **82 capabilities anunciadas** (73 antes da leva de chat/UI de 2026-12-07;
   array em `src/rpc.rs`), de 294 codecs v1 do app. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
   `agent-plan-card-v1`, `routine-recovery-v1`, flow-stop/run-command/pause-reasons/
   run-places, `routines-once-v1`, `routine-flows-v1`, `routine-results-v1`,
   `agent-active-queues-v1`, `agent-access-v1`, `chat-colors-v1`,
-  `conversation-unread-from-v1`, `conversation-file-search-v1`, `storage-user-files-v1` e
-  `chat-history-v1` (com 404 honesto nas rotas de canal).
+  `conversation-unread-from-v1`, `conversation-file-search-v1`, `storage-user-files-v1`,
+  `chat-history-v1` (com 404 honesto nas rotas de canal), `thread-message-search-v1`,
+  `agent-new-chat-v1` e `agent-builtin-memory-v1`. Auditoria rota-a-rota em 2026-12-07
+  fechou os furos de capabilities **já anunciadas**: `agent-memories-v1` ganhou
+  page/selection/inclusion (+ `DELETE` clear-all) e `agent-fast-mode-v1` ganhou
+  `/models` (`{models: []}`: o ACP não carrega service tier). `custom-agents-v1`
+  responde **400 honesto** (sem spawner; paridade com o Bun) e não é anunciada.
   `pending-prompts-v1` tem rota (`{prompts: []}`) mas **não** é anunciada: o ACP não
-  expõe pergunta pendente. **Completude: 85% do uso diário, 63% de todas as telas** —
+  expõe pergunta pendente.
+  **Guarda**: `scripts/check-capability-routes.py` (step do gate) falha se uma
+  capability anunciada tiver rota de codec sem handler.
+  **Completude: 85% do uso diário, 63% de todas as telas** —
   tabela por área no `README.md` ("Completion") e números medidos em `docs/rust-vs-bun.md`.
 - Rust — **escopo fechado em 2026-12-07**: o backend é só `opencode` e o aparelho é
   gerenciado pelo painel/`openbotctl`/updater do módulo, então **providers/MCP/skills
