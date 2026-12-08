@@ -237,3 +237,26 @@ O `skillsError` que motivou a issue #12 não aparece mais em nenhum agente testa
 Nota: às 17h57, antes deste deploy, o mesmo host ainda respondia
 `Local skill tools are unavailable` em 8/8 agentes; a correção chegou com o tip
 `e65d5921e7`. Testes 2–8 não exercitados nesta execução.
+
+### Execução 2 — Comandante Droid (2026-12-08, 19h22–19h30 America/Sao_Paulo)
+
+Fecha os itens que a Execução 1 deixou abertos. Mesmo host (`e65d5921e7`).
+Sem acesso à UI do app no aparelho, então os itens de tela ficam como
+`PENDENTE-DONO`; tudo que dá para provar por shell/tool foi provado.
+
+| item | status | evidência |
+|---|---|---|
+| 1.3 criar/desativar skill | PASS | `create_skill("teste-wave2")` → `local-skill-95ba8452…` v1, aparece em `list_local_skills`, depois `set_skill_enabled enabled=false` → `state=installed, enabled=false` |
+| 1.4 tela de Skills no app | PENDENTE-DONO | sem UI aqui |
+| 2 peer/bridge | PASS | support log: 300 linhas do host `2f99b6a7…`, `falhas-peer: 0` (sem malformed/invalid team/event-gap) |
+| 3 chat/anexo/interrupt | PENDENTE-DONO | sem UI; no log o turno em `muse-ember-1.1-free` falhou por `usage-limit` e outro terminou `completed` no fallback `deepseek-v4.1-flash` (256 s), ou seja, o caminho de turno e o fallback funcionam |
+| 4.1 registro de push | PASS | `openbot-headlessd.log`: `POST /v1/push-notifications/android-registration` (token não transcrito) |
+| 4.2 entrega real do push | PENDENTE-DONO | precisa bloquear a tela com turno longo |
+| 5 vault/conectores | PENDENTE-DONO | sem UI; gates herméticos VAULT e CONNECTORS PASS |
+| 6 voz | PENDENTE-DONO | sem UI; gate hermético VOICE PASS |
+| 7 extras (dashboard/pin/pasta/templates/import) | PENDENTE-DONO | sem UI; gate hermético EXTRAS PASS |
+| 8 painel KSU | PENDENTE-DONO | sem UI; shell: `temp_cpu_c=58.0`, `temp_batt_c=40.1`, `battery_pct=8`, `phase=online`, `account=signed_in` |
+
+Veredito: 3 PASS novos (criar skill, peer, registro de push), 0 FAIL, 6 PENDENTE-DONO
+por falta de UI. Nenhum erro cru ou 500 apareceu. Observação operacional: a bateria
+do aparelho estava em 8% e caindo durante a execução.
