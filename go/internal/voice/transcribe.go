@@ -121,9 +121,12 @@ func (s *Service) StartStream(ctx context.Context, language string, onText func(
 	return OpenScribe(ctx, s.streamOpen, language, s.elevenKey, onText)
 }
 
-// Synthesize renders text to PCM via the cloud TTS adapter. Adapter
-// only: no team-API route consumes it yet (the pin has no speech/TTS
-// route), so this exists for the slice that adds a consumer.
+// Synthesize renders text to PCM via the cloud TTS adapter. The
+// team-API route POST /v1/voice/speak consumes SpeechService.Speak,
+// which gates on the configured model and falls through to this
+// adapter for the cloud path; this method stays as the direct
+// adapter entry point for callers that already resolved the model
+// and voice.
 func (s *Service) Synthesize(ctx context.Context, req SpeechRequest) (SpeechAudio, error) {
 	if s.elevenKey == "" {
 		return SpeechAudio{}, ErrKeyRequired("elevenlabs")
