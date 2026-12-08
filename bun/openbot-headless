@@ -47,7 +47,7 @@ MODEL=${OPENBOT_HEADLESS_MODEL:-}
 # that speaks the same CLI + control socket (e.g. the Rust openbot-headlessd).
 HOST_BIN=${OPENBOT_HEADLESS_HOST_BIN:-}
 # cmdline pattern that identifies the host process, whichever implementation runs
-HOST_MATCH=${OPENBOT_HEADLESS_HOST_MATCH:-server-headless/src/main.ts|openbot-headlessd}
+HOST_MATCH=${OPENBOT_HEADLESS_HOST_MATCH:-server-headless/src/main.ts|openbot-headlessd|openbot-go-hostd}
 START_TIMEOUT=${OPENBOT_HEADLESS_START_TIMEOUT:-45}
 STOP_TIMEOUT=${OPENBOT_HEADLESS_STOP_TIMEOUT:-20}
 
@@ -447,10 +447,24 @@ print(owner.get("email",""))
     turn_limit=$(awk '/MemTotal/{kb=$2; gib=1024*1024; print (kb<=5*gib)?2:((kb<=10*gib)?8:16); exit}' /proc/meminfo 2>/dev/null)
   fi
   if [ -z "$host_impl" ] && [ -n "${pid:-}" ] && [ -r "/proc/$pid/cmdline" ]; then
-    if tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'openbot-headlessd'; then host_impl=rust;
+    if tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'openbot-go-hostd'; then host_impl=go;
+    elif tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'openbot-headlessd'; then host_impl=rust;
     elif tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'server-headless'; then host_impl=bun; fi
   fi
-  [ -n "$host_impl" ] || host_impl=$([ -n "${HOST_BIN:-}" ] && echo rust || echo bun)
+  if [ -z "$host_impl" ]; then
+    case "${HOST_BIN:-}" in
+      *go*) host_impl=go ;;
+      *headlessd*) host_impl=rust ;;
+      '') host_impl=bun ;;
+      *) host_impl=rust ;;
+    esac
+  fi
+  # Agente ACP em uso, derivado do caminho configurado (aditivo no contrato):
+  # o painel adapta o rotulo sem assumir um binario fixo.
+  agent_impl=opencode
+  case "${OPENBOT_OPENCODE_PATH:-} ${OPENBOT_HEADLESS_ACP_BIN:-}" in
+    *[Rr]odin*) agent_impl=rodin ;;
+  esac
   printf 'running=%s\n' "$([ -n "${pid:-}" ] && echo 1 || echo 0)"
   printf 'pid=%s\n' "${pid:-}"
   printf 'phase=%s\n' "$phase"
@@ -472,6 +486,7 @@ print(owner.get("email",""))
   printf 'cpu_pct=%s\n' "${cpu:-0}"
   printf 'manual_stop=%s\n' "$(manual_stopped && echo 1 || echo 0)"
   printf 'host_impl=%s\n' "$host_impl"
+  printf 'agent_impl=%s\n' "$agent_impl"
   printf 'model=%s\n' "$model"
   printf 'turn_limit=%s\n' "$turn_limit"
   printf 'agent_state=%s\n' "$agent_state"
