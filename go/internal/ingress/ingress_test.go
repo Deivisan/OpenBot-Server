@@ -128,6 +128,9 @@ type fakeSignal struct {
 	slackResults  []map[string]any
 	discordCalls  []discordCallRecord
 	discordStatus int
+	// discordBody overrides the Discord API error body ("" =
+	// none): the error shape the relay returns on non-2xx.
+	discordBody string
 }
 
 type discordCallRecord struct {
@@ -159,6 +162,8 @@ func newFakeSignal(t *testing.T) *fakeSignal {
 			w.WriteHeader(status)
 			if status == http.StatusOK {
 				_, _ = w.Write([]byte(`{"ok":true}`))
+			} else if f.discordBody != "" {
+				_, _ = w.Write([]byte(f.discordBody))
 			}
 			return
 		}

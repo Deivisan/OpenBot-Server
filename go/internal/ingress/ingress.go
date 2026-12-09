@@ -1104,12 +1104,83 @@ func (in *Ingress) DiscordCall(ctx context.Context, request json.RawMessage) (js
 		return nil, fmt.Errorf("ingress: discord call read failed: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if apiErr := decodeDiscordAPIError(body, request); apiErr != nil {
+			return nil, apiErr
+		}
 		return nil, fmt.Errorf("ingress: discord call http_%d", resp.StatusCode)
 	}
 	if !json.Valid(body) {
 		return nil, errors.New("ingress: discord call invalid answer")
 	}
 	return json.RawMessage(body), nil
+}
+
+// DiscordAPIError is one Discord API refusal decoded from the relay
+// error body (Bun decodeDiscordApiError,
+// packages/contracts/src/signal-protocol/discord-api.ts): the op
+// that failed, the Discord error code, and the retry-after in ms
+// when the relay sent one. errors.As finds it; a body that does not
+// decode stays the plain http_<status> error, so existing callers
+// keep their behaviour.
+type DiscordAPIError struct {
+	Op           string
+	Code         string
+	RetryAfterMs int
+}
+
+func (e *DiscordAPIError) Error() string {
+	if e.RetryAfterMs > 0 {
+		return fmt.Sprintf("ingress: discord call %s: %s (retry after %dms)", e.Op, e.Code, e.RetryAfterMs)
+	}
+	return fmt.Sprintf("ingress: discord call %s: %s", e.Op, e.Code)
+}
+
+// discordAPIErrorCodes are the Discord error codes the relay can
+// report (Bun DISCORD_API_ERROR_CODES).
+var discordAPIErrorCodes = map[string]bool{
+	"unauthorized":    true,
+	"invalid_request": true,
+	"unknown_guild":   true,
+	"forbidden":       true,
+	"not_found":       true,
+	"rate_limited":    true,
+	"discord_failed":  true,
+	"unavailable":     true,
+}
+
+// decodeDiscordAPIError decodes a relay error body
+// `{error: {code, retryAfterMs?}}` (Bun decodeDiscordApiError). A
+// nil return means the body is not a Discord API error: the caller
+// falls back to the plain http_<status> error. The op is read
+// best-effort from the request, for the error text only.
+func decodeDiscordAPIError(body, request json.RawMessage) *DiscordAPIError {
+	var decoded map[string]any
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&decoded); err != nil {
+		return nil
+	}
+	errBody, ok := decoded["error"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	code, ok := errBody["code"].(string)
+	if !ok || !discordAPIErrorCodes[code] {
+		return nil
+	}
+	apiErr := &DiscordAPIError{Code: code}
+	if retryAfter, ok := errBody["retryAfterMs"].(json.Number); ok {
+		if ms, err := retryAfter.Int64(); err == nil && ms >= 0 {
+			apiErr.RetryAfterMs = int(ms)
+		}
+	}
+	var req map[string]any
+	reqDec := json.NewDecoder(bytes.NewReader(request))
+	reqDec.UseNumber()
+	if err := reqDec.Decode(&req); err == nil {
+		apiErr.Op, _ = req["op"].(string)
+	}
+	return apiErr
 }
 
 // Reconnect closes the current socket; the run loop re-issues the

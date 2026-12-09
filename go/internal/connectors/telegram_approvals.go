@@ -65,8 +65,8 @@ type telegramPendingApproval struct {
 	request       *acp.PendingRequest // answers through its own client; nil in tests that use ApprovalResponder
 	agentID       string
 	platform      Platform
-	connectionID  string // Telegram chat id, or Slack workspace id
-	channelID     string // Slack channel id the card was posted to
+	connectionID  string // Telegram chat id, Slack workspace id, or Discord guild id
+	channelID     string // Slack/Discord channel id the card was posted to
 	threadKey     string
 	allowedUserID string // "" means host-only: no chat user may answer
 	text          string // card text as posted (without the outcome)
@@ -251,6 +251,12 @@ func (r *Registry) HandlePendingApproval(req *acp.PendingRequest) {
 	if conn := r.slackConnectionForAgent(req.AgentID); conn != nil {
 		if origin, ok := r.slackTurnOriginFor(req.AgentID, req.ThreadID); ok && origin.workspaceID == conn.WorkspaceID {
 			r.postSlackApprovalCard(req, conn, origin)
+			return
+		}
+	}
+	if conn := r.discordConnectionForAgent(req.AgentID); conn != nil {
+		if origin, ok := r.discordTurnOriginFor(req.AgentID, req.ThreadID); ok && origin.guildID == conn.WorkspaceID {
+			r.postDiscordApprovalCard(req, conn, origin)
 			return
 		}
 	}

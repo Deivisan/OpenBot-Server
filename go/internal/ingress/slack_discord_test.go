@@ -226,6 +226,92 @@ func TestDiscordCallWithoutSession(t *testing.T) {
 	}
 }
 
+// discordCallIngress brings an ingress online with a
+// discord-session, so DiscordCall can run against the fake relay.
+func discordCallIngress(t *testing.T, fake *fakeSignal) *Ingress {
+	t.Helper()
+	acct := &fakeAccount{state: "signed_in", signalURL: fake.url}
+	ing := New(testConfig())
+	ing.cfg.Account = acct
+	release := ing.Acquire()
+	t.Cleanup(func() {
+		ing.Stop()
+		release()
+	})
+	waitFor(t, 2*time.Second, "online", func() bool { return ing.State() == StateOnline })
+	frame, _ := json.Marshal(map[string]any{
+		"type": "discord-session", "version": 1,
+		"token": "sess-token-1", "guilds": []string{"G1", "G2"},
+	})
+	if err := ing.handleMessage(frame); err != nil {
+		t.Fatalf("handleMessage: %v", err)
+	}
+	return ing
+}
+
+// TestDiscordCallTypedAPIError: a relay error body decodes to a
+// DiscordAPIError (Bun decodeDiscordApiError), so the driver can
+// retry rate limits by code instead of matching strings.
+func TestDiscordCallTypedAPIError(t *testing.T) {
+	fake := newFakeSignal(t)
+	defer fake.close()
+	fake.discordStatus = 429
+	fake.discordBody = `{"error":{"code":"rate_limited","retryAfterMs":2500}}`
+	ing := discordCallIngress(t, fake)
+	_, err := ing.DiscordCall(context.Background(), json.RawMessage(`{"op":"createMessage","guildId":"G1"}`))
+	if err == nil {
+		t.Fatal("DiscordCall: want error")
+	}
+	var apiErr *DiscordAPIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("error = %v, want a DiscordAPIError", err)
+	}
+	if apiErr.Op != "createMessage" || apiErr.Code != "rate_limited" || apiErr.RetryAfterMs != 2500 {
+		t.Fatalf("error = %+v, want op createMessage / rate_limited / 2500ms", apiErr)
+	}
+}
+
+// TestDiscordCallErrorFallback: a relay error body that is not a
+// Discord API error stays the plain http_<status> error, and a
+// string retryAfterMs is ignored (Bun decodeDiscordApiError only
+// takes a JSON number).
+func TestDiscordCallErrorFallback(t *testing.T) {
+	fake := newFakeSignal(t)
+	defer fake.close()
+	ing := discordCallIngress(t, fake)
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   string
+	}{
+		{500, `{"error":{"code":"weird"}}`, "http_500"},
+		{500, `not json`, "http_500"},
+		{429, `{"error":{"code":"rate_limited","retryAfterMs":"3"}}`, "rate_limited"},
+	} {
+		fake.mu.Lock()
+		fake.discordStatus = tc.status
+		fake.discordBody = tc.body
+		fake.mu.Unlock()
+		_, err := ing.DiscordCall(context.Background(), json.RawMessage(`{"op":"createMessage","guildId":"G1"}`))
+		if err == nil {
+			t.Fatalf("DiscordCall status %d body %s: want error", tc.status, tc.body)
+		}
+		var apiErr *DiscordAPIError
+		if tc.want == "http_500" {
+			if errors.As(err, &apiErr) {
+				t.Fatalf("error = %v, want plain http_500, not a DiscordAPIError", err)
+			}
+			if !strings.Contains(err.Error(), "http_500") {
+				t.Fatalf("error = %v, want http_500", err)
+			}
+			continue
+		}
+		if !errors.As(err, &apiErr) || apiErr.Code != "rate_limited" || apiErr.RetryAfterMs != 0 {
+			t.Fatalf("error = %v, want rate_limited with retryAfterMs 0 (string ignored)", err)
+		}
+	}
+}
+
 // TestDiscordDeliveryRouted drives a discord-delivery through
 // handleMessage to the handler, with the decoded kind.
 func TestDiscordDeliveryRouted(t *testing.T) {

@@ -2,6 +2,7 @@ package connectors
 
 import (
 	"context"
+	"encoding/json"
 	"net/url"
 	"time"
 
@@ -193,15 +194,15 @@ func (r *Registry) slackAppIDMatches(workspaceID, appID string) bool {
 	return !ok || known == "" || known == appID
 }
 
-// HandleDiscordDelivery records one discord-delivery (Bun
-// MessagingService.deliver for Discord): it routes the delivery
-// to the Discord connection for the guild. There is no Discord
-// transport yet, so a delivery for a known, enabled connection
-// is only recorded (Bun would hand it to the transport);
-// deliveries for unknown or disabled guilds are dropped. Unlike
-// Slack there is no result to send back. The daemon wires this
-// as the ingress OnDiscordDelivery handler, on a goroutine off
-// the read loop like the Telegram delivery handler.
+// HandleDiscordDelivery routes one discord-delivery (Bun
+// DiscordTransport.deliver + MessagingService.deliver for
+// Discord): a message runs its turn in a goroutine, an
+// interaction resolves an approval or a stop, and `removed`
+// marks the connection invalid. Deliveries for unknown or
+// disabled guilds are dropped. Unlike Slack there is no result
+// to send back. The daemon wires this as the ingress
+// OnDiscordDelivery handler, on a goroutine off the read loop
+// like the Telegram delivery handler.
 func (r *Registry) HandleDiscordDelivery(ctx context.Context, d ingress.DiscordDelivery) {
 	r.mu.Lock()
 	conn, ok := r.connections[PlatformDiscord][d.GuildID]
@@ -215,13 +216,86 @@ func (r *Registry) HandleDiscordDelivery(ctx context.Context, d ingress.DiscordD
 		r.discordDeliveries = append([]DiscordDeliveryRecord(nil), r.discordDeliveries[len(r.discordDeliveries)-10:]...)
 	}
 	r.mu.Unlock()
-	if r.Logf != nil {
-		if !ok {
+	if !ok {
+		if r.Logf != nil {
 			r.Logf("discord delivery guild=%s kind=%s dropped: unknown guild", d.GuildID, d.Kind)
-		} else if !enabled {
-			r.Logf("discord delivery guild=%s kind=%s dropped: connection disabled", d.GuildID, d.Kind)
-		} else {
-			r.Logf("discord delivery guild=%s kind=%s recorded: no discord transport yet", d.GuildID, d.Kind)
 		}
+		return
+	}
+	if !enabled {
+		if r.Logf != nil {
+			r.Logf("discord delivery guild=%s kind=%s dropped: connection disabled", d.GuildID, d.Kind)
+		}
+		return
+	}
+	switch d.Kind {
+	case "message":
+		r.deliverDiscordMessage(ctx, conn, d.Delivery)
+	case "interaction":
+		r.deliverDiscordInteraction(ctx, conn, d.Delivery)
+	case "removed":
+		r.deliverDiscordRemoved(ctx, conn)
+	default:
+		if r.Logf != nil {
+			r.Logf("discord delivery guild=%s kind=%s dropped: unknown kind", d.GuildID, d.Kind)
+		}
+	}
+}
+
+// deliverDiscordMessage handles a discord-delivery of kind
+// "message" (Bun DiscordTransport.deliver): the message is
+// deduped by id and runs its turn in a goroutine.
+func (r *Registry) deliverDiscordMessage(ctx context.Context, conn *MessagingConnection, delivery json.RawMessage) {
+	var body map[string]any
+	if err := json.Unmarshal(delivery, &body); err != nil {
+		if r.Logf != nil {
+			r.Logf("discord delivery guild=%s kind=message dropped: bad body", conn.WorkspaceID)
+		}
+		return
+	}
+	msg := parseDiscordInboundMessage(body)
+	if msg == nil {
+		if r.Logf != nil {
+			r.Logf("discord delivery guild=%s kind=message dropped: unparsable message", conn.WorkspaceID)
+		}
+		return
+	}
+	if r.discordRememberEvent(conn.WorkspaceID, "message:"+msg.messageID) {
+		return
+	}
+	go r.receiveDiscordMessage(ctx, conn, msg)
+}
+
+// deliverDiscordInteraction handles a discord-delivery of kind
+// "interaction" (Bun DiscordTransport.deliver): the tap is
+// deduped by interaction id and resolves an approval or a stop.
+// A tap that is not one of the host's buttons is dropped.
+func (r *Registry) deliverDiscordInteraction(ctx context.Context, conn *MessagingConnection, delivery json.RawMessage) {
+	var body map[string]any
+	if err := json.Unmarshal(delivery, &body); err != nil {
+		if r.Logf != nil {
+			r.Logf("discord delivery guild=%s kind=interaction dropped: bad body", conn.WorkspaceID)
+		}
+		return
+	}
+	action := parseDiscordInboundAction(body)
+	if action == nil {
+		return
+	}
+	if action.replyHandle != "" && r.discordRememberEvent(conn.WorkspaceID, "interaction:"+action.replyHandle) {
+		return
+	}
+	r.handleDiscordAction(ctx, conn, action)
+}
+
+// deliverDiscordRemoved handles a discord-delivery of kind
+// "removed" (Bun DiscordTransport.deliver): the bot left the
+// guild, so the connection stops delivering.
+func (r *Registry) deliverDiscordRemoved(ctx context.Context, conn *MessagingConnection) {
+	r.mu.Lock()
+	conn.State = "invalid_token"
+	r.mu.Unlock()
+	if r.Logf != nil {
+		r.Logf("discord guild=%s token invalid (removed)", conn.WorkspaceID)
 	}
 }

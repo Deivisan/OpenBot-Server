@@ -50,11 +50,21 @@
 // session token + guilds, enabling DiscordCall) and
 // discord-delivery to the registry, which records each delivery
 // (bounded, last 10, no bodies) and routes it to the connection.
-// What the transports still need: a Discord transport (parse
-// DiscordDelivery per discord-api.ts, run turns, reply via
-// DiscordCall, resolve button interactions per
-// DISCORD_CUSTOM_ID_PREFIX, download attachments — the relay has
-// no Discord file download yet). The Slack transport is live:
+// The Discord transport is live: HandleDiscordDelivery parses the
+// discord-delivery body (discord-events.ts), dedups message and
+// interaction ids (cap 2_000), runs the turn in a goroutine off
+// the read loop on the channel's link thread, and answers through
+// DiscordCall with the guild's driver (discord-driver.ts:
+// createMessage/editMessage/deleteMessage/react/interactionReply,
+// markdown posted as-is, chunked at 1_960 units, rate-limit
+// retries up to 3 times on the typed ingress.DiscordAPIError);
+// approval and stop taps resolve against the shared pending
+// registries, and `removed` marks the connection invalid_token.
+// What the Discord transport still needs: attachment download
+// (the relay has no Discord file download yet; Bun fetches the
+// CDN URL directly) and the reply/history context for turns
+// (Bun adapter.history has no Go producer yet). The Slack
+// transport is live:
 // HandleSlackDelivery parses the Events API / interactivity body
 // (slack-events.ts), checks the app id, dedups by event_id, runs
 // the turn in a goroutine off the read loop and answers through

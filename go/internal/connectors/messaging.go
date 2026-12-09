@@ -360,8 +360,8 @@ type Registry struct {
 	DiscordReady func() bool
 	// DiscordCall performs one Discord API call through the relay
 	// (Bun: ingress.discord). The daemon wires it from
-	// ingress.Ingress.DiscordCall; nil means the future Discord
-	// transport has no call path yet.
+	// ingress.Ingress.DiscordCall; nil means no Discord call path
+	// exists and the driver fails every call.
 	DiscordCall func(ctx context.Context, request json.RawMessage) (json.RawMessage, error)
 	// MessagingThreads is the threads store the Telegram transport
 	// resolves per-chat threads against (Bun MessagingStore).
@@ -436,6 +436,14 @@ type Registry struct {
 	// against it. Memory-only; a workspace without one skips the
 	// check.
 	slackAppIDs map[string]string
+	// discordAppIDs holds the Discord app id of each guild, opened
+	// from the grant (Bun identity.appId, and DiscordAdapter
+	// #identify reports it as the bot user id). Memory-only; a
+	// guild without one reports no bot user id. Unlike Slack the
+	// Discord grant saves no sealed record, so a restart drops
+	// the guild — and its app id — until the grant is completed
+	// again (pre-existing gap, see Load).
+	discordAppIDs map[string]string
 	// slackTurnOrigins remembers where each running Slack turn
 	// started, keyed by agent + thread (Bun
 	// MessagingThreads.runningOrigin): the workspace, channel and
@@ -454,6 +462,24 @@ type Registry struct {
 	// Memory-only.
 	slackSeen      map[string]struct{}
 	slackSeenOrder []string
+	// discordTurnOrigins remembers where each running Discord turn
+	// started, keyed by agent + thread (Bun
+	// MessagingThreads.runningOrigin): the guild, channel and
+	// thread the card goes to, and the user allowed to answer it.
+	// Memory-only.
+	discordTurnOrigins map[string]discordTurnOrigin
+	// discordStops is the pending-stop registry (Bun
+	// MessagingService.#stops): button tokens minted for working
+	// status posts, one token per running turn.
+	// Memory-only; entries live until the turn settles, or 600s
+	// after mint.
+	discordStops map[string]*discordPendingStop
+	// discordSeen is the dedup set for Discord event ids (Bun
+	// DiscordTransport.#seen, last 2_000): keys are
+	// guild + "\x00" + "message|interaction" + ":" + id, oldest
+	// first in discordSeenOrder. Memory-only.
+	discordSeen      map[string]struct{}
+	discordSeenOrder []string
 }
 
 // TelegramDeliveryRecord is the registry's record of one telegram
@@ -483,9 +509,13 @@ func NewRegistry() *Registry {
 		telegramStops:       map[string]*telegramPendingStop{},
 		telegramTurnOrigins: map[string]telegramTurnOrigin{},
 		slackAppIDs:         map[string]string{},
+		discordAppIDs:       map[string]string{},
 		slackTurnOrigins:    map[string]slackTurnOrigin{},
 		slackStops:          map[string]*slackPendingStop{},
 		slackSeen:           map[string]struct{}{},
+		discordTurnOrigins:  map[string]discordTurnOrigin{},
+		discordStops:        map[string]*discordPendingStop{},
+		discordSeen:         map[string]struct{}{},
 	}
 }
 
@@ -881,6 +911,7 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 	var conn MessagingConnection
 	var token string
 	var grantValues map[string]string
+	var discordAppID string
 	switch platform {
 	case PlatformSlack:
 		opened, err := openSlackGrant(pending.privateKey, pending.nonce, grant)
@@ -914,6 +945,7 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 			MissingScopes: []string{},
 			Credentials:   "grant",
 		}
+		discordAppID = opened.AppID
 	default:
 		return false, errInvalid("unknown messaging platform")
 	}
@@ -936,8 +968,11 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 	// The Slack app id rides the grant (Bun identity.appId): the
 	// transport checks interactivity payloads against it. The
 	// driver registers here too, so Registry.Send can post to the
-	// workspace right after the connect.
+	// workspace right after the connect. The Discord app id rides
+	// the grant the same way (Bun identity.appId, and the driver's
+	// bot user id); its driver registers here too.
 	var slackDriver *SlackDriver
+	var discordDriver *DiscordDriver
 	if platform == PlatformSlack {
 		if appID := grantAppID(grantValues); appID != "" {
 			if r.slackAppIDs == nil {
@@ -947,9 +982,21 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 		}
 		slackDriver = r.slackDriverForLocked(&conn)
 	}
+	if platform == PlatformDiscord {
+		if discordAppID != "" {
+			if r.discordAppIDs == nil {
+				r.discordAppIDs = map[string]string{}
+			}
+			r.discordAppIDs[conn.WorkspaceID] = discordAppID
+		}
+		discordDriver = r.discordDriverForLocked(&conn)
+	}
 	r.mu.Unlock()
 	if slackDriver != nil {
 		r.RegisterDriver(conn.WorkspaceID, slackDriver)
+	}
+	if discordDriver != nil {
+		r.RegisterDriver(conn.WorkspaceID, discordDriver)
 	}
 	return true, nil
 }
