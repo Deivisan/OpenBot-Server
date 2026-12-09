@@ -776,3 +776,58 @@ terceiros sem relação com o relay — fora do escopo desta remoção.
 
 **Não verificado por build nesta lane (write-only); o coordenador roda
 `gofmt` + `go vet` + `go test` após o merge.**
+### 2026-12-08 — P3: checks herméticos Skills/Push/Vault reescritos contra as APIs reais (checks-a) — lane `deivinho/go-p3-checks-a-rewrite`
+
+O checks-a original foi mergeado e depois REMOVIDO porque mirava
+interfaces assumidas. Esta lane o reescreve contra as APIs reais
+mergeadas, no mesmo layout do checks-b (`TestCheck*` + `t.Run`, um
+por asserção nomeada; hermético: `t.TempDir()`, `httptest`, fakes,
+sem rede, sem chaves, sem aparelho/conta):
+
+- `go/tests/checks/skills/` (pacote `skillscheck`): library
+  (list/get/delete, slug-taken, inventário de bundle, frontmatter
+  parse/validate/slugify/markdown round-trip), marketplace (install
+  workspace/home/local, conflito + replace, enable/disable como
+  lock flag com exclusão de chat-tags, uninstall, filtro de
+  problemas), managed sync (duas pastas, markers, idempotência,
+  colisão preservada), learner (create/revise com conflitos de
+  revisão), preference + suggestions stores, evento skills-changed,
+  GitHub via fake HTTP (tree/blob, 404, links malformados, commit
+  best-effort), capabilities + rotas.
+- `go/tests/checks/push/` (pacote `pushcheck`): seal (round-trip
+  com nonce fixo, tamper/servidor errado/kind desconhecido, validação
+  de chaves, `SealFitted` sob o limite do relay; o envelope p/
+  payloads artesanais é reimplementado no check a partir do algoritmo
+  documentado, então divergência aparece), badge #24 (round-trip,
+  zero omitido no JSON, negativo clampado, payload antigo sem o
+  campo), Service com sender fake + relógio fake (notify p/ away,
+  held/flush/reconnect, timer de flush, ResolveRequest, retry/gone,
+  mute, voice-call quiet, TTL/limite de held, evicção por token
+  duplicado, thread-replies persistido, iOS sem token, sem host
+  credential, antes do Start), FileStore (round-trip com away
+  forçado no reload, teto 500, JSON corrompido engolido, versão
+  errada, entradas inválidas descartadas) e CentralRelay via
+  `httptest` (rotas android/iOS, body com machineToken, 410 = gone,
+  5xx/transporte, sem BaseURL/token).
+- `go/tests/checks/vault/` (pacote `vaultcheck`): CRUD obk1
+  (login/card/contact/apiKey, summaries sem segredos, reveal,
+  update mantém/limpa segredo, kind-mismatch, validações de
+  limites, brand/last4, persistência no reload), TOTP RFC 6238 via
+  `Codes` (vetor do Apêndice B: t=59 → 94287082, período 30,
+  1000 ms restantes; avanço de período; chave ruim pulada),
+  store ilegível (JSON corrompido e versão errada → unreadable,
+  Reset recupera) e os 3 managers externos como disconnected
+  honesto, na ordem do contrato.
+- `go/tests/checks/README.md` atualizado com os 3 pacotes novos e
+  com o que fica p/ o wiring (rotas, login, control socket; o nome
+  `vault.json` é assumido, não confirmado contra o Bun).
+
+**Não verificado por build nesta lane (write-only); o coordenador
+roda `gofmt` + `go vet` + `go test` após o merge.**
+
+**O que fica sem cobrir:** rotas HTTP no daemon (não existem ainda);
+prova viva do seal contra bytes do Bun (o envelope é reimplementado
+no check a partir do algoritmo documentado, mas não há fixture real
+do Bun p/ comparar); GitHub com token (o host só usa a API pública
+sem autenticação); `modified` de skills (o host não verifica hash de
+bundle — limitação documentada do pacote, não do check).
