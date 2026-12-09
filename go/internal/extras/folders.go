@@ -1369,6 +1369,125 @@ func DecodeLibraryFoldersSnapshot(snapshot LibraryFoldersSnapshot) error {
 	return nil
 }
 
+// VisibleLibraryFolders returns a copy of a library snapshot with the
+// folders of hidden agents removed, plus the placements pointing at
+// them. The revision is untouched and the stored snapshot is never
+// mutated: unhiding an agent restores its folders in the next
+// snapshot. A nil hidden predicate hides nothing.
+//
+// Bun parity: route-library-folders.ts filters the same way
+// (visibleLibraryFolders drops folders whose agentId is hidden and
+// placements pointing at them); the change path answers the visible
+// snapshot too.
+func VisibleLibraryFolders(snapshot LibraryFoldersSnapshot, hidden func(string) bool) LibraryFoldersSnapshot {
+	next := cloneLibrarySnapshot(snapshot)
+	if hidden == nil {
+		return next
+	}
+	gone := make(map[string]bool)
+	folders := make([]LibraryFolder, 0, len(next.Folders))
+	for _, folder := range next.Folders {
+		if hidden(folder.AgentID) {
+			gone[folder.ID] = true
+			continue
+		}
+		folders = append(folders, folder)
+	}
+	next.Folders = folders
+	placement := make(map[string]string, len(next.Placement))
+	for fileID, folderID := range next.Placement {
+		if !gone[folderID] {
+			placement[fileID] = folderID
+		}
+	}
+	next.Placement = placement
+	return next
+}
+
+// libraryActionAgentIDs returns the agent ids a library-folder action
+// names, mirroring actionTargets + actionAgents in
+// library-folders-service.ts: the create/restore agent ids, the owners
+// of the folders the action touches (target, parent, before, placement
+// folders and the folders the placed files currently sit in), and the
+// owners of the files it places. Unknown folder and file ids
+// contribute nothing — the store refuses them with
+// unknown-folder/unknown-file. The result is deduplicated.
+func libraryActionAgentIDs(snapshot LibraryFoldersSnapshot, action LibraryFolderAction, ctx LibraryFolderContext) []string {
+	owner := make(map[string]string, len(snapshot.Folders))
+	for _, folder := range snapshot.Folders {
+		owner[folder.ID] = folder.AgentID
+	}
+	seen := make(map[string]bool)
+	var ids []string
+	add := func(agentID string) {
+		if agentID == "" || seen[agentID] {
+			return
+		}
+		seen[agentID] = true
+		ids = append(ids, agentID)
+	}
+	addFolder := func(folderID string) {
+		if folderID == "" {
+			return
+		}
+		add(owner[folderID])
+	}
+	addFile := func(fileID string) {
+		if ctx.FileAgent == nil {
+			return
+		}
+		if agentID, known := ctx.FileAgent(fileID); known {
+			add(agentID)
+		}
+	}
+	switch action.Type {
+	case "create":
+		add(action.AgentID)
+		if action.ParentID != nil {
+			addFolder(*action.ParentID)
+		}
+		for _, fileID := range action.FileIDs {
+			addFile(fileID)
+		}
+	case "rename", "delete":
+		addFolder(action.FolderID)
+	case "move":
+		addFolder(action.FolderID)
+		if action.ParentID != nil {
+			addFolder(*action.ParentID)
+		}
+		if action.BeforeFolderID != nil {
+			addFolder(*action.BeforeFolderID)
+		}
+	case "place":
+		if action.FolderID == "" {
+			// Unfile: the action names the folders the files
+			// currently sit in.
+			for _, fileID := range action.FileIDs {
+				addFolder(snapshot.Placement[fileID])
+			}
+		} else {
+			addFolder(action.FolderID)
+			for _, fileID := range action.FileIDs {
+				addFile(fileID)
+				addFolder(snapshot.Placement[fileID])
+			}
+		}
+	case "restore":
+		for _, entry := range action.Folders {
+			add(entry.Folder.AgentID)
+			if entry.Folder.ParentID != "" {
+				addFolder(entry.Folder.ParentID)
+			}
+		}
+		for fileID, folderID := range action.Placement {
+			addFolder(folderID)
+			addFile(fileID)
+		}
+	}
+	return ids
+}
+
 // RemoveAgentFolders drops every folder of an agent (and their
 // placements), mirroring the Bun store's removeAgent/reconcileAgents.
 func RemoveAgentFolders(snapshot LibraryFoldersSnapshot, agentID string) LibraryFoldersSnapshot {

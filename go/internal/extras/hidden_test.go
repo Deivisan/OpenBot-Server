@@ -253,3 +253,161 @@ func errorCode(res Result) string {
 	code, _ := errBody["code"].(string)
 	return code
 }
+
+func TestVisibleLibraryFoldersFiltersHiddenAgents(t *testing.T) {
+	stored := LibraryFoldersSnapshot{
+		Revision: 3,
+		Folders: []LibraryFolder{
+			{ID: "f1", AgentID: "agent-1", Name: "Docs"},
+			{ID: "f2", AgentID: "agent-2", Name: "Notes"},
+			{ID: "f3", AgentID: "agent-2", Name: "Sub", ParentID: "f2"},
+		},
+		Placement: map[string]string{"file-1": "f1", "file-2": "f2", "file-3": "f3"},
+	}
+
+	// The visible snapshot drops the hidden agent's folders (and the
+	// nested one) plus their placements, but keeps the revision.
+	visible := VisibleLibraryFolders(stored, hiddenAgents("agent-2"))
+	if visible.Revision != 3 {
+		t.Fatalf("visible revision %d, want 3", visible.Revision)
+	}
+	if len(visible.Folders) != 1 || visible.Folders[0].ID != "f1" {
+		t.Fatalf("visible folders %+v, want only [f1]", visible.Folders)
+	}
+	if len(visible.Placement) != 1 || visible.Placement["file-1"] != "f1" {
+		t.Fatalf("visible placement %v, want only file-1 -> f1", visible.Placement)
+	}
+	// The filtered snapshot still decodes.
+	if err := DecodeLibraryFoldersSnapshot(visible); err != nil {
+		t.Fatalf("visible snapshot does not decode: %v", err)
+	}
+
+	// Unhiding restores the folders, and the stored snapshot was
+	// never touched by the filter.
+	if unhidden := VisibleLibraryFolders(stored, nil); len(unhidden.Folders) != 3 || len(unhidden.Placement) != 3 {
+		t.Fatalf("unhidden snapshot %+v, want all folders back", unhidden)
+	}
+	if len(stored.Folders) != 3 || len(stored.Placement) != 3 {
+		t.Fatalf("stored snapshot %+v, want all folders", stored)
+	}
+}
+
+func TestServiceHiddenLibraryFolders(t *testing.T) {
+	userData := t.TempDir()
+	svc, warnings := LoadService(userData)
+	if len(warnings) != 0 {
+		t.Fatalf("load warnings: %v", warnings)
+	}
+	svc.AgentExists = func(string) bool { return true }
+	svc.FileAgent = func(id string) (string, bool) {
+		switch id {
+		case "file-1":
+			return "agent-1", true
+		case "file-2":
+			return "agent-2", true
+		}
+		return "", false
+	}
+	ctx := context.Background()
+
+	dispatch := func(method, path string, body string) Result {
+		return svc.Dispatch(ctx, method, path, json.RawMessage(body))
+	}
+	// Build one folder per agent, each with one placed file, while
+	// both agents are visible.
+	for _, setup := range []struct{ id, agent, file string }{
+		{"f1", "agent-1", "file-1"},
+		{"f2", "agent-2", "file-2"},
+	} {
+		res := dispatch("POST", "/v1/library-folders/actions",
+			`{"type":"create","id":"`+setup.id+`","agentId":"`+setup.agent+`","name":"Docs"}`)
+		if res.Status != 200 {
+			t.Fatalf("create %s: %d %+v", setup.id, res.Status, res.Body)
+		}
+		res = dispatch("POST", "/v1/library-folders/actions",
+			`{"type":"place","folderId":"`+setup.id+`","fileIds":["`+setup.file+`"]}`)
+		if res.Status != 200 {
+			t.Fatalf("place %s: %d %+v", setup.file, res.Status, res.Body)
+		}
+	}
+
+	// Hide agent-2: from here on the snapshots filter it out.
+	svc.HiddenAgents = hiddenAgents("agent-2")
+
+	// The GET snapshot drops the hidden agent's folder and its
+	// placement, but keeps the revision and the visible folder.
+	res := dispatch("GET", "/v1/library-folders", "")
+	if res.Status != 200 {
+		t.Fatalf("library read: %d %+v", res.Status, res.Body)
+	}
+	read, _ := res.Body.(LibraryFoldersSnapshot)
+	if len(read.Folders) != 1 || read.Folders[0].ID != "f1" {
+		t.Fatalf("read folders %+v, want only [f1]", read.Folders)
+	}
+	if len(read.Placement) != 1 || read.Placement["file-1"] != "f1" {
+		t.Fatalf("read placement %v, want only file-1 -> f1", read.Placement)
+	}
+	if read.Revision != 4 {
+		t.Fatalf("read revision %d, want 4", read.Revision)
+	}
+
+	// Every action naming the hidden agent answers 404
+	// agent_not_found: create for it, rename/delete/move of its
+	// folder, placing its file elsewhere, placing a file into its
+	// folder, unfiling its file, and restoring one of its folders.
+	hiddenActions := []string{
+		`{"type":"create","id":"f9","agentId":"agent-2","name":"New"}`,
+		`{"type":"rename","folderId":"f2","name":"Renamed"}`,
+		`{"type":"delete","folderId":"f2"}`,
+		`{"type":"move","folderId":"f2"}`,
+		`{"type":"place","folderId":"f1","fileIds":["file-2"]}`,
+		`{"type":"place","folderId":"f2","fileIds":["file-1"]}`,
+		`{"type":"place","fileIds":["file-2"]}`,
+		`{"type":"restore","folders":[{"index":0,"folder":{"id":"f9","agentId":"agent-2","name":"Back"}}]}`,
+	}
+	for i, body := range hiddenActions {
+		res := dispatch("POST", "/v1/library-folders/actions", body)
+		if res.Status != 404 || errorCode(res) != "agent_not_found" {
+			t.Fatalf("hidden action %d: %d %+v, want 404 agent_not_found", i, res.Status, res.Body)
+		}
+	}
+
+	// The same actions for the visible agent work, and the change
+	// path answers the visible snapshot (the hidden folder stays
+	// out of the response).
+	res = dispatch("POST", "/v1/library-folders/actions", `{"type":"rename","folderId":"f1","name":"Docs 2"}`)
+	if res.Status != 200 {
+		t.Fatalf("rename visible: %d %+v", res.Status, res.Body)
+	}
+	after, _ := res.Body.(LibraryFoldersSnapshot)
+	if len(after.Folders) != 1 || after.Folders[0].ID != "f1" || after.Folders[0].Name != "Docs 2" {
+		t.Fatalf("rename response %+v, want only f1 renamed", after.Folders)
+	}
+	res = dispatch("POST", "/v1/library-folders/actions",
+		`{"type":"restore","folders":[{"index":1,"folder":{"id":"f3","agentId":"agent-1","name":"Back"}}]}`)
+	if res.Status != 200 {
+		t.Fatalf("restore visible: %d %+v", res.Status, res.Body)
+	}
+
+	// The stored snapshot was never touched by the filter or by the
+	// refused actions: the hidden folder and its placement are
+	// still there.
+	stored := svc.Library.Snapshot()
+	if len(stored.Folders) != 3 {
+		t.Fatalf("stored folders %+v, want [f1 f2 f3]", stored.Folders)
+	}
+	if stored.Placement["file-2"] != "f2" {
+		t.Fatalf("stored placement %v, want file-2 -> f2", stored.Placement)
+	}
+
+	// Unhiding restores the folder in the next snapshot.
+	svc.HiddenAgents = nil
+	res = dispatch("GET", "/v1/library-folders", "")
+	if res.Status != 200 {
+		t.Fatalf("library read after unhide: %d %+v", res.Status, res.Body)
+	}
+	read, _ = res.Body.(LibraryFoldersSnapshot)
+	if len(read.Folders) != 3 || len(read.Placement) != 2 {
+		t.Fatalf("read after unhide %+v, want all folders back", read)
+	}
+}

@@ -208,6 +208,18 @@ func (s *Service) VisibleLayout() SidebarLayout {
 	return VisibleLayout(s.Layout.Layout(), s.HiddenAgents)
 }
 
+// VisibleLibraryFolders returns the library folders snapshot with
+// hidden agents filtered out of the folders and the placement. It is
+// the snapshot both library paths answer (GET /v1/library-folders
+// and POST /v1/library-folders/actions). Without a library store it
+// answers the empty snapshot, never a panic.
+func (s *Service) VisibleLibraryFolders() LibraryFoldersSnapshot {
+	if s == nil || s.Library == nil {
+		return EmptyLibraryFolders
+	}
+	return VisibleLibraryFolders(s.Library.Snapshot(), s.HiddenAgents)
+}
+
 func (s *Service) handlePinsRead(ctx context.Context, req Request) (any, error) {
 	return s.Pins.GetVisible(req.Member, s.HiddenAgents), nil
 }
@@ -257,7 +269,7 @@ func (s *Service) handleLayoutActions(ctx context.Context, req Request) (any, er
 }
 
 func (s *Service) handleLibraryRead(ctx context.Context, req Request) (any, error) {
-	return s.Library.Snapshot(), nil
+	return s.VisibleLibraryFolders(), nil
 }
 
 func (s *Service) handleLibraryActions(ctx context.Context, req Request) (any, error) {
@@ -265,7 +277,23 @@ func (s *Service) handleLibraryActions(ctx context.Context, req Request) (any, e
 	if err := decodeBody(req.Body, &action); err != nil {
 		return nil, err
 	}
-	return s.Library.Mutate(action, LibraryFolderContext{AgentExists: s.AgentExists, FileAgent: s.FileAgent})
+	folderCtx := LibraryFolderContext{AgentExists: s.AgentExists, FileAgent: s.FileAgent}
+	// An action naming a hidden agent answers 404 `agent_not_found`
+	// (Bun route-library-folders.ts: requireFolderAccess), before
+	// the store validates anything else.
+	if s.HiddenAgents != nil {
+		for _, agentID := range libraryActionAgentIDs(s.Library.Snapshot(), action, folderCtx) {
+			if s.HiddenAgents(agentID) {
+				return nil, errAgentNotFound()
+			}
+		}
+	}
+	if _, err := s.Library.Mutate(action, folderCtx); err != nil {
+		return nil, err
+	}
+	// The change path answers the visible snapshot, like the Bun
+	// route (visible(snapshot) after the change).
+	return s.VisibleLibraryFolders(), nil
 }
 
 func (s *Service) handleTemplatePreview(ctx context.Context, req Request) (any, error) {
