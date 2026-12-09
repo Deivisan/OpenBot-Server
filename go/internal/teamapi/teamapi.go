@@ -149,7 +149,7 @@ type CapabilityDef struct {
 // Router dispatches Team API requests against the route table.
 //
 // The table mutates after construction: the daemon attaches producers
-// (WithSessionSettings/WithSpeech/AddRoutes) at startup.
+// (WithSessionSettings/WithSpeech/WithConnectors/AddRoutes) at startup.
 // A RWMutex guards routes and defs so a late attach is safe while the
 // bridge dispatches: lookup copies the Route value under RLock and the
 // handler runs after the lock is released.
@@ -496,11 +496,13 @@ func capabilityDefs() []CapabilityDef {
 		},
 		{
 			// Connectors routes are appended by the daemon
-			// (Router.AddRoutes, connectors.Routes); the manifest
-			// entries exist so the guard can check them. Unannounced:
-			// the relay base URL for messaging connect pages is
-			// unconfirmed (PERGUNTA) and GitHub token readability
-			// against Bun-written files is unverified.
+			// (Router.WithConnectors, connectors.Routes); the manifest
+			// entries exist so the guard can check them. Announced by
+			// WithConnectors when the daemon wires the service — the
+			// Bun gate (team-api-server.ts:3643-3645) announces both
+			// capabilities whenever the connectors service exists,
+			// with no token, relay or linked number; the routes
+			// answer honest shapes in that state.
 			Name: "connectors-v1",
 			Routes: []RouteRef{
 				{Method: "POST", Path: "/v1/admin/connectors/github/status"},

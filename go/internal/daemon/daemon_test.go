@@ -8,10 +8,10 @@ import (
 
 // TestNewWiresProducers builds a daemon in a temp userData dir and
 // checks the router state: the guard passes, session-settings and the
-// four turn-driver capabilities are the newly announced ones,
-// connectors routes exist but stay unannounced, and the push
-// registration routes are served (401 without a peer context — the
-// bridge supplies it) instead of 404.
+// four turn-driver capabilities are the newly announced ones, both
+// connector capabilities are announced (the service is wired), and
+// the push registration routes are served (401 without a peer
+// context — the bridge supplies it) instead of 404.
 func TestNewWiresProducers(t *testing.T) {
 	d, err := New(Config{Version: "0.0.1-test", UserData: t.TempDir(), WorkDir: t.TempDir()})
 	if err != nil {
@@ -47,8 +47,8 @@ func TestNewWiresProducers(t *testing.T) {
 		}
 	}
 	for _, cap := range []string{"connectors-v1", "whatsapp-connector-v1"} {
-		if announced[cap] {
-			t.Errorf("capability %q announced, want unannounced", cap)
+		if !announced[cap] {
+			t.Errorf("capability %q not announced, want announced (service wired)", cap)
 		}
 	}
 

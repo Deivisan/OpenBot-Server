@@ -14,21 +14,19 @@
 //   - Blueprint: the Rust host's honest-disconnected shapes
 //     (branch `rust`, crates/openbot-features-c/src/connectors.rs).
 //
-// Honesty rules, same as the rest of the host:
-//   - A route is served only when it can answer in contract shape. A
-//     connector with no credentials answers its honest disconnected
-//     shape (GitHub `disconnected`, WhatsApp link `idle`, messaging
-//     overview with an empty connection list); an action that needs a
-//     credential the host does not have answers an honest 400
-//     `unsupported`, never a fabricated success.
-//   - Neither capability is announced: `connectors-v1` and
-//     `whatsapp-connector-v1` stay out of the compatibility list until a
-//     real producer exists (a stored GitHub token, a configured relay
-//     for messaging connect, a WhatsApp runtime for link). The
-//     coordinator adds both capability definitions to the teamapi
-//     manifest with Announced=false at merge time; Routes returns the
-//     route table with the Capability field set so the guard can check
-//     them once they are announced.
+// Announcement: both capabilities are announced when the daemon wires
+// the service (Router.WithConnectors), following the Bun gate
+// (team-api-server.ts:3643-3645, fork pin e65d5921e7): the Bun headless
+// host announces connectors-v1 and whatsapp-connector-v1 whenever the
+// connectors service object exists — with no stored token, no relay
+// and no linked WhatsApp number. The routes answer honest shapes in
+// that state (GitHub disconnected/available, empty messaging
+// overview, idle WhatsApp link), so the service object itself is the
+// producer. Credentials only change the answers, never the
+// announcement. Two follow-ups stay open: messaging connect pages
+// ride CentralAuth authorize + route issuance (no relay base URL
+// exists in Bun — see Registry.RelayBaseURL), and WhatsApp linking
+// needs a Baileys runtime this host does not have yet.
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
 //     code (only the user code and the verification URI are loggable).

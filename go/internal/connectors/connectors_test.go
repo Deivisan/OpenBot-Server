@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -306,6 +308,145 @@ func TestFileTokenStoreRoundTrip(t *testing.T) {
 	}
 	if tok, err := fs.LoadGitHubToken(ctx); err != nil || tok != nil {
 		t.Fatalf("load after delete = %+v, %v", tok, err)
+	}
+}
+
+// writeBunGitHubFile writes a Bun-format GitHub record file
+// (openbot-github-connector-v1.json) into dir: {"version": 1,
+// "record": "<base64 of the obk1 envelope>"}, sealed with cipher —
+// the exact shape github-connector-store.ts writes (fork pin
+// e65d5921e7).
+func writeBunGitHubFile(t *testing.T, cipher *store.Cipher, dir, record string) {
+	t.Helper()
+	sealed, err := cipher.Seal(record)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	envelope, err := json.Marshal(map[string]any{"version": 1, "record": sealed})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, bunGitHubConnectorFile), envelope, 0600); err != nil {
+		t.Fatalf("write Bun file: %v", err)
+	}
+}
+
+func TestFileTokenStoreReadsBunFile(t *testing.T) {
+	dir := t.TempDir()
+	cipher, err := store.EnsureCipher(store.KeyPath(dir))
+	if err != nil {
+		t.Fatalf("EnsureCipher: %v", err)
+	}
+	fs := NewFileTokenStore(cipher, dir)
+	ctx := context.Background()
+	if tok, err := fs.LoadGitHubToken(ctx); err != nil || tok != nil {
+		t.Fatalf("load empty = %+v, %v", tok, err)
+	}
+
+	// A Bun-written record: expiries in epoch milliseconds, identity
+	// inline, userId/mcpProxy present (no Go counterpart — dropped).
+	exp := time.Now().Add(time.Hour).UnixMilli()
+	record := fmt.Sprintf(`{"accessToken":"tok-bun","accessTokenExpiresAt":%d,"refreshToken":"ref-bun","refreshTokenExpiresAt":null,"login":"octocat","userId":1,"avatarUrl":"https://example.com/a.png","mcpProxy":null}`, exp)
+	writeBunGitHubFile(t, cipher, dir, record)
+	got, err := fs.LoadGitHubToken(ctx)
+	if err != nil {
+		t.Fatalf("LoadGitHubToken (Bun file): %v", err)
+	}
+	if got == nil || got.AccessToken != "tok-bun" || got.RefreshToken != "ref-bun" {
+		t.Fatalf("Bun record = %+v", got)
+	}
+	if got.AccessTokenExpiresAt == nil || got.AccessTokenExpiresAt.UnixMilli() != exp {
+		t.Fatalf("Bun expiry = %v, want %d ms", got.AccessTokenExpiresAt, exp)
+	}
+	if got.Login == nil || *got.Login != "octocat" || got.AvatarURL == nil || *got.AvatarURL != "https://example.com/a.png" {
+		t.Fatalf("Bun identity = login %v avatar %v", got.Login, got.AvatarURL)
+	}
+	if got.Expired(time.Now()) {
+		t.Fatalf("Bun token reports expired with 1h left")
+	}
+
+	// The Go-native file wins when both exist: it is what the running
+	// host wrote last.
+	if err := fs.SaveGitHubToken(ctx, &TokenSet{AccessToken: "tok-go"}); err != nil {
+		t.Fatalf("SaveGitHubToken: %v", err)
+	}
+	if got, err := fs.LoadGitHubToken(ctx); err != nil || got == nil || got.AccessToken != "tok-go" {
+		t.Fatalf("native file wins = %+v, %v", got, err)
+	}
+
+	// Delete removes both files: a Bun-written token left behind
+	// would resurrect the disconnect on the next boot.
+	if err := fs.DeleteGitHubToken(ctx); err != nil {
+		t.Fatalf("DeleteGitHubToken: %v", err)
+	}
+	if tok, err := fs.LoadGitHubToken(ctx); err != nil || tok != nil {
+		t.Fatalf("load after delete = %+v, %v", tok, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, bunGitHubConnectorFile)); !os.IsNotExist(err) {
+		t.Fatalf("Bun file still exists after delete: %v", err)
+	}
+}
+
+func TestFileTokenStoreRejectsBadBunFile(t *testing.T) {
+	dir := t.TempDir()
+	cipher, err := store.EnsureCipher(store.KeyPath(dir))
+	if err != nil {
+		t.Fatalf("EnsureCipher: %v", err)
+	}
+	fs := NewFileTokenStore(cipher, dir)
+	ctx := context.Background()
+	// Wrong envelope version.
+	sealed, err := cipher.Seal(`{"accessToken":"x","login":"octocat"}`)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	envelope, _ := json.Marshal(map[string]any{"version": 2, "record": sealed})
+	if err := os.WriteFile(filepath.Join(dir, bunGitHubConnectorFile), envelope, 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := fs.LoadGitHubToken(ctx); err == nil {
+		t.Fatal("Bun file version 2 accepted, want an error")
+	}
+	// Unopenable record (sealed with another key).
+	other, err := store.EnsureCipher(store.KeyPath(t.TempDir()))
+	if err != nil {
+		t.Fatalf("EnsureCipher: %v", err)
+	}
+	sealed, err = other.Seal(`{"accessToken":"x","login":"octocat"}`)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	envelope, _ = json.Marshal(map[string]any{"version": 1, "record": sealed})
+	if err := os.WriteFile(filepath.Join(dir, bunGitHubConnectorFile), envelope, 0600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := fs.LoadGitHubToken(ctx); err == nil {
+		t.Fatal("Bun record sealed with another key accepted, want an error")
+	}
+}
+
+func TestGitHubServiceLoadRestoresBunIdentity(t *testing.T) {
+	dir := t.TempDir()
+	cipher, err := store.EnsureCipher(store.KeyPath(dir))
+	if err != nil {
+		t.Fatalf("EnsureCipher: %v", err)
+	}
+	fs := NewFileTokenStore(cipher, dir)
+	exp := time.Now().Add(time.Hour).UnixMilli()
+	record := fmt.Sprintf(`{"accessToken":"tok-bun","accessTokenExpiresAt":%d,"refreshToken":null,"refreshTokenExpiresAt":null,"login":"octocat","userId":1,"avatarUrl":"https://example.com/a.png","mcpProxy":null}`, exp)
+	writeBunGitHubFile(t, cipher, dir, record)
+
+	// No network is touched: the token is live, so Load never
+	// refreshes and the client is never called.
+	app := &GitHubAppConfig{ClientID: "test-client", Slug: "testapp"}
+	svc := NewGitHubService(&GitHubClient{ClientID: "test-client"}, app, fs)
+	defer svc.Shutdown()
+	if err := svc.Load(context.Background()); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	st := svc.Status()
+	if st.State != "connected" || st.Login == nil || *st.Login != "octocat" || st.AvatarURL == nil || *st.AvatarURL != "https://example.com/a.png" {
+		t.Fatalf("status after Bun load = %+v", st)
 	}
 }
 
