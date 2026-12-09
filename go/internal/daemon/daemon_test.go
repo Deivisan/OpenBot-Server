@@ -33,7 +33,7 @@ func TestNewWiresProducers(t *testing.T) {
 	if !announced["agent-session-settings-v1"] {
 		t.Errorf("capabilities %v: agent-session-settings-v1 not announced", router.Capabilities())
 	}
-	for _, cap := range []string{"agent-tasks-v1", "agent-thread-queue-v1", "agent-active-queues-v1", "agent-queue-task-v1"} {
+	for _, cap := range []string{"agent-tasks-v1", "agent-thread-queue-v1", "agent-active-queues-v1", "agent-queue-task-v1", "queue-edit-v1"} {
 		if !announced[cap] {
 			t.Errorf("capabilities %v: %s not announced", router.Capabilities(), cap)
 		}

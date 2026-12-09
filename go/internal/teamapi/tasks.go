@@ -183,6 +183,7 @@ func routes(store Store) []Route {
 		{Method: "POST", Pattern: "/v1/agent-thread-queue/list", Capability: "agent-thread-queue-v1"},
 		{Method: "POST", Pattern: "/v1/agent-thread-queue/reorder", Capability: "agent-thread-queue-v1"},
 		{Method: "POST", Pattern: "/v1/agents/{id}/queue/update", Capability: "agent-thread-queue-v1"},
+		{Method: "POST", Pattern: "/v1/agents/{id}/queue/edit", Capability: "queue-edit-v1"},
 		{Method: "POST", Pattern: "/v1/agent-active-queues/list", Capability: "agent-active-queues-v1"},
 		{Method: "POST", Pattern: "/v1/agent-tasks/from-queued-message", Capability: "agent-queue-task-v1"},
 		{Method: "POST", Pattern: "/v1/agent-threads/start-with-files", Capability: "agent-thread-files-v1"},

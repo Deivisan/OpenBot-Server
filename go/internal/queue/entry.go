@@ -43,10 +43,15 @@ type Entry struct {
 	Status             string // StatusQueued or StatusRunning
 	// Editing marks an entry held by an open queue/edit session, with
 	// the session id in EditID.
-	Editing   bool
-	EditID    *string
-	TurnID    *string
-	CreatedAt string
+	Editing bool
+	EditID  *string
+	// EditStartedAt is when the current edit hold started (Bun
+	// QUEUE_EDIT_HOLD_MS: the hold expires 10 minutes after begin).
+	// Zero when no session is open; the mirror never persists it — a
+	// reloaded entry has no edit session.
+	EditStartedAt time.Time
+	TurnID        *string
+	CreatedAt     string
 	// Body is the original POST body, replayed by the worker.
 	Body json.RawMessage
 }

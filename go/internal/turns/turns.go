@@ -1246,6 +1246,214 @@ func (d *Driver) QueueUpdate(ctx context.Context, agentID, deliveryID, text stri
 	return nil
 }
 
+// errEditRejected is the 409 for a refused queue edit. The message
+// carries the "Queue edit rejected: " prefix the app's
+// isQueueEditRejected matches (queue-edit-v1.ts), so the composer ends
+// the edit session instead of showing a generic error.
+func errEditRejected(reason string) error {
+	return &teamapi.Error{Code: "conflict", Message: "Queue edit rejected: " + reason, Status: 409}
+}
+
+// QueueEdit answers POST /v1/agents/{id}/queue/edit: one session
+// action (begin/cancel/retain-attachments/save, Bun
+// queue-controls.edit + mailbox-store parity) and returns the fresh
+// queue snapshot. A retried request with an edit id whose session
+// already finished answers from the finished-edit record (Bun
+// finishedQueueEditAction): an idempotent retry returns the snapshot,
+// a conflicting one is 409. Validation and draft resolution all
+// happen before the runtime applies anything, so a rejected action
+// leaves the entry intact; after save/cancel the drain is woken so a
+// held head can run again (Rust ensure_queue_worker parity).
+func (d *Driver) QueueEdit(ctx context.Context, agentID string, req teamapi.QueueEditRequest) (any, error) {
+	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
+		return nil, err
+	} else if !found {
+		return nil, ErrAgentNotFound
+	}
+	d.queueMu.Lock()
+	rt := d.queueRT
+	d.queueMu.Unlock()
+	if rt == nil {
+		return nil, ErrQueueUnavailable
+	}
+	// Finished-edit replay first: the session is over, so the entry
+	// checks below would 409 a retry the app sends when its first
+	// save/cancel response was lost (pendingSave).
+	if action, hash, ok := rt.FinishedEdit(agentID, req.DeliveryID, req.EditID); ok {
+		return d.queueEditReplay(ctx, rt, agentID, req, action, hash)
+	}
+	switch req.Action {
+	case teamapi.QueueEditBegin:
+		if _, err := d.editEntry(ctx, rt, agentID, req.DeliveryID, req.EditID); err != nil {
+			return nil, err
+		}
+		if !rt.EditBegin(ctx, agentID, req.DeliveryID, req.EditID) {
+			return nil, ErrDeliveryNotFound
+		}
+		return rt.SnapshotWithHold(ctx, agentID), nil
+	case teamapi.QueueEditCancel:
+		if _, err := d.editSessionEntry(ctx, rt, agentID, req.DeliveryID, req.EditID); err != nil {
+			return nil, err
+		}
+		if !rt.EditCancel(ctx, agentID, req.DeliveryID, req.EditID) {
+			return nil, errEditRejected("no open edit session for this edit id")
+		}
+		rt.RecordFinishedEdit(agentID, req.DeliveryID, req.EditID, "cancel", "")
+		d.EnsureQueueWorker(ctx, agentID)
+		return rt.SnapshotWithHold(ctx, agentID), nil
+	case teamapi.QueueEditRetain:
+		if _, err := d.editSessionEntry(ctx, rt, agentID, req.DeliveryID, req.EditID); err != nil {
+			return nil, err
+		}
+		// Resolve before claiming: an unknown draft (404) or a
+		// tampered file (400) never claims anything.
+		if _, err := d.resolveDrafts(req.AttachmentDraftIDs); err != nil {
+			return nil, err
+		}
+		for _, id := range req.AttachmentDraftIDs {
+			if owner, ok := rt.RetainedBy(id); ok && owner != req.EditID {
+				return nil, &teamapi.Error{Code: "invalid_request", Message: "attachment " + id + " is retained by another edit session", Status: 400}
+			}
+		}
+		if !rt.EditRetain(ctx, agentID, req.DeliveryID, req.EditID, req.AttachmentDraftIDs) {
+			return nil, errEditRejected("no open edit session for this edit id")
+		}
+		return rt.SnapshotWithHold(ctx, agentID), nil
+	case teamapi.QueueEditSave:
+		return d.queueEditSave(ctx, rt, agentID, req)
+	default:
+		return nil, &teamapi.Error{Code: "invalid_request", Message: "action is invalid", Status: 400}
+	}
+}
+
+// queueEditReplay answers a queue/edit request whose session already
+// finished (Bun finishedQueueEditAction). begin/retain after the end
+// is always 409; a save/cancel that matches the recorded outcome is
+// an idempotent retry and returns the snapshot, anything else is 409.
+// The retried save's drafts are not resolved — the Bun discards them
+// on replay, and the Go drafts were never consumed.
+func (d *Driver) queueEditReplay(ctx context.Context, rt *queue.Runtime, agentID string, req teamapi.QueueEditRequest, finishedAction, finishedHash string) (any, error) {
+	switch req.Action {
+	case teamapi.QueueEditBegin, teamapi.QueueEditRetain:
+		return nil, errEditRejected("edit already finished")
+	case teamapi.QueueEditCancel:
+		if finishedAction != "cancel" {
+			return nil, errEditRejected("edit already saved")
+		}
+		return rt.SnapshotWithHold(ctx, agentID), nil
+	case teamapi.QueueEditSave:
+		if finishedAction != "save" {
+			return nil, errEditRejected("edit already cancelled")
+		}
+		if queue.SaveHash(req.Text, req.KeepAttachmentIDs, req.AttachmentDraftIDs) != finishedHash {
+			return nil, errEditRejected("edit already saved with different content")
+		}
+		return rt.SnapshotWithHold(ctx, agentID), nil
+	default:
+		return nil, errEditRejected("edit already finished")
+	}
+}
+
+// editEntry loads the entry for an edit action: unknown or
+// no-longer-queued is 404 delivery_not_found; held by another edit
+// session is 409 conflict (Bun editedOnOtherDevice).
+func (d *Driver) editEntry(ctx context.Context, rt *queue.Runtime, agentID, deliveryID, editID string) (queue.Entry, error) {
+	entry, ok := rt.Get(ctx, agentID, deliveryID)
+	if !ok || entry.Status != queue.StatusQueued {
+		return queue.Entry{}, ErrDeliveryNotFound
+	}
+	if entry.Editing && entry.EditID != nil && *entry.EditID != editID {
+		return queue.Entry{}, errEditRejected("delivery is being edited on another device")
+	}
+	return entry, nil
+}
+
+// editSessionEntry loads the entry for an action that needs the open
+// session: unknown or no-longer-queued is 404 delivery_not_found; not
+// held by this edit id is 409 conflict (Bun editUnavailable).
+func (d *Driver) editSessionEntry(ctx context.Context, rt *queue.Runtime, agentID, deliveryID, editID string) (queue.Entry, error) {
+	entry, err := d.editEntry(ctx, rt, agentID, deliveryID, editID)
+	if err != nil {
+		return queue.Entry{}, err
+	}
+	if !entry.Editing || entry.EditID == nil || *entry.EditID != editID {
+		return queue.Entry{}, errEditRejected("no open edit session for this edit id")
+	}
+	return entry, nil
+}
+
+// queueEditSave applies a queue/edit save: the queue/update rules
+// (keep ⊆ entry attachments, keep+drafts ≤ 10, empty text only with
+// attachments) plus the session check, then EditSave closes the
+// session, records the finished outcome and wakes the drain.
+func (d *Driver) queueEditSave(ctx context.Context, rt *queue.Runtime, agentID string, req teamapi.QueueEditRequest) (any, error) {
+	entry, err := d.editSessionEntry(ctx, rt, agentID, req.DeliveryID, req.EditID)
+	if err != nil {
+		return nil, err
+	}
+	if len(req.KeepAttachmentIDs)+len(req.AttachmentDraftIDs) > teamapi.MaxAttachmentDrafts {
+		return nil, &teamapi.Error{Code: "invalid_request", Message: "keepAttachmentIds and attachmentDraftIds together must hold at most 10 ids", Status: 400}
+	}
+	if hasDuplicates(req.KeepAttachmentIDs) {
+		return nil, &teamapi.Error{Code: "invalid_request", Message: "keepAttachmentIds has duplicate ids", Status: 400}
+	}
+	if hasDuplicates(req.AttachmentDraftIDs) {
+		return nil, &teamapi.Error{Code: "invalid_request", Message: "attachmentDraftIds has duplicate ids", Status: 400}
+	}
+	known := make(map[string]bool, len(entry.Attachments)+len(entry.AttachmentDraftIDs))
+	for _, raw := range entry.Attachments {
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) == nil {
+			if id, _ := obj["id"].(string); id != "" {
+				known[id] = true
+			}
+		}
+	}
+	for _, id := range entry.AttachmentDraftIDs {
+		known[id] = true
+	}
+	for _, id := range req.KeepAttachmentIDs {
+		if !known[id] {
+			return nil, &teamapi.Error{Code: "invalid_request", Message: "keepAttachmentIds has unknown attachment id " + id, Status: 400}
+		}
+	}
+	if strings.TrimSpace(req.Text) == "" && len(req.KeepAttachmentIDs) == 0 && len(req.AttachmentDraftIDs) == 0 {
+		return nil, &teamapi.Error{Code: "invalid_request", Message: "text is required when the delivery has no attachments", Status: 400}
+	}
+	// Resolve before applying: a failed draft never mutates the entry.
+	// A draft claimed by another session is refused (Bun
+	// attachmentInOtherEdit); the drafts stay draft ids on the entry
+	// (they are not consumed — the file store serves draft and
+	// attachment from the one record, see the turn-files lane).
+	var summaries []json.RawMessage
+	if len(req.AttachmentDraftIDs) > 0 {
+		for _, id := range req.AttachmentDraftIDs {
+			if owner, ok := rt.RetainedBy(id); ok && owner != req.EditID {
+				return nil, &teamapi.Error{Code: "invalid_request", Message: "attachment " + id + " is retained by another edit session", Status: 400}
+			}
+		}
+		attachments, err := d.resolveDrafts(req.AttachmentDraftIDs)
+		if err != nil {
+			return nil, err
+		}
+		summaries = make([]json.RawMessage, 0, len(attachments))
+		for _, a := range attachments {
+			raw, err := json.Marshal(a.Summary)
+			if err != nil {
+				return nil, err
+			}
+			summaries = append(summaries, raw)
+		}
+	}
+	keepCopy := append([]string(nil), req.KeepAttachmentIDs...)
+	if !rt.EditSave(ctx, agentID, req.DeliveryID, req.EditID, req.Text, keepCopy, summaries, req.AttachmentDraftIDs) {
+		return nil, errEditRejected("no open edit session for this edit id")
+	}
+	rt.RecordFinishedEdit(agentID, req.DeliveryID, req.EditID, "save", queue.SaveHash(req.Text, req.KeepAttachmentIDs, req.AttachmentDraftIDs))
+	d.EnsureQueueWorker(ctx, agentID)
+	return rt.SnapshotWithHold(ctx, agentID), nil
+}
+
 // hasDuplicates reports whether a list repeats an id.
 func hasDuplicates(ids []string) bool {
 	seen := make(map[string]bool, len(ids))

@@ -2,11 +2,14 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
 	"sort"
 	"sync"
+	"time"
 )
 
 // Route limits from the app contracts
@@ -72,15 +75,47 @@ type Runtime struct {
 	stale  []staleNote
 	mirror *Mirror
 	holds  map[string]map[string]any
+	// hooksByAgent keeps the last drain hooks per agent, so an edit
+	// hold that expires with no other queue event can still wake the
+	// line (wakeAfterEditHold, Bun parity). Hooks are long-lived
+	// daemon closures; retaining them is safe.
+	hooksByAgent map[string]Hooks
+	// finishedEdits records finished queue/edit sessions per delivery
+	// (Bun finishedEditOutcomes): a retried save/cancel with the same
+	// editId answers from the record instead of 409. Memory-only, like
+	// the edit sessions themselves — a restart drops them with the
+	// delivery they belong to.
+	finishedEdits map[string]finishedEdit
+	// retainedDrafts claims attachment drafts for an open edit session
+	// (Bun draft.ownerEditId): draft id -> edit id. A save from
+	// another session with a claimed draft is refused.
+	retainedDrafts map[string]string
+}
+
+// finishedEdit is one finished queue/edit outcome (Bun
+// StoredFinishedEdit): the action that closed the session, plus the
+// save hash for a save, so a retried save with different content is
+// told apart from an idempotent retry.
+type finishedEdit struct {
+	action   string // "save" or "cancel"
+	saveHash string // SaveHash of the saved content; "" for cancel
+}
+
+// finishedEditKey identifies one edit session outcome.
+func finishedEditKey(agentID, deliveryID, editID string) string {
+	return agentID + "\x00" + deliveryID + "\x00" + editID
 }
 
 // NewRuntime builds a runtime. A nil mirror means memory only (no
 // durable mirror); the queue never breaks a turn because of the disk.
 func NewRuntime(mirror *Mirror) *Runtime {
 	return &Runtime{
-		queues: make(map[string]*agentQueue),
-		mirror: mirror,
-		holds:  make(map[string]map[string]any),
+		queues:         make(map[string]*agentQueue),
+		mirror:         mirror,
+		holds:          make(map[string]map[string]any),
+		hooksByAgent:   make(map[string]Hooks),
+		finishedEdits:  make(map[string]finishedEdit),
+		retainedDrafts: make(map[string]string),
 	}
 }
 
@@ -243,6 +278,15 @@ func (rt *Runtime) IsBusy(ctx context.Context, agentID string) bool {
 	return q.workerRunning || len(q.entries) > 0
 }
 
+// heldByEdit reports whether an open queue/edit session still holds
+// the entry: the Bun hold (QUEUE_EDIT_HOLD_MS) expires 10 minutes
+// after begin, and an expired hold no longer blocks the line — the
+// session id stays set so a late save still validates, but the worker
+// may start the entry again.
+func heldByEdit(e *Entry) bool {
+	return e.Editing && time.Since(e.EditStartedAt) < QueueEditHold
+}
+
 // runnableHead returns the head entry when it can run now: queued and
 // not held by an edit session (strict FIFO — an entry being edited
 // blocks the line). Callers must hold rt.mu.
@@ -251,7 +295,7 @@ func (rt *Runtime) runnableHead(q *agentQueue) *Entry {
 		return nil
 	}
 	head := &q.entries[0]
-	if head.Status == StatusQueued && !head.Editing {
+	if head.Status == StatusQueued && !heldByEdit(head) {
 		return head
 	}
 	return nil
@@ -324,7 +368,7 @@ func (rt *Runtime) MarkRunning(ctx context.Context, agentID, deliveryID string) 
 		return false
 	}
 	e := &q.entries[i]
-	if e.Status != StatusQueued || e.Editing {
+	if e.Status != StatusQueued || heldByEdit(e) {
 		return false
 	}
 	e.Status = StatusRunning
@@ -338,6 +382,9 @@ func (rt *Runtime) Finish(ctx context.Context, agentID, deliveryID string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if q := rt.queues[agentID]; q != nil {
+		if i := findIndex(q.entries, deliveryID); i >= 0 {
+			rt.dropEditStateLocked(agentID, deliveryID, q.entries[i].EditID)
+		}
 		q.entries = removeEntry(q.entries, deliveryID)
 	}
 	if rt.mirror != nil {
@@ -357,6 +404,8 @@ func (rt *Runtime) Cancel(ctx context.Context, agentID, deliveryID string) bool 
 	for _, e := range q.entries {
 		if !(e.ID == deliveryID && e.Status == StatusQueued) {
 			kept = append(kept, e)
+		} else {
+			rt.dropEditStateLocked(agentID, deliveryID, e.EditID)
 		}
 	}
 	q.entries = kept
@@ -561,9 +610,18 @@ func bodyMap(body json.RawMessage) map[string]any {
 	return m
 }
 
+// QueueEditHold is how long an open queue/edit session holds its
+// delivery from starting (Bun QUEUE_EDIT_HOLD_MS, mailbox-store.ts):
+// 10 minutes after begin the hold expires and the line resumes — the
+// session id stays set so a late save still validates, and a wake is
+// scheduled for hold + 1s (wakeAfterEditHold, Bun parity).
+const QueueEditHold = 10 * time.Minute
+
 // EditBegin marks an entry as being edited under editID (queue/edit
 // begin). It returns false when the entry is unknown or no longer
-// queued.
+// queued. A re-begin with the same edit id refreshes the hold (Bun
+// parity); a begin under another id while a session is open is refused
+// by the driver before this runs, so overwriting here is safe.
 func (rt *Runtime) EditBegin(ctx context.Context, agentID, deliveryID, editID string) bool {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -574,7 +632,26 @@ func (rt *Runtime) EditBegin(ctx context.Context, agentID, deliveryID, editID st
 	}
 	q.entries[i].Editing = true
 	q.entries[i].EditID = &editID
+	q.entries[i].EditStartedAt = time.Now()
+	// Wake the line when the hold expires, even if nothing else
+	// touches this agent's queue meanwhile. time.AfterFunc does not
+	// keep the process alive (like Bun's unref timer); firing after
+	// the session ended is a no-op claim.
+	time.AfterFunc(QueueEditHold+time.Second, func() { rt.wakeAfterEditHold(agentID) })
 	return true
+}
+
+// wakeAfterEditHold resumes the drain for an agent whose edit hold
+// expired. It runs with the last retained hooks; without any (the
+// worker never ran for this agent) there is nothing to wake.
+func (rt *Runtime) wakeAfterEditHold(agentID string) {
+	rt.mu.Lock()
+	hooks, ok := rt.hooksByAgent[agentID]
+	rt.mu.Unlock()
+	if !ok {
+		return
+	}
+	rt.EnsureWorker(context.Background(), agentID, hooks)
 }
 
 // EditCancel clears the edit mark when editID matches (queue/edit
@@ -593,13 +670,23 @@ func (rt *Runtime) EditCancel(ctx context.Context, agentID, deliveryID, editID s
 	}
 	e.Editing = false
 	e.EditID = nil
+	e.EditStartedAt = time.Time{}
+	rt.releaseRetainedLocked(editID)
 	return true
 }
 
-// EditRetain swaps the entry's attachment drafts while an edit session
-// is open (queue/edit retain-attachments). It returns false on unknown
-// entry or a stale editID.
-func (rt *Runtime) EditRetain(ctx context.Context, agentID, deliveryID, editID string, newSummaries []json.RawMessage, newDraftIDs []string) bool {
+// EditRetain claims attachment drafts for an open edit session
+// (queue/edit retain-attachments). It returns false on unknown entry,
+// a non-queued entry, or a stale editID. Unlike the Rust host — whose
+// edit_retain swaps the entry's attachments for the retained set —
+// this only records ownership (Bun retainQueueEditAttachments parity:
+// the delivery's attachments are untouched by a retain). Swapping
+// would drop the entry's original attachments, and the app's save
+// then sends them back as keepAttachmentIds, which the save validates
+// against the entry — a 400 for a flow the app performs on every
+// submit. The driver resolves the drafts before calling this (unknown
+// draft 404, tampered file 400 hash_mismatch).
+func (rt *Runtime) EditRetain(ctx context.Context, agentID, deliveryID, editID string, draftIDs []string) bool {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	q := rt.hydrateLocked(ctx, agentID)
@@ -611,21 +698,28 @@ func (rt *Runtime) EditRetain(ctx context.Context, agentID, deliveryID, editID s
 	if e.EditID == nil || *e.EditID != editID {
 		return false
 	}
-	if newSummaries == nil {
-		newSummaries = []json.RawMessage{}
-	}
-	if newDraftIDs == nil {
-		newDraftIDs = []string{}
-	}
-	e.Attachments = newSummaries
-	e.AttachmentDraftIDs = newDraftIDs
-	e.Body = setBodyDrafts(e.Body, newDraftIDs)
-	if rt.mirror != nil {
-		if err := rt.mirror.Update(ctx, agentID, *e); err != nil {
-			rt.mirrorFailed("update", agentID, err)
-		}
+	for _, id := range draftIDs {
+		rt.retainedDrafts[id] = editID
 	}
 	return true
+}
+
+// RetainedBy reports which edit session claimed a draft, if any.
+func (rt *Runtime) RetainedBy(draftID string) (string, bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	editID, ok := rt.retainedDrafts[draftID]
+	return editID, ok
+}
+
+// releaseRetainedLocked drops every draft claim of one edit session.
+// Callers must hold rt.mu.
+func (rt *Runtime) releaseRetainedLocked(editID string) {
+	for id, owner := range rt.retainedDrafts {
+		if owner == editID {
+			delete(rt.retainedDrafts, id)
+		}
+	}
 }
 
 // EditSave applies text/attachments and closes the session (queue/edit
@@ -644,6 +738,8 @@ func (rt *Runtime) EditSave(ctx context.Context, agentID, deliveryID, editID, te
 	}
 	e.Editing = false
 	e.EditID = nil
+	e.EditStartedAt = time.Time{}
+	rt.releaseRetainedLocked(editID)
 	keep := keepAttachmentIDs
 	applyUpdate(e, UpdateSpec{Text: &text, KeepAttachmentIDs: &keep, NewSummaries: newSummaries, NewDraftIDs: newDraftIDs})
 	if rt.mirror != nil {
@@ -652,6 +748,64 @@ func (rt *Runtime) EditSave(ctx context.Context, agentID, deliveryID, editID, te
 		}
 	}
 	return true
+}
+
+// SaveHash is the finished-save fingerprint (Bun queueSaveHash,
+// mailbox-store.ts): sha256 hex of the JSON array [text,
+// keepAttachmentIds, attachmentDraftIds]. A retried save with the
+// same hash is an idempotent retry; a different hash is a conflicting
+// save.
+func SaveHash(text string, keep, drafts []string) string {
+	if keep == nil {
+		keep = []string{}
+	}
+	if drafts == nil {
+		drafts = []string{}
+	}
+	raw, err := json.Marshal([]any{text, keep, drafts})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// FinishedEdit reads a finished queue/edit outcome for one session
+// (Bun finishedEditOutcomes): the action that closed it ("save" or
+// "cancel") and the save hash for a save.
+func (rt *Runtime) FinishedEdit(agentID, deliveryID, editID string) (action, saveHash string, ok bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	outcome, ok := rt.finishedEdits[finishedEditKey(agentID, deliveryID, editID)]
+	if !ok {
+		return "", "", false
+	}
+	return outcome.action, outcome.saveHash, true
+}
+
+// RecordFinishedEdit records a finished queue/edit outcome, so a
+// retried request with the same edit id answers from the record. The
+// driver calls it after a successful EditSave ("save", with the save
+// hash) or EditCancel ("cancel").
+func (rt *Runtime) RecordFinishedEdit(agentID, deliveryID, editID, action, saveHash string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.finishedEdits[finishedEditKey(agentID, deliveryID, editID)] = finishedEdit{action: action, saveHash: saveHash}
+}
+
+// dropEditStateLocked removes every edit-session trace of one
+// delivery: its finished outcomes and the draft claims of its open
+// session, if any. Callers must hold rt.mu.
+func (rt *Runtime) dropEditStateLocked(agentID, deliveryID string, editID *string) {
+	prefix := agentID + "\x00" + deliveryID + "\x00"
+	for key := range rt.finishedEdits {
+		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
+			delete(rt.finishedEdits, key)
+		}
+	}
+	if editID != nil {
+		rt.releaseRetainedLocked(*editID)
+	}
 }
 
 // TakeForPromotion removes a queued delivery so the caller can create
@@ -673,6 +827,7 @@ func (rt *Runtime) TakeForPromotion(ctx context.Context, agentID, deliveryID str
 	if entry.Status != StatusQueued {
 		return entry, false, nil
 	}
+	rt.dropEditStateLocked(agentID, deliveryID, entry.EditID)
 	q.entries = append(q.entries[:i], q.entries[i+1:]...)
 	if rt.mirror != nil {
 		if err := rt.mirror.Delete(ctx, agentID, deliveryID); err != nil {
@@ -734,6 +889,13 @@ func (rt *Runtime) ForgetAgent(agentID string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	delete(rt.queues, agentID)
+	delete(rt.hooksByAgent, agentID)
+	prefix := agentID + "\x00"
+	for key := range rt.finishedEdits {
+		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
+			delete(rt.finishedEdits, key)
+		}
+	}
 	kept := rt.stale[:0]
 	for _, note := range rt.stale {
 		if note.agentID != agentID {

@@ -448,6 +448,13 @@ func capabilityDefs() []CapabilityDef {
 			Announced: false,
 		},
 		{
+			Name: "queue-edit-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agents/{id}/queue/edit"},
+			},
+			Announced: false,
+		},
+		{
 			Name: "agent-active-queues-v1",
 			Routes: []RouteRef{
 				{Method: "POST", Path: "/v1/agent-active-queues/list"},

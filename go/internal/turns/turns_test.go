@@ -1278,6 +1278,189 @@ func TestQueueUpdate(t *testing.T) {
 	}
 }
 
+func TestQueueEdit(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, nil)
+
+	editReq := func(action teamapi.QueueEditAction, deliveryID, editID, text string, keep, drafts []string) teamapi.QueueEditRequest {
+		return teamapi.QueueEditRequest{Action: action, DeliveryID: deliveryID, EditID: editID, Text: text, KeepAttachmentIDs: keep, AttachmentDraftIDs: drafts}
+	}
+	snapshot := func(t *testing.T, out any) queue.Snapshot {
+		t.Helper()
+		snap, ok := out.(queue.Snapshot)
+		if !ok {
+			t.Fatalf("snapshot = %T, want queue.Snapshot", out)
+		}
+		return snap
+	}
+	// The begin answer carries the delivery, so the app can check the
+	// hold landed (composer-actions.ts).
+	assertHeld := func(t *testing.T, out any) {
+		t.Helper()
+		snap := snapshot(t, out)
+		if len(snap.Deliveries) != 1 || snap.Deliveries[0].ID != "d-1" || !snap.Deliveries[0].Editing {
+			t.Fatalf("snapshot after begin = %+v, want d-1 editing", snap.Deliveries)
+		}
+	}
+
+	oldID := stageDraft(t, f, "u1", "old.txt", "text/plain", []byte("old file"))
+	newID := stageDraft(t, f, "u2", "new.txt", "text/plain", []byte("new file"))
+	entry := queue.NewEntry("d-1", "m-1", "original", nil)
+	entry.Attachments = []json.RawMessage{summaryJSON(t, f, oldID)}
+	entry.AttachmentDraftIDs = []string{oldID}
+	rt.Enqueue(ctx, "a1", entry)
+
+	// begin opens the session and holds the delivery; a re-begin with
+	// the same edit id is idempotent, another edit id is 409.
+	out, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-1", "e1", "", nil, nil))
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	assertHeld(t, out)
+	if out, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-1", "e1", "", nil, nil)); err != nil {
+		t.Fatalf("re-begin: %v", err)
+	} else {
+		assertHeld(t, out)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-1", "e2", "", nil, nil)); err == nil {
+		t.Error("begin under another edit id: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "conflict" || status != 409 {
+		t.Errorf("begin under another id = %q/%d, want conflict/409", code, status)
+	}
+
+	// A direct update during the edit is 409 (Bun editedOnOtherDevice).
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "x", nil, nil); err == nil {
+		t.Error("update during edit: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "conflict" || status != 409 {
+		t.Errorf("update during edit = %q/%d, want conflict/409", code, status)
+	}
+
+	// Retain claims the new draft without touching the entry's
+	// attachments (Bun parity); an unknown draft is 404, a stale edit
+	// id is 409.
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditRetain, "d-1", "e1", "", nil, []string{"nope"})); err == nil {
+		t.Error("retain unknown draft: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "attachment_not_found" || status != 404 {
+		t.Errorf("retain unknown draft = %q/%d, want attachment_not_found/404", code, status)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditRetain, "d-1", "other", "", nil, []string{newID})); err == nil {
+		t.Error("retain with a stale edit id: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "conflict" || status != 409 {
+		t.Errorf("retain stale id = %q/%d, want conflict/409", code, status)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditRetain, "d-1", "e1", "", nil, []string{newID})); err != nil {
+		t.Fatalf("retain: %v", err)
+	}
+	got, _ := rt.Get(ctx, "a1", "d-1")
+	if len(got.Attachments) != 1 || attachmentIDs(t, got)[0] != oldID {
+		t.Fatalf("retain must not touch the entry: %+v", got)
+	}
+
+	// A tampered draft fails the save and leaves the entry intact.
+	badID := stageDraft(t, f, "u3", "bad.txt", "text/plain", []byte("good file"))
+	staged, ok := f.Attachment(badID)
+	if !ok {
+		t.Fatal("saved draft missing")
+	}
+	if err := os.WriteFile(staged.Path, []byte("tampered"), 0644); err != nil {
+		t.Fatalf("tamper file: %v", err)
+	}
+	intact := func(t *testing.T) {
+		t.Helper()
+		got, _ := rt.Get(ctx, "a1", "d-1")
+		if got.Text != "original" || len(got.Attachments) != 1 || !got.Editing {
+			t.Fatalf("entry changed by a rejected save: %+v", got)
+		}
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditSave, "d-1", "e1", "x", []string{oldID}, []string{badID})); err == nil {
+		t.Error("hash mismatch: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "hash_mismatch" || status != 400 {
+		t.Errorf("hash mismatch = %q/%d, want hash_mismatch/400", code, status)
+	}
+	intact(t)
+
+	// Save applies text + attachments, closes the session and returns
+	// the snapshot with the delivery no longer editing.
+	out, err = d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditSave, "d-1", "e1", "edited", []string{oldID}, []string{newID}))
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	snap := snapshot(t, out)
+	if len(snap.Deliveries) != 1 || snap.Deliveries[0].Editing {
+		t.Fatalf("snapshot after save = %+v, want d-1 not editing", snap.Deliveries)
+	}
+	got, _ = rt.Get(ctx, "a1", "d-1")
+	if got.Text != "edited" || len(got.Attachments) != 2 || len(got.AttachmentDraftIDs) != 2 {
+		t.Fatalf("saved entry = %+v, want edited with 2 attachments", got)
+	}
+	if ids := attachmentIDs(t, got); ids[0] != oldID || ids[1] != newID {
+		t.Fatalf("attachment ids = %v, want [%s %s]", ids, oldID, newID)
+	}
+
+	// Retrying the same save is an idempotent replay (the app resends
+	// its pendingSave when the first response was lost); the same
+	// action with different content is 409.
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditSave, "d-1", "e1", "edited", []string{oldID}, []string{newID})); err != nil {
+		t.Errorf("replayed save: %v", err)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditSave, "d-1", "e1", "other", []string{oldID}, []string{newID})); err == nil {
+		t.Error("replayed save with different text: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "conflict" || status != 409 {
+		t.Errorf("replayed save different = %q/%d, want conflict/409", code, status)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-1", "e1", "", nil, nil)); err == nil {
+		t.Error("begin after finished edit: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "conflict" || status != 409 {
+		t.Errorf("begin after finish = %q/%d, want conflict/409", code, status)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditCancel, "d-1", "e1", "", nil, nil)); err == nil {
+		t.Error("cancel after save: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "conflict" || status != 409 {
+		t.Errorf("cancel after save = %q/%d, want conflict/409", code, status)
+	}
+
+	// Cancel closes a session without saving; a retried cancel is an
+	// idempotent replay, and a save after it is 409.
+	entry2 := queue.NewEntry("d-2", "m-2", "second", nil)
+	rt.Enqueue(ctx, "a1", entry2)
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-2", "e2", "", nil, nil)); err != nil {
+		t.Fatalf("begin d-2: %v", err)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditCancel, "d-2", "e2", "", nil, nil)); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	got, _ = rt.Get(ctx, "a1", "d-2")
+	if got.Editing || got.Text != "second" {
+		t.Fatalf("cancel must leave the entry untouched: %+v", got)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditCancel, "d-2", "e2", "", nil, nil)); err != nil {
+		t.Errorf("replayed cancel: %v", err)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditSave, "d-2", "e2", "x", nil, nil)); err == nil {
+		t.Error("save after cancel: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "conflict" || status != 409 {
+		t.Errorf("save after cancel = %q/%d, want conflict/409", code, status)
+	}
+
+	// Unknown delivery is 404; without a queue runtime the edit is
+	// unsupported.
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "nope", "e9", "", nil, nil)); err == nil {
+		t.Error("unknown delivery: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "not_found" || status != 404 {
+		t.Errorf("unknown delivery = %q/%d, want not_found/404", code, status)
+	}
+	d2, _ := newTestDriverFiles(t, s, f, "reply")
+	if _, err := d2.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-1", "e1", "", nil, nil)); err == nil {
+		t.Error("no queue runtime: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "unsupported" || status != 400 {
+		t.Errorf("no queue runtime = %q/%d, want unsupported/400", code, status)
+	}
+}
+
 func TestRunTurnWithAttachments(t *testing.T) {
 	s := testStore(t)
 	f := files.New(t.TempDir())

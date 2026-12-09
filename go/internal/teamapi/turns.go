@@ -48,8 +48,47 @@ type TurnDriver interface {
 	// is 404 attachment_not_found / 400 hash_mismatch; a missing file
 	// store is 400 unsupported.
 	QueueUpdate(ctx context.Context, agentID, deliveryID, text string, keep, drafts []string) error
+	// QueueEdit applies one queue/edit action (begin/cancel/
+	// retain-attachments/save, queue-edit-v1.ts) and returns the fresh
+	// queue snapshot. The driver owns the session rules: unknown or
+	// no-longer-queued delivery is 404 delivery_not_found, a session
+	// held by another edit id or a stale one is 409 conflict (with the
+	// "Queue edit rejected: " prefix the app matches), a bad draft is
+	// 404 attachment_not_found / 400 hash_mismatch.
+	QueueEdit(ctx context.Context, agentID string, req QueueEditRequest) (any, error)
 	ActiveQueues(ctx context.Context, agentIDs []string) (any, error)
 	PromoteQueued(ctx context.Context, agentID, deliveryID string) (Task, error)
+}
+
+// QueueEditCapability is the capability that owns POST
+// /v1/agents/{id}/queue/edit (queue-edit-v1.ts in the pinned fork).
+const QueueEditCapability = "queue-edit-v1"
+
+// QueueEditAction is one queue/edit action (QueueEditRequest.Action).
+type QueueEditAction string
+
+const (
+	// QueueEditBegin opens an edit session and holds the delivery.
+	QueueEditBegin QueueEditAction = "begin"
+	// QueueEditCancel closes an open session without saving.
+	QueueEditCancel QueueEditAction = "cancel"
+	// QueueEditRetain claims attachment drafts for an open session.
+	QueueEditRetain QueueEditAction = "retain-attachments"
+	// QueueEditSave applies text/attachments and closes the session.
+	QueueEditSave QueueEditAction = "save"
+)
+
+// QueueEditRequest is one decoded POST /v1/agents/{id}/queue/edit
+// body (decodeQueueEditRequest in queue-edit-v1.ts). Text and the
+// attachment lists are only meaningful for save; drafts only for
+// retain-attachments and save.
+type QueueEditRequest struct {
+	Action             QueueEditAction
+	DeliveryID         string
+	EditID             string
+	Text               string
+	KeepAttachmentIDs  []string
+	AttachmentDraftIDs []string
 }
 
 // WithTurnDriver attaches the turn driver to the task, queue and
@@ -76,6 +115,8 @@ func (r *Router) WithTurnDriver(d TurnDriver) {
 			r.routes[i].Handler = reorderThreadQueue(d)
 		case "/v1/agents/{id}/queue/update":
 			r.routes[i].Handler = queueUpdate(d)
+		case "/v1/agents/{id}/queue/edit":
+			r.routes[i].Handler = queueEdit(d)
 		case "/v1/agent-active-queues/list":
 			r.routes[i].Handler = listActiveQueues(d)
 		case "/v1/agent-tasks/from-queued-message":
@@ -88,7 +129,7 @@ func (r *Router) WithTurnDriver(d TurnDriver) {
 	}
 	for i := range r.defs {
 		switch r.defs[i].Name {
-		case "agent-tasks-v1", "agent-thread-queue-v1", "agent-active-queues-v1", "agent-queue-task-v1":
+		case "agent-tasks-v1", "agent-thread-queue-v1", "agent-active-queues-v1", "agent-queue-task-v1", "queue-edit-v1":
 			r.defs[i].Announced = true
 		}
 	}
@@ -433,6 +474,135 @@ func queueUpdate(d TurnDriver) Handler {
 		}
 		return Result{Status: http.StatusOK, Body: map[string]any{}}, nil
 	}
+}
+
+// queueEdit serves POST /v1/agents/{id}/queue/edit
+// `{action, deliveryId, editId, ...}` -> the queue snapshot. One
+// route for the four session actions (queue-edit-v1.ts): begin opens
+// the session and holds the delivery, cancel closes it without
+// saving, retain-attachments claims drafts for the session, save
+// applies text/attachments and closes it. The Bun answers the
+// snapshot (200) for every action; the Rust host does the same. The
+// peer gate runs first (Bun route-agent-queue.ts): protocol >= 3 and
+// the peer declared queue-edit-v1, else 400 queueEditUnsupported; no
+// authenticated peer is 401, like the push routes.
+func queueEdit(d TurnDriver) Handler {
+	return func(ctx context.Context, req Request) (Result, error) {
+		agentID := req.Params["id"]
+		if !validIdentifier(agentID) {
+			return Result{}, errInvalid("invalid agentId")
+		}
+		if err := queueEditPeerGate(req.Peer); err != nil {
+			return Result{}, err
+		}
+		decoded, err := decodeQueueEdit(req.Body)
+		if err != nil {
+			return Result{}, err
+		}
+		out, err := d.QueueEdit(ctx, agentID, decoded)
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{Status: http.StatusOK, Body: out}, nil
+	}
+}
+
+// queueEditPeerGate mirrors the Bun gate for queue/edit: the peer
+// must be authenticated and must have declared queue-edit-v1 (protocol
+// >= 3), else 400 unsupported. The phone claims the current capability
+// list for the negotiated protocol on every request
+// (teamCapabilitiesForProtocol), so a peer that can call the route
+// declares it.
+func queueEditPeerGate(peer PeerContext) error {
+	if peer.SessionID == "" || peer.MemberID == "" {
+		return &Error{Code: "unauthenticated", Message: "peer is not authenticated", Status: 401}
+	}
+	if peer.Protocol < 3 {
+		return errUnsupported("queue edit unsupported for this peer")
+	}
+	for _, c := range peer.Capabilities {
+		if c == QueueEditCapability {
+			return nil
+		}
+	}
+	return errUnsupported("queue edit unsupported for this peer")
+}
+
+// decodeQueueEdit decodes one queue/edit body, mirroring
+// decodeQueueEditRequest (queue-edit-v1.ts) field by field. The
+// contract decoder is not exact: it validates the fields each action
+// needs and ignores the rest, so this does not use decodeTurnBody's
+// exact-key check. deliveryId/editId are identifiers; retain- and
+// save-attachment lists cap at MaxAttachmentDrafts (10); save text is
+// a bounded string (empty allowed — the driver enforces the
+// empty-text rule, since keep counts too).
+func decodeQueueEdit(body json.RawMessage) (QueueEditRequest, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return QueueEditRequest{}, errInvalid("request body must be a JSON object")
+	}
+	var action string
+	if err := json.Unmarshal(raw["action"], &action); err != nil || action == "" {
+		return QueueEditRequest{}, errInvalid("action is required")
+	}
+	req := QueueEditRequest{Action: QueueEditAction(action)}
+	switch req.Action {
+	case QueueEditBegin, QueueEditCancel, QueueEditRetain, QueueEditSave:
+	default:
+		return QueueEditRequest{}, errInvalid("action is invalid")
+	}
+	deliveryID, err := decodeStringField(raw, "deliveryId")
+	if err != nil {
+		return QueueEditRequest{}, err
+	}
+	if !validIdentifier(deliveryID) {
+		return QueueEditRequest{}, errInvalid("invalid deliveryId")
+	}
+	req.DeliveryID = deliveryID
+	editID, err := decodeStringField(raw, "editId")
+	if err != nil {
+		return QueueEditRequest{}, err
+	}
+	if !validIdentifier(editID) {
+		return QueueEditRequest{}, errInvalid("invalid editId")
+	}
+	req.EditID = editID
+	switch req.Action {
+	case QueueEditRetain:
+		drafts, err := decodeRequiredIDList(raw, "attachmentDraftIds")
+		if err != nil {
+			return QueueEditRequest{}, err
+		}
+		req.AttachmentDraftIDs = drafts
+	case QueueEditSave:
+		text, err := decodeTurnTextAllowEmpty(raw, "text")
+		if err != nil {
+			return QueueEditRequest{}, err
+		}
+		req.Text = text
+		keep, err := decodeRequiredIDList(raw, "keepAttachmentIds")
+		if err != nil {
+			return QueueEditRequest{}, err
+		}
+		req.KeepAttachmentIDs = keep
+		drafts, err := decodeRequiredIDList(raw, "attachmentDraftIds")
+		if err != nil {
+			return QueueEditRequest{}, err
+		}
+		req.AttachmentDraftIDs = drafts
+	}
+	return req, nil
+}
+
+// decodeRequiredIDList extracts a required id list: the key must be
+// present and an array of identifiers, at most MaxAttachmentDrafts.
+// decodeIDList treats a missing key as an empty list, which is wrong
+// here — the contract decoder requires the array for retain/save.
+func decodeRequiredIDList(raw map[string]json.RawMessage, key string) ([]string, error) {
+	if _, ok := raw[key]; !ok {
+		return nil, errInvalid(key + " is required")
+	}
+	return decodeIDList(raw, key, MaxAttachmentDrafts)
 }
 
 // listActiveQueues serves POST /v1/agent-active-queues/list

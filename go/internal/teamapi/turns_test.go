@@ -21,6 +21,7 @@ type fakeTurnDriver struct {
 	queueListFn            func(ctx context.Context, agentID string) (any, error)
 	queueReorderFn         func(ctx context.Context, agentID, taskID string, deliveryIDs []string) error
 	queueUpdateFn          func(ctx context.Context, agentID, deliveryID, text string, keep, drafts []string) error
+	queueEditFn            func(ctx context.Context, agentID string, req QueueEditRequest) (any, error)
 	activeQueuesFn         func(ctx context.Context, agentIDs []string) (any, error)
 	promoteQueuedFn        func(ctx context.Context, agentID, deliveryID string) (Task, error)
 
@@ -28,6 +29,7 @@ type fakeTurnDriver struct {
 	lastTimeout  time.Duration
 	lastDraftIDs []string
 	lastKeepIDs  []string
+	lastEditReq  QueueEditRequest
 	calls        []string
 }
 
@@ -112,6 +114,15 @@ func (f *fakeTurnDriver) QueueUpdate(ctx context.Context, agentID, deliveryID, t
 	return nil
 }
 
+func (f *fakeTurnDriver) QueueEdit(ctx context.Context, agentID string, req QueueEditRequest) (any, error) {
+	f.record("queue-edit")
+	f.lastEditReq = req
+	if f.queueEditFn != nil {
+		return f.queueEditFn(ctx, agentID, req)
+	}
+	return map[string]any{"agentId": agentID, "botId": agentID, "deliveries": []any{}}, nil
+}
+
 func (f *fakeTurnDriver) ActiveQueues(ctx context.Context, agentIDs []string) (any, error) {
 	f.record("active-queues")
 	if f.activeQueuesFn != nil {
@@ -151,7 +162,7 @@ func TestTurnRoutesHonest400BeforeWiring(t *testing.T) {
 	for _, path := range []string{
 		"/v1/agent-tasks/start", "/v1/agent-tasks/send", "/v1/agent-tasks/stop",
 		"/v1/agent-thread-queue/list", "/v1/agent-thread-queue/reorder",
-		"/v1/agents/a1/queue/update",
+		"/v1/agents/a1/queue/update", "/v1/agents/a1/queue/edit",
 		"/v1/agent-active-queues/list", "/v1/agent-tasks/from-queued-message",
 		"/v1/agents/a1/messages", "/v1/agents/a1/interrupt",
 	} {
@@ -160,7 +171,7 @@ func TestTurnRoutesHonest400BeforeWiring(t *testing.T) {
 			t.Errorf("%s status = %d, want 400 before wiring", path, res.Status)
 		}
 	}
-	for _, cap := range []string{"agent-tasks-v1", "agent-thread-queue-v1", "agent-active-queues-v1", "agent-queue-task-v1"} {
+	for _, cap := range []string{"agent-tasks-v1", "agent-thread-queue-v1", "agent-active-queues-v1", "agent-queue-task-v1", "queue-edit-v1"} {
 		for _, got := range router.Capabilities() {
 			if got == cap {
 				t.Errorf("capability %q announced before wiring", cap)
@@ -175,7 +186,7 @@ func TestWithTurnDriverAnnouncesCapabilities(t *testing.T) {
 	for _, cap := range router.Capabilities() {
 		announced[cap] = true
 	}
-	for _, cap := range []string{"agent-tasks-v1", "agent-thread-queue-v1", "agent-active-queues-v1", "agent-queue-task-v1"} {
+	for _, cap := range []string{"agent-tasks-v1", "agent-thread-queue-v1", "agent-active-queues-v1", "agent-queue-task-v1", "queue-edit-v1"} {
 		if !announced[cap] {
 			t.Errorf("capabilities %v: %s not announced after WithTurnDriver", router.Capabilities(), cap)
 		}
@@ -348,6 +359,97 @@ func TestQueueUpdateRoute(t *testing.T) {
 	if res := dispatchJSON(t, router, "POST", "/v1/agents/a1/queue/update",
 		`{"deliveryId":"nope","text":"x","keepAttachmentIds":[],"attachmentDraftIds":[]}`); res.Status != 404 {
 		t.Errorf("unknown delivery status = %d, want 404", res.Status)
+	}
+}
+
+func TestQueueEditRoute(t *testing.T) {
+	driver := &fakeTurnDriver{}
+	router := wiredTurnRouter(t, driver)
+	peer := PeerContext{SessionID: "sess-1", MemberID: "member-1", Protocol: 10, Capabilities: []string{QueueEditCapability}}
+	dispatch := func(body string) Result {
+		return router.DispatchPeer(context.Background(), "POST", "/v1/agents/a1/queue/edit", peer, json.RawMessage(body))
+	}
+
+	// begin decodes to the driver and answers the snapshot through.
+	if res := dispatch(`{"action":"begin","deliveryId":"d1","editId":"e1"}`); res.Status != 200 {
+		t.Fatalf("begin status = %d, want 200 (%v)", res.Status, res.Body)
+	}
+	if len(driver.calls) == 0 || driver.calls[len(driver.calls)-1] != "queue-edit" {
+		t.Fatalf("calls = %v, want queue-edit last", driver.calls)
+	}
+	if req := driver.lastEditReq; req.Action != QueueEditBegin || req.DeliveryID != "d1" || req.EditID != "e1" {
+		t.Fatalf("driver request = %+v, want begin d1/e1", req)
+	}
+	if body, ok := res.Body.(map[string]any); !ok || body["agentId"] != "a1" {
+		t.Fatalf("begin body = %v, want the snapshot", res.Body)
+	}
+
+	// save decodes text + both attachment lists.
+	if res := dispatch(`{"action":"save","deliveryId":"d1","editId":"e1","text":"edited","keepAttachmentIds":["a1"],"attachmentDraftIds":["n1"]}`); res.Status != 200 {
+		t.Fatalf("save status = %d, want 200 (%v)", res.Status, res.Body)
+	}
+	if req := driver.lastEditReq; req.Action != QueueEditSave || req.Text != "edited" || len(req.KeepAttachmentIDs) != 1 || req.KeepAttachmentIDs[0] != "a1" || len(req.AttachmentDraftIDs) != 1 || req.AttachmentDraftIDs[0] != "n1" {
+		t.Fatalf("driver request = %+v, want save with keep [a1] drafts [n1]", req)
+	}
+
+	// retain-attachments decodes its draft list.
+	if res := dispatch(`{"action":"retain-attachments","deliveryId":"d1","editId":"e1","attachmentDraftIds":["n1","n2"]}`); res.Status != 200 {
+		t.Fatalf("retain status = %d, want 200 (%v)", res.Status, res.Body)
+	}
+	if req := driver.lastEditReq; req.Action != QueueEditRetain || len(req.AttachmentDraftIDs) != 2 {
+		t.Fatalf("driver request = %+v, want retain with 2 drafts", req)
+	}
+
+	// The peer gate: no peer is 401, protocol < 3 is 400, a peer
+	// without the capability is 400 (Bun queueEditUnsupported).
+	if res := router.Dispatch(context.Background(), "POST", "/v1/agents/a1/queue/edit", json.RawMessage(`{"action":"begin","deliveryId":"d1","editId":"e1"}`)); res.Status != 401 {
+		t.Errorf("no peer status = %d, want 401", res.Status)
+	}
+	oldPeer := PeerContext{SessionID: "sess-1", MemberID: "member-1", Protocol: 2, Capabilities: []string{QueueEditCapability}}
+	if res := router.DispatchPeer(context.Background(), "POST", "/v1/agents/a1/queue/edit", oldPeer, json.RawMessage(`{"action":"begin","deliveryId":"d1","editId":"e1"}`)); res.Status != 400 {
+		t.Errorf("protocol 2 status = %d, want 400", res.Status)
+	}
+	noCapPeer := PeerContext{SessionID: "sess-1", MemberID: "member-1", Protocol: 10, Capabilities: []string{"agent-thread-queue-v1"}}
+	if res := router.DispatchPeer(context.Background(), "POST", "/v1/agents/a1/queue/edit", noCapPeer, json.RawMessage(`{"action":"begin","deliveryId":"d1","editId":"e1"}`)); res.Status != 400 {
+		t.Errorf("no capability status = %d, want 400", res.Status)
+	}
+
+	// Codec errors are 400: unknown action, missing edit id, retain
+	// without its draft list, save without text, save with 11 ids.
+	for _, body := range []string{
+		`{"action":"hold","deliveryId":"d1","editId":"e1"}`,
+		`{"action":"begin","deliveryId":"d1"}`,
+		`{"action":"begin","deliveryId":"d 1","editId":"e1"}`,
+		`{"action":"retain-attachments","deliveryId":"d1","editId":"e1"}`,
+		`{"action":"save","deliveryId":"d1","editId":"e1","keepAttachmentIds":[],"attachmentDraftIds":[]}`,
+		`{"action":"save","deliveryId":"d1","editId":"e1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":"n1"}`,
+	} {
+		if res := dispatch(body); res.Status != 400 {
+			t.Errorf("body %s status = %d, want 400", body, res.Status)
+		}
+	}
+	var sb strings.Builder
+	sb.WriteString(`{"action":"save","deliveryId":"d1","editId":"e1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":[`)
+	for i := 0; i < 11; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(`"n"`)
+	}
+	sb.WriteString(`]}`)
+	if res := dispatch(sb.String()); res.Status != 400 {
+		t.Errorf("11 draftIds status = %d, want 400", res.Status)
+	}
+	// A bad agent id in the path is 400.
+	if res := router.DispatchPeer(context.Background(), "POST", "/v1/agents/a b/queue/edit", peer, json.RawMessage(`{"action":"begin","deliveryId":"d1","editId":"e1"}`)); res.Status != 400 {
+		t.Errorf("bad agentId status = %d, want 400", res.Status)
+	}
+	// A driver error passes through with its status.
+	driver.queueEditFn = func(ctx context.Context, agentID string, req QueueEditRequest) (any, error) {
+		return nil, &Error{Code: "conflict", Message: "Queue edit rejected: no open edit session for this edit id", Status: 409}
+	}
+	if res := dispatch(`{"action":"save","deliveryId":"d1","editId":"e1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":[]}`); res.Status != 409 {
+		t.Errorf("driver conflict status = %d, want 409", res.Status)
 	}
 }
 

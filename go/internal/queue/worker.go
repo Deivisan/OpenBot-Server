@@ -173,6 +173,11 @@ func (rt *Runtime) EnsureWorker(ctx context.Context, agentID string, hooks Hooks
 	if hooks.Runner == nil {
 		return
 	}
+	// Retain the hooks so an edit hold that expires with no other
+	// queue event can still wake this agent's line (wakeAfterEditHold).
+	rt.mu.Lock()
+	rt.hooksByAgent[agentID] = hooks
+	rt.mu.Unlock()
 	epoch, ok := rt.ClaimWorker(ctx, agentID)
 	if !ok {
 		return
