@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 )
 
 func TestEmitChangedEventsWithoutBridge(t *testing.T) {
@@ -16,8 +18,9 @@ func TestEmitChangedEventsWithoutBridge(t *testing.T) {
 	// turn events do, and nothing panics.
 	d.emitSkillsChanged("a1")
 	d.emitRoutinesChanged("a1")
-	if len(logged) != 2 {
-		t.Fatalf("logged = %v, want 2 lines", logged)
+	d.emitQueueChanged("a1", queue.Snapshot{AgentID: "a1", BotID: "a1", Deliveries: []queue.Delivery{{ID: "d1"}}})
+	if len(logged) != 3 {
+		t.Fatalf("logged = %v, want 3 lines", logged)
 	}
 	if !strings.Contains(logged[0], "skills changed agent=a1") {
 		t.Fatalf("logged[0] = %q, want skills changed agent=a1", logged[0])
@@ -25,13 +28,17 @@ func TestEmitChangedEventsWithoutBridge(t *testing.T) {
 	if !strings.Contains(logged[1], "routines changed agent=a1") {
 		t.Fatalf("logged[1] = %q, want routines changed agent=a1", logged[1])
 	}
+	if !strings.Contains(logged[2], "queue changed agent=a1 deliveries=1") {
+		t.Fatalf("logged[2] = %q, want queue changed agent=a1 deliveries=1", logged[2])
+	}
 
 	// An invalid agent id is logged and dropped, never sent.
 	logged = nil
 	d.emitSkillsChanged("")
 	d.emitRoutinesChanged("")
-	if len(logged) != 2 {
-		t.Fatalf("logged = %v, want 2 lines", logged)
+	d.emitQueueChanged("", queue.Snapshot{})
+	if len(logged) != 3 {
+		t.Fatalf("logged = %v, want 3 lines", logged)
 	}
 	for _, line := range logged {
 		if !strings.Contains(line, "invalid agent id") {

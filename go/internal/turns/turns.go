@@ -914,6 +914,7 @@ func (d *Driver) enqueueSend(ctx context.Context, agentID, threadID, text, clien
 	body, _ := json.Marshal(map[string]any{"text": text})
 	entry := queue.NewEntry(newUUID(), messageID, text, body)
 	position := rt.Enqueue(ctx, agentID, entry)
+	d.emitQueueChanged(ctx, agentID)
 	d.EnsureQueueWorker(ctx, agentID)
 	_ = threadID // the worker resolves the agent's current thread at run time
 	return map[string]any{
@@ -1146,6 +1147,7 @@ func (d *Driver) QueueReorder(ctx context.Context, agentID, taskID string, deliv
 		return ErrQueueUnavailable
 	}
 	rt.ReorderThreadQueue(ctx, agentID, deliveryIDs)
+	d.emitQueueChanged(ctx, agentID)
 	return nil
 }
 
@@ -1243,6 +1245,7 @@ func (d *Driver) QueueUpdate(ctx context.Context, agentID, deliveryID, text stri
 	}) {
 		return ErrDeliveryNotFound
 	}
+	d.emitQueueChanged(ctx, agentID)
 	return nil
 }
 
@@ -1290,6 +1293,7 @@ func (d *Driver) QueueEdit(ctx context.Context, agentID string, req teamapi.Queu
 		if !rt.EditBegin(ctx, agentID, req.DeliveryID, req.EditID) {
 			return nil, ErrDeliveryNotFound
 		}
+		d.emitQueueChanged(ctx, agentID)
 		return rt.SnapshotWithHold(ctx, agentID), nil
 	case teamapi.QueueEditCancel:
 		if _, err := d.editSessionEntry(ctx, rt, agentID, req.DeliveryID, req.EditID); err != nil {
@@ -1299,6 +1303,7 @@ func (d *Driver) QueueEdit(ctx context.Context, agentID string, req teamapi.Queu
 			return nil, errEditRejected("no open edit session for this edit id")
 		}
 		rt.RecordFinishedEdit(agentID, req.DeliveryID, req.EditID, "cancel", "")
+		d.emitQueueChanged(ctx, agentID)
 		d.EnsureQueueWorker(ctx, agentID)
 		return rt.SnapshotWithHold(ctx, agentID), nil
 	case teamapi.QueueEditRetain:
@@ -1450,6 +1455,7 @@ func (d *Driver) queueEditSave(ctx context.Context, rt *queue.Runtime, agentID s
 		return nil, errEditRejected("no open edit session for this edit id")
 	}
 	rt.RecordFinishedEdit(agentID, req.DeliveryID, req.EditID, "save", queue.SaveHash(req.Text, req.KeepAttachmentIDs, req.AttachmentDraftIDs))
+	d.emitQueueChanged(ctx, agentID)
 	d.EnsureQueueWorker(ctx, agentID)
 	return rt.SnapshotWithHold(ctx, agentID), nil
 }
@@ -1512,6 +1518,7 @@ func (d *Driver) PromoteQueued(ctx context.Context, agentID, deliveryID string) 
 		}
 		return teamapi.Task{}, err
 	}
+	d.emitQueueChanged(ctx, agentID)
 	return task, nil
 }
 
