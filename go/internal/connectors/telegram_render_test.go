@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 )
 
 func TestTelegramHTMLBasic(t *testing.T) {
@@ -126,14 +128,28 @@ func TestTelegramHTMLMentions(t *testing.T) {
 }
 
 func TestTelegramUnparsable(t *testing.T) {
-	if !telegramUnparsable(errors.New("ingress: telegram call failed: Bad Request: can't parse entities: ...")) {
-		t.Error("expected a parse entities error to be unparsable")
+	// Code 400 + "parse entities" in the description is unparsable
+	// (Bun unparsable: TelegramCallError errorCode 400 + /parse
+	// entities/).
+	if !telegramUnparsable(&ingress.CallError{Code: 400, Description: "Bad Request: can't parse entities: ..."}) {
+		t.Error("expected a 400 parse entities error to be unparsable")
 	}
-	if !telegramUnparsable(errors.New("CAN'T PARSE ENTITIES")) {
+	if !telegramUnparsable(&ingress.CallError{Code: 400, Description: "CAN'T PARSE ENTITIES"}) {
 		t.Error("expected the match to be case-insensitive")
 	}
-	if telegramUnparsable(errors.New("ingress: telegram call failed: Bad Request: chat not found")) {
+	// Same code, different description: not unparsable.
+	if telegramUnparsable(&ingress.CallError{Code: 400, Description: "Bad Request: chat not found"}) {
 		t.Error("expected a chat-not-found error not to be unparsable")
+	}
+	// Same description, different code: the code matters — a 429
+	// whose description mentions parse entities is not unparsable
+	// (it retries as a 429 instead).
+	if telegramUnparsable(&ingress.CallError{Code: 429, Description: "Too Many Requests: can't parse entities"}) {
+		t.Error("expected a 429 error not to be unparsable")
+	}
+	// A plain error carries no code and is never unparsable.
+	if telegramUnparsable(errors.New("ingress: telegram call failed: Bad Request: can't parse entities: ...")) {
+		t.Error("expected a plain error not to be unparsable")
 	}
 	if telegramUnparsable(nil) {
 		t.Error("expected a nil error not to be unparsable")
@@ -171,7 +187,7 @@ func TestTelegramPostPlainFallbackOnUnparsable(t *testing.T) {
 	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
 	turns.reply = "a **bold** b"
 	fake.sendMessageErrs = []error{
-		errors.New("ingress: telegram call failed: Bad Request: can't parse entities: ..."),
+		&ingress.CallError{Code: 400, Description: "Bad Request: can't parse entities: ..."},
 	}
 	body := telegramUpdateJSON(t, 1, map[string]any{
 		"message": telegramMessage(testTelegramChatID, "private", 11, 555, "Deivi", "hi"),
@@ -201,7 +217,7 @@ func TestTelegramPostOtherErrorNoRetry(t *testing.T) {
 	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
 	turns.reply = "hello"
 	fake.sendMessageErrs = []error{
-		errors.New("ingress: telegram call failed: Bad Request: chat not found"),
+		&ingress.CallError{Code: 400, Description: "Bad Request: chat not found"},
 	}
 	body := telegramUpdateJSON(t, 1, map[string]any{
 		"message": telegramMessage(testTelegramChatID, "private", 11, 555, "Deivi", "hi"),

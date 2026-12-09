@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/rand"
 	"sync"
 	"time"
@@ -90,6 +91,27 @@ type Config struct {
 	// onlineCloseSpreadMax; tests set it small so reconnects
 	// stay fast and deterministic.
 	CloseSpread time.Duration
+}
+
+// CallError is a Telegram Bot API failure returned by Call: the
+// numeric error code from the relay (400, 403, 429, 503, ...), the
+// server description, and the retry-after in seconds when the
+// server sent one (Telegram 429 parameters.retry_after, flattened
+// to retryAfter by the relay). It mirrors Bun TelegramCallError
+// (errorCode, description, retryAfter — messaging-types.ts), whose
+// code is telegram_<errorCode>. The error string carries the code
+// so logs stay greppable without unwrapping. Callers that only
+// need the code use errors.As; anything that is not a Telegram API
+// failure (unknown method, bad params, send failure, timeout,
+// socket ended) stays a plain error.
+type CallError struct {
+	Code        int
+	Description string
+	RetryAfter  int // seconds; 0 means the server sent none
+}
+
+func (e *CallError) Error() string {
+	return fmt.Sprintf("ingress: telegram call failed (telegram_%d): %s", e.Code, e.Description)
 }
 
 type callResult struct {
@@ -625,7 +647,7 @@ func (in *Ingress) handleMessage(data []byte) error {
 		if msg.OK {
 			ch <- callResult{result: msg.Result}
 		} else {
-			ch <- callResult{err: errors.New("ingress: telegram call failed: " + msg.Description)}
+			ch <- callResult{err: &CallError{Code: msg.ErrorCode, Description: msg.Description, RetryAfter: msg.RetryAfter}}
 		}
 		return nil
 	case "ingress-routes-result":

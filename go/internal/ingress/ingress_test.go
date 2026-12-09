@@ -361,6 +361,43 @@ func TestIngressCallRoundTrip(t *testing.T) {
 	}
 }
 
+// TestIngressCallErrorCarriesCodeAndRetryAfter makes the relay
+// answer a failed telegram-call and checks Call surfaces the
+// failure as a *CallError with the numeric code, the description
+// and the retry-after (Bun TelegramCallError), not a plain error.
+func TestIngressCallErrorCarriesCodeAndRetryAfter(t *testing.T) {
+	fake := newFakeSignal(t)
+	defer fake.close()
+	fake.callReplies["sendMessage"] = func() map[string]any {
+		return map[string]any{
+			"ok": false, "errorCode": 429,
+			"description": "Too Many Requests: retry after 3", "retryAfter": 3,
+		}
+	}
+	acct := &fakeAccount{state: "signed_in", signalURL: fake.url}
+	ing := New(testConfig())
+	ing.cfg.Account = acct
+	release := ing.Acquire()
+	defer ing.Stop()
+	defer release()
+	waitFor(t, 2*time.Second, "online", func() bool { return ing.State() == StateOnline })
+
+	_, err := ing.Call(context.Background(), "123456", "sendMessage", json.RawMessage(`{"chat_id":1,"text":"hi"}`))
+	if err == nil {
+		t.Fatal("expected error for failed sendMessage")
+	}
+	var ce *CallError
+	if !errors.As(err, &ce) {
+		t.Fatalf("error = %T %v, want *CallError", err, err)
+	}
+	if ce.Code != 429 || ce.RetryAfter != 3 || ce.Description != "Too Many Requests: retry after 3" {
+		t.Fatalf("CallError = %+v, want code 429 retryAfter 3", ce)
+	}
+	if !strings.Contains(err.Error(), "telegram_429") {
+		t.Fatalf("error string = %q, want the telegram_<code> in it", err.Error())
+	}
+}
+
 func TestIngressCallWhileOfflineWaitsThenFails(t *testing.T) {
 	fake := newFakeSignal(t)
 	defer fake.close()
@@ -511,6 +548,33 @@ func TestDecodeServerMessage(t *testing.T) {
 	// ingress-routes-result refuses unknown status.
 	if _, err := decodeServerMessage([]byte(`{"type":"ingress-routes-result","version":1,"requestId":"x","status":"maybe"}`)); err == nil {
 		t.Fatal("expected error for unknown routes status")
+	}
+	// telegram-call-result failure carries code, description and
+	// the optional retryAfter (Bun TelegramCallAnswer).
+	msg, err := decodeServerMessage([]byte(`{"type":"telegram-call-result","version":1,"requestId":"x","ok":false,"errorCode":429,"description":"Too Many Requests: retry after 3","retryAfter":3}`))
+	if err != nil {
+		t.Fatalf("call-result 429: %v", err)
+	}
+	if msg.ErrorCode != 429 || msg.RetryAfter != 3 || msg.Description != "Too Many Requests: retry after 3" {
+		t.Fatalf("call-result = %+v, want code 429 retryAfter 3", msg)
+	}
+	// retryAfter absent means none (zero).
+	msg, err = decodeServerMessage([]byte(`{"type":"telegram-call-result","version":1,"requestId":"x","ok":false,"errorCode":400,"description":"Bad Request: chat not found"}`))
+	if err != nil {
+		t.Fatalf("call-result 400: %v", err)
+	}
+	if msg.ErrorCode != 400 || msg.RetryAfter != 0 {
+		t.Fatalf("call-result = %+v, want code 400 retryAfter 0", msg)
+	}
+	// A fractional retryAfter truncates instead of poisoning the
+	// message.
+	msg, err = decodeServerMessage([]byte(`{"type":"telegram-call-result","version":1,"requestId":"x","ok":false,"errorCode":429,"description":"retry","retryAfter":2.5}`))
+	if err != nil || msg.RetryAfter != 2 {
+		t.Fatalf("call-result fractional retryAfter: msg=%+v err=%v, want retryAfter 2", msg, err)
+	}
+	// A non-numeric retryAfter is invalid.
+	if _, err := decodeServerMessage([]byte(`{"type":"telegram-call-result","version":1,"requestId":"x","ok":false,"errorCode":429,"description":"retry","retryAfter":"3"}`)); err == nil {
+		t.Fatal("expected error for string retryAfter")
 	}
 }
 

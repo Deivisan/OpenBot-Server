@@ -132,6 +132,11 @@ type serverMessage struct {
 	Result      json.RawMessage
 	ErrorCode   int
 	Description string
+	// RetryAfter is the optional retry-after in seconds the relay
+	// sends with a 429 (Telegram parameters.retry_after, flattened
+	// to retryAfter by the relay — Bun TelegramCallAnswer). Zero
+	// means the server sent none.
+	RetryAfter int
 
 	// error
 	Code string
@@ -267,6 +272,23 @@ func decodeServerMessage(data []byte) (*serverMessage, error) {
 			desc = desc[:256]
 		}
 		msg.ErrorCode, msg.Description = int(code), desc
+		// retryAfter is optional (Bun TelegramCallAnswer): a
+		// number of seconds when the server sent one. It is read
+		// float-tolerantly — a fractional value truncates — so a
+		// relay that sends 2.5 does not poison the whole message.
+		if rawRetry, present := raw["retryAfter"]; present {
+			var num json.Number
+			if err := json.Unmarshal(rawRetry, &num); err != nil {
+				return nil, errInvalidIngressMessage
+			}
+			if v, err := num.Int64(); err == nil {
+				msg.RetryAfter = int(v)
+			} else if f, err := num.Float64(); err == nil {
+				msg.RetryAfter = int(f)
+			} else {
+				return nil, errInvalidIngressMessage
+			}
+		}
 		return msg, nil
 	case "error":
 		code, ok := stringField(raw, "code")

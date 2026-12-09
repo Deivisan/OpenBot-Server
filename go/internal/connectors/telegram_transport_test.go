@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
@@ -595,5 +596,173 @@ func TestTelegramTransportNoTurnRunnerDrops(t *testing.T) {
 	}
 	if params["text"] != "No agent can answer here yet. In OpenBot, open Marketplace &gt; Apps &gt; Telegram and click Add agent." {
 		t.Fatalf("text = %v, want the rendered no-agent text", params["text"])
+	}
+}
+
+// fakeTelegramSleep records 429 waits instead of sleeping: the
+// driver retry must never block a test on a real retry-after.
+type fakeTelegramSleep struct {
+	waits []time.Duration
+}
+
+func (f *fakeTelegramSleep) sleep(_ context.Context, d time.Duration) error {
+	f.waits = append(f.waits, d)
+	return nil
+}
+
+// driveTelegramMessage delivers one inbound DM through the
+// transport (turn reply "ok" from the helper registry).
+func driveTelegramMessage(t *testing.T, r *Registry, updateID int, text string) {
+	t.Helper()
+	body := telegramUpdateJSON(t, updateID, map[string]any{
+		"message": telegramMessage(testTelegramChatID, "private", 11, 555, "Deivi", text),
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
+}
+
+func rateLimitedCallError(retryAfter int) *ingress.CallError {
+	return &ingress.CallError{Code: 429, Description: "Too Many Requests: retry after", RetryAfter: retryAfter}
+}
+
+// TestTelegramPostRetries429WithRetryAfter makes the first
+// sendMessage fail with a 429 carrying retryAfter 2 and checks the
+// driver waits 2s and wins on the second attempt (Bun #call: wait
+// = retryAfter, capped at 60s).
+func TestTelegramPostRetries429WithRetryAfter(t *testing.T) {
+	r, fake, _ := newLinkedTelegramRegistry(t, testTelegramChatID)
+	sleep := &fakeTelegramSleep{}
+	r.TelegramSleep = sleep.sleep
+	fake.sendMessageErrs = []error{rateLimitedCallError(2)}
+
+	driveTelegramMessage(t, r, 1, "hi")
+
+	if sends := fake.callsFor("sendMessage"); len(sends) != 2 {
+		t.Fatalf("sendMessage calls = %d, want 2 (429 then retry)", len(sends))
+	}
+	if len(sleep.waits) != 1 || sleep.waits[0] != 2*time.Second {
+		t.Fatalf("waits = %v, want [2s]", sleep.waits)
+	}
+	if params := sendMessageParams(t, fake.callsFor("sendMessage")[1]); params["text"] != "ok" {
+		t.Fatalf("retry text = %v, want the turn reply", params["text"])
+	}
+}
+
+// TestTelegramPostRetries429WithoutRetryAfter checks a 429 with no
+// retryAfter waits 1s (Bun: retryAfter ?? 1).
+func TestTelegramPostRetries429WithoutRetryAfter(t *testing.T) {
+	r, fake, _ := newLinkedTelegramRegistry(t, testTelegramChatID)
+	sleep := &fakeTelegramSleep{}
+	r.TelegramSleep = sleep.sleep
+	fake.sendMessageErrs = []error{rateLimitedCallError(0)}
+
+	driveTelegramMessage(t, r, 1, "hi")
+
+	if sends := fake.callsFor("sendMessage"); len(sends) != 2 {
+		t.Fatalf("sendMessage calls = %d, want 2 (429 then retry)", len(sends))
+	}
+	if len(sleep.waits) != 1 || sleep.waits[0] != time.Second {
+		t.Fatalf("waits = %v, want [1s]", sleep.waits)
+	}
+}
+
+// TestTelegramPostRetries429CapsWait checks a 429 with retryAfter
+// 120 waits the 60s cap (Bun RATE_LIMIT_WAIT_LIMIT_S), not 120s.
+func TestTelegramPostRetries429CapsWait(t *testing.T) {
+	r, fake, _ := newLinkedTelegramRegistry(t, testTelegramChatID)
+	sleep := &fakeTelegramSleep{}
+	r.TelegramSleep = sleep.sleep
+	fake.sendMessageErrs = []error{rateLimitedCallError(120)}
+
+	driveTelegramMessage(t, r, 1, "hi")
+
+	if sends := fake.callsFor("sendMessage"); len(sends) != 2 {
+		t.Fatalf("sendMessage calls = %d, want 2 (429 then retry)", len(sends))
+	}
+	if len(sleep.waits) != 1 || sleep.waits[0] != 60*time.Second {
+		t.Fatalf("waits = %v, want [60s]", sleep.waits)
+	}
+}
+
+// TestTelegramPostRetries429Exhausts fails all four attempts (1 +
+// 3 retries, Bun RATE_LIMIT_RETRIES) and checks the driver stops
+// there: no fifth call, no post.
+func TestTelegramPostRetries429Exhausts(t *testing.T) {
+	r, fake, _ := newLinkedTelegramRegistry(t, testTelegramChatID)
+	sleep := &fakeTelegramSleep{}
+	r.TelegramSleep = sleep.sleep
+	fake.sendMessageErrs = []error{
+		rateLimitedCallError(1),
+		rateLimitedCallError(1),
+		rateLimitedCallError(1),
+		rateLimitedCallError(1),
+	}
+
+	driveTelegramMessage(t, r, 1, "hi")
+
+	if sends := fake.callsFor("sendMessage"); len(sends) != 4 {
+		t.Fatalf("sendMessage calls = %d, want 4 (1 + 3 retries)", len(sends))
+	}
+	if len(sleep.waits) != 3 {
+		t.Fatalf("waits = %v, want 3 waits of 1s", sleep.waits)
+	}
+	for _, w := range sleep.waits {
+		if w != time.Second {
+			t.Fatalf("wait = %v, want 1s", w)
+		}
+	}
+}
+
+// TestTelegramPostNoRetryOn403 checks a 403 is returned at once:
+// one call, no wait, no retry.
+func TestTelegramPostNoRetryOn403(t *testing.T) {
+	r, fake, _ := newLinkedTelegramRegistry(t, testTelegramChatID)
+	sleep := &fakeTelegramSleep{}
+	r.TelegramSleep = sleep.sleep
+	fake.sendMessageErrs = []error{
+		&ingress.CallError{Code: 403, Description: "Forbidden: bot was blocked by the user"},
+	}
+
+	driveTelegramMessage(t, r, 1, "hi")
+
+	if sends := fake.callsFor("sendMessage"); len(sends) != 1 {
+		t.Fatalf("sendMessage calls = %d, want 1 (no retry)", len(sends))
+	}
+	if len(sleep.waits) != 0 {
+		t.Fatalf("waits = %v, want none", sleep.waits)
+	}
+}
+
+// TestTelegramPost429ThenUnparsableFallsBack composes the two
+// paths: the first HTML send hits a 429 (retried), the retry hits a
+// 400 parse-entities (plain fallback) — 3 sends, one 1s wait, the
+// third plain with no parse_mode.
+func TestTelegramPost429ThenUnparsableFallsBack(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
+	turns.reply = "a **bold** b"
+	sleep := &fakeTelegramSleep{}
+	r.TelegramSleep = sleep.sleep
+	fake.sendMessageErrs = []error{
+		rateLimitedCallError(1),
+		&ingress.CallError{Code: 400, Description: "Bad Request: can't parse entities: ..."},
+	}
+
+	driveTelegramMessage(t, r, 1, "hi")
+
+	sends := fake.callsFor("sendMessage")
+	if len(sends) != 3 {
+		t.Fatalf("sendMessage calls = %d, want 3 (HTML, HTML retry, plain)", len(sends))
+	}
+	if len(sleep.waits) != 1 || sleep.waits[0] != time.Second {
+		t.Fatalf("waits = %v, want [1s]", sleep.waits)
+	}
+	if params := sendMessageParams(t, sends[1]); params["parse_mode"] != "HTML" {
+		t.Errorf("retry parse_mode = %v, want HTML", params["parse_mode"])
+	}
+	third := sendMessageParams(t, sends[2])
+	if _, ok := third["parse_mode"]; ok {
+		t.Errorf("third parse_mode = %v, want absent (plain fallback)", third["parse_mode"])
+	}
+	if third["text"] != "a **bold** b" {
+		t.Errorf("third text = %v, want the plain markdown", third["text"])
 	}
 }

@@ -308,6 +308,11 @@ type Registry struct {
 	// leaveChat (on disconnect) are skipped — a getMe failure is
 	// swallowed in Bun too, so nil behaves like a failed getMe.
 	TelegramCall func(ctx context.Context, botID, method string, params json.RawMessage) (json.RawMessage, error)
+	// TelegramSleep waits out a Telegram 429 retry-after for the
+	// driver (Bun Effect.sleep in TelegramAdapter.#call). Nil means
+	// the real wait, cancelled by ctx; tests set it to record the
+	// wait and return at once. The daemon leaves it nil.
+	TelegramSleep func(ctx context.Context, d time.Duration) error
 	// TurnRunner runs one agent turn for an inbound Telegram message
 	// and returns the reply text and final status. The daemon wires
 	// it to the turn driver (SendMessage: the agent's first task
@@ -461,7 +466,7 @@ func (r *Registry) Load(ctx context.Context) error {
 			r.connections[PlatformTelegram][chatID] = conn
 			state := r.telegramChatStateFor(chatID, title)
 			state.botUsername = values["botUsername"]
-			telegramRestores = append(telegramRestores, NewTelegramDriver(chatID, botID, title, values["botUsername"], conn.OrchestratorAgentID, nil, r.TelegramCall, r.Logf))
+			telegramRestores = append(telegramRestores, NewTelegramDriver(chatID, botID, title, values["botUsername"], conn.OrchestratorAgentID, nil, r.TelegramCall, r.TelegramSleep, r.Logf))
 		}
 	}
 	r.mu.Unlock()

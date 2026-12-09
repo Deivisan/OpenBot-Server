@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
@@ -71,11 +72,12 @@ import (
 //     stops) but not resolved: resolving them needs a
 //     pending-approval registry between the turn driver and the
 //     connectors (follow-up); the transport logs the action.
-//   - The ingress Call error carries no error code, so the Bun
-//     429 retry (up to 3 attempts, retryAfter capped at 60s, rate
-//     limited notice past 5s) cannot be mirrored: a failed call
-//     fails the send at once. Surfacing the call error code in the
-//     ingress is a follow-up.
+//   - A 429 from Telegram retries like Bun's TelegramAdapter.#call:
+//     up to 3 retries after the first attempt, waiting
+//     min(max(retryAfter, 1), 60) seconds; a wait over 5s is logged
+//     with the retry time (Bun dispatches a rate_limited connection
+//     state with retryAt; the Go host has no live connection-state
+//     dispatch, so the wait is logged instead).
 //   - Group messages that are only in a reply chain (no mention, no
 //     reply to the bot) still get a turn: Bun drops them when the
 //     thread does not exist yet and no ping matches, but the Go
@@ -212,21 +214,43 @@ type TelegramDriver struct {
 	orchestrator *string
 	names        map[string]string
 	call         telegramCall
-	logf         func(format string, args ...any)
+	// sleep waits out a Telegram 429 retry-after; it is the
+	// Registry.TelegramSleep hook when set, else the real wait.
+	sleep func(ctx context.Context, d time.Duration) error
+	logf  func(format string, args ...any)
 }
+
+// telegramRateLimitRetries is the Bun RATE_LIMIT_RETRIES
+// (telegram-driver.ts): a 429 retries at most 3 times after the
+// first attempt, for 4 calls total.
+const telegramRateLimitRetries = 3
+
+// telegramRateLimitWaitLimitS caps the 429 wait at 60s (Bun
+// RATE_LIMIT_WAIT_LIMIT_S).
+const telegramRateLimitWaitLimitS = 60
+
+// telegramRateLimitNoticeAfterS is the Bun RATE_LIMIT_NOTICE_S: a
+// wait over 5s reports the rate limit (Bun dispatches a
+// rate_limited connection state; the Go host has no live
+// connection-state dispatch, so the wait is logged).
+const telegramRateLimitNoticeAfterS = 5
 
 // NewTelegramDriver builds the driver for a linked chat. A nil call
 // means the host has no telegram ingress: Send answers an honest
 // error instead of pretending the message went out. names is a
 // snapshot of the remembered display names for @mention rendering
-// (nil means no names are known); the driver copies it.
-func NewTelegramDriver(chatID, botID, title, botUsername string, orchestrator *string, names map[string]string, call telegramCall, logf func(format string, args ...any)) *TelegramDriver {
+// (nil means no names are known); the driver copies it. A nil sleep
+// means the real wait for 429 retries.
+func NewTelegramDriver(chatID, botID, title, botUsername string, orchestrator *string, names map[string]string, call telegramCall, sleep func(ctx context.Context, d time.Duration) error, logf func(format string, args ...any)) *TelegramDriver {
 	var snapshot map[string]string
 	if len(names) > 0 {
 		snapshot = make(map[string]string, len(names))
 		for id, name := range names {
 			snapshot[id] = name
 		}
+	}
+	if sleep == nil {
+		sleep = telegramSleepDefault
 	}
 	return &TelegramDriver{
 		chatID:       chatID,
@@ -236,7 +260,59 @@ func NewTelegramDriver(chatID, botID, title, botUsername string, orchestrator *s
 		orchestrator: orchestrator,
 		names:        snapshot,
 		call:         call,
+		sleep:        sleep,
 		logf:         logf,
+	}
+}
+
+// telegramSleepDefault waits the full duration unless ctx ends
+// first (Bun Effect.sleep is interruptible the same way).
+func telegramSleepDefault(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// callTelegram performs one Telegram Bot API call with the Bun 429
+// retry (TelegramAdapter.#call): a 429 CallError retries up to
+// telegramRateLimitRetries times, waiting
+// min(max(retryAfter, 1), 60) seconds — retryAfter absent counts
+// as 1, like Bun's retryAfter ?? 1. A wait over
+// telegramRateLimitNoticeAfterS seconds is logged with the retry
+// time. Any other error, or a 429 past the retry budget, returns
+// at once. Every driver call goes through here so send, react and
+// callback answers all retry; link-time getMe and disconnect
+// leaveChat call Registry.TelegramCall directly, as in Bun (the
+// gateway, not the adapter's #call), and do not retry.
+func (d *TelegramDriver) callTelegram(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+	for attempt := 0; ; attempt++ {
+		result, err := d.call(ctx, d.botID, method, params)
+		if err == nil {
+			return result, nil
+		}
+		var ce *ingress.CallError
+		if !errors.As(err, &ce) || ce.Code != 429 || attempt >= telegramRateLimitRetries {
+			return nil, err
+		}
+		waitS := ce.RetryAfter
+		if waitS < 1 {
+			waitS = 1
+		}
+		if waitS > telegramRateLimitWaitLimitS {
+			waitS = telegramRateLimitWaitLimitS
+		}
+		wait := time.Duration(waitS) * time.Second
+		if waitS > telegramRateLimitNoticeAfterS && d.logf != nil {
+			d.logf("connectors: telegram rate limited, retrying %s after %s", method, wait)
+		}
+		if err := d.sleep(ctx, wait); err != nil {
+			return nil, err
+		}
 	}
 }
 
@@ -364,7 +440,7 @@ func (d *TelegramDriver) sendMessage(ctx context.Context, params map[string]any)
 	if err != nil {
 		return "", err
 	}
-	result, err := d.call(ctx, d.botID, "sendMessage", raw)
+	result, err := d.callTelegram(ctx, "sendMessage", raw)
 	if err != nil {
 		return "", err
 	}
@@ -424,7 +500,7 @@ func (d *TelegramDriver) React(ctx context.Context, messageID, reaction string, 
 	if err != nil {
 		return err
 	}
-	_, err = d.call(ctx, d.botID, "setMessageReaction", params)
+	_, err = d.callTelegram(ctx, "setMessageReaction", params)
 	return err
 }
 
@@ -439,7 +515,7 @@ func (d *TelegramDriver) AnswerCallback(ctx context.Context, callbackQueryID str
 	if err != nil {
 		return err
 	}
-	_, err = d.call(ctx, d.botID, "answerCallbackQuery", params)
+	_, err = d.callTelegram(ctx, "answerCallbackQuery", params)
 	return err
 }
 
@@ -613,7 +689,7 @@ func (r *Registry) telegramDriverFor(conn *MessagingConnection) *TelegramDriver 
 	if state := r.telegramChats[conn.WorkspaceID]; state != nil {
 		username = state.botUsername
 	}
-	return NewTelegramDriver(conn.WorkspaceID, botID, conn.WorkspaceName, username, conn.OrchestratorAgentID, r.telegramMentionNames(conn.WorkspaceID), r.TelegramCall, r.Logf)
+	return NewTelegramDriver(conn.WorkspaceID, botID, conn.WorkspaceName, username, conn.OrchestratorAgentID, r.telegramMentionNames(conn.WorkspaceID), r.TelegramCall, r.TelegramSleep, r.Logf)
 }
 
 // telegramMentionNames snapshots the remembered display names of a

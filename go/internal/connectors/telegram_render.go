@@ -17,11 +17,14 @@
 package connectors
 
 import (
+	"errors"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 )
 
 // telegramTextLimit is the rendered-HTML byte cap per answer part
@@ -448,14 +451,14 @@ func telegramInertMentions(text string) string {
 
 // telegramUnparsable reports whether err is a Telegram "can't parse
 // entities" failure (Bun unparsable: errorCode 400 + /parse
-// entities/). The ingress call error carries the Telegram
-// description but drops the error code, so the match is on the
-// description text alone — a non-parse error whose description
-// happened to mention parse entities would retry as plain text
-// once and fail again with the same error, which is harmless.
+// entities/). The match is on the ingress CallError code and
+// description — a plain error is never unparsable, and a 429 (or
+// any other code) whose description mentions parse entities does
+// not retry as plain text.
 func telegramUnparsable(err error) bool {
-	if err == nil {
+	var ce *ingress.CallError
+	if !errors.As(err, &ce) {
 		return false
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "parse entities")
+	return ce.Code == 400 && strings.Contains(strings.ToLower(ce.Description), "parse entities")
 }
