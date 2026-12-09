@@ -137,7 +137,7 @@ func TestTelegramTransportDirectMessage(t *testing.T) {
 	}
 	sends := fake.callsFor("sendMessage")
 	if len(sends) != 1 {
-		t.Fatalf("sendMessage calls = %d, want 1", len(sends))
+		t.Fatalf("sendMessage calls = %d, want 1 (working post)", len(sends))
 	}
 	params := sendMessageParams(t, sends[0])
 	// chat_id travels as a JSON number (Bun #chatNumber); decoding
@@ -147,8 +147,17 @@ func TestTelegramTransportDirectMessage(t *testing.T) {
 	if !ok || int64(chatID) != 987654321 {
 		t.Fatalf("chat_id = %v, want %s", params["chat_id"], testTelegramChatID)
 	}
-	if params["text"] != "ok" {
-		t.Fatalf("text = %v, want %q", params["text"], "ok")
+	if params["text"] != telegramWorkingText {
+		t.Fatalf("text = %v, want %q (working post)", params["text"], telegramWorkingText)
+	}
+	// The reply edits the working post into the answer (Bun
+	// postAnswer): no second send.
+	edits := editParams(t, fake)
+	if len(edits) != 1 {
+		t.Fatalf("editMessageText calls = %d, want 1 (reply edits the working post)", len(edits))
+	}
+	if edits[0]["text"] != "ok" {
+		t.Fatalf("edit text = %v, want %q", edits[0]["text"], "ok")
 	}
 	// The message got a received reaction first, then a done reaction.
 	reactions := fake.callsFor("setMessageReaction")
@@ -167,8 +176,12 @@ func TestTelegramTransportGroupMention(t *testing.T) {
 	if len(turns.calls) != 1 || turns.calls[0].text != "hello group" {
 		t.Fatalf("turns = %+v, want one turn with %q", turns.calls, "hello group")
 	}
+	// Working post out, reply edited into it.
 	if len(fake.callsFor("sendMessage")) != 1 {
-		t.Fatalf("sendMessage calls = %d, want 1", len(fake.callsFor("sendMessage")))
+		t.Fatalf("sendMessage calls = %d, want 1 (working post)", len(fake.callsFor("sendMessage")))
+	}
+	if len(fake.callsFor("editMessageText")) != 1 {
+		t.Fatalf("editMessageText calls = %d, want 1 (reply edits the working post)", len(fake.callsFor("editMessageText")))
 	}
 }
 
@@ -302,11 +315,15 @@ func TestTelegramTransportTurnBusy(t *testing.T) {
 	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
 
 	sends := fake.callsFor("sendMessage")
-	if len(sends) != 1 {
-		t.Fatalf("sendMessage calls = %d, want 1 (busy text)", len(sends))
+	if len(sends) != 2 {
+		t.Fatalf("sendMessage calls = %d, want 2 (working + busy)", len(sends))
 	}
-	if !strings.Contains(fmt.Sprint(sendMessageParams(t, sends[0])["text"]), "Too many requests are waiting") {
-		t.Fatalf("text = %v, want the busy text", sendMessageParams(t, sends[0])["text"])
+	if !strings.Contains(fmt.Sprint(sendMessageParams(t, sends[1])["text"]), "Too many requests are waiting") {
+		t.Fatalf("text = %v, want the busy text", sendMessageParams(t, sends[1])["text"])
+	}
+	// The turn never started, so the working post is deleted.
+	if len(fake.callsFor("deleteMessage")) != 1 {
+		t.Fatalf("deleteMessage calls = %d, want 1 (working post)", len(fake.callsFor("deleteMessage")))
 	}
 	reactions := fake.callsFor("setMessageReaction")
 	if len(reactions) != 2 {
@@ -543,8 +560,13 @@ func TestTelegramTransportEmptyReplyPostsNothing(t *testing.T) {
 	if len(turns.calls) != 1 {
 		t.Fatalf("turns = %d, want 1", len(turns.calls))
 	}
-	if len(fake.callsFor("sendMessage")) != 0 {
-		t.Fatalf("sendMessage calls = %d, want 0 (empty reply)", len(fake.callsFor("sendMessage")))
+	// An empty reply deletes the working post and posts nothing
+	// else: the working post is the only send.
+	if len(fake.callsFor("sendMessage")) != 1 {
+		t.Fatalf("sendMessage calls = %d, want 1 (working post)", len(fake.callsFor("sendMessage")))
+	}
+	if len(fake.callsFor("deleteMessage")) != 1 {
+		t.Fatalf("deleteMessage calls = %d, want 1 (working post)", len(fake.callsFor("deleteMessage")))
 	}
 }
 
@@ -556,11 +578,13 @@ func TestTelegramTransportTurnFailure(t *testing.T) {
 	})
 	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
 
-	// A failed turn reacts failed and posts nothing: Bun posts
-	// nothing on failure either (the error surfaces in the app's
-	// thread, not in Telegram).
-	if len(fake.callsFor("sendMessage")) != 0 {
-		t.Fatalf("sendMessage calls = %d, want 0", len(fake.callsFor("sendMessage")))
+	// A failed turn reacts failed and posts nothing but the working
+	// post — which is deleted.
+	if len(fake.callsFor("sendMessage")) != 1 {
+		t.Fatalf("sendMessage calls = %d, want 1 (working post)", len(fake.callsFor("sendMessage")))
+	}
+	if len(fake.callsFor("deleteMessage")) != 1 {
+		t.Fatalf("deleteMessage calls = %d, want 1 (working post)", len(fake.callsFor("deleteMessage")))
 	}
 	reactions := fake.callsFor("setMessageReaction")
 	if len(reactions) != 2 {
@@ -637,14 +661,21 @@ func TestTelegramPostRetries429WithRetryAfter(t *testing.T) {
 
 	driveTelegramMessage(t, r, 1, "hi")
 
+	// The 429 hits the working post (the first send): it retries
+	// after 2s and wins, and the reply edits the working post into
+	// the answer.
 	if sends := fake.callsFor("sendMessage"); len(sends) != 2 {
 		t.Fatalf("sendMessage calls = %d, want 2 (429 then retry)", len(sends))
 	}
 	if len(sleep.waits) != 1 || sleep.waits[0] != 2*time.Second {
 		t.Fatalf("waits = %v, want [2s]", sleep.waits)
 	}
-	if params := sendMessageParams(t, fake.callsFor("sendMessage")[1]); params["text"] != "ok" {
-		t.Fatalf("retry text = %v, want the turn reply", params["text"])
+	if params := sendMessageParams(t, fake.callsFor("sendMessage")[1]); params["text"] != telegramWorkingText {
+		t.Fatalf("retry text = %v, want the working text", params["text"])
+	}
+	edits := editParams(t, fake)
+	if len(edits) != 1 || edits[0]["text"] != "ok" {
+		t.Fatalf("edits = %+v, want one edit to the turn reply", edits)
 	}
 }
 
@@ -658,6 +689,8 @@ func TestTelegramPostRetries429WithoutRetryAfter(t *testing.T) {
 
 	driveTelegramMessage(t, r, 1, "hi")
 
+	// The 429 hits the working post (the first send): it retries
+	// after 1s and wins, and the reply edits the working post.
 	if sends := fake.callsFor("sendMessage"); len(sends) != 2 {
 		t.Fatalf("sendMessage calls = %d, want 2 (429 then retry)", len(sends))
 	}
@@ -676,6 +709,8 @@ func TestTelegramPostRetries429CapsWait(t *testing.T) {
 
 	driveTelegramMessage(t, r, 1, "hi")
 
+	// The 429 hits the working post (the first send): it waits the
+	// 60s cap, wins, and the reply edits the working post.
 	if sends := fake.callsFor("sendMessage"); len(sends) != 2 {
 		t.Fatalf("sendMessage calls = %d, want 2 (429 then retry)", len(sends))
 	}
@@ -684,9 +719,10 @@ func TestTelegramPostRetries429CapsWait(t *testing.T) {
 	}
 }
 
-// TestTelegramPostRetries429Exhausts fails all four attempts (1 +
-// 3 retries, Bun RATE_LIMIT_RETRIES) and checks the driver stops
-// there: no fifth call, no post.
+// TestTelegramPostRetries429Exhausts fails all four working-post
+// attempts (1 + 3 retries, Bun RATE_LIMIT_RETRIES) and checks the
+// driver stops there: no fifth working attempt. The turn still
+// runs and its reply goes out as a fresh post.
 func TestTelegramPostRetries429Exhausts(t *testing.T) {
 	r, fake, _ := newLinkedTelegramRegistry(t, testTelegramChatID)
 	sleep := &fakeTelegramSleep{}
@@ -700,8 +736,8 @@ func TestTelegramPostRetries429Exhausts(t *testing.T) {
 
 	driveTelegramMessage(t, r, 1, "hi")
 
-	if sends := fake.callsFor("sendMessage"); len(sends) != 4 {
-		t.Fatalf("sendMessage calls = %d, want 4 (1 + 3 retries)", len(sends))
+	if sends := fake.callsFor("sendMessage"); len(sends) != 5 {
+		t.Fatalf("sendMessage calls = %d, want 5 (4 working attempts + reply post)", len(sends))
 	}
 	if len(sleep.waits) != 3 {
 		t.Fatalf("waits = %v, want 3 waits of 1s", sleep.waits)
@@ -710,6 +746,9 @@ func TestTelegramPostRetries429Exhausts(t *testing.T) {
 		if w != time.Second {
 			t.Fatalf("wait = %v, want 1s", w)
 		}
+	}
+	if params := sendMessageParams(t, fake.callsFor("sendMessage")[4]); params["text"] != "ok" {
+		t.Fatalf("fifth text = %v, want the turn reply", params["text"])
 	}
 }
 
@@ -725,18 +764,25 @@ func TestTelegramPostNoRetryOn403(t *testing.T) {
 
 	driveTelegramMessage(t, r, 1, "hi")
 
-	if sends := fake.callsFor("sendMessage"); len(sends) != 1 {
-		t.Fatalf("sendMessage calls = %d, want 1 (no retry)", len(sends))
+	// The 403 hits the working post (the first send): one call, no
+	// wait, no retry — and the turn still runs, its reply going out
+	// as a fresh post.
+	if sends := fake.callsFor("sendMessage"); len(sends) != 2 {
+		t.Fatalf("sendMessage calls = %d, want 2 (failed working post + reply post)", len(sends))
 	}
 	if len(sleep.waits) != 0 {
 		t.Fatalf("waits = %v, want none", sleep.waits)
 	}
+	if params := sendMessageParams(t, fake.callsFor("sendMessage")[1]); params["text"] != "ok" {
+		t.Fatalf("second text = %v, want the turn reply", params["text"])
+	}
 }
 
 // TestTelegramPost429ThenUnparsableFallsBack composes the two
-// paths: the first HTML send hits a 429 (retried), the retry hits a
-// 400 parse-entities (plain fallback) — 3 sends, one 1s wait, the
-// third plain with no parse_mode.
+// paths: the working post's first HTML send hits a 429 (retried),
+// the retry hits a 400 parse-entities (plain fallback) — 3 sends,
+// one 1s wait, the third plain with no parse_mode — and the reply
+// edits the working post into the answer.
 func TestTelegramPost429ThenUnparsableFallsBack(t *testing.T) {
 	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
 	turns.reply = "a **bold** b"
@@ -763,7 +809,11 @@ func TestTelegramPost429ThenUnparsableFallsBack(t *testing.T) {
 	if _, ok := third["parse_mode"]; ok {
 		t.Errorf("third parse_mode = %v, want absent (plain fallback)", third["parse_mode"])
 	}
-	if third["text"] != "a **bold** b" {
-		t.Errorf("third text = %v, want the plain markdown", third["text"])
+	if third["text"] != telegramWorkingText {
+		t.Errorf("third text = %v, want the working text", third["text"])
+	}
+	edits := editParams(t, fake)
+	if len(edits) != 1 || edits[0]["text"] != "a <b>bold</b> b" {
+		t.Errorf("edits = %+v, want one edit to the rendered reply", edits)
 	}
 }

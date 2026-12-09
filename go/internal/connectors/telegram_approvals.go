@@ -21,8 +21,6 @@ package connectors
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -83,11 +81,7 @@ type telegramTurnOrigin struct {
 // telegramApprovalToken mints one callback token (Bun token():
 // 16 random bytes, hex).
 func telegramApprovalToken() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
+	return telegramCallbackToken()
 }
 
 // telegramApprovalDetail builds the detail lines of the card (Bun

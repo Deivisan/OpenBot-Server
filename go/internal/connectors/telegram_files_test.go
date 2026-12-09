@@ -129,8 +129,13 @@ func TestTelegramFilesPhotoDownloadsToDraft(t *testing.T) {
 	if len(down.calls) != 1 || down.calls[0].token != "tok-1" {
 		t.Fatalf("downloads = %+v, want one download of tok-1", down.calls)
 	}
+	// The working post goes out, then the reply edits it into the
+	// answer.
 	if len(fake.callsFor("sendMessage")) != 1 {
-		t.Fatalf("sendMessage calls = %d, want 1 (the turn reply)", len(fake.callsFor("sendMessage")))
+		t.Fatalf("sendMessage calls = %d, want 1 (working post)", len(fake.callsFor("sendMessage")))
+	}
+	if len(fake.callsFor("editMessageText")) != 1 {
+		t.Fatalf("editMessageText calls = %d, want 1 (reply edits the working post)", len(fake.callsFor("editMessageText")))
 	}
 }
 

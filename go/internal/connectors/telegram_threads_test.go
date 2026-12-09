@@ -109,10 +109,14 @@ func TestTelegramThreadsTwoChatsTwoThreads(t *testing.T) {
 	if len(turns.calls) != 0 {
 		t.Fatalf("legacy turns = %d, want 0 (the thread runner serves everything)", len(turns.calls))
 	}
-	// Each reply went back to its own chat.
+	// Each reply went back to its own chat: a working post per chat,
+	// each edited into its answer.
 	sends := fake.callsFor("sendMessage")
 	if len(sends) != 2 {
-		t.Fatalf("sendMessage calls = %d, want 2", len(sends))
+		t.Fatalf("sendMessage calls = %d, want 2 (working posts)", len(sends))
+	}
+	if len(fake.callsFor("editMessageText")) != 2 {
+		t.Fatalf("editMessageText calls = %d, want 2 (replies edit the working posts)", len(fake.callsFor("editMessageText")))
 	}
 	for i, wantChat := range []string{testTelegramChatID, "111222333"} {
 		params := sendMessageParams(t, sends[i])

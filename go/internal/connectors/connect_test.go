@@ -227,7 +227,10 @@ type fakeTelegramCall struct {
 	// sendMessageErrs fails the next sendMessage calls in order
 	// (one error per call); empty means sendMessage succeeds.
 	sendMessageErrs []error
-	nextMessageID   int
+	// editErrs fails the next editMessageText calls in order (one
+	// error per call); empty means editMessageText succeeds.
+	editErrs      []error
+	nextMessageID int
 }
 
 type telegramCallRecord struct {
@@ -265,9 +268,14 @@ func (f *fakeTelegramCall) call(_ context.Context, botID, method string, params 
 		}
 		f.nextMessageID++
 		return json.RawMessage(`{"messageId":` + strconv.Itoa(f.nextMessageID) + `}`), nil
-	case "answerCallbackQuery", "setMessageReaction":
+	case "answerCallbackQuery", "setMessageReaction", "deleteMessage":
 		return json.RawMessage(`{"ok":true}`), nil
 	case "editMessageText":
+		if len(f.editErrs) > 0 {
+			err := f.editErrs[0]
+			f.editErrs = f.editErrs[1:]
+			return nil, err
+		}
 		return json.RawMessage(`{"ok":true,"result":{"message_id":1}}`), nil
 	default:
 		return nil, errors.New("unexpected telegram call method " + method)

@@ -169,24 +169,40 @@ func TestTelegramPostRendersHTML(t *testing.T) {
 
 	sends := fake.callsFor("sendMessage")
 	if len(sends) != 1 {
-		t.Fatalf("sendMessage calls = %d, want 1", len(sends))
+		t.Fatalf("sendMessage calls = %d, want 1 (working post)", len(sends))
 	}
 	params := sendMessageParams(t, sends[0])
 	if params["parse_mode"] != "HTML" {
 		t.Errorf("parse_mode = %v, want HTML", params["parse_mode"])
 	}
-	if params["text"] != "<b>bold</b> and <i>italic</i> and <code>code</code>" {
-		t.Errorf("text = %v", params["text"])
+	if params["text"] != telegramWorkingText {
+		t.Errorf("text = %v, want the working text", params["text"])
+	}
+	// The reply edits the working post into the rendered answer.
+	edits := editParams(t, fake)
+	if len(edits) != 1 {
+		t.Fatalf("editMessageText calls = %d, want 1", len(edits))
+	}
+	if edits[0]["parse_mode"] != "HTML" {
+		t.Errorf("edit parse_mode = %v, want HTML", edits[0]["parse_mode"])
+	}
+	if edits[0]["text"] != "<b>bold</b> and <i>italic</i> and <code>code</code>" {
+		t.Errorf("edit text = %v", edits[0]["text"])
 	}
 }
 
 // TestTelegramPostPlainFallbackOnUnparsable makes the first
 // sendMessage fail with a parse-entities error and checks the
-// driver retries the same chunk once as plain text.
+// driver retries the same chunk once as plain text. The first
+// error hits the working post (HTML then plain); the second hits
+// the reply edit (HTML then plain).
 func TestTelegramPostPlainFallbackOnUnparsable(t *testing.T) {
 	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
 	turns.reply = "a **bold** b"
 	fake.sendMessageErrs = []error{
+		&ingress.CallError{Code: 400, Description: "Bad Request: can't parse entities: ..."},
+	}
+	fake.editErrs = []error{
 		&ingress.CallError{Code: 400, Description: "Bad Request: can't parse entities: ..."},
 	}
 	body := telegramUpdateJSON(t, 1, map[string]any{
@@ -196,7 +212,7 @@ func TestTelegramPostPlainFallbackOnUnparsable(t *testing.T) {
 
 	sends := fake.callsFor("sendMessage")
 	if len(sends) != 2 {
-		t.Fatalf("sendMessage calls = %d, want 2 (HTML then plain)", len(sends))
+		t.Fatalf("sendMessage calls = %d, want 2 (HTML then plain working post)", len(sends))
 	}
 	first := sendMessageParams(t, sends[0])
 	if first["parse_mode"] != "HTML" {
@@ -206,17 +222,32 @@ func TestTelegramPostPlainFallbackOnUnparsable(t *testing.T) {
 	if _, ok := second["parse_mode"]; ok {
 		t.Errorf("second parse_mode = %v, want absent (plain retry)", second["parse_mode"])
 	}
-	if second["text"] != "a **bold** b" {
-		t.Errorf("second text = %v, want the plain markdown", second["text"])
+	if second["text"] != telegramWorkingText {
+		t.Errorf("second text = %v, want the working text", second["text"])
+	}
+	edits := editParams(t, fake)
+	if len(edits) != 2 {
+		t.Fatalf("editMessageText calls = %d, want 2 (HTML then plain reply edit)", len(edits))
+	}
+	if edits[0]["parse_mode"] != "HTML" {
+		t.Errorf("first edit parse_mode = %v, want HTML", edits[0]["parse_mode"])
+	}
+	if _, ok := edits[1]["parse_mode"]; ok {
+		t.Errorf("second edit parse_mode = %v, want absent (plain retry)", edits[1]["parse_mode"])
+	}
+	if edits[1]["text"] != "a **bold** b" {
+		t.Errorf("second edit text = %v, want the plain markdown", edits[1]["text"])
 	}
 }
 
 // TestTelegramPostOtherErrorNoRetry checks a non-parse failure is
-// returned without a plain retry.
+// returned without a plain retry. The first error hits the working
+// post, the second the reply post: two sends, no edits, no retry.
 func TestTelegramPostOtherErrorNoRetry(t *testing.T) {
 	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
 	turns.reply = "hello"
 	fake.sendMessageErrs = []error{
+		&ingress.CallError{Code: 400, Description: "Bad Request: chat not found"},
 		&ingress.CallError{Code: 400, Description: "Bad Request: chat not found"},
 	}
 	body := telegramUpdateJSON(t, 1, map[string]any{
@@ -224,8 +255,11 @@ func TestTelegramPostOtherErrorNoRetry(t *testing.T) {
 	})
 	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
 
-	if sends := fake.callsFor("sendMessage"); len(sends) != 1 {
-		t.Fatalf("sendMessage calls = %d, want 1 (no retry)", len(sends))
+	if sends := fake.callsFor("sendMessage"); len(sends) != 2 {
+		t.Fatalf("sendMessage calls = %d, want 2 (working + reply, no retry)", len(sends))
+	}
+	if len(fake.callsFor("editMessageText")) != 0 {
+		t.Fatalf("editMessageText calls = %d, want 0 (no working post to edit)", len(fake.callsFor("editMessageText")))
 	}
 }
 

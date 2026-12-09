@@ -10,6 +10,7 @@ import (
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+	"github.com/Deivisan/OpenBot-Server/go/internal/turns"
 )
 
 // Telegram live transport — receiving messages from a linked chat and
@@ -530,6 +531,34 @@ func (d *TelegramDriver) Edit(ctx context.Context, chatID, messageID, markdown s
 	}
 }
 
+// Remove deletes a posted message (Bun TelegramAdapter.remove /
+// deleteMessage): the working status post goes away when the turn
+// ends without an answer to edit into it.
+func (d *TelegramDriver) Remove(ctx context.Context, chatID, messageID string) error {
+	if d.call == nil {
+		return errUnsupported("telegram driver is not configured on this host")
+	}
+	chatNum, err := telegramChatNumber(chatID)
+	if err != nil {
+		return err
+	}
+	msgNum, err := strconv.ParseInt(strings.TrimSpace(messageID), 10, 64)
+	if err != nil || msgNum <= 0 {
+		return errInvalid("message id must be a positive number")
+	}
+	params, err := json.Marshal(map[string]any{
+		"chat_id":    chatNum,
+		"message_id": msgNum,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := d.callTelegram(ctx, "deleteMessage", params); err != nil {
+		return err
+	}
+	return nil
+}
+
 // editTelegramText sends one editMessageText (Bun #editText).
 func (d *TelegramDriver) editTelegramText(ctx context.Context, chatNum, messageID int64, text string, html bool) error {
 	params := map[string]any{
@@ -802,6 +831,13 @@ func errTelegramTurnBusy(err error) bool {
 	return errors.As(err, &te) && te.Code == "turn_busy"
 }
 
+// errTelegramTurnInterrupted reports whether err is a turn
+// interrupted by a stop (turns.ErrInterrupted, surfaced by the turn
+// driver when the agent's turn was cancelled mid-flight).
+func errTelegramTurnInterrupted(err error) bool {
+	return errors.Is(err, turns.ErrInterrupted)
+}
+
 // telegramDriverFor builds the transient driver for a connection
 // record: the transport posts through it instead of depending on the
 // registered driver, so a delivery is answered even when the record
@@ -969,12 +1005,17 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	// raises can find its approval card target and allowed user
 	// (Bun MessagingThreads.runningOrigin).
 	r.recordTelegramTurnOrigin(agentID, threadID, conn.WorkspaceID, msg.threadKey, msg.authorID)
-	var reply string
-	var err error
+	var run func(ctx context.Context) (string, error)
 	if threadID != "" {
-		reply, _, err = r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
+		run = func(ctx context.Context) (string, error) {
+			reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
+			return reply, err
+		}
 	} else if r.TurnRunner != nil {
-		reply, _, err = r.TurnRunner(ctx, agentID, text, draftIDs)
+		run = func(ctx context.Context) (string, error) {
+			reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
+			return reply, err
+		}
 	} else {
 		// The link lookup failed and there is no legacy runner
 		// to fall back to: nothing to run the turn on.
@@ -984,22 +1025,44 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 		react("failed", true)
 		return
 	}
+	// Post the working status message before the turn starts: its
+	// Stop button is the only way to stop the turn from Telegram
+	// (Bun "started" activity). A failed post leaves no status
+	// message; the turn still runs.
+	workingID, stopToken := r.postTelegramWorking(ctx, driver, conn, agentID, threadID, msg.threadKey, msg.authorID)
+	reply, err := run(ctx)
 	if err != nil {
 		if errTelegramTurnBusy(err) {
+			// The turn never started: drop the status post and
+			// post the busy text as a fresh message, as before.
+			r.removeTelegramWorking(ctx, driver, conn, workingID, stopToken)
 			_, _ = driver.Post(ctx, conn.WorkspaceID, msg.threadKey, msg.messageID, telegramBusyText)
-		} else if r.Logf != nil {
-			r.Logf("connectors: telegram turn for chat=%s failed: %v", conn.WorkspaceID, err)
+		} else if errTelegramTurnInterrupted(err) {
+			// The turn was stopped: the status post becomes
+			// "Stopped." and the origin message gets the stopped
+			// reaction (Bun finalPost for a cancelled turn).
+			r.settleTelegramWorkingStopped(ctx, driver, conn, workingID, stopToken)
+			react("stopped", true)
+			return
+		} else {
+			r.removeTelegramWorking(ctx, driver, conn, workingID, stopToken)
+			if r.Logf != nil {
+				r.Logf("connectors: telegram turn for chat=%s failed: %v", conn.WorkspaceID, err)
+			}
 		}
 		react("failed", true)
 		return
 	}
 	if strings.TrimSpace(reply) == "" {
+		// An empty reply deletes the status post and posts
+		// nothing, as before.
+		r.removeTelegramWorking(ctx, driver, conn, workingID, stopToken)
 		return
 	}
-	if _, err := driver.Post(ctx, conn.WorkspaceID, msg.threadKey, msg.messageID, reply); err != nil {
-		if r.Logf != nil {
-			r.Logf("connectors: telegram reply for chat=%s failed: %v", conn.WorkspaceID, err)
-		}
+	// The reply rides the working status message: it is edited into
+	// the answer, or posted as a new message with the status post
+	// deleted when the reply mentions a user or the edit fails.
+	if err := r.settleTelegramWorking(ctx, driver, conn, workingID, stopToken, msg.threadKey, msg.messageID, reply); err != nil {
 		react("failed", true)
 		return
 	}
@@ -1010,11 +1073,11 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 // action (Bun TelegramTransport.deliver answers the query, then the
 // sink resolves the pending approval or stop). Answering stops the
 // client's spinner; resolving needs the pending-approval registry
-// (telegram_approvals.go). A stop tap has no producer in Go yet —
-// Bun mints the stop token on the "working" status post, and this
-// host posts no working message — so it is answered and dropped.
-// An approval tap with no live token edits the card with the
-// "no longer active" text; a tap by anyone but the allowed user is
+// (telegram_approvals.go) or the pending-stop registry
+// (telegram_working.go). An approval tap with no live token edits
+// the card with the "no longer active" text; a stop tap with no
+// live token is answered and dropped (Bun returns silently for a
+// stop with no live token). A tap by anyone but the allowed user is
 // answered and dropped (Bun posts a private "only the requester"
 // note — this host has no private-message path yet).
 func (r *Registry) handleTelegramAction(ctx context.Context, conn *MessagingConnection, callbackQueryID string, action *telegramInboundAction) {
@@ -1027,9 +1090,7 @@ func (r *Registry) handleTelegramAction(ctx context.Context, conn *MessagingConn
 	}
 	switch action.kind {
 	case "stop":
-		if r.Logf != nil {
-			r.Logf("connectors: telegram stop action for chat=%s dropped: no stop token producer", conn.WorkspaceID)
-		}
+		r.resolveTelegramStop(ctx, conn, action)
 		return
 	case "approval":
 		r.resolveTelegramCallback(ctx, conn, driver, action)

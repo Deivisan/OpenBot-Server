@@ -67,10 +67,18 @@
 // the held request through Registry.ApprovalResponder and editing
 // the card with the outcome. A tap with no live token edits the
 // card with the "no longer active" text; a tap by anyone but the
-// user who started the turn is dropped. The stop button has no
-// producer yet — Bun mints it on the "working" status post, and
-// this host posts no working message — so stop taps are answered
-// and dropped. The daemon installs OnPending on every per-turn
+// user who started the turn is dropped. A turn also posts a
+// working status message ("Working on it…") with a Stop button
+// (Bun "started" activity): the tap interrupts the agent's running
+// turn, and only the user who started the turn may tap it. When
+// the turn ends, the working message is edited into the answer
+// (posted as a new message, with the working message deleted, when
+// the reply mentions a user or the edit fails), edited to
+// "Stopped." on interrupt, or deleted on failure or an empty reply.
+// The daemon wires TurnInterrupt to the turn driver. Progress
+// updates during the turn (Bun replaces the status text) have no
+// producer here: the turn runner does not stream progress to the
+// transport. The daemon installs OnPending on every per-turn
 // ACP client (turns.Options.NewClient); the tap answers through
 // the request's own client (PendingRequest.Respond) — the
 // daemon's long-lived ACP client never runs turns, so answering

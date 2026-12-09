@@ -356,6 +356,12 @@ type Registry struct {
 	// to the ACP client; nil means callback approvals cannot
 	// resolve and every tap edits the card with the inactive text.
 	ApprovalResponder func(ctx context.Context, requestID json.RawMessage, decision string) error
+	// TurnInterrupt cancels the agent's in-flight Telegram turn
+	// (Bun MessagingThreads.stop for a running turn). The daemon
+	// wires it to the turn driver (Driver.Interrupt); nil means a
+	// Stop tap cannot interrupt anything and is dropped with a
+	// warning.
+	TurnInterrupt func(ctx context.Context, agentID string) bool
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 
@@ -387,6 +393,11 @@ type Registry struct {
 	// approval cards, both tokens of one card naming the same
 	// entry. Memory-only; entries expire 600s after mint.
 	telegramApprovals map[string]*telegramPendingApproval
+	// telegramStops is the pending-stop registry (Bun
+	// MessagingService.#stops): callback tokens minted for working
+	// status posts, one token per running turn. Memory-only;
+	// entries live until the turn settles, or 600s after mint.
+	telegramStops map[string]*telegramPendingStop
 	// telegramTurnOrigins remembers where each running Telegram
 	// turn started, keyed by agent + thread (Bun
 	// MessagingThreads.runningOrigin): the chat and thread the card
@@ -418,6 +429,7 @@ func NewRegistry() *Registry {
 		tokens:              map[Platform]map[string]string{},
 		telegramChats:       map[string]*telegramChatState{},
 		telegramApprovals:   map[string]*telegramPendingApproval{},
+		telegramStops:       map[string]*telegramPendingStop{},
 		telegramTurnOrigins: map[string]telegramTurnOrigin{},
 	}
 }
