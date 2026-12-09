@@ -1,5 +1,6 @@
 # Handoff — branch `go` após as ondas 5–8 (2026-12-09)
 
+> **Status compacto:** [`go-status-2026-12-09.md`](go-status-2026-12-09.md).
 > **Escopo e execução no celular:** decisões do dono (sem gerador de mídia, browser/sites/wallet/phone fora de escopo, sem auto-update) e runbook no celular em [`go-scope-and-phone-2026-12-09.md`](go-scope-and-phone-2026-12-09.md).
 
 Ponto de retomada para continuar do PC. As ondas 6/7 foram commitadas
