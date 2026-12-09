@@ -78,7 +78,9 @@ func (d *Daemon) AttachAdmin() error {
 	// Hidden agents: the user-hidden list (agent-hidden-v1) and the
 	// router's per-request hidden filter. The router owns the store
 	// reference, so no daemon field is needed; AttachAdmin runs once.
-	d.router.WithHiddenAgents(hidden.Load(d.userData))
+	store := hidden.Load(d.userData)
+	store.OnChanged = d.emitHiddenAgentsChanged
+	d.router.WithHiddenAgents(store)
 	if d.remoteGlue != nil {
 		// The sidebar-folders REF serves the real extras layout;
 		// without it the glue falls back to the empty snapshot.
