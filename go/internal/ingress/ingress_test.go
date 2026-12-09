@@ -131,10 +131,27 @@ type fakeSignal struct {
 	// discordBody overrides the Discord API error body ("" =
 	// none): the error shape the relay returns on non-2xx.
 	discordBody string
+	// uploadRecords records every POST to the Telegram relay
+	// upload path /v1/telegram/uploads/<token> (Bun
+	// uploadTelegramFile), with the token, the content type
+	// and the raw bytes. uploadStatus overrides the upload
+	// status (0 = 200); uploadBody overrides the upload answer
+	// ("" = {"ok":true,"messageId":42} on 200, none otherwise).
+	uploadRecords []telegramUploadRecord
+	uploadStatus  int
+	uploadBody    string
 }
 
 type discordCallRecord struct {
 	auth        string
+	contentType string
+	body        []byte
+}
+
+// telegramUploadRecord is one POST the fake Signal origin saw on
+// the Telegram relay upload path.
+type telegramUploadRecord struct {
+	token       string
 	contentType string
 	body        []byte
 }
@@ -171,6 +188,30 @@ func newFakeSignal(t *testing.T) *fakeSignal {
 		// The Telegram file relay shares this origin (Bun
 		// signalHttpOrigin): file requests are plain HTTP, the
 		// Signal socket is the websocket upgrade.
+		if strings.HasPrefix(r.URL.Path, telegramUploadsPath+"/") {
+			token := strings.TrimPrefix(r.URL.Path, telegramUploadsPath+"/")
+			body, _ := io.ReadAll(r.Body)
+			f.mu.Lock()
+			f.uploadRecords = append(f.uploadRecords, telegramUploadRecord{token: token, contentType: r.Header.Get("Content-Type"), body: body})
+			status := f.uploadStatus
+			uploadBody := f.uploadBody
+			f.mu.Unlock()
+			if status == 0 {
+				status = http.StatusOK
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			if status == http.StatusOK {
+				if uploadBody != "" {
+					_, _ = w.Write([]byte(uploadBody))
+				} else {
+					_, _ = w.Write([]byte(`{"ok":true,"messageId":42}`))
+				}
+			} else if uploadBody != "" {
+				_, _ = w.Write([]byte(uploadBody))
+			}
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, telegramFilesPath+"/") {
 			token := strings.TrimPrefix(r.URL.Path, telegramFilesPath+"/")
 			if token == "tok-redir" {

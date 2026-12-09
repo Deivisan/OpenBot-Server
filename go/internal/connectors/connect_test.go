@@ -224,6 +224,10 @@ type fakeTelegramCall struct {
 	// file, size 11); getFileErr fails it instead.
 	getFile    json.RawMessage
 	getFileErr error
+	// sendDocument answers the sendDocument call (default: a
+	// ticket for the file); sendDocumentErr fails it instead.
+	sendDocument    json.RawMessage
+	sendDocumentErr error
 	// sendMessageErrs fails the next sendMessage calls in order
 	// (one error per call); empty means sendMessage succeeds.
 	sendMessageErrs []error
@@ -260,6 +264,14 @@ func (f *fakeTelegramCall) call(_ context.Context, botID, method string, params 
 			return f.getFile, nil
 		}
 		return json.RawMessage(`{"fileToken":"tok-1","fileSize":11}`), nil
+	case "sendDocument":
+		if f.sendDocumentErr != nil {
+			return nil, f.sendDocumentErr
+		}
+		if f.sendDocument != nil {
+			return f.sendDocument, nil
+		}
+		return json.RawMessage(`{"fileToken":"tok-1"}`), nil
 	case "sendMessage":
 		if len(f.sendMessageErrs) > 0 {
 			err := f.sendMessageErrs[0]

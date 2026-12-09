@@ -173,17 +173,25 @@ func (r *Registry) slackDriverFor(conn *MessagingConnection) *SlackDriver {
 // (Load restores drivers while holding it).
 func (r *Registry) slackDriverForLocked(conn *MessagingConnection) *SlackDriver {
 	var call slackAPICall
+	var api *SlackWebAPI
 	if r.SlackAPI != nil {
 		if r.tokens[PlatformSlack] == nil {
 			r.tokens[PlatformSlack] = map[string]string{}
 		}
 		token := r.tokens[PlatformSlack][conn.WorkspaceID]
-		api := r.SlackAPI
+		api = r.SlackAPI
 		call = func(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
 			return api.Call(ctx, token, method, params)
 		}
 	}
 	driver := NewSlackDriver(conn.WorkspaceID, conn.WorkspaceName, slackBotUserID(conn), r.slackBotIDs[conn.WorkspaceID], r.slackAppIDs[conn.WorkspaceID], call, r.Logf)
+	if api != nil {
+		// The byte-upload seam rides the driver: answer files
+		// need it, and the API client owns it (SlackWebAPI
+		// UploadBytes). Nil means no Slack Web API and the files
+		// are skipped honestly.
+		driver.uploadBytes = api.UploadBytes
+	}
 	// The driver carries the connection's missing scopes, or
 	// RegisterDriver's Connection rebuild drops what identify
 	// learned (the identify test caught this: the connection came
@@ -370,16 +378,16 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	// raises can find its approval card target and allowed user
 	// (Bun MessagingThreads.runningOrigin).
 	r.recordSlackTurnOrigin(agentID, threadID, conn.WorkspaceID, msg.channelID, msg.threadKey, msg.authorID)
-	var run func(ctx context.Context) (string, error)
+	var run func(ctx context.Context) (string, string, error)
 	if threadID != "" {
-		run = func(ctx context.Context) (string, error) {
-			_, reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
-			return reply, err
+		run = func(ctx context.Context) (string, string, error) {
+			turnID, reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
+			return turnID, reply, err
 		}
 	} else if r.TurnRunner != nil {
-		run = func(ctx context.Context) (string, error) {
-			_, reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
-			return reply, err
+		run = func(ctx context.Context) (string, string, error) {
+			turnID, reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
+			return turnID, reply, err
 		}
 	} else {
 		// The link lookup failed and there is no legacy runner
@@ -395,7 +403,7 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	// (Bun "started" activity). A failed post leaves no status
 	// message; the turn still runs.
 	workingID, stopToken := r.postSlackWorking(ctx, driver, conn, agentID, threadID, msg.channelID, msg.replyThreadID, msg.authorID)
-	reply, err := run(ctx)
+	turnID, reply, err := run(ctx)
 	if !errTelegramTurnBusy(err) {
 		// The turn started (anything but busy): cover the
 		// messages up to this one, like Bun advancing the link
@@ -425,10 +433,20 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 		react("failed", true)
 		return
 	}
+	// The answer's files ride after the text (Bun #deliverFinal):
+	// collected from the turn's persisted assistant messages via
+	// the file store. A busy or failed turn uploads nothing — the
+	// error branch above already returned.
+	answerFiles := r.answerFiles(ctx, threadID, turnID)
 	if strings.TrimSpace(reply) == "" {
 		// An empty reply deletes the status post and posts
-		// nothing, as before.
+		// nothing — unless the turn left files, which still
+		// ride (Bun #deliverFinal with an empty answer).
 		r.removeSlackWorking(ctx, driver, msg.channelID, workingID, stopToken)
+		if len(answerFiles) > 0 {
+			r.uploadSlackAnswerFiles(ctx, driver, conn, msg.channelID, msg.replyThreadID, answerFiles)
+			react("done", true)
+		}
 		return
 	}
 	// The reply rides the working status message: it is edited into
@@ -438,7 +456,23 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 		react("failed", true)
 		return
 	}
+	r.uploadSlackAnswerFiles(ctx, driver, conn, msg.channelID, msg.replyThreadID, answerFiles)
 	react("done", true)
+}
+
+// uploadSlackAnswerFiles sends the turn's answer files after the
+// answer text and posts the Bun filesSkipped note for the files
+// that did not arrive.
+func (r *Registry) uploadSlackAnswerFiles(ctx context.Context, driver *SlackDriver, conn *MessagingConnection, channelID, threadTS string, files []messagingAnswerFile) {
+	if len(files) == 0 {
+		return
+	}
+	skipped := driver.Upload(ctx, channelID, threadTS, files)
+	if len(skipped) > 0 {
+		if _, err := driver.Post(ctx, channelID, threadTS, messagingFilesSkippedText(skipped)); err != nil && r.Logf != nil {
+			r.Logf("connectors: slack filesSkipped note for workspace=%s failed: %v", conn.WorkspaceID, err)
+		}
+	}
 }
 
 // postSlackApprovalCard posts the approval card to the Slack

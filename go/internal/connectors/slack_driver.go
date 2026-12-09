@@ -57,7 +57,11 @@ type SlackDriver struct {
 	appID         string
 	missingScopes []string // learned by identify; Connection reports them
 	call          slackAPICall
-	logf          func(format string, args ...any)
+	// uploadBytes POSTs file bytes to a Slack external upload
+	// URL (SlackWebAPI.UploadBytes when the API is wired); nil
+	// means no Slack Web API and answer files are skipped.
+	uploadBytes func(ctx context.Context, url string, bytes []byte, mimeType string) error
+	logf        func(format string, args ...any)
 }
 
 // NewSlackDriver builds the driver for a workspace. A nil call means

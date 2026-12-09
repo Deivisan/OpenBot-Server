@@ -117,3 +117,98 @@ func TestIngressDownloadTelegramFileRelayError(t *testing.T) {
 		t.Fatalf("dest after relay error exists: %v", err)
 	}
 }
+
+// TestIngressUploadTelegramFile exercises UploadTelegramFile
+// against the fake Signal origin (Bun uploadTelegramFile): the
+// file bytes POST to {signalOrigin}/v1/telegram/uploads/<token>
+// as application/octet-stream, and the relay answers the posted
+// message id.
+func TestIngressUploadTelegramFile(t *testing.T) {
+	fake := newFakeSignal(t)
+	defer fake.close()
+	acct := &fakeAccount{state: "signed_in", signalURL: fake.url}
+	ing := New(testConfig())
+	ing.cfg.Account = acct
+	release := ing.Acquire()
+	defer ing.Stop()
+	defer release()
+
+	waitFor(t, 2*time.Second, "online", func() bool { return ing.State() == StateOnline })
+	ctx := context.Background()
+
+	src := filepath.Join(t.TempDir(), "report.txt")
+	if err := os.WriteFile(src, []byte("file-bytes"), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+	messageID, err := ing.UploadTelegramFile(ctx, "tok-1", src)
+	if err != nil {
+		t.Fatalf("UploadTelegramFile: %v", err)
+	}
+	if messageID != 42 {
+		t.Fatalf("message id = %d, want 42 (the relay answer)", messageID)
+	}
+	fake.mu.Lock()
+	records := fake.uploadRecords
+	fake.mu.Unlock()
+	if len(records) != 1 {
+		t.Fatalf("upload records = %d, want 1", len(records))
+	}
+	if records[0].token != "tok-1" {
+		t.Fatalf("upload token = %q, want tok-1", records[0].token)
+	}
+	if records[0].contentType != "application/octet-stream" {
+		t.Fatalf("upload content-type = %q, want application/octet-stream", records[0].contentType)
+	}
+	if string(records[0].body) != "file-bytes" {
+		t.Fatalf("upload bytes = %q, want file-bytes", records[0].body)
+	}
+
+	// An empty file is too large before any request is made.
+	empty := filepath.Join(t.TempDir(), "empty.txt")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatalf("write empty file: %v", err)
+	}
+	if _, err := ing.UploadTelegramFile(ctx, "tok-1", empty); !errors.Is(err, ErrTelegramFileTooLarge) {
+		t.Fatalf("empty file: err = %v, want ErrTelegramFileTooLarge", err)
+	}
+
+	// A file over the 20 MiB relay cap is too large too.
+	big := filepath.Join(t.TempDir(), "big.bin")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatalf("create big file: %v", err)
+	}
+	if err := f.Truncate(21 * 1024 * 1024); err != nil {
+		t.Fatalf("truncate big file: %v", err)
+	}
+	_ = f.Close()
+	if _, err := ing.UploadTelegramFile(ctx, "tok-1", big); !errors.Is(err, ErrTelegramFileTooLarge) {
+		t.Fatalf("oversize file: err = %v, want ErrTelegramFileTooLarge", err)
+	}
+
+	// A relay error answers as a *CallError carrying the relay's
+	// error code and description (Bun TelegramCallError).
+	fake.mu.Lock()
+	fake.uploadStatus = 404
+	fake.uploadBody = `{"ok":false,"errorCode":404,"description":"no such token"}`
+	fake.mu.Unlock()
+	_, err = ing.UploadTelegramFile(ctx, "tok-404", src)
+	var callErr *CallError
+	if !errors.As(err, &callErr) || callErr.Code != 404 || callErr.Description != "no such token" {
+		t.Fatalf("relay 404: err = %v, want CallError 404 no such token", err)
+	}
+}
+
+// TestIngressUploadTelegramFileNeverConnected fails without a
+// signal URL: an ingress that never connected has no origin to
+// post the upload to (Bun telegramUnavailable).
+func TestIngressUploadTelegramFileNeverConnected(t *testing.T) {
+	ing := New(testConfig())
+	src := filepath.Join(t.TempDir(), "report.txt")
+	if err := os.WriteFile(src, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+	if _, err := ing.UploadTelegramFile(context.Background(), "tok-1", src); err == nil {
+		t.Fatal("upload without a connection succeeded, want an error")
+	}
+}

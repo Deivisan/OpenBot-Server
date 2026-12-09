@@ -357,7 +357,11 @@ type TelegramDriver struct {
 	// sleep waits out a Telegram 429 retry-after; it is the
 	// Registry.TelegramSleep hook when set, else the real wait.
 	sleep func(ctx context.Context, d time.Duration) error
-	logf  func(format string, args ...any)
+	// uploadFile hands file bytes to the relay upload (the
+	// Registry.TelegramFileUpload seam when set); nil means the
+	// host has no relay upload and answer files are skipped.
+	uploadFile func(ctx context.Context, token, path string) (int64, error)
+	logf       func(format string, args ...any)
 }
 
 // telegramRateLimitRetries is the Bun RATE_LIMIT_RETRIES
@@ -990,7 +994,13 @@ func (r *Registry) telegramDriverFor(conn *MessagingConnection) *TelegramDriver 
 	if state := r.telegramChats[conn.WorkspaceID]; state != nil {
 		username = state.botUsername
 	}
-	return NewTelegramDriver(conn.WorkspaceID, botID, conn.WorkspaceName, username, conn.OrchestratorAgentID, r.telegramMentionNames(conn.WorkspaceID), r.TelegramCall, r.TelegramSleep, r.Logf)
+	driver := NewTelegramDriver(conn.WorkspaceID, botID, conn.WorkspaceName, username, conn.OrchestratorAgentID, r.telegramMentionNames(conn.WorkspaceID), r.TelegramCall, r.TelegramSleep, r.Logf)
+	// The relay upload seam rides the driver: answer files need
+	// it, and the daemon wires it to ingress.UploadTelegramFile
+	// next to TelegramFileDownload. Nil means no relay upload
+	// and the files are skipped honestly.
+	driver.uploadFile = r.TelegramFileUpload
+	return driver
 }
 
 // telegramMentionNames snapshots the remembered display names of a
@@ -1255,16 +1265,16 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	// raises can find its approval card target and allowed user
 	// (Bun MessagingThreads.runningOrigin).
 	r.recordTelegramTurnOrigin(agentID, threadID, conn.WorkspaceID, msg.threadKey, msg.authorID)
-	var run func(ctx context.Context) (string, error)
+	var run func(ctx context.Context) (string, string, error)
 	if threadID != "" {
-		run = func(ctx context.Context) (string, error) {
-			_, reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
-			return reply, err
+		run = func(ctx context.Context) (string, string, error) {
+			turnID, reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
+			return turnID, reply, err
 		}
 	} else if r.TurnRunner != nil {
-		run = func(ctx context.Context) (string, error) {
-			_, reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
-			return reply, err
+		run = func(ctx context.Context) (string, string, error) {
+			turnID, reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
+			return turnID, reply, err
 		}
 	} else {
 		// The link lookup failed and there is no legacy runner
@@ -1280,7 +1290,7 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	// (Bun "started" activity). A failed post leaves no status
 	// message; the turn still runs.
 	workingID, stopToken := r.postTelegramWorking(ctx, driver, conn, agentID, threadID, msg.threadKey, msg.authorID)
-	reply, err := run(ctx)
+	turnID, reply, err := run(ctx)
 	if !errTelegramTurnBusy(err) {
 		// The turn started (anything but busy): the earlier
 		// messages are covered from here on, like Bun
@@ -1320,10 +1330,20 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 		react("failed", true)
 		return
 	}
+	// The answer's files ride after the text (Bun #deliverFinal):
+	// collected from the turn's persisted assistant messages via
+	// the file store. A busy or failed turn uploads nothing — the
+	// error branch above already returned.
+	answerFiles := r.answerFiles(ctx, threadID, turnID)
 	if strings.TrimSpace(reply) == "" {
 		// An empty reply deletes the status post and posts
-		// nothing, as before.
+		// nothing — unless the turn left files, which still
+		// ride (Bun #deliverFinal with an empty answer).
 		r.removeTelegramWorking(ctx, driver, conn, workingID, stopToken)
+		if len(answerFiles) > 0 {
+			r.uploadTelegramAnswerFiles(ctx, driver, conn, msg.threadKey, msg.messageID, answerFiles)
+			react("done", true)
+		}
 		return
 	}
 	// The reply rides the working status message: it is edited into
@@ -1333,7 +1353,23 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 		react("failed", true)
 		return
 	}
+	r.uploadTelegramAnswerFiles(ctx, driver, conn, msg.threadKey, msg.messageID, answerFiles)
 	react("done", true)
+}
+
+// uploadTelegramAnswerFiles sends the turn's answer files after
+// the answer text and posts the Bun filesSkipped note for the
+// files that did not arrive.
+func (r *Registry) uploadTelegramAnswerFiles(ctx context.Context, driver *TelegramDriver, conn *MessagingConnection, threadKey, replyTo string, files []messagingAnswerFile) {
+	if len(files) == 0 {
+		return
+	}
+	skipped, _ := driver.Upload(ctx, threadKey, replyTo, files)
+	if len(skipped) > 0 {
+		if _, err := driver.Post(ctx, conn.WorkspaceID, threadKey, replyTo, messagingFilesSkippedText(skipped)); err != nil && r.Logf != nil {
+			r.Logf("connectors: telegram filesSkipped note for chat=%s failed: %v", conn.WorkspaceID, err)
+		}
+	}
 }
 
 // handleTelegramAction answers a callback query and resolves the

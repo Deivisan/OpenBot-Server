@@ -347,6 +347,12 @@ type Registry struct {
 	// means no download: files stay names in the text. The daemon
 	// wires it from ingress.Ingress.DownloadTelegramFile.
 	TelegramFileDownload func(ctx context.Context, fileToken, dest string, maxBytes int64) error
+	// TelegramFileUpload sends one Telegram file to the Signal
+	// relay (Bun ingress.telegram.upload) and reports the posted
+	// message id. Nil means no upload: answer files are skipped
+	// honestly. The daemon wires it from
+	// ingress.Ingress.UploadTelegramFile, next to the download.
+	TelegramFileUpload func(ctx context.Context, uploadToken, path string) (int64, error)
 	// SlackReady reports whether Slack deliveries can arrive:
 	// the Signal socket is online and the hello carried a slack
 	// route ticket (Bun: the slack route is what enables

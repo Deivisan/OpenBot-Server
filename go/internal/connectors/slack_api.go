@@ -1,6 +1,7 @@
 package connectors
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -233,7 +234,7 @@ func (c *SlackWebAPI) Download(ctx context.Context, token, rawURL, dest string, 
 	}
 	current := rawURL
 	for redirects := 0; ; redirects++ {
-		if !c.trustedDownloadURL(current) {
+		if !c.trustedSlackURL(current) {
 			return &SlackAPIError{Method: "files.download", Code: "untrusted_file_url"}
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
@@ -317,11 +318,52 @@ func (c *SlackWebAPI) downloadBody(body io.Reader, dest string, maxBytes int64) 
 	}
 }
 
-// trustedDownloadURL reports whether a download URL may be fetched
-// (Bun SlackWebApi.#trusted): with the default origin only https
+// UploadBytes POSTs file bytes to a Slack upload URL (Bun
+// SlackWebApi.uploadBytes in
+// src/backend/messaging/slack/slack-web-api.ts): the upload URL
+// comes from files.getUploadURLExternal, the body is the raw bytes
+// with the MIME type (or application/octet-stream) as the
+// content-type, and a redirect is an error. A non-2xx status is a
+// *SlackAPIError with http_<status> (Bun SlackApiError("files",
+// "http_<status>") — the method is "files.upload" here, matching
+// the Call error shape). There is no 429 retry: Bun's uploadBytes
+// is a plain fetch, not the retrying call path. The URL follows
+// the same trust rule as downloads (Bun #trusted covers both).
+func (c *SlackWebAPI) UploadBytes(ctx context.Context, uploadURL string, data []byte, mimeType string) error {
+	if !c.trustedSlackURL(uploadURL) {
+		return &SlackAPIError{Method: "files.upload", Code: "untrusted_upload_url"}
+	}
+	client := c.downloadClient
+	if client == nil {
+		client = c.httpClient
+	}
+	contentType := mimeType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("slack files.upload: %w", err)
+	}
+	req.Header.Set("Content-Type", contentType)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("slack files.upload: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &SlackAPIError{Method: "files.upload", Code: fmt.Sprintf("http_%d", resp.StatusCode)}
+	}
+	return nil
+}
+
+// trustedSlackURL reports whether a Slack URL may be fetched (Bun
+// SlackWebApi.#trusted): with the default origin only https
 // slack.com / *.slack.com; with a custom origin only URLs of that
-// same origin.
-func (c *SlackWebAPI) trustedDownloadURL(raw string) bool {
+// same origin. It guards both downloads and upload URLs — Bun's
+// #trusted covers both paths.
+func (c *SlackWebAPI) trustedSlackURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false

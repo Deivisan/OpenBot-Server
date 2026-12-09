@@ -2,9 +2,6 @@ package connectors
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"strings"
 )
 
 // Discord answer files (Bun messaging-threads.ts #finished +
@@ -26,57 +23,17 @@ import (
 // (packages/i18n/src/messages/en/status/messaging.ts, verbatim):
 // "Some files were not sent: {names}."
 func discordFilesSkippedText(names []string) string {
-	return fmt.Sprintf("Some files were not sent: %s.", strings.Join(names, ", "))
+	return messagingFilesSkippedText(names)
 }
 
 // discordAnswerFiles collects the files the turn's assistant
-// messages carry (Bun #finished): every non-user message of the
-// turn, each attachment id resolved through the file store into a
-// path + name + MIME type. An attachment the store cannot resolve
-// is dropped silently (Bun resolveAttachment returns null and the
-// file never joins the list — it is not counted as skipped). With
-// no threads store, no file store, or no attachments, it returns
-// nothing: the text-only path is unchanged.
+// messages carry (Bun #finished) — the shared collector, in the
+// Discord upload shape.
 func (r *Registry) discordAnswerFiles(ctx context.Context, threadID, turnID string) []discordUploadFile {
-	if r.MessagingThreads == nil || r.Files == nil || threadID == "" || turnID == "" {
-		return nil
-	}
-	rows, err := r.MessagingThreads.TurnMessages(ctx, threadID, turnID)
-	if err != nil {
-		if r.Logf != nil {
-			r.Logf("connectors: discord answer files for thread=%s turn=%s: %v", threadID, turnID, err)
-		}
-		return nil
-	}
-	var files []discordUploadFile
-	for _, row := range rows {
-		if row.Author == "user" || row.MessageJSON == "" {
-			continue
-		}
-		var msg struct {
-			Attachments []struct {
-				ID string `json:"id"`
-			} `json:"attachments"`
-		}
-		if err := json.Unmarshal([]byte(row.MessageJSON), &msg); err != nil {
-			if r.Logf != nil {
-				r.Logf("connectors: discord answer files for thread=%s turn=%s: bad message JSON: %v", threadID, turnID, err)
-			}
-			continue
-		}
-		for _, attachment := range msg.Attachments {
-			if attachment.ID == "" {
-				continue
-			}
-			draft, err := r.Files.Resolve(attachment.ID)
-			if err != nil {
-				if r.Logf != nil {
-					r.Logf("connectors: discord answer file %s not resolved: %v", attachment.ID, err)
-				}
-				continue
-			}
-			files = append(files, discordUploadFile{Path: draft.Path, Name: draft.Name, MIMEType: draft.Mime})
-		}
+	collected := r.answerFiles(ctx, threadID, turnID)
+	files := make([]discordUploadFile, 0, len(collected))
+	for _, f := range collected {
+		files = append(files, discordUploadFile{Path: f.Path, Name: f.Name, MIMEType: f.MIMEType})
 	}
 	return files
 }
