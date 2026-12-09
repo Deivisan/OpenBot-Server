@@ -21,8 +21,8 @@ func testSlackDiscordRegistry() *Registry {
 }
 
 // TestHandleSlackDeliveryStatuses mirrors Bun deliver for Slack:
-// unknown team 404, disabled connection 200, known + enabled
-// 503 while no Slack transport exists.
+// unknown team 404, disabled connection 200, known + enabled 200
+// (the transport delivers now), bad body 400.
 func TestHandleSlackDeliveryStatuses(t *testing.T) {
 	r := testSlackDiscordRegistry()
 	ctx := context.Background()
@@ -33,19 +33,24 @@ func TestHandleSlackDeliveryStatuses(t *testing.T) {
 	if ans := r.HandleSlackDelivery(ctx, ingress.SlackDelivery{TeamID: "T-off", Kind: "events"}); ans.Status != 200 {
 		t.Fatalf("disabled connection status = %d, want 200", ans.Status)
 	}
-	if ans := r.HandleSlackDelivery(ctx, ingress.SlackDelivery{TeamID: "T123", Kind: "interactivity"}); ans.Status != 503 {
-		t.Fatalf("known team status = %d, want 503 without a transport", ans.Status)
+	// A known, enabled workspace with an undecodable body answers
+	// 400; with a non-event_callback body it answers 200.
+	if ans := r.HandleSlackDelivery(ctx, ingress.SlackDelivery{TeamID: "T123", Kind: "events", Body: []byte("not json")}); ans.Status != 400 {
+		t.Fatalf("bad body status = %d, want 400", ans.Status)
+	}
+	if ans := r.HandleSlackDelivery(ctx, ingress.SlackDelivery{TeamID: "T123", Kind: "events", Body: []byte(`{"type":"url_verification"}`)}); ans.Status != 200 {
+		t.Fatalf("non-event_callback status = %d, want 200", ans.Status)
 	}
 
 	records := r.SlackDeliveries()
-	if len(records) != 3 {
-		t.Fatalf("SlackDeliveries = %d records, want 3", len(records))
+	if len(records) != 4 {
+		t.Fatalf("SlackDeliveries = %d records, want 4", len(records))
 	}
 	if records[0].TeamID != "T-unknown" || records[0].Status != 404 {
 		t.Fatalf("first record = %+v, want T-unknown/404", records[0])
 	}
-	if records[2].TeamID != "T123" || records[2].Kind != "interactivity" || records[2].Status != 503 {
-		t.Fatalf("last record = %+v, want T123/interactivity/503", records[2])
+	if records[3].TeamID != "T123" || records[3].Kind != "events" || records[3].Status != 200 {
+		t.Fatalf("last record = %+v, want T123/events/200", records[3])
 	}
 }
 

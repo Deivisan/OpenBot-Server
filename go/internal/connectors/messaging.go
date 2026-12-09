@@ -430,6 +430,30 @@ type Registry struct {
 	// MessagingThreads.runningOrigin): the chat and thread the card
 	// goes to, and the user allowed to answer it. Memory-only.
 	telegramTurnOrigins map[string]telegramTurnOrigin
+	// slackAppIDs holds the Slack app id of each workspace, opened
+	// from the grant and restored from the credential store (Bun
+	// identity.appId): the transport checks interactivity payloads
+	// against it. Memory-only; a workspace without one skips the
+	// check.
+	slackAppIDs map[string]string
+	// slackTurnOrigins remembers where each running Slack turn
+	// started, keyed by agent + thread (Bun
+	// MessagingThreads.runningOrigin): the workspace, channel and
+	// thread the card goes to, and the user allowed to answer it.
+	// Memory-only.
+	slackTurnOrigins map[string]slackTurnOrigin
+	// slackStops is the pending-stop registry (Bun
+	// MessagingService.#stops): block-action tokens minted for
+	// working status posts, one token per running turn.
+	// Memory-only; entries live until the turn settles, or 600s
+	// after mint.
+	slackStops map[string]*slackPendingStop
+	// slackSeen is the dedup set for Slack event ids (Bun
+	// SlackEventsTransport.#seen, last 2_000): keys are
+	// team + "\x00" + event_id, oldest first in slackSeenOrder.
+	// Memory-only.
+	slackSeen      map[string]struct{}
+	slackSeenOrder []string
 }
 
 // TelegramDeliveryRecord is the registry's record of one telegram
@@ -458,6 +482,10 @@ func NewRegistry() *Registry {
 		telegramApprovals:   map[string]*telegramPendingApproval{},
 		telegramStops:       map[string]*telegramPendingStop{},
 		telegramTurnOrigins: map[string]telegramTurnOrigin{},
+		slackAppIDs:         map[string]string{},
+		slackTurnOrigins:    map[string]slackTurnOrigin{},
+		slackStops:          map[string]*slackPendingStop{},
+		slackSeen:           map[string]struct{}{},
 	}
 }
 
@@ -488,6 +516,7 @@ func (r *Registry) Load(ctx context.Context) error {
 	stored, err := r.CredentialStore.LoadCredentials(ctx)
 	r.mu.Lock()
 	telegramRestores := []*TelegramDriver{}
+	slackRestores := []*SlackDriver{}
 	for _, values := range stored {
 		token, workspaceID := values["botToken"], values["workspaceId"]
 		if token != "" && workspaceID != "" {
@@ -510,6 +539,16 @@ func (r *Registry) Load(ctx context.Context) error {
 				r.tokens[PlatformSlack] = map[string]string{}
 			}
 			r.tokens[PlatformSlack][workspaceID] = token
+			// The app id rides the same sealed record (Bun
+			// identity.appId): the transport checks interactivity
+			// payloads against it.
+			if appID := values["appId"]; appID != "" {
+				if r.slackAppIDs == nil {
+					r.slackAppIDs = map[string]string{}
+				}
+				r.slackAppIDs[workspaceID] = appID
+			}
+			slackRestores = append(slackRestores, r.slackDriverForLocked(conn))
 			continue
 		}
 		// A Telegram record: botId + chatId, no secret. The key is
@@ -546,6 +585,9 @@ func (r *Registry) Load(ctx context.Context) error {
 	// above is released.
 	for _, driver := range telegramRestores {
 		r.RegisterDriver(driver.chatID, driver)
+	}
+	for _, driver := range slackRestores {
+		r.RegisterDriver(driver.workspaceID, driver)
 	}
 	return err
 }
@@ -891,8 +933,34 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 		}
 		r.tokens[platform][conn.WorkspaceID] = token
 	}
+	// The Slack app id rides the grant (Bun identity.appId): the
+	// transport checks interactivity payloads against it. The
+	// driver registers here too, so Registry.Send can post to the
+	// workspace right after the connect.
+	var slackDriver *SlackDriver
+	if platform == PlatformSlack {
+		if appID := grantAppID(grantValues); appID != "" {
+			if r.slackAppIDs == nil {
+				r.slackAppIDs = map[string]string{}
+			}
+			r.slackAppIDs[conn.WorkspaceID] = appID
+		}
+		slackDriver = r.slackDriverForLocked(&conn)
+	}
 	r.mu.Unlock()
+	if slackDriver != nil {
+		r.RegisterDriver(conn.WorkspaceID, slackDriver)
+	}
 	return true, nil
+}
+
+// grantAppID reads the app id out of a Slack grant's credential
+// values ("" when the grant carries none).
+func grantAppID(values map[string]string) string {
+	if values == nil {
+		return ""
+	}
+	return values["appId"]
 }
 
 // Disconnect removes a workspace connection, its driver, its token
@@ -930,6 +998,7 @@ func (r *Registry) Disconnect(ctx context.Context, platform Platform, workspaceI
 	delete(r.connections[platform], workspaceID)
 	delete(r.drivers[platform], workspaceID)
 	delete(r.tokens[platform], workspaceID)
+	delete(r.slackAppIDs, workspaceID)
 	return nil
 }
 

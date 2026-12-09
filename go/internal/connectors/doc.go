@@ -45,19 +45,21 @@
 // serves all three platforms (Bun #issueOpening), the hello
 // carries the slack, discord and telegram tickets, and the
 // ingress dispatches slack-delivery (answered with a
-// slack-delivery-result — 404 unknown team, 200 disabled, 503
-// while no Slack transport exists), discord-session (the relay
+// slack-delivery-result — 404 unknown team, 200 disabled, 400 bad
+// body, 404 wrong app, 200 delivered), discord-session (the relay
 // session token + guilds, enabling DiscordCall) and
 // discord-delivery to the registry, which records each delivery
 // (bounded, last 10, no bodies) and routes it to the connection.
-// What the transports still need: a Slack transport (parse
-// events/interactivity bodies per slack-events.ts, verify the
-// app id, run turns, reply via the Slack Web API with the sealed
-// bot token, answer interactivity through the delivery-result
-// body ≤ 4 KiB) and a Discord transport (parse DiscordDelivery
-// per discord-api.ts, run turns, reply via DiscordCall, resolve
-// button interactions per DISCORD_CUSTOM_ID_PREFIX, download
-// attachments — the relay has no Discord file download yet).
+// What the transports still need: a Discord transport (parse
+// DiscordDelivery per discord-api.ts, run turns, reply via
+// DiscordCall, resolve button interactions per
+// DISCORD_CUSTOM_ID_PREFIX, download attachments — the relay has
+// no Discord file download yet). The Slack transport is live:
+// HandleSlackDelivery parses the Events API / interactivity body
+// (slack-events.ts), checks the app id, dedups by event_id, runs
+// the turn in a goroutine off the read loop and answers through
+// the Slack Web API with the sealed bot token; approval and stop
+// taps resolve against the shared pending registries.
 // The daemon wires SlackReady/DiscordAvailable/DiscordCall and
 // the OnSlackDelivery/OnDiscordDelivery handlers here. The
 // Telegram transport is live since the transport lane:

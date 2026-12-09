@@ -1,15 +1,17 @@
-// Pending approvals for Telegram callback actions (Bun
-// MessagingService.#approvals + #action in messaging-service.ts,
-// fork pin e65d5921e7).
+// Pending approvals for Telegram callback actions and Slack
+// block actions (Bun MessagingService.#approvals + #action in
+// messaging-service.ts, fork pin e65d5921e7).
 //
 // When an agent turn asks permission (ACP session/request_permission
 // held by internal/acp), the host posts an approval card to the
 // Telegram chat that started the turn, with Approve/Deny buttons
 // whose callback data carries a token (a:<token> / d:<token>, Bun
-// TELEGRAM_CALLBACK_PREFIXES). Tapping a button resolves the held
-// request through the ACP client and edits the card with the
-// outcome. A callback with no live token edits the card with the
-// "no longer active" text instead.
+// TELEGRAM_CALLBACK_PREFIXES), or to the Slack channel with the
+// openbot_accept / openbot_decline buttons (Bun SLACK_ACTION_IDS).
+// Tapping a button resolves the held request through the ACP
+// client and edits the card with the outcome. A tap with no live
+// token edits the card with the "no longer active" text instead.
+//
 //
 // The registry is memory-only, like Bun's #approvals Map: entries
 // live until answered, or 600s after mint (the ACP pendingTTL —
@@ -52,13 +54,19 @@ const telegramApprovalTextLimit = 2500
 // outlives the request it names).
 const telegramApprovalTTL = 600 * time.Second
 
-// telegramPendingApproval is one approval card posted to Telegram:
-// both tokens (accept/decline) name the same entry.
+// telegramPendingApproval is one approval card: both tokens
+// (accept/decline) name the same entry. The platform says which
+// driver posted the card and edits it on resolve: Telegram
+// callback data for PlatformTelegram, Slack block actions for
+// PlatformSlack. channelID is the Slack channel the card went to
+// (Telegram leaves it empty — the chat id is the connection id).
 type telegramPendingApproval struct {
 	requestID     json.RawMessage
 	request       *acp.PendingRequest // answers through its own client; nil in tests that use ApprovalResponder
 	agentID       string
-	connectionID  string // Telegram chat id the card was posted to
+	platform      Platform
+	connectionID  string // Telegram chat id, or Slack workspace id
+	channelID     string // Slack channel id the card was posted to
 	threadKey     string
 	allowedUserID string // "" means host-only: no chat user may answer
 	text          string // card text as posted (without the outcome)
@@ -183,6 +191,13 @@ func (r *Registry) telegramSweepApprovals(now time.Time) {
 // telegramRegisterApproval stores one pending approval under both
 // tokens. Callers hold r.mu; the entry is returned for the card post.
 func (r *Registry) telegramRegisterApproval(req *acp.PendingRequest, origin telegramTurnOrigin, text string) (*telegramPendingApproval, string, string, error) {
+	return r.registerPendingApproval(req, origin.chatID, origin.threadKey, "", origin.authorID, PlatformTelegram, text)
+}
+
+// registerPendingApproval stores one pending approval under both
+// tokens, for either platform. Callers hold r.mu; the entry is
+// returned for the card post.
+func (r *Registry) registerPendingApproval(req *acp.PendingRequest, connectionID, threadKey, channelID, allowedUserID string, platform Platform, text string) (*telegramPendingApproval, string, string, error) {
 	accept, err := telegramApprovalToken()
 	if err != nil {
 		return nil, "", "", err
@@ -199,9 +214,11 @@ func (r *Registry) telegramRegisterApproval(req *acp.PendingRequest, origin tele
 		requestID:     req.ID,
 		request:       req,
 		agentID:       req.AgentID,
-		connectionID:  origin.chatID,
-		threadKey:     origin.threadKey,
-		allowedUserID: origin.authorID,
+		platform:      platform,
+		connectionID:  connectionID,
+		channelID:     channelID,
+		threadKey:     threadKey,
+		allowedUserID: allowedUserID,
 		text:          text,
 		createdAt:     r.now(),
 	}
@@ -213,23 +230,35 @@ func (r *Registry) telegramRegisterApproval(req *acp.PendingRequest, origin tele
 // HandlePendingApproval posts an approval card for a held ACP
 // permission request (the acp.Client.OnPending hook; Bun
 // MessagingService.#approval). Questions are not approvals and
-// never get a card. A request whose turn was not started from
-// Telegram, or whose agent has no Telegram chat, is left to the app
-// UI. The card post runs synchronously; the hook itself runs in a
-// goroutine (see acp.Client.OnPending), so the ACP read loop never
-// waits on it.
+// never get a card. A request whose turn was not started from a
+// messaging transport, or whose agent has no chat on either
+// platform, is left to the app UI. The card goes to the transport
+// that started the turn — Telegram first, then Slack — and the
+// tokens are shared: both platforms resolve against the same
+// registry. The card post runs synchronously; the hook itself runs
+// in a goroutine (see acp.Client.OnPending), so the ACP read loop
+// never waits on it.
 func (r *Registry) HandlePendingApproval(req *acp.PendingRequest) {
 	if req == nil || req.IsQuestion() {
 		return
 	}
-	conn := r.telegramConnectionForAgent(req.AgentID)
-	if conn == nil {
-		return
+	if conn := r.telegramConnectionForAgent(req.AgentID); conn != nil {
+		if origin, ok := r.telegramTurnOriginFor(req.AgentID, req.ThreadID); ok && origin.chatID == conn.WorkspaceID {
+			r.postTelegramApprovalCard(req, conn, origin)
+			return
+		}
 	}
-	origin, ok := r.telegramTurnOriginFor(req.AgentID, req.ThreadID)
-	if !ok || origin.chatID != conn.WorkspaceID {
-		return
+	if conn := r.slackConnectionForAgent(req.AgentID); conn != nil {
+		if origin, ok := r.slackTurnOriginFor(req.AgentID, req.ThreadID); ok && origin.workspaceID == conn.WorkspaceID {
+			r.postSlackApprovalCard(req, conn, origin)
+			return
+		}
 	}
+}
+
+// postTelegramApprovalCard posts the approval card to the Telegram
+// chat that started the turn.
+func (r *Registry) postTelegramApprovalCard(req *acp.PendingRequest, conn *MessagingConnection, origin telegramTurnOrigin) {
 	text := telegramApprovalText(req)
 	r.mu.Lock()
 	entry, accept, decline, err := r.telegramRegisterApproval(req, origin, text)
@@ -275,6 +304,20 @@ const (
 	// errTelegramApprovalWrongUser is a tap by anyone but the allowed user.
 	errTelegramApprovalWrongUser telegramApprovalResolveError = "approval belongs to another user"
 )
+
+// telegramApprovalAllowedUser peeks at the allowed user of a live
+// approval without claiming it (the Slack wrong-user note needs the
+// name; the claim itself returns no entry on failure).
+func (r *Registry) telegramApprovalAllowedUser(token, connectionID string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.telegramSweepApprovals(r.now())
+	entry, ok := r.telegramApprovals[token]
+	if !ok || entry.connectionID != connectionID {
+		return "", false
+	}
+	return entry.allowedUserID, true
+}
 
 // telegramResolveApproval claims one pending approval by token (Bun
 // #action's #approvals lookup): the entry must exist and be fresh,
