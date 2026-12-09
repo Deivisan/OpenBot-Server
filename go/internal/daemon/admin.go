@@ -80,6 +80,10 @@ func (d *Daemon) AttachAdmin() error {
 	// reference, so no daemon field is needed; AttachAdmin runs once.
 	store := hidden.Load(d.userData)
 	store.OnChanged = d.emitHiddenAgentsChanged
+	// The extras service filters hidden agents out of the sidebar
+	// layout and pins snapshots; the predicate is live, so a hide or
+	// unhide reflects on the next read.
+	svc.HiddenAgents = store.IsHidden
 	d.router.WithHiddenAgents(store)
 	if d.remoteGlue != nil {
 		// The sidebar-folders REF serves the real extras layout;

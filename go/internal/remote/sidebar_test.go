@@ -123,3 +123,59 @@ func TestRPCSidebarFoldersNilLayoutStore(t *testing.T) {
 	var nilGlue *Glue
 	nilGlue.SetExtras(nil)
 }
+
+func TestRPCSidebarFoldersHiddenAgents(t *testing.T) {
+	dir := t.TempDir()
+	svc, warnings := extras.LoadService(dir)
+	if len(warnings) != 0 {
+		t.Fatalf("LoadService warnings: %v", warnings)
+	}
+	agentExists := func(string) bool { return true }
+	known := []string{"agent-1", "agent-2"}
+	layout, err := svc.Layout.Mutate(extras.SidebarLayoutAction{Type: "create", Name: "Work"}, agentExists, known)
+	if err != nil {
+		t.Fatalf("Mutate create: %v", err)
+	}
+	sectionID := layout.Sections[0].ID
+	for _, agentID := range known {
+		if _, err := svc.Layout.Mutate(extras.SidebarLayoutAction{Type: "assign", AgentID: agentID, SectionID: sectionID}, agentExists, known); err != nil {
+			t.Fatalf("Mutate assign %s: %v", agentID, err)
+		}
+		if _, err := svc.Layout.Mutate(extras.SidebarLayoutAction{Type: "move-agent", AgentID: agentID, SectionID: sectionID}, agentExists, known); err != nil {
+			t.Fatalf("Mutate move-agent %s: %v", agentID, err)
+		}
+	}
+	// Hide agent-2 after the layout is built: the REF snapshot
+	// drops it, the stored layout keeps it.
+	svc.HiddenAgents = func(id string) bool { return id == "agent-2" }
+
+	account := newFakeAccount("host-1", "session-1", "")
+	g, br := testGlue(t, account)
+	g.SetExtras(svc)
+	clientPriv, clientPubPEM := pairPeer(t, g, "peer-1", "session-1")
+	account.clientPubPEM = clientPubPEM
+	authPeer(t, g, br, account, "peer-1", clientPriv, clientPubPEM)
+
+	resp := doRPC(t, g, br, "req-folders-hidden", "POST", "/v1/sidebar-folders", map[string]any{})
+	result, _ := resp["result"].(map[string]any)
+	if result == nil || result["status"] != float64(200) {
+		t.Fatalf("sidebar-folders result %v", resp)
+	}
+	body, _ := result["body"].(map[string]any)
+	assignments, _ := body["agentAssignments"].(map[string]any)
+	if len(assignments) != 1 || assignments["agent-1"] != sectionID {
+		t.Fatalf("sidebar-folders assignments %v, want only agent-1", body["agentAssignments"])
+	}
+	agentOrder, _ := body["agentOrder"].([]any)
+	if len(agentOrder) != 1 || agentOrder[0] != "agent-1" {
+		t.Fatalf("sidebar-folders agentOrder %v, want [agent-1]", body["agentOrder"])
+	}
+	sections, _ := body["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("sidebar-folders sections %v, want the Work section", body["sections"])
+	}
+	// The stored layout is untouched by the filter.
+	if stored := svc.Layout.Layout(); len(stored.AgentAssignments) != 2 || len(stored.AgentOrder) != 2 {
+		t.Fatalf("stored layout %+v, want both agents", stored)
+	}
+}

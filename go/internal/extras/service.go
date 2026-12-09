@@ -40,6 +40,12 @@ type Service struct {
 	HermesHomeDir string
 	// AgentExists reports whether an agent id is known (the roster).
 	AgentExists func(agentID string) bool
+	// HiddenAgents reports whether an agent id is hidden from the
+	// viewer (the user-hidden list, internal/hidden). Nil means
+	// nothing is hidden. It is a live predicate — the store is
+	// consulted on every read, so hide/unhide reflects on the next
+	// snapshot without rewiring. The daemon wires it in AttachAdmin.
+	HiddenAgents func(agentID string) bool
 	// KnownAgentIDs is the roster order (used by move-agent).
 	KnownAgentIDs []string
 	// FileAgent reports the owner of a file id for library placement.
@@ -190,8 +196,20 @@ func (s *Service) handleDashboardActions(ctx context.Context, req Request) (any,
 	return SnapshotView(next), nil
 }
 
+// VisibleLayout returns the sidebar layout snapshot with hidden
+// agents filtered out of the assignments and the agent order. It is
+// the snapshot both read paths answer (GET /v1/sidebar-folders and
+// the bridge REF). Without a layout store it answers the empty
+// layout, never a panic.
+func (s *Service) VisibleLayout() SidebarLayout {
+	if s == nil || s.Layout == nil {
+		return EmptySidebarLayout
+	}
+	return VisibleLayout(s.Layout.Layout(), s.HiddenAgents)
+}
+
 func (s *Service) handlePinsRead(ctx context.Context, req Request) (any, error) {
-	return s.Pins.Get(req.Member), nil
+	return s.Pins.GetVisible(req.Member, s.HiddenAgents), nil
 }
 
 func (s *Service) handlePinsSet(ctx context.Context, req Request) (any, error) {
@@ -202,17 +220,38 @@ func (s *Service) handlePinsSet(ctx context.Context, req Request) (any, error) {
 	if err := decodeBody(req.Body, &body); err != nil {
 		return nil, err
 	}
-	return s.Pins.Set(req.Member, body.Items, body.FolderItems, nowRFC3339())
+	// Fresh pins for hidden agents are dropped before the store
+	// (Bun route-sidebar-pins.ts: visible()), mirroring the read
+	// filter; the store keeps previously-stored hidden pins.
+	items := body.Items
+	folderItems := body.FolderItems
+	if items != nil {
+		items = filterVisiblePins(items, s.HiddenAgents)
+	}
+	if folderItems != nil {
+		folderItems = filterVisiblePins(folderItems, s.HiddenAgents)
+	}
+	return s.Pins.SetVisible(req.Member, items, folderItems, s.HiddenAgents, nowRFC3339())
 }
 
 func (s *Service) handleLayoutRead(ctx context.Context, req Request) (any, error) {
-	return s.Layout.Layout(), nil
+	return s.VisibleLayout(), nil
 }
 
 func (s *Service) handleLayoutActions(ctx context.Context, req Request) (any, error) {
 	var action SidebarLayoutAction
 	if err := decodeBody(req.Body, &action); err != nil {
 		return nil, err
+	}
+	// A hidden agent id in the action answers 404 `agent_not_found`
+	// (Bun route-sidebar-folders.ts), before the store validates
+	// anything else.
+	if s.HiddenAgents != nil {
+		for _, agentID := range []string{action.AgentID, stringOrEmpty(action.BeforeAgentID)} {
+			if agentID != "" && s.HiddenAgents(agentID) {
+				return nil, errAgentNotFound()
+			}
+		}
 	}
 	return s.Layout.Mutate(action, s.AgentExists, s.KnownAgentIDs)
 }

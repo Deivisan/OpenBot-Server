@@ -60,6 +60,13 @@ func errNotFound(message string) *Error {
 	return &Error{Code: "not_found", Message: message, Status: 404}
 }
 
+// errAgentNotFound is the 404 for a hidden (or unknown) agent,
+// mirroring the teamapi `agent_not_found` the router answers for
+// hidden agent ids in paths and bodies.
+func errAgentNotFound() *Error {
+	return &Error{Code: "agent_not_found", Message: "agent not found", Status: 404}
+}
+
 // Result is one dispatched answer: an HTTP status and a JSON body.
 type Result struct {
 	Status int

@@ -29,12 +29,14 @@ func (g *Glue) SetExtras(svc *extras.Service) {
 // from its UI state. An empty or missing layout answers the empty
 // snapshot (built-in sections only, revision 0) — never 404 — and
 // without an extras service the REF keeps its previous empty answer.
+// Hidden agents are filtered out of the assignments and the agent
+// order (the stored layout is untouched, so unhiding restores them).
 func (g *Glue) refSidebarFolders() (int, any, *webrtc.FileMeta, func()) {
 	g.mu.Lock()
 	svc := g.extras
 	g.mu.Unlock()
-	if svc == nil || svc.Layout == nil {
+	if svc == nil {
 		return 200, extras.EmptySidebarLayout, nil, nil
 	}
-	return 200, svc.Layout.Layout(), nil, nil
+	return 200, svc.VisibleLayout(), nil, nil
 }

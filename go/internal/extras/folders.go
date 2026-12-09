@@ -261,6 +261,42 @@ func folderDepth(layout SidebarLayout, sectionID string) int {
 	return len(sidebarAncestors(sidebarParents(layout), sectionID))
 }
 
+// VisibleLayout returns a copy of a layout with hidden agents removed
+// from the agent assignments and the agent order. Sections, the
+// section order and the revision are untouched, and the stored layout
+// is never mutated: unhiding an agent restores it in the next
+// snapshot. A nil hidden predicate hides nothing.
+//
+// Bun parity note: the Bun route returns the raw stored snapshot
+// (route-sidebar-folders.ts: the read answers
+// sidebarLayout.getSnapshot() unfiltered) and relies on the app
+// rendering chats from the filtered agents list, which only uses the
+// layout for order and assignment. Filtering here is defense in
+// depth: the snapshot is self-consistent for any consumer that reads
+// it directly, and it changes nothing the app renders (relative
+// order of visible agents is preserved).
+func VisibleLayout(layout SidebarLayout, hidden func(string) bool) SidebarLayout {
+	next := cloneLayout(layout)
+	if hidden == nil {
+		return next
+	}
+	assignments := make(map[string]string, len(next.AgentAssignments))
+	for agentID, sectionID := range next.AgentAssignments {
+		if !hidden(agentID) {
+			assignments[agentID] = sectionID
+		}
+	}
+	next.AgentAssignments = assignments
+	order := make([]string, 0, len(next.AgentOrder))
+	for _, agentID := range next.AgentOrder {
+		if !hidden(agentID) {
+			order = append(order, agentID)
+		}
+	}
+	next.AgentOrder = order
+	return next
+}
+
 // cloneLayout deep-copies a layout.
 func cloneLayout(layout SidebarLayout) SidebarLayout {
 	sections := make([]SidebarSection, len(layout.Sections))

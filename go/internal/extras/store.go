@@ -164,6 +164,23 @@ func (s *PinsStore) Get(member string) SidebarPinsSnapshot {
 	return EmptySidebarPins
 }
 
+// GetVisible returns a member's pins with hidden agent pins filtered
+// out (channel pins are always visible), mirroring the Bun pins
+// store's snapshot(member, hidden). The stored lists are never
+// modified by a read: unhiding an agent restores its pins. A nil
+// hidden predicate hides nothing.
+func (s *PinsStore) GetVisible(member string, hidden func(string) bool) SidebarPinsSnapshot {
+	snapshot := s.Get(member)
+	if hidden == nil {
+		return snapshot
+	}
+	return SidebarPinsSnapshot{
+		Items:       filterVisiblePins(snapshot.Items, hidden),
+		FolderItems: filterVisiblePins(snapshot.FolderItems, hidden),
+		UpdatedAt:   snapshot.UpdatedAt,
+	}
+}
+
 // Set replaces a member's pins and persists. now is the RFC3339
 // timestamp stamped as updatedAt.
 func (s *PinsStore) Set(member string, items, folderItems []SidebarPin, now string) (SidebarPinsSnapshot, error) {
@@ -176,6 +193,24 @@ func (s *PinsStore) Set(member string, items, folderItems []SidebarPin, now stri
 		return SidebarPinsSnapshot{}, err
 	}
 	return s.Get(member), nil
+}
+
+// SetVisible replaces a member's pins with hidden-agent filtering
+// and persists. Fresh pins for hidden agents are dropped, stored
+// pins of hidden agents are kept (so unhiding restores them), and
+// the returned snapshot is the visible one. See
+// SetSidebarPinsHidden. now is the RFC3339 timestamp stamped as
+// updatedAt.
+func (s *PinsStore) SetVisible(member string, items, folderItems []SidebarPin, hidden func(string) bool, now string) (SidebarPinsSnapshot, error) {
+	next, err := SetSidebarPinsHidden(s.Get(member), items, folderItems, hidden, now)
+	if err != nil {
+		return SidebarPinsSnapshot{}, err
+	}
+	s.members[member] = next
+	if err := s.save(); err != nil {
+		return SidebarPinsSnapshot{}, err
+	}
+	return s.GetVisible(member, hidden), nil
 }
 
 // RemoveMember drops a member's pins (agent/member removal).

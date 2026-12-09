@@ -75,6 +75,95 @@ func SetSidebarPins(current SidebarPinsSnapshot, items, folderItems []SidebarPin
 	return next, nil
 }
 
+// visibleSidebarPin reports whether a pin is visible to a viewer
+// that hides the given agents: channel pins are always visible,
+// agent pins are visible unless their agent is hidden. A nil hidden
+// predicate hides nothing.
+func visibleSidebarPin(pin SidebarPin, hidden func(string) bool) bool {
+	return pin.Kind != SidebarPinAgent || hidden == nil || !hidden(pin.ID)
+}
+
+// filterVisiblePins drops hidden agent pins from a list, preserving
+// order. The input list is never modified.
+func filterVisiblePins(pins []SidebarPin, hidden func(string) bool) []SidebarPin {
+	out := make([]SidebarPin, 0, len(pins))
+	for _, pin := range pins {
+		if visibleSidebarPin(pin, hidden) {
+			out = append(out, pin)
+		}
+	}
+	return out
+}
+
+// SetSidebarPinsHidden replaces a member's pin lists with
+// hidden-agent filtering, mirroring the Bun pins store's set
+// (src/main/sidebar-pin-store.ts: merged/mergedLists):
+//
+//   - fresh pins for hidden agents never reach the store (the route
+//     already dropped them; the store is the second gate);
+//   - pins of hidden agents already stored are kept — appended after
+//     the new items, deduplicated — so unhiding restores them;
+//   - folderItems nil keeps the current folder items (Bun: an absent
+//     folderItems leaves them alone), while items nil replaces with
+//     an empty list (the Go route's existing leniency).
+//
+// The returned snapshot is the visible one (hidden pins filtered
+// out), matching what the Bun set route answers.
+func SetSidebarPinsHidden(current SidebarPinsSnapshot, items, folderItems []SidebarPin, hidden func(string) bool, now string) (SidebarPinsSnapshot, error) {
+	if err := DecodeSidebarPins(SidebarPinsSnapshot{Items: items, FolderItems: folderItems, UpdatedAt: &now}); err != nil {
+		return SidebarPinsSnapshot{}, err
+	}
+	next := SidebarPinsSnapshot{
+		Items:       mergePinsHidden(current.Items, items, hidden),
+		FolderItems: append([]SidebarPin{}, current.FolderItems...),
+		UpdatedAt:   &now,
+	}
+	if folderItems != nil {
+		next.FolderItems = mergePinsHidden(current.FolderItems, folderItems, hidden)
+	}
+	return next, nil
+}
+
+// mergePinsHidden merges a new pin list over the stored one: the new
+// (already visible-only) items first, then the stored pins of hidden
+// agents, deduplicated by kind+id and capped at SidebarPinsMax —
+// mirroring merged() in the Bun pins store.
+func mergePinsHidden(current, items []SidebarPin, hidden func(string) bool) []SidebarPin {
+	kept := make([]SidebarPin, 0, len(current))
+	for _, pin := range current {
+		if pin.Kind == SidebarPinAgent && hidden != nil && hidden(pin.ID) {
+			kept = append(kept, pin)
+		}
+	}
+	seen := make(map[string]bool, len(items)+len(kept))
+	out := make([]SidebarPin, 0, len(items)+len(kept))
+	for _, pin := range items {
+		// Fresh pins for hidden agents never reach the store.
+		if pin.Kind == SidebarPinAgent && hidden != nil && hidden(pin.ID) {
+			continue
+		}
+		key := string(pin.Kind) + "\x00" + pin.ID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, pin)
+	}
+	// Stored pins of hidden agents are kept, so unhiding restores them.
+	for _, pin := range kept {
+		key := string(pin.Kind) + "\x00" + pin.ID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, pin)
+	}
+	if len(out) > SidebarPinsMax {
+		out = out[:SidebarPinsMax]
+	}
+	return out
+}
+
 // SamePins reports whether two pin lists hold the same pins in order.
 func SamePins(a, b []SidebarPin) bool {
 	if len(a) != len(b) {
