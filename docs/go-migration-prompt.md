@@ -2371,3 +2371,19 @@ direta. Recomendações: lane carrega uma skill primária; não carregar
 se o contexto apertar; opcional instalar `gopls`.
 
 Detalhes e lista de skills sem uso: `docs/skills-audit-2026-12-09.md`.
+
+### 2026-12-09 — Auditoria de execução do host Go: ~30 MB idle, 0,1 s startup, 127 caps
+
+`gofmt` limpo, `go vet ./...` limpo, `go test ./...` verde (29 pacotes), build
+local 75 s / binário 41 MB. Smoke do host completo com userData descartável:
+startup 109–111 ms, RSS idle 30,5–30,9 MB, 12 threads, 8 FDs, ~40 ms de CPU em
+15 s, 127 capabilities anunciadas (128 com a ponte), `/v1/status` e `/v1/health`
+ok. Bun settled ~418–470 MB → ~14× menos RSS.
+
+Compatibilidade a 127: 41,5% (p9) / 41,2% (p10) das capabilities propostas pelo
+Bun; faltam 79/114, incluindo marcadores de baseline (`conversation-pagination`,
+`direct-messages`, `sidebar-layout`, providers), rotinas recorrentes,
+usage/credits e ui-blocks. Veredito: desempenho aprovado; compatibilidade
+parcial — serve para smoke controlado no aparelho, não para cutover diário sem
+fechar o p9 baseline. Nenhum host de produção foi parado/alterado.
+Detalhes: `docs/go-runtime-smoke-2026-12-09.md`.
