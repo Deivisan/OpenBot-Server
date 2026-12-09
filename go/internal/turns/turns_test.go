@@ -1575,7 +1575,18 @@ func TestQueueEditAfterHoldExpiry(t *testing.T) {
 		t.Fatalf("re-begin with the same edit id: %v", err)
 	}
 	snap, ok = out.(queue.Snapshot)
-	if !ok || len(snap.Deliveries) != 1 || !snap.Deliveries[0].Editing {
+	if !ok {
+		t.Fatalf("re-begin snapshot = %T, want queue.Snapshot", out)
+	}
+	// The snapshot is per-agent, so the earlier entries are still
+	// there — find d-4 instead of assuming it is alone or first.
+	var d4 *queue.Delivery
+	for i := range snap.Deliveries {
+		if snap.Deliveries[i].ID == "d-4" {
+			d4 = &snap.Deliveries[i]
+		}
+	}
+	if d4 == nil || !d4.Editing {
 		t.Fatalf("snapshot after re-begin = %+v, want d-4 editing", snap.Deliveries)
 	}
 
