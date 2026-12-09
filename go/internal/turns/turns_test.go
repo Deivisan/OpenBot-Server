@@ -1643,6 +1643,104 @@ func TestRunTurnWithAttachments(t *testing.T) {
 	}
 }
 
+func TestPromoteQueuedAttachments(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, func(agentID string) queue.Hooks {
+		return queue.Hooks{Runner: d, TurnLock: d.TurnLock(agentID)}
+	})
+
+	draftID := stageDraft(t, f, "p1", "note.txt", "text/plain", []byte("promoted file"))
+	entry := queue.NewEntry("d-p1", "m-p1", "promote with file", nil)
+	entry.AttachmentDraftIDs = []string{draftID}
+	rt.Enqueue(ctx, "a1", entry)
+
+	task, err := d.PromoteQueued(ctx, "a1", "d-p1")
+	if err != nil {
+		t.Fatalf("PromoteQueued: %v", err)
+	}
+	if task.Title != "promote with file" {
+		t.Fatalf("promoted task title = %q, want the entry text", task.Title)
+	}
+	if _, ok := rt.Get(ctx, "a1", "d-p1"); ok {
+		t.Fatal("promoted delivery still queued")
+	}
+	// The task thread's user message carries the attachment, like the
+	// Bun moveToTask re-parenting the queued message into the task.
+	rows, err := s.ListMessages(ctx, task.ThreadID, nil, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	var userMsg map[string]any
+	var sawFiles bool
+	for _, row := range rows {
+		if row.Author == "user" {
+			if err := json.Unmarshal([]byte(row.MessageJSON), &userMsg); err != nil {
+				t.Fatalf("message JSON: %v", err)
+			}
+		}
+		if row.Author == "assistant" && strings.Contains(row.MessageJSON, "Attached local files:") &&
+			strings.Contains(row.MessageJSON, "note.txt") {
+			sawFiles = true
+		}
+	}
+	if userMsg == nil {
+		t.Fatalf("no user message in the task thread %+v", rows)
+	}
+	atts, _ := userMsg["attachments"].([]any)
+	if len(atts) != 1 {
+		t.Fatalf("persisted attachments = %v, want 1", userMsg["attachments"])
+	}
+	if !sawFiles {
+		t.Fatalf("assistant answer with the attached-files list missing in %+v", rows)
+	}
+}
+
+func TestPromoteQueuedBadDraft(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, func(agentID string) queue.Hooks {
+		return queue.Hooks{Runner: d, TurnLock: d.TurnLock(agentID)}
+	})
+
+	// Unknown draft: the promote fails and the entry stays queued.
+	unknown := queue.NewEntry("d-p2", "m-p2", "promote unknown", nil)
+	unknown.AttachmentDraftIDs = []string{"nope"}
+	rt.Enqueue(ctx, "a1", unknown)
+	if _, err := d.PromoteQueued(ctx, "a1", "d-p2"); !errors.Is(err, ErrAttachmentNotFound) {
+		t.Fatalf("unknown draft err = %v, want ErrAttachmentNotFound", err)
+	}
+	if _, ok := rt.Get(ctx, "a1", "d-p2"); !ok {
+		t.Fatal("failed promote dropped the delivery from the queue")
+	}
+
+	// Tampered draft: the stored file changed under the host, so the
+	// sha256 check fails and the entry stays queued.
+	id := stageDraft(t, f, "p3", "x.bin", "application/octet-stream", []byte("abcd"))
+	staged, ok := f.Attachment(id)
+	if !ok {
+		t.Fatal("attachment: draft not found")
+	}
+	if err := os.WriteFile(staged.Path, []byte("wxyz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tampered := queue.NewEntry("d-p3", "m-p3", "promote tampered", nil)
+	tampered.AttachmentDraftIDs = []string{id}
+	rt.Enqueue(ctx, "a1", tampered)
+	if _, err := d.PromoteQueued(ctx, "a1", "d-p3"); !errors.Is(err, ErrAttachmentHashMismatch) {
+		t.Fatalf("tampered draft err = %v, want ErrAttachmentHashMismatch", err)
+	}
+	if _, ok := rt.Get(ctx, "a1", "d-p3"); !ok {
+		t.Fatal("failed promote dropped the delivery from the queue")
+	}
+}
+
 func TestQueueListAndPromote(t *testing.T) {
 	s := testStore(t)
 	d, _ := newTestDriver(t, s, "reply")

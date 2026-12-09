@@ -796,6 +796,15 @@ func (d *Driver) Close() {
 // The returned task is re-read from the registry so `state` reflects
 // the turn; a failed turn still leaves a created, idle task behind.
 func (d *Driver) StartTask(ctx context.Context, agentID, text, clientMessageID string) (teamapi.Task, error) {
+	return d.StartTaskWithOptions(ctx, agentID, text, clientMessageID, RunOptions{})
+}
+
+// StartTaskWithOptions is StartTask with turn options. PromoteQueued
+// passes the queued delivery's resolved drafts, so the task's user
+// message carries them (Bun moveToTask parity: the moved message
+// keeps its attachments, because moveToTask re-parents the message
+// row itself instead of creating a new one).
+func (d *Driver) StartTaskWithOptions(ctx context.Context, agentID, text, clientMessageID string, opts RunOptions) (teamapi.Task, error) {
 	text, err := validateText(text)
 	if err != nil {
 		return teamapi.Task{}, err
@@ -814,7 +823,7 @@ func (d *Driver) StartTask(ctx context.Context, agentID, text, clientMessageID s
 		mu.Unlock()
 		return teamapi.Task{}, err
 	}
-	turnID, err := d.beginTurn(ctx, agentID, threadID, text, RunOptions{}, mu)
+	turnID, err := d.beginTurn(ctx, agentID, threadID, text, opts, mu)
 	if err != nil {
 		// The task exists; only the turn failed to start. Release the
 		// slot: beginTurn did not start a goroutine to release it.
@@ -1517,8 +1526,14 @@ func (d *Driver) ActiveQueues(ctx context.Context, agentIDs []string) (any, erro
 
 // PromoteQueued turns one queued delivery into a task (Rust
 // from_queued_message parity): the delivery is taken out of the line
-// first so the worker cannot run it twice, then StartTask creates the
-// task; on failure the delivery is restored to the end of the line.
+// first so the worker cannot run it twice, then its drafts resolve
+// (a missing or tampered draft fails the promote and the delivery is
+// restored, like a failed task creation), then StartTask creates the
+// task with the resolved drafts, so the task's user message carries
+// them (Bun moveToTask parity: the moved message keeps its
+// attachments, because moveToTask re-parents the message row itself
+// instead of creating a new one); on failure the delivery is restored
+// to the end of the line.
 func (d *Driver) PromoteQueued(ctx context.Context, agentID, deliveryID string) (teamapi.Task, error) {
 	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
 		return teamapi.Task{}, err
@@ -1543,7 +1558,17 @@ func (d *Driver) PromoteQueued(ctx context.Context, agentID, deliveryID string) 
 		// (Rust logs the failed cancel and proceeds).
 		d.log("turns: promote delivery %s is running; creating the task anyway", deliveryID)
 	}
-	task, err := d.StartTask(ctx, agentID, entry.Text, stringOrNil(entry.ClientMessageID))
+	var atts []Attachment
+	if len(entry.AttachmentDraftIDs) > 0 {
+		atts, err = d.resolveDrafts(entry.AttachmentDraftIDs)
+		if err != nil {
+			if taken {
+				rt.Restore(ctx, agentID, entry)
+			}
+			return teamapi.Task{}, err
+		}
+	}
+	task, err := d.StartTaskWithOptions(ctx, agentID, entry.Text, stringOrNil(entry.ClientMessageID), RunOptions{Attachments: atts})
 	if err != nil {
 		if taken {
 			rt.Restore(ctx, agentID, entry)
