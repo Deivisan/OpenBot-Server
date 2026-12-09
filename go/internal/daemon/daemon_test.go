@@ -10,8 +10,8 @@ import (
 // checks the router state: the guard passes, session-settings and the
 // four turn-driver capabilities are the newly announced ones,
 // connectors routes exist but stay unannounced, and the push
-// registration routes answer honest 400 (declared, unserved) instead
-// of 404.
+// registration routes are served (401 without a peer context — the
+// bridge supplies it) instead of 404.
 func TestNewWiresProducers(t *testing.T) {
 	d, err := New(Config{Version: "0.0.1-test", UserData: t.TempDir(), WorkDir: t.TempDir()})
 	if err != nil {
@@ -41,7 +41,12 @@ func TestNewWiresProducers(t *testing.T) {
 	if !announced["routines-once-v1"] {
 		t.Errorf("capabilities %v: routines-once-v1 not announced", router.Capabilities())
 	}
-	for _, cap := range []string{"connectors-v1", "whatsapp-connector-v1", "push-notifications-android-v1"} {
+	for _, cap := range []string{"push-notifications-v1", "push-notifications-android-v1"} {
+		if !announced[cap] {
+			t.Errorf("capabilities %v: %s not announced", router.Capabilities(), cap)
+		}
+	}
+	for _, cap := range []string{"connectors-v1", "whatsapp-connector-v1"} {
 		if announced[cap] {
 			t.Errorf("capability %q announced, want unannounced", cap)
 		}
@@ -66,10 +71,11 @@ func TestNewWiresProducers(t *testing.T) {
 	if res.Status != 404 {
 		t.Errorf("routines-once list status = %d, want 404", res.Status)
 	}
-	// Push registration is declared but unserved: honest 400.
+	// Push registration is served but needs the authenticated peer
+	// context the bridge supplies: a plain dispatch is 401, not 400.
 	res = router.Dispatch(ctx, "POST", "/v1/push-notifications/android-registration", json.RawMessage(`{}`))
-	if res.Status != 400 {
-		t.Errorf("push registration status = %d, want 400", res.Status)
+	if res.Status != 401 {
+		t.Errorf("push registration status = %d, want 401", res.Status)
 	}
 	// Unknown route still 404s.
 	res = router.Dispatch(ctx, "POST", "/v1/nope", json.RawMessage(`{}`))
