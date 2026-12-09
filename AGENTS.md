@@ -210,11 +210,29 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   (`OPENBOT_ROOT` para teste). Coberto pelo bloco `host mode` do gate.
 - Subagentes (frente Go, 2026-12-09): no PC, até **10 lanes simultâneas** com
   reposição de fila; cada lane roda `gofmt`, `go vet` e `go test` **focados na
-  própria package** e devolve o resultado. No celular o limite cai para 4 e a
-  lane segue write-only (`GOMAXPROCS=2 taskset -c 0-3`, térmico). O detalhe
-  operacional vive em `.opencode/agents/go-orchestrator.md` e
-  `.opencode/agents/go-lane.md`; o histórico antigo de subagentes Rust
+  própria package** (`GOMAXPROCS=4`) e devolve o resultado. No celular o
+  limite cai para 4 e a lane segue write-only (`GOMAXPROCS=2 taskset -c 0-3`,
+  térmico). Lanes só criam arquivos novos com prefixo único e relatório em
+  `docs/lanes/<prefixo>.md`; arquivos compartilhados (`daemon.go`,
+  `turns.go`, `teamapi.go`, `routes.go`, `go.mod`) são do orquestrador, que
+  faz a fiação (via “linhas do coordenador” da lane), o gate completo e o
+  commit. O detalhe operacional vive em `.opencode/agents/go-orchestrator.md`
+  e `.opencode/agents/go-lane.md`; o histórico antigo de subagentes Rust
   (`omniroute/subagent`, máx. 5) fica em `AGENTS.local.md` e não vale para Go.
+- **Gate Go (frente Go):** comando único `scripts/go-gate.sh [--fast|--full]`
+  (detecta PC/phone sozinho). `--fast` = `gofmt -l ./cmd ./internal` vazio +
+  `go mod verify` + `go vet ./...` + `go test ./... -count=1`; `--full`
+  acrescenta build do hostd, dump de capabilities (userData/workdir
+  temporários) e a régua `scripts/go-capability-coverage.py`. Lane nunca
+  roda o gate completo: só teste focado na própria package.
+- **Estado Go medido (2026-12-09, snapshots):** waves 6/7 fecharam em **249**
+  anunciadas (+1 só-bridge), p9 **120/135 (88,9%)**, p10 **170/194 (87,6%)**,
+  gate `./scripts/go-gate.sh --full` **verde** com dump real. Inventário 287
+  na auditoria wave7: DONE 184 · PARTIAL 47 · MISSING 56 (+7 ELECTRON-ONLY).
+  Base anterior: `943ae44` (wave 5) = 211 caps. Detalhe e retomada:
+  [`docs/go-handoff-2026-12-09.md`](docs/go-handoff-2026-12-09.md),
+  `docs/lanes/audit_wave6.md`, `docs/lanes/audit_wave7.md`,
+  `docs/lanes/wave-2026-12-09f.md`.
 - **Bugs do peer com o app corrigidos em 2026-12-08** (detalhes e evidências em
   [`docs/device-bugs-2026-12-08.md`](docs/device-bugs-2026-12-08.md)): falha de
   auth fecha **só o peer**, nunca o socket Signal; `event-reset{nextSequence}`
