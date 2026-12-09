@@ -2216,3 +2216,19 @@ não os ~96% do escopo P0–P4 do brief. Consequências:
   no aparelho; teto 294) + os checks herméticos por cluster, no mesmo estilo
   das lanes atuais. Inventário codec-a-codec sendo produzido pelo
   orquestrador nesta data.
+
+### 2026-12-09 — Correção do dono: paridade é do MODO SERVIDOR, não do Electron
+
+Esclarecimento do dono sobre a decisão anterior: "paridade total" = paridade
+da **superfície do modo servidor** (o contrato team-protocol que um host
+headless serve), **não** todas as funções do app Electron desktop. Codecs
+cujo único produtor possível é o desktop (browser via `webContents.debugger`
+do Electron, remote-screen via Sunshine/KMS-X11, gestão de janela/display/
+tray nativos, superfícies presas ao IPC do renderer) ficam **fora do
+denominador** — listados à parte como Electron-only, nunca contados como
+faltando. O critério do que é server-mode é o comportamento do host Bun
+headless hoje: o que ele serve (inclusive estados honestos vazios/
+desconectados) é escopo; o que nem o Bun headless pode produzir sem o
+desktop é Electron-only. O inventário de paridade (`docs/go-parity-inventory.md`,
+em produção pelo orquestrador) reporta os dois totais: universo de 294
+codecs e alvo de paridade server-mode após as exclusões.
