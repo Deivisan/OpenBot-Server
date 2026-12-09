@@ -208,9 +208,25 @@ type pendingPage struct {
 // expire with the page: the token exchange happens when the relay is
 // configured, and a restart drops the pending grant. No connection is
 // created from a grant until that exchange runs.
+//
+// NOTE on the relay: there is NO relay base URL in the Bun host.
+// Connect pages there ride CentralAuth: the Slack/Discord authorize
+// endpoints (/v2/slack/authorize, /v2/discord/authorize) plus
+// SignalIngress route issuance (issueSlackRoute / issueDiscordRoute /
+// issueTelegramRoute), all requiring a signed-in account and a host
+// credential (packages/server-headless/src/main.ts:792-860, fork pin
+// e65d5921e7). This host's RelayBaseURL is a placeholder with no Bun
+// counterpart: it stays empty in production (the daemon never sets
+// it), so Connect keeps answering an honest 400 until a lane adds the
+// CentralAuth authorize + route-issuance calls to the account client.
+// Announcing connectors-v1 does not promise working connect — the Bun
+// announces the capability with no signed-in account too, and its
+// authorize fails with relayUnavailable in that state.
 type Registry struct {
 	// RelayBaseURL is the central relay base for connect pages, e.g.
-	// https://relay.example/connect. Empty means unconfigured.
+	// https://relay.example/connect. Empty means unconfigured. See
+	// the NOTE above: no such URL exists in Bun; the field stays
+	// empty until the CentralAuth authorize lane lands.
 	RelayBaseURL string
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time

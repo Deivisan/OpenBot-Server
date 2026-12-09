@@ -161,12 +161,17 @@ func (d *DeviceCode) Expired(now time.Time) bool {
 	return !now.Before(d.ExpiresAt)
 }
 
-// TokenSet is the token pair the device flow yields.
+// TokenSet is the token pair the device flow yields. Login and
+// AvatarURL are the identity fetched for the token (or read from a
+// Bun-written record); they are persisted with the token so a restart
+// keeps the connected status shape without refetching.
 type TokenSet struct {
 	AccessToken           string     `json:"accessToken"`
 	AccessTokenExpiresAt  *time.Time `json:"accessTokenExpiresAt,omitempty"`
 	RefreshToken          string     `json:"refreshToken,omitempty"`
 	RefreshTokenExpiresAt *time.Time `json:"refreshTokenExpiresAt,omitempty"`
+	Login                 *string    `json:"login,omitempty"`
+	AvatarURL             *string    `json:"avatarUrl,omitempty"`
 }
 
 // Expired reports whether the access token is past its expiry, when an

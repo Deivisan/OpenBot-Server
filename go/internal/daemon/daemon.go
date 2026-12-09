@@ -156,12 +156,19 @@ func New(cfg Config) (*Daemon, error) {
 	}
 
 	// Connectors (GitHub device flow, messaging, WhatsApp). The
-	// capabilities stay unannounced (see teamapi capabilityDefs).
+	// routes announce connectors-v1 and whatsapp-connector-v1 when
+	// the service is wired (Bun parity: announced whenever the
+	// connectors object exists; credentials only change answers).
 	if svc, err := newConnectors(userData); err != nil {
 		d.logf("daemon: connectors unavailable: %v", err)
 	} else {
 		d.connectors = svc
-		d.router.AddRoutes(connectors.Routes(svc))
+		// Restore a token saved on disk (Bun-written files included);
+		// non-fatal like the Bun load, which catches and warns.
+		if err := svc.GitHub.Load(context.Background()); err != nil {
+			d.logf("daemon: github token did not load: %v", err)
+		}
+		d.router.WithConnectors(connectors.Routes(svc))
 	}
 
 	// Push: registrations persist in userData; sends go through the

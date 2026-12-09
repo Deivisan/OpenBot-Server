@@ -82,12 +82,41 @@ func (s *MemoryTokenStore) DeleteGitHubToken(context.Context) error {
 }
 
 // FileTokenStore is the obk1-sealed TokenStore in userData. The file
-// holds the token set as JSON sealed with the host cipher (0600); the
-// file name is this host's own — the Bun host keeps its record in its
-// github-connector store file, which this host does not parse.
+// holds the token set as JSON sealed with the host cipher (0600).
+//
+// The store reads two files. The Go-native file
+// (<userData>/github-connector.json) holds the token set as a sealed
+// JSON string, written by SaveGitHubToken. The Bun file
+// (<userData>/openbot-github-connector-v1.json) holds the Bun host's
+// record: {"version": 1, "record": "<base64 of the obk1 envelope>"}
+// (github-connector-store.ts, fork pin e65d5921e7). The envelope is
+// the same obk1 cipher over the same <userData>/secret-storage.key,
+// so this host opens Bun-written tokens directly — no migration step.
+// The Go-native file wins when both exist: it is what the running
+// host wrote last. Delete removes both, so a disconnect under Go
+// cannot resurrect a Bun-written token on the next boot.
 type FileTokenStore struct {
-	cipher *store.Cipher
-	path   string
+	cipher  *store.Cipher
+	path    string
+	bunPath string
+}
+
+// bunGitHubConnectorFile is the Bun host's GitHub record file in
+// userData (packages/server-headless/src/main.ts:558, fork pin
+// e65d5921e7).
+const bunGitHubConnectorFile = "openbot-github-connector-v1.json"
+
+// bunGitHubRecord is the Bun host's stored GitHub record
+// (github-connector-store.ts): expiries are epoch milliseconds,
+// login is always present, avatarUrl and the refresh token may be
+// null. userId and mcpProxy have no Go counterpart and are dropped.
+type bunGitHubRecord struct {
+	AccessToken           string  `json:"accessToken"`
+	AccessTokenExpiresAt  *int64  `json:"accessTokenExpiresAt"`
+	RefreshToken          *string `json:"refreshToken"`
+	RefreshTokenExpiresAt *int64  `json:"refreshTokenExpiresAt"`
+	Login                 string  `json:"login"`
+	AvatarURL             *string `json:"avatarUrl"`
 }
 
 // NewFileTokenStore builds the store for a userData dir. The cipher is
@@ -95,32 +124,85 @@ type FileTokenStore struct {
 // <userData>/github-connector.json.
 func NewFileTokenStore(cipher *store.Cipher, userDataDir string) *FileTokenStore {
 	return &FileTokenStore{
-		cipher: cipher,
-		path:   filepath.Join(userDataDir, "github-connector.json"),
+		cipher:  cipher,
+		path:    filepath.Join(userDataDir, "github-connector.json"),
+		bunPath: filepath.Join(userDataDir, bunGitHubConnectorFile),
 	}
 }
 
 func (s *FileTokenStore) LoadGitHubToken(context.Context) (*TokenSet, error) {
 	raw, err := os.ReadFile(s.path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err == nil {
+		var sealed string
+		if err := json.Unmarshal(raw, &sealed); err != nil {
+			return nil, err
+		}
+		opened, err := s.cipher.Open(sealed)
+		if err != nil {
+			return nil, err
+		}
+		var tok TokenSet
+		if err := json.Unmarshal([]byte(opened), &tok); err != nil {
+			return nil, err
+		}
+		return &tok, nil
+	}
+	return s.loadBunRecord()
+}
+
+// loadBunRecord reads the Bun host's GitHub record file. It returns
+// (nil, nil) when the file does not exist; a present but unreadable
+// record is an error, like a corrupt native file.
+func (s *FileTokenStore) loadBunRecord() (*TokenSet, error) {
+	raw, err := os.ReadFile(s.bunPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	var sealed string
-	if err := json.Unmarshal(raw, &sealed); err != nil {
+	var envelope struct {
+		Version int    `json:"version"`
+		Record  string `json:"record"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, err
 	}
-	opened, err := s.cipher.Open(sealed)
+	if envelope.Version != 1 {
+		return nil, fmt.Errorf("github connector file version %d, want 1", envelope.Version)
+	}
+	opened, err := s.cipher.Open(envelope.Record)
 	if err != nil {
 		return nil, err
 	}
-	var tok TokenSet
-	if err := json.Unmarshal([]byte(opened), &tok); err != nil {
+	var rec bunGitHubRecord
+	if err := json.Unmarshal([]byte(opened), &rec); err != nil {
 		return nil, err
 	}
-	return &tok, nil
+	if rec.AccessToken == "" {
+		return nil, errors.New("github connector file has no access token")
+	}
+	tok := &TokenSet{AccessToken: rec.AccessToken}
+	if rec.AccessTokenExpiresAt != nil {
+		t := time.UnixMilli(*rec.AccessTokenExpiresAt).UTC()
+		tok.AccessTokenExpiresAt = &t
+	}
+	if rec.RefreshToken != nil {
+		tok.RefreshToken = *rec.RefreshToken
+	}
+	if rec.RefreshTokenExpiresAt != nil {
+		t := time.UnixMilli(*rec.RefreshTokenExpiresAt).UTC()
+		tok.RefreshTokenExpiresAt = &t
+	}
+	if rec.Login != "" {
+		login := rec.Login
+		tok.Login = &login
+	}
+	tok.AvatarURL = rec.AvatarURL
+	return tok, nil
 }
 
 func (s *FileTokenStore) SaveGitHubToken(_ context.Context, tok *TokenSet) error {
@@ -136,8 +218,12 @@ func (s *FileTokenStore) SaveGitHubToken(_ context.Context, tok *TokenSet) error
 }
 
 func (s *FileTokenStore) DeleteGitHubToken(context.Context) error {
-	if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
-		return err
+	// Both files go: a Bun-written token left behind would be
+	// reloaded on the next boot and resurrect the disconnect.
+	for _, p := range []string{s.path, s.bunPath} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }
@@ -226,6 +312,8 @@ func (s *GitHubService) Load(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	s.token = tok
+	s.login = tok.Login
+	s.avatarURL = tok.AvatarURL
 	s.mu.Unlock()
 	return nil
 }
@@ -377,7 +465,20 @@ func (s *GitHubService) StartPolling() {
 			s.mu.Lock()
 			s.login = &user.Login
 			s.avatarURL = &user.AvatarURL
+			login, avatarURL := s.login, s.avatarURL
 			s.mu.Unlock()
+			// Persist the identity with the token so a restart keeps
+			// the connected shape without refetching (same as a
+			// Bun-written record, which carries login/avatarUrl).
+			enriched := *tok
+			enriched.Login = login
+			enriched.AvatarURL = avatarURL
+			if err := s.store.SaveGitHubToken(pollCtx, &enriched); err != nil {
+				s.mu.Lock()
+				msg := err.Error()
+				s.lastErr = &msg
+				s.mu.Unlock()
+			}
 		}
 	}()
 }
