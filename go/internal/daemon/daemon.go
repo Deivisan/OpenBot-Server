@@ -276,6 +276,13 @@ func New(cfg Config) (*Daemon, error) {
 			_, status, reply, err := d.turns.SendMessage(ctx, agentID, text, 0)
 			return reply, status, err
 		}
+		// Per-chat threads: the transport resolves (agent, key)
+		// to a thread in the link store and runs the turn on it.
+		d.connectors.Messaging.MessagingThreads = d.sqlStore
+		d.connectors.Messaging.TurnRunnerToThread = func(ctx context.Context, agentID, threadID, text string) (string, string, error) {
+			_, status, reply, err := d.turns.SendMessageToThread(ctx, agentID, threadID, text, 0)
+			return reply, status, err
+		}
 	}
 	d.turns.AttachQueue(d.queue, func(agentID string) queue.Hooks {
 		return queue.Hooks{
