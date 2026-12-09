@@ -2232,3 +2232,18 @@ desconectados) é escopo; o que nem o Bun headless pode produzir sem o
 desktop é Electron-only. O inventário de paridade (`docs/go-parity-inventory.md`,
 em produção pelo orquestrador) reporta os dois totais: universo de 294
 codecs e alvo de paridade server-mode após as exclusões.
+
+### 2026-12-09 — Orquestrador: inventário de paridade publicado; régua corrigida (287)
+
+`docs/go-parity-inventory.md` (coordenador, nesta branch): universo de contratos
+**294 codecs**; denominador de paridade **server-mode = 287** (7 ELECTRON-ONLY
+excluídos e itemizados no §7 — browser-profiles/proxies/egress, client-browser,
+watch-relay, plugin-catalog). Go contra o denominador: **DONE 29 · PARTIAL 11 ·
+MISSING 247**. Anunciadas pelo código hoje: Go **35**; Bun headless **≈193–194**
+pela chave `#servedCapabilities` — o "82 no aparelho" das nossas notas era a
+contagem do manifesto do Rust arquivado e **não** reconcilia com o switch do Bun;
+a régua honesta de progresso é a contagem anunciada medida em smoke com conta
+injetada (pendente) cruzada com o inventário por código. Ordem de lanes L1–L6 no
+§11 do inventário (L1 corretude+memórias/settings de agente; L2 chat core;
+L3 host/admin+storage; L4 providers/MCP gated; L5 long tail; L6 browser/voice/
+push completion). Primeira lane de código do orquestrador: cluster de memórias (L1).
