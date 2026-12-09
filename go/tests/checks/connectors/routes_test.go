@@ -161,10 +161,21 @@ func TestCheckRoutesMessaging(t *testing.T) {
 	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/connect"), `{"platform":"slack"}`)
 	checkRouteError(t, err, "unsupported", 400)
 
-	// complete with a bad nonce: refused.
-	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/complete"),
+	// complete with a bad nonce: 200 {accepted:false}, Bun parity
+	// (the app ignores the boolean and drops the install silently;
+	// only a failed grant open is an error).
+	res, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/complete"),
 		`{"platform":"slack","nonce":"no-such-nonce","grant":"g"}`)
-	checkRouteError(t, err, "invalid_request", 400)
+	if err != nil {
+		t.Fatalf("messaging/complete with bad nonce: %v", err)
+	}
+	if res.Status != 200 {
+		t.Fatalf("messaging/complete status = %d, want 200", res.Status)
+	}
+	completeBody, ok := res.Body.(map[string]any)
+	if !ok || completeBody["accepted"] != false {
+		t.Errorf("complete body = %#v, want {accepted:false}", res.Body)
+	}
 
 	// disconnect of an unknown workspace: 404.
 	_, err = callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/disconnect"),

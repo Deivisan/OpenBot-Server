@@ -527,10 +527,18 @@ func (r *Registry) pruneGrantsLocked() {
 // pending exchange — no connection is created until the relay
 // exchanges it for tokens (the workspace identity only comes from
 // the exchange). It returns accepted=true when the grant was
-// accepted. A grant that does not open is a 400: the app supplied a
-// grant that does not match the pending key. A credential-store
-// failure is a 500: the connection is not created, so a retry with a
-// fresh page is safe.
+// accepted. Bun parity (SlackConnect.complete / DiscordConnect.complete
+// + MessagingService.completeSlackWorkspace/completeDiscordGuild):
+// a nonce with no pending entry — unknown, expired (pruned first),
+// already used (deleted before the open), or issued for another
+// platform (each platform has its own pending map) — answers
+// accepted=false with no error, so the route stays 200
+// {accepted:false} and the app silently drops the install instead
+// of showing an error toast. A grant that does not open is still an
+// error (Bun fails the Effect there; the Go 400 is a pre-existing
+// status deviation, Bun answers 500). A credential-store failure is
+// a 500: the connection is not created, so a retry with a fresh page
+// is safe.
 func (r *Registry) Complete(ctx context.Context, platform Platform, nonce, grant string) (bool, error) {
 	if !ValidPlatform(string(platform)) {
 		return false, errInvalid("unknown messaging platform")
@@ -543,8 +551,10 @@ func (r *Registry) Complete(ctx context.Context, platform Platform, nonce, grant
 	pending, ok := r.pendingGrants[nonce]
 	if ok {
 		if pending.platform != platform {
+			// Another platform's pending map has no such nonce —
+			// Bun answers accepted=false, not an error.
 			r.mu.Unlock()
-			return false, errInvalid("unknown or expired connect nonce")
+			return false, nil
 		}
 		delete(r.pendingGrants, nonce)
 	}
@@ -556,7 +566,7 @@ func (r *Registry) Complete(ctx context.Context, platform Platform, nonce, grant
 	defer r.mu.Unlock()
 	page, ok := r.pages[nonce]
 	if !ok || page.platform != platform || !r.now().Before(page.expiresAt) {
-		return false, errInvalid("unknown or expired connect nonce")
+		return false, nil
 	}
 	delete(r.pages, nonce)
 	r.grants[nonce] = grant

@@ -481,8 +481,8 @@ func TestRegistryConnectFlow(t *testing.T) {
 	if page.URL == nil || !strings.HasPrefix(*page.URL, "https://relay.example.invalid/connect/slack?nonce=") {
 		t.Fatalf("page url = %+v", page.URL)
 	}
-	if accepted, err := r.Complete(context.Background(), PlatformSlack, "nope", "grant"); err == nil || accepted {
-		t.Fatalf("Complete with bad nonce = %v, %v", accepted, err)
+	if accepted, err := r.Complete(context.Background(), PlatformSlack, "nope", "grant"); err != nil || accepted {
+		t.Fatalf("Complete with bad nonce = %v, %v; want accepted=false, nil error", accepted, err)
 	}
 	accepted, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, "grant-1")
 	if err != nil || !accepted {
