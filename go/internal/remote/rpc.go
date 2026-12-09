@@ -133,11 +133,6 @@ func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path st
 	if method == "GET" && path == "/v1/compatibility" {
 		return 200, g.router.Compatibility(), nil, nil
 	}
-	// REF: conversation-page (Router serves POST /v1/agent-tasks/read;
-	// this wraps it with pageInfo).
-	if method == "POST" && path == "/v1/conversation-page" {
-		return g.refConversationPage(peer, body)
-	}
 	// REF: attachments (no routes in the Router yet).
 	if method == "POST" && path == "/v1/attachments" {
 		return g.refAttachmentUpload(query, body, bodyTransferID)
@@ -157,28 +152,10 @@ func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path st
 	// DispatchPeer carries the authenticated peer's context (session,
 	// member, protocol, claimed capabilities); member-scoped routes
 	// read it from Request.Peer and refuse unauthenticated calls.
-	res := g.router.DispatchPeer(context.Background(), method, path, peer, body)
+	// DispatchQuery carries the query string the caller stripped before
+	// routing (conversation-page pages by ?before=&around=&limit=).
+	res := g.router.DispatchQuery(context.Background(), method, path, peer, query, body)
 	return res.Status, res.Body, nil, nil
-}
-
-// refConversationPage wraps the Router's POST /v1/agent-tasks/read with
-// pageInfo. REF: the production route table must serve
-// POST /v1/conversation-page (or the app must use agent-tasks/read).
-func (g *Glue) refConversationPage(peer teamapi.PeerContext, body json.RawMessage) (int, any, *webrtc.FileMeta, func()) {
-	res := g.router.DispatchPeer(context.Background(), "POST", "/v1/agent-tasks/read", peer, body)
-	if res.Status != 200 {
-		return res.Status, res.Body, nil, nil
-	}
-	encoded, err := json.Marshal(res.Body)
-	if err != nil {
-		return 500, map[string]any{"error": err.Error()}, nil, nil
-	}
-	var out map[string]any
-	if err := json.Unmarshal(encoded, &out); err != nil {
-		return 500, map[string]any{"error": err.Error()}, nil, nil
-	}
-	out["pageInfo"] = map[string]any{"hasMoreOlder": false, "hasMoreNewer": false}
-	return 200, out, nil, nil
 }
 
 // refAttachmentUpload registers a staged upload as an attachment. The

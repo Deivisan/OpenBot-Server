@@ -216,9 +216,9 @@ func TestRemoteE2E(t *testing.T) {
 	t.Log("agents: PASS")
 
 	// --- step: conversation-page -------------------------------------------
-	pageBody, err := phone.RPCBody("sim-page", "POST", "/v1/conversation-page", map[string]any{
-		"agentId": "agent-sim", "threadId": "openbot-thread-agent-sim",
-	})
+	// The real route (contracts v1 `GET conversation-page`, Rust
+	// blueprint, app_sim): GET /v1/agents/{id}/conversation-page.
+	pageBody, err := phone.RPCBody("sim-page", "GET", "/v1/agents/agent-sim/conversation-page?limit=10", nil)
 	if err != nil {
 		t.Fatalf("conversation-page: %v", err)
 	}
@@ -235,9 +235,7 @@ func TestRemoteE2E(t *testing.T) {
 		t.Fatalf("chat-reply turn-completed: %v", err)
 	}
 	// The assistant reply must now show on the conversation page.
-	pageBody, err = phone.RPCBody("sim-page-2", "POST", "/v1/conversation-page", map[string]any{
-		"agentId": "agent-sim", "threadId": "openbot-thread-agent-sim",
-	})
+	pageBody, err = phone.RPCBody("sim-page-2", "GET", "/v1/agents/agent-sim/conversation-page?limit=10", nil)
 	if err != nil {
 		t.Fatalf("conversation-page after chat: %v", err)
 	}

@@ -11,11 +11,11 @@
 //
 // The Host glue (host.go) is test harness code, not production: it wires the
 // bridge to the dispatcher and fills the routes the Router does not serve
-// yet with reference handlers (compatibility, conversation-page, messages,
-// interrupt, attachments). Each reference handler is marked and is the
-// contract the production route table / daemon wiring must adopt. The live
-// test (TestRemoteE2E) is the P2 gate; it skips in the sandbox (UDP sendto
-// is blocked there, pion has no ICE over TCP) and runs in CI, where UDP
+// yet with reference handlers (compatibility, messages, interrupt,
+// attachments). Each reference handler is marked and is the contract the
+// production route table / daemon wiring must adopt. The live test
+// (TestRemoteE2E) is the P2 gate; it skips in the sandbox (UDP sendto is
+// blocked there, pion has no ICE over TCP) and runs in CI, where UDP
 // works. The Signal/state logic is covered by hermetic tests that run
 // without UDP (fake Signal relay, ES256 tickets, auth crypto, RPC dispatch,
 // file chunk codec).

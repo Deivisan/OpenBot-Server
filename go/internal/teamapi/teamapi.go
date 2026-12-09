@@ -260,6 +260,13 @@ func (r *Router) DispatchMember(ctx context.Context, method, path, member string
 // that need the viewer (push registration) read it from Request.Peer
 // and refuse the call when the context is empty (unauthenticated).
 func (r *Router) DispatchPeer(ctx context.Context, method, path string, peer PeerContext, body json.RawMessage) Result {
+	return r.DispatchQuery(ctx, method, path, peer, nil, body)
+}
+
+// DispatchQuery is DispatchPeer with the request query string attached
+// (the bridge and the e2e harness strip it before routing; handlers
+// that page by query — conversation-page — read it from Request.Query).
+func (r *Router) DispatchQuery(ctx context.Context, method, path string, peer PeerContext, query url.Values, body json.RawMessage) Result {
 	route, params, pathKnown := r.lookup(method, path)
 	if route.Pattern == "" {
 		if pathKnown {
@@ -275,6 +282,7 @@ func (r *Router) DispatchPeer(ctx context.Context, method, path string, peer Pee
 		Path:   path,
 		Params: params,
 		Body:   body,
+		Query:  query,
 		Member: peer.MemberID,
 		Peer:   peer,
 	})
@@ -410,6 +418,7 @@ func capabilityDefs() []CapabilityDef {
 			Name: "agent-thread-pages-v1",
 			Routes: []RouteRef{
 				{Method: "POST", Path: "/v1/agent-threads/read-older"},
+				{Method: "GET", Path: "/v1/agents/{id}/conversation-page"},
 			},
 			Announced: true,
 		},

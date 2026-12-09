@@ -4,7 +4,250 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 )
+
+// conversationPage serves GET /v1/agents/{id}/conversation-page
+// `?before=&around=&limit=` -> the v1 `GET conversation-page` answer
+// `{botId, threadId, activeTurnId, revision, messages, references,
+// pageInfo, readState}`, mirroring the Rust host
+// (`load_conversation_page` in crates/openbot-core/src/rpc_shared.rs)
+// and the contract (`GET conversation-page` in
+// packages/contracts/src/team-protocol/v1.ts). The app reads the chat
+// page through this route (app_sim asks
+// `GET /v1/agents/{agent_id}/conversation-page?limit=10`).
+//
+// Anchor/limit rules follow the Rust `parse_page_params`: at most one
+// of before/around, limit defaults to 50 and must be 1..=100. The
+// thread resolves from the agent's projection_agents.thread_id
+// (RequireAgent: unknown agent is 404 `agent_not_found`, empty thread
+// is an empty page). The read state is the page's own
+// (`empty_read_state` in Rust: unread 0, through = last message id),
+// not the stored unread state.
+func conversationPage(store Store) Handler {
+	return func(ctx context.Context, req Request) (Result, error) {
+		agentID := req.Params["id"]
+		threadID, err := store.RequireAgent(ctx, agentID)
+		if err != nil {
+			return Result{}, err
+		}
+		revision, activeTurnID, err := store.ThreadMeta(ctx, agentID, threadID)
+		if err != nil {
+			return Result{}, err
+		}
+		emptyPage := func() map[string]any {
+			thread := any(nil)
+			if threadID != "" {
+				thread = threadID
+			}
+			return map[string]any{
+				"botId":        agentID,
+				"threadId":     thread,
+				"activeTurnId": activeTurnID,
+				"revision":     revision,
+				"messages":     []ConversationMessage{},
+				"references":   map[string]any{},
+				"pageInfo":     map[string]any{"hasOlder": false, "olderCursor": nil},
+				"readState": map[string]any{
+					"unreadCount":          0,
+					"firstUnreadMessageId": nil,
+					"throughMessageId":     nil,
+				},
+			}
+		}
+		if threadID == "" {
+			return Result{Status: http.StatusOK, Body: emptyPage()}, nil
+		}
+		before := req.Query.Get("before")
+		around := req.Query.Get("around")
+		if before != "" && around != "" {
+			return Result{}, errInvalid("choose one conversation page anchor")
+		}
+		limit := 50
+		if raw := req.Query.Get("limit"); raw != "" {
+			value, err := strconv.Atoi(raw)
+			if err != nil || value < 1 || value > 100 {
+				return Result{}, errInvalid("conversation page limit is invalid")
+			}
+			limit = value
+		}
+
+		// Fetch the window newest-first, then reverse to chronological
+		// order for projection (Rust fetches DESC LIMIT limit+1 and
+		// reverses; ListMessages is already newest-first).
+		var rows []MessageRow
+		switch {
+		case before != "":
+			anchor, err := store.MessageRow(ctx, threadID, before)
+			if err != nil {
+				return Result{}, err
+			}
+			if anchor == nil {
+				return Result{}, errInvalid("invalid conversation page cursor")
+			}
+			key := anchor.OrderKey()
+			rows, err = store.ListMessages(ctx, threadID, &key, limit+1)
+			if err != nil {
+				return Result{}, err
+			}
+			rows = newestTake(rows, limit)
+		case around != "":
+			anchor, err := store.MessageRow(ctx, threadID, around)
+			if err != nil {
+				return Result{}, err
+			}
+			if anchor == nil {
+				// Unknown anchor: empty page for the thread (Rust).
+				return Result{Status: http.StatusOK, Body: emptyPage()}, nil
+			}
+			key := anchor.OrderKey()
+			older, err := store.ListMessages(ctx, threadID, &key, limit+1)
+			if err != nil {
+				return Result{}, err
+			}
+			newerAll, err := store.ListMessages(ctx, threadID, nil, limit+1)
+			if err != nil {
+				return Result{}, err
+			}
+			var newer []MessageRow
+			for _, row := range newerAll {
+				if row.OrderKey().Compare(key) >= 0 {
+					newer = append(newer, row)
+				}
+			}
+			olderTake := len(older)
+			if olderTake > limit/2 {
+				olderTake = limit / 2
+			}
+			room := limit - olderTake
+			// Oldest-first: the olderTake newest older rows, then the
+			// room oldest newer rows (the anchor first).
+			olderPart := reverseRows(older[:olderTake])
+			newerPart := reverseRows(newer)
+			if len(newerPart) > room {
+				newerPart = newerPart[:room]
+			}
+			rows = append(olderPart, newerPart...)
+			return pageResult(ctx, store, agentID, threadID, revision, activeTurnID, rows)
+		default:
+			var err error
+			rows, err = store.ListMessages(ctx, threadID, nil, limit+1)
+			if err != nil {
+				return Result{}, err
+			}
+			rows = newestTake(rows, limit)
+		}
+		return pageResult(ctx, store, agentID, threadID, revision, activeTurnID, reverseRows(rows))
+	}
+}
+
+// newestTake trims a newest-first fetch to at most limit rows.
+func newestTake(rows []MessageRow, limit int) []MessageRow {
+	if len(rows) > limit {
+		return rows[:limit]
+	}
+	return rows
+}
+
+// reverseRows returns a copy of rows in reverse order.
+func reverseRows(rows []MessageRow) []MessageRow {
+	out := make([]MessageRow, 0, len(rows))
+	for i := len(rows) - 1; i >= 0; i-- {
+		out = append(out, rows[i])
+	}
+	return out
+}
+
+// pageResult projects chronological rows into the conversation-page
+// answer: messages oldest-first with the ~1.2M char frame guard,
+// references (reply targets not on the page), pageInfo (hasOlder probe
+// on the oldest projected message) and the page read state.
+func pageResult(ctx context.Context, store Store, agentID, threadID string, revision uint64, activeTurnID *string, chrono []MessageRow) (Result, error) {
+	type projected struct {
+		message ConversationMessage
+		replyTo string
+		key     OrderKey
+	}
+	items := make([]projected, 0, len(chrono))
+	chars := 0
+	for _, row := range chrono {
+		message := projectMessageRow(row)
+		if message == nil {
+			continue
+		}
+		var parsed struct {
+			ReplyTo *string `json:"replyToMessageId"`
+		}
+		_ = json.Unmarshal([]byte(row.MessageJSON), &parsed)
+		replyTo := ""
+		if parsed.ReplyTo != nil {
+			replyTo = *parsed.ReplyTo
+		}
+		chars += len([]rune(message.Text))
+		items = append(items, projected{message: *message, replyTo: replyTo, key: row.OrderKey()})
+	}
+	for len(items) > 1 && chars > 1200000 {
+		chars -= len([]rune(items[0].message.Text))
+		items = items[1:]
+	}
+	messages := make([]ConversationMessage, 0, len(items))
+	onPage := make(map[string]bool, len(items))
+	for _, item := range items {
+		messages = append(messages, item.message)
+		onPage[item.message.ID] = true
+	}
+	// references: reply targets that are not themselves on the page.
+	references := map[string]any{}
+	wanted := map[string]bool{}
+	for _, item := range items {
+		if item.replyTo == "" || onPage[item.replyTo] || wanted[item.replyTo] {
+			continue
+		}
+		wanted[item.replyTo] = true
+		target, err := store.MessageRow(ctx, threadID, item.replyTo)
+		if err != nil {
+			return Result{}, err
+		}
+		if target == nil {
+			continue
+		}
+		if message := projectMessageRow(*target); message != nil {
+			references[item.replyTo] = message
+		}
+	}
+	// pageInfo: is there any visible message older than the page start?
+	hasOlder := false
+	var olderCursor any
+	if len(items) > 0 {
+		oldestKey := items[0].key
+		older, err := store.ListMessages(ctx, threadID, &oldestKey, 1)
+		if err != nil {
+			return Result{}, err
+		}
+		hasOlder = len(older) > 0
+		if hasOlder {
+			olderCursor = items[0].message.ID
+		}
+	}
+	var through any
+	if len(messages) > 0 {
+		through = messages[len(messages)-1].ID
+	}
+	return Result{Status: http.StatusOK, Body: map[string]any{
+		"botId":        agentID,
+		"threadId":     threadID,
+		"activeTurnId": activeTurnID,
+		"revision":     revision,
+		"messages":     messages,
+		"references":   references,
+		"pageInfo":     map[string]any{"hasOlder": hasOlder, "olderCursor": olderCursor},
+		"readState": map[string]any{
+			"unreadCount":          0,
+			"firstUnreadMessageId": nil,
+			"throughMessageId":     through,
+		},
+	}}, nil
+}
 
 // readOlder serves POST /v1/agent-threads/read-older
 // `{agentId, taskId, beforeMessageId, limit}` ->

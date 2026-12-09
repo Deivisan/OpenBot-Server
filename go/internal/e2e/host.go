@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -41,11 +42,10 @@ type HostConfig struct {
 //
 // It is TEST HARNESS code, not production: it wires the bridge to the
 // dispatcher and fills the routes the Router does not serve yet with
-// reference handlers (compatibility, conversation-page, messages,
-// interrupt, attachments, sidebar-folders). Each reference handler is
-// marked REF and is the contract the production route table / daemon
-// wiring must adopt. The live test is the P2 gate; the production daemon
-// replaces this glue.
+// reference handlers (compatibility, messages, interrupt, attachments,
+// sidebar-folders). Each reference handler is marked REF and is the
+// contract the production route table / daemon wiring must adopt. The
+// live test is the P2 gate; the production daemon replaces this glue.
 //
 // Wire rules from the repo (AGENTS.md, "Bugs do peer com o app"):
 //   - an auth failure closes only the peer (DisconnectPeer), never the
@@ -438,9 +438,16 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 	path, _ := payload["path"].(string)
 	// Strip the query string before routing (the app posts attachments
 	// as POST /v1/attachments?name=...); the production glue does the
-	// same (Rust rpc.rs parity: raw_path.split('?')).
+	// same (Rust rpc.rs parity: raw_path.split('?')). The query is
+	// passed on: handlers that page by query (conversation-page) read
+	// it from Request.Query.
+	rawPath := path
+	var query url.Values
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path = path[:i]
+		if u, err := url.Parse(rawPath); err == nil {
+			query = u.Query()
+		}
 	}
 	bodyRaw, _ := json.Marshal(payload["body"])
 	bodyTransferID, _ := payload["bodyTransferId"].(string)
@@ -456,7 +463,7 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 		return
 	}
 
-	res := h.dispatch(peerID, method, path, bodyRaw, bodyTransferID, requestID)
+	res := h.dispatch(peerID, method, path, query, bodyRaw, bodyTransferID, requestID)
 	if res.async {
 		// The turn goroutine sends the response later.
 		return
@@ -500,16 +507,11 @@ type dispatchResult struct {
 
 // dispatch routes one http.request: reference handlers (REF) first for the
 // routes the Router does not serve yet, then the Router.
-func (h *Host) dispatch(peerID, method, path string, body json.RawMessage, bodyTransferID, requestID string) dispatchResult {
+func (h *Host) dispatch(peerID, method, path string, query url.Values, body json.RawMessage, bodyTransferID, requestID string) dispatchResult {
 	// REF: compatibility (the Router has only the Compatibility() method,
 	// no route).
 	if method == "GET" && path == "/v1/compatibility" {
 		return dispatchResult{status: 200, body: h.router.Compatibility()}
-	}
-	// REF: conversation-page (Router serves POST /v1/agent-tasks/read;
-	// this wraps it with pageInfo).
-	if method == "POST" && path == "/v1/conversation-page" {
-		return h.refConversationPage(body)
 	}
 	// REF: messages (needs the ACP turn driver; the Router has no
 	// /v1/agents/{id}/messages route).
@@ -538,28 +540,10 @@ func (h *Host) dispatch(peerID, method, path string, body json.RawMessage, bodyT
 	}
 
 	// Everything else goes to the Router (served routes + honest 400s).
-	res := h.router.Dispatch(context.Background(), method, path, body)
+	// DispatchQuery carries the query string stripped before routing
+	// (conversation-page pages by ?before=&around=&limit=).
+	res := h.router.DispatchQuery(context.Background(), method, path, teamapi.PeerContext{}, query, body)
 	return dispatchResult{status: res.Status, body: res.Body}
-}
-
-// refConversationPage wraps the Router's POST /v1/agent-tasks/read with
-// pageInfo. REF: the production route table must serve
-// POST /v1/conversation-page (or the app must use agent-tasks/read).
-func (h *Host) refConversationPage(body json.RawMessage) dispatchResult {
-	res := h.router.Dispatch(context.Background(), "POST", "/v1/agent-tasks/read", body)
-	if res.Status != 200 {
-		return dispatchResult{status: res.Status, body: res.Body}
-	}
-	raw, err := json.Marshal(res.Body)
-	if err != nil {
-		return dispatchResult{status: 500, body: map[string]any{"error": err.Error()}}
-	}
-	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return dispatchResult{status: 500, body: map[string]any{"error": err.Error()}}
-	}
-	out["pageInfo"] = map[string]any{"hasMoreOlder": false, "hasMoreNewer": false}
-	return dispatchResult{status: 200, body: out}
 }
 
 // refMessages starts one ACP turn for POST /v1/agents/{id}/messages.

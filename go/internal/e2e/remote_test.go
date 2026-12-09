@@ -265,9 +265,9 @@ func TestRemoteProductionE2E(t *testing.T) {
 	t.Log("agents: PASS")
 
 	// --- step: conversation-page -------------------------------------------
-	pageBody, err := phone.RPCBody("prod-page", "POST", "/v1/conversation-page", map[string]any{
-		"agentId": "agent-sim", "threadId": "openbot-thread-agent-sim",
-	})
+	// The real route (contracts v1 `GET conversation-page`, Rust
+	// blueprint, app_sim): GET /v1/agents/{id}/conversation-page.
+	pageBody, err := phone.RPCBody("prod-page", "GET", "/v1/agents/agent-sim/conversation-page?limit=10", nil)
 	if err != nil {
 		t.Fatalf("conversation-page: %v", err)
 	}
@@ -283,9 +283,7 @@ func TestRemoteProductionE2E(t *testing.T) {
 	if err := phone.WaitTurnCompleted("completed", 60*time.Second); err != nil {
 		t.Fatalf("chat-reply turn-completed: %v", err)
 	}
-	pageBody, err = phone.RPCBody("prod-page-2", "POST", "/v1/conversation-page", map[string]any{
-		"agentId": "agent-sim", "threadId": "openbot-thread-agent-sim",
-	})
+	pageBody, err = phone.RPCBody("prod-page-2", "GET", "/v1/agents/agent-sim/conversation-page?limit=10", nil)
 	if err != nil {
 		t.Fatalf("conversation-page after chat: %v", err)
 	}
