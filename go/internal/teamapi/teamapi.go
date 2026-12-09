@@ -544,6 +544,26 @@ func capabilityDefs() []CapabilityDef {
 			Announced: false,
 		},
 		{
+			// Push thread replies (push-notification-threads-v1.ts).
+			// Declared but unserved until WithPushThreads attaches
+			// the handler (same as the registration entries).
+			Name: "push-notification-threads-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/push-notifications/threads"},
+			},
+			Announced: false,
+		},
+		{
+			// Push voice call (push-notification-voice-call-v1.ts).
+			// Declared but unserved until WithPushThreads attaches
+			// the handler.
+			Name: "push-notification-voice-call-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/push-notifications/voice-call"},
+			},
+			Announced: false,
+		},
+		{
 			// Skills admin (skills-admin-v1.ts): the library and the
 			// marketplace producers live in internal/skills; the
 			// routes are appended by Router.AddAdminRoutes and the
