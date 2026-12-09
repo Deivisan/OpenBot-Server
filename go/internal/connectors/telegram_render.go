@@ -326,7 +326,7 @@ func telegramIsWordLikeRune(r rune) bool {
 // (the lazy .+? of the Bun regex): the first closer that passes
 // wins, and an opener with no closer stays literal.
 func telegramItalicStar(s string) string {
-	return telegramItalicRunes([]rune(s), '*', telegramIsWordRune)
+	return telegramItalicRunes([]rune(s), '*', telegramIsWordRune, "<i>", "</i>")
 }
 
 // telegramItalicUnderscore renders _italic_ spans with the Bun
@@ -335,13 +335,14 @@ func telegramItalicStar(s string) string {
 // by whitespace; the closer must not be preceded by whitespace,
 // and must not be followed by a letter, number, mark or underscore.
 func telegramItalicUnderscore(s string) string {
-	return telegramItalicRunes([]rune(s), '_', telegramIsWordLikeRune)
+	return telegramItalicRunes([]rune(s), '_', telegramIsWordLikeRune, "<i>", "</i>")
 }
 
 // telegramItalicRunes renders italic spans delimited by mark, with
 // guard deciding which runes count as word characters around the
-// markers (see telegramItalicStar / telegramItalicUnderscore).
-func telegramItalicRunes(r []rune, mark rune, guard func(rune) bool) string {
+// markers (see telegramItalicStar / telegramItalicUnderscore), and
+// open/close wrapping the span (Telegram <i> tags, Slack _ marks).
+func telegramItalicRunes(r []rune, mark rune, guard func(rune) bool, open, close string) string {
 	var out []rune
 	for i := 0; i < len(r); {
 		if r[i] != mark || i+1 >= len(r) || unicode.IsSpace(r[i+1]) ||
@@ -366,9 +367,9 @@ func telegramItalicRunes(r []rune, mark rune, guard func(rune) bool) string {
 			i++
 			continue
 		}
-		out = append(out, []rune("<i>")...)
+		out = append(out, []rune(open)...)
 		out = append(out, r[i+1:closer]...)
-		out = append(out, []rune("</i>")...)
+		out = append(out, []rune(close)...)
 		i = closer + 1
 	}
 	return string(out)

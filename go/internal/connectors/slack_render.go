@@ -80,7 +80,6 @@ func slackBlockMrkdwn(line string) string {
 
 var (
 	slackBoldPattern    = regexp.MustCompile(`\*\*(.+?)\*\*|__(.+?)__`)
-	slackItalicPattern  = regexp.MustCompile(`(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])`)
 	slackStrikePattern  = regexp.MustCompile(`~~(.+?)~~`)
 	slackLinkPattern    = regexp.MustCompile(`\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)`)
 	slackAngleSplit     = regexp.MustCompile(`(<[^>]*>)`)
@@ -107,7 +106,10 @@ func slackInlineMrkdwn(line string, userMentions bool) string {
 			bold = append(bold, text)
 			return "\uE001" + strconv.Itoa(len(bold)-1) + "\uE001"
 		})
-		converted = slackItalicPattern.ReplaceAllString(converted, "_$1_")
+		// The Bun italic regex uses lookbehind/lookahead, which
+		// RE2 cannot express — the same manual scan the Telegram
+		// renderer uses, wrapping the span in Slack _ marks.
+		converted = telegramItalicRunes([]rune(converted), '*', telegramIsWordRune, "_", "_")
 		converted = slackStrikePattern.ReplaceAllString(converted, "~$1~")
 		converted = slackLinkPattern.ReplaceAllString(converted, "<$2|$1>")
 		converted = replaceSlackBoldPlaceholders(converted, bold)
@@ -116,20 +118,24 @@ func slackInlineMrkdwn(line string, userMentions bool) string {
 			continue
 		}
 		// Mentions become real pings only outside <...> links.
-		// Split keeps the captured <...> separators in the slice,
-		// so each segment is either a link (kept) or text (pinged).
-		segs := slackAngleSplit.Split(converted, -1)
-		var out strings.Builder
-		for _, seg := range segs {
-			if strings.HasPrefix(seg, "<") {
-				out.WriteString(seg)
-			} else {
-				out.WriteString(slackUserPingEscape.ReplaceAllString(seg, "<@$1>"))
-			}
-		}
-		parts[i] = out.String()
+		// Go's Split drops the matches, unlike JS split with a
+		// capture group, so walk the link matches and ping only
+		// the gaps between them.
+		parts[i] = slackPingOutsideLinks(converted)
 	}
 	return strings.Join(parts, "")
+}
+
+func slackPingOutsideLinks(converted string) string {
+	var out strings.Builder
+	last := 0
+	for _, loc := range slackAngleSplit.FindAllStringIndex(converted, -1) {
+		out.WriteString(slackUserPingEscape.ReplaceAllString(converted[last:loc[0]], "<@$1>"))
+		out.WriteString(converted[loc[0]:loc[1]])
+		last = loc[1]
+	}
+	out.WriteString(slackUserPingEscape.ReplaceAllString(converted[last:], "<@$1>"))
+	return out.String()
 }
 
 var slackBoldPlaceholder = regexp.MustCompile("\uE001(\\d+)\uE001")

@@ -81,7 +81,7 @@ type slackInboundAction struct {
 // slackInboundMessage). A nil return means the event never reaches
 // an agent. The botUserID is the bot's user id (U...), the botID is
 // the bot id (B...) the app may mention instead.
-func slackInboundMessage(body map[string]any, workspaceID, botUserID, botID string) *slackInboundMessage {
+func parseSlackInboundMessage(body map[string]any, workspaceID, botUserID, botID string) *slackInboundMessage {
 	if body["team_id"] != workspaceID {
 		return nil
 	}
@@ -170,7 +170,7 @@ func slackInboundMessage(body map[string]any, workspaceID, botUserID, botID stri
 // slackInboundAction parses one decoded interactivity payload (Bun
 // slackInboundAction). A nil return means the tap is not one of the
 // host's buttons.
-func slackInboundAction(payload map[string]any, workspaceID string) *slackInboundAction {
+func parseSlackInboundAction(payload map[string]any, workspaceID string) *slackInboundAction {
 	typ, _ := dynStr(payload["type"])
 	if typ != "block_actions" {
 		return nil

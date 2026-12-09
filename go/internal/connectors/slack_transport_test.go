@@ -297,7 +297,7 @@ func TestSlackTransportStopTap(t *testing.T) {
 
 func TestSlackDriverPostAnswerEditsWorking(t *testing.T) {
 	fake := &fakeSlackCall{}
-	driver := NewSlackDriver(testSlackTeamID, testSlackBotUserID, "", testSlackAppID, fake.call, nil)
+	driver := NewSlackDriver(testSlackTeamID, "Acme", testSlackBotUserID, "", testSlackAppID, fake.call, nil)
 	id, err := driver.PostAnswer(context.Background(), testSlackChannelID, "", "the **answer**", "1700000000.000100")
 	if err != nil {
 		t.Fatalf("PostAnswer: %v", err)
@@ -326,7 +326,7 @@ func TestSlackDriverPostAnswerEditFailurePostsFresh(t *testing.T) {
 			return map[string]any{"ok": true, "ts": "1700000000.000400"}, nil
 		},
 	}
-	driver := NewSlackDriver(testSlackTeamID, testSlackBotUserID, "", testSlackAppID, fake.call, nil)
+	driver := NewSlackDriver(testSlackTeamID, "Acme", testSlackBotUserID, "", testSlackAppID, fake.call, nil)
 	id, err := driver.PostAnswer(context.Background(), testSlackChannelID, "", "hello", "1700000000.000100")
 	if err != nil {
 		t.Fatalf("PostAnswer: %v", err)
@@ -345,7 +345,7 @@ func TestSlackDriverReactSwallowsAlreadyReacted(t *testing.T) {
 			return nil, &SlackAPIError{Method: "reactions.add", Code: "already_reacted"}
 		},
 	}
-	driver := NewSlackDriver(testSlackTeamID, testSlackBotUserID, "", testSlackAppID, fake.call, nil)
+	driver := NewSlackDriver(testSlackTeamID, "Acme", testSlackBotUserID, "", testSlackAppID, fake.call, nil)
 	if err := driver.React(context.Background(), testSlackChannelID, "1700000000.000100", "received", true); err != nil {
 		t.Fatalf("React already_reacted = %v, want nil", err)
 	}

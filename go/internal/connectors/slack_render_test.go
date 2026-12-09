@@ -14,7 +14,7 @@ func TestSlackMrkdwn(t *testing.T) {
 		{"__bold__ too", "*bold* too"},
 		{"[label](https://example.com)", "<https://example.com|label>"},
 		{"`code *not italic*`", "`code *not italic*`"},
-		{"# Heading", "**Heading**"},
+		{"# Heading", "*Heading*"},
 		{"- item", "• item"},
 		{"> quote", "> quote"},
 		{"a & b <c>", "a &amp; b &lt;c&gt;"},

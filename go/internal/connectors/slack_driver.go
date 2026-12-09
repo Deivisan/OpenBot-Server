@@ -50,18 +50,19 @@ type slackButton struct {
 
 // SlackDriver posts to one Slack workspace.
 type SlackDriver struct {
-	workspaceID string
-	botUserID   string
-	botID       string
-	appID       string
-	call        slackAPICall
-	logf        func(format string, args ...any)
+	workspaceID   string
+	workspaceName string
+	botUserID     string
+	botID         string
+	appID         string
+	call          slackAPICall
+	logf          func(format string, args ...any)
 }
 
 // NewSlackDriver builds the driver for a workspace. A nil call means
 // no Slack Web API is wired: every post fails honestly.
-func NewSlackDriver(workspaceID, botUserID, botID, appID string, call slackAPICall, logf func(format string, args ...any)) *SlackDriver {
-	return &SlackDriver{workspaceID: workspaceID, botUserID: botUserID, botID: botID, appID: appID, call: call, logf: logf}
+func NewSlackDriver(workspaceID, workspaceName, botUserID, botID, appID string, call slackAPICall, logf func(format string, args ...any)) *SlackDriver {
+	return &SlackDriver{workspaceID: workspaceID, workspaceName: workspaceName, botUserID: botUserID, botID: botID, appID: appID, call: call, logf: logf}
 }
 
 // Platform reports the driver platform for the registry.
@@ -70,12 +71,14 @@ func (d *SlackDriver) Platform() Platform { return PlatformSlack }
 // Connection returns the driver's connection shape for the overview.
 func (d *SlackDriver) Connection() MessagingConnection {
 	return MessagingConnection{
-		WorkspaceID: d.workspaceID,
-		Platform:    PlatformSlack,
-		Enabled:     true,
-		State:       "connected",
-		BotUserID:   &d.botUserID,
-		Credentials: "bot",
+		WorkspaceID:   d.workspaceID,
+		Platform:      PlatformSlack,
+		Enabled:       true,
+		State:         "connected",
+		WorkspaceName: d.workspaceName,
+		BotUserID:     &d.botUserID,
+		MissingScopes: []string{},
+		Credentials:   "bot",
 	}
 }
 

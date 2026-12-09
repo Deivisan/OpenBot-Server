@@ -117,7 +117,7 @@ func (r *Registry) deliverSlackInteractivity(ctx context.Context, conn *Messagin
 	if appID, _ := payload["api_app_id"].(string); appID != "" && !r.slackAppIDMatches(conn.WorkspaceID, appID) {
 		return 404
 	}
-	action := slackInboundAction(payload, conn.WorkspaceID)
+	action := parseSlackInboundAction(payload, conn.WorkspaceID)
 	if action == nil {
 		return 200
 	}
@@ -174,7 +174,7 @@ func (r *Registry) deliverSlackEvents(ctx context.Context, conn *MessagingConnec
 		}
 		return 200
 	}
-	msg := slackInboundMessage(body, conn.WorkspaceID, slackBotUserID(conn), "")
+	msg := parseSlackInboundMessage(body, conn.WorkspaceID, slackBotUserID(conn), "")
 	if msg == nil {
 		return 200
 	}

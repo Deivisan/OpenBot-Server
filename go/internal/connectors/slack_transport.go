@@ -173,7 +173,7 @@ func (r *Registry) slackDriverForLocked(conn *MessagingConnection) *SlackDriver 
 			return api.Call(ctx, token, method, params)
 		}
 	}
-	return NewSlackDriver(conn.WorkspaceID, slackBotUserID(conn), "", r.slackAppIDs[conn.WorkspaceID], call, r.Logf)
+	return NewSlackDriver(conn.WorkspaceID, conn.WorkspaceName, slackBotUserID(conn), "", r.slackAppIDs[conn.WorkspaceID], call, r.Logf)
 }
 
 func slackBotUserID(conn *MessagingConnection) string {

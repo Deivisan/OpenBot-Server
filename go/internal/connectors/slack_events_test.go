@@ -39,7 +39,7 @@ func TestSlackInboundMessageAppMention(t *testing.T) {
 		"ts":           "1700000000.000100",
 		"channel_type": "channel",
 	})
-	msg := slackInboundMessage(body, "T123", "Ubot", "B1")
+	msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1")
 	if msg == nil {
 		t.Fatal("app_mention returned nil, want a message")
 	}
@@ -57,7 +57,7 @@ func TestSlackInboundMessageAppMention(t *testing.T) {
 func TestSlackInboundMessageDM(t *testing.T) {
 	body := slackEventsBody("T123", slackMessageEvent("D1", "U1", "hi"))
 	body["event"].(map[string]any)["channel_type"] = "im"
-	msg := slackInboundMessage(body, "T123", "Ubot", "B1")
+	msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1")
 	if msg == nil || !msg.isDirect {
 		t.Fatalf("DM message = %+v, want a direct message", msg)
 	}
@@ -65,7 +65,7 @@ func TestSlackInboundMessageDM(t *testing.T) {
 
 func TestSlackInboundMessageChannelWithoutMentionDropped(t *testing.T) {
 	body := slackEventsBody("T123", slackMessageEvent("C1", "U1", "just chatting"))
-	if msg := slackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
+	if msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
 		t.Fatalf("channel message without a mention = %+v, want nil", msg)
 	}
 }
@@ -74,7 +74,7 @@ func TestSlackInboundMessageThreadReplyRequiresLink(t *testing.T) {
 	event := slackMessageEvent("C1", "U1", "a reply")
 	event["thread_ts"] = "1700000000.000050"
 	body := slackEventsBody("T123", event)
-	msg := slackInboundMessage(body, "T123", "Ubot", "B1")
+	msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1")
 	if msg == nil || !msg.requiresLink || msg.threadKey != "1700000000.000050" {
 		t.Fatalf("thread reply = %+v, want requiresLink with the thread key", msg)
 	}
@@ -84,7 +84,7 @@ func TestSlackInboundMessageThreadReplyMentioningBotDropped(t *testing.T) {
 	event := slackMessageEvent("C1", "U1", "hey <@Ubot> in a thread")
 	event["thread_ts"] = "1700000000.000050"
 	body := slackEventsBody("T123", event)
-	if msg := slackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
+	if msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
 		t.Fatalf("thread reply mentioning the bot = %+v, want nil", msg)
 	}
 }
@@ -92,17 +92,17 @@ func TestSlackInboundMessageThreadReplyMentioningBotDropped(t *testing.T) {
 func TestSlackInboundMessageBotAndWrongTeamDropped(t *testing.T) {
 	event := slackMessageEvent("C1", "Ubot", "from the bot")
 	body := slackEventsBody("T123", event)
-	if msg := slackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
+	if msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
 		t.Fatalf("bot message = %+v, want nil", msg)
 	}
 	event = slackMessageEvent("C1", "U1", "hi")
 	event["bot_id"] = "Bother"
 	body = slackEventsBody("T123", event)
-	if msg := slackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
+	if msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
 		t.Fatalf("bot_id message = %+v, want nil", msg)
 	}
 	body = slackEventsBody("T999", slackMessageEvent("C1", "U1", "hi"))
-	if msg := slackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
+	if msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
 		t.Fatalf("wrong-team message = %+v, want nil", msg)
 	}
 }
@@ -116,13 +116,13 @@ func TestSlackInboundMessageFileShare(t *testing.T) {
 		map[string]any{"id": "F2"},
 	}
 	body := slackEventsBody("T123", event)
-	msg := slackInboundMessage(body, "T123", "Ubot", "B1")
+	msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1")
 	if msg == nil || len(msg.files) != 1 || msg.files[0].name != "notes.txt" {
 		t.Fatalf("file_share message = %+v, want one file", msg)
 	}
 	event["subtype"] = "channel_join"
 	body = slackEventsBody("T123", event)
-	if msg := slackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
+	if msg := parseSlackInboundMessage(body, "T123", "Ubot", "B1"); msg != nil {
 		t.Fatalf("channel_join message = %+v, want nil", msg)
 	}
 }
@@ -161,7 +161,7 @@ func TestSlackInboundAction(t *testing.T) {
 		"message": map[string]any{"ts": "1700000000.000200", "thread_ts": "1700000000.000100"},
 		"actions": []any{map[string]any{"action_id": "openbot_accept", "value": "tok1"}},
 	}
-	action := slackInboundAction(payload, "T123")
+	action := parseSlackInboundAction(payload, "T123")
 	if action == nil || action.kind != "approval" || action.decision != "accept" || action.token != "tok1" {
 		t.Fatalf("accept action = %+v, want an approval accept", action)
 	}
@@ -169,17 +169,17 @@ func TestSlackInboundAction(t *testing.T) {
 		t.Fatalf("action target = %+v", action)
 	}
 	payload["actions"] = []any{map[string]any{"action_id": "openbot_stop", "value": "tok2"}}
-	action = slackInboundAction(payload, "T123")
+	action = parseSlackInboundAction(payload, "T123")
 	if action == nil || action.kind != "stop" || action.token != "tok2" {
 		t.Fatalf("stop action = %+v, want a stop", action)
 	}
 	payload["actions"] = []any{map[string]any{"action_id": "openbot_other", "value": "tok3"}}
-	if action := slackInboundAction(payload, "T123"); action != nil {
+	if action := parseSlackInboundAction(payload, "T123"); action != nil {
 		t.Fatalf("unknown action = %+v, want nil", action)
 	}
 	payload["actions"] = []any{map[string]any{"action_id": "openbot_accept", "value": "tok1"}}
 	payload["team"] = map[string]any{"id": "T999"}
-	if action := slackInboundAction(payload, "T123"); action != nil {
+	if action := parseSlackInboundAction(payload, "T123"); action != nil {
 		t.Fatalf("wrong-team action = %+v, want nil", action)
 	}
 }
