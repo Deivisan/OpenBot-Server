@@ -110,6 +110,23 @@ var ErrTaskNotFound = &Error{Code: "not_found", Message: "task not found", Statu
 // 404 `not_found`.
 var ErrMessageNotFound = &Error{Code: "not_found", Message: "message not found", Status: 404}
 
+// ErrTurnBusy marks a second turn for an agent that already has one in
+// flight. Handlers answer 409 `turn_busy`; the queue owns the line, so
+// a busy start never enqueues.
+var ErrTurnBusy = &Error{Code: "turn_busy", Message: "agent has a turn in flight", Status: 409}
+
+// ErrDeliveryNotFound marks an unknown queue delivery id. Handlers map
+// it to 404 `not_found`.
+var ErrDeliveryNotFound = &Error{Code: "not_found", Message: "delivery not found", Status: 404}
+
+// ErrQueueUnavailable marks a queue operation without an attached
+// runtime. Handlers answer 400 `unsupported`.
+var ErrQueueUnavailable = &Error{Code: "unsupported", Message: "queue unavailable", Status: 400}
+
+// ErrInvalidText marks empty or over-long turn text. Handlers answer
+// 400 `invalid_request`.
+var ErrInvalidText = &Error{Code: "invalid_request", Message: "text is required and must fit 100000 UTF-16 units", Status: 400}
+
 // MessageRow is one raw row of `projection_thread_messages`. Nullable
 // grouping columns are nil pointers; the order key applies the COALESCE
 // defaults of the Rust host (see OrderKey).

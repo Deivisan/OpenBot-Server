@@ -22,7 +22,10 @@ CREATE TABLE projection_agents (
 CREATE TABLE projection_agent_threads (
 	thread_id TEXT PRIMARY KEY, agent_id TEXT, legacy_task_id TEXT,
 	origin TEXT, title TEXT, title_source TEXT, outcome TEXT, error TEXT,
-	created_at TEXT, updated_at TEXT, archived_at TEXT
+	created_at TEXT, updated_at TEXT, archived_at TEXT,
+	last_event_sequence INTEGER, branch_source_thread_id TEXT,
+	branch_source_message_id TEXT, branch_through_message_id TEXT,
+	routine_id TEXT
 );
 CREATE TABLE projection_threads (
 	thread_id TEXT PRIMARY KEY, agent_id TEXT, title TEXT,
@@ -349,5 +352,84 @@ func TestSQLStoreSearchAndPins(t *testing.T) {
 	}
 	if len(threadPage.Conversation.Messages) != 2 || threadPage.HasOlder || !threadPage.HasNewer {
 		t.Fatalf("read-thread: %+v, want m1,m2, hasOlder false, hasNewer true", threadPage)
+	}
+}
+
+func TestSQLStoreTurnWrites(t *testing.T) {
+	s, _ := sqlStoreFixture(t)
+	ctx := context.Background()
+
+	// CreateTask: thread + registry row, agent repointed at it.
+	taskID, threadID, err := s.CreateTask(ctx, "a1", "New task")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if taskID == "" || !strings.HasPrefix(threadID, "openbot-thread-") {
+		t.Fatalf("CreateTask = (%q, %q), want ids", taskID, threadID)
+	}
+	if got, err := s.RequireAgent(ctx, "a1"); err != nil || got != threadID {
+		t.Fatalf("agent thread = %q (%v), want %q", got, err, threadID)
+	}
+	// FirstTaskThread returns the newest live task.
+	if got, err := s.FirstTaskThread(ctx, "a1"); err != nil || got != threadID {
+		t.Fatalf("FirstTaskThread = %q (%v), want %q", got, err, threadID)
+	}
+	// The task reads back as idle with the given title.
+	task, err := s.TaskRow(ctx, "a1", taskID)
+	if err != nil {
+		t.Fatalf("TaskRow: %v", err)
+	}
+	if task.Title != "New task" || task.State != "idle" {
+		t.Fatalf("task = %+v, want idle New task", task)
+	}
+
+	// SetActiveTurn flips the task state to running and back.
+	turnID := "turn-1"
+	if err := s.SetActiveTurn(ctx, threadID, &turnID); err != nil {
+		t.Fatalf("SetActiveTurn: %v", err)
+	}
+	task, err = s.TaskRow(ctx, "a1", taskID)
+	if err != nil {
+		t.Fatalf("TaskRow: %v", err)
+	}
+	if task.State != "running" || task.ActiveTurnID == nil || *task.ActiveTurnID != turnID {
+		t.Fatalf("task = %+v, want running with active turn %q", task, turnID)
+	}
+	if err := s.SetActiveTurn(ctx, threadID, nil); err != nil {
+		t.Fatalf("SetActiveTurn clear: %v", err)
+	}
+	if _, active, err := s.ThreadMeta(ctx, "a1", threadID); err != nil || active != nil {
+		t.Fatalf("ThreadMeta active = %v (%v), want nil", active, err)
+	}
+
+	// InsertMessage appends user + assistant rows with ordinals and
+	// bumps the thread revision.
+	if err := s.InsertMessage(ctx, threadID, turnID, turnID, "user", "completed", "", "hello"); err != nil {
+		t.Fatalf("InsertMessage user: %v", err)
+	}
+	if err := s.InsertMessage(ctx, threadID, turnID+":assistant", turnID, "assistant", "completed", "final_answer", "hi"); err != nil {
+		t.Fatalf("InsertMessage assistant: %v", err)
+	}
+	rows, err := s.ListMessages(ctx, threadID, nil, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("messages = %d, want 2", len(rows))
+	}
+	rev, _, err := s.ThreadMeta(ctx, "a1", threadID)
+	if err != nil {
+		t.Fatalf("ThreadMeta: %v", err)
+	}
+	if rev != 2 {
+		t.Fatalf("revision = %d, want 2 (one bump per message)", rev)
+	}
+
+	// RepointAgentThread moves the agent back to the first thread.
+	if err := s.RepointAgentThread(ctx, "a1", "th1"); err != nil {
+		t.Fatalf("RepointAgentThread: %v", err)
+	}
+	if got, err := s.RequireAgent(ctx, "a1"); err != nil || got != "th1" {
+		t.Fatalf("agent thread = %q (%v), want th1", got, err)
 	}
 }

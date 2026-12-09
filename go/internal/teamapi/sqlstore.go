@@ -313,6 +313,149 @@ func (s *SQLStore) ReopenTask(ctx context.Context, agentID, threadID string) err
 	return err
 }
 
+// --- turn driver writes ----------------------------------------------------
+
+// FirstTaskThread returns the thread id of the agent's newest live task
+// (the thread the messages route and the queue list resolve to), or ""
+// when the agent has no live task. It mirrors the harness
+// (refMessages resolves ListTasks[0]) without materialising the task
+// list. A database without the registry reads as no live task.
+func (s *SQLStore) FirstTaskThread(ctx context.Context, agentID string) (string, error) {
+	if _, err := s.RequireAgent(ctx, agentID); err != nil {
+		return "", err
+	}
+	if !s.tableExists(ctx, "projection_agent_threads") {
+		return "", nil
+	}
+	rows, err := s.db.Query(ctx,
+		`SELECT thread_id FROM projection_agent_threads
+		 WHERE agent_id = ? AND archived_at IS NULL
+		 ORDER BY updated_at DESC, thread_id ASC LIMIT 1`, agentID)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) == 0 {
+		return "", nil
+	}
+	return rowString(rows[0], "thread_id"), nil
+}
+
+// CreateTask creates a thread plus its registry row and points the agent
+// at it, mirroring the Rust `start` (tasks.rs): the thread id is
+// `openbot-thread-<uuid>`, the public task id is a fresh uuid
+// (legacy_task_id), origin is "user" and title_source is "user". The
+// caller supplies the title (first line of the opening text, 120 chars).
+// The registry insert lists only the columns the Bun projection owns;
+// last_event_sequence starts at 0 like the Rust host's script.
+func (s *SQLStore) CreateTask(ctx context.Context, agentID, title string) (taskID, threadID string, err error) {
+	if _, err := s.RequireAgent(ctx, agentID); err != nil {
+		return "", "", err
+	}
+	if !s.tableExists(ctx, "projection_agent_threads") {
+		return "", "", fmt.Errorf("teamapi: cannot start the task (no task registry)")
+	}
+	threadID = "openbot-thread-" + newUUID()
+	taskID = newUUID()
+	now := nowRFC3339Millis()
+	tx, err := s.db.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO projection_threads
+		   (thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence)
+		 VALUES (?, ?, ?, NULL, ?, ?, 0)`,
+		threadID, agentID, title, now, now); err != nil {
+		return "", "", err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO projection_agent_threads
+		   (thread_id, agent_id, legacy_task_id, origin, title, title_source, outcome, error,
+		    created_at, updated_at, archived_at, last_event_sequence,
+		    branch_source_thread_id, branch_source_message_id, branch_through_message_id, routine_id)
+		 VALUES (?, ?, ?, 'user', ?, 'user', NULL, NULL, ?, ?, NULL, 0, NULL, NULL, NULL, NULL)`,
+		threadID, agentID, taskID, title, now, now); err != nil {
+		return "", "", err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE projection_agents SET thread_id = ?, updated_at = ?,
+		   agent_json = json_set(agent_json, '$.threadId', ?, '$.updatedAt', ?)
+		 WHERE agent_id = ?`,
+		threadID, now, threadID, now, agentID); err != nil {
+		return "", "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", err
+	}
+	return taskID, threadID, nil
+}
+
+// SetActiveTurn records (or clears, with nil) the running turn of a
+// thread in `projection_threads.active_turn_id`. The task list derives
+// its `state` (running vs idle) from this column, so the driver sets it
+// when a turn starts and clears it when the turn ends.
+func (s *SQLStore) SetActiveTurn(ctx context.Context, threadID string, turnID *string) error {
+	var value any
+	if turnID != nil {
+		value = *turnID
+	}
+	_, err := s.db.Exec(ctx,
+		`UPDATE projection_threads SET active_turn_id = ? WHERE thread_id = ?`,
+		value, threadID)
+	return err
+}
+
+// InsertMessage appends one message row to `projection_thread_messages`,
+// mirroring the e2e harness insert (the Rust seed shape): ordinal is
+// max(ordinal)+1 for the thread, the message JSON carries
+// id/turnId/author/text/createdAt/status/itemType plus empty reactions,
+// group_start is now, group_first is 1, group_id is "turn:"+turnID and
+// turn_rank is 0 for the user and 3 for the assistant. The thread
+// revision (`last_event_sequence`) is bumped so snapshot revisions stay
+// ahead of the streamed deltas, like the Rust host's persist. An empty
+// itemType stores NULL.
+func (s *SQLStore) InsertMessage(ctx context.Context, threadID, messageID, turnID, author, status, itemType, text string) error {
+	rows, err := s.db.Query(ctx,
+		"SELECT COALESCE(MAX(ordinal),0) AS m FROM projection_thread_messages WHERE thread_id = ?", threadID)
+	if err != nil {
+		return err
+	}
+	var ordinal int64 = 1
+	if len(rows) > 0 {
+		ordinal = rowInt(rows[0], "m") + 1
+	}
+	now := nowRFC3339Millis()
+	msgJSON, err := json.Marshal(map[string]any{
+		"id": messageID, "turnId": turnID, "author": author, "text": text,
+		"createdAt": now, "status": status, "itemType": itemType,
+		"reactions": []any{}, "reaction": nil,
+	})
+	if err != nil {
+		return err
+	}
+	var itemTypeVal any
+	if itemType != "" {
+		itemTypeVal = itemType
+	}
+	turnRank := int64(0)
+	if author == "assistant" {
+		turnRank = 3
+	}
+	if _, err := s.db.Exec(ctx,
+		`INSERT INTO projection_thread_messages
+		 (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, group_start, group_first, group_id, turn_rank)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		threadID, messageID, turnID, author, status, itemTypeVal, now, ordinal, string(msgJSON),
+		now, 1, "turn:"+turnID, turnRank); err != nil {
+		return err
+	}
+	_, _ = s.db.Exec(ctx,
+		`UPDATE projection_threads SET last_event_sequence = last_event_sequence + 1 WHERE thread_id = ?`,
+		threadID)
+	return nil
+}
+
 // --- thread resolution ----------------------------------------------------
 
 func (s *SQLStore) ResolveTaskThread(ctx context.Context, agentID, taskID string) (string, error) {
@@ -841,6 +984,13 @@ func (s *SQLStore) rotateThread(ctx context.Context, agentID string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RepointAgentThread points the agent at another thread (its current
+// conversation). The turn driver calls it on send so the agent's
+// current thread follows the task being answered.
+func (s *SQLStore) RepointAgentThread(ctx context.Context, agentID, threadID string) error {
+	return s.repointAgentThread(ctx, agentID, threadID)
 }
 
 func (s *SQLStore) repointAgentThread(ctx context.Context, agentID, threadID string) error {
