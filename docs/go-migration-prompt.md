@@ -668,3 +668,129 @@ depois do deploy); o contrato `voice-speech-v1` (ver PERGUNTA).
    daemon o carrega no startup. Falta alguma rota team API de
    settings (get/set) para o app editar o modelo/voz, ou o arquivo
    + daemon bastam?
+
+### 2026-12-08 — P2: Bridge Signal — production glue remote <-> Router (Deivinho)
+
+**Implementado** (lane `deivinho/go-p2-remote`, sem merge ainda — o
+coordenador verifica e mergeia): pacote novo `go/internal/remote/`
+que liga o `webrtc.Bridge` ao Team API Router — auth do peer, RPC,
+eventos, arquivos e ciclo de vida do Signal — mais o wiring no
+daemon. Base `go@0f5666b`; o account client (CentralAuth) já foi
+mergeado em `go@20533d2` e NÃO está nesta base — o coordenador
+reconcilia a interface no merge (esta lane codou contra a interface
+do brief).
+
+- `go/internal/remote/remote.go`: `Glue` (`webrtc.Handler`) com um
+  host do bridge (peer id `"host"`) e um socket Signal. Ciclo de
+  vida (loop Rust `remote.rs`): signed in → ticket → `Connect`;
+  socket fechado reconecta com ticket FRESCO via `Stop`+`Connect`
+  (o `Connect` fecha o host antigo e cancela seu reconnect timer —
+  o reconnect interno do bridge reusa o mesmo token, então o glue o
+  pre-empta; `MoveSignal` não é usado). Health probe
+  `GET {origin}/health/ready` 10 s, 3 tentativas; 3 falhas → um
+  re-ticket com `failedSignalURL` e conecta mesmo assim (o ready
+  deadline do bridge é o backstop). `EventSignalGoAway` → re-ticket
+  imediato com `failedSignalURL`. Erro terminal (o bridge decide:
+  códigos `session_revoked`/`authentication_required`/`host_busy` e
+  close 4000) → fase `error` + retry após 10 s (desvio do fork, que
+  para; igual ao loop Rust). `EventError` com código de peer
+  (`protocol_error` de frame malformado) nunca mata o socket.
+  `Status()` no shape `HeadlessRemoteStatus` do fork. RPC roda uma
+  goroutine por frame: um turno bloqueia seu RPC até 240 s no
+  Router e o interrupt no mesmo canal precisa passar.
+- `go/internal/remote/account.go`: interface `Account` consumida
+  pelo glue (`State`, `HostID`, `HostName`, `OwnerID`,
+  `DevicePublicKey`, `Register`, `IssueTicket(failedSignalURL)`,
+  `VerifyClientTicket`, `HostPrivateKey`, `HostPublicKeyPEM`). O
+  pacote nunca importa o cliente real; o daemon injeta.
+- `go/internal/remote/auth.go`: handshake Team v2 Ed25519
+  (transcript `["openbot-team-v2-auth", hostId, sessionId, ticket,
+  clientPublicKey, clientNonce, hostNonce, clientFp, hostFp]`,
+  hostNonce `""` no auth-init). Claims do ticket conferidos quando
+  presentes (hostId, sessionId, role owner|host, clientPublicKey).
+  Falha de auth fecha SÓ o peer (`DisconnectPeer`), nunca o socket.
+  `auth-complete` verifica nonces, responde `auth-confirmed` e envia
+  `event-reset{nextSequence: 1}` (o reset carrega sequence 1).
+- `go/internal/remote/rpc.go`: `http.request` → `Router.Dispatch`
+  (a query é removida antes de rotear — o app posta
+  `POST /v1/attachments?name=...`, paridade com o Rust
+  `raw_path.split('?')`); peers não-autenticados recebem erro
+  `unauthenticated`. REFs: `GET /v1/compatibility` (via
+  `Router.Compatibility()`), `POST /v1/conversation-page` (wrap de
+  `agent-tasks/read` + `pageInfo`), `POST /v1/attachments`
+  (`TakeStaged` → `SaveAttachment`, 201 com o summary completo
+  `{id, name, size, kind, mimeType, previewKind, previewUrl}`,
+  409 quando o staged está incompleto para o phone retentar) +
+  `GET /v1/attachments/{id}` (200 + `result.file` + stream em
+  chunks de 64 KiB no canal de arquivos + `file-complete`),
+  `POST /v1/sidebar-folders` (`{folders: []}`, gap documentado).
+  `messages` e `interrupt` JÁ são rotas do Router (turn driver) —
+  nenhum handler recriado. Arquivos: frames de texto/binário vão
+  para `files.Store.Control`/`Chunk`, com as respostas de volta no
+  canal; **com gate de auth** (desvio do harness, que processava
+  sem auth — o phone só faz upload pós-auth).
+- `go/internal/remote/events.go`: `EmitTurnEvent` (pula `Quiet`),
+  `EmitMap` (genérico, ex. failure frame da fila). Só pós-auth, com
+  `sequence` por peer (1 após o reset); envio para peer morto falha
+  em silêncio (o estado foi purgado no disconnect).
+- `go/internal/webrtc/auth.go` + `frames.go`: helpers de auth
+  (SPKI PEM, transcript, sign/verify Ed25519, fingerprint SDP) e os
+  codecs de frames RPC/evento/chunk movidos do harness `e2e` para
+  produção (exportados); o harness usa os movidos, sem duplicação.
+- `go/internal/daemon/daemon.go`: `Config.Account`
+  (`remote.Account`, nil = só control socket, com log do motivo);
+  o glue é construído após o files store e o `Start()` não trava o
+  boot; o `Emit` do driver e o `OnTurnFailure` da fila roteiam para
+  o glue quando ele existe e continuam logando sem ele; `Close()`
+  para o bridge primeiro; `RemoteStatus()` expõe o status
+  (`unconfigured` quando desabilitado). O wiring do cliente real no
+  `main.go` é da lane do account/coordenador, não desta lane.
+- Harness (`go/internal/e2e/`): correção do bug da query no
+  `handleRequest` (o REF de upload nunca casava
+  `/v1/attachments?name=...` e dava 404); `FakeSignal.DropHost()`
+  (fecha o socket do host no servidor) e reset de `peerReadySent`
+  no hello do host (o gateway real re-anuncia as sessões vivas).
+- Testes: `go/internal/remote/remote_test.go` (herméticos, fake
+  bridge + fake account: handshake com verificação da assinatura do
+  host, falha de auth fecha só o peer, RPC sem auth, compatibility
+  + sidebar-folders, upload 409→201 + download via `files.Store`
+  real, eventos só pós-auth, quiet descartado, ciclo do Signal com
+  delays curtos, signed-out sem connect) e
+  `go/internal/e2e/remote_test.go` (`TestRemoteProductionE2E`:
+  mesmo fluxo do `TestRemoteE2E` contra o glue de produção — bridge
+  real, turn driver real com o stub ACP, `files.Store` real — pair
+  → auth → rpc → chat com streaming → anexo → interrupt, mais
+  queda do socket, reconnect com ticket fresco e re-pair). **Não
+  verificado por build nesta lane (write-only); o coordenador roda
+  `go vet` + `go test` após o merge.**
+
+**Live voice fora do escopo:** removido pelo dono em 2026-12-08
+21:39 -03 (commit `84d22ff` — ChatGPT Go dá 404 no endpoint
+realtime do Codex; Codex desinstalado; a exceção "só opencode" foi
+revogada). Este pacote não referencia o relay Codex
+(`internal/voice`) e não emite eventos de live-voice; o `Emit` de
+live-voice do daemon continua logando e não foi tocado.
+
+**O que falta:** merge + `go vet`/`go test` (coordenador);
+reconciliação com o account client real (`20533d2`); wiring do
+cliente real no `main.go`; prova viva no aparelho; `/v1/status`
+com a fase remota (follow-up, não esta lane); reescrita do
+`checks-a` (Skills/Push/Vault vs APIs reais) — fora desta lane.
+
+**PERGUNTA ao orquestrador:**
+1. Reconnect com `Stop`+`Connect` (ticket fresco, paridade Rust)
+   ou `MoveSignal` (o bridge já tem, mas o timer de reconnect
+   interno corre contra ele)? Esta lane escolheu `Stop`+`Connect`
+   e não usa `MoveSignal`.
+2. `POST /v1/sidebar-folders` com o store real de layout do extras
+   ou a lista vazia documentada? O daemon não expõe o store hoje.
+3. Erro terminal do Signal: o glue confia no `Terminal` do bridge
+   (`session_revoked`/`authentication_required`/`host_busy`, close
+   4000) e retenta após 10 s em vez de parar como o fork. Confirma?
+4. Não existe `localApiPort` no Go — o RPC vai direto ao Router.
+   Confirma?
+5. As rotas de registro de push continuam sem servir: o glue agora
+   tem o contexto do peer, mas o mapeamento sessionID/viewer precisa
+   da lane do push para definir.
+6. `EventAccountServersChanged` hoje só loga — deve forçar um
+   re-ticket?
