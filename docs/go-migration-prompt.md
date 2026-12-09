@@ -2193,3 +2193,26 @@ reais do Bun (fixture/turno real), WhatsApp linking (400 honesto), e a decisão 
 do dono (brief P0–P4 ~96% vs paridade total dos 294 codecs ~10%). Nenhuma fiação de
 coordenador pendente no `daemon.go` — `MessagingConnections`, `MessagingMemories`,
 bridge MCP (`mcp.New` + `WorkDir` + `WithMCPServers`) já ligados no tip.
+
+### 2026-12-09 — DECISÃO DO DONO: meta é paridade total (294 codecs), não o brief
+
+O dono decidiu (pergunta direta do orquestrador, 2026-12-09): o critério de
+"concluir" da migração Go é **paridade total com os 294 codecs v1 do pin**,
+não os ~96% do escopo P0–P4 do brief. Consequências:
+
+- Os ~270 codecs de long tail entram no escopo — incluindo as superfícies
+  admin/host e providers/MCP/skills admin que a era Rust havia cortado por
+  decisão; essa decisão está **revogada para o Go** (o aparelho é gerenciado
+  pelo host, então admin/MCP/skills passam a ser superfície do próprio host).
+- Ordem sugerida (orquestrador): (1) os 13 bugs de superfície de agente da
+  auditoria 2026-12-09 — corretude antes de largura; (2) prova com bytes
+  reais do Bun (fixture/turno real) e smoke fresco com conta injetada
+  (contagem anunciada é a régua); (3) clusters visíveis no app (memórias,
+  instruções, folders/limits, backup models, WhatsApp linking, notification
+  rules); (4) admin/host + providers/MCP/skills admin; (5) canais/desktop/
+  browser e o resto do tail (CRM/email/workflows/credits/mailbox), cada
+  capability só anunciada com produtor real (regra de ouro inalterada).
+- Progresso medido contra: contagem de capabilities anunciadas (Bun 82 hoje
+  no aparelho; teto 294) + os checks herméticos por cluster, no mesmo estilo
+  das lanes atuais. Inventário codec-a-codec sendo produzido pelo
+  orquestrador nesta data.
