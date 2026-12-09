@@ -225,14 +225,14 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   acrescenta build do hostd, dump de capabilities (userData/workdir
   temporários) e a régua `scripts/go-capability-coverage.py`. Lane nunca
   roda o gate completo: só teste focado na própria package.
-- **Estado Go medido (2026-12-09, snapshots):** waves 6/7 fecharam em **249**
-  anunciadas (+1 só-bridge), p9 **120/135 (88,9%)**, p10 **170/194 (87,6%)**,
-  gate `./scripts/go-gate.sh --full` **verde** com dump real. Inventário 287
-  na auditoria wave7: DONE 184 · PARTIAL 47 · MISSING 56 (+7 ELECTRON-ONLY).
-  Base anterior: `943ae44` (wave 5) = 211 caps. Detalhe e retomada:
-  [`docs/go-handoff-2026-12-09.md`](docs/go-handoff-2026-12-09.md),
-  `docs/lanes/audit_wave6.md`, `docs/lanes/audit_wave7.md`,
-  `docs/lanes/wave-2026-12-09f.md`.
+- **Estado Go medido (2026-12-09):** gate `./scripts/go-gate.sh --full`
+  **verde**, **256** anunciadas sem conta, p9 **124/135 (91,9%)**, p10
+  **177/194 (91,2%)**; **266** com conta signed-in. Inventário 287:
+  192 DONE · 51 PARTIAL · 44 MISSING (+7 ELECTRON-ONLY).
+- **Escopo decidido pelo dono:** sem gerador de imagem/vídeo agora (media
+  gateway só com env/vendor), browser completo/sites/wallet/phone sender fora
+  de escopo, **sem auto-update**, deploy manual no celular. Runbook e estado:
+  [`docs/go-scope-and-phone-2026-12-09.md`](docs/go-scope-and-phone-2026-12-09.md).
 - **Bugs do peer com o app corrigidos em 2026-12-08** (detalhes e evidências em
   [`docs/device-bugs-2026-12-08.md`](docs/device-bugs-2026-12-08.md)): falha de
   auth fecha **só o peer**, nunca o socket Signal; `event-reset{nextSequence}`

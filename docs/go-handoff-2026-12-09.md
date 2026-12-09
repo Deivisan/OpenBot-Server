@@ -1,5 +1,7 @@
 # Handoff — branch `go` após as ondas 5–8 (2026-12-09)
 
+> **Escopo e execução no celular:** decisões do dono (sem gerador de mídia, browser/sites/wallet/phone fora de escopo, sem auto-update) e runbook no celular em [`go-scope-and-phone-2026-12-09.md`](go-scope-and-phone-2026-12-09.md).
+
 Ponto de retomada para continuar do PC. As ondas 6/7 foram commitadas
 (`57e9dcc`/`de68bd6`) e pushadas em `a794947` (`HEAD == origin/go`); a onda 8
 (`docs/lanes/wave-2026-12-09g.md`, 10 lanes sobre `a794947`) está em curso
