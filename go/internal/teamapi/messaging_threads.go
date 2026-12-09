@@ -218,6 +218,23 @@ func (s *SQLStore) messagingLinkCount(ctx context.Context, agentID string) (int,
 	return int(rowInt(rows[0], "n")), nil
 }
 
+// TouchMessagingLink advances a link's history cursor (Bun
+// MessagingStore.touch(linkId, historyCursor)): the turn that
+// started covers every message up to the cursor, so the next
+// history fetch starts after it — and a host restart never
+// re-gives their files. It also bumps updated_at, like the Bun
+// touch. A link that does not exist is a no-op success: the Bun
+// touch is a bare UPDATE with no row check either.
+func (s *SQLStore) TouchMessagingLink(ctx context.Context, linkID, historyCursor string) error {
+	if _, err := s.db.Exec(ctx, messagingLinksSchema); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(ctx,
+		`UPDATE projection_messaging_threads SET updated_at = ?, history_cursor = ? WHERE link_id = ?`,
+		nowRFC3339Millis(), historyCursor, linkID)
+	return err
+}
+
 // MessagingLinkByKey returns the link for the key, or (nil, nil)
 // when no link exists yet (Bun MessagingStore.linkByKey).
 func (s *SQLStore) MessagingLinkByKey(ctx context.Context, connectionID, platformChannelID, threadKey string) (*MessagingLink, error) {

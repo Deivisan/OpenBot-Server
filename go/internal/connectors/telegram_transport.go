@@ -211,10 +211,11 @@ func (s *telegramChatState) rememberUpdate(updateID int64) bool {
 // telegramRememberedMessage is one inbound message the transport
 // remembers for the thread history (Bun TelegramMessage in
 // telegram-chats.ts): id, thread, author and files, plus whether
-// its files already rode a turn (given). Bun has no given flag —
-// it advances the link historyCursor past the message when its
-// turn starts; Go never writes HistoryCursor, so the flag is the
-// memory-only equivalent of that cursor.
+// its files already rode a turn (given). The link historyCursor
+// is the persisted form of that coverage — the cursor is advanced
+// to the current message when its turn starts, and history()
+// filters by it — while the flag guards this process when the
+// link store is not wired.
 type telegramRememberedMessage struct {
 	id         string
 	threadKey  string
@@ -279,9 +280,10 @@ func (s *telegramChatState) rememberMessage(entry telegramRememberedMessage) {
 // (a standalone group message keys its own thread by its id),
 // it is the messages in the 15-minute window before it, newest
 // 10; otherwise it is the messages of the thread before it.
-// afterID, when set, is the lower bound (Bun link historyCursor).
-// Go never writes HistoryCursor, so callers pass "" and the
-// given flag (markGiven) does the cursor's job instead.
+// afterID, when set, is the lower bound (Bun link historyCursor,
+// read from the link row and advanced to the current message when
+// its turn starts). The given flag (markGiven) does the same job
+// in memory for links the store never saw.
 func (s *telegramChatState) history(threadKey, afterID, beforeID string) []telegramRememberedMessage {
 	before := telegramMessageIDNum(beforeID)
 	after := telegramMessageIDNum(afterID)
@@ -322,10 +324,9 @@ func (s *telegramChatState) history(threadKey, afterID, beforeID string) []teleg
 // markGiven records that the given remembered messages are covered
 // by a turn that started (Bun advances the link historyCursor to
 // the message): their files are not given again by a later turn.
-// Entries history() did not return stay ungiven, so a file that
-// was skipped for the cap can still ride the next turn — Bun
-// never retries those, a deliberate deviation documented in
-// receiveTelegramMessage.
+// Entries history() did not return stay ungiven in memory, but
+// the persisted cursor already passed them, so they are not
+// returned again either.
 func (s *telegramChatState) markGiven(ids ...string) {
 	set := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
@@ -1140,27 +1141,37 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	// (Bun hasOwnFiles), only in non-direct chats (Bun history
 	// is only for non-direct), and only once (Bun advances the
 	// link historyCursor past the message when its turn starts;
-	// Go marks the entries given instead, because it never
-	// writes HistoryCursor). The caps — 10 files, 100 MiB per
-	// file, 250 MiB total — are enforced across the groups
-	// together by one shared budget.
+	// Go persists the same cursor on the link, and the
+	// in-memory given flag still guards this process). The caps
+	// — 10 files, 100 MiB per file, 250 MiB total — are enforced
+	// across the groups together by one shared budget.
 	type telegramEarlierFile struct {
 		file  telegramInboundFile
 		label string // "author: name" for the Bun given/not-given notes
 	}
 	var earlier []telegramEarlierFile
 	var historyIDs []string
+	// Resolve the link before the history fetch: its stored
+	// cursor is the lower bound (Bun #receive passes
+	// existing?.historyCursor to adapter.history), and its
+	// thread runs the turn below. A nil link means the legacy
+	// runner serves the message (or it is dropped when there
+	// is none).
+	link, threadID := r.telegramThreadFor(ctx, conn, agentID, msg)
+	cursor := messagingHistoryCursor(link)
 	// contextMessages is the earlier-messages block of the Bun
-	// prompt context (messagingPromptText): every remembered
-	// message before this one, oldest first — unlike the files
-	// above, the context rides whether or not the message has
-	// its own files, and whether or not an entry was already
-	// given (Bun #promptContext returns the whole history).
+	// prompt context (messagingPromptText): the remembered
+	// messages after the link cursor and before this one, oldest
+	// first — unlike the files above, the context rides whether
+	// or not the message has its own files. Messages the cursor
+	// already passed are out of the context too (Bun
+	// #promptContext passes link.historyCursor to history, and
+	// the agent already saw them on the link thread).
 	var contextMessages []turnContextMessage
 	if !msg.isDirect {
 		r.mu.Lock()
 		state := r.telegramChatStateFor(conn.WorkspaceID, conn.WorkspaceName)
-		entries := state.history(msg.threadKey, "", msg.messageID)
+		entries := state.history(msg.threadKey, cursor, msg.messageID)
 		r.mu.Unlock()
 		for _, entry := range entries {
 			historyIDs = append(historyIDs, entry.id)
@@ -1240,7 +1251,6 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 		}
 	}
 	text = turnContextText(contextMessages, replyTo, text)
-	threadID := r.telegramThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
 	// raises can find its approval card target and allowed user
 	// (Bun MessagingThreads.runningOrigin).
@@ -1275,16 +1285,18 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 		// The turn started (anything but busy): the earlier
 		// messages are covered from here on, like Bun
 		// advancing the link historyCursor to this message —
-		// their files are not given again. A busy turn never
-		// started, so its files stay available for a later
-		// turn. Deviation: an earlier file history() never
-		// returned stays ungiven and can ride the next turn,
-		// where Bun never retries it (its cursor already
-		// passed it).
+		// their files are not given again. The cursor is
+		// persisted on the link, so a restart never re-gives
+		// them either; the in-memory given flag still guards
+		// this process, and a file history() never returned
+		// is skipped forever now, like in Bun (its id is
+		// below the cursor). A busy turn never started, so
+		// its files stay available for a later turn.
 		r.mu.Lock()
 		state := r.telegramChatStateFor(conn.WorkspaceID, conn.WorkspaceName)
 		state.markGiven(append(historyIDs, msg.messageID)...)
 		r.mu.Unlock()
+		r.advanceMessagingCursor(ctx, link, msg.messageID)
 	}
 	if err != nil {
 		if errTelegramTurnBusy(err) {

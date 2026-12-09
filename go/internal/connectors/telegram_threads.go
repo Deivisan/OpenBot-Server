@@ -15,12 +15,16 @@ import (
 
 // MessagingThreads is the threads store the Telegram transport
 // resolves per-chat threads against (Bun MessagingStore.ensureLink
-// + linkByKey). The daemon wires it to the teamapi SQLStore; nil
-// means the transport falls back to the legacy single-thread
-// behavior (every message on the agent's first task thread via
-// TurnRunner).
+// + linkByKey + touch). The daemon wires it to the teamapi
+// SQLStore; nil means the transport falls back to the legacy
+// single-thread behavior (every message on the agent's first task
+// thread via TurnRunner).
 type MessagingThreads interface {
 	EnsureMessagingLink(ctx context.Context, input teamapi.MessagingLinkInput) (teamapi.MessagingLink, error)
+	// TouchMessagingLink advances a link's history cursor (Bun
+	// MessagingStore.touch(linkId, historyCursor)): the turn
+	// that started covers every message up to the cursor.
+	TouchMessagingLink(ctx context.Context, linkID, historyCursor string) error
 }
 
 // telegramLinkTitle computes the thread title for a fresh link
@@ -72,15 +76,15 @@ func truncateUTF16(s string, max int) string {
 }
 
 // telegramThreadFor resolves the agent thread an inbound Telegram
-// message runs on. With the threads store wired it ensures the
-// per-chat link and returns its thread id; without it (or when the
-// lookup fails) it returns "" and the caller falls back to the
-// legacy first-task-thread runner. A lookup failure only warns:
-// the message still gets answered on the old thread instead of
-// being dropped.
-func (r *Registry) telegramThreadFor(ctx context.Context, conn *MessagingConnection, agentID string, msg *telegramInboundMessage) string {
+// message runs on, and the link behind it (Bun
+// MessagingThreads.receive → ensureLink). It returns ("", nil)
+// when the store or the per-thread runner is not wired, or the
+// lookup fails — the caller falls back to the legacy first-task-
+// thread runner. A lookup failure only warns: the message still
+// gets answered on the old thread instead of being dropped.
+func (r *Registry) telegramThreadFor(ctx context.Context, conn *MessagingConnection, agentID string, msg *telegramInboundMessage) (string, *teamapi.MessagingLink) {
 	if r.MessagingThreads == nil || r.TurnRunnerToThread == nil {
-		return ""
+		return "", nil
 	}
 	link, err := r.MessagingThreads.EnsureMessagingLink(ctx, teamapi.MessagingLinkInput{
 		ConnectionID:      messagingConnectionID(PlatformTelegram, conn.WorkspaceID),
@@ -94,7 +98,7 @@ func (r *Registry) telegramThreadFor(ctx context.Context, conn *MessagingConnect
 		if r.Logf != nil {
 			r.Logf("connectors: telegram link for chat=%s failed, using the first task thread: %v", conn.WorkspaceID, err)
 		}
-		return ""
+		return "", nil
 	}
-	return link.ThreadID
+	return link.ThreadID, &link
 }

@@ -505,12 +505,13 @@ type Registry struct {
 	discordSeen      map[string]struct{}
 	discordSeenOrder []string
 	// discordGiven is the set of Discord message ids whose files
-	// already rode a turn (Bun advances the link historyCursor
-	// past the message when its turn starts; Go never writes
-	// HistoryCursor, so this set does the cursor's job, like the
-	// Telegram lane's given flag). Keys are guild + "\x00" +
-	// channel + "\x00" + message id, oldest first in
-	// discordGivenOrder, capped like discordSeen. Memory-only.
+	// already rode a turn. The link historyCursor is the
+	// persisted form of that coverage — it is advanced to the
+	// current message when its turn starts, and History filters
+	// by it — while this set guards this process when the link
+	// store is not wired. Keys are guild + "\x00" + channel +
+	// "\x00" + message id, oldest first in discordGivenOrder,
+	// capped like discordSeen. Memory-only.
 	discordGiven      map[string]struct{}
 	discordGivenOrder []string
 }

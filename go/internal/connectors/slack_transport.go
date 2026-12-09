@@ -200,14 +200,14 @@ func slackBotUserID(conn *MessagingConnection) string {
 }
 
 // slackThreadFor resolves the per-channel link thread for a Slack
-// message (Bun MessagingThreads.ensureLink over
-// projection_messaging_threads, shared with Telegram): the turn runs
-// on the channel's own thread. It returns "" when the store or the
-// per-thread runner is not wired, and the transport falls back to
-// the legacy runner.
-func (r *Registry) slackThreadFor(ctx context.Context, conn *MessagingConnection, agentID string, msg *slackInboundMessage) string {
+// message, and the link behind it (Bun MessagingThreads.ensureLink
+// over projection_messaging_threads, shared with Telegram): the
+// turn runs on the channel's own thread. It returns ("", nil) when
+// the store or the per-thread runner is not wired, and the
+// transport falls back to the legacy runner.
+func (r *Registry) slackThreadFor(ctx context.Context, conn *MessagingConnection, agentID string, msg *slackInboundMessage) (string, *teamapi.MessagingLink) {
 	if r.MessagingThreads == nil || r.TurnRunnerToThread == nil {
-		return ""
+		return "", nil
 	}
 	link, err := r.MessagingThreads.EnsureMessagingLink(ctx, teamapi.MessagingLinkInput{
 		ConnectionID:      messagingConnectionID(PlatformSlack, conn.WorkspaceID),
@@ -221,9 +221,9 @@ func (r *Registry) slackThreadFor(ctx context.Context, conn *MessagingConnection
 		if r.Logf != nil {
 			r.Logf("connectors: slack link for workspace=%s channel=%s failed, using the first task thread: %v", conn.WorkspaceID, msg.channelID, err)
 		}
-		return ""
+		return "", nil
 	}
-	return link.ThreadID
+	return link.ThreadID, &link
 }
 
 // slackLinkTitle builds the thread title for a Slack link (Bun
@@ -345,10 +345,17 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	// turn without context instead of stalling it (Bun's 5s
 	// context timeout); with no Web API wired there is no
 	// history at all.
+	// Resolve the link before the history fetch: its stored
+	// cursor is the lower bound (Bun #promptContext passes
+	// link.historyCursor to adapter.history), and its thread
+	// runs the turn below. Slack downloads only its own files,
+	// so the cursor bounds the context here, not a file group.
+	link, threadID := r.slackThreadFor(ctx, conn, agentID, msg)
+	cursor := messagingHistoryCursor(link)
 	var contextMessages []turnContextMessage
 	if r.SlackAPI != nil {
 		histCtx, cancel := context.WithTimeout(ctx, slackReceiveHistoryTimeout)
-		entries, err := driver.History(histCtx, msg.channelID, msg.threadKey, "", msg.messageID)
+		entries, err := driver.History(histCtx, msg.channelID, msg.threadKey, cursor, msg.messageID)
 		cancel()
 		if err != nil {
 			if r.Logf != nil {
@@ -359,7 +366,6 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 		}
 	}
 	text = turnContextText(contextMessages, nil, text)
-	threadID := r.slackThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
 	// raises can find its approval card target and allowed user
 	// (Bun MessagingThreads.runningOrigin).
@@ -390,6 +396,13 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	// message; the turn still runs.
 	workingID, stopToken := r.postSlackWorking(ctx, driver, conn, agentID, threadID, msg.channelID, msg.replyThreadID, msg.authorID)
 	reply, err := run(ctx)
+	if !errTelegramTurnBusy(err) {
+		// The turn started (anything but busy): cover the
+		// messages up to this one, like Bun advancing the link
+		// historyCursor in prepare. A busy turn never started,
+		// so the cursor stays.
+		r.advanceMessagingCursor(ctx, link, msg.messageID)
+	}
 	if err != nil {
 		if errTelegramTurnBusy(err) {
 			// The turn never started: drop the status post and

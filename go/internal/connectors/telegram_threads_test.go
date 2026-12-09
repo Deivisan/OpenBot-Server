@@ -41,6 +41,21 @@ func (f *fakeMessagingThreads) EnsureMessagingLink(_ context.Context, in teamapi
 	return link, nil
 }
 
+// TouchMessagingLink records the cursor on the stored link (Bun
+// MessagingStore.touch): a later Ensure for the same key returns
+// the link with the cursor, like the real store. An unknown link
+// is a no-op, like the Bun bare UPDATE.
+func (f *fakeMessagingThreads) TouchMessagingLink(_ context.Context, linkID, historyCursor string) error {
+	for key, link := range f.links {
+		if link.LinkID == linkID {
+			link.HistoryCursor = &historyCursor
+			f.links[key] = link
+			return nil
+		}
+	}
+	return nil
+}
+
 // fakeThreadRunner records per-thread turn calls and answers with a
 // scripted reply/status/error. It stands in for the turn driver
 // (Registry.TurnRunnerToThread), which the daemon wires to

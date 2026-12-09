@@ -170,3 +170,61 @@ func TestSQLStoreMessagingLinkPersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("restored = %+v, want %+v", restored, link)
 	}
 }
+
+func TestSQLStoreTouchMessagingLinkPersistsCursor(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	db, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	for _, stmt := range strings.Split(sqlStoreSchema, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if _, err := db.Exec(ctx, stmt); err != nil {
+			t.Fatalf("create schema: %v", err)
+		}
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO projection_agents (agent_id, thread_id, model, updated_at, agent_json, sort_order)
+		VALUES ('a1', '', 'opencode', '2026-12-08T00:00:00Z', '{"id":"a1","name":"Rodin"}', 1)`); err != nil {
+		t.Fatalf("insert agent: %v", err)
+	}
+	sqlStore := NewSQLStore(db)
+	link, err := sqlStore.EnsureMessagingLink(ctx, MessagingLinkInput{
+		ConnectionID: "telegram:111", AgentID: "a1",
+		PlatformChannelID: "111", ThreadKey: "dm", IsDirect: true, Title: "Deivi",
+	})
+	if err != nil {
+		t.Fatalf("EnsureMessagingLink: %v", err)
+	}
+	if link.HistoryCursor != nil {
+		t.Fatalf("fresh link cursor = %v, want nil", link.HistoryCursor)
+	}
+	// Touch on an unknown link is a no-op success (Bun bare UPDATE).
+	if err := sqlStore.TouchMessagingLink(ctx, "messaging-link-nope", "99"); err != nil {
+		t.Fatalf("TouchMessagingLink unknown link: %v", err)
+	}
+	if err := sqlStore.TouchMessagingLink(ctx, link.LinkID, "42"); err != nil {
+		t.Fatalf("TouchMessagingLink: %v", err)
+	}
+	got, err := sqlStore.MessagingLinkByKey(ctx, "telegram:111", "111", "dm")
+	if err != nil || got == nil || got.HistoryCursor == nil || *got.HistoryCursor != "42" {
+		t.Fatalf("MessagingLinkByKey cursor = %+v, %v, want 42", got, err)
+	}
+	// The cursor survives a reopen of the same userData: a restart
+	// reads it back instead of re-giving the covered files.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	db2, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+	restored, err := NewSQLStore(db2).MessagingLinkByKey(ctx, "telegram:111", "111", "dm")
+	if err != nil || restored == nil || restored.HistoryCursor == nil || *restored.HistoryCursor != "42" {
+		t.Fatalf("cursor after reopen = %+v, %v, want 42", restored, err)
+	}
+}

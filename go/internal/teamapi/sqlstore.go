@@ -27,6 +27,13 @@ func NewSQLStore(db *store.DB) *SQLStore {
 	return &SQLStore{db: db}
 }
 
+// Close releases the underlying database handle. The daemon owns the
+// store for the host lifetime; tests close it to simulate a restart
+// over the same userData directory.
+func (s *SQLStore) Close() error {
+	return s.db.Close()
+}
+
 // --- row helpers -----------------------------------------------------------
 
 func rowString(row map[string]any, col string) string {

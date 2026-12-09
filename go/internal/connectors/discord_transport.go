@@ -184,10 +184,9 @@ func (r *Registry) discordIsGiven(guildID, channelID, messageID string) bool {
 // discordMarkGiven records that the given messages are covered by
 // a turn that started (Bun advances the link historyCursor to the
 // message): their files are not given again by a later turn.
-// Entries history() never returned stay ungiven, so a file that
-// was skipped for the cap can still ride the next turn — Bun
-// never retries those, a deliberate deviation shared with the
-// Telegram lane. Callers hold no lock.
+// Entries history() never returned stay ungiven in memory, but
+// the persisted cursor already passed them, so they are not
+// returned again either. Callers hold no lock.
 func (r *Registry) discordMarkGiven(guildID, channelID string, ids ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -209,14 +208,15 @@ func (r *Registry) discordMarkGiven(guildID, channelID string, ids ...string) {
 	}
 }
 
-// discordThreadFor resolves the link thread of a Discord channel
-// (Bun MessagingThreads.receive → ensureLink): the first link of an
-// agent adopts its first live task thread, later links get fresh
-// threads. A nil store means no link; the caller falls back to the
-// legacy runner.
-func (r *Registry) discordThreadFor(ctx context.Context, conn *MessagingConnection, agentID string, msg *discordInboundMessage) string {
+// discordThreadFor resolves the link thread of a Discord channel,
+// and the link behind it (Bun MessagingThreads.receive →
+// ensureLink): the first link of an agent adopts its first live
+// task thread, later links get fresh threads. It returns ("", nil)
+// when there is no link store; the caller falls back to the legacy
+// runner.
+func (r *Registry) discordThreadFor(ctx context.Context, conn *MessagingConnection, agentID string, msg *discordInboundMessage) (string, *teamapi.MessagingLink) {
 	if r.MessagingThreads == nil {
-		return ""
+		return "", nil
 	}
 	link, err := r.MessagingThreads.EnsureMessagingLink(ctx, teamapi.MessagingLinkInput{
 		AgentID:           agentID,
@@ -230,9 +230,9 @@ func (r *Registry) discordThreadFor(ctx context.Context, conn *MessagingConnecti
 		if r.Logf != nil {
 			r.Logf("connectors: discord link for guild=%s failed: %v", conn.WorkspaceID, err)
 		}
-		return ""
+		return "", nil
 	}
-	return link.ThreadID
+	return link.ThreadID, &link
 }
 
 // discordLinkTitle is the link title of a Discord channel (Bun
@@ -316,20 +316,29 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	}
 	var earlier []discordEarlierFile
 	var historyIDs []string
+	// Resolve the link before the history fetch: its stored
+	// cursor is the lower bound (Bun #receive passes
+	// existing?.historyCursor to adapter.history), and its
+	// thread runs the turn below. A nil link means the legacy
+	// runner serves the message (or it is dropped when there
+	// is none).
+	link, threadID := r.discordThreadFor(ctx, conn, agentID, msg)
+	cursor := messagingHistoryCursor(link)
 	// contextEntries is the earlier-messages block of the Bun
 	// prompt context (messagingPromptText): the live channel
-	// history before this message. Bun #promptContext fetches it
-	// for every turn, while the earlier FILES only ride when the
-	// message has none (hasOwnFiles) — so the history is fetched
-	// here for the context even with own files, and only reused
-	// for files below when there are none.
+	// history after the link cursor and before this message. Bun
+	// #promptContext fetches it for every turn, while the
+	// earlier FILES only ride when the message has none
+	// (hasOwnFiles) — so the history is fetched here for the
+	// context even with own files, and only reused for files
+	// below when there are none.
 	var contextEntries []discordHistoryEntry
 	budget := &discordDownloadBudget{}
 	var draftIDs []string
 	var notes []string
 	if !msg.isDirect {
 		histCtx, cancel := context.WithTimeout(ctx, discordReceiveHistoryTimeout)
-		entries, err := driver.History(histCtx, msg.channelID, msg.threadKey, "", msg.messageID)
+		entries, err := driver.History(histCtx, msg.channelID, msg.threadKey, cursor, msg.messageID)
 		cancel()
 		if err != nil {
 			if r.Logf != nil {
@@ -408,7 +417,6 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 		}
 	}
 	text = turnContextText(contextMessages, replyTo, text)
-	threadID := r.discordThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
 	// raises can find its approval card target and allowed user
 	// (Bun MessagingThreads.runningOrigin).
@@ -443,13 +451,15 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 		// The turn started (anything but busy): the earlier
 		// messages are covered from here on, like Bun
 		// advancing the link historyCursor to this message —
-		// their files are not given again. A busy turn never
-		// started, so its files stay available for a later
-		// turn. Deviation, shared with the Telegram lane: an
-		// earlier file history() never returned stays ungiven
-		// and can ride the next turn, where Bun never retries
-		// it (its cursor already passed it).
+		// their files are not given again. The cursor is
+		// persisted on the link, so a restart never re-gives
+		// them either; the in-memory given set still guards
+		// this process, and a file history() never returned
+		// is skipped forever now, like in Bun (its id is
+		// below the cursor). A busy turn never started, so
+		// its files stay available for a later turn.
 		r.discordMarkGiven(conn.WorkspaceID, msg.channelID, append(historyIDs, msg.messageID)...)
+		r.advanceMessagingCursor(ctx, link, msg.messageID)
 	}
 	if err != nil {
 		if errTelegramTurnBusy(err) {
