@@ -188,6 +188,72 @@ func TestCheckRoutesMessaging(t *testing.T) {
 	checkRouteError(t, err, "unsupported", 400)
 }
 
+// routeFakeAuthorizer answers the CentralAuth authorize calls with a
+// fixed URL so the connect route can mint a page in route tests.
+type routeFakeAuthorizer struct{}
+
+func (routeFakeAuthorizer) AuthorizeSlack(_ context.Context, _, _ string) (string, error) {
+	return "https://auth.example.invalid/slack", nil
+}
+
+func (routeFakeAuthorizer) AuthorizeDiscord(_ context.Context, _, _ string) (string, error) {
+	return "https://auth.example.invalid/discord", nil
+}
+
+func (routeFakeAuthorizer) CreateTelegramLink(_ context.Context) (string, string, error) {
+	return "testbot", "0123456789abcdef0123456789abcdef", nil
+}
+
+func TestCheckRoutesMessagingCompleteGrantOpen(t *testing.T) {
+	svc := testRoutesService(t)
+	svc.Messaging.Authorizer = routeFakeAuthorizer{}
+	routes := connectors.Routes(svc)
+	complete := findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/complete")
+
+	// Mint a page through the connect route so the nonce has a
+	// pending grant entry.
+	res, err := callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/connect"),
+		`{"platform":"slack"}`)
+	if err != nil {
+		t.Fatalf("messaging/connect: %v", err)
+	}
+	page, ok := res.Body.(connectors.MessagingPage)
+	if !ok || page.Nonce == nil || *page.Nonce == "" {
+		t.Fatalf("connect body = %#v, want a page with a nonce", res.Body)
+	}
+	nonce := *page.Nonce
+
+	// A grant that does not open is a 500 host_error: in Bun the
+	// open failure is an Effect failure the dispatcher does not list
+	// among the expected errors, so it answers 500
+	// error.team.requestFailed.
+	_, err = callRoute(t, complete,
+		`{"platform":"slack","nonce":"`+nonce+`","grant":"not-a-grant"}`)
+	checkRouteError(t, err, "host_error", 500)
+
+	// The failed open spent the nonce (Bun deletes the pending entry
+	// before opening the grant), so the retry answers 200
+	// {accepted:false} with no error.
+	res, err = callRoute(t, complete,
+		`{"platform":"slack","nonce":"`+nonce+`","grant":"not-a-grant"}`)
+	if err != nil {
+		t.Fatalf("messaging/complete retry after a failed open: %v", err)
+	}
+	if res.Status != 200 {
+		t.Fatalf("complete retry status = %d, want 200", res.Status)
+	}
+	completeBody, ok := res.Body.(map[string]any)
+	if !ok || completeBody["accepted"] != false {
+		t.Errorf("complete retry body = %#v, want {accepted:false}", res.Body)
+	}
+
+	// An empty grant is still a 400: Bun requires a non-empty grant
+	// in the body parse (stringField with allowEmpty=false).
+	_, err = callRoute(t, complete,
+		`{"platform":"slack","nonce":"`+nonce+`","grant":""}`)
+	checkRouteError(t, err, "invalid_request", 400)
+}
+
 func TestCheckRoutesWhatsApp(t *testing.T) {
 	svc := testRoutesService(t)
 	routes := connectors.Routes(svc)

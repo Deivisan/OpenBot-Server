@@ -216,6 +216,8 @@ func TestCompleteGrantRejects(t *testing.T) {
 	other := sealGrant(t, slackGrantKind, auth.slackPubKey, "some-other-nonce", good)
 	if _, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, other); err == nil {
 		t.Fatal("grant for another nonce accepted")
+	} else if te, ok := err.(*teamapi.Error); !ok || te.Code != "host_error" || te.Status != 500 {
+		t.Fatalf("grant for another nonce err = %v, want 500 host_error", err)
 	}
 	if accepted, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, sealGrant(t, slackGrantKind, auth.slackPubKey, *page.Nonce, good)); err != nil || accepted {
 		t.Fatalf("spent nonce after a failed open = %v, %v; want accepted=false, nil error", accepted, err)
@@ -228,6 +230,8 @@ func TestCompleteGrantRejects(t *testing.T) {
 	discordSealed := sealGrant(t, discordGrantKind, auth.slackPubKey, *page.Nonce, DiscordGrant{GuildID: "G", GuildName: "G", AppID: "A"})
 	if _, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, discordSealed); err == nil {
 		t.Fatal("discord grant accepted as slack")
+	} else if te, ok := err.(*teamapi.Error); !ok || te.Code != "host_error" || te.Status != 500 {
+		t.Fatalf("discord grant as slack err = %v, want 500 host_error", err)
 	}
 	// An unknown nonce answers accepted=false with no error (Bun
 	// parity: the pending map has no such entry, so complete returns

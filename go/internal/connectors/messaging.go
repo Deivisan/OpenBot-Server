@@ -528,17 +528,18 @@ func (r *Registry) pruneGrantsLocked() {
 // exchanges it for tokens (the workspace identity only comes from
 // the exchange). It returns accepted=true when the grant was
 // accepted. Bun parity (SlackConnect.complete / DiscordConnect.complete
-// + MessagingService.completeSlackWorkspace/completeDiscordGuild):
-// a nonce with no pending entry — unknown, expired (pruned first),
+// + MessagingService.completeSlackWorkspace/completeDiscordGuild): a
+// nonce with no pending entry — unknown, expired (pruned first),
 // already used (deleted before the open), or issued for another
 // platform (each platform has its own pending map) — answers
 // accepted=false with no error, so the route stays 200
-// {accepted:false} and the app silently drops the install instead
-// of showing an error toast. A grant that does not open is still an
-// error (Bun fails the Effect there; the Go 400 is a pre-existing
-// status deviation, Bun answers 500). A credential-store failure is
-// a 500: the connection is not created, so a retry with a fresh page
-// is safe.
+// {accepted:false} and the app silently drops the install instead of
+// showing an error toast. A grant that does not open is a 500
+// host_error: in Bun the open failure is an Effect failure that the
+// dispatcher does not list among the expected errors, so it answers
+// 500 error.team.requestFailed; Go renders the same status through
+// the host_error frame. A credential-store failure is also a 500:
+// the connection is not created, so a retry with a fresh page is safe.
 func (r *Registry) Complete(ctx context.Context, platform Platform, nonce, grant string) (bool, error) {
 	if !ValidPlatform(string(platform)) {
 		return false, errInvalid("unknown messaging platform")
@@ -585,7 +586,7 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 	case PlatformSlack:
 		opened, err := openSlackGrant(pending.privateKey, pending.nonce, grant)
 		if err != nil {
-			return false, errInvalid("invalid connect grant")
+			return false, errHost("invalid connect grant")
 		}
 		botUserID := opened.BotUserID
 		conn = MessagingConnection{
@@ -603,7 +604,7 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 	case PlatformDiscord:
 		opened, err := openDiscordGrant(pending.privateKey, pending.nonce, grant)
 		if err != nil {
-			return false, errInvalid("invalid connect grant")
+			return false, errHost("invalid connect grant")
 		}
 		conn = MessagingConnection{
 			WorkspaceID:   opened.GuildID,
