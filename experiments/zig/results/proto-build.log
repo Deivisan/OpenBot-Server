@@ -1,0 +1,20 @@
+0.17.1
++ test: /home/deivi/.local/bin/zig build test --summary all
+Build Summary: 3/3 steps succeeded
+test success
++- run test cached
+   +- compile test debug native cached 41ms MaxRSS:37M
+
+test_ms=101
++ debug: /home/deivi/.local/bin/zig build -Doptimize=Debug
+debug_ms=82
++ release_small: /home/deivi/.local/bin/zig build -Doptimize=ReleaseSmall
+release_small_ms=93
+binary /tmp/opencode/zig-proto-test/openbot-headlessd-debug size_bytes=4652040
+binary /tmp/opencode/zig-proto-test/openbot-headlessd-small size_bytes=150752
+smoke version:
+openbot-zig-proto 0.1.0 (zig 0.17.1)
+smoke acp-probe cat:
+acp-probe child=cat request_method=initialize response_seen=true timed_out=false reaped=true child_exit=0 child_signal=null
+response_line={"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"openbot-zig-proto","version":"0.1.0"}}}
+DONE
