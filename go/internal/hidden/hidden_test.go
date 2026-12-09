@@ -90,3 +90,62 @@ func TestStoreSnapshotSorted(t *testing.T) {
 		}
 	}
 }
+
+// TestStoreOnChanged fires only when the membership changes: hide a
+// new agent and unhide a hidden one emit once each; re-hiding an
+// already-hidden agent and unhiding an agent that is not hidden emit
+// nothing (Bun parity: setAgentHidden returns without emitting when
+// isHidden == input.hidden). The hook receives the persisted
+// snapshot, and a failed Set calls nothing.
+func TestStoreOnChanged(t *testing.T) {
+	dir := t.TempDir()
+	s := Load(dir)
+	var calls [][]Entry
+	s.OnChanged = func(snapshot []Entry) {
+		calls = append(calls, snapshot)
+	}
+
+	if _, err := s.Set("a1", true); err != nil {
+		t.Fatalf("hide a1: %v", err)
+	}
+	if _, err := s.Set("a1", true); err != nil {
+		t.Fatalf("re-hide a1: %v", err)
+	}
+	if _, err := s.Set("b2", true); err != nil {
+		t.Fatalf("hide b2: %v", err)
+	}
+	if _, err := s.Set("a1", false); err != nil {
+		t.Fatalf("unhide a1: %v", err)
+	}
+	if _, err := s.Set("a1", false); err != nil {
+		t.Fatalf("re-unhide a1: %v", err)
+	}
+	if _, err := s.Set("bad id", true); err == nil {
+		t.Fatal("invalid id: want an error")
+	}
+	if len(calls) != 3 {
+		t.Fatalf("OnChanged calls = %d, want 3 (hide a1, hide b2, unhide a1)", len(calls))
+	}
+	if got := idsOf(calls[0]); len(got) != 1 || got[0] != "a1" {
+		t.Fatalf("call 0 = %v, want [a1]", got)
+	}
+	if got := idsOf(calls[1]); len(got) != 2 || got[0] != "a1" || got[1] != "b2" {
+		t.Fatalf("call 1 = %v, want [a1 b2]", got)
+	}
+	if got := idsOf(calls[2]); len(got) != 1 || got[0] != "b2" {
+		t.Fatalf("call 2 = %v, want [b2]", got)
+	}
+
+	// The snapshots the hook saw are what the file holds.
+	if got := idsOf(Load(dir).Snapshot()); len(got) != 1 || got[0] != "b2" {
+		t.Fatalf("reloaded snapshot = %v, want [b2]", got)
+	}
+}
+
+func idsOf(snapshot []Entry) []string {
+	out := make([]string, 0, len(snapshot))
+	for _, e := range snapshot {
+		out = append(out, e.AgentID)
+	}
+	return out
+}

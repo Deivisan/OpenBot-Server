@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
+	"github.com/Deivisan/OpenBot-Server/go/internal/hidden"
 	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
 	"github.com/Deivisan/OpenBot-Server/go/internal/skills"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
@@ -427,6 +428,55 @@ func TestChangedEventsReachAuthenticatedPeers(t *testing.T) {
 	}
 	if routinesPayload["sequence"] != float64(3) {
 		t.Fatalf("third event sequence %v, want 3", routinesPayload["sequence"])
+	}
+}
+
+// TestHiddenAgentsChangedReachesAuthenticatedPeers proves a
+// hidden-agents-changed map flows through the glue to an
+// authenticated peer on the events channel, in sequence, carrying
+// the full snapshot (not just a signal).
+func TestHiddenAgentsChangedReachesAuthenticatedPeers(t *testing.T) {
+	account := newFakeAccount("host-1", "session-1", "")
+	g, br := testGlue(t, account)
+	clientPriv, clientPubPEM := pairPeer(t, g, "peer-1", "session-1")
+	account.clientPubPEM = clientPubPEM
+	authPeer(t, g, br, account, "peer-1", clientPriv, clientPubPEM)
+
+	ev, err := hidden.NewChangedEvent([]hidden.Entry{
+		{AgentID: "a1", HiddenAt: "2026-12-09T00:00:00Z"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.EmitMap(ev.Map())
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		// event-reset (sequence 1) already went out at auth; the
+		// hidden-agents-changed event follows it.
+		if len(br.sentFrames(webrtc.ChannelEvents)) >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	frames := br.sentFrames(webrtc.ChannelEvents)
+	if len(frames) < 2 {
+		t.Fatalf("event frames = %d, want 2 (event-reset + hidden-agents-changed)", len(frames))
+	}
+	payload, _ := frames[1]["payload"].(map[string]any)
+	if payload["type"] != "hidden-agents-changed" {
+		t.Fatalf("second event = %v, want hidden-agents-changed", payload)
+	}
+	if payload["sequence"] != float64(2) {
+		t.Fatalf("second event sequence %v, want 2", payload["sequence"])
+	}
+	agents, ok := payload["agents"].([]any)
+	if !ok || len(agents) != 1 {
+		t.Fatalf("agents = %v, want 1 entry", payload["agents"])
+	}
+	entry, ok := agents[0].(map[string]any)
+	if !ok || entry["agentId"] != "a1" || entry["hiddenAt"] != "2026-12-09T00:00:00Z" {
+		t.Fatalf("agents[0] = %v, want a1 with its hiddenAt", agents[0])
 	}
 }
 

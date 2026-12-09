@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"github.com/Deivisan/OpenBot-Server/go/internal/hidden"
 	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
 	"github.com/Deivisan/OpenBot-Server/go/internal/skills"
@@ -31,6 +32,10 @@ import (
 //     mutation (enqueue, reorder, update, edit begin/save/cancel,
 //     promote) and the drain worker after each finished entry, so the
 //     one closure covers all producers.
+//   - admin.go AttachAdmin: capture the hidden store, set
+//     `store.OnChanged = d.emitHiddenAgentsChanged`, then
+//     `d.router.WithHiddenAgents(store)`. The hook fires from
+//     Store.Set after the persist, so the set route needs no change.
 //
 // The hooks are method values bound to the daemon, so they read
 // d.remoteGlue at call time: attaching them before the glue exists is
@@ -88,4 +93,24 @@ func (d *Daemon) emitQueueChanged(agentID string, snap queue.Snapshot) {
 		return
 	}
 	d.logf("daemon: queue changed agent=%s deliveries=%d", agentID, len(snap.Deliveries))
+}
+
+// emitHiddenAgentsChanged broadcasts one `hidden-agents-changed`
+// event (`agent-hidden-v1`: `{type, agents}` — the full new snapshot,
+// not just a signal) after the hidden list changes. The app replaces
+// its hidden-agents view from the payload. An invalid snapshot is
+// logged and dropped, never sent. Without a bridge the event goes to
+// the log. The hook fires from Store.Set only when the membership
+// actually changed, so a no-op set emits nothing (Bun parity).
+func (d *Daemon) emitHiddenAgentsChanged(snapshot []hidden.Entry) {
+	ev, err := hidden.NewChangedEvent(snapshot)
+	if err != nil {
+		d.logf("daemon: hidden agents changed: invalid snapshot: %v", err)
+		return
+	}
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(ev.Map())
+		return
+	}
+	d.logf("daemon: hidden agents changed agents=%d", len(snapshot))
 }

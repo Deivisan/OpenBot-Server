@@ -42,6 +42,17 @@ type Store struct {
 	path string
 	mu   sync.Mutex
 	byID map[string]Entry
+
+	// OnChanged, when set, is called after Set changes the
+	// membership (an agent is hidden or unhidden) and the new
+	// snapshot is persisted. It is not called when Set leaves the
+	// membership unchanged (re-hiding an already-hidden agent,
+	// unhiding an agent that is not hidden) or when the persist
+	// fails. The hook receives the new snapshot (sorted by id) and
+	// runs after the store lock is released, so it must not call
+	// back into the store. Set it once at startup, before the first
+	// Set — the daemon wires it to the bridge event emitter.
+	OnChanged func(snapshot []Entry)
 }
 
 // Load opens the store in userData. A missing file is an empty list; a
@@ -109,16 +120,30 @@ func (s *Store) Set(agentID string, hidden bool) ([]Entry, error) {
 		return nil, fmt.Errorf("hidden: invalid agent id")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	_, exists := s.byID[agentID]
+	// The Bun host emits hidden-agents-changed only when the flag
+	// actually changes (AgentService.setAgentHidden returns the
+	// snapshot without emitting when isHidden == input.hidden), so
+	// the hook fires on membership change only. Re-hiding an
+	// already-hidden agent still refreshes its timestamp below —
+	// that is store-internal and emits nothing.
+	changed := (hidden && !exists) || (!hidden && exists)
 	if hidden {
 		s.byID[agentID] = Entry{AgentID: agentID, HiddenAt: time.Now().UTC().Format(time.RFC3339)}
 	} else {
 		delete(s.byID, agentID)
 	}
 	if err := s.saveLocked(); err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
-	return s.snapshotLocked(), nil
+	snapshot := s.snapshotLocked()
+	hook := s.OnChanged
+	s.mu.Unlock()
+	if changed && hook != nil {
+		hook(snapshot)
+	}
+	return snapshot, nil
 }
 
 func (s *Store) snapshotLocked() []Entry {
