@@ -93,9 +93,10 @@ func TestConnectCentralAuthSlack(t *testing.T) {
 	if tok := r.tokens[PlatformSlack]["T9"]; tok != "xoxb-9" {
 		t.Fatalf("stored token = %q, want the opened bot token", tok)
 	}
-	// The nonce is spent: a second complete fails.
-	if _, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, sealed); err == nil {
-		t.Fatal("second complete with a spent nonce succeeded")
+	// The nonce is spent: a second complete is not accepted, but it
+	// is not an error either (Bun: 200 {accepted:false}).
+	if ok, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, sealed); err != nil || ok {
+		t.Fatalf("second complete with a spent nonce = (%v, %v), want (false, nil)", ok, err)
 	}
 	// Reconnect issues a fresh page for the linked workspace.
 	if _, err := r.Reconnect(ctx, PlatformSlack, "T9"); err != nil {
