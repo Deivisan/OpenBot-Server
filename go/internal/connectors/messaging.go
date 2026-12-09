@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/account"
+	"github.com/Deivisan/OpenBot-Server/go/internal/files"
 	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 )
 
@@ -314,21 +315,36 @@ type Registry struct {
 	// wait and return at once. The daemon leaves it nil.
 	TelegramSleep func(ctx context.Context, d time.Duration) error
 	// TurnRunner runs one agent turn for an inbound Telegram message
-	// and returns the reply text and final status. The daemon wires
-	// it to the turn driver (SendMessage: the agent's first task
-	// thread, default timeout). It is the fallback when the
-	// per-chat threads are not wired; nil means inbound Telegram
-	// messages are dropped with a warning unless TurnRunnerToThread
-	// serves them. A turn-busy failure surfaces as the teamapi
-	// turn_busy error, and the transport posts the busy text for it.
-	TurnRunner func(ctx context.Context, agentID, text string) (reply, status string, err error)
+	// and returns the reply text and final status. draftIDs are
+	// attachment drafts from the file store (downloaded inbound
+	// files, Bun #download); they ride the prompt like /messages
+	// drafts. The daemon wires it to the turn driver
+	// (SendMessageWithFiles: the agent's first task thread, default
+	// timeout). It is the fallback when the per-chat threads are
+	// not wired; nil means inbound Telegram messages are dropped
+	// with a warning unless TurnRunnerToThread serves them. A
+	// turn-busy failure surfaces as the teamapi turn_busy error,
+	// and the transport posts the busy text for it.
+	TurnRunner func(ctx context.Context, agentID, text string, draftIDs []string) (reply, status string, err error)
 	// TurnRunnerToThread runs one agent turn on a specific thread
-	// and returns the reply text and final status. The daemon wires
-	// it to the turn driver (SendMessageToThread, default timeout)
-	// together with MessagingThreads: the transport resolves the
-	// per-chat link thread and runs the turn on it. Nil means the
-	// transport falls back to TurnRunner.
-	TurnRunnerToThread func(ctx context.Context, agentID, threadID, text string) (reply, status string, err error)
+	// and returns the reply text and final status. draftIDs are
+	// attachment drafts from the file store. The daemon wires it
+	// to the turn driver (SendMessageToThreadWithFiles, default
+	// timeout) together with MessagingThreads: the transport
+	// resolves the per-chat link thread and runs the turn on it.
+	// Nil means the transport falls back to TurnRunner.
+	TurnRunnerToThread func(ctx context.Context, agentID, threadID, text string, draftIDs []string) (reply, status string, err error)
+	// Files stages downloaded inbound Telegram files as attachment
+	// drafts (Bun MessagingService.#download staging). Nil means
+	// the transport cannot stage files: inbound files stay names
+	// in the text, as before. The daemon wires the host file store
+	// here.
+	Files *files.Store
+	// TelegramFileDownload fetches one Telegram file from the
+	// Signal relay into dest (Bun ingress.telegram.download). Nil
+	// means no download: files stay names in the text. The daemon
+	// wires it from ingress.Ingress.DownloadTelegramFile.
+	TelegramFileDownload func(ctx context.Context, fileToken, dest string, maxBytes int64) error
 	// MessagingThreads is the threads store the Telegram transport
 	// resolves per-chat threads against (Bun MessagingStore).
 	// The daemon wires it to the teamapi SQLStore; nil means the

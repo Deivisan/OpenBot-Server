@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -85,6 +86,15 @@ type fakeSignal struct {
 	sendMalformed bool
 	callReplies   map[string]func() map[string]any
 	routesReplies []string
+	// fileBytes serves the Telegram file relay path
+	// /v1/telegram/files/<token> (Bun downloadTelegramFile): the
+	// token maps to the file bytes. fileStatus overrides the
+	// status for every file request (0 = 200 / 404 for unknown
+	// tokens). "tok-chunked" streams 20 bytes with no
+	// Content-Length (chunked) so the streaming byte cap is
+	// exercised; "tok-redir" redirects to tok-1.
+	fileBytes  map[string][]byte
+	fileStatus int
 }
 
 func newFakeSignal(t *testing.T) *fakeSignal {
@@ -95,6 +105,42 @@ func newFakeSignal(t *testing.T) *fakeSignal {
 	}
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The Telegram file relay shares this origin (Bun
+		// signalHttpOrigin): file requests are plain HTTP, the
+		// Signal socket is the websocket upgrade.
+		if strings.HasPrefix(r.URL.Path, telegramFilesPath+"/") {
+			token := strings.TrimPrefix(r.URL.Path, telegramFilesPath+"/")
+			if token == "tok-redir" {
+				http.Redirect(w, r, telegramFilesPath+"/tok-1", http.StatusFound)
+				return
+			}
+			if token == "tok-chunked" {
+				// No Content-Length: chunked body, so only the
+				// streaming byte cap can stop the download.
+				flusher, _ := w.(http.Flusher)
+				_, _ = w.Write([]byte("0123456789"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				_, _ = w.Write([]byte("0123456789"))
+				return
+			}
+			f.mu.Lock()
+			body, ok := f.fileBytes[token]
+			status := f.fileStatus
+			f.mu.Unlock()
+			if status != 0 {
+				w.WriteHeader(status)
+				return
+			}
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			_, _ = w.Write(body)
+			return
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return

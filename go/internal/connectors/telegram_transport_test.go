@@ -25,12 +25,13 @@ type fakeTurnRunner struct {
 }
 
 type turnCall struct {
-	agentID string
-	text    string
+	agentID  string
+	text     string
+	draftIDs []string
 }
 
-func (f *fakeTurnRunner) run(_ context.Context, agentID, text string) (string, string, error) {
-	f.calls = append(f.calls, turnCall{agentID: agentID, text: text})
+func (f *fakeTurnRunner) run(_ context.Context, agentID, text string, draftIDs []string) (string, string, error) {
+	f.calls = append(f.calls, turnCall{agentID: agentID, text: text, draftIDs: draftIDs})
 	return f.reply, f.status, f.err
 }
 

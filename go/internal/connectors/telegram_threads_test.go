@@ -56,10 +56,11 @@ type threadCall struct {
 	agentID  string
 	threadID string
 	text     string
+	draftIDs []string
 }
 
-func (f *fakeThreadRunner) run(_ context.Context, agentID, threadID, text string) (string, string, error) {
-	f.calls = append(f.calls, threadCall{agentID: agentID, threadID: threadID, text: text})
+func (f *fakeThreadRunner) run(_ context.Context, agentID, threadID, text string, draftIDs []string) (string, string, error) {
+	f.calls = append(f.calls, threadCall{agentID: agentID, threadID: threadID, text: text, draftIDs: draftIDs})
 	return f.reply, f.status, f.err
 }
 

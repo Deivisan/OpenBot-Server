@@ -1029,6 +1029,28 @@ func (d *Driver) SendMessageWithFiles(ctx context.Context, agentID, text string,
 	if threadID == "" {
 		return "", "", "", ErrAgentNotFound
 	}
+	return d.sendMessageOnThreadWithFiles(ctx, agentID, threadID, text, attachments, timeout)
+}
+
+// SendMessageToThreadWithFiles runs one chat message with attachment
+// drafts on a specific thread (the per-thread SendMessageWithFiles:
+// a messaging link thread, which is a plain projection_threads row).
+// The drafts resolve and ride the prompt exactly like
+// SendMessageWithFiles; only the thread selection differs.
+func (d *Driver) SendMessageToThreadWithFiles(ctx context.Context, agentID, threadID, text string, draftIDs []string, timeout time.Duration) (turnID, status, reply string, err error) {
+	attachments, err := d.resolveDrafts(draftIDs)
+	if err != nil {
+		return "", "", "", err
+	}
+	if _, err := validateTurnText(text, len(attachments) > 0); err != nil {
+		return "", "", "", err
+	}
+	return d.sendMessageOnThreadWithFiles(ctx, agentID, threadID, text, attachments, timeout)
+}
+
+// sendMessageOnThreadWithFiles starts one turn with attachments on
+// the given thread and waits for it.
+func (d *Driver) sendMessageOnThreadWithFiles(ctx context.Context, agentID, threadID, text string, attachments []Attachment, timeout time.Duration) (turnID, status, reply string, err error) {
 	turnID, err = d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{Timeout: timeout, Attachments: attachments})
 	if err != nil {
 		return "", "", "", err

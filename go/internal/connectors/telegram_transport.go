@@ -787,7 +787,10 @@ func (r *Registry) deliverTelegramUpdate(ctx context.Context, d ingress.Delivery
 // receiveTelegramMessage runs one inbound message through the
 // orchestrator agent and posts the reply (Bun #receive). The agent
 // is the connection's orchestrator; with none assigned the adapter
-// posts the telegramNoAgent text. With the threads store wired the
+// posts the telegramNoAgent text. The message's own files are
+// downloaded first and ride the turn as attachment drafts (Bun
+// #download); a file that does not arrive stays a name in the
+// text, with the Bun note saying why. With the threads store wired the
 // turn runs on the chat's own thread (Bun MessagingThreads.receive
 // over the link store); without it, or when the link lookup fails,
 // it falls back to the agent's first task thread through
@@ -826,13 +829,22 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	// thread: the link lookup is local SQLite, but the reaction
 	// should not wait on it.
 	react("received", true)
+	// Download the message's own files before the turn: the turn
+	// carries their drafts (Bun #download before
+	// threads.receive). A file that does not arrive stays a name
+	// in the text, with the Bun note saying why, and the turn
+	// still runs.
+	draftIDs, skipped := r.telegramDownloadFiles(ctx, conn, msg.files)
+	if note := telegramMissingFilesNote(skipped); note != "" {
+		text = text + "\n\n" + note
+	}
 	threadID := r.telegramThreadFor(ctx, conn, agentID, msg)
 	var reply string
 	var err error
 	if threadID != "" {
-		reply, _, err = r.TurnRunnerToThread(ctx, agentID, threadID, text)
+		reply, _, err = r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
 	} else if r.TurnRunner != nil {
-		reply, _, err = r.TurnRunner(ctx, agentID, text)
+		reply, _, err = r.TurnRunner(ctx, agentID, text, draftIDs)
 	} else {
 		// The link lookup failed and there is no legacy runner
 		// to fall back to: nothing to run the turn on.

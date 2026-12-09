@@ -1968,3 +1968,68 @@ func TestRoutinesExecutor(t *testing.T) {
 		t.Fatalf("Execute with BotID fallback: %v", err)
 	}
 }
+
+// TestSendMessageToThreadWithFiles is the per-thread
+// SendMessageWithFiles (a messaging link thread, which is a plain
+// projection_threads row): the drafts resolve and ride the prompt
+// exactly like SendMessageWithFiles; only the thread selection
+// differs.
+func TestSendMessageToThreadWithFiles(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+
+	link, err := s.EnsureMessagingLink(ctx, teamapi.MessagingLinkInput{
+		ConnectionID: "telegram:111", AgentID: "a1",
+		PlatformChannelID: "111", ThreadKey: "dm", Title: "Deivi",
+	})
+	if err != nil {
+		t.Fatalf("EnsureMessagingLink: %v", err)
+	}
+
+	textID := stageDraft(t, f, "t1", "nota.txt", "text/plain", []byte("hello attachment"))
+	imgID := stageDraft(t, f, "t2", "photo.png", "image/png", []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
+
+	turnID, status, reply, err := d.SendMessageToThreadWithFiles(ctx, "a1", link.ThreadID, "look at these", []string{textID, imgID}, 0)
+	if err != nil {
+		t.Fatalf("SendMessageToThreadWithFiles: %v", err)
+	}
+	if status != StatusCompleted {
+		t.Fatalf("status = %q, want completed", status)
+	}
+	for _, want := range []string{
+		"look at these",
+		"Attached local files:",
+		"- nota.txt: ",
+		"- photo.png: ",
+		"Attached local file: ",
+		"[image:image/png]",
+	} {
+		if !strings.Contains(reply, want) {
+			t.Fatalf("reply = %q, want it to contain %q", reply, want)
+		}
+	}
+	msg := persistedUserMessage(t, s, turnID)
+	if msg["text"] != "look at these" {
+		t.Fatalf("persisted text = %v, want the user text without the header", msg["text"])
+	}
+	atts, _ := msg["attachments"].([]any)
+	if len(atts) != 2 {
+		t.Fatalf("persisted attachments = %v, want 2", msg["attachments"])
+	}
+	// The turn ran on the link thread, not the first task thread.
+	rows, err := s.ListMessages(ctx, link.ThreadID, nil, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	found := false
+	for _, row := range rows {
+		if row.Author == "user" && strings.Contains(row.MessageJSON, "look at these") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no user message on link thread %s", link.ThreadID)
+	}
+}

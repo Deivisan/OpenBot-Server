@@ -160,6 +160,11 @@ type Ingress struct {
 	routeRetry      bool
 	failedSignal    string
 
+	// signalURL is the Signal URL from the last successful ticket
+	// issue; DownloadTelegramFile derives its HTTP origin from it.
+	// Empty until the ingress first connects.
+	signalURL string
+
 	// OnDelivery receives every telegram-delivery update, in read
 	// order, synchronously in the read loop. The handler must not
 	// block: the socket stalls while it runs.
@@ -444,6 +449,9 @@ func (in *Ingress) open() bool {
 		in.setState(StateUnavailable, FailureNone)
 		return false
 	}
+	in.mu.Lock()
+	in.signalURL = signalURL
+	in.mu.Unlock()
 
 	// Issue the telegram route before opening the socket, like the
 	// Bun #issueOpening: a missing route does not block the socket

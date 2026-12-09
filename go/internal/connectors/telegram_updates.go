@@ -59,8 +59,10 @@ type telegramReplyRef struct {
 }
 
 // telegramInboundFile is one file attached to a message (Bun
-// InboundFile). The Go transport does not download files into the
-// turn; the names ride as the message text when there is no text.
+// InboundFile). The Go transport downloads the message's own files
+// into attachment drafts for the turn (Bun #download); a file that
+// does not arrive stays a name in the text, with the Bun note
+// saying why. id is the file_id the getFile call resolves.
 type telegramInboundFile struct {
 	id       string
 	name     string

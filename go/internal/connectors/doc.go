@@ -53,7 +53,11 @@
 // the threads store is not wired), and Registry.TurnRunnerToThread
 // with Registry.MessagingThreads (per-chat threads in
 // projection_messaging_threads) run the turn on the chat's own
-// thread.
+// thread. Inbound files are downloaded first (getFile through the
+// ingress call, then the relay download into attachment drafts,
+// Bun #download) and ride the turn as drafts; a file that does
+// not arrive stays a name in the text, with the Bun note saying
+// why, and the turn still runs.
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
 //     code (only the user code and the verification URI are loggable).
