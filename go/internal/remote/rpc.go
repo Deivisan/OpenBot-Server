@@ -1,0 +1,294 @@
+package remote
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/url"
+	"os"
+	"strings"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
+)
+
+// RPC dispatches http.request frames from an authenticated peer to the
+// Team API Router (or a reference handler for the routes the Router
+// does not serve), and answers on the rpc channel. Each frame runs in
+// its own goroutine: a chat turn blocks its RPC in the Router for up to
+// 240s, and an interrupt arriving on the same channel must still get
+// through. Unauthenticated peers get an error frame, never a dispatch.
+//
+// The raw path may carry a query string (the app posts attachments as
+// POST /v1/attachments?name=...); the query is stripped before routing
+// (Rust rpc.rs parity: raw_path.split('?')) and the name is read from
+// it for the upload.
+
+// handleRPC routes one rpc-channel text frame.
+func (g *Glue) handleRPC(peerID, text string) {
+	var frame map[string]any
+	if err := json.Unmarshal([]byte(text), &frame); err != nil {
+		return
+	}
+	typ, _ := frame["type"].(string)
+	switch typ {
+	case "auth-init":
+		g.handleAuthInit(peerID, frame)
+	case "auth-complete":
+		g.handleAuthComplete(peerID, frame)
+	case "request":
+		g.handleRequest(peerID, frame)
+	}
+}
+
+// handleRequest dispatches one http.request frame.
+func (g *Glue) handleRequest(peerID string, frame map[string]any) {
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		return
+	}
+	var req webrtc.RPCRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return
+	}
+	requestID := req.RequestID
+
+	g.mu.Lock()
+	p, ok := g.peers[peerID]
+	authed := ok && p.authenticated
+	g.mu.Unlock()
+	if !authed {
+		// Events and rpc are only delivered post-auth (AGENTS.md).
+		raw, _ := webrtc.MarshalRPCError(requestID, "unauthenticated", "peer is not authenticated")
+		_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
+		return
+	}
+
+	// Strip the query string before routing; the upload name comes
+	// from it (see the package note).
+	rawPath := req.Payload.Path
+	path := rawPath
+	var query url.Values
+	if i := strings.IndexByte(rawPath, '?'); i >= 0 {
+		path = rawPath[:i]
+		if u, err := url.Parse(rawPath); err == nil {
+			query = u.Query()
+		}
+	}
+	body := req.Payload.Body
+	bodyTransferID := req.Payload.BodyTransferID
+	if bodyTransferID == "" {
+		var parsed struct {
+			BodyTransferID string `json:"bodyTransferId"`
+		}
+		_ = json.Unmarshal(body, &parsed)
+		bodyTransferID = parsed.BodyTransferID
+	}
+
+	status, bodyOut, file, after := g.dispatch(peerID, req.Payload.Method, path, query, body, bodyTransferID)
+	resp := webrtc.RPCResponse{
+		Version:   2,
+		Type:      "response",
+		RequestID: requestID,
+		Result:    &webrtc.RPCResult{Status: status, File: file},
+	}
+	if bodyOut != nil {
+		encoded, err := json.Marshal(bodyOut)
+		if err != nil {
+			raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error())
+			_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
+			return
+		}
+		resp.Result.Body = encoded
+	}
+	raw, err = json.Marshal(resp)
+	if err != nil {
+		raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error())
+		_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
+		return
+	}
+	_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
+	if after != nil {
+		after()
+	}
+}
+
+// dispatchResult is one dispatch outcome.
+type dispatchResult struct {
+	status int
+	body   any
+	file   *webrtc.FileMeta // download metadata (goes in result.file, not body)
+	after  func()           // run after the RPC response is sent
+}
+
+// dispatch routes one http.request: reference handlers (REF) first for
+// the routes the Router does not serve, then the Router. messages and
+// interrupt are Router routes (turn driver) — they are NOT recreated
+// here.
+func (g *Glue) dispatch(peerID, method, path string, query url.Values, body json.RawMessage, bodyTransferID string) (int, any, *webrtc.FileMeta, func()) {
+	// REF: compatibility (the Router has only the Compatibility()
+	// method, no route).
+	if method == "GET" && path == "/v1/compatibility" {
+		return 200, g.router.Compatibility(), nil, nil
+	}
+	// REF: conversation-page (Router serves POST /v1/agent-tasks/read;
+	// this wraps it with pageInfo).
+	if method == "POST" && path == "/v1/conversation-page" {
+		return g.refConversationPage(body)
+	}
+	// REF: attachments (no routes in the Router yet).
+	if method == "POST" && path == "/v1/attachments" {
+		return g.refAttachmentUpload(query, body, bodyTransferID)
+	}
+	if method == "GET" && strings.HasPrefix(path, "/v1/attachments/") {
+		id := strings.TrimPrefix(path, "/v1/attachments/")
+		return g.refAttachmentDownload(peerID, id)
+	}
+	// REF: sidebar-folders (no route in the Router yet; the daemon
+	// does not expose the extras layout store, so the list is empty.
+	// Documented gap — PERGUNTA: serve it from the real store?)
+	if method == "POST" && path == "/v1/sidebar-folders" {
+		return 200, map[string]any{"folders": []any{}}, nil, nil
+	}
+
+	// Everything else goes to the Router (served routes + honest 400s).
+	res := g.router.Dispatch(context.Background(), method, path, body)
+	return res.Status, res.Body, nil, nil
+}
+
+// refConversationPage wraps the Router's POST /v1/agent-tasks/read with
+// pageInfo. REF: the production route table must serve
+// POST /v1/conversation-page (or the app must use agent-tasks/read).
+func (g *Glue) refConversationPage(body json.RawMessage) (int, any, *webrtc.FileMeta, func()) {
+	res := g.router.Dispatch(context.Background(), "POST", "/v1/agent-tasks/read", body)
+	if res.Status != 200 {
+		return res.Status, res.Body, nil, nil
+	}
+	encoded, err := json.Marshal(res.Body)
+	if err != nil {
+		return 500, map[string]any{"error": err.Error()}, nil, nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal(encoded, &out); err != nil {
+		return 500, map[string]any{"error": err.Error()}, nil, nil
+	}
+	out["pageInfo"] = map[string]any{"hasMoreOlder": false, "hasMoreNewer": false}
+	return 200, out, nil, nil
+}
+
+// refAttachmentUpload registers a staged upload as an attachment. The
+// name comes from the ?name= query (the app's shape), then the body,
+// then the staged file name. A staged upload that is unknown or
+// incomplete answers 409 so the phone retries (app_sim semantics);
+// the store verified size and sha256 when the upload completed.
+func (g *Glue) refAttachmentUpload(query url.Values, body json.RawMessage, bodyTransferID string) (int, any, *webrtc.FileMeta, func()) {
+	var parsed struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	name := ""
+	if query != nil {
+		name = query.Get("name")
+	}
+	if name == "" {
+		name = parsed.Name
+	}
+	staged, ok := g.files.TakeStaged(bodyTransferID)
+	if !ok {
+		return 409, map[string]any{"error": "staged upload incomplete"}, nil, nil
+	}
+	summary, fault := g.files.SaveAttachment(staged, name, staged.Mime)
+	if fault != nil {
+		if fault.Code == "invalid_name" {
+			return 400, map[string]any{"error": fault.Message}, nil, nil
+		}
+		return 500, map[string]any{"error": fault.Message}, nil, nil
+	}
+	return 201, summary, nil, nil
+}
+
+// refAttachmentDownload returns the file metadata on rpc and streams
+// the bytes over the files channel after the response (the `after`
+// callback). REF: the production route must serve from the attachment
+// store.
+func (g *Glue) refAttachmentDownload(peerID, id string) (int, any, *webrtc.FileMeta, func()) {
+	att, ok := g.files.Attachment(id)
+	if !ok {
+		return 404, map[string]any{"error": "attachment_not_found"}, nil, nil
+	}
+	transferID := "dl-" + randHex(6)
+	return 200, nil, &webrtc.FileMeta{Size: int64(att.Size), Name: att.Name}, func() {
+		// Stream the file over the files channel (chunks + file-complete).
+		f, err := os.Open(att.Path)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		const chunkSize = 64 * 1024
+		buf := make([]byte, chunkSize)
+		var off uint64
+		for {
+			n, err := f.Read(buf)
+			if n > 0 {
+				chunk := webrtc.EncodeFileChunk(transferID, off, buf[:n])
+				_ = g.b.Send(peerID, webrtc.ChannelFiles, chunk)
+				off += uint64(n)
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return
+			}
+		}
+		g.sendJSON(peerID, webrtc.ChannelFiles, map[string]any{
+			"version": 2, "type": "file-complete", "transferId": transferID,
+		})
+	}
+}
+
+// handleFileText routes one files-channel text frame through the
+// files.Store (file-open / file-complete / file-cancel) and sends the
+// replies back on the files channel. Gated on auth: the phone only
+// uploads after authenticating (a deviation from the harness, which
+// processes file frames regardless).
+func (g *Glue) handleFileText(peerID, text string) {
+	g.mu.Lock()
+	p, ok := g.peers[peerID]
+	authed := ok && p.authenticated
+	g.mu.Unlock()
+	if !authed {
+		return
+	}
+	var frame map[string]any
+	if err := json.Unmarshal([]byte(text), &frame); err != nil {
+		return
+	}
+	for _, reply := range g.files.Control(frame) {
+		g.sendJSON(peerID, webrtc.ChannelFiles, reply)
+	}
+}
+
+// handleFileChunk routes one files-channel binary chunk through the
+// files.Store and sends the replies back on the files channel.
+// Gated on auth, like handleFileText.
+func (g *Glue) handleFileChunk(peerID string, data []byte) {
+	g.mu.Lock()
+	p, ok := g.peers[peerID]
+	authed := ok && p.authenticated
+	g.mu.Unlock()
+	if !ok || !authed {
+		return
+	}
+	for _, reply := range g.files.Chunk(data) {
+		g.sendJSON(peerID, webrtc.ChannelFiles, reply)
+	}
+}
+
+// randHex returns n random hex characters.
+func randHex(n int) string {
+	b := make([]byte, (n+1)/2)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)[:n]
+}
