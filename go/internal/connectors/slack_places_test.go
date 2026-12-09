@@ -141,6 +141,10 @@ func TestSlackTransportChannelTitleUsesPlaceName(t *testing.T) {
 
 	ctx := context.Background()
 	event := slackMessageEvent(testSlackChannelID, "U1", "hi there")
+	// A plain channel message never reaches the agent (Bun drops
+	// it unless it mentions the bot or answers in an existing
+	// thread): the event must be an app_mention to run a turn.
+	event["type"] = "app_mention"
 	ans := r.HandleSlackDelivery(ctx, ingressSlackDelivery(testSlackTeamID, "events", slackEventsDelivery(testSlackTeamID, event)))
 	if ans.Status != 200 {
 		t.Fatalf("delivery status = %d, want 200", ans.Status)
@@ -161,6 +165,7 @@ func TestSlackTransportChannelTitleUsesPlaceName(t *testing.T) {
 	// A second message in the same channel reuses the cache: no
 	// new conversations.info call.
 	event2 := slackMessageEvent(testSlackChannelID, "U1", "again")
+	event2["type"] = "app_mention"
 	event2["ts"] = "1700000000.000200"
 	body2 := slackEventsBody(testSlackTeamID, event2)
 	body2["event_id"] = "Ev02"
@@ -248,6 +253,10 @@ func TestSlackTransportChannelTitleFallsBackToWorkspace(t *testing.T) {
 
 	ctx := context.Background()
 	event := slackMessageEvent(testSlackChannelID, "U1", "hi there")
+	// A plain channel message never reaches the agent (Bun drops
+	// it unless it mentions the bot or answers in an existing
+	// thread): the event must be an app_mention to run a turn.
+	event["type"] = "app_mention"
 	ans := r.HandleSlackDelivery(ctx, ingressSlackDelivery(testSlackTeamID, "events", slackEventsDelivery(testSlackTeamID, event)))
 	if ans.Status != 200 {
 		t.Fatalf("delivery status = %d, want 200", ans.Status)
