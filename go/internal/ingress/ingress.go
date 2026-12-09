@@ -83,6 +83,13 @@ type Config struct {
 	CallTimeout  time.Duration
 	ReadyWait    time.Duration
 	PingInterval time.Duration
+
+	// CloseSpread caps the extra random spread added to the
+	// reconnect delay after an online socket ends (Bun spreads
+	// the reconnect to avoid a thundering herd). Zero means
+	// onlineCloseSpreadMax; tests set it small so reconnects
+	// stay fast and deterministic.
+	CloseSpread time.Duration
 }
 
 type callResult struct {
@@ -329,7 +336,11 @@ func (in *Ingress) nextBackoff() time.Duration {
 	}
 	delay := time.Duration(float64(in.backoff) * (0.5 + rand.Float64()/2))
 	if in.wasOnline {
-		delay += time.Duration(rand.Int63n(int64(onlineCloseSpreadMax)))
+		spread := in.cfg.CloseSpread
+		if spread == 0 {
+			spread = onlineCloseSpreadMax
+		}
+		delay += time.Duration(rand.Int63n(int64(spread)))
 	}
 	return delay
 }
@@ -494,7 +505,7 @@ func (in *Ingress) dial(ctx context.Context, url string) (*websocket.Conn, error
 // deadline fires, or the ingress stops. It owns the socket's read
 // side; the caller owns the write side (send + ping).
 func (in *Ingress) readLoop(conn *websocket.Conn) {
-	_ = conn.SetReadLimit(defaultHandshakeMax)
+	conn.SetReadLimit(defaultHandshakeMax)
 	_ = conn.SetReadDeadline(time.Now().Add(defaultPongTimeout))
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(defaultPongTimeout))
@@ -674,8 +685,11 @@ func (in *Ingress) scheduleRetryRoutes() {
 		return
 	}
 	in.routeRetry = true
-	delay := in.nextBackoff()
 	in.mu.Unlock()
+	// nextBackoff locks in.mu itself: it must be computed after the
+	// unlock above, or this goroutine deadlocks on the mutex (the
+	// read loop would hold it forever and Stop would never return).
+	delay := in.nextBackoff()
 	go func() {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()

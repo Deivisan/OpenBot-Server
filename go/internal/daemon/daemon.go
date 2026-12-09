@@ -29,6 +29,7 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
 	"github.com/Deivisan/OpenBot-Server/go/internal/connectors"
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
+	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 	"github.com/Deivisan/OpenBot-Server/go/internal/push"
 	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 	"github.com/Deivisan/OpenBot-Server/go/internal/remote"
@@ -77,6 +78,10 @@ type Daemon struct {
 
 	// remoteGlue is the Signal bridge (nil when Config.Account is nil).
 	remoteGlue *remote.Glue
+
+	// telegramIngress is the Telegram Signal ingress (nil when the
+	// account client does not satisfy the ingress Account surface).
+	telegramIngress *ingress.Ingress
 
 	// ctx is the daemon lifetime: the queue drain workers and the
 	// routines scheduler loop run under it, and Close cancels it.
@@ -174,6 +179,18 @@ func New(cfg Config) (*Daemon, error) {
 		// sealed store.
 		svc.Messaging.SlackAPI = connectors.NewSlackWebAPI()
 		svc.Messaging.Logf = d.logf
+		// Telegram ingress: issues the route and stays online so the
+		// Telegram link gate (TelegramReady) can open. Only the real
+		// account client satisfies the ingress Account surface;
+		// anything else (test fakes) leaves the ingress off and the
+		// link stays held with the honest 500.
+		if acc, ok := cfg.Account.(ingress.Account); ok {
+			ing := ingress.New(ingress.Config{Account: acc, Logf: d.logf})
+			svc.Messaging.TelegramReady = ing.Available
+			ing.OnDelivery = svc.Messaging.NoteTelegramDelivery
+			d.telegramIngress = ing
+			ing.Acquire() // hold for the host lifetime; Close stops it
+		}
 		// Restore a token saved on disk (Bun-written files included);
 		// non-fatal like the Bun load, which catches and warns.
 		if err := svc.GitHub.Load(context.Background()); err != nil {
@@ -329,6 +346,9 @@ func (d *Daemon) Close() {
 	d.closeOnce.Do(func() {
 		if d.remoteGlue != nil {
 			d.remoteGlue.Stop()
+		}
+		if d.telegramIngress != nil {
+			d.telegramIngress.Stop()
 		}
 		if d.cancel != nil {
 			d.cancel()

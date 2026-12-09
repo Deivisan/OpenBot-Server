@@ -24,7 +24,8 @@ func testConfig() Config {
 		ReadyTimeout: 2 * time.Second,
 		CallTimeout:  2 * time.Second,
 		ReadyWait:    2 * time.Second,
-		PingInterval: time.Hour, // no pings in tests unless set
+		PingInterval: time.Hour,        // no pings in tests unless set
+		CloseSpread:  time.Millisecond, // reconnects stay fast
 	}
 }
 
@@ -440,7 +441,10 @@ func TestIngressMalformedMessageClosesSocket(t *testing.T) {
 	release := ing.Acquire()
 	defer ing.Stop()
 	defer release()
-	waitFor(t, 2*time.Second, "online", func() bool { return ing.State() == StateOnline })
+	// The fake answers ready and immediately sends the malformed
+	// frame, so the online window is shorter than any poll: wait
+	// for the first hello (the socket opened) instead of online.
+	waitFor(t, 2*time.Second, "first hello", func() bool { return fake.hellosCount() >= 1 })
 
 	// The malformed frame must close the socket (1002) and the run
 	// loop must redial with a fresh ticket.
