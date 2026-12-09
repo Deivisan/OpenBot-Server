@@ -28,6 +28,9 @@ const pageOrderKey = "COALESCE(group_start, created_at), COALESCE(group_first, o
 // pageOrderKeyDesc is the order key, descending.
 const pageOrderKeyDesc = "COALESCE(group_start, created_at) DESC, COALESCE(group_first, ordinal) DESC, COALESCE(group_id, '') DESC, COALESCE(turn_rank, 0) DESC, created_at DESC, ordinal DESC, message_id DESC"
 
+// pageOrderKeyAsc is the order key, ascending (chronological).
+const pageOrderKeyAsc = "COALESCE(group_start, created_at) ASC, COALESCE(group_first, ordinal) ASC, COALESCE(group_id, '') ASC, COALESCE(turn_rank, 0) ASC, created_at ASC, ordinal ASC, message_id ASC"
+
 // truncateChars cuts s to at most max runes. The Rust host truncates
 // message text and wire strings by char count (not bytes, not UTF-16
 // units) in the chat projections.

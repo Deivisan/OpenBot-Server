@@ -224,6 +224,29 @@ func (f *fakeStore) ListMessages(ctx context.Context, threadID string, before *O
 	return out, nil
 }
 
+func (f *fakeStore) ListMessagesFrom(ctx context.Context, threadID string, from *OrderKey, limit int) ([]MessageRow, error) {
+	visible := f.visibleMessages(threadID)
+	// Oldest-first by order key.
+	for i := 0; i < len(visible); i++ {
+		for j := i + 1; j < len(visible); j++ {
+			if visible[i].OrderKey().Compare(visible[j].OrderKey()) > 0 {
+				visible[i], visible[j] = visible[j], visible[i]
+			}
+		}
+	}
+	out := make([]MessageRow, 0, limit)
+	for _, row := range visible {
+		if from != nil && row.OrderKey().Compare(*from) < 0 {
+			continue
+		}
+		out = append(out, row)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 func (f *fakeStore) readStateForThread(taskID, threadID string) ReadState {
 	thread, ok := f.threads[threadID]
 	if !ok {

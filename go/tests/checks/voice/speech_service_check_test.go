@@ -46,6 +46,9 @@ func (stubStore) MessageRow(context.Context, string, string) (*teamapi.MessageRo
 func (stubStore) ListMessages(context.Context, string, *teamapi.OrderKey, int) ([]teamapi.MessageRow, error) {
 	return nil, nil
 }
+func (stubStore) ListMessagesFrom(context.Context, string, *teamapi.OrderKey, int) ([]teamapi.MessageRow, error) {
+	return nil, nil
+}
 func (stubStore) ReadState(context.Context, string, string) (teamapi.ReadState, error) {
 	return teamapi.ReadState{}, nil
 }

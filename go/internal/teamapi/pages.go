@@ -101,19 +101,18 @@ func conversationPage(store Store) Handler {
 				return Result{Status: http.StatusOK, Body: emptyPage()}, nil
 			}
 			key := anchor.OrderKey()
+			// Older side, newest-first, strictly below the anchor.
 			older, err := store.ListMessages(ctx, threadID, &key, limit+1)
 			if err != nil {
 				return Result{}, err
 			}
-			newerAll, err := store.ListMessages(ctx, threadID, nil, limit+1)
+			// Anchor side, oldest-first, at or after the anchor: the
+			// anchor itself first. ListMessagesFrom (not a newest-first
+			// fetch) so an old anchor is not dropped by the limit
+			// before it is ever reached.
+			newer, err := store.ListMessagesFrom(ctx, threadID, &key, limit+1)
 			if err != nil {
 				return Result{}, err
-			}
-			var newer []MessageRow
-			for _, row := range newerAll {
-				if row.OrderKey().Compare(key) >= 0 {
-					newer = append(newer, row)
-				}
 			}
 			olderTake := len(older)
 			if olderTake > limit/2 {
@@ -123,7 +122,7 @@ func conversationPage(store Store) Handler {
 			// Oldest-first: the olderTake newest older rows, then the
 			// room oldest newer rows (the anchor first).
 			olderPart := reverseRows(older[:olderTake])
-			newerPart := reverseRows(newer)
+			newerPart := newer
 			if len(newerPart) > room {
 				newerPart = newerPart[:room]
 			}

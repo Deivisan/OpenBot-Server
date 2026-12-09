@@ -46,6 +46,12 @@ import (
 //   - ListMessages lists message rows newest-first (page order key
 //     descending). before limits the page to rows strictly below that
 //     order key (nil = from the top); limit caps the rows returned.
+//   - ListMessagesFrom lists message rows oldest-first (page order
+//     key ascending) at or after the given order key (nil = from the
+//     bottom); limit caps the rows returned. It serves the `around`
+//     window, which ListMessages cannot reach: a newest-first fetch
+//     with a small limit drops an old anchor before the filter ever
+//     sees it.
 //   - ReadState / ListReadStates compute the read state
 //     (`{taskId, unreadCount, firstUnreadMessageId, throughMessageId}`):
 //     unread means visible non-user messages after the stored cursor
@@ -86,6 +92,7 @@ type Store interface {
 	TaskRow(ctx context.Context, agentID, taskID string) (Task, error)
 	MessageRow(ctx context.Context, threadID, messageID string) (*MessageRow, error)
 	ListMessages(ctx context.Context, threadID string, before *OrderKey, limit int) ([]MessageRow, error)
+	ListMessagesFrom(ctx context.Context, threadID string, from *OrderKey, limit int) ([]MessageRow, error)
 	ReadState(ctx context.Context, taskID, threadID string) (ReadState, error)
 	ListReadStates(ctx context.Context, agentID string) ([]ReadState, error)
 	MarkRead(ctx context.Context, taskID, threadID, throughID string) (ReadState, error)

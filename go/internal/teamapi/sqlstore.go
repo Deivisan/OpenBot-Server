@@ -601,6 +601,32 @@ func (s *SQLStore) ListMessages(ctx context.Context, threadID string, before *Or
 	return out, nil
 }
 
+// ListMessagesFrom lists message rows oldest-first at or after the given
+// order key (nil = from the bottom), mirroring ListMessages with the
+// comparison and the order flipped.
+func (s *SQLStore) ListMessagesFrom(ctx context.Context, threadID string, from *OrderKey, limit int) ([]MessageRow, error) {
+	query := "SELECT " + pageColumns + " FROM projection_thread_messages WHERE thread_id = ? AND " + pageVisibleFilter
+	args := []any{threadID}
+	if from != nil {
+		query += " AND (COALESCE(group_start, created_at), COALESCE(group_first, ordinal), COALESCE(group_id, ''), COALESCE(turn_rank, 0), created_at, ordinal, message_id) >= (?, ?, ?, ?, ?, ?, ?)"
+		args = append(args, from.GroupStart, from.GroupFirst, from.GroupID, from.TurnRank, from.CreatedAt, from.Ordinal, from.MessageID)
+	}
+	query += " ORDER BY " + pageOrderKeyAsc + " LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.db.Query(ctx, query, args...)
+	if err != nil {
+		if isNoSuchTable(err) {
+			return []MessageRow{}, nil
+		}
+		return nil, err
+	}
+	out := make([]MessageRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, parseMessageRow(row))
+	}
+	return out, nil
+}
+
 // --- read state ------------------------------------------------------------
 
 // readStateForThread computes one thread's read state, mirroring the Rust
