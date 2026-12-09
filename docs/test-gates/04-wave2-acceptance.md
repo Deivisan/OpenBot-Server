@@ -441,3 +441,28 @@ conferir no log do host `grep live-voice` e reportar aqui.
 
 Rollback: remover as três envs do conf + restart (flag off = comportamento
 do pin `e65d5921e7`, sem trocar a árvore).
+
+### Orquestrador — #23 teste do dono: bloqueio de plano na OpenAI (2026-12-08, noite)
+
+Dono tentou iniciar voz ao vivo no app: `host/409/team_api_error`
+(quatro tentativas). Log do host, causa exata:
+
+```
+[live-voice] OpenAI refused the live voice call.
+text=error.voice.live.unavailable
+reason=unexpected status 404 Not Found: {"detail":"Not Found"},
+url: https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas
+```
+
+**Veredito:** wiring ponta a ponta correto (capability anunciada → relay →
+sessão Codex → OpenAI), bloqueio é entitlement do plano: a doc oficial do
+Codex lista ChatGPT Voice para **Plus, Pro, Business, Edu e Enterprise** —
+o plano **Go não tem direito** ao endpoint de realtime (404, não 403 de
+cota; mesmo sintoma em `openai/codex#57772`). A skill de sign-in, o binário
+0.174.0 e o probe (`available`, 5 modelos) funcionam — falta só o plano.
+
+Ação do orquestrador: `OPENBOT_HEADLESS_LIVE_VOICE=0` no conf + restart
+(host online, sem probe do codex) — botão de voz some do app em vez de
+só errar. Código fica pronto: com plano elegível, basta `=1` + restart,
+sem novo deploy. Rollback/teste futuro: dono em plano Plus+ → flag=1 →
+repetir o teste de voz acima.
