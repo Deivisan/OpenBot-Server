@@ -350,7 +350,7 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	// link.historyCursor to adapter.history), and its thread
 	// runs the turn below. Slack downloads only its own files,
 	// so the cursor bounds the context here, not a file group.
-	link, threadID := r.slackThreadFor(ctx, conn, agentID, msg)
+	threadID, link := r.slackThreadFor(ctx, conn, agentID, msg)
 	cursor := messagingHistoryCursor(link)
 	var contextMessages []turnContextMessage
 	if r.SlackAPI != nil {

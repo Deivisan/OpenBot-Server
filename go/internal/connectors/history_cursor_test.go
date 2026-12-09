@@ -12,9 +12,28 @@ import (
 
 // insertHistoryCursorAgent inserts the orchestrator agent the
 // messaging links belong to (EnsureMessagingLink requires it).
+// The table is the real projection_agents shape (same columns as
+// the teamapi fixture); the links table is created by
+// EnsureMessagingLink itself.
 func insertHistoryCursorAgent(t *testing.T, ctx context.Context, db *store.DB) {
 	t.Helper()
-	if _, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO projection_agents (agent_id, name) VALUES (?, ?)`, "agent-1", "Agent 1"); err != nil {
+	if _, err := db.Exec(ctx, `CREATE TABLE IF NOT EXISTS projection_agents (
+		agent_id TEXT PRIMARY KEY, thread_id TEXT, model TEXT,
+		updated_at TEXT, agent_json TEXT, sort_order INTEGER
+	)`); err != nil {
+		t.Fatalf("create agents table: %v", err)
+	}
+	// EnsureMessagingLink refuses to create a link thread without
+	// the threads table (it inserts the fresh thread row there).
+	if _, err := db.Exec(ctx, `CREATE TABLE IF NOT EXISTS projection_threads (
+		thread_id TEXT PRIMARY KEY, agent_id TEXT, title TEXT,
+		active_turn_id TEXT, created_at TEXT, updated_at TEXT,
+		last_event_sequence INTEGER
+	)`); err != nil {
+		t.Fatalf("create threads table: %v", err)
+	}
+	if _, err := db.Exec(ctx, `INSERT OR IGNORE INTO projection_agents (agent_id, thread_id, model, updated_at, agent_json, sort_order)
+		VALUES (?, ?, ?, ?, ?, ?)`, "agent-1", "", "opencode", "2026-12-09T00:00:00Z", `{"id":"agent-1","name":"Agent 1"}`, 1); err != nil {
 		t.Fatalf("insert agent: %v", err)
 	}
 }

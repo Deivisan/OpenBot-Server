@@ -322,7 +322,7 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	// thread runs the turn below. A nil link means the legacy
 	// runner serves the message (or it is dropped when there
 	// is none).
-	link, threadID := r.discordThreadFor(ctx, conn, agentID, msg)
+	threadID, link := r.discordThreadFor(ctx, conn, agentID, msg)
 	cursor := messagingHistoryCursor(link)
 	// contextEntries is the earlier-messages block of the Bun
 	// prompt context (messagingPromptText): the live channel

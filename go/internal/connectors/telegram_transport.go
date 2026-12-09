@@ -1157,7 +1157,7 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	// thread runs the turn below. A nil link means the legacy
 	// runner serves the message (or it is dropped when there
 	// is none).
-	link, threadID := r.telegramThreadFor(ctx, conn, agentID, msg)
+	threadID, link := r.telegramThreadFor(ctx, conn, agentID, msg)
 	cursor := messagingHistoryCursor(link)
 	// contextMessages is the earlier-messages block of the Bun
 	// prompt context (messagingPromptText): the remembered
