@@ -88,13 +88,17 @@ type peerState struct {
 
 // Config builds a Glue. Account, Router and Files are required; Logf is
 // optional. Bridge is the test seam: nil creates the real webrtc.Bridge.
+// ReconnectDelay and TerminalRetryDelay tune the lifecycle sleeps
+// (zero = the Rust-parity defaults of 5s and 10s); tests set them short.
 type Config struct {
-	Account     Account
-	Router      *teamapi.Router
-	Files       *files.Store
-	UserDataDir string
-	Logf        func(format string, args ...any)
-	Bridge      bridge
+	Account            Account
+	Router             *teamapi.Router
+	Files              *files.Store
+	UserDataDir        string
+	Logf               func(format string, args ...any)
+	Bridge             bridge
+	ReconnectDelay     time.Duration
+	TerminalRetryDelay time.Duration
 }
 
 // Glue is the production remote glue: a webrtc.Handler that owns one
@@ -108,6 +112,9 @@ type Glue struct {
 	logf    func(format string, args ...any)
 
 	b bridge
+
+	reconnectDelay     time.Duration
+	terminalRetryDelay time.Duration
 
 	mu          sync.Mutex
 	peers       map[string]*peerState
@@ -146,6 +153,14 @@ func NewGlue(cfg Config) *Glue {
 		cancel:   cancel,
 		stopCh:   make(chan struct{}),
 		signalCh: make(chan webrtc.Event, 16),
+	}
+	g.reconnectDelay = cfg.ReconnectDelay
+	if g.reconnectDelay <= 0 {
+		g.reconnectDelay = reconnectDelay
+	}
+	g.terminalRetryDelay = cfg.TerminalRetryDelay
+	if g.terminalRetryDelay <= 0 {
+		g.terminalRetryDelay = terminalRetryDelay
 	}
 	if cfg.Bridge != nil {
 		g.b = cfg.Bridge
@@ -261,7 +276,7 @@ outer:
 		if g.account.State() != "signed_in" {
 			g.setPhase(PhaseSignedOut, "")
 			g.setSignalReady(false)
-			if !g.sleepOrStop(reconnectDelay) {
+			if !g.sleepOrStop(g.reconnectDelay) {
 				return
 			}
 			continue
@@ -271,7 +286,7 @@ outer:
 			// Never log the ticket (or the error, which may quote it).
 			g.log("remote: issue ticket failed")
 			g.setPhase(PhaseError, "could not take a Signal ticket")
-			if !g.sleepOrStop(reconnectDelay) {
+			if !g.sleepOrStop(g.reconnectDelay) {
 				return
 			}
 			continue
@@ -291,7 +306,7 @@ outer:
 		if err := g.b.Connect(hostPeerID, signalURL, ticket); err != nil {
 			g.log("remote: bridge connect failed: %v", err)
 			g.setPhase(PhaseError, "could not connect to Signal")
-			if !g.sleepOrStop(reconnectDelay) {
+			if !g.sleepOrStop(g.reconnectDelay) {
 				return
 			}
 			continue
@@ -329,12 +344,12 @@ outer:
 					g.setSignalReady(false)
 					if ev.Terminal {
 						g.setPhase(PhaseError, "Signal closed the connection ("+ev.Code+")")
-						if !g.sleepOrStop(terminalRetryDelay) {
+						if !g.sleepOrStop(g.terminalRetryDelay) {
 							return
 						}
 					} else {
 						g.setPhase(PhaseIdle, "Signal reconnecting")
-						if !g.sleepOrStop(reconnectDelay) {
+						if !g.sleepOrStop(g.reconnectDelay) {
 							return
 						}
 					}
@@ -353,14 +368,14 @@ outer:
 						// the same token — pre-empt it with a fresh
 						// ticket.
 						g.setPhase(PhaseIdle, "Signal reconnecting")
-						if !g.sleepOrStop(reconnectDelay) {
+						if !g.sleepOrStop(g.reconnectDelay) {
 							return
 						}
 						continue outer
 					}
 					if ev.Terminal {
 						g.setPhase(PhaseError, "Signal error "+ev.Code+": "+ev.Message)
-						if !g.sleepOrStop(terminalRetryDelay) {
+						if !g.sleepOrStop(g.terminalRetryDelay) {
 							return
 						}
 						continue outer
@@ -403,7 +418,11 @@ func (g *Glue) probeHealth(signalURL string) probeOutcome {
 	if err != nil {
 		return probeFailed
 	}
-	origin := (&url.URL{Scheme: "https", Host: u.Host}).String()
+	scheme := "https"
+	if u.Scheme == "ws" {
+		scheme = "http"
+	}
+	origin := (&url.URL{Scheme: scheme, Host: u.Host}).String()
 	client := &http.Client{Timeout: signalProbeTimeout}
 	for i := 0; i < signalProbeTries; i++ {
 		req, err := http.NewRequestWithContext(g.ctx, http.MethodGet, origin+"/health/ready", nil)
