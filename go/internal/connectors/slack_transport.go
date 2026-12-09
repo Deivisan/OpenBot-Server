@@ -53,7 +53,11 @@ import (
 //     text when there is no text; the files themselves are
 //     downloaded into attachment drafts first (slackDownloadFiles)
 //     and ride the turn, with the Bun missing-files note for the
-//     ones that did not arrive.
+//     ones that did not arrive. Own files only is Bun parity for
+//     Slack: #receive never gives Slack quoted or earlier files
+//     (the parser never fills replyTo, and the history call is
+//     gated to discord/telegram), so there is no three-group
+//     download to mirror here — unlike Telegram and Discord.
 //   - Slack workflow mentions (slackWorkflowMention) are not run:
 //     the Go host has no workflows producer.
 //   - Pinged users in the answer are rendered as real <@U...> pings
@@ -299,9 +303,11 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	}
 	text := msg.text
 	if text == "" && len(msg.files) > 0 {
-		// No text: the file names ride as the message text (Bun's
-		// fileNames fallback). Downloading Slack files needs the
-		// adapter download (follow-up).
+		// No text: the file names ride as the message text (the
+		// Go host keeps the names line so a text-less message
+		// still reads; Bun's Slack text has no such fallback).
+		// The files themselves are downloaded below and ride
+		// the turn as drafts.
 		names := make([]string, 0, len(msg.files))
 		for _, f := range msg.files {
 			names = append(names, strings.ReplaceAll(strings.TrimSpace(f.name), "\n", " "))

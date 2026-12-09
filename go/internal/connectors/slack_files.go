@@ -23,14 +23,17 @@ const (
 )
 
 // slackDownloadFiles downloads the message's own files (Bun
-// MessagingService.#download, simplified: only the message's own
-// files — quoted files and files of earlier messages in the thread
-// stay names in the text) into attachment drafts and returns their
-// ids in message order plus the files that did not arrive with
-// their Bun skip reasons. A failure never fails the turn: the file
-// stays a name in the text, as today. Without a file store, a Slack
-// API client, or a bot token the download is skipped entirely
-// (degraded mode: names only, as before this lane).
+// MessagingService.#download) into attachment drafts and returns
+// their ids in message order plus the files that did not arrive
+// with their Bun skip reasons. Own files only is the Bun behavior
+// for Slack, not a simplification: #receive never gives Slack
+// quoted or earlier files — the Slack parser never fills replyTo
+// (slack-events.ts) and the history call is gated to discord and
+// telegram only (messaging-service.ts #receive). A failure never
+// fails the turn: the file stays a name in the text, as today.
+// Without a file store, a Slack API client, or a bot token the
+// download is skipped entirely (degraded mode: names only, as
+// before this lane).
 func (r *Registry) slackDownloadFiles(ctx context.Context, conn *MessagingConnection, inbound []slackInboundFile) (draftIDs []string, skipped []missingFile) {
 	if len(inbound) == 0 || r.Files == nil || r.SlackAPI == nil {
 		return nil, nil
