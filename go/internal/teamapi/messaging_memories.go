@@ -236,23 +236,21 @@ func (s *SQLStore) SaveMessagingMemory(ctx context.Context, connectionID, text, 
 	if previous != nil {
 		id = previous.ID
 		createdAt = previous.CreatedAt
-		if now <= previous.UpdatedAt {
-			updatedAt = messagingMemoryNextUpdatedAt(previous.UpdatedAt)
-		}
 	} else {
 		id = newUUID()
-		// A new fact also lands after the connection's newest
-		// updatedAt: Bun only guarantees monotonicity per fact
-		// (save: previous.updatedAt + 1ms on replace), so two
-		// new facts in the same millisecond tie and list order
-		// falls to memory_id — nondeterministic. The Go store
-		// keeps updatedAt strictly increasing per connection so
-		// newest-first list order is deterministic.
-		if maxAt, err := s.messagingMemoryMaxUpdatedAt(ctx, connectionID); err != nil {
-			return MessagingMemory{}, err
-		} else if maxAt != "" && now <= maxAt {
-			updatedAt = messagingMemoryNextUpdatedAt(maxAt)
-		}
+	}
+	// updatedAt is strictly increasing per connection: Bun only
+	// guarantees monotonicity per fact (save: previous.updatedAt
+	// + 1ms on replace), so two saves in the same millisecond tie
+	// and list order falls to memory_id — nondeterministic. The Go
+	// store clamps every save past the connection's newest
+	// updatedAt, so newest-first list order is deterministic.
+	// (The replaced row itself is still in the table when the max
+	// is read, so its old updatedAt is included in the clamp.)
+	if maxAt, err := s.messagingMemoryMaxUpdatedAt(ctx, connectionID); err != nil {
+		return MessagingMemory{}, err
+	} else if maxAt != "" && updatedAt <= maxAt {
+		updatedAt = messagingMemoryNextUpdatedAt(maxAt)
 	}
 	memory := MessagingMemory{
 		ID:             id,
