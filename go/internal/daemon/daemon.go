@@ -179,6 +179,11 @@ func New(cfg Config) (*Daemon, error) {
 		// sealed store.
 		svc.Messaging.SlackAPI = connectors.NewSlackWebAPI()
 		svc.Messaging.Logf = d.logf
+		// Opaque connection ids (messaging-<uuid>) are resolved
+		// against the SQL store: the seam must be wired before
+		// Messaging.Load so restored connections adopt their
+		// Bun-written rows instead of minting process-local ids.
+		svc.Messaging.MessagingConnections = d.sqlStore
 		// Telegram ingress: issues the route and stays online so the
 		// Telegram link gate (TelegramReady) can open. Only the real
 		// account client satisfies the ingress Account surface;
