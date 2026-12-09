@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -136,6 +137,10 @@ type telegramChatState struct {
 	threadOrder []string
 	seen        map[int64]struct{}
 	seenOrder   []int64
+	// recent is the remembered inbound messages (Bun
+	// TelegramChatState.#recent, RECENT_MESSAGES = 200), sorted by
+	// numeric id: the history the earlier-files download reads.
+	recent []telegramRememberedMessage
 }
 
 func newTelegramChatState(title, botUsername string) *telegramChatState {
@@ -198,6 +203,131 @@ func (s *telegramChatState) rememberUpdate(updateID int64) bool {
 		s.seenOrder = s.seenOrder[1:]
 	}
 	return false
+}
+
+// telegramRememberedMessage is one inbound message the transport
+// remembers for the thread history (Bun TelegramMessage in
+// telegram-chats.ts): id, thread, author and files, plus whether
+// its files already rode a turn (given). Bun has no given flag —
+// it advances the link historyCursor past the message when its
+// turn starts; Go never writes HistoryCursor, so the flag is the
+// memory-only equivalent of that cursor.
+type telegramRememberedMessage struct {
+	id         string
+	threadKey  string
+	authorID   string
+	authorName string
+	sentAt     int64 // unix seconds (Bun sentAt, ISO)
+	files      []telegramInboundFile
+	given      bool
+}
+
+// telegramRecentMessages is the Bun RECENT_MESSAGES cap
+// (telegram-chats.ts): at most 200 remembered messages per chat.
+const telegramRecentMessages = 200
+
+// telegramPrecedingMessages is the Bun PRECEDING_MESSAGES cap
+// (telegram-chats.ts): at most 10 preceding messages from the
+// 15-minute window of a standalone group message.
+const telegramPrecedingMessages = 10
+
+// telegramPrecedingWindow is the Bun PRECEDING_WINDOW_MS
+// (telegram-chats.ts): 15 minutes before a standalone group
+// message.
+const telegramPrecedingWindow = 15 * time.Minute
+
+// telegramMessageIDNum parses a Telegram message id the way Bun
+// does (Number(id)); unparsable ids sort as 0.
+func telegramMessageIDNum(id string) int64 {
+	n, err := strconv.ParseInt(strings.TrimSpace(id), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// rememberMessage records an inbound message for the thread
+// history (Bun TelegramChatState.rememberMessage): deduped by id,
+// sorted by numeric id, oldest evicted past the cap. The first
+// sighting wins, like Bun (it returns early when the id exists).
+func (s *telegramChatState) rememberMessage(entry telegramRememberedMessage) {
+	for _, existing := range s.recent {
+		if existing.id == entry.id {
+			return
+		}
+	}
+	s.recent = append(s.recent, entry)
+	sort.Slice(s.recent, func(i, j int) bool {
+		return telegramMessageIDNum(s.recent[i].id) < telegramMessageIDNum(s.recent[j].id)
+	})
+	if len(s.recent) > telegramRecentMessages {
+		s.recent = s.recent[len(s.recent)-telegramRecentMessages:]
+	}
+}
+
+// history returns the messages before beforeID that a turn may
+// still give files from (Bun TelegramChatState.history), in
+// ascending id order. When the thread key is the message itself
+// (a standalone group message keys its own thread by its id),
+// it is the messages in the 15-minute window before it, newest
+// 10; otherwise it is the messages of the thread before it.
+// afterID, when set, is the lower bound (Bun link historyCursor).
+// Go never writes HistoryCursor, so callers pass "" and the
+// given flag (markGiven) does the cursor's job instead.
+func (s *telegramChatState) history(threadKey, afterID, beforeID string) []telegramRememberedMessage {
+	before := telegramMessageIDNum(beforeID)
+	after := telegramMessageIDNum(afterID)
+	if threadKey == beforeID {
+		var since int64
+		for _, entry := range s.recent {
+			if entry.id == beforeID {
+				since = entry.sentAt
+				break
+			}
+		}
+		if since == 0 {
+			since = time.Now().Unix()
+		}
+		since -= int64(telegramPrecedingWindow / time.Second)
+		var out []telegramRememberedMessage
+		for _, entry := range s.recent {
+			id := telegramMessageIDNum(entry.id)
+			if id < before && entry.sentAt >= since && (afterID == "" || id > after) {
+				out = append(out, entry)
+			}
+		}
+		if len(out) > telegramPrecedingMessages {
+			out = out[len(out)-telegramPrecedingMessages:]
+		}
+		return out
+	}
+	var out []telegramRememberedMessage
+	for _, entry := range s.recent {
+		id := telegramMessageIDNum(entry.id)
+		if entry.threadKey == threadKey && id < before && (afterID == "" || id > after) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// markGiven records that the given remembered messages are covered
+// by a turn that started (Bun advances the link historyCursor to
+// the message): their files are not given again by a later turn.
+// Entries history() did not return stay ungiven, so a file that
+// was skipped for the cap can still ride the next turn — Bun
+// never retries those, a deliberate deviation documented in
+// receiveTelegramMessage.
+func (s *telegramChatState) markGiven(ids ...string) {
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	for i := range s.recent {
+		if _, ok := set[s.recent[i].id]; ok {
+			s.recent[i].given = true
+		}
+	}
 }
 
 // TelegramDriver is the Telegram adapter (Bun TelegramAdapter,
@@ -949,10 +1079,12 @@ func (r *Registry) deliverTelegramUpdate(ctx context.Context, d ingress.Delivery
 // receiveTelegramMessage runs one inbound message through the
 // orchestrator agent and posts the reply (Bun #receive). The agent
 // is the connection's orchestrator; with none assigned the adapter
-// posts the telegramNoAgent text. The message's own files are
-// downloaded first and ride the turn as attachment drafts (Bun
-// #download); a file that does not arrive stays a name in the
-// text, with the Bun note saying why. With the threads store wired the
+// posts the telegramNoAgent text. The message's own files, the
+// quoted message's files, and the files of earlier messages in
+// the thread that have not been given yet are downloaded first
+// and ride the turn as attachment drafts (Bun #download); a file
+// that does not arrive stays a name in the text, with the Bun
+// note saying why. With the threads store wired the
 // turn runs on the chat's own thread (Bun MessagingThreads.receive
 // over the link store); without it, or when the link lookup fails,
 // it falls back to the agent's first task thread through
@@ -991,14 +1123,84 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	// thread: the link lookup is local SQLite, but the reaction
 	// should not wait on it.
 	react("received", true)
-	// Download the message's own files before the turn: the turn
-	// carries their drafts (Bun #download before
-	// threads.receive). A file that does not arrive stays a name
-	// in the text, with the Bun note saying why, and the turn
-	// still runs.
-	draftIDs, skipped := r.telegramDownloadFiles(ctx, conn, msg.files)
-	if note := missingFilesNote(skipped); note != "" {
-		text = text + "\n\n" + note
+	// Download the three groups of files (Bun #download before
+	// threads.receive): the message's own files, the quoted
+	// message's files, and the files of earlier messages in the
+	// thread that have not been given yet. The quoted files
+	// arrive through the remembered history — Bun's quote path
+	// is dead for Telegram (the parser never sets
+	// replyTo.messageId/files), so the reply was remembered in
+	// chat state and its files come through history() below.
+	// Earlier files only ride when the message itself has none
+	// (Bun hasOwnFiles), only in non-direct chats (Bun history
+	// is only for non-direct), and only once (Bun advances the
+	// link historyCursor past the message when its turn starts;
+	// Go marks the entries given instead, because it never
+	// writes HistoryCursor). The caps — 10 files, 100 MiB per
+	// file, 250 MiB total — are enforced across the groups
+	// together by one shared budget.
+	type telegramEarlierFile struct {
+		file  telegramInboundFile
+		label string // "author: name" for the Bun given/not-given notes
+	}
+	var earlier []telegramEarlierFile
+	var historyIDs []string
+	if !msg.isDirect {
+		r.mu.Lock()
+		state := r.telegramChatStateFor(conn.WorkspaceID, conn.WorkspaceName)
+		entries := state.history(msg.threadKey, "", msg.messageID)
+		r.mu.Unlock()
+		for _, entry := range entries {
+			historyIDs = append(historyIDs, entry.id)
+		}
+		// Newest first (Bun toReversed on the history entries).
+		for i := len(entries) - 1; i >= 0; i-- {
+			entry := entries[i]
+			if entry.given {
+				continue
+			}
+			for _, f := range entry.files {
+				earlier = append(earlier, telegramEarlierFile{file: f, label: entry.authorName + ": " + f.name})
+			}
+		}
+	}
+	budget := &telegramDownloadBudget{}
+	var draftIDs []string
+	var notes []string
+	if len(msg.files) > 0 {
+		ownDrafts, ownSkipped := r.telegramDownloadFiles(ctx, conn, msg.files, budget)
+		draftIDs = append(draftIDs, ownDrafts...)
+		if note := missingFilesNote(ownSkipped); note != "" {
+			notes = append(notes, note)
+		}
+	} else if len(earlier) > 0 {
+		earlierFiles := make([]telegramInboundFile, 0, len(earlier))
+		for _, e := range earlier {
+			earlierFiles = append(earlierFiles, e.file)
+		}
+		earlierDrafts, earlierSkipped := r.telegramDownloadFiles(ctx, conn, earlierFiles, budget)
+		draftIDs = append(draftIDs, earlierDrafts...)
+		skippedEarlier := make(map[int]struct{}, len(earlierSkipped))
+		for _, s := range earlierSkipped {
+			skippedEarlier[s.index] = struct{}{}
+		}
+		var given, notGiven []string
+		for i, e := range earlier {
+			if _, ok := skippedEarlier[i]; ok {
+				notGiven = append(notGiven, e.label)
+			} else {
+				given = append(given, e.label)
+			}
+		}
+		if len(given) > 0 {
+			notes = append(notes, "(Files of earlier messages, given with this one: "+strings.Join(given, ", ")+")")
+		}
+		if len(notGiven) > 0 {
+			notes = append(notes, "(Files of earlier messages that were not given: "+strings.Join(notGiven, ", ")+")")
+		}
+	}
+	if len(notes) > 0 {
+		text = text + "\n\n" + strings.Join(notes, "\n")
 	}
 	threadID := r.telegramThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
@@ -1031,6 +1233,21 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	// message; the turn still runs.
 	workingID, stopToken := r.postTelegramWorking(ctx, driver, conn, agentID, threadID, msg.threadKey, msg.authorID)
 	reply, err := run(ctx)
+	if !errTelegramTurnBusy(err) {
+		// The turn started (anything but busy): the earlier
+		// messages are covered from here on, like Bun
+		// advancing the link historyCursor to this message —
+		// their files are not given again. A busy turn never
+		// started, so its files stay available for a later
+		// turn. Deviation: an earlier file history() never
+		// returned stays ungiven and can ride the next turn,
+		// where Bun never retries it (its cursor already
+		// passed it).
+		r.mu.Lock()
+		state := r.telegramChatStateFor(conn.WorkspaceID, conn.WorkspaceName)
+		state.markGiven(append(historyIDs, msg.messageID)...)
+		r.mu.Unlock()
+	}
 	if err != nil {
 		if errTelegramTurnBusy(err) {
 			// The turn never started: drop the status post and

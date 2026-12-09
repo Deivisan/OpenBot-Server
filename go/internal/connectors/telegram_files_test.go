@@ -255,7 +255,7 @@ func TestTelegramFilesCapAtTen(t *testing.T) {
 			size:     11,
 		})
 	}
-	draftIDs, skipped := r.telegramDownloadFiles(context.Background(), &MessagingConnection{WorkspaceID: testTelegramChatID}, inbound)
+	draftIDs, skipped := r.telegramDownloadFiles(context.Background(), &MessagingConnection{WorkspaceID: testTelegramChatID}, inbound, &telegramDownloadBudget{})
 	if len(draftIDs) != 10 {
 		t.Fatalf("drafts = %d, want 10", len(draftIDs))
 	}

@@ -293,6 +293,46 @@ func telegramMessageEvent(message map[string]any, botID, chatID string, state *t
 	if text == "" {
 		text = telegramFileNames(files)
 	}
+	// Remember the message and the message it replies to for the
+	// thread history (Bun TelegramChats.rememberMessage, called
+	// before the null gate — even a group message with no mention
+	// is remembered, so its files can ride the next turn that does
+	// run). The quoted message's files reach the turn through this
+	// history: Bun's quote path is dead for Telegram (the parser
+	// never sets replyTo.messageId/files), so the reply is
+	// remembered here with its files.
+	sentAt, _ := dynNum(message["date"])
+	authorName := state.name(authorID)
+	if authorName == "" {
+		authorName = authorID
+	}
+	if reply != nil && replyFrom != nil && !replyToBot {
+		if replyID, ok := dynNum(reply["message_id"]); ok {
+			replyAuthorID := dynID(replyFrom["id"])
+			state.rememberName(replyAuthorID, telegramPersonName(replyFrom))
+			replyAuthorName := state.name(replyAuthorID)
+			if replyAuthorName == "" {
+				replyAuthorName = replyAuthorID
+			}
+			replySentAt, _ := dynNum(reply["date"])
+			state.rememberMessage(telegramRememberedMessage{
+				id:         strconv.FormatInt(int64(replyID), 10),
+				threadKey:  threadKey,
+				authorID:   replyAuthorID,
+				authorName: replyAuthorName,
+				sentAt:     int64(replySentAt),
+				files:      replyFiles,
+			})
+		}
+	}
+	state.rememberMessage(telegramRememberedMessage{
+		id:         messageIDStr,
+		threadKey:  threadKey,
+		authorID:   authorID,
+		authorName: authorName,
+		sentAt:     int64(sentAt),
+		files:      files,
+	})
 	inChain := reply != nil || telegramHasThreadID(message)
 	if !isDirect && !mentioned && !replyToBot && !inChain {
 		return nil

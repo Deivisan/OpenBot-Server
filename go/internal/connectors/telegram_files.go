@@ -31,6 +31,10 @@ const (
 type missingFile struct {
 	name   string
 	reason string
+	// index is the file's position in the downloaded list, so
+	// receive can tell which group (own or earlier) a skipped
+	// file belongs to.
+	index int
 }
 
 // missingFilesNote renders the Bun #receive note for files
@@ -81,40 +85,53 @@ func (d *TelegramDriver) GetFile(ctx context.Context, fileID string) (string, in
 	return ticket.FileToken, ticket.FileSize, nil
 }
 
-// telegramDownloadFiles downloads the message's own files (Bun
-// MessagingService.#download, simplified: only the message's own
-// files — quoted files and files of earlier messages in the thread
-// stay names in the text) into attachment drafts and returns their
-// ids in message order plus the files that did not arrive with
-// their Bun skip reasons. A failure never fails the turn: the file
-// stays a name in the text, as today. Without a file store, a
-// telegram call, or a file download seam the download is skipped
-// entirely (degraded mode: names only, as before this lane).
-func (r *Registry) telegramDownloadFiles(ctx context.Context, conn *MessagingConnection, inbound []telegramInboundFile) (draftIDs []string, skipped []missingFile) {
+// telegramDownloadBudget is the running #download budget of one
+// receive (Bun MessagingService.#download runs one loop over the
+// combined list): the caps — 10 files, 100 MiB per file, 250 MiB
+// total — are enforced across the own + earlier groups together,
+// not per group. A nil budget means a fresh one.
+type telegramDownloadBudget struct {
+	total int64
+	count int
+}
+
+// telegramDownloadFiles downloads the given files (Bun
+// MessagingService.#download) into attachment drafts and returns
+// their ids in message order plus the files that did not arrive
+// with their Bun skip reasons. A failure never fails the turn:
+// the file stays a name in the text, as today. Without a file
+// store, a telegram call, or a file download seam the download
+// is skipped entirely (degraded mode: names only, as before this
+// lane). Callers pass the receive's budget so the caps are shared
+// across the own and earlier groups.
+func (r *Registry) telegramDownloadFiles(ctx context.Context, conn *MessagingConnection, inbound []telegramInboundFile, budget *telegramDownloadBudget) (draftIDs []string, skipped []missingFile) {
 	if len(inbound) == 0 || r.Files == nil || r.TelegramCall == nil || r.TelegramFileDownload == nil {
 		return nil, nil
 	}
+	if budget == nil {
+		budget = &telegramDownloadBudget{}
+	}
 	driver := r.telegramDriverFor(conn)
-	var total int64
-	for _, file := range inbound {
-		if len(draftIDs) >= telegramAttachmentMaxFiles {
-			skipped = append(skipped, missingFile{file.name, fmt.Sprintf("more than %d files", telegramAttachmentMaxFiles)})
+	for i, file := range inbound {
+		if budget.count >= telegramAttachmentMaxFiles {
+			skipped = append(skipped, missingFile{file.name, fmt.Sprintf("more than %d files", telegramAttachmentMaxFiles), i})
 			continue
 		}
 		// The caps use the declared size, like Bun: a file whose
 		// update carries no size (0) passes and the relay enforces
 		// its 20 MiB cap during the download.
-		if file.size > telegramAttachmentFileBytes || total+file.size > telegramAttachmentTotalBytes {
-			skipped = append(skipped, missingFile{file.name, "too large"})
+		if file.size > telegramAttachmentFileBytes || budget.total+file.size > telegramAttachmentTotalBytes {
+			skipped = append(skipped, missingFile{file.name, "too large", i})
 			continue
 		}
-		id, reason := r.telegramDownloadOneFile(ctx, driver, file, total)
+		id, reason := r.telegramDownloadOneFile(ctx, driver, file, budget.total)
 		if reason != "" {
-			skipped = append(skipped, missingFile{file.name, reason})
+			skipped = append(skipped, missingFile{file.name, reason, i})
 			continue
 		}
 		draftIDs = append(draftIDs, id)
-		total += file.size
+		budget.count++
+		budget.total += file.size
 	}
 	return draftIDs, skipped
 }
