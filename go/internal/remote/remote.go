@@ -116,9 +116,9 @@ type Glue struct {
 	signalURL   string
 	signalReady bool
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	stopCh chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopCh   chan struct{}
 	stopOnce sync.Once
 	running  bool
 
