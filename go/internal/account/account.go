@@ -501,10 +501,18 @@ func urlenc(s string) string {
 }
 
 // IssueTicket POSTs /v2/remote/hosts/{id}/ticket and returns
-// (signalURL, ticket). With a failedSignalURL the body carries
-// signalHome: true + failedSignalUrl (TS parity); otherwise signalHome
-// is false (Rust parity). The signal URL must be wss, or ws only for a
-// loopback host.
+// (signalURL, ticket). The body always carries signalHome: true (with
+// failedSignalUrl when a home died), matching the shipped Bun host:
+// issueRemoteHostTicket(id, {}) at boot and renewSignal(failed) on move.
+// The server then places the host on a Signal home, stores that home on
+// the host row and stamps it into the ticket; client session tickets are
+// issued against the stored home, so host and phone meet. Sending
+// signalHome: false (the archived Rust host's behavior) instead returns
+// the entry URL with no home claim and never stores a home: when the
+// stored home is a specific one (e.g. signal1), the phone is directed
+// there while this host sits on the entry home — the phone waits in
+// host-waiting forever ("Reconectando") although the host is online.
+// The signal URL must be wss, or ws only for a loopback host.
 func (c *Client) IssueTicket(ctx context.Context, failedSignalURL string) (string, string, error) {
 	c.mu.Lock()
 	if c.sessionToken == "" || c.identity == nil {
@@ -521,7 +529,7 @@ func (c *Client) IssueTicket(ctx context.Context, failedSignalURL string) (strin
 	bearer := c.fetchBearer(ctx)
 	body := map[string]any{
 		"machineToken": machineToken,
-		"signalHome":   false,
+		"signalHome":   true,
 	}
 	if failedSignalURL != "" {
 		body["signalHome"] = true

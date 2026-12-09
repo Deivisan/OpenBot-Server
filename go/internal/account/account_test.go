@@ -445,8 +445,11 @@ func TestIssueTicket(t *testing.T) {
 		t.Fatalf("IssueTicket = %q %q", signalURL, ticket)
 	}
 	req, _ := fake.lastRequest("/v2/remote/hosts/host-1/ticket")
-	if req.body["signalHome"] != false {
-		t.Fatalf("signalHome = %v, want false", req.body["signalHome"])
+	if req.body["signalHome"] != true {
+		t.Fatalf("signalHome = %v, want true (Bun boot placement)", req.body["signalHome"])
+	}
+	if _, bad := req.body["failedSignalUrl"]; bad {
+		t.Fatalf("unexpected failedSignalUrl in plain ticket body = %v", req.body)
 	}
 
 	// Failed signal URL: signalHome true + failedSignalUrl in the body.

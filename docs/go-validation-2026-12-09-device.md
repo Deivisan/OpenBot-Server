@@ -120,6 +120,17 @@ full tree) and stays well under the 80 MB target on the device.
 4. **Docs:** `README.md`/`README.pt-BR.md` still said “candidate” and pinned the fork at
    `e65d5921e7` (actual pin: `5221b9a222`), and the PT-BR completion section still quoted
    the 31-capability smoke from 2026-12-08. Corrected in the same commit.
+5. **Signal home mismatch (found by the first app test, fixed same day).** The Go host
+   requested its ticket with `signalHome: false` (copied from the archived Rust host): the
+   server then returns the entry URL with no home claim and stores nothing, while client
+   session tickets are issued against the host's *stored* home (`signal1` for DeiviCel, placed
+   by the Bun host). The phone therefore waited in `host-waiting` on a home the Go host never
+   joined — “Reconectando” forever with the host online. The shipped Bun host asks for
+   placement (`issueRemoteHostTicket(id, {})` → `signalHome: true`). Fixed in
+   `fix(go): place the host on its Signal home like the Bun host`: `IssueTicket` always sends
+   `signalHome: true` (plus `failedSignalUrl` on a move). After the fix the server placed
+   DeiviCel on `signal-br.openbot.run`, and a client probe with the owner's session got
+   `ready` + `connectionId` there with the host registering the peer.
 
 ## 9. Not covered by this validation
 
