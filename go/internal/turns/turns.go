@@ -605,8 +605,16 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 	if status == StatusCompleted && reply != "" {
 		// Persist the assistant answer after the turn (best effort,
 		// Rust parity: only when the thread exists and the reply is
-		// non-empty).
-		if err := d.store.InsertMessage(context.Background(), rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", "final_answer", reply); err != nil {
+		// non-empty). The files the answer text mentions ride the
+		// message (attachAnswerFiles): the messaging transports
+		// resolve them after the turn and send each file after the
+		// reply text.
+		ctx := context.Background()
+		if summaries := d.attachAnswerFiles(ctx, rec, reply); len(summaries) > 0 {
+			if err := d.store.InsertMessageWithAttachments(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", "final_answer", reply, summaries); err != nil {
+				d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
+			}
+		} else if err := d.store.InsertMessage(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", "final_answer", reply); err != nil {
 			d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		}
 	}
