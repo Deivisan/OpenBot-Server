@@ -1393,3 +1393,7 @@ Causa raiz (CI run 48210108370): o teste pedia `POST /v1/conversation-page` com 
 - Testes (sem UDP): `teamapi/conversation_page_test.go` — latest, limit, before, around, erros (limit inválido, ambos os anchors, cursor desconhecido, agente desconhecido 404), thread vazia, references.
 - Não verificado por build nesta lane (write-only); o coordenador roda `gofmt` + `go vet` + `go test` no merge.
 - A confirmar: verde dos dois testes vivos na próxima run do CI — os passos depois da página (chat, anexo, interrupt) ainda não foram provados vivos; se algo mais quebrar lá, é outro bug, não este.
+
+### 2026-12-08 — `ram-idle-sample.sh` rodado de verdade (coordenador)
+
+Baseline do script estava defasada (Bun settled ~150 MB, boot ~450 MB): corrigida para os valores medidos pós-wave2 (settled 418–470 MB, boot ~500 MB, budget 500 MB). O script também não isolava o userData (só o control dir era tmp) — agora `OPENBOT_HEADLESS_USER_DATA`/`WORKDIR` apontam para o tmp do sample. Medição (host-only, sem turno, 6 amostras de 5 s após 10 s de settle): **RSS settled min 16,0 / mean 17,0 / max 17,6 MiB, peak 17,6 MiB, 5 threads, settled yes**; cross-check `/v1/metrics` rss_mb=17 threads=5. **PASS: 17,6 MiB <= 80 MB (Bun settled ~450 MB — 25× menos).**

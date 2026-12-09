@@ -24,9 +24,9 @@
 # On the device, Go may not be installed: pass --host-bin with the
 # linux/arm64 artifact from the CI instead of building.
 #
-# Baseline (docs/go-migration-prompt.md P4, docs/measured.md):
-#   Bun host-only settled ~150 MB, boot ~450 MB; Go target <= 80 MB.
-#   P0 measured 8 MB RSS, 8 threads (2026-12-08).
+# Baseline (docs/go-migration-prompt.md P4, docs/measured.md): Bun host-only
+# settled 418–470 MB post-wave2 (budget 500 MB), boot ~500 MB; Go target
+# <= 80 MB. P0 measured 8 MB RSS, 8 threads (2026-12-08).
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -38,8 +38,8 @@ SAMPLES=12
 SETTLE=10
 TARGET_MB=80
 KEEP_TMP=0
-BUN_SETTLED_MB=150
-BUN_BOOT_MB=450
+BUN_SETTLED_MB=450
+BUN_BOOT_MB=500
 
 usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
 
@@ -97,6 +97,8 @@ fi
 [ -x "$HOST_BIN" ] || { echo "ram-idle-sample: host binary not executable: $HOST_BIN" >&2; exit 2; }
 
 OPENBOT_HEADLESS_CONTROL_DIR="$RUNTIME" \
+OPENBOT_HEADLESS_USER_DATA="$RUNTIME/userData" \
+OPENBOT_HEADLESS_WORKDIR="$RUNTIME" \
 OPENBOT_HEADLESS_VERSION="ram-idle-sample" \
   "$HOST_BIN" >"$HOST_LOG" 2>&1 &
 HOST_PID=$!
