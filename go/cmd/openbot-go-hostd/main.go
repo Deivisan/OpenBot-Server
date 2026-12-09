@@ -133,15 +133,16 @@ func run(version string) error {
 	}
 
 	app := host.New(version, acpBin, logPath)
-	// Account client (CentralAuth): signed out (no session/identity)
-	// means the remote bridge stays disabled and the host serves the
-	// control socket only; any other load failure is a warning, not
-	// fatal — the host must still serve locally.
+	// Account client (CentralAuth): Load succeeds even with no session
+	// file (State() is then "signed_out"), so only inject a signed-in
+	// client — otherwise the bridge stays disabled and the host serves
+	// the control socket only. Any other load failure is a warning,
+	// not fatal — the host must still serve locally.
 	var acct remote.Account
-	if c, err := account.Load(store.UserDataDir()); err == nil {
+	if c, err := account.Load(store.UserDataDir()); err == nil && c.State() == "signed_in" {
 		acct = c
 		fmt.Fprintf(os.Stderr, "openbot-go-hostd: account %s (%s), remote bridge enabled\n", c.HostID(), c.HostName())
-	} else if !errors.Is(err, account.ErrSignedOut) {
+	} else if err != nil && !errors.Is(err, account.ErrSignedOut) {
 		fmt.Fprintf(os.Stderr, "openbot-go-hostd: warning: account client unavailable: %v\n", err)
 	}
 	// The daemon assembles the Team API producers (store, router,
