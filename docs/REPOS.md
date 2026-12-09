@@ -38,7 +38,10 @@ noite, #23 live voice gated sobre `e65d5921e7`: merge de `feat/livevoice-gated`
 — capability `live-voice-v1` só com `OPENBOT_HEADLESS_LIVE_VOICE=1`, codex fora
 da lista off; deployado no aparelho com Codex 0.174.0 instalado e sign-in
 ChatGPT do dono, probe `codex available` no log; `voice-check` PASS pós-merge,
-tsc JS pulado por MemAvailable < 3 GB na hora — boot real validou a integração).
+tsc JS pulado por MemAvailable < 3 GB na hora — boot real validou a integração.
+Ainda em 2026-12-08 o dono removeu o #23 do escopo: o plano Go não tem direito
+ao realtime do Codex (404 na OpenAI) — Codex desinstalado do aparelho, envs
+removidas do conf, código gated dormente neste pin).
 Pin anterior: `e65d5921e7` (2026-12-08,
 wave2 Bun 100% sobre a base v0.87: skills, push, vault, conectores, voz, extras e
 bridge P1 mergeados via `integration/wave2`, suíte completa verde — quality-gates

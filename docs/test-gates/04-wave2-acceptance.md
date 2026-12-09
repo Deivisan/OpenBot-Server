@@ -466,3 +466,20 @@ Ação do orquestrador: `OPENBOT_HEADLESS_LIVE_VOICE=0` no conf + restart
 só errar. Código fica pronto: com plano elegível, basta `=1` + restart,
 sem novo deploy. Rollback/teste futuro: dono em plano Plus+ → flag=1 →
 repetir o teste de voz acima.
+
+### Orquestrador — #23 removida do escopo pelo dono; Codex desinstalado (2026-12-08, noite)
+
+Decisão do dono após o bloqueio de plano: live voice/Codex **fora do escopo**
+(não usaremos). Executado pelo orquestrador:
+
+- Codex 0.174.0 desinstalado dos dois homes (`/var/lib/openbot/.bun` e
+  `/home/deivi/.bun`, ~392 MB no home do host) via `bun uninstall -g` +
+  remoção dos resíduos `@openai/codex*`.
+- `CODEX_HOME` (`/var/lib/openbot/.codex`, com o `auth.json` do dono)
+  apagado — re-login seria refeito em 2 min se um dia houver plano elegível.
+- Três envs (LIVE_VOICE/CODEX_PATH/CODEX_HOME) removidas do conf + restart:
+  host online, environ limpo, nenhum probe novo de codex no log (última
+  menção = tentativas 00:36Z). O código gated fica dormente no pin
+  `5221b9a222` (sem flag, capability não anunciada) — não é mais frente
+  de trabalho em nenhum host (Bun ou Go).
+- Issue #23 fechada como removida do escopo pelo dono.

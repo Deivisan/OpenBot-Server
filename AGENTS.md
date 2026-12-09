@@ -284,6 +284,13 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
     P1/P2 landed (prompt: `docs/go-migration-prompt.md`, addendum:
     `docs/go-wave2-scope-addendum.md`); Bun stays the shipped host until the
     orchestrator pulls, gates and device-tests a Go tip. See those docs.
+  - **#23 removed from scope (2026-12-08, owner decision)**: Codex realtime
+    voice requires Plus/Pro/Business/Edu/Enterprise — the owner's ChatGPT Go
+    account gets 404 on `/backend-api/codex/realtime/calls` (proven on
+    device). Codex 0.174.0 was uninstalled from the device and the conf envs
+    removed; the gated wiring stays dormant in pin `5221b9a222` (flag unset =
+    capability unannounced). The Go addendum's live-voice item is likewise
+    superseded — do not implement Codex delegation in either host.
 
 ## Debugging no aparelho (2026-12-08)
 
