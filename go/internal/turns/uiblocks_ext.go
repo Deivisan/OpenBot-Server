@@ -183,6 +183,7 @@ func (d *Driver) uiBlockToolCallSink(rec *turnRecord) func(acp.ToolCallUpdate) {
 			return
 		}
 		d.ObserveAgentEventsApplyToolCall(rec, upd)
+		d.ObserveSettingLinkMarkerToolCall(rec, upd)
 		if p := d.uiBlocksExt().producerNow(); p != nil {
 			p.ACPSink(rec.agentID, rec.threadID, rec.id)(upd)
 		}

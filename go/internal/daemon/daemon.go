@@ -26,6 +26,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -323,6 +324,42 @@ func New(cfg Config) (*Daemon, error) {
 			d.logf("daemon: shared tables attached: %v", attachedShared)
 			mcpTools = append(mcpTools, tables.AgentTablesMCPTools(mcp.AgentIdentityResolver)...)
 		}
+		// show_setting (setting-link-markers-v1, lane
+		// setting_link_apply linha D): description/schema verbatim
+		// de openbot-tools.ts; o card system é postado pelo observer
+		// ACP (turns.SettingLinkMarkerProducer no uiBlockToolCallSink),
+		// este handler NÃO insere mensagem — só responde o resultado
+		// (shown -> next por escopo; palavras -> matches da busca).
+		mcpTools = append(mcpTools, mcp.Tool{
+			Name:        "show_setting",
+			Description: "When the user asks how to do something in OpenBot or for a feature, find the setting that does it and show a card that opens it: a row of OpenBot Settings or your agent settings, or the steps of a server action. Only the user changes it. Words return matches; then call again with one id.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"setting": map[string]any{"type": "string", "description": "A setting id from an earlier result, or a few words for the feature, such as dark mode or speech."},
+				},
+				"required": []any{"setting"},
+			},
+			Call: func(_ context.Context, args map[string]any) (any, error) {
+				setting, _ := args["setting"].(string)
+				setting = strings.TrimSpace(setting)
+				if marker, ok := turns.BuildSettingLinkMarker(setting); ok {
+					next := "The card is in the chat. Its Open button shows the row in your agent settings in the side panel. Tell the user in one sentence where it is; do not describe the card."
+					if marker.Summary.Scope != "agent" {
+						next = "The card is in the chat. On the OpenBot desktop app, its Open button shows the row in OpenBot Settings of the computer that shows the chat; the web client shows only where it is. Tell the user in one sentence where it is; do not describe the card."
+					}
+					return map[string]any{"status": "shown", "setting": marker.Summary, "next": next}, nil
+				}
+				matches := turns.SearchSettingLinkMarkers(setting, 5)
+				summaries := make([]turns.SettingLinkMarkerSummary, len(matches))
+				copy(summaries, matches)
+				status := "not_found"
+				if len(matches) > 0 {
+					status = "matches"
+				}
+				return map[string]any{"status": status, "matches": summaries}, nil
+			},
+		})
 		d.mcpBridge = mcp.New("openbot", cfg.Version, mcpTools, d.logf)
 		d.mcpBridge.EnableAgentIdentity()
 		// Opaque connection ids (messaging-<uuid>) are resolved
@@ -796,6 +833,14 @@ func New(cfg Config) (*Daemon, error) {
 	))
 	d.feedbackProducer = turns.NewFeedbackCardProducer(d.sqlStore)
 	d.feedbackProducer.AttachFeedbackCardHook(d.emitFeedbackCard)
+	// Setting-link markers (setting-link-markers-v1): producer real
+	// sobre o store SQL, alimentado pelo observer no sink ACP de
+	// tool calls (uiblocks_ext.go); o anúncio vem abaixo, gated.
+	settingLinkMarkerProducer := turns.NewSettingLinkMarkerProducer(d.sqlStore)
+	settingLinkMarkerProducer.AttachSettingLinkMarkerHook(func(agentID, threadID, messageID string) {
+		d.logf("daemon: setting-link marker posted agent=%s thread=%s message=%s", agentID, threadID, messageID)
+	})
+	d.turns.AttachSettingLinkMarkerProducer(settingLinkMarkerProducer)
 	if d.mcpBridge != nil {
 		d.turns.AttachMCPIdentityHook(d.mcpBridge.TurnMCPIdentityHook())
 	}
@@ -938,6 +983,17 @@ func New(cfg Config) (*Daemon, error) {
 	d.router.WithRoutineMarkerCapabilities()
 	if announced := d.router.WithMarkersWire(teamapi.MarkersWireDeps{Wire: markersWire}); len(announced) > 0 {
 		d.logf("daemon: routine markers attached: %v", announced)
+	}
+	// Setting-link markers: anuncia só com a fonte completa — o
+	// bridge MCP existe (a tool show_setting foi registrada nele
+	// acima) e o producer tem store. Sem connectors não há bridge
+	// e o agente nunca chamaria a tool: source nil = só o def.
+	var settingLinkSource teamapi.SettingLinkMarkerSource
+	if d.mcpBridge != nil {
+		settingLinkSource = settingLinkMarkerProducer
+	}
+	if announced := d.router.WithSettingLinkMarkerCapabilities(teamapi.SettingLinkMarkerDeps{Source: settingLinkSource}); len(announced) > 0 {
+		d.logf("daemon: setting-link markers attached: %v", announced)
 	}
 	if announced := d.router.WithHostTailFinalCapabilities(); len(announced) > 0 {
 		d.logf("daemon: host tail capabilities announced: %v", announced)

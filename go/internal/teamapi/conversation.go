@@ -67,6 +67,9 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		if message := projectFeedbackCardRow(row); message != nil {
 			return message
 		}
+		if message := SettingLinkMarkerProjectRow(row); message != nil {
+			return message
+		}
 		return MarkersWireProjectRow(row)
 	default:
 		return nil
