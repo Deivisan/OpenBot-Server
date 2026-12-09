@@ -659,7 +659,10 @@ func (r *Registry) resolveSlackStop(ctx context.Context, conn *MessagingConnecti
 	entry, err := r.slackResolveStop(action.token, conn.WorkspaceID, action.actorID)
 	if err != nil {
 		if err == errTelegramStopWrongUser {
-			note := fmt.Sprintf(slackOnlyRequesterFmt, entry.authorID)
+			// The claim failed, so the entry is not returned:
+			// peek at the author for the private note.
+			author, _ := r.slackStopAuthor(action.token, conn.WorkspaceID)
+			note := fmt.Sprintf(slackOnlyRequesterFmt, author)
 			_ = driver.PostPrivate(ctx, action.channelID, action.threadID, action.actorID, note)
 		}
 		if r.Logf != nil {
@@ -676,6 +679,20 @@ func (r *Registry) resolveSlackStop(ctx context.Context, conn *MessagingConnecti
 	if !r.TurnInterrupt(ctx, entry.agentID) && r.Logf != nil {
 		r.Logf("connectors: slack stop tap for workspace=%s: no turn running for agent %s", conn.WorkspaceID, entry.agentID)
 	}
+}
+
+// slackStopAuthor peeks at the author of a pending stop without
+// claiming it (the wrong-user note needs the author, and the claim
+// returns nil on a wrong user — dereferencing the entry there
+// panics). Mirrors discordStopAuthor.
+func (r *Registry) slackStopAuthor(token, connectionID string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.slackStops[token]
+	if !ok || entry.connectionID != connectionID {
+		return "", false
+	}
+	return entry.authorID, true
 }
 
 // slackDecodeBody decodes one slack-delivery body (Bun

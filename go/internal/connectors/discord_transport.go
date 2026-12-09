@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
 
 // Discord transport (Bun
@@ -168,7 +169,7 @@ func (r *Registry) discordThreadFor(ctx context.Context, conn *MessagingConnecti
 	if r.MessagingThreads == nil {
 		return ""
 	}
-	link, err := r.MessagingThreads.EnsureMessagingLink(ctx, MessagingLinkInput{
+	link, err := r.MessagingThreads.EnsureMessagingLink(ctx, teamapi.MessagingLinkInput{
 		AgentID:           agentID,
 		ConnectionID:      messagingConnectionID(PlatformDiscord, conn.WorkspaceID),
 		PlatformChannelID: msg.channelID,
