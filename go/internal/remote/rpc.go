@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
 
@@ -86,7 +87,7 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 		bodyTransferID = parsed.BodyTransferID
 	}
 
-	status, bodyOut, file, after := g.dispatch(peerID, req.Payload.Method, path, query, body, bodyTransferID)
+	status, bodyOut, file, after := g.dispatch(peerID, g.peerContext(peerID, req), req.Payload.Method, path, query, body, bodyTransferID)
 	resp := webrtc.RPCResponse{
 		Version:   2,
 		Type:      "response",
@@ -126,7 +127,7 @@ type dispatchResult struct {
 // the routes the Router does not serve, then the Router. messages and
 // interrupt are Router routes (turn driver) — they are NOT recreated
 // here.
-func (g *Glue) dispatch(peerID, method, path string, query url.Values, body json.RawMessage, bodyTransferID string) (int, any, *webrtc.FileMeta, func()) {
+func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path string, query url.Values, body json.RawMessage, bodyTransferID string) (int, any, *webrtc.FileMeta, func()) {
 	// REF: compatibility (the Router has only the Compatibility()
 	// method, no route).
 	if method == "GET" && path == "/v1/compatibility" {
@@ -135,7 +136,7 @@ func (g *Glue) dispatch(peerID, method, path string, query url.Values, body json
 	// REF: conversation-page (Router serves POST /v1/agent-tasks/read;
 	// this wraps it with pageInfo).
 	if method == "POST" && path == "/v1/conversation-page" {
-		return g.refConversationPage(body)
+		return g.refConversationPage(peer, body)
 	}
 	// REF: attachments (no routes in the Router yet).
 	if method == "POST" && path == "/v1/attachments" {
@@ -153,15 +154,18 @@ func (g *Glue) dispatch(peerID, method, path string, query url.Values, body json
 	}
 
 	// Everything else goes to the Router (served routes + honest 400s).
-	res := g.router.Dispatch(context.Background(), method, path, body)
+	// DispatchPeer carries the authenticated peer's context (session,
+	// member, protocol, claimed capabilities); member-scoped routes
+	// read it from Request.Peer and refuse unauthenticated calls.
+	res := g.router.DispatchPeer(context.Background(), method, path, peer, body)
 	return res.Status, res.Body, nil, nil
 }
 
 // refConversationPage wraps the Router's POST /v1/agent-tasks/read with
 // pageInfo. REF: the production route table must serve
 // POST /v1/conversation-page (or the app must use agent-tasks/read).
-func (g *Glue) refConversationPage(body json.RawMessage) (int, any, *webrtc.FileMeta, func()) {
-	res := g.router.Dispatch(context.Background(), "POST", "/v1/agent-tasks/read", body)
+func (g *Glue) refConversationPage(peer teamapi.PeerContext, body json.RawMessage) (int, any, *webrtc.FileMeta, func()) {
+	res := g.router.DispatchPeer(context.Background(), "POST", "/v1/agent-tasks/read", peer, body)
 	if res.Status != 200 {
 		return res.Status, res.Body, nil, nil
 	}

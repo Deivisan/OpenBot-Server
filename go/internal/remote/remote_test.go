@@ -169,6 +169,10 @@ func (a *fakeAccount) Register(ctx context.Context) (string, error) {
 	return "machine-token-test", nil
 }
 
+func (a *fakeAccount) MachineToken(ctx context.Context) (string, error) {
+	return "machine-token-test", nil
+}
+
 func (a *fakeAccount) IssueTicket(ctx context.Context, failedSignalURL string) (string, string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

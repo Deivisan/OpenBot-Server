@@ -65,6 +65,10 @@ func (a *remoteTestAccount) Register(ctx context.Context) (string, error) {
 	return "machine-token-test", nil
 }
 
+func (a *remoteTestAccount) MachineToken(ctx context.Context) (string, error) {
+	return "machine-token-test", nil
+}
+
 func (a *remoteTestAccount) IssueTicket(ctx context.Context, failedSignalURL string) (string, string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

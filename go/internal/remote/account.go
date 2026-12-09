@@ -30,6 +30,11 @@ type Account interface {
 	// Register registers the host with the account service and returns
 	// the machine token. The glue ignores the returned value.
 	Register(ctx context.Context) (string, error)
+	// MachineToken returns the stored machine token, registering the
+	// host first when there is none. The push relay sends it with every
+	// notification (CentralAuth.sendPushNotification); without it the
+	// relay answers the honest "credential unavailable" error.
+	MachineToken(ctx context.Context) (string, error)
 	// IssueTicket takes a Signal ticket for the given home. When the
 	// previous home failed, failedSignalURL names it so the service
 	// can hand out a different home.
