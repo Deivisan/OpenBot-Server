@@ -39,7 +39,7 @@ func TestTelegramHTMLBasic(t *testing.T) {
 		{"nested bold italic", "**bold *italic* bold**", "<b>bold <i>italic</i> bold</b>"},
 		{"italic in bold", "*a **b** c*", "<i>a <b>b</b> c</i>"},
 		{"overlapping markers fixed", "**a ~~b** c~~", "<b>a <s>b</s></b><s> c</s>"},
-		{"nested star bold", "***x***", "<b><i>x</i></b>*"},
+		{"nested star bold", "***x***", "<b><i>x</i></b>"},
 		{"four stars italic", "a **** b", "a <i>**</i> b"},
 		{"table degrades to text", "| a | b |\n|---|---|", "| a | b |\n|---|---|"},
 		{"hr degrades to text", "---", "---"},

@@ -582,12 +582,18 @@ func TestTelegramTransportNoTurnRunnerDrops(t *testing.T) {
 
 	// No orchestrator is assigned, so the adapter posts the
 	// telegramNoAgent text (Bun parity) — it does not need a turn
-	// runner to tell the user no agent can answer yet.
+	// runner to tell the user no agent can answer yet. The text
+	// rides through the HTML renderer like any other post, so the
+	// ">" is escaped and parse_mode is HTML.
 	sends := fake.callsFor("sendMessage")
 	if len(sends) != 1 {
 		t.Fatalf("sendMessage calls = %d, want 1 (no-agent text)", len(sends))
 	}
-	if params := sendMessageParams(t, sends[0]); params["text"] != telegramNoAgentText {
-		t.Fatalf("text = %v, want the no-agent text", params["text"])
+	params := sendMessageParams(t, sends[0])
+	if params["parse_mode"] != "HTML" {
+		t.Fatalf("parse_mode = %v, want HTML", params["parse_mode"])
+	}
+	if params["text"] != "No agent can answer here yet. In OpenBot, open Marketplace &gt; Apps &gt; Telegram and click Add agent." {
+		t.Fatalf("text = %v, want the rendered no-agent text", params["text"])
 	}
 }
