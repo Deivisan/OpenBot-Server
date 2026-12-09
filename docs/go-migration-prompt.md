@@ -1156,3 +1156,86 @@ home)?
 conferência manual de identificadores (todos os símbolos de
 `vault`/`skills`/`extras`/`teamapi` usados existem; faltava o import
 de `strconv`, corrigido).
+
+### 2026-12-08 — P2: TestRemoteE2E vermelho no CI — causa raiz + correção do phone simulator — lane `deivinho/go-p2-e2e-ci`
+
+**Evidência (CI, runs 48202680914, 48201977837, 48197574837, 48203849591):**
+`TestRemoteE2E` falha em todas com `phone offer: e2e: phone: answer
+timeout` (`e2e_test.go:184`), 60,02s, sem nenhum erro ou panic antes —
+o log só mostra o host subindo e o teste esperando. O teste **nunca
+passou no CI**: o harness pousou no merge `695aaae` (entre a run verde
+`48187752718` e a primeira vermelha `48188328889`) e já falhou na
+primeira run. Localmente ele é pulado (UDP bloqueado no sandbox), então
+a investigação foi por leitura de código + logs do CI.
+
+**Causa raiz — bug do phone simulator, não do bridge (dois erros no
+mesmo lugar, `go/internal/e2e/phone.go`):**
+
+1. `Offer()` enviava o offer **aninhado** (`{"offer": {"type": "offer",
+   "sdp": ...}}`), mas o protocolo Signal é **flat** — `sdp` no
+   top-level. Fonte: `decode.ts` em
+   `packages/contracts/src/signal-protocol/` (offer/answer decodificam
+   `{type, version, connectionId, channel, sdp}`) e o app real
+   (`packages/team-client/src/remote-peer.ts` envia o offer flat e lê
+   o answer flat em `message.sdp`; o Bun bridge usa `message.sdp` em
+   `headless-webrtc-bridge.ts:614`). O decoder estrito do bridge Go
+   (`internal/webrtc/signal.go`, `decodeServerMessage`) exige `sdp`
+   top-level, então o offer aninhado voltava `errInvalidSignal` → o
+   read loop chamava `failSignal(protocol_error)` → socket fechado →
+   reconnect loop → o offer nunca era respondido → 60s de timeout.
+   Determinístico, explica as 4 runs sem precisar de race.
+2. `signalReadLoop` esperava o answer **aninhado**
+   (`msg.Answer.SDP`), mas o bridge envia o answer **flat**
+   (`answerMessage` em `signal.go`, correto per protocolo) — mesmo com
+   o offer decodificado, o phone ignoraria o answer.
+3. O shape aninhado estava no phone desde o primeiro commit do
+   harness (`89ec6d3`), não é regressão da lane do bridge
+   (`deivinho/go-p2-remote`, merge `842b497`): a mudança dos helpers
+   e o fix do `peerReadySent` não quebraram o fluxo — o fluxo nunca
+   funcionou. O lado do bridge já era coberto: `signal_test.go`
+   `TestDecodeOfferAnswerCandidate` decodifica o offer flat, e o phone
+   de teste do pacote webrtc (`bridge_test.go`, `sendOffer`) já enviava
+   flat — só o phone do e2e divergia.
+
+**Correção (branch `deivinho/go-p2-e2e-ci`, base `go@3b2497c`):**
+
+- `go/internal/e2e/phone.go`: `Offer()` envia o offer flat (`sdp`
+  top-level, sem a chave `offer`); `signalReadLoop` lê o answer flat
+  (`sdp` top-level, sem a chave `answer`).
+- `go/internal/e2e/phone_signal_test.go` (novo):
+  `TestPhoneOfferAnswerFlatShape` — regressão sem depender de UDP
+  real: fake Signal + phone real + host peer roteirizado (pion
+  answerer) que afirma o shape flat do offer, responde flat e falha
+  se o offer vier aninhado; `Offer()` tem fail-fast de 15s (em vez
+  dos 60s internos) para a regressão não queimar o deadline no CI.
+  O `TestRemoteE2E` vivo continua sendo o gate do fluxo completo
+  (pareamento → chat) no CI.
+- `go/internal/voice/voice_test.go`: `TestScribeSessionHappyPath`
+  era **flaky de teste, não bug de produção**. O push do committed
+  `"olá mundo"` só enfileira no fake socket; o read loop processa
+  assincronamente. Se o `Finish()` roda antes do read loop drenar o
+  commit, esse commit — já com phase=finishing — encerra o finish com
+  `"olá mundo"` antes de `"fim"` chegar (falhou 1x na run
+  48197574837, 0,00s, com exatamente esse texto; nas demais o
+  scheduler deixava o read loop passar primeiro). Correção só no
+  teste: `waitForText` espera o `onText("olá mundo")` antes do
+  `Finish()`. A sessão em produção está correta: um committed que
+  chega durante o finishing deve mesmo encerrar o finish — o fluxo
+  real não tem essa race porque o servidor só envia o commit final
+  depois do chunk de commit.
+
+**Não verificado por build nesta lane (write-only); o coordenador roda
+`gofmt` + `go vet` + `go test` após o merge.** `gofmt -l` limpo nos
+três arquivos; conferência manual de identificadores (símbolos do
+fake Signal, `PhoneConfig`, pion `NewPeerConnection` /
+`SetRemoteDescription` / `CreateAnswer` — verificar no build do
+coordenador). **Fica aberto:** confirmar o verde do `TestRemoteE2E`
+na próxima run do CI após o merge — os passos depois do offer/answer
+(ICE, abertura dos canais, auth, RPC) ainda não foram provados vivos;
+se algo mais quebrar lá, é outro bug, não este.
+
+**PERGUNTA ao orquestrador:** o log do CI não mostrava nada antes do
+timeout — o `failSignal(protocol_error)` do bridge não deixa rastro
+útil do payload rejeitado. Vale logar (redigido) o shape da mensagem
+Signal rejeitada pelo decoder, para a próxima falha de protocolo
+apontar o culpado no log em vez de exigir essa investigação?
