@@ -1,10 +1,10 @@
 ---
 lane: baseline_reaudit
-status: in_progress
+status: done
 model: Muse Ember 1.1 Free
 session: unknown
 host: pc
-updated: 2026-12-09T16:00:00-03:00
+updated: 2026-12-09T15:57:58-03:00
 ---
 
 # Lane baseline_reaudit — reauditoria da tabela pinada de extras
@@ -54,8 +54,8 @@ updated: 2026-12-09T16:00:00-03:00
 - [x] Cruzamento fork (registry/switch/headless/desktop) dos 14
 - [x] Cruzamento Go (anúncio/produtor/teste) dos 14
 - [x] Tabela de vereditos no relatório
-- [ ] Artefato `baseline_reaudit_*` (tabela + teste de integridade)
-- [ ] gofmt/build/vet/test focados; relatório final PT-BR
+- [x] Artefato `baseline_reaudit_*` (tabela + teste de integridade)
+- [x] gofmt/build/vet/test focados; relatório final PT-BR
 
 ## Dump fresco (esta lane, PC)
 
@@ -120,3 +120,91 @@ lanes de produtor (`mcp_signin_*`, `email_attach_wiring`/`email_sync_attach`/
   browser opener (sem opener, a máquina falha por-flow honestamente, sem
   fake success — `mcp_signin_attach.go`); `workflows-chats-v1` é marker
   intencional, não rota.
+
+## Arquivos criados
+
+1. `go/internal/teamapi/baseline_reaudit_caps.go` — tabela pinada dos
+   14 extras novos (`BaselineExtra` reusado de `baseline_extras_caps.go`:
+   nome/classe/gate Bun/since) + `BaselineReauditExtras()`,
+   `BaselineReauditExtraNames()`, `BaselineReauditUnionNames()`
+   (68+14=82 ordenada) e `BaselineReauditIndevidos()` (vazio). Não
+   anuncia nem fia nada.
+2. `go/internal/teamapi/baseline_reaudit_test.go` — 3 testes herméticos:
+   integridade/linhas exatas da tabela de 14, disjunção+união de 82 com
+   a pinada de 68, e nenhum dos 14 proposto em p9/p10 no doc.
+3. `docs/lanes/baseline_reaudit.md` — este relatório.
+
+Nota de processo: o orquestrador commitou um snapshot destes arquivos
+no commit `57e9dcc` (waves 6–7, 249 caps) durante a lane; esta seção
+final é o delta sobre esse snapshot. Nenhum commit/push feito pela lane.
+`baseline_extras_caps.go` não foi tocado (diff vazio conferido).
+
+## Testes executados (PC, focados em `go/`)
+
+- `gofmt -w internal/teamapi/baseline_reaudit_caps.go internal/teamapi/baseline_reaudit_test.go` — ok
+- `GOMAXPROCS=4 go build ./internal/teamapi` — **ok**
+- `GOMAXPROCS=4 go vet ./internal/teamapi` — **ok**
+- `GOMAXPROCS=4 go test ./internal/teamapi -run 'TestBaselineReaudit|TestBaselineExtras' -count=1 -v`
+  — **PASS** (5 testes: 2 pinados + 3 novos, 0.015s)
+- `GOMAXPROCS=4 go test ./internal/teamapi -count=1 -timeout 240s` — **ok** (4.838s)
+- Dump fresco: build do hostd + `--dump-capabilities` ok, 249 caps,
+  idêntico a `/tmp/opencode/caps.txt`; régua
+  `scripts/go-capability-coverage.py` → p9 120/135, p10 170/194,
+  extras 82. Gate `--full` completo não rodado pela lane (é do
+  orquestrador; ele já reportou verde nas ondas 6/7).
+
+## Linhas do coordenador
+
+Nenhum flip de código/anúncio (0 indevidos). Para o fechamento:
+
+1. `go/internal/teamapi/baseline_extras_caps.go` (opcional, sua
+   discrição): fundir as 14 linhas de `baselineReauditExtras`
+   (`baseline_reaudit_caps.go`) na tabela pinada de 68, atualizar
+   contagens no header ("68", linhas 9–15/61–62 viram 82/249) e
+   apagar `baseline_reaudit_*` no mesmo batch — ou manter o addendum
+   como está (união já testada). Não fazer os dois em metades.
+2. `docs/bun-proposed-capabilities.md` — regenerar contagens/lista de
+   extras do dump de 249 (doc está no snapshot de 206/71):
+   extras p10 = **82**. Via `scripts/go-capability-coverage.py` sobre
+   dump novo, como na lane `baseline_docs`.
+3. Headers stale (só comentário, sem urgência):
+   `mcp_admin.go:43-44`, `mcp_wire.go:37`, `mcp_producers_attach.go:20-27`,
+   `crm_email_wire_caps.go:30-49`, `wf_misc_caps.go:38-60` ainda dizem
+   "stay unannounced" para caps que o dump de 249 anuncia com
+   produtor. Atualizar quando tocar esses arquivos.
+
+## Rascunho para docs/go-migration-prompt.md (Progresso)
+
+> baseline_reaudit: tabela pinada de extras (`baseline_extras_caps.go`,
+> 68) re-auditada contra o dump fresco de 249 caps (build+dump da lane,
+> idêntico ao `caps.txt`; régua p9 120/135, p10 170/194): extras vs p10
+> = 82, ou seja **14 novos** — os 3 nomeados (`acp-registry-v1`,
+> `email-domain-rules-v1`, `email-multi-account-v1`) + `email-files-v1`,
+> `email-suggest-v1`, `email-sync-v1`, `mcp-access-v1`, `mcp-servers-v1`,
+> `mcp-sign-in-v1`, `mcp-sign-in-app-v1`, `routine-results-v1`,
+> `workflows-chats-v1` (marker), `workflows-github-v1`,
+> `workflows-portable-v1` — todos ahead legítimos (registry + gate
+> `#servedCapabilities` off no headless/on no desktop + produtor Go
+> real com teste), 0 indevidos. Artefato `baseline_reaudit_*`:
+> tabela-pinada dos 14 + testes de integridade/união/propostos;
+> `baseline_extras_caps.go` intacto. Snapshot dos arquivos entrou em
+> `57e9dcc` (waves 6–7) durante a lane.
+
+## Riscos/divergências honestas
+
+- O número 82/249 é fotografia do dump de 15:56 -03:00 (idêntico ao
+  `caps.txt` do gate verde das ondas 6/7). Se o dump andar, o teste
+  de união (82 cravado) falha de propósito — é o gatilho de
+  re-auditoria, não fragilidade acidental.
+- `workflows-chats-v1` classificado `marker`: não tem rota própria;
+  anuncia só com workflows+routineResults servidos. Se uma futura
+  auditoria preferir tratá-lo como ahead, a mudança é de 1 linha na
+  tabela + 1 no teste.
+- Produtor declarado ≠ produtor perfeito: `email-domain-rules`/
+  `email-multi-account` dependem dos seams IMAP ligados; `mcp-sign-in*`
+  depende de opener de browser no aparelho (falha honesta por flow).
+  Registrado nos headers dos produtores e aqui; nenhum veredito
+  "ahead" esconde essas condições.
+- Headers stale de produtor (item 3 das linhas do coordenador) podem
+  induzir o próximo leitor a "desanunciar" — o dump + esta tabela são
+  a evidência contrária.

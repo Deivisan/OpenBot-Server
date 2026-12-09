@@ -98,6 +98,7 @@ type Daemon struct {
 	vault            *vault.Vault
 	files            *files.Store
 	turns            *turns.Driver
+	holdProvider     *turns.QueueHoldProviderSource
 	scheduler        *routines.Scheduler
 
 	// remoteGlue is the Signal bridge (nil when Config.Account is nil).
@@ -661,6 +662,9 @@ func New(cfg Config) (*Daemon, error) {
 		NewClient:     acpTurnClientFactory,
 		ContextWiring: d.contextWiring,
 		Emit: func(ev turns.Event) {
+			if d.holdProvider != nil {
+				d.holdProvider.ObserveEvent(d.ctx, ev)
+			}
 			if d.notices != nil {
 				d.notices.OnTurnEvent(d.ctx, ev)
 			}

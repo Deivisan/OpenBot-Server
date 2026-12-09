@@ -307,6 +307,13 @@ func (d *Daemon) AttachAdmin() error {
 	if announced := d.router.WithQueueLifecycleFinal(queueFinal); len(announced) > 0 {
 		d.logf("daemon: queue lifecycle final attached: %v", announced)
 	}
+	d.holdProvider = turns.NewQueueHoldProviderSource(turns.QueueHoldProviderDeps{
+		Sink:  queueFinal,
+		Wired: true,
+	})
+	if announced := d.router.WithQueueHoldProvider(d.holdProvider); len(announced) > 0 {
+		d.logf("daemon: queue hold provider attached: %v", announced)
+	}
 	attachedAudit := d.router.WithAnnounceAuditCapabilities(teamapi.AnnounceAuditDeps{
 		Store:                   d.sqlStore,
 		Extras:                  svc,
