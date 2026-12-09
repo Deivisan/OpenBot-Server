@@ -3,7 +3,8 @@
 Ponto de retomada para continuar do PC. Tudo abaixo está commitado e pushado.
 
 - Branch: `go` @ `3aee882` (= `origin/go`)
-- Worktree: `~/Projetos/.wt/server-go` (árvore Go em `go/`)
+- Worktree: `~/Projetos/.wt/server-go` no celular; no PC
+  `~/Projetos/OpenBot-Server-worktrees/go` (árvore Go em `go/`)
 - Base shipped (rollback): branch `bun` @ `2db64f5`
 - Pin dos contratos: fork `Deivisan/openbot` @ `5221b9a222` (clone local
   `~/Projetos/openbot-0850`, read-only)
@@ -19,27 +20,55 @@ Ponto de retomada para continuar do PC. Tudo abaixo está commitado e pushado.
 | Gate | `gofmt` limpo, `go vet ./...` limpo, `go test ./...` 30 pacotes ok |
 | Host idle (auditoria anterior) | ~30 MB RSS, ~0,1 s startup |
 
-`-race` não roda neste aparelho: ThreadSanitizer aborta com
-`unsupported VMA range` (kernel/proot ARM64). É limitação de ambiente; os
-testes normais cobrem a concorrência exercitada.
+`-race` não roda no aparelho: ThreadSanitizer aborta com `unsupported VMA
+range` (kernel/proot ARM64). É limitação de ambiente; os testes normais cobrem
+a concorrência exercitada. No PC (linux/amd64) `-race` é possível, mas o gate
+oficial continua sem ele.
+
+## Checkpoint PC (2026-12-09)
+
+O PC foi validado para a frente Go e passou a ser o ambiente de paralelismo:
+
+| Item | Valor medido |
+|---|---|
+| Máquina | 16 cores, 30 GB RAM, `/home` ~84 GB livres |
+| Go | 1.27.4-X:nodwarf5 linux/amd64, `CGO_ENABLED=1` |
+| Apoio | Python 3.14.10, git 2.56.1, jq 1.8.2, sqlite3 3.54.1, curl 8.23.0, protoc |
+| Módulos | `go mod verify` ok, cache ~529 MB, build/teste offline ok |
+| Lint extra | `golangci-lint`/`staticcheck` ausentes; não fazem parte do gate |
+| Worktree | `~/Projetos/OpenBot-Server-worktrees/go` |
+| Fork Bun | `~/Projetos/openbot-0850` @ `5221b9a` (shallow, 392 MB) |
+| Skills | 46 `golang-*` em `~/.config/opencode/skills` |
+
+**Contrato adaptado por máquina:** no PC, até **10 lanes simultâneas** com
+reposição de fila; a lane pode `gofmt`, `go vet` e `go test` focados na própria
+package (`GOMAXPROCS=4`) e corrigir o que quebrou. No celular, 4 lanes no
+máximo, write-only, `GOMAXPROCS=2 taskset -c 0-3` e gate térmico. O
+orquestrador roda o gate completo e a régua nas duas máquinas.
+
+Gate em um comando (detecta PC/celular): `scripts/go-gate.sh` (rápido) ou
+`scripts/go-gate.sh --full` (inclui build do hostd, dump e cobertura).
 
 ## Comandos para retomar (PC)
 
 ```sh
-cd ~/Projetos/.wt/server-go
+# PC
+cd ~/Projetos/OpenBot-Server-worktrees/go
 git fetch origin && git status -sb        # deve estar limpo em go/origin
 
-# gate completo
+./scripts/go-gate.sh --full               # gofmt + vet + test + régua
+
+# equivalente manual (celular: GOMAXPROCS=2 taskset -c 0-3)
 cd go
 gofmt -l ./cmd ./internal
-GOMAXPROCS=2 go vet ./...
-GOMAXPROCS=2 go test ./...
+GOMAXPROCS=8 go vet ./...
+GOMAXPROCS=8 go test ./... -count=1
 
 # medição da régua (userData descartável, não toca produção)
-GOMAXPROCS=2 go build -trimpath -o /tmp/opencode/go-hostd ./cmd/openbot-go-hostd
+GOMAXPROCS=8 go build -trimpath -o /tmp/opencode/go-hostd ./cmd/openbot-go-hostd
 D=$(mktemp -d); OPENBOT_HEADLESS_USER_DATA=$D OPENBOT_HEADLESS_WORKDIR=$(mktemp -d) \
-  /tmp/opencode/go-hostd --dump-capabilities > /tmp/caps.txt
-cd .. && python3 scripts/go-capability-coverage.py /tmp/caps.txt
+  /tmp/opencode/go-hostd --dump-capabilities > /tmp/opencode/caps.txt
+cd .. && python3 scripts/go-capability-coverage.py /tmp/opencode/caps.txt
 ```
 
 O dump usa o wiring real do daemon; `agent-analytics`/`host-analytics` só

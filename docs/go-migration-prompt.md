@@ -2477,3 +2477,20 @@ Vistas: `docs/lanes/wave-2026-12-09c.md` + 6 relatórios. Ponto de retomada para
 password managers/1Password/Bitwarden/Discord/WhatsApp-agent (7), ui-block
 facets (5), providers markers (opencode/local-providers), `context-usage`
 (emissor runtime-snapshot), prompts/chat-history sobre o seam ACP.
+
+### 2026-12-09 — checkpoint PC e contrato adaptativo
+
+Ambiente PC validado: 16 cores, 30 GB, Go 1.27.4, `go mod verify` ok (cache
+~529 MB), Python 3.14, git, jq, sqlite3, protoc; `golangci-lint`/`staticcheck`
+ausentes e fora do gate. Worktree `~/Projetos/OpenBot-Server-worktrees/go`;
+fork read-only `~/Projetos/openbot-0850` @ `5221b9a`; 46 skills `golang-*`
+instaladas. Gate reproduzido no PC: gofmt limpo, vet 0, 30/30 pacotes, 166
+capabilities anunciadas, p9 80/135, p10 119/194, inventário 134/49/104.
+
+Contrato de lane adaptado por máquina: no PC até **10 lanes simultâneas** com
+reposição de fila; a lane roda `gofmt` + `go vet` + `go test` **focados na
+própria package** (`GOMAXPROCS=4`) e corrige o que quebrou antes de devolver.
+No celular segue write-only, 4 lanes, `GOMAXPROCS=2 taskset -c 0-3` e gate
+térmico. Novo comando único: `scripts/go-gate.sh [--fast|--full]`, que detecta
+a máquina e, no `--full`, roda build do hostd + dump + cobertura. O
+orquestrador continua dono da fiação, do gate completo e do commit.

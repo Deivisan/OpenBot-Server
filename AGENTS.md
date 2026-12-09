@@ -208,10 +208,13 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   `/etc/openbot-headless-{rust,bun}.conf` e aponta o conf vivo para rust quando
   `/usr/local/bin/openbot-headlessd` existe; `openbot-host-mode` cria os dois sob demanda
   (`OPENBOT_ROOT` para teste). Coberto pelo bloco `host mode` do gate.
-- Subagentes (local, fora do repo): combo `omniroute/subagent` → `kg/stealth/tinsel-alpha`
-  no kilo-gateway; thinking oculto consome o orçamento de saída (max_tokens ≥ 1024);
-  **máximo 5 concorrentes**; commitar assim que `cargo check` passar. Detalhes em
-  `AGENTS.local.md` (ignorado pelo git).
+- Subagentes (frente Go, 2026-12-09): no PC, até **10 lanes simultâneas** com
+  reposição de fila; cada lane roda `gofmt`, `go vet` e `go test` **focados na
+  própria package** e devolve o resultado. No celular o limite cai para 4 e a
+  lane segue write-only (`GOMAXPROCS=2 taskset -c 0-3`, térmico). O detalhe
+  operacional vive em `.opencode/agents/go-orchestrator.md` e
+  `.opencode/agents/go-lane.md`; o histórico antigo de subagentes Rust
+  (`omniroute/subagent`, máx. 5) fica em `AGENTS.local.md` e não vale para Go.
 - **Bugs do peer com o app corrigidos em 2026-12-08** (detalhes e evidências em
   [`docs/device-bugs-2026-12-08.md`](docs/device-bugs-2026-12-08.md)): falha de
   auth fecha **só o peer**, nunca o socket Signal; `event-reset{nextSequence}`
@@ -277,10 +280,12 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   audita, corrige, commita e reporta. `deivicel` segue como agente global do
   device fora deste repo.
 - **Subagente de lane:** `go-lane` (`.opencode/agents/go-lane.md`) em
-  `opencode-go/muse-ember-1.1-free` — prompt versionado, write-only (arquivos
-  novos/prefixo único, gofmt; sem compilar/testar/commitar), relatório em
-  `docs/lanes/<prefixo>.md` desde o início. `general` fica bloqueado para o
-  `build`; `explore` segue read-only no mesmo modelo barato.
+  `opencode-go/muse-ember-1.1-free` — prompt versionado e adaptativo: no **PC**
+  escreve, compila e testa focado na própria package (arquivos novos/prefixo
+  único; sem editar arquivo compartilhado, sem commitar); no **celular** segue
+  write-only (gofmt apenas). Relatório em `docs/lanes/<prefixo>.md` desde o
+  início. `general` fica bloqueado para o `build`; `explore` segue read-only no
+  mesmo modelo barato.
 - **Fallback do lane:** não há fallback automático nativo no V2. Se o Ember
   bater cota/rate limit ou morrer, o orquestrador respawna o mesmo brief com
   `model: opencode-go/deepseek-v4.1-flash` (custo coberto) ou retoma o child
@@ -294,5 +299,6 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   (config de projeto, sobrepõe a global). Ao criar agente/config com a sessão
   aberta: `opencode api post /api/location/reload`.
 - Resultado observado: Ember entrega volume e documentação bons, mas erra
-  aridade/constantes (não compila) e tem ponto cego em nil tipado; DeepSeek
-  audita e corrige. Manter essa divisão.
+  aridade/constantes e tem ponto cego em nil tipado. No PC a própria lane roda
+  o teste focado e corrige o que quebrou antes de devolver; DeepSeek audita o
+  lote, roda o gate completo e corrige o que sobrar.
