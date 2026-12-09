@@ -140,13 +140,7 @@ func NewPhone(t *testing.T, cfg PhoneConfig) *Phone {
 		}
 		p.channels[kind] = dc
 		dc.OnOpen(func() { p.opened <- kind })
-		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			payload, err := dec.Push(msg.Data)
-			if err != nil || payload == nil {
-				return
-			}
-			p.received <- phonePayload{kind: kind, data: payload}
-		})
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) { p.onChannelMessage(kind, msg) })
 	}
 	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
 		if s == webrtc.PeerConnectionStateConnected {
@@ -321,6 +315,32 @@ func (p *Phone) WaitChannelsOpen() error {
 		}
 	}
 	return nil
+}
+
+// onChannelMessage decodes one incoming wire unit and queues the
+// completed payload for the waiters. A text message must reach the
+// decoder as a string: passing msg.Data ([]byte) routes it through
+// the binary OBW2 parser, which rejects the JSON (no magic) and the
+// frame is silently dropped — the phone then never sees auth-ready,
+// RPC responses or events, and Auth waits the full 60s. Mirrors
+// connection.onChannelMessage in the bridge and the test peer in
+// webrtc/bridge_test.go.
+func (p *Phone) onChannelMessage(kind obwebrtc.ChannelKind, msg webrtc.DataChannelMessage) {
+	dec := p.decoders[kind]
+	if dec == nil {
+		return
+	}
+	var data any
+	if msg.IsString {
+		data = string(msg.Data)
+	} else {
+		data = msg.Data
+	}
+	payload, err := dec.Push(data)
+	if err != nil || payload == nil {
+		return
+	}
+	p.received <- phonePayload{kind: kind, data: payload}
 }
 
 // recv returns the next payload (pending first, then the channel), or false
