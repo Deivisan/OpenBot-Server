@@ -88,7 +88,11 @@ var (
 // the wire object; both `agentId` and `botId` carry the agent id (see
 // doc.go). Quiet marks a scheduled routine run: the turn still
 // completes, but no live notification may go out (the bridge skips
-// quiet events).
+// quiet events). Routine marks a turn run for a routine (scheduled or
+// manual test): the push producer uses it to mark the notice routine,
+// which bypasses the thread gate. Routine is NOT carried on the wire:
+// Bun's turn-completed has no routine field (it lives on the
+// thread-turn-completed wrapper), so Map leaves it out.
 type Event struct {
 	Type       string
 	AgentID    string
@@ -101,6 +105,7 @@ type Event struct {
 	Code       string
 	Retry      map[string]any
 	Quiet      bool
+	Routine    bool
 }
 
 // Map renders the event in its wire shape.
@@ -154,9 +159,13 @@ type TurnResult struct {
 }
 
 // RunOptions tunes one turn. Zero values mean the defaults: not quiet,
-// DefaultPromptTimeout.
+// not a routine, DefaultPromptTimeout.
 type RunOptions struct {
-	Quiet   bool
+	Quiet bool
+	// Routine marks a turn run for a routine (scheduled or manual
+	// test). It rides the turn-completed event so the push producer
+	// can mark the notice routine; it is not carried on the wire.
+	Routine bool
 	Timeout time.Duration
 	// Attachments are resolved drafts for the turn: they are persisted
 	// on the user message and ride the prompt as local file paths
@@ -242,6 +251,7 @@ type turnRecord struct {
 	threadID    string
 	deliveryID  string
 	quiet       bool
+	routine     bool
 	attachments []Attachment
 	cancel      context.CancelFunc
 	client      *acp.Client
@@ -432,6 +442,7 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 		threadID:    threadID,
 		deliveryID:  newUUID(),
 		quiet:       opts.Quiet,
+		routine:     opts.Routine,
 		attachments: opts.Attachments,
 		cancel:      cancel,
 		client:      client,
@@ -551,6 +562,7 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,
 		TurnID: rec.id, Status: result.Status, StopReason: result.StopReason, Quiet: rec.quiet,
+		Routine: rec.routine,
 	}
 	if result.Status == StatusFailed && result.Err != nil {
 		ev.Error = result.Err.Error()
@@ -1221,6 +1233,6 @@ func (d *Driver) Execute(ctx context.Context, run routines.RunContext) error {
 	if instruction == "" {
 		return errors.New("turns: routine has no instruction")
 	}
-	_, err := d.RunOnceAgent(ctx, agentID, instruction, RunOptions{Quiet: run.Quiet})
+	_, err := d.RunOnceAgent(ctx, agentID, instruction, RunOptions{Quiet: run.Quiet, Routine: true})
 	return err
 }

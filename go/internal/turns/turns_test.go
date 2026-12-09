@@ -418,6 +418,49 @@ func TestStartTurnCompleted(t *testing.T) {
 	}
 }
 
+// TestStartTurnRoutineEvent: a turn started with RunOptions.Routine
+// carries Routine on its turn-completed event (for the push producer),
+// Quiet stays false, and the wire map does not gain a routine field.
+func TestStartTurnRoutineEvent(t *testing.T) {
+	s := testStore(t)
+	d, log := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+
+	turnID, err := d.StartTurnWithOptions(ctx, "a1", "th1", "hello world", RunOptions{Routine: true})
+	if err != nil {
+		t.Fatalf("StartTurnWithOptions: %v", err)
+	}
+	if _, err := d.Wait(ctx, "a1", turnID); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	completed := log.ofType("turn-completed")
+	if len(completed) != 1 {
+		t.Fatalf("turn-completed = %v, want 1", log.types())
+	}
+	if !completed[0].Routine {
+		t.Fatal("turn-completed Routine = false, want true")
+	}
+	if completed[0].Quiet {
+		t.Fatal("turn-completed Quiet = true, want false for a manual routine run")
+	}
+	if _, ok := completed[0].Map()["routine"]; ok {
+		t.Fatal("wire map has a routine field, want none (no contract field)")
+	}
+
+	// A plain turn has Routine false.
+	d2, log2 := newTestDriver(t, s, "reply")
+	turnID2, err := d2.StartTurn(ctx, "a1", "th1", "hello again")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if _, err := d2.Wait(ctx, "a1", turnID2); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if plain := log2.ofType("turn-completed"); len(plain) != 1 || plain[0].Routine {
+		t.Fatalf("plain turn-completed = %+v, want one with Routine=false", plain)
+	}
+}
+
 func TestStartTurnBusyAndInterrupt(t *testing.T) {
 	s := testStore(t)
 	d, log := newTestDriver(t, s, "hang")
