@@ -201,6 +201,48 @@ func TestPendingKey(t *testing.T) {
 	}
 }
 
+// TestClientOnPendingHook is the trigger for approval cards: a held
+// permission request calls OnPending with the held entry (in a
+// goroutine, so the read loop never waits on it).
+func TestClientOnPendingHook(t *testing.T) {
+	c := New("test", "")
+	c.session = "s1"
+	c.SetTurnContext(TurnContext{AgentID: "agent-1", ThreadID: "thread-1", TurnID: "turn-1"})
+	c.NoteClientCapabilities([]string{"pending-approval-v1"})
+	seen := make(chan *PendingRequest, 1)
+	c.OnPending = func(req *PendingRequest) { seen <- req }
+
+	params := json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"tc1","kind":"execute","title":"Run ls","rawInput":"ls"},"options":[{"optionId":"o1","name":"Allow once","kind":"allow_once"}]}`)
+	if !c.registerPending(params, json.RawMessage("7")) {
+		t.Fatal("registerPending returned false, want the request held")
+	}
+	select {
+	case req := <-seen:
+		if req.AgentID != "agent-1" || req.ToolKind != "execute" {
+			t.Fatalf("hook request = %+v, want agent-1/execute", req)
+		}
+		if string(req.ID) != "7" {
+			t.Fatalf("hook request id = %s, want 7", req.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnPending was not called within 2s")
+	}
+}
+
+// TestClientOnPendingHookNil is the no-card case: with no hook the
+// request is still held (the app UI owns it).
+func TestClientOnPendingHookNil(t *testing.T) {
+	c := New("test", "")
+	c.session = "s1"
+	c.SetTurnContext(TurnContext{AgentID: "agent-1", ThreadID: "thread-1", TurnID: "turn-1"})
+	c.NoteClientCapabilities([]string{"pending-approval-v1"})
+
+	params := json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"tc1","kind":"execute","rawInput":"ls"},"options":[{"optionId":"o1","name":"Allow once","kind":"allow_once"}]}`)
+	if !c.registerPending(params, json.RawMessage("7")) {
+		t.Fatal("registerPending returned false, want the request held")
+	}
+}
+
 func TestBestPermissionOption(t *testing.T) {
 	options := []PendingOption{
 		{OptionID: "a1", Kind: "allow_always"},

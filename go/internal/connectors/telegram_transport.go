@@ -400,24 +400,84 @@ func (d *TelegramDriver) Post(ctx context.Context, chatID, threadKey, replyTo, m
 // same chunk is retried once as plain text; any other failure is
 // returned as-is.
 func (d *TelegramDriver) postTelegramChunk(ctx context.Context, chatNum int64, threadKey, replyTo, markdown string) (string, error) {
+	return d.postTelegramChunkWithMarkup(ctx, chatNum, threadKey, replyTo, markdown, nil)
+}
+
+// TelegramInlineButton is one button of an inline keyboard (Bun
+// MessageButton: action + label + token, rendered as callback_data
+// "<prefix><token>" by the caller).
+type TelegramInlineButton struct {
+	Text         string
+	CallbackData string
+}
+
+// PostButtons sends markdown text with an inline keyboard (Bun
+// TelegramAdapter.#content: reply_markup with one row of buttons).
+// The buttons ride the first chunk only — approval cards are short
+// and never chunk — and the reply_markup survives the plain-text
+// fallback of an unparsable chunk. It returns the first chunk's
+// message id.
+func (d *TelegramDriver) PostButtons(ctx context.Context, chatID, threadKey, replyTo, markdown string, buttons []TelegramInlineButton) (string, error) {
+	if d.call == nil {
+		return "", errUnsupported("telegram driver is not configured on this host")
+	}
+	if strings.TrimSpace(markdown) == "" {
+		return "", errInvalid("message text must not be empty")
+	}
+	chatNum, err := telegramChatNumber(chatID)
+	if err != nil {
+		return "", err
+	}
+	var markup map[string]any
+	if len(buttons) > 0 {
+		row := make([]map[string]any, 0, len(buttons))
+		for _, b := range buttons {
+			row = append(row, map[string]any{"text": b.Text, "callback_data": b.CallbackData})
+		}
+		markup = map[string]any{"inline_keyboard": []any{row}}
+	}
+	var firstID string
+	for i, chunk := range telegramChunks(markdown, telegramChunkLimit) {
+		// The buttons ride the first chunk only: an approval card is
+		// capped at ~2_500 units and never chunks, but a longer text
+		// must not re-mint the keyboard on every chunk.
+		markupForChunk := markup
+		if i > 0 {
+			markupForChunk = nil
+		}
+		id, err := d.postTelegramChunkWithMarkup(ctx, chatNum, threadKey, replyTo, chunk, markupForChunk)
+		if err != nil {
+			return "", err
+		}
+		if i == 0 {
+			firstID = id
+		}
+	}
+	return firstID, nil
+}
+
+// postTelegramChunkWithMarkup is postTelegramChunk with an optional
+// reply_markup on the send (Bun #answerPart + #content: the markup
+// belongs to the post, so it is attached to the first send and kept
+// on the plain-text retry).
+func (d *TelegramDriver) postTelegramChunkWithMarkup(ctx context.Context, chatNum int64, threadKey, replyTo, markdown string, markup map[string]any) (string, error) {
 	html := telegramHTML(markdown, d.mentionName)
 	if len(html) > telegramTextLimit {
-		return d.sendTelegramText(ctx, chatNum, threadKey, replyTo, telegramPlainText(markdown), false)
+		return d.sendTelegramTextWithMarkup(ctx, chatNum, threadKey, replyTo, telegramPlainText(markdown), false, markup)
 	}
-	id, err := d.sendTelegramText(ctx, chatNum, threadKey, replyTo, html, true)
+	id, err := d.sendTelegramTextWithMarkup(ctx, chatNum, threadKey, replyTo, html, true, markup)
 	if err != nil && telegramUnparsable(err) {
 		if d.logf != nil {
 			d.logf("connectors: telegram HTML rejected as unparsable, retrying as plain text: %v", err)
 		}
-		return d.sendTelegramText(ctx, chatNum, threadKey, replyTo, telegramPlainText(markdown), false)
+		return d.sendTelegramTextWithMarkup(ctx, chatNum, threadKey, replyTo, telegramPlainText(markdown), false, markup)
 	}
 	return id, err
 }
 
-// sendTelegramText sends one sendMessage with the given text and
-// parse_mode (Bun #postText): HTML posts carry parse_mode HTML,
-// plain posts carry none. Link previews stay disabled either way.
-func (d *TelegramDriver) sendTelegramText(ctx context.Context, chatNum int64, threadKey, replyTo, text string, html bool) (string, error) {
+// sendTelegramTextWithMarkup is sendTelegramText with an optional
+// reply_markup (nil means none).
+func (d *TelegramDriver) sendTelegramTextWithMarkup(ctx context.Context, chatNum int64, threadKey, replyTo, text string, html bool, markup map[string]any) (string, error) {
 	params := map[string]any{
 		"chat_id":              chatNum,
 		"text":                 text,
@@ -426,10 +486,76 @@ func (d *TelegramDriver) sendTelegramText(ctx context.Context, chatNum int64, th
 	if html {
 		params["parse_mode"] = "HTML"
 	}
+	if markup != nil {
+		params["reply_markup"] = markup
+	}
 	for key, value := range telegramPlacement(threadKey, replyTo) {
 		params[key] = value
 	}
 	return d.sendMessage(ctx, params)
+}
+
+// Edit rewrites a posted message (Bun TelegramAdapter.edit /
+// editMessageText): the markdown is rendered to HTML like a post,
+// with the same plain-text fallback on unparsable HTML. The buttons
+// of the edited message are dropped — an answered card keeps no
+// live buttons.
+func (d *TelegramDriver) Edit(ctx context.Context, chatID, messageID, markdown string) error {
+	if d.call == nil {
+		return errUnsupported("telegram driver is not configured on this host")
+	}
+	if strings.TrimSpace(markdown) == "" {
+		return errInvalid("message text must not be empty")
+	}
+	chatNum, err := telegramChatNumber(chatID)
+	if err != nil {
+		return err
+	}
+	msgNum, err := strconv.ParseInt(strings.TrimSpace(messageID), 10, 64)
+	if err != nil || msgNum <= 0 {
+		return errInvalid("message id must be a positive number")
+	}
+	html := telegramHTML(markdown, d.mentionName)
+	text, isHTML := html, true
+	if len(html) > telegramTextLimit {
+		text, isHTML = telegramPlainText(markdown), false
+	}
+	if err := d.editTelegramText(ctx, chatNum, msgNum, text, isHTML); err != nil && telegramUnparsable(err) {
+		if d.logf != nil {
+			d.logf("connectors: telegram HTML edit rejected as unparsable, retrying as plain text: %v", err)
+		}
+		return d.editTelegramText(ctx, chatNum, msgNum, telegramPlainText(markdown), false)
+	} else {
+		return err
+	}
+}
+
+// editTelegramText sends one editMessageText (Bun #editText).
+func (d *TelegramDriver) editTelegramText(ctx context.Context, chatNum, messageID int64, text string, html bool) error {
+	params := map[string]any{
+		"chat_id":              chatNum,
+		"message_id":           messageID,
+		"text":                 text,
+		"link_preview_options": map[string]any{"is_disabled": true},
+	}
+	if html {
+		params["parse_mode"] = "HTML"
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	if _, err := d.callTelegram(ctx, "editMessageText", raw); err != nil {
+		return err
+	}
+	return nil
+}
+
+// sendTelegramText sends one sendMessage with the given text and
+// parse_mode (Bun #postText): HTML posts carry parse_mode HTML,
+// plain posts carry none. Link previews stay disabled either way.
+func (d *TelegramDriver) sendTelegramText(ctx context.Context, chatNum int64, threadKey, replyTo, text string, html bool) (string, error) {
+	return d.sendTelegramTextWithMarkup(ctx, chatNum, threadKey, replyTo, text, html, nil)
 }
 
 // sendMessage performs one sendMessage call and returns the posted
@@ -839,6 +965,10 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 		text = text + "\n\n" + note
 	}
 	threadID := r.telegramThreadFor(ctx, conn, agentID, msg)
+	// Remember where this turn started, so a permission request it
+	// raises can find its approval card target and allowed user
+	// (Bun MessagingThreads.runningOrigin).
+	r.recordTelegramTurnOrigin(agentID, threadID, conn.WorkspaceID, msg.threadKey, msg.authorID)
 	var reply string
 	var err error
 	if threadID != "" {
@@ -876,14 +1006,17 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	react("done", true)
 }
 
-// handleTelegramAction answers a callback query and logs the action
-// (Bun TelegramTransport.deliver answers the query, then the sink
-// resolves the pending approval or stop). Answering stops the
-// client's spinner; resolving the approval/stop needs a
-// pending-approval registry between the turn driver and the
-// connectors, which this host does not have yet — the action is
-// logged and dropped, and the approval stays pending until it
-// expires.
+// handleTelegramAction answers a callback query and resolves the
+// action (Bun TelegramTransport.deliver answers the query, then the
+// sink resolves the pending approval or stop). Answering stops the
+// client's spinner; resolving needs the pending-approval registry
+// (telegram_approvals.go). A stop tap has no producer in Go yet —
+// Bun mints the stop token on the "working" status post, and this
+// host posts no working message — so it is answered and dropped.
+// An approval tap with no live token edits the card with the
+// "no longer active" text; a tap by anyone but the allowed user is
+// answered and dropped (Bun posts a private "only the requester"
+// note — this host has no private-message path yet).
 func (r *Registry) handleTelegramAction(ctx context.Context, conn *MessagingConnection, callbackQueryID string, action *telegramInboundAction) {
 	driver := r.telegramDriverFor(conn)
 	if err := driver.AnswerCallback(ctx, callbackQueryID); err != nil && r.Logf != nil {
@@ -892,9 +1025,56 @@ func (r *Registry) handleTelegramAction(ctx context.Context, conn *MessagingConn
 	if action == nil {
 		return
 	}
-	if r.Logf != nil {
-		r.Logf("connectors: telegram callback action %s for chat=%s dropped: no pending-approval registry", action.kind, conn.WorkspaceID)
+	switch action.kind {
+	case "stop":
+		if r.Logf != nil {
+			r.Logf("connectors: telegram stop action for chat=%s dropped: no stop token producer", conn.WorkspaceID)
+		}
+		return
+	case "approval":
+		r.resolveTelegramCallback(ctx, conn, driver, action)
+		return
+	default:
+		if r.Logf != nil {
+			r.Logf("connectors: telegram callback action %s for chat=%s dropped: unknown kind", action.kind, conn.WorkspaceID)
+		}
 	}
+}
+
+// resolveTelegramCallback resolves one approval tap against the
+// pending-approval registry (Bun MessagingService.#action): the
+// entry must exist, belong to this chat, and the actor must be the
+// allowed user. A resolved tap answers the held ACP request and
+// edits the card with the outcome; a stale or foreign tap edits
+// the card with the inactive text instead. Both edits are
+// best-effort: the spinner is already stopped and the ACP answer
+// is what releases the turn.
+func (r *Registry) resolveTelegramCallback(ctx context.Context, conn *MessagingConnection, driver *TelegramDriver, action *telegramInboundAction) {
+	entry, err := r.telegramResolveApproval(action.token, conn.WorkspaceID, action.actorID)
+	if err != nil {
+		if r.Logf != nil {
+			r.Logf("connectors: telegram approval tap for chat=%s ignored: %v", conn.WorkspaceID, err)
+		}
+		if err == errTelegramApprovalUnknown || err == errTelegramApprovalWrongConnection {
+			_ = driver.Edit(ctx, conn.WorkspaceID, action.messageID, telegramRequestInactiveText)
+		}
+		return
+	}
+	messageID := entry.messageID
+	if messageID == "" {
+		messageID = action.messageID
+	}
+	ok := true
+	if r.ApprovalResponder == nil {
+		ok = false
+	} else if err := r.ApprovalResponder(ctx, entry.requestID, action.decision); err != nil {
+		ok = false
+		if r.Logf != nil {
+			r.Logf("connectors: telegram approval answer for chat=%s failed: %v", conn.WorkspaceID, err)
+		}
+	}
+	outcome := telegramApprovalOutcome(action.decision, action.actorID, ok)
+	_ = driver.Edit(ctx, conn.WorkspaceID, messageID, entry.text+"\n"+outcome)
 }
 
 // handleTelegramRemoved marks a connection removed (Bun

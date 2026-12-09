@@ -313,6 +313,11 @@ func (c *Client) registerPending(params json.RawMessage, id json.RawMessage) boo
 		kind = "question"
 	}
 	fmt.Fprintf(os.Stderr, "acp: pending held kind=%s request=%s\n", kind, entry.Key)
+	// The hook runs in a goroutine: the read loop must never wait
+	// on a card post (or any other sink) to keep reading frames.
+	if hook := c.OnPending; hook != nil {
+		go hook(entry)
+	}
 	return true
 }
 

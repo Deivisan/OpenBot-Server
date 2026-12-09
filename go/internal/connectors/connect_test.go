@@ -267,6 +267,8 @@ func (f *fakeTelegramCall) call(_ context.Context, botID, method string, params 
 		return json.RawMessage(`{"messageId":` + strconv.Itoa(f.nextMessageID) + `}`), nil
 	case "answerCallbackQuery", "setMessageReaction":
 		return json.RawMessage(`{"ok":true}`), nil
+	case "editMessageText":
+		return json.RawMessage(`{"ok":true,"result":{"message_id":1}}`), nil
 	default:
 		return nil, errors.New("unexpected telegram call method " + method)
 	}

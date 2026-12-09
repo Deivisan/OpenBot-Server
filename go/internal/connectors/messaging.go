@@ -351,6 +351,11 @@ type Registry struct {
 	// transport runs every message on the first task thread via
 	// TurnRunner, as before.
 	MessagingThreads MessagingThreads
+	// ApprovalResponder answers a held ACP permission request
+	// (Bun MessagingAgents.respondToApproval). The daemon wires it
+	// to the ACP client; nil means callback approvals cannot
+	// resolve and every tap edits the card with the inactive text.
+	ApprovalResponder func(ctx context.Context, requestID json.RawMessage, decision string) error
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 
@@ -377,6 +382,16 @@ type Registry struct {
 	// username, remembered names and reply chains, recent update ids
 	// for dedup) — see telegram_transport.go. Memory-only.
 	telegramChats map[string]*telegramChatState
+	// telegramApprovals is the pending-approval registry (Bun
+	// MessagingService.#approvals): callback tokens minted for
+	// approval cards, both tokens of one card naming the same
+	// entry. Memory-only; entries expire 600s after mint.
+	telegramApprovals map[string]*telegramPendingApproval
+	// telegramTurnOrigins remembers where each running Telegram
+	// turn started, keyed by agent + thread (Bun
+	// MessagingThreads.runningOrigin): the chat and thread the card
+	// goes to, and the user allowed to answer it. Memory-only.
+	telegramTurnOrigins map[string]telegramTurnOrigin
 }
 
 // TelegramDeliveryRecord is the registry's record of one telegram
@@ -395,13 +410,15 @@ type TelegramDeliveryRecord struct {
 // NewRegistry builds an empty registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		connections:   map[Platform]map[string]*MessagingConnection{},
-		drivers:       map[Platform]map[string]Driver{},
-		pages:         map[string]pendingPage{},
-		grants:        map[string]string{},
-		pendingGrants: map[string]pendingGrant{},
-		tokens:        map[Platform]map[string]string{},
-		telegramChats: map[string]*telegramChatState{},
+		connections:         map[Platform]map[string]*MessagingConnection{},
+		drivers:             map[Platform]map[string]Driver{},
+		pages:               map[string]pendingPage{},
+		grants:              map[string]string{},
+		pendingGrants:       map[string]pendingGrant{},
+		tokens:              map[Platform]map[string]string{},
+		telegramChats:       map[string]*telegramChatState{},
+		telegramApprovals:   map[string]*telegramPendingApproval{},
+		telegramTurnOrigins: map[string]telegramTurnOrigin{},
 	}
 }
 

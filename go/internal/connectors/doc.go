@@ -57,7 +57,22 @@
 // ingress call, then the relay download into attachment drafts,
 // Bun #download) and ride the turn as drafts; a file that does
 // not arrive stays a name in the text, with the Bun note saying
-// why, and the turn still runs.
+// why, and the turn still runs. Pending approvals ride the same
+// transport: when a turn raises session/request_permission, the ACP
+// client holds it (600s TTL) and calls Registry.HandlePendingApproval
+// through acp.Client.OnPending; the registry posts an approval card
+// with Approve/Deny buttons to the chat that started the turn (the
+// origin is recorded when the turn starts) and resolves taps
+// against the in-memory token registry (Bun #approvals), answering
+// the held request through Registry.ApprovalResponder and editing
+// the card with the outcome. A tap with no live token edits the
+// card with the "no longer active" text; a tap by anyone but the
+// user who started the turn is dropped. The stop button has no
+// producer yet — Bun mints it on the "working" status post, and
+// this host posts no working message — so stop taps are answered
+// and dropped. The daemon wires OnPending, ApprovalResponder (to
+// the ACP client) and the turn driver; questions (non-permission
+// prompts) never get a card.
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
 //     code (only the user code and the verification URI are loggable).

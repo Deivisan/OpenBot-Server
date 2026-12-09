@@ -80,6 +80,13 @@ type Client struct {
 	// client inherited it); tests set it to io.Discard.
 	Stderr io.Writer
 
+	// OnPending, when set, is called with every held permission
+	// request (in a goroutine, so the read loop never waits on it).
+	// The daemon sets it to post an approval card to the chat that
+	// started the turn; nil means approvals are only visible to the
+	// app UI. Set before the client runs.
+	OnPending func(*PendingRequest)
+
 	mu       sync.Mutex
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
