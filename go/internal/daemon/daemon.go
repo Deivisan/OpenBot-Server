@@ -40,6 +40,7 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 	"github.com/Deivisan/OpenBot-Server/go/internal/turns"
+	"github.com/Deivisan/OpenBot-Server/go/internal/usage"
 	"github.com/Deivisan/OpenBot-Server/go/internal/vault"
 	"github.com/Deivisan/OpenBot-Server/go/internal/voice"
 )
@@ -337,6 +338,7 @@ func New(cfg Config) (*Daemon, error) {
 		CheckScripts:      d.sqlStore,
 		PauseReasons:      d.sqlStore,
 		WorkspaceResolver: teamapi.NewAgentWorkspaceResolver(d.sqlStore, d.cfg.WorkDir),
+		Recap:             d.sqlStore,
 	})
 	d.logf("daemon: rout_ext attached: %v", attachedRoutExt)
 	// Channels base (L2): SQLite store mirroring Bun migration 0018,
@@ -477,6 +479,20 @@ func New(cfg Config) (*Daemon, error) {
 		Logf: d.logf,
 	})
 	d.router.WithTurnDriver(d.turns)
+	// Turn events (lane turns2): model-switch failures and routine
+	// thread-turn completions become peer-gated events; the routine
+	// quiet/thread capabilities announce in one batch.
+	d.turns.AttachModelSwitchErrorHook(d.emitTurnsExtModelSwitchError)
+	d.turns.AttachRoutineThreadTurnHook(d.emitTurnsExtRoutineThreadTurn)
+	d.router.WithTurnsExtEvents()
+	// UI blocks (lane uiblocks2): the producer persists agent_ask_user
+	// tool calls as question_prompt messages and the read side projects
+	// them onto agent-tasks/read. ui-blocks-v1 and agent-task-ui-blocks-v1
+	// announce; the answer-consumer facets (vault/health/location/
+	// auto-answer/preview-edit) stay unannounced.
+	d.turns.NewPersistentUiBlockProducer(d.sqlStore, turns.UiBlockProducerOptions{}, turns.UiBlockPersistOptions{Logf: d.logf})
+	d.logf("daemon: ui-blocks attached: %v",
+		d.router.WithUiBlocksExt(d.sqlStore, teamapi.UiBlocksExtDeps{Logf: d.logf}))
 	d.router.WithWelcomeNaming(d.turns)
 	d.router.WithSideQuestions(d.turns, d.sqlStore)
 	// Workflow runner: the toolless text driver only exists after the
@@ -537,15 +553,22 @@ func New(cfg Config) (*Daemon, error) {
 	// turns driver aggregates the per-turn ACP holds; appearances emit
 	// approval/prompt events (same chain as the client OnPending) and
 	// answers emit agent-input-resolved.
-	// Usage/credits (L5 lane): media-approval-credits preference file
-	// announces; usage-credits list stays unannounced until the
-	// providers lane wires a usage snapshot producer.
-	d.router.WithUsageCredits(teamapi.UsageCreditsDeps{Dir: d.userData})
-	// Usage/credits projections (lane usage2): the two baseline usage
-	// routes plus the limits[] side-projections. Announced only when a
-	// snapshot producer is wired; unwired they answer an honest empty
-	// [limits: []] and announce nothing.
-	d.router.WithUsageExt(d.sqlStore, teamapi.UsageExtDeps{Dir: d.userData})
+	// Usage/credits: the OpenCode Go reader is the real snapshot
+	// producer (lane usage3), so the two usage routes, the limits[]
+	// projections, usage-credits-v1 and model-scoped-usage all announce
+	// with a producer behind them. The reader resolves credentials from
+	// the opencode auth.json/DB and the env, exactly like the Bun host.
+	opencodeUsageSnapshot := usage.NewReader(usage.Options{}).Snapshot
+	d.router.WithUsageCredits(teamapi.UsageCreditsDeps{
+		Dir:     d.userData,
+		Credits: teamapi.UsageCreditsFuncFromSnapshot(opencodeUsageSnapshot, false),
+	})
+	d.router.WithUsageExt(d.sqlStore, teamapi.UsageExtDeps{
+		Dir:      d.userData,
+		Snapshot: opencodeUsageSnapshot,
+	})
+	d.logf("daemon: model-scoped-usage attached: %v",
+		d.router.WithModelScopedUsage(opencodeUsageSnapshot, nil))
 	// Providers/MCP gated (L4): parity with Bun headless — 400 named
 	// refusals under the opencode-only lock; model-sources announced.
 	d.router.WithProvidersGated(teamapi.ProvidersGatedDeps{})
@@ -589,6 +612,12 @@ func New(cfg Config) (*Daemon, error) {
 	// literals).
 	if announced := d.router.WithBaselineCapsExt(d.sqlStore); len(announced) > 0 {
 		d.logf("daemon: baseline capabilities announced: %v", announced)
+	}
+	// Analytics (lane analytics2): agent/host usage reports over the
+	// Bun-written agent_usage_* tables. Announces only when the
+	// schema (migration v15) is present in the shared DB.
+	if announced := d.router.WithAnalyticsExt(d.sqlStore); len(announced) > 0 {
+		d.logf("daemon: analytics capabilities announced: %v", announced)
 	}
 	// Telegram transport: inbound messages run one orchestrator
 	// turn through the driver. Connectors are wired before the

@@ -2434,3 +2434,46 @@ ui-blocks over ACP tool calls, password managers, prompts/ACP detail.
 
 Relatórios: `docs/lanes/{baseline,usage2,channels2,conv2,routines2,agents2}.md` +
 `docs/lanes/wave-2026-12-09b.md`.
+
+### 2026-12-09 — Onda 2 (6 lanes): 166 anunciadas, p10 61,3%, DONE 134/287
+
+Segunda onda de 6 lanes write-only (`usage3`, `uiblocks2`, `prompts2`,
+`analytics2`, `turns2`, `queue2`; sessões e escopo em
+`docs/lanes/wave-2026-12-09c.md`). 6/6 concluíram; `go vet ./...` limpo e
+`go test ./...` verde (30 pacotes) após 4 ajustes de teste do coordenador.
+
+Anunciadas (+15): `usage-credits-v1`, `usage-groups-v1`, `usage-tertiary-v1`,
+`usage-read-failed-v1`, `usage-read-failed-reason-v1`, `model-scoped-usage`,
+`ui-blocks-v1`, `agent-task-ui-blocks-v1`, `routine-quiet-answers-v1`,
+`routine-thread-turn-v1`, `model-switch-error-v1`,
+`library-folders-events-v1`, `server-recap-v1`, `queue-window-v1`,
+`sidebar-layout`.
+
+Medição (`openbot-go-hostd --dump-capabilities`, userData descartável, sem
+conta): **166 anunciadas (167 com a ponte)**; régua **p9 80/135 (59,3%) · p10
+119/194 (61,3%)**, faltando 55/75. Inventário re-auditado por linha:
+**DONE 134 · PARTIAL 49 · MISSING 104** (287).
+
+Produto novo: reader OpenCode Go (`go/internal/usage`) resolve credenciais do
+auth.json/opencode.db/env, faz `GET /v1/agents/usage` com Bearer (10 s, token
+redigido) e alimenta usage-credits + projeções; producer ui-blocks deriva do
+tool call ACP e persiste `question_prompt`; recap lê mensagens/usage/runs
+reais; `routine_quiet_answer` carimbado e projetado; model-switch failure vira
+evento; hook de library folders no extras.
+
+Gates por schema/estado (honestos): `agent-analytics`/`host-analytics` só
+anunciam com o schema v15 do Bun no DB compartilhado; `context-compact/reset`,
+`prompt-detail/multi-select` ficam atrás de seams sem anúncio (ACP Go não
+expõe compactação; pending não carrega detail); holds de fila e welcomes
+seguem sem lifecycle/caller; `chat-history` aguarda o seam de contexto.
+
+Correções do coordenador: ordem de waits no teste (created_at igual, ordem por
+wait_id), `apiKey` é host-only sem re-attach no pin (teste errado, projeção
+certa), ordenação estável nos asserts de store. `-race` **não roda neste
+aparelho** (ThreadSanitizer `unsupported VMA range`, kernel/proot ARM64) —
+registro de limitação de ambiente, não de código.
+
+Vistas: `docs/lanes/wave-2026-12-09c.md` + 6 relatórios. Próxima onda:
+password managers/1Password/Bitwarden/Discord/WhatsApp-agent (7), ui-block
+facets (5), providers markers (opencode/local-providers), `context-usage`
+(emissor runtime-snapshot), prompts/chat-history sobre o seam ACP.

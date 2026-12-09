@@ -77,6 +77,16 @@ func (d *Daemon) AttachAdmin() error {
 		},
 	})
 	d.logf("daemon: admin attached: %v", attached)
+	// Queue extras (lane queue2): the agent queue snapshot (window),
+	// the queue/edit window wrap, and the pin sidebar-layout routes
+	// over the extras store. Queue holds and welcomes stay
+	// unannounced (no lifecycle caller yet).
+	attachedQueueExt := d.router.WithQueueExt(teamapi.QueueExtDeps{
+		Queue:   d.queue,
+		Welcome: d.turns,
+		Extras:  svc,
+	})
+	d.logf("daemon: queue ext attached: %v", attachedQueueExt)
 	// Agent extras (lane agents2): waits, voices, host voice model and
 	// the sidebar folder-pins gate. Retry/Publisher/Creator seams stay
 	// nil, so those capabilities remain unannounced.
@@ -95,6 +105,7 @@ func (d *Daemon) AttachAdmin() error {
 	// layout and pins snapshots; the predicate is live, so a hide or
 	// unhide reflects on the next read.
 	svc.HiddenAgents = store.IsHidden
+	svc.Library.SetTurnsExtOnChanged(d.emitTurnsExtLibraryFoldersChanged)
 	d.router.WithHiddenAgents(store)
 	// Attachment binary REF seam (preview/range/inline) + facts
 	// enrichment (dims/thumbhash): announced only with the wiring.

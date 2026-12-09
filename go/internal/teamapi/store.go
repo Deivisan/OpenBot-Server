@@ -265,6 +265,7 @@ type ConversationMessage struct {
 	Author    string                 `json:"author"`
 	Status    string                 `json:"status"`
 	TurnID    *string                `json:"turnId,omitempty"`
+	ItemType  string                 `json:"itemType,omitempty"`
 	Subagents []ConversationSubagent `json:"subagents,omitempty"`
 }
 

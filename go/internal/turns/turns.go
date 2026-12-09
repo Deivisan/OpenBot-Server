@@ -333,6 +333,11 @@ type Driver struct {
 	// identity token on each turn client (mcp_identity_turns.go).
 	mcpIdentityMu   sync.Mutex
 	mcpIdentityHook MCPIdentityHook
+
+	// turnsExtMu guards the turns_ext hooks (turns_ext.go).
+	turnsExtMu            sync.Mutex
+	modelSwitchErrorHook  func(agentID, model, reason string)
+	routineThreadTurnHook func(ev Event, taskID string)
 }
 
 // turnRecord is one turn, running or just finished. Finished records
@@ -639,9 +644,9 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 			d.emitEvent(Event{Type: "agent_message_chunk", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Text: chunk})
 		}
 	})
-	client.SetToolCallSink(func(upd acp.ToolCallUpdate) {
-		d.foldToolCall(rec, upd)
-	})
+	// One multiplexed sink: subagent folding (unchanged) plus the
+	// ui-block producer when the daemon attached one.
+	client.SetToolCallSink(d.uiBlockToolCallSink(rec))
 	client.SetTurnContext(acp.TurnContext{AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Cwd: d.workDir})
 	// The agent's own model wins over the shared session default;
 	// a switch failure never blocks the turn.
@@ -649,6 +654,7 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		if _, err := client.EnsureSession(ctx, d.workDir); err == nil {
 			if _, err := client.SetModel(ctx, model, d.workDir); err != nil {
 				d.log("turns: model %q for agent %s not applied: %v", model, rec.agentID, err)
+				d.emitTurnsExtModelSwitchError(rec.agentID, model, err)
 			}
 		}
 	}
@@ -679,12 +685,12 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		// reply text.
 		ctx := context.Background()
 		if summaries := d.attachAnswerFiles(ctx, rec, reply); len(summaries) > 0 {
-			if err := d.store.InsertMessageWithAttachments(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", "final_answer", reply, summaries); err != nil {
+			if err := d.store.InsertMessageWithAttachments(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply, summaries); err != nil {
 				d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 			} else {
 				d.notifySyncMessageAppended(rec.agentID)
 			}
-		} else if err := d.store.InsertMessage(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", "final_answer", reply); err != nil {
+		} else if err := d.store.InsertMessage(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply); err != nil {
 			d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		} else {
 			d.notifySyncMessageAppended(rec.agentID)
@@ -712,6 +718,7 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 		ev.Error = result.Err.Error()
 	}
 	d.emitEvent(ev)
+	d.observeTurnsExtRoutineThreadTurn(ev)
 	if result.Status == StatusFailed && !rec.quiet {
 		errEv, _ := queue.FailureEvents(rec.agentID, queue.Entry{MessageID: rec.id}, rec.id, rec.threadID)
 		code, _ := errEv["code"].(string)

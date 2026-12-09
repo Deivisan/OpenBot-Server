@@ -295,6 +295,9 @@ func (s *LayoutStore) Mutate(action SidebarLayoutAction, agentExists func(string
 type LibraryFoldersStore struct {
 	path     string
 	snapshot LibraryFoldersSnapshot
+	// turnsExtOnChanged, when set, fires after a persisted mutation
+	// (turns_ext.go, library-folders-events-v1).
+	turnsExtOnChanged func()
 }
 
 // LoadLibraryFolders loads the library folders store.
@@ -333,6 +336,7 @@ func (s *LibraryFoldersStore) Mutate(action LibraryFolderAction, ctx LibraryFold
 		return LibraryFoldersSnapshot{}, err
 	}
 	s.snapshot = next
+	s.turnsExtNotifyChanged()
 	return s.Snapshot(), nil
 }
 
@@ -346,6 +350,7 @@ func (s *LibraryFoldersStore) RemoveAgent(agentID string) error {
 		return err
 	}
 	s.snapshot = next
+	s.turnsExtNotifyChanged()
 	return nil
 }
 

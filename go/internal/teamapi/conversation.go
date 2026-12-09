@@ -103,6 +103,11 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		turnID := row.TurnID
 		message.TurnID = &turnID
 	}
+	// Only the routine-quiet marker projects (final_answer and the
+	// other item types stay hidden, as today).
+	if parsed.ItemType == RoutExtRoutineQuietAnswerItemType {
+		message.ItemType = parsed.ItemType
+	}
 	message.Subagents = SubagentsFromMessageJSON(row.MessageJSON)
 	return message
 }

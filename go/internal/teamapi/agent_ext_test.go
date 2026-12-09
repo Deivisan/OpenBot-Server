@@ -146,13 +146,27 @@ func TestAgentExtWaitsRoundTrip(t *testing.T) {
 	if snapshot.AgentID != "a1" || len(snapshot.Waits) != 2 {
 		t.Fatalf("snapshot = %+v, want a1 with 2 waits", snapshot)
 	}
-	if len([]rune(snapshot.Waits[1].RequestText)) != 2000 {
-		t.Fatalf("requestText wire length = %d runes, want 2000", len([]rune(snapshot.Waits[1].RequestText)))
+	// List order for equal created_at is wait_id ASC, so locate the
+	// long row instead of assuming it is second.
+	long := ""
+	for _, wait := range snapshot.Waits {
+		if len([]rune(wait.RequestText)) > len([]rune(long)) {
+			long = wait.RequestText
+		}
+	}
+	if len([]rune(long)) != 2000 {
+		t.Fatalf("requestText wire length = %d runes, want 2000", len([]rune(long)))
 	}
 	// The stored row keeps the full text (slicing is wire-only).
 	stored, err := sqlStore.AgentExtListWaits(ctx, "a1")
-	if err != nil || len(stored) != 2 || len(stored[1].RequestText) != 2100 {
-		t.Fatalf("stored waits = %d rows err=%v", len(stored), err)
+	storedLong := 0
+	for _, wait := range stored {
+		if len(wait.RequestText) > storedLong {
+			storedLong = len(wait.RequestText)
+		}
+	}
+	if err != nil || len(stored) != 2 || storedLong != 2100 {
+		t.Fatalf("stored waits = %d rows long=%d err=%v", len(stored), storedLong, err)
 	}
 
 	// Cancel: {} then the wait is gone; a second cancel is the Bun 409.
