@@ -413,6 +413,15 @@ func TestScribeSessionHappyPath(t *testing.T) {
 	}
 	sock.push(`{"message_type":"partial_transcript","text":"olá"}`)
 	sock.push(`{"message_type":"committed_transcript","text":"olá mundo"}`)
+	// The pushes only enqueue into the fake socket; the session's read
+	// loop processes them asynchronously. Finish must wait until the
+	// "olá mundo" commit has been observed, otherwise the read loop may
+	// still be behind when Finish flips the phase to finishing — and
+	// then that commit ends the finish with "olá mundo" before "fim"
+	// arrives. (Flaked once in CI, run 48197574837, 0.00s, with exactly
+	// that text; the session itself is correct — a committed transcript
+	// arriving while finishing is supposed to end the finish.)
+	waitForText(t, &mu, &texts, "olá mundo", 5*time.Second)
 	// Finish: sends the commit chunk, then the server commits.
 	done := make(chan struct{})
 	var finishText string
@@ -446,6 +455,34 @@ func TestScribeSessionHappyPath(t *testing.T) {
 	if len(texts) == 0 {
 		t.Error("onText was never called")
 	}
+}
+
+// waitForText polls the onText transcript log until want appears (or
+// the deadline passes). It is the sync point between pushing a server
+// message into the fake socket and asserting on the session state: the
+// read loop runs on its own goroutine, so a push alone proves nothing
+// about what the session has observed.
+func waitForText(t *testing.T, mu *sync.Mutex, texts *[]string, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		found := false
+		for _, got := range *texts {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		mu.Unlock()
+		if found {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("onText never reported %q (got %v)", want, *texts)
 }
 
 func TestScribeSessionUnknownMessageFails(t *testing.T) {
