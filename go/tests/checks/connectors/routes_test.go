@@ -56,13 +56,14 @@ func checkRouteError(t *testing.T, err error, code string, status int) {
 }
 
 func TestCheckRoutesTable(t *testing.T) {
-	// The route table: 29 POST routes, 12 connectors-v1 + 13
-	// whatsapp-connector-v1 + 2 read-only + 2 every-message, every
-	// route with a handler, no duplicate.
+	// The route table: 33 POST routes, 12 connectors-v1 + 13
+	// whatsapp-connector-v1 + 2 read-only + 2 every-message + 2
+	// status-reactions + 2 working-message, every route with a
+	// handler, no duplicate.
 	svc := testRoutesService(t)
 	routes := connectors.Routes(svc)
-	if len(routes) != 29 {
-		t.Fatalf("len(Routes) = %d, want 29", len(routes))
+	if len(routes) != 33 {
+		t.Fatalf("len(Routes) = %d, want 33", len(routes))
 	}
 	seen := map[string]bool{}
 	counts := map[string]int{}

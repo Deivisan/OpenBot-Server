@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
 	"github.com/Deivisan/OpenBot-Server/go/internal/connectors"
@@ -88,6 +89,10 @@ type Daemon struct {
 
 	// remoteGlue is the Signal bridge (nil when Config.Account is nil).
 	remoteGlue *remote.Glue
+
+	// usageEmitter broadcasts usage-changed/credits diffs to
+	// authenticated peers (nil until the remote bridge is built).
+	usageEmitter *usage.Emitter
 
 	// telegramIngress is the Telegram Signal ingress (nil when the
 	// account client does not satisfy the ingress Account surface).
@@ -650,6 +655,12 @@ func New(cfg Config) (*Daemon, error) {
 		if announced := d.router.WithWhatsAppExtraCapabilities(d.whatsAppEngine != nil); len(announced) > 0 {
 			d.logf("daemon: whatsapp extra capabilities announced: %v", announced)
 		}
+		// Status reactions have a live producer once the engine is
+		// built (the ingress gate reads the sealed preference);
+		// working-message still has no status-post producer in Go.
+		if announced := d.router.WithWhatsAppStatusCapabilities(d.whatsAppEngine != nil, false); len(announced) > 0 {
+			d.logf("daemon: whatsapp status capabilities announced: %v", announced)
+		}
 	}
 	d.turns.AttachQueue(d.queue, func(agentID string) queue.Hooks {
 		return queue.Hooks{
@@ -746,6 +757,31 @@ func New(cfg Config) (*Daemon, error) {
 			d.remoteGlue.SetPeerCapabilitiesHook(d.turns.NoteClientCapabilities)
 			d.remoteGlue.SetInstanceBinary(d.router.InstanceTransferSvc())
 			d.remoteGlue.Start()
+
+			// Usage events: the reader is a real producer for the
+			// base usage-changed snapshot. Context states and the
+			// runtime-snapshot base still have no producer, so the
+			// emitter is built without those seams and the
+			// context-usage/credits-event capabilities stay
+			// unannounced until they exist.
+			d.usageEmitter = usage.NewEmitter(usage.EmitterOptions{
+				Snapshot: opencodeUsageSnapshot,
+				Sink:     d.remoteGlue,
+			})
+			go func() {
+				ticker := time.NewTicker(5 * time.Minute)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-d.ctx.Done():
+						return
+					case <-ticker.C:
+						if _, err := d.usageEmitter.Poll(d.ctx); err != nil {
+							d.logf("daemon: usage poll: %v", err)
+						}
+					}
+				}
+			}()
 		}
 	} else {
 		d.logf("daemon: remote bridge disabled: no account client")

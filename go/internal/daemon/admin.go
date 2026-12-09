@@ -25,7 +25,9 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/extras"
 	"github.com/Deivisan/OpenBot-Server/go/internal/hidden"
 	"github.com/Deivisan/OpenBot-Server/go/internal/skills"
+	storecrypto "github.com/Deivisan/OpenBot-Server/go/internal/store"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+	"github.com/Deivisan/OpenBot-Server/go/internal/vault"
 )
 
 // AttachAdmin builds the admin producers and attaches their routes.
@@ -149,6 +151,28 @@ func (d *Daemon) AttachAdmin() error {
 	}
 	attachedVaultImport := d.router.WithVaultImport(d.vault)
 	d.logf("daemon: vault import attached: %v", attachedVaultImport)
+	// Password managers (password-managers-v1): Proton Pass is the
+	// driver the Bun headless registers; 1Password/Bitwarden are the
+	// separate connector surfaces. A missing CLI is reported per
+	// manager in the status, never as a missing producer.
+	if d.vault != nil {
+		if cipher, cerr := storecrypto.EnsureCipher(storecrypto.KeyPath(d.userData)); cerr != nil {
+			d.logf("daemon: password managers unavailable: %v", cerr)
+		} else if driver, derr := vault.NewProtonPassDriver(vault.ProtonPassDriverOptions{
+			Store:         vault.NewPMRecordStore(filepath.Join(d.userData, "openbot-protonpass-connector-v1.json"), cipher),
+			DataDirectory: filepath.Join(d.userData, "provider-state", "protonpass-host"),
+		}); derr != nil {
+			d.logf("daemon: password managers unavailable: %v", derr)
+		} else if pmSvc, serr := vault.NewPasswordManagersService([]vault.PasswordManagerDriver{driver}); serr != nil {
+			d.logf("daemon: password managers unavailable: %v", serr)
+		} else {
+			if lerr := pmSvc.Load(context.Background()); lerr != nil {
+				d.logf("daemon: password managers did not load: %v", lerr)
+			}
+			attachedPM := d.router.WithPasswordManagers(pmSvc)
+			d.logf("daemon: password managers attached: %v", attachedPM)
+		}
+	}
 	// Agent instructions + task-limit (agent-instructions-v1 /
 	// agent-task-limit-v1) and usage-limit routes on seams (no
 	// producer yet: honest empty list / 400 switch, unannounced).

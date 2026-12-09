@@ -295,8 +295,9 @@ func (e *WhatsAppEngine) receiveWhatsAppMessage(workspaceID string, msg WhatsApp
 	linkThreadKey := whatsappThreadKey(msg, everyMessage)
 	e.mu.Unlock()
 
+	statusReactionsOn := e.whatsappStatusReactionsEnabled(ctx, workspaceID)
 	react := func(reaction string, on bool) {
-		if session == nil || msg.MessageID == "" {
+		if !statusReactionsOn || session == nil || msg.MessageID == "" {
 			return
 		}
 		emoji := whatsappReactions[reaction]

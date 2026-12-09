@@ -58,7 +58,7 @@ func Routes(svc *Service) []teamapi.Route {
 		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/senders/remove", Capability: CapabilityWhatsApp, Handler: whatsappWiringSenderRemove(svc.WhatsApp)},
 		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/requests/answer", Capability: CapabilityWhatsApp, Handler: whatsappWiringRequestAnswer(svc.WhatsApp)},
 		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/own-number", Capability: CapabilityWhatsApp, Handler: whatsappWiringOwnNumber(svc.WhatsApp)},
-	}, whatsappCapsExtraRoutes(svc.WhatsApp)...)
+	}, append(whatsappCapsExtraRoutes(svc.WhatsApp), WhatsAppStatusRoutes(svc.WhatsApp)...)...)
 }
 
 // decodeObject parses a request body as a JSON object. An empty body
