@@ -109,7 +109,17 @@ func agentEventsApplyEventPayloads(frames []map[string]any) []map[string]any {
 	out := make([]map[string]any, 0, len(frames))
 	for _, frame := range frames {
 		if payload, ok := frame["payload"].(map[string]any); ok {
-			out = append(out, payload)
+			// Tests assert on the payload; merge the frame's
+			// top-level sequence in (the wire shape itself is
+			// asserted in remote_test.go's handshake test).
+			merged := make(map[string]any, len(payload)+1)
+			for k, v := range payload {
+				merged[k] = v
+			}
+			if seq, ok := frame["sequence"]; ok {
+				merged["sequence"] = seq
+			}
+			out = append(out, merged)
 		}
 	}
 	return out

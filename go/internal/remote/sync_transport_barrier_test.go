@@ -281,10 +281,20 @@ func syncBarrierEventPayloads(br *fakeBridge, peerID string) []map[string]any {
 		var frame map[string]any
 		if err := json.Unmarshal([]byte(text), &frame); err == nil {
 			// sendEvent wraps the payload in the event frame
-			// ({version, type:"event", payload}); tests assert on
-			// the inner payload.
+			// ({version, type:"event", sequence, payload}); tests
+			// assert on the inner payload, with the frame's
+			// top-level sequence merged in for convenience. The
+			// standalone event-reset frame has no payload and is
+			// returned as-is.
 			if inner, ok := frame["payload"].(map[string]any); ok {
-				out = append(out, inner)
+				merged := make(map[string]any, len(inner)+1)
+				for k, v := range inner {
+					merged[k] = v
+				}
+				if seq, ok := frame["sequence"]; ok {
+					merged["sequence"] = seq
+				}
+				out = append(out, merged)
 			} else {
 				out = append(out, frame)
 			}

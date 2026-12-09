@@ -89,9 +89,9 @@ func (g *Glue) EmitMapForPeers(payload map[string]any, project func(map[string]a
 }
 
 // sendEvent sends one event frame on the events channel (post-auth
-// only). The payload gets a sequence number (1 after event-reset). The
-// payload map is copied per peer so concurrent broadcasts never share
-// the sequence slot.
+// only). The sequence rides at the top level of the wire frame
+// ({version:2,type:"event",sequence,payload}), as the contract decoder
+// requires; the payload itself carries no sequence field.
 func (g *Glue) sendEvent(peerID string, payload map[string]any) {
 	g.mu.Lock()
 	p, ok := g.peers[peerID]
@@ -103,12 +103,29 @@ func (g *Glue) sendEvent(peerID string, payload map[string]any) {
 	p.nextSeq++
 	g.mu.Unlock()
 
-	frame := make(map[string]any, len(payload)+1)
-	for k, v := range payload {
-		frame[k] = v
+	raw, err := webrtc.MarshalEvent(payload, seq)
+	if err != nil {
+		return
 	}
-	frame["sequence"] = seq
-	raw, err := webrtc.MarshalEvent(frame)
+	_ = g.b.Send(peerID, webrtc.ChannelEvents, string(raw))
+}
+
+// sendEventReset sends the standalone event-reset frame
+// ({version:2,type:"event-reset",nextSequence}) before the first event
+// of a peer. The reset consumes the current sequence slot, so
+// nextSequence is the sequence the first real event will carry.
+func (g *Glue) sendEventReset(peerID string) {
+	g.mu.Lock()
+	p, ok := g.peers[peerID]
+	if !ok || !p.authenticated {
+		g.mu.Unlock()
+		return
+	}
+	p.nextSeq++
+	next := p.nextSeq
+	g.mu.Unlock()
+
+	raw, err := webrtc.MarshalEventReset(next)
 	if err != nil {
 		return
 	}

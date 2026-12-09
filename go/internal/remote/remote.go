@@ -579,9 +579,11 @@ func (g *Glue) sendJSON(peerID string, channel webrtc.ChannelKind, v any) {
 	_ = g.b.Send(peerID, channel, string(raw))
 }
 
-// randNonce returns 16 random bytes as base64url (auth nonces).
+// randNonce returns 32 random bytes as base64url (auth nonces; the
+// Bun host uses randomBytes(32), and the v2 auth-frame decoder accepts
+// 16..128 decoded bytes for each nonce).
 func randNonce() string {
-	var b [16]byte
+	var b [32]byte
 	_, _ = rand.Read(b[:])
 	return base64.RawURLEncoding.EncodeToString(b[:])
 }

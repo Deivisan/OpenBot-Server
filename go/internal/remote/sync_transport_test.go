@@ -395,11 +395,11 @@ func TestSyncTransportGlueLifecycle(t *testing.T) {
 		t.Fatalf("event frames = %d, want 3 (event-reset + 2 sync replies): %v", len(events), events)
 	}
 	payload, _ := events[1]["payload"].(map[string]any)
-	if payload["type"] != "sync-changes" || payload["sequence"] != float64(2) {
+	if payload["type"] != "sync-changes" || events[1]["sequence"] != float64(2) {
 		t.Fatalf("sync payload = %v", payload)
 	}
 	payload, _ = events[2]["payload"].(map[string]any)
-	if payload["type"] != "sync-barrier" || payload["sequence"] != float64(3) {
+	if payload["type"] != "sync-barrier" || events[2]["sequence"] != float64(3) {
 		t.Fatalf("barrier payload = %v", payload)
 	}
 
@@ -413,7 +413,7 @@ func TestSyncTransportGlueLifecycle(t *testing.T) {
 		t.Fatalf("event frames after EmitSyncMap = %d, want 4", len(events))
 	}
 	payload, _ = events[3]["payload"].(map[string]any)
-	if payload["type"] != "sync-barrier" || payload["id"] != "flush-1" || payload["sequence"] != float64(4) {
+	if payload["type"] != "sync-barrier" || payload["id"] != "flush-1" || events[3]["sequence"] != float64(4) {
 		t.Fatalf("EmitSyncMap payload = %v", payload)
 	}
 

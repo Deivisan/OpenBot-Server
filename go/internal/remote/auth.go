@@ -21,7 +21,9 @@ func (g *Glue) handleAuthInit(peerID string, frame map[string]any) {
 	clientNonce, _ := frame["clientNonce"].(string)
 	signature, _ := frame["signature"].(string)
 
-	fail := func() {
+	fail := func(reason string) {
+		// Reason only — never the ticket, signature or key material.
+		g.log("remote: auth-init rejected for peer %s: %s", peerID, reason)
 		g.b.DisconnectPeer(peerID)
 	}
 	g.mu.Lock()
@@ -40,18 +42,18 @@ func (g *Glue) handleAuthInit(peerID string, frame map[string]any) {
 
 	claims, err := g.account.VerifyClientTicket(g.ctx, ticket)
 	if err != nil {
-		fail()
+		fail("ticket verification failed: " + err.Error())
 		return
 	}
 	// Claims the issuer includes must agree with this host and this
 	// peer; absent claims are not fatal (the issuer decides what it
 	// attests).
 	if v, ok := claims["hostId"].(string); ok && v != "" && v != g.account.HostID() {
-		fail()
+		fail("ticket hostId claim mismatch")
 		return
 	}
 	if v, ok := claims["sessionId"].(string); ok && v != "" && v != sessionID {
-		fail()
+		fail("ticket sessionId claim mismatch")
 		return
 	}
 	// The ticket role is the member's team role (owner/admin/member —
@@ -64,22 +66,22 @@ func (g *Glue) handleAuthInit(peerID string, frame map[string]any) {
 	// central-auth-manager.ts validates owner/admin/member).
 	if v, ok := claims["role"].(string); ok && v != "" {
 		if v != "owner" && v != "admin" && v != "member" {
-			fail()
+			fail("ticket role claim outside owner/admin/member")
 			return
 		}
 		if peerRole != "" && v != peerRole {
-			fail()
+			fail("ticket role claim mismatch with Signal peer role")
 			return
 		}
 	}
 	if v, ok := claims["clientPublicKey"].(string); ok && v != "" && v != clientPubPEM {
-		fail()
+		fail("ticket clientPublicKey claim mismatch")
 		return
 	}
 	// The transcript the client signs has "" in the hostNonce slot.
 	transcript := webrtc.AuthTranscript(g.account.HostID(), sessionID, ticket, clientPubPEM, clientNonce, "", clientFP, hostFP)
 	if !webrtc.VerifyTranscript(clientPubPEM, transcript, signature) {
-		fail()
+		fail("transcript signature verification failed")
 		return
 	}
 
@@ -87,7 +89,7 @@ func (g *Glue) handleAuthInit(peerID string, frame map[string]any) {
 	hostTranscript := webrtc.AuthTranscript(g.account.HostID(), sessionID, ticket, clientPubPEM, clientNonce, hostNonce, clientFP, hostFP)
 	priv, err := g.account.HostPrivateKey()
 	if err != nil {
-		fail()
+		fail("host private key unavailable: " + err.Error())
 		return
 	}
 	hostSig := webrtc.SignTranscript(priv, hostTranscript)
@@ -101,10 +103,11 @@ func (g *Glue) handleAuthInit(peerID string, frame map[string]any) {
 	g.mu.Unlock()
 
 	g.sendJSON(peerID, webrtc.ChannelRPC, map[string]any{
-		"version":   2,
-		"type":      "auth-ready",
-		"hostNonce": hostNonce,
-		"signature": hostSig,
+		"version":     2,
+		"type":        "auth-ready",
+		"clientNonce": clientNonce,
+		"hostNonce":   hostNonce,
+		"signature":   hostSig,
 	})
 }
 
@@ -119,6 +122,7 @@ func (g *Glue) handleAuthComplete(peerID string, frame map[string]any) {
 	p, ok := g.peers[peerID]
 	if !ok || p.clientNonce != clientNonce || p.hostNonce != hostNonce {
 		g.mu.Unlock()
+		g.log("remote: auth-complete rejected for peer %s: nonce mismatch", peerID)
 		g.b.DisconnectPeer(peerID)
 		return
 	}
@@ -135,13 +139,13 @@ func (g *Glue) handleAuthComplete(peerID string, frame map[string]any) {
 	}
 
 	g.sendJSON(peerID, webrtc.ChannelRPC, map[string]any{
-		"version": 2,
-		"type":    "auth-confirmed",
+		"version":     2,
+		"type":        "auth-confirmed",
+		"clientNonce": clientNonce,
+		"hostNonce":   hostNonce,
 	})
-	// event-reset before the first event of this peer (AGENTS.md); the
-	// reset frame itself carries sequence 1.
-	g.sendEvent(peerID, map[string]any{
-		"type":         "event-reset",
-		"nextSequence": 1,
-	})
+	// Standalone event-reset before the first event of this peer
+	// (AGENTS.md): {version:2,type:"event-reset",nextSequence} on the
+	// events channel, not wrapped in an event payload.
+	g.sendEventReset(peerID)
 }

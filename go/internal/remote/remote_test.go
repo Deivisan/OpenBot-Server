@@ -313,6 +313,12 @@ func authPeer(t *testing.T, g *Glue, br *fakeBridge, account *fakeAccount, peerI
 		t.Fatalf("auth-ready not sent (frames %v)", frames)
 	}
 	ready := frames[len(frames)-1]
+	// The v2 auth-frame decoder (webrtc-framing.ts) requires both nonces
+	// on auth-ready; a missing clientNonce reads as "Invalid Team
+	// protocol v2 auth frame" on the real phone and drops the peer.
+	if ready["clientNonce"] != clientNonce {
+		t.Fatalf("auth-ready clientNonce = %v, want the client's nonce", ready["clientNonce"])
+	}
 	hostNonce, _ := ready["hostNonce"].(string)
 	hostSig, _ := ready["signature"].(string)
 	hostTranscript := webrtc.AuthTranscript(account.HostID(), account.sessionID, "client-ticket-ok", clientPubPEM, clientNonce, hostNonce, "BB:CLIENT:FP", "AA:HOST:FP")
@@ -361,35 +367,43 @@ func TestAuthHandshake(t *testing.T) {
 	g, br := testGlue(t, account)
 	clientPriv, clientPubPEM := pairPeer(t, g, "peer-1", "session-1")
 	account.clientPubPEM = clientPubPEM
-	authPeer(t, g, br, account, "peer-1", clientPriv, clientPubPEM)
+	hostNonce := authPeer(t, g, br, account, "peer-1", clientPriv, clientPubPEM)
 
 	// auth-confirmed + event-reset went out; the reset carries sequence 1.
+	// The v2 decoder requires both nonces on auth-confirmed as well.
 	frames := br.sentFrames(webrtc.ChannelRPC)
 	last := frames[len(frames)-1]
 	if last["type"] != "auth-confirmed" {
 		t.Fatalf("last rpc frame is %v, want auth-confirmed", last["type"])
 	}
+	if last["clientNonce"] == nil || last["clientNonce"] == "" {
+		t.Fatalf("auth-confirmed missing clientNonce: %v", last)
+	}
+	if last["hostNonce"] != hostNonce {
+		t.Fatalf("auth-confirmed hostNonce = %v, want %v", last["hostNonce"], hostNonce)
+	}
 	events := br.sentFrames(webrtc.ChannelEvents)
 	if len(events) != 1 {
 		t.Fatalf("want 1 event frame (event-reset), got %d", len(events))
 	}
-	payload, _ := events[0]["payload"].(map[string]any)
-	if payload["type"] != "event-reset" || payload["nextSequence"] != float64(1) {
-		t.Fatalf("event-reset payload %v", payload)
+	// The reset is a standalone frame ({version:2,type:"event-reset",
+	// nextSequence}), not an event payload; it consumes slot 1, so the
+	// first real event carries sequence 2.
+	if events[0]["type"] != "event-reset" || events[0]["nextSequence"] != float64(2) {
+		t.Fatalf("event-reset frame %v, want standalone nextSequence=2", events[0])
 	}
-	if payload["sequence"] != float64(1) {
-		t.Fatalf("event-reset sequence %v, want 1", payload["sequence"])
+	if _, wrapped := events[0]["payload"]; wrapped {
+		t.Fatalf("event-reset must not be wrapped in a payload: %v", events[0])
 	}
 
-	// The next event gets sequence 2.
+	// The next event gets sequence 2 at the top level of its frame.
 	g.EmitMap(map[string]any{"type": "turn-completed", "status": "completed"})
 	events = br.sentFrames(webrtc.ChannelEvents)
 	if len(events) != 2 {
 		t.Fatalf("want 2 event frames, got %d", len(events))
 	}
-	payload, _ = events[1]["payload"].(map[string]any)
-	if payload["sequence"] != float64(2) {
-		t.Fatalf("second event sequence %v, want 2", payload["sequence"])
+	if events[1]["sequence"] != float64(2) {
+		t.Fatalf("second event sequence %v, want 2", events[1]["sequence"])
 	}
 }
 
@@ -431,15 +445,15 @@ func TestChangedEventsReachAuthenticatedPeers(t *testing.T) {
 	if skillsPayload["type"] != "skills-changed" || skillsPayload["agentId"] != "a1" {
 		t.Fatalf("second event = %v, want skills-changed for a1", skillsPayload)
 	}
-	if skillsPayload["sequence"] != float64(2) {
-		t.Fatalf("second event sequence %v, want 2", skillsPayload["sequence"])
+	if frames[1]["sequence"] != float64(2) {
+		t.Fatalf("second event sequence %v, want 2", frames[1]["sequence"])
 	}
 	routinesPayload, _ := frames[2]["payload"].(map[string]any)
 	if routinesPayload["type"] != "routines-changed" || routinesPayload["agentId"] != "a1" || routinesPayload["botId"] != "a1" {
 		t.Fatalf("third event = %v, want routines-changed for a1 (agentId and botId)", routinesPayload)
 	}
-	if routinesPayload["sequence"] != float64(3) {
-		t.Fatalf("third event sequence %v, want 3", routinesPayload["sequence"])
+	if frames[2]["sequence"] != float64(3) {
+		t.Fatalf("third event sequence %v, want 3", frames[2]["sequence"])
 	}
 }
 
@@ -479,8 +493,8 @@ func TestHiddenAgentsChangedReachesAuthenticatedPeers(t *testing.T) {
 	if payload["type"] != "hidden-agents-changed" {
 		t.Fatalf("second event = %v, want hidden-agents-changed", payload)
 	}
-	if payload["sequence"] != float64(2) {
-		t.Fatalf("second event sequence %v, want 2", payload["sequence"])
+	if frames[1]["sequence"] != float64(2) {
+		t.Fatalf("second event sequence %v, want 2", frames[1]["sequence"])
 	}
 	agents, ok := payload["agents"].([]any)
 	if !ok || len(agents) != 1 {
@@ -570,13 +584,17 @@ func TestAttachmentUploadIncompleteThenOK(t *testing.T) {
 	account.clientPubPEM = clientPubPEM
 	authPeer(t, g, br, account, "peer-1", clientPriv, clientPubPEM)
 
-	// Unknown staged upload: 409 so the phone retries.
+	// Unknown staged upload: HTTP errors ride as RPC error frames
+	// (Bun parity), retryable below 500.
 	resp := doRPC(t, g, br, "req-att-409", "POST", "/v1/attachments?name=note.txt", map[string]any{
 		"bodyTransferId": "no-such-transfer",
 	})
-	result, _ := resp["result"].(map[string]any)
-	if result == nil || result["status"] != float64(409) {
-		t.Fatalf("upload incomplete: want 409, got %v", resp)
+	errFrame, _ := resp["error"].(map[string]any)
+	if errFrame == nil || errFrame["status"] != float64(409) || errFrame["retryable"] != false {
+		t.Fatalf("upload incomplete: want error frame status 409 retryable=false, got %v", resp)
+	}
+	if _, hasResult := resp["result"]; hasResult {
+		t.Fatalf("upload incomplete: error must not ride as a result frame: %v", resp)
 	}
 
 	// Drive a real upload through the files channel, then register it.
@@ -598,7 +616,7 @@ func TestAttachmentUploadIncompleteThenOK(t *testing.T) {
 	resp = doRPC(t, g, br, "req-att-201", "POST", "/v1/attachments?name=note.txt", map[string]any{
 		"bodyTransferId": "up-1",
 	})
-	result, _ = resp["result"].(map[string]any)
+	result, _ := resp["result"].(map[string]any)
 	if result == nil || result["status"] != float64(201) {
 		t.Fatalf("upload: want 201, got %v", resp)
 	}

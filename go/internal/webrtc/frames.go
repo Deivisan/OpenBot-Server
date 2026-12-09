@@ -48,15 +48,20 @@ type RPCResponse struct {
 // RPCResult is the host's answer: an HTTP status, a JSON body, and (for
 // attachment downloads) the file metadata.
 type RPCResult struct {
-	Status int             `json:"status"`
-	Body   json.RawMessage `json:"body,omitempty"`
-	File   *FileMeta       `json:"file,omitempty"`
+	Status int `json:"status"`
+	// Body is always present on the wire (null when there is no body):
+	// the phone decoder rejects a result without a `body` key.
+	Body json.RawMessage `json:"body"`
+	File *FileMeta       `json:"file,omitempty"`
 }
 
-// RPCError is the host's error frame.
+// RPCError is the host's error frame. The phone decoder requires a
+// boolean `retryable` and, when present, a `status` in 400..599.
 type RPCError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+	Status    int    `json:"status,omitempty"`
 }
 
 // FileMeta is the attachment metadata of a download result.
@@ -71,9 +76,20 @@ type FileMeta struct {
 // EventFrame is one event on the events channel: a typed payload the app
 // consumes (agent_message_chunk, turn-completed, ...).
 type EventFrame struct {
-	Version int            `json:"version"`
-	Type    string         `json:"type"`
-	Payload map[string]any `json:"payload"`
+	Version  int            `json:"version"`
+	Type     string         `json:"type"`
+	Sequence int            `json:"sequence"`
+	Payload  map[string]any `json:"payload"`
+}
+
+// EventResetFrame is the standalone events-channel reset frame
+// ({version:2,type:"event-reset",nextSequence}), sent before the first
+// event of a peer (Bun #sendEvents parity). It is not wrapped in an
+// event payload.
+type EventResetFrame struct {
+	Version      int    `json:"version"`
+	Type         string `json:"type"`
+	NextSequence int    `json:"nextSequence"`
 }
 
 // MarshalRPCRequest builds one http.request frame.
@@ -112,20 +128,38 @@ func MarshalRPCResponse(requestID string, status int, body any) ([]byte, error) 
 	return json.Marshal(frame)
 }
 
-// MarshalRPCError builds one http.request error frame.
-func MarshalRPCError(requestID, code, message string) ([]byte, error) {
+// MarshalRPCError builds one http.request error frame for the given
+// HTTP status: retryable is status >= 500 (Bun parity), and the message
+// is truncated to the decoder's 512-rune cap.
+func MarshalRPCError(requestID, code, message string, status int) ([]byte, error) {
+	if r := []rune(message); len(r) > 512 {
+		message = string(r[:512])
+	}
+	errObj := &RPCError{Code: code, Message: message, Retryable: status >= 500}
+	if status >= 400 && status <= 599 {
+		errObj.Status = status
+	}
 	frame := RPCResponse{
 		Version:   2,
 		Type:      "response",
 		RequestID: requestID,
-		Error:     &RPCError{Code: code, Message: message},
+		Error:     errObj,
 	}
 	return json.Marshal(frame)
 }
 
-// MarshalEvent builds one event frame for the events channel.
-func MarshalEvent(payload map[string]any) ([]byte, error) {
-	return json.Marshal(EventFrame{Version: 2, Type: "event", Payload: payload})
+// MarshalEvent builds one event frame for the events channel. The
+// contract decoder (decodeTeamProtocolV2EventFrame) requires the
+// sequence at the top level of the frame, next to type:"event" — a
+// sequence buried in the payload reads as an invalid event frame on
+// the real phone.
+func MarshalEvent(payload map[string]any, sequence int) ([]byte, error) {
+	return json.Marshal(EventFrame{Version: 2, Type: "event", Sequence: sequence, Payload: payload})
+}
+
+// MarshalEventReset builds the standalone event-reset frame.
+func MarshalEventReset(nextSequence int) ([]byte, error) {
+	return json.Marshal(EventResetFrame{Version: 2, Type: "event-reset", NextSequence: nextSequence})
 }
 
 // EncodeFileChunk encodes one file-transfer chunk (app_sim

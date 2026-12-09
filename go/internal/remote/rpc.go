@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -61,7 +62,7 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 	g.mu.Unlock()
 	if !authed {
 		// Events and rpc are only delivered post-auth (AGENTS.md).
-		raw, _ := webrtc.MarshalRPCError(requestID, "unauthenticated", "peer is not authenticated")
+		raw, _ := webrtc.MarshalRPCError(requestID, "unauthenticated", "peer is not authenticated", 401)
 		_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
 		return
 	}
@@ -90,6 +91,21 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 
 	peerCtx := g.peerContext(peerID, req)
 	status, bodyOut, file, after := g.dispatch(peerID, peerCtx, req.Payload.Method, path, query, body, bodyTransferID, contentType)
+	// Bun parity: a non-OK local HTTP response becomes an RPC error
+	// frame ({code,message,retryable,status}), never a result frame
+	// with status >= 400. The phone's v1 HTTP-error decoder requires
+	// body.error to be a string and throws "Invalid Team protocol v1
+	// HTTP error response" on our {error:{...}} object bodies, which
+	// drops the whole peer.
+	if status >= 400 && file == nil {
+		code, message := httpErrorFrameFields(status, bodyOut)
+		raw, _ := webrtc.MarshalRPCError(requestID, code, message, status)
+		_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
+		if after != nil {
+			after()
+		}
+		return
+	}
 	if file != nil {
 		if id := ChannelImageApplyStampFileRequestID(file, requestID, peerCtx); id != "" {
 			file.RequestID = id
@@ -104,7 +120,7 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 	if bodyOut != nil {
 		encoded, err := json.Marshal(bodyOut)
 		if err != nil {
-			raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error())
+			raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error(), 500)
 			_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
 			return
 		}
@@ -112,7 +128,7 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 	}
 	raw, err = json.Marshal(resp)
 	if err != nil {
-		raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error())
+		raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error(), 500)
 		_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
 		return
 	}
@@ -120,6 +136,35 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 	if after != nil {
 		after()
 	}
+}
+
+// httpErrorFrameFields extracts the RPC error code/message from a
+// dispatch error body: teamapi errors nest {error:{code,message}},
+// loopback-style bodies carry {code,error:"..."}; anything else falls
+// back to Bun's defaults (team_api_error / "The host returned N.").
+func httpErrorFrameFields(status int, body any) (string, string) {
+	code := "team_api_error"
+	message := fmt.Sprintf("The host returned %d.", status)
+	m, ok := body.(map[string]any)
+	if !ok {
+		return code, message
+	}
+	if e, ok := m["error"].(map[string]any); ok {
+		if c, ok := e["code"].(string); ok && c != "" {
+			code = c
+		}
+		if msg, ok := e["message"].(string); ok && msg != "" {
+			message = msg
+		}
+		return code, message
+	}
+	if c, ok := m["code"].(string); ok && c != "" {
+		code = c
+	}
+	if s, ok := m["error"].(string); ok && s != "" {
+		message = s
+	}
+	return code, message
 }
 
 // dispatchResult is one dispatch outcome.
