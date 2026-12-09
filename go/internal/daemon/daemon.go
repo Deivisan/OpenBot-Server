@@ -198,6 +198,21 @@ func New(cfg Config) (*Daemon, error) {
 			ing.OnDelivery = func(d ingress.Delivery) {
 				go svc.Messaging.HandleTelegramDelivery(context.Background(), d)
 			}
+			// Slack and Discord ride the same socket: the routes
+			// are mandatory (a failed issue drops the whole
+			// opening), and deliveries route to the registry.
+			// The Slack handler is synchronous in the read loop
+			// (lookup + record only, fast); Discord goes in a
+			// goroutine like Telegram.
+			svc.Messaging.SlackReady = ing.SlackAvailable
+			svc.Messaging.DiscordReady = ing.DiscordAvailable
+			svc.Messaging.DiscordCall = ing.DiscordCall
+			ing.OnSlackDelivery = func(d ingress.SlackDelivery) ingress.SlackAnswer {
+				return svc.Messaging.HandleSlackDelivery(context.Background(), d)
+			}
+			ing.OnDiscordDelivery = func(d ingress.DiscordDelivery) {
+				go svc.Messaging.HandleDiscordDelivery(context.Background(), d)
+			}
 			d.telegramIngress = ing
 			ing.Acquire() // hold for the host lifetime; Close stops it
 		}

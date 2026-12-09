@@ -301,7 +301,7 @@ func TestDecodeSlackDiscordMessages(t *testing.T) {
 		guilds[i] = "G"
 	}
 	guildsJSON, _ := json.Marshal(guilds)
-	if _, err := decodeServerMessage([]byte(`{"type":"discord-session","version":1,"token":"tok","guilds":` + guildsJSON + `}`)); err == nil {
+	if _, err := decodeServerMessage([]byte(`{"type":"discord-session","version":1,"token":"tok","guilds":` + string(guildsJSON) + `}`)); err == nil {
 		t.Fatal("expected error for a guild list over the 32 limit")
 	}
 
