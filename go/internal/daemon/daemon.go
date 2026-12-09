@@ -396,28 +396,6 @@ func New(cfg Config) (*Daemon, error) {
 		Workflows: workflowStore,
 		OnChanged: d.emitWorkflowFoldersChanged,
 	})
-	if workflowCipher, cerr := store.EnsureCipher(store.KeyPath(userData)); cerr != nil {
-		d.logf("daemon: workflow runner unavailable: %v", cerr)
-	} else {
-		d.workflowProducer = d.router.WithWorkflowRuns(teamapi.WorkflowRunsDeps{
-			Store: workflowStore,
-			Runner: teamapi.NewWorkflowSatelliteRunner(teamapi.WorkflowSatelliteDeps{
-				Agent:   workflowTurnAdapter{driver: d.turns},
-				Answers: teamapi.NewWorkflowStoreAnswerSource(workflowStore),
-				Outputs: teamapi.NewWorkflowStoreOutputPoster(teamapi.WorkflowStoreOutputPosterDeps{Store: workflowStore}),
-				TitleOf: func(workflowID string) string {
-					detail, found, err := workflowStore.Detail(context.Background(), workflowID)
-					if err != nil || !found {
-						return ""
-					}
-					return detail.Summary.Title
-				},
-			}),
-			Cipher:    workflowCipher,
-			OnChanged: d.emitWorkflowsChanged,
-			Logf:      d.logf,
-		})
-	}
 
 	// Turn driver: one ACP turn per agent, serving the task, queue and
 	// messages routes, the queue drain worker (Runner) and the routines
@@ -474,6 +452,35 @@ func New(cfg Config) (*Daemon, error) {
 	})
 	d.router.WithTurnDriver(d.turns)
 	d.router.WithWelcomeNaming(d.turns)
+	d.router.WithSideQuestions(d.turns, d.sqlStore)
+	// Workflow runner: the toolless text driver only exists after the
+	// turns driver, so the run routes are attached here (llm and
+	// condition-rule steps use Text; image/output stay on their
+	// seams).
+	if workflowCipher, cerr := store.EnsureCipher(store.KeyPath(userData)); cerr != nil {
+		d.logf("daemon: workflow runner unavailable: %v", cerr)
+	} else {
+		d.workflowProducer = d.router.WithWorkflowRuns(teamapi.WorkflowRunsDeps{
+			Store: workflowStore,
+			Runner: teamapi.NewWorkflowSatelliteRunner(teamapi.WorkflowSatelliteDeps{
+				Agent:   workflowTurnAdapter{driver: d.turns},
+				Text:    d.turns,
+				Answers: teamapi.NewWorkflowStoreAnswerSource(workflowStore),
+				Outputs: teamapi.NewWorkflowStoreOutputPoster(teamapi.WorkflowStoreOutputPosterDeps{Store: workflowStore}),
+				TitleOf: func(workflowID string) string {
+					detail, found, err := workflowStore.Detail(context.Background(), workflowID)
+					if err != nil || !found {
+						return ""
+					}
+					return detail.Summary.Title
+				},
+			}),
+			Cipher:    workflowCipher,
+			OnChanged: d.emitWorkflowsChanged,
+			Logf:      d.logf,
+		})
+	}
+	d.router.AnnounceSubagents()
 	d.turns.AttachThreadReadsChangedHook(d.emitThreadReadsChanged)
 	d.turns.AttachSyncMessageAppendedHook(d.emitSyncMessageAppended)
 	d.router.WithThreadReadsEvents(d.sqlStore, teamapi.CombineThreadReadsObservers(
@@ -573,6 +580,9 @@ func New(cfg Config) (*Daemon, error) {
 		// above, built here because the turn driver did not exist
 		// when newConnectors ran. Load restores linked sessions.
 		d.wireWhatsAppEngine(d.connectors, d.connectors.WhatsApp)
+		if announced := d.router.WithWhatsAppExtraCapabilities(d.whatsAppEngine != nil); len(announced) > 0 {
+			d.logf("daemon: whatsapp extra capabilities announced: %v", announced)
+		}
 	}
 	d.turns.AttachQueue(d.queue, func(agentID string) queue.Hooks {
 		return queue.Hooks{

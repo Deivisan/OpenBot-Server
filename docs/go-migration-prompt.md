@@ -2289,3 +2289,31 @@ Ainda **não anunciado por decisão/condição** (honesto): instance-transfer
 (apply), host-key-rotation (execução), browser vault-skip/browsing (produtor),
 whatsapp-connector (smoke real), subagents-v1 (gate por peer), agent-welcome
 (sem caller), side-question-threads, live voice (fora de escopo).
+
+### 2026-12-09 — Fechamento 98–99%: 3 lanes com relatório durável + 5 capabilities novas
+
+Metodologia nova testada (`go-lane`/Ember free com relatório em `docs/lanes/`
+desde o início + fallback manual DeepSeek): **3 lanes, 0 mortes, 0 erro de vet**,
+1 bug de teste do próprio lane (unwrap do frame de evento) corrigido pelo
+coordenador. Contraste com a onda anterior (general/explore, sem relatório):
+~60 lanes, ~20 erros de vet + ~45 falhas de teste, 2 lanes mortas no meio.
+
+Fechado nesta onda:
+- **workflows:** `Text: d.turns` (driver toolless) ligado no runner de satélites;
+  llm e condition-rule deixam de falhar por falta de produtor (imagem/output
+  seguem nos seams). Bloco do runner movido para depois de `turns.New`.
+- **side questions:** `WithSideQuestions(d.turns, store)`; anuncia
+  `side-question-v1` + `side-question-threads-v1` (o driver resolve task threads).
+- **subagents-v1:** anúncio ligado (`Router.AnnounceSubagents`) — folding
+  ACP/opencode/Claude/Codex + persistência + projeção já estavam verdes.
+- **WhatsApp:** contratos read-only/every-message conferidos no pin (shapes dos
+  lists divergiam dos aliases); handlers fiéis em `connectors/whatsapp_caps.go`,
+  rotas trocadas e `WithWhatsAppExtraCapabilities(engine != nil)` no daemon.
+- **feedback:** projeção de cards `system` (feedback-sent/withdrawn) em
+  `projectMessageRow` + `RewriteFeedbackCard` no SQLStore (seam do produtor).
+- **sync barrier:** drain-all por cliente (`HandleBarrier` + transport) — fim da
+  lacuna em que só o chamador recebia o flush.
+
+Verificado: `gofmt` limpo, `go vet ./...` limpo, `go test ./...` verde.
+**+5 capabilities anunciadas** (`side-question-v1`, `side-question-threads-v1`,
+`subagents-v1`, `whatsapp-read-only-v1`, `whatsapp-every-message-v1`).

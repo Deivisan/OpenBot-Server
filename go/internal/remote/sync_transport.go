@@ -279,6 +279,9 @@ func (tr *SyncTransport) HandleFrame(peerID string, data any, authenticated bool
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if msg.Type == "sync-barrier" {
+		return tr.HandleBarrierMessage(peerID, msg, ctx)
+	}
 	replies, handleErr := tr.hub.Handle(ctx, peerID, msg)
 	if handleErr != nil {
 		tr.log("remote: sync handle failed (peer %s): %v", peerID, handleErr)

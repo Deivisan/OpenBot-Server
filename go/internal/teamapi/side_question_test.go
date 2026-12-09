@@ -276,20 +276,19 @@ func TestSideQuestionBusyAndFailureAre409(t *testing.T) {
 	}
 }
 
-func TestSideQuestionAnnouncesOnlyBaseCapabilityWithProducer(t *testing.T) {
+func TestSideQuestionAnnouncesBothCapabilitiesWithProducer(t *testing.T) {
 	fake := &fakeSideQuestioner{answer: "ok"}
 	router, _ := sideQuestionRouter(t, fake)
-	announced := false
+	announced := map[string]bool{}
 	for _, capability := range router.Capabilities() {
-		if capability == SideQuestionCapability {
-			announced = true
-		}
-		if capability == SideQuestionThreadsCapability {
-			t.Errorf("side-question-threads-v1 announced by this lane; it waits for the producer's thread resolution")
-		}
+		announced[capability] = true
 	}
-	if !announced {
-		t.Errorf("capabilities %v do not announce %q with a producer attached", router.Capabilities(), SideQuestionCapability)
+	// The live driver resolves task threads, so the thread scope is
+	// honoured: both entries announce with the producer attached.
+	for _, want := range []string{SideQuestionCapability, SideQuestionThreadsCapability} {
+		if !announced[want] {
+			t.Errorf("capabilities %v do not announce %q with a producer attached", router.Capabilities(), want)
+		}
 	}
 	if err := router.Validate(); err != nil {
 		t.Errorf("Validate() = %v, want nil with the producer attached", err)

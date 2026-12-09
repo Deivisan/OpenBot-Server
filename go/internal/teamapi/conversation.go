@@ -56,6 +56,11 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 	author := row.Author
 	switch author {
 	case "user", "assistant", "agent":
+	case "system":
+		// Feedback cards (feedback-sent/withdrawn) are the only
+		// system rows projected to the chat; anything else stays
+		// hidden.
+		return projectFeedbackCardRow(row)
 	default:
 		return nil
 	}

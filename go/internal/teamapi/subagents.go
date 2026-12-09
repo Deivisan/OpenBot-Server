@@ -174,6 +174,18 @@ func (r *Router) DeclareSubagentsCapability() {
 	})
 }
 
+// AnnounceSubagents flips the subagents-v1 entry on. Call it only
+// after the turns/acp folding producer is wired (and the batch
+// compiles/tests green): the capability advertises the subagents
+// list in conversation messages, which the producer persists and
+// the projection fills. Declaring without this keeps the entry
+// served-but-unannounced.
+func (r *Router) AnnounceSubagents() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.setAnnouncedLocked(SubagentsCapability)
+}
+
 // IsConversationSubagents reports whether value (decoded JSON) is a
 // valid subagent list, mirroring isConversationSubagents: an array
 // of at most 24 records, each with an identifier id, bounded title,

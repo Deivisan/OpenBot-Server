@@ -235,13 +235,12 @@ func (r *Router) WithSideQuestions(answerer SideQuestionAnswerer, store Store) [
 		})
 	}
 	r.ensureSideQuestionDefLocked(SideQuestionCapability, answerer != nil)
-	// side-question-threads-v1 is declared (same single route) but
-	// stays unannounced until the producer resolves task threads;
-	// announcing it here would advertise a thread scope the client
-	// gates on but the host may not honour yet.
-	r.ensureSideQuestionDefLocked(SideQuestionThreadsCapability, false)
+	// side-question-threads-v1 rides the same route: the live driver
+	// resolves task threads (TaskID → thread), so the thread scope is
+	// honoured whenever a producer is wired.
+	r.ensureSideQuestionDefLocked(SideQuestionThreadsCapability, answerer != nil)
 	if answerer != nil {
-		return []string{SideQuestionCapability}
+		return []string{SideQuestionCapability, SideQuestionThreadsCapability}
 	}
 	return nil
 }
