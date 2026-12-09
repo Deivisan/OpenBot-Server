@@ -353,7 +353,7 @@ func managedSource(t *testing.T, root, slug, description string) {
 }
 
 func TestCheckManagedSync(t *testing.T) {
-	ws, _, _, _, _, _ := newLibrary(t)
+	ws, _, _, _ := newLibrary(t)
 	root := filepath.Join(t.TempDir(), "sources")
 	for _, ms := range skills.ManagedSkills() {
 		managedSource(t, root, ms.Slug, ms.Description)
@@ -401,7 +401,7 @@ func TestCheckManagedSync(t *testing.T) {
 }
 
 func TestCheckManagedSyncCollision(t *testing.T) {
-	ws, _, _, _, _, _ := newLibrary(t)
+	ws, _, _, _ := newLibrary(t)
 	root := filepath.Join(t.TempDir(), "sources")
 	managedSource(t, root, "openbot-data", "Keep structured information.")
 
@@ -435,7 +435,7 @@ func TestCheckManagedSyncCollision(t *testing.T) {
 }
 
 func TestCheckManagedSyncAllAndInvalid(t *testing.T) {
-	ws1, _, _, _, _, _ := newLibrary(t)
+	ws1, _, _, _ := newLibrary(t)
 	ws2 := filepath.Join(t.TempDir(), "ws2")
 	root := filepath.Join(t.TempDir(), "sources")
 	for _, ms := range skills.ManagedSkills() {

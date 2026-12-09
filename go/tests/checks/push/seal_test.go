@@ -143,10 +143,13 @@ func TestCheckSealRefusals(t *testing.T) {
 		t.Fatalf("SealWithNonce: %v", err)
 	}
 
-	// A tampered payload fails the tag check.
-	tampered := sealed[:len(sealed)-1] + "A"
-	if sealed[len(sealed)-1] == 'A' {
-		tampered = sealed[:len(sealed)-1] + "B"
+	// A tampered payload fails the tag check. Flip a character in the
+	// middle of the encoding: the last character may only carry padding
+	// bits, so flipping it can decode to identical bytes.
+	mid := len(sealed) / 2
+	tampered := sealed[:mid] + "A" + sealed[mid+1:]
+	if sealed[mid] == 'A' {
+		tampered = sealed[:mid] + "B" + sealed[mid+1:]
 	}
 	if _, err := push.OpenSealed(tampered, keys, "host-1"); err == nil {
 		t.Fatalf("OpenSealed tampered: no error")

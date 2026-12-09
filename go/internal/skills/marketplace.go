@@ -173,7 +173,7 @@ func (m *Marketplace) ListInstalled(agentID string) ([]InstalledSkill, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []InstalledSkill
+	var out []InstalledSkill = []InstalledSkill{}
 	lockedSlugs := map[string]bool{}
 	ids := make([]string, 0, len(lock.Skills))
 	for id := range lock.Skills {

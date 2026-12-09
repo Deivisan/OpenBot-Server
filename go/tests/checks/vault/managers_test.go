@@ -1,6 +1,7 @@
 package vaultcheck
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/vault"
@@ -39,7 +40,7 @@ func TestCheckPasswordManagersDisconnected(t *testing.T) {
 	if one.Manager != vault.ManagerBitwarden || one.State != vault.ManagerDisconnected {
 		t.Fatalf("DisconnectedManager(bitwarden) = %+v", one)
 	}
-	if one != managers[1] {
+	if !reflect.DeepEqual(one, managers[1]) {
 		t.Fatalf("DisconnectedManager(bitwarden) = %+v, want %+v", one, managers[1])
 	}
 }

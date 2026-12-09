@@ -156,7 +156,7 @@ func TestCheckVaultCardContactAPIKey(t *testing.T) {
 
 	t.Run("card", func(t *testing.T) {
 		state, err := v.Save(vault.SaveInput{
-			Kind: vault.KindCard, Label: "Main card", NameOnCard: "Deivi Santana",
+			Kind: vault.KindCard, ContactFields: vault.ContactFields{Label: "Main card"}, NameOnCard: "Deivi Santana",
 			ExpMonth: 12, ExpYear: 2030, Number: strptr("4111111111111111"),
 			SecurityCode: strptr("123"), FillSites: []string{"example.com"},
 		})
@@ -210,7 +210,7 @@ func TestCheckVaultCardContactAPIKey(t *testing.T) {
 		}
 		for _, tc := range cases {
 			state, err := v.Save(vault.SaveInput{
-				Kind: vault.KindCard, Label: "Brand " + tc.brand, NameOnCard: "D",
+				Kind: vault.KindCard, ContactFields: vault.ContactFields{Label: "Brand " + tc.brand}, NameOnCard: "D",
 				ExpMonth: 1, ExpYear: 2030, Number: strptr(tc.number),
 			})
 			if err != nil {
@@ -341,7 +341,7 @@ func TestCheckVaultPersistence(t *testing.T) {
 	v, dir := newVault(t)
 	id := saveLogin(t, v)
 	if _, err := v.Save(vault.SaveInput{
-		Kind: vault.KindCard, Label: "Card", NameOnCard: "D",
+		Kind: vault.KindCard, ContactFields: vault.ContactFields{Label: "Card"}, NameOnCard: "D",
 		ExpMonth: 6, ExpYear: 2029, Number: strptr("4111111111111111"),
 	}); err != nil {
 		t.Fatalf("Save card: %v", err)

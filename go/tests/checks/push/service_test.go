@@ -117,7 +117,7 @@ func newCheckService(t *testing.T, sender *fakeSender, clock *testClock) (*push.
 	svc, err := push.New(push.Options{
 		Store: store, Send: sender,
 		HostID:       func() string { return "host-1" },
-		ResendDelays: []time.Duration{time.Millisecond},
+		ResendDelays: []time.Duration{time.Millisecond, time.Millisecond},
 		FlushDelay:   time.Millisecond,
 		Now:          clock.Now,
 		Random: func(n int) ([]byte, error) {
@@ -266,12 +266,14 @@ func TestCheckServiceHeldAndFlush(t *testing.T) {
 		t.Fatalf("sender calls after flush = %d, want 1", sender.count())
 	}
 
-	// Reconnect drops held events: the user saw them in the app.
+	// Reconnect, then a new notice is held again (connected, not away).
+	svc.Reconnected("sess-1")
 	svc.Notify(context.Background(), testNotice())
 	svc.Wait()
 	if sender.count() != 1 {
 		t.Fatalf("sender calls while held again = %d, want 1", sender.count())
 	}
+	// A second reconnect drops the held event: the user saw it in the app.
 	svc.Reconnected("sess-1")
 	svc.Disconnected("sess-1")
 	svc.Flush(context.Background(), "sess-1")
