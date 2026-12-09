@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
+	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
+	"github.com/Deivisan/OpenBot-Server/go/internal/skills"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 	"github.com/Deivisan/OpenBot-Server/go/internal/turns"
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
@@ -359,6 +361,56 @@ func TestAuthHandshake(t *testing.T) {
 	payload, _ = events[1]["payload"].(map[string]any)
 	if payload["sequence"] != float64(2) {
 		t.Fatalf("second event sequence %v, want 2", payload["sequence"])
+	}
+}
+
+// TestChangedEventsReachAuthenticatedPeers proves the skills/routines
+// changed-event maps flow through the glue to an authenticated peer on
+// the events channel, in sequence.
+func TestChangedEventsReachAuthenticatedPeers(t *testing.T) {
+	account := newFakeAccount("host-1", "session-1", "")
+	g, br := testGlue(t, account)
+	clientPriv, clientPubPEM := pairPeer(t, g, "peer-1", "session-1")
+	account.clientPubPEM = clientPubPEM
+	authPeer(t, g, br, account, "peer-1", clientPriv, clientPubPEM)
+
+	skillsEv, err := skills.NewChangedEvent("a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.EmitMap(skillsEv.Map())
+	routinesEv, err := routines.NewChangedEvent("a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.EmitMap(routinesEv.Map())
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		// event-reset (sequence 1) already went out at auth; the two
+		// changed events follow it.
+		if len(br.sentFrames(webrtc.ChannelEvents)) >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	frames := br.sentFrames(webrtc.ChannelEvents)
+	if len(frames) < 3 {
+		t.Fatalf("event frames = %d, want 3 (event-reset + 2 changed)", len(frames))
+	}
+	skillsPayload, _ := frames[1]["payload"].(map[string]any)
+	if skillsPayload["type"] != "skills-changed" || skillsPayload["agentId"] != "a1" {
+		t.Fatalf("second event = %v, want skills-changed for a1", skillsPayload)
+	}
+	if skillsPayload["sequence"] != float64(2) {
+		t.Fatalf("second event sequence %v, want 2", skillsPayload["sequence"])
+	}
+	routinesPayload, _ := frames[2]["payload"].(map[string]any)
+	if routinesPayload["type"] != "routines-changed" || routinesPayload["agentId"] != "a1" || routinesPayload["botId"] != "a1" {
+		t.Fatalf("third event = %v, want routines-changed for a1 (agentId and botId)", routinesPayload)
+	}
+	if routinesPayload["sequence"] != float64(3) {
+		t.Fatalf("third event sequence %v, want 3", routinesPayload["sequence"])
 	}
 }
 
