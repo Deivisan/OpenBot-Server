@@ -1397,3 +1397,13 @@ Causa raiz (CI run 48210108370): o teste pedia `POST /v1/conversation-page` com 
 ### 2026-12-08 — `ram-idle-sample.sh` rodado de verdade (coordenador)
 
 Baseline do script estava defasada (Bun settled ~150 MB, boot ~450 MB): corrigida para os valores medidos pós-wave2 (settled 418–470 MB, boot ~500 MB, budget 500 MB). O script também não isolava o userData (só o control dir era tmp) — agora `OPENBOT_HEADLESS_USER_DATA`/`WORKDIR` apontam para o tmp do sample. Medição (host-only, sem turno, 6 amostras de 5 s após 10 s de settle): **RSS settled min 16,0 / mean 17,0 / max 17,6 MiB, peak 17,6 MiB, 5 threads, settled yes**; cross-check `/v1/metrics` rss_mb=17 threads=5. **PASS: 17,6 MiB <= 80 MB (Bun settled ~450 MB — 25× menos).**
+
+### 2026-12-08 — E2E: reconnect sem ticket fresco era race do teste, não do glue — lane `deivinho/go-p2-e2e-ticket`
+
+CI run `48211998447` (`1b71155`): `TestRemoteProductionE2E` passava em tudo (pair+auth, compatibility, agents, conversation-page, chat-reply, attachment, interrupt) e falhava só no último passo — `remote_test.go:336: reconnect took no fresh ticket (tickets 1, was 1)`, teste inteiro em 3,97 s.
+
+Causa raiz — sincronização do teste, não do reconnect: `waitRemoteOnline` retorna na hora quando a fase já é `Online`, e a primeira poll roda ~0 ms depois do `DropHost`, antes do close sequer propagar — então o assert do ticket rodava antes do ciclo de reconnect (5 s, paridade Rust) começar. O reconnect de produção estava correto, provado por dois lados: o glue re-ticketa no `Closed` (`TestSignalLifecycle`, hermético, fake bridge) e o bridge entrega o close + reconecta sozinho (`TestBridgeGhostDropAfterReconnect`).
+
+Fix no teste (`go/internal/e2e/remote_test.go`): o passo do reconnect agora espera a queda ser observada primeiro (`waitRemoteNotOnline`, novo — fase sai de `Online`, deadline 10 s) e só depois espera o `Online` de volta; os helpers passam a receber a interface `remotePhase` (Glue de produção ou stub). O glue do teste usa delays curtos (`ReconnectDelay` 200 ms, `TerminalRetryDelay` 500 ms, como o teste hermético), em vez dos defaults 5 s/10 s. Teste de regressão sem UDP (`go/internal/e2e/remote_wait_test.go`, `TestWaitRemoteNotOnlineWaitsForDrop`): stub de fase `Online -> Idle -> Online` prova que o poll de `Online` sozinho retorna na hora (a armadilha) e que `waitRemoteNotOnline` espera a queda. Não verificado por build nesta lane (write-only); o coordenador roda `gofmt` + `go vet` + `go test` no merge. A confirmar: verde do `TestRemoteProductionE2E` na próxima run do CI.
+
+PERGUNTA ao orquestrador: o Bun/Rust re-ticketa a cada reconnect (o teste assume isso, e o Rust confirma) — mantido. Nenhuma outra pergunta.

@@ -134,8 +134,17 @@ func (a *remoteTestAccount) ticketCount() int {
 	return a.tickets
 }
 
-// waitRemoteOnline polls the glue status until it is online.
-func waitRemoteOnline(t *testing.T, g *remote.Glue, timeout time.Duration) {
+// remotePhase is the status surface the wait helpers poll: the production
+// Glue, or a stub in tests.
+type remotePhase interface {
+	Status() remote.Status
+}
+
+// waitRemoteOnline polls the glue status until it is online. It returns
+// at once when the phase is already Online — after a socket drop that
+// means the stale phase, not the reconnect: callers that wait for a
+// reconnect must call waitRemoteNotOnline first (see below).
+func waitRemoteOnline(t *testing.T, g remotePhase, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -145,6 +154,22 @@ func waitRemoteOnline(t *testing.T, g *remote.Glue, timeout time.Duration) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("glue not online within %s (status %+v)", timeout, g.Status())
+}
+
+// waitRemoteNotOnline polls the glue status until it leaves online: the
+// socket drop must be observed (phase Idle/Error) before waiting for the
+// reconnect, or a poll for Online passes on the stale phase and the
+// caller asserts before the reconnect cycle even started.
+func waitRemoteNotOnline(t *testing.T, g remotePhase, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if st := g.Status(); st.Phase != remote.PhaseOnline {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("glue stayed online within %s after the drop (status %+v)", timeout, g.Status())
 }
 
 // TestRemoteProductionE2E is the production counterpart of
@@ -189,6 +214,11 @@ func TestRemoteProductionE2E(t *testing.T) {
 		Router:  router,
 		Files:   fileStore,
 		Logf:    t.Logf,
+		// Short lifecycle delays (like the hermetic lifecycle test):
+		// the reconnect step must not wait the Rust-parity 5s/10s
+		// defaults in CI.
+		ReconnectDelay:     200 * time.Millisecond,
+		TerminalRetryDelay: 500 * time.Millisecond,
 	})
 	if glue == nil {
 		t.Fatal("remote glue is nil")
@@ -328,9 +358,15 @@ func TestRemoteProductionE2E(t *testing.T) {
 	t.Log("interrupt: PASS")
 
 	// --- step: socket drop + reconnect with a fresh ticket ------------------
+	// waitRemoteOnline returns at once while the phase is still Online,
+	// so poll for Online alone would pass on the stale phase before the
+	// drop is even observed: wait for the glue to leave Online first
+	// (the close is observed), then for the fresh-ticket reconnect to
+	// bring it back.
 	ticketsBefore := account.ticketCount()
 	phone.Close()
 	fake.DropHost()
+	waitRemoteNotOnline(t, glue, 10*time.Second)
 	waitRemoteOnline(t, glue, 30*time.Second)
 	if n := account.ticketCount(); n <= ticketsBefore {
 		t.Fatalf("reconnect took no fresh ticket (tickets %d, was %d)", n, ticketsBefore)
