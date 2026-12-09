@@ -291,6 +291,14 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
     removed; the gated wiring stays dormant in pin `5221b9a222` (flag unset =
     capability unannounced). The Go addendum's live-voice item is likewise
     superseded — do not implement Codex delegation in either host.
+  - **Bun consolidated as functional (2026-12-08, night; owner decision)**:
+    pin `5221b9a222` deployed and accepted as the working baseline — wave2
+    complete, live-voice code dormant (no Codex on device), settled host
+    plateau 417–473 MB across readings (host budget recalibrated 450→500 MB
+    in `scripts/memory-check.sh` + `docs/measured.md`, reason written).
+    Open fronts are external or owner-pending only: upstream PRs
+    nightly-labs#26724/#26726/#26732 awaiting review, #21 needs a PC Chrome
+    demo, #25 formal long-lock push test + final pair-exited sample.
 
 ## Debugging no aparelho (2026-12-08)
 

@@ -146,7 +146,7 @@ on the reference phone (rodin) instead of the issue's first guess
 
 | Signal | Budget | Measured basis (2026-12-08) |
 |---|---|---|
-| `host_rss_mb` | ≤ 450 MB | host-only idle 289–375 MB (mean ≈ 353 MB); headroom for the in-process services being wired into the Bun host |
+| `host_rss_mb` | ≤ 500 MB | host-only idle 289–375 MB (mean ≈ 353 MB) pré-wave2; pós-wave2 assentado 417–473 MB em duas leituras — orçamento recalibrado 450→500 em 2026-12-08 com aceite do dono (platô medido + folga), justificativa escrita conforme o processo da #25 |
 | `tree_rss_mb` | ≤ 700 MB | 595–643 MB with the Rodin ACP pair alive; the pair is external and lazy (exits when idle), so the tree is reported, not hidden |
 | `threads` | ≤ 32 | 14 idle / 21–24 under load on the panel |
 

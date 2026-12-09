@@ -4,7 +4,9 @@
 # Samples the controller status twice (MEMORY_CHECK_INTERVAL seconds apart,
 # default 10) and fails when the running host exceeds the budget:
 #
-#   host_rss_mb  <= OPENBOT_MEMORY_HOST_BUDGET_MB   (default 450)
+#   host_rss_mb  <= OPENBOT_MEMORY_HOST_BUDGET_MB   (default 500; recalibrated
+#                 450->500 on 2026-12-08: post-wave2 settled plateau measured
+#                 417-473MB and accepted by the owner — see docs/measured.md)
 #   tree_rss_mb  <= OPENBOT_MEMORY_TREE_BUDGET_MB   (default 700)
 #   threads      <= OPENBOT_MEMORY_THREADS_BUDGET   (default 32)
 #
@@ -25,7 +27,7 @@ set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CTL=${OPENBOT_HEADLESS_CTL:-"$ROOT/bun/openbot-headless"}
-HOST_BUDGET=${OPENBOT_MEMORY_HOST_BUDGET_MB:-450}
+HOST_BUDGET=${OPENBOT_MEMORY_HOST_BUDGET_MB:-500}
 TREE_BUDGET=${OPENBOT_MEMORY_TREE_BUDGET_MB:-700}
 THREAD_BUDGET=${OPENBOT_MEMORY_THREADS_BUDGET:-32}
 INTERVAL=${MEMORY_CHECK_INTERVAL:-10}
