@@ -70,9 +70,7 @@ func (d *Daemon) AttachAdmin() error {
 		Vault:  d.vault,
 		Extras: svc,
 		OnSkillsChanged: func(agentID string) {
-			// The `skills-changed` event goes to the log until the
-			// bridge owns the event stream.
-			d.logf("daemon: skills changed agent=%s", agentID)
+			d.emitSkillsChanged(agentID)
 		},
 	})
 	d.logf("daemon: admin attached: %v", attached)

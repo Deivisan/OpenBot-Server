@@ -185,7 +185,7 @@ func New(cfg Config) (*Daemon, error) {
 		_, found, err := d.sqlStore.Agent(ctx, id)
 		return found, err
 	})
-	d.router.WithRoutinesOnce(d.routines)
+	d.router.WithRoutinesOnce(d.routines, d.emitRoutinesChanged)
 
 	// File-transfer store, before the turn driver: the driver resolves
 	// attachment drafts for turns with files.
@@ -259,6 +259,7 @@ func New(cfg Config) (*Daemon, error) {
 	// Routines scheduler (tick 30s, the Rust cadence): due routines run
 	// their instruction as a normal agent turn through the driver.
 	d.scheduler = routines.NewScheduler(d.routines, d.turns)
+	d.scheduler.OnChanged = d.emitRoutinesChanged
 	go d.scheduler.Loop(d.ctx)
 
 	// Vault (obk1 local store). Its admin routes do not exist in the
