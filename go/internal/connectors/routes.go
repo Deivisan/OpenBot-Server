@@ -269,7 +269,7 @@ func messagingComplete(svc *Service) teamapi.Handler {
 		if err != nil {
 			return teamapi.Result{}, err
 		}
-		accepted, err := svc.Messaging.Complete(Platform(platform), nonce, grant)
+		accepted, err := svc.Messaging.Complete(ctx, Platform(platform), nonce, grant)
 		if err != nil {
 			return teamapi.Result{}, err
 		}
@@ -302,7 +302,7 @@ func messagingDisconnect(svc *Service) teamapi.Handler {
 		if err != nil {
 			return teamapi.Result{}, err
 		}
-		if err := svc.Messaging.Disconnect(platform, workspaceID); err != nil {
+		if err := svc.Messaging.Disconnect(ctx, platform, workspaceID); err != nil {
 			return teamapi.Result{}, err
 		}
 		return ok(map[string]any{})

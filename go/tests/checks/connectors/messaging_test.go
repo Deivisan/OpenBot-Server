@@ -138,17 +138,17 @@ func TestCheckMessagingConnectPage(t *testing.T) {
 
 	// Complete with a wrong nonce, then with the right one; the nonce
 	// is consumed after one use.
-	if ok, err := reg.Complete(connectors.PlatformSlack, "no-such-nonce", "grant-1"); err == nil || ok {
+	if ok, err := reg.Complete(context.Background(), connectors.PlatformSlack, "no-such-nonce", "grant-1"); err == nil || ok {
 		t.Errorf("Complete with wrong nonce = (%v, %v), want an error", ok, err)
 	}
-	if ok, err := reg.Complete(connectors.PlatformSlack, *page.Nonce, ""); err == nil || ok {
+	if ok, err := reg.Complete(context.Background(), connectors.PlatformSlack, *page.Nonce, ""); err == nil || ok {
 		t.Errorf("Complete with empty grant = (%v, %v), want an error", ok, err)
 	}
-	ok, err := reg.Complete(connectors.PlatformSlack, *page.Nonce, "grant-1")
+	ok, err := reg.Complete(context.Background(), connectors.PlatformSlack, *page.Nonce, "grant-1")
 	if err != nil || !ok {
 		t.Errorf("Complete = (%v, %v), want (true, nil)", ok, err)
 	}
-	if ok, err := reg.Complete(connectors.PlatformSlack, *page.Nonce, "grant-1"); err == nil || ok {
+	if ok, err := reg.Complete(context.Background(), connectors.PlatformSlack, *page.Nonce, "grant-1"); err == nil || ok {
 		t.Errorf("second Complete with the same nonce = (%v, %v), want an error (consumed)", ok, err)
 	}
 }

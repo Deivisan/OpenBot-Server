@@ -28,16 +28,18 @@
 // ride CentralAuth since the authorize lane: Slack/Discord authorize
 // (/v2/slack/authorize, /v2/discord/authorize) with a fresh P-256
 // grant keypair, Telegram link creation, and complete opens the
-// sealed grant and creates the connection. Still open: the Signal
+// sealed grant and creates the connection. The Slack bot token is
+// sealed in openbot-messaging-credentials-v1.json (Bun envelope
+// shape) and restored on boot. Still open: the Signal
 // ingress drivers that would consume the linked-route tickets
 // (IssueSlackRoute/IssueDiscordRoute/IssueTelegramRoute in the account
-// client), telegram ingress readiness before issuing the link, and a
-// sealed credential store for the Slack bot token (in memory only
-// for now).
+// client) and telegram ingress readiness before issuing the link.
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
 //     code (only the user code and the verification URI are loggable).
 //   - No real credential appears in tests: the GitHub flow is tested
+//     against an httptest server and the token store is in-memory or a
+//     temp-dir file.
 //     against an httptest server and the token store is in-memory or a
 //     temp-dir file.
 package connectors

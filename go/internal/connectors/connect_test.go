@@ -79,7 +79,7 @@ func TestConnectCentralAuthSlack(t *testing.T) {
 	// the connection.
 	grant := SlackGrant{BotToken: "xoxb-9", BotUserID: "U9", AppID: "A9", WorkspaceID: "T9", WorkspaceName: "Acme"}
 	sealed := sealGrant(t, slackGrantKind, auth.slackPubKey, *page.Nonce, grant)
-	accepted, err := r.Complete(PlatformSlack, *page.Nonce, sealed)
+	accepted, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, sealed)
 	if err != nil || !accepted {
 		t.Fatalf("Complete = %v, %v", accepted, err)
 	}
@@ -94,7 +94,7 @@ func TestConnectCentralAuthSlack(t *testing.T) {
 		t.Fatalf("stored token = %q, want the opened bot token", tok)
 	}
 	// The nonce is spent: a second complete fails.
-	if _, err := r.Complete(PlatformSlack, *page.Nonce, sealed); err == nil {
+	if _, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, sealed); err == nil {
 		t.Fatal("second complete with a spent nonce succeeded")
 	}
 	// Reconnect issues a fresh page for the linked workspace.
@@ -117,7 +117,7 @@ func TestConnectCentralAuthDiscord(t *testing.T) {
 	}
 	grant := DiscordGrant{GuildID: "G7", GuildName: "Guild", AppID: "A7"}
 	sealed := sealGrant(t, discordGrantKind, auth.discordPubKey, *page.Nonce, grant)
-	accepted, err := r.Complete(PlatformDiscord, *page.Nonce, sealed)
+	accepted, err := r.Complete(context.Background(), PlatformDiscord, *page.Nonce, sealed)
 	if err != nil || !accepted {
 		t.Fatalf("Complete = %v, %v", accepted, err)
 	}
@@ -212,10 +212,10 @@ func TestCompleteGrantRejects(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 	other := sealGrant(t, slackGrantKind, auth.slackPubKey, "some-other-nonce", good)
-	if _, err := r.Complete(PlatformSlack, *page.Nonce, other); err == nil {
+	if _, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, other); err == nil {
 		t.Fatal("grant for another nonce accepted")
 	}
-	if _, err := r.Complete(PlatformSlack, *page.Nonce, sealGrant(t, slackGrantKind, auth.slackPubKey, *page.Nonce, good)); err == nil {
+	if _, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, sealGrant(t, slackGrantKind, auth.slackPubKey, *page.Nonce, good)); err == nil {
 		t.Fatal("spent nonce accepted after a failed open")
 	}
 	// A grant sealed for the wrong platform does not open.
@@ -224,11 +224,11 @@ func TestCompleteGrantRejects(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 	discordSealed := sealGrant(t, discordGrantKind, auth.slackPubKey, *page.Nonce, DiscordGrant{GuildID: "G", GuildName: "G", AppID: "A"})
-	if _, err := r.Complete(PlatformSlack, *page.Nonce, discordSealed); err == nil {
+	if _, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, discordSealed); err == nil {
 		t.Fatal("discord grant accepted as slack")
 	}
 	// An unknown nonce is still an error (existing relay-path shape).
-	if _, err := r.Complete(PlatformSlack, "nope", "grant"); err == nil {
+	if _, err := r.Complete(context.Background(), PlatformSlack, "nope", "grant"); err == nil {
 		t.Fatal("unknown nonce accepted")
 	}
 	// A fresh page completes fine.
@@ -236,7 +236,7 @@ func TestCompleteGrantRejects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	if accepted, err := r.Complete(PlatformSlack, *page.Nonce, sealGrant(t, slackGrantKind, auth.slackPubKey, *page.Nonce, good)); err != nil || !accepted {
+	if accepted, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, sealGrant(t, slackGrantKind, auth.slackPubKey, *page.Nonce, good)); err != nil || !accepted {
 		t.Fatalf("Complete = %v, %v", accepted, err)
 	}
 }
@@ -256,7 +256,7 @@ func TestCompleteGrantExpiry(t *testing.T) {
 	now = now.Add(16 * time.Minute)
 	grant := SlackGrant{BotToken: "x", BotUserID: "U", AppID: "A", WorkspaceID: "T", WorkspaceName: "W"}
 	sealed := sealGrant(t, slackGrantKind, auth.slackPubKey, *page.Nonce, grant)
-	if _, err := r.Complete(PlatformSlack, *page.Nonce, sealed); err == nil {
+	if _, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, sealed); err == nil {
 		t.Fatal("expired pending grant accepted")
 	}
 }

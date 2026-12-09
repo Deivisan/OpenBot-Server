@@ -481,10 +481,10 @@ func TestRegistryConnectFlow(t *testing.T) {
 	if page.URL == nil || !strings.HasPrefix(*page.URL, "https://relay.example.invalid/connect/slack?nonce=") {
 		t.Fatalf("page url = %+v", page.URL)
 	}
-	if accepted, err := r.Complete(PlatformSlack, "nope", "grant"); err == nil || accepted {
+	if accepted, err := r.Complete(context.Background(), PlatformSlack, "nope", "grant"); err == nil || accepted {
 		t.Fatalf("Complete with bad nonce = %v, %v", accepted, err)
 	}
-	accepted, err := r.Complete(PlatformSlack, *page.Nonce, "grant-1")
+	accepted, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, "grant-1")
 	if err != nil || !accepted {
 		t.Fatalf("Complete = %v, %v", accepted, err)
 	}
@@ -516,7 +516,7 @@ func TestRegistryDrivers(t *testing.T) {
 	if err != nil || agentID != "agent-1" {
 		t.Fatalf("orchestrator = %q, %v", agentID, err)
 	}
-	if err := r.Disconnect(PlatformTelegram, "ws-1"); err != nil {
+	if err := r.Disconnect(context.Background(), PlatformTelegram, "ws-1"); err != nil {
 		t.Fatalf("Disconnect: %v", err)
 	}
 	if got := r.Overview(PlatformTelegram); len(got) != 0 {

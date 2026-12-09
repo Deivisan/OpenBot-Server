@@ -255,8 +255,11 @@ type pendingPage struct {
 // memory only and expire with the page (15 minutes, Bun parity); a
 // restart drops the pending grant. Complete opens the sealed grant
 // with the pending private key and creates the connection; the Slack
-// bot token is kept in memory with it (no sealed credential store
-// yet — the next lane after the GitHub FileTokenStore pattern).
+// bot token is sealed into the credential store with it
+// (openbot-messaging-credentials-v1.json, Bun envelope shape) and
+// restored on boot by Load — Discord stores no token in Bun (only
+// guildId/guildName/appId, which the host has no threads store to
+// restore from), and Telegram stores no secret either.
 //
 // NOTE on the relay: there is NO relay base URL in the Bun host.
 // RelayBaseURL is a placeholder with no Bun counterpart: it stays
@@ -279,6 +282,10 @@ type Registry struct {
 	// https://relay.example/connect. Empty means unconfigured. See
 	// the NOTE above: no such URL exists in Bun.
 	RelayBaseURL string
+	// CredentialStore persists messaging credentials (Slack bot
+	// tokens). Nil means memory-only: Complete keeps the token for
+	// the process lifetime and a restart drops the connection.
+	CredentialStore MessagingCredentialStore
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 
@@ -289,8 +296,8 @@ type Registry struct {
 	grants        map[string]string
 	pendingGrants map[string]pendingGrant
 	// tokens holds the Slack bot tokens opened from grants, by
-	// platform and workspace id. In memory only, like the
-	// connections themselves; no driver reads them yet.
+	// platform and workspace id. A driver reads them through the
+	// registry; the sealed credential store is the durable copy.
 	tokens map[Platform]map[string]string
 }
 
@@ -311,6 +318,50 @@ func (r *Registry) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
+}
+
+// Load restores Slack connections from the credential store: every
+// stored record with a bot token and a workspace id becomes an
+// enabled, connected workspace with its token. Records without a bot
+// token (Bun-written Discord/Telegram records carry no secret) are
+// skipped — the Go host has no threads store to restore those
+// connections from. A record that does not decrypt is skipped and
+// the first such failure is returned after the readable ones are
+// applied, like the Bun store's load error. With no CredentialStore
+// this is a no-op. The host calls it once at startup.
+func (r *Registry) Load(ctx context.Context) error {
+	if r.CredentialStore == nil {
+		return nil
+	}
+	stored, err := r.CredentialStore.LoadCredentials(ctx)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, values := range stored {
+		token, workspaceID := values["botToken"], values["workspaceId"]
+		if token == "" || workspaceID == "" {
+			continue
+		}
+		botUserID := values["botUserId"]
+		conn := &MessagingConnection{
+			WorkspaceID:   workspaceID,
+			Platform:      PlatformSlack,
+			Enabled:       true,
+			State:         "connected",
+			WorkspaceName: values["workspaceName"],
+			BotUserID:     &botUserID,
+			MissingScopes: []string{},
+			Credentials:   "bot",
+		}
+		if r.connections[PlatformSlack] == nil {
+			r.connections[PlatformSlack] = map[string]*MessagingConnection{}
+		}
+		r.connections[PlatformSlack][workspaceID] = conn
+		if r.tokens[PlatformSlack] == nil {
+			r.tokens[PlatformSlack] = map[string]string{}
+		}
+		r.tokens[PlatformSlack][workspaceID] = token
+	}
+	return err
 }
 
 // RegisterDriver attaches a driver for a platform workspace. The
@@ -471,14 +522,16 @@ func (r *Registry) pruneGrantsLocked() {
 // Complete accepts a connect grant: the nonce must match an issued,
 // unexpired page for the same platform, and the grant must be
 // non-empty. A CentralAuth grant is opened with the pending private
-// key and creates the connection (Slack keeps its bot token in
-// memory); a relay grant is recorded by nonce, pending exchange —
-// no connection is created until the relay exchanges it for tokens
-// (the workspace identity only comes from the exchange). It returns
-// accepted=true when the grant was accepted. A grant that does not
-// open is a 400: the app supplied a grant that does not match the
-// pending key.
-func (r *Registry) Complete(platform Platform, nonce, grant string) (bool, error) {
+// key and creates the connection (Slack keeps its bot token in the
+// sealed credential store); a relay grant is recorded by nonce,
+// pending exchange — no connection is created until the relay
+// exchanges it for tokens (the workspace identity only comes from
+// the exchange). It returns accepted=true when the grant was
+// accepted. A grant that does not open is a 400: the app supplied a
+// grant that does not match the pending key. A credential-store
+// failure is a 500: the connection is not created, so a retry with a
+// fresh page is safe.
+func (r *Registry) Complete(ctx context.Context, platform Platform, nonce, grant string) (bool, error) {
 	if !ValidPlatform(string(platform)) {
 		return false, errInvalid("unknown messaging platform")
 	}
@@ -497,7 +550,7 @@ func (r *Registry) Complete(platform Platform, nonce, grant string) (bool, error
 	}
 	r.mu.Unlock()
 	if ok {
-		return r.completeGrant(platform, pending, grant)
+		return r.completeGrant(ctx, platform, pending, grant)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -512,10 +565,12 @@ func (r *Registry) Complete(platform Platform, nonce, grant string) (bool, error
 
 // completeGrant opens a sealed CentralAuth grant and creates the
 // connection from it, enabled and connected. The Slack bot token is
-// kept in memory with the connection (no sealed store yet).
-func (r *Registry) completeGrant(platform Platform, pending pendingGrant, grant string) (bool, error) {
+// sealed into the credential store before the in-memory state moves,
+// so a store failure leaves no half-created connection.
+func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending pendingGrant, grant string) (bool, error) {
 	var conn MessagingConnection
 	var token string
+	var grantValues map[string]string
 	switch platform {
 	case PlatformSlack:
 		opened, err := openSlackGrant(pending.privateKey, pending.nonce, grant)
@@ -534,6 +589,7 @@ func (r *Registry) completeGrant(platform Platform, pending pendingGrant, grant 
 			Credentials:   "bot",
 		}
 		token = opened.BotToken
+		grantValues = slackCredentialValues(opened)
 	case PlatformDiscord:
 		opened, err := openDiscordGrant(pending.privateKey, pending.nonce, grant)
 		if err != nil {
@@ -551,6 +607,11 @@ func (r *Registry) completeGrant(platform Platform, pending pendingGrant, grant 
 	default:
 		return false, errInvalid("unknown messaging platform")
 	}
+	if grantValues != nil && r.CredentialStore != nil {
+		if err := r.CredentialStore.SaveCredentials(ctx, messagingConnectionID(platform, conn.WorkspaceID), grantValues); err != nil {
+			return false, errHost("messaging credential store failed: " + err.Error())
+		}
+	}
 	r.mu.Lock()
 	if r.connections[platform] == nil {
 		r.connections[platform] = map[string]*MessagingConnection{}
@@ -566,15 +627,27 @@ func (r *Registry) completeGrant(platform Platform, pending pendingGrant, grant 
 	return true, nil
 }
 
-// Disconnect removes a workspace connection and its driver.
-func (r *Registry) Disconnect(platform Platform, workspaceID string) error {
+// Disconnect removes a workspace connection, its driver, its token
+// and its sealed credentials. The store entry goes first: a store
+// failure aborts the disconnect (like the GitHub disconnect), so a
+// token on disk cannot outlive the connection in memory.
+func (r *Registry) Disconnect(ctx context.Context, platform Platform, workspaceID string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, ok := r.connections[platform][workspaceID]; !ok {
+	_, ok := r.connections[platform][workspaceID]
+	r.mu.Unlock()
+	if !ok {
 		return errNotFound("messaging workspace not found")
 	}
+	if r.CredentialStore != nil {
+		if err := r.CredentialStore.DeleteCredentials(ctx, messagingConnectionID(platform, workspaceID)); err != nil {
+			return errHost("messaging credential store failed: " + err.Error())
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	delete(r.connections[platform], workspaceID)
 	delete(r.drivers[platform], workspaceID)
+	delete(r.tokens[platform], workspaceID)
 	return nil
 }
 
