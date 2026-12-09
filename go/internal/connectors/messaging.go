@@ -461,7 +461,7 @@ func (r *Registry) Load(ctx context.Context) error {
 			r.connections[PlatformTelegram][chatID] = conn
 			state := r.telegramChatStateFor(chatID, title)
 			state.botUsername = values["botUsername"]
-			telegramRestores = append(telegramRestores, NewTelegramDriver(chatID, botID, title, values["botUsername"], conn.OrchestratorAgentID, r.TelegramCall, r.Logf))
+			telegramRestores = append(telegramRestores, NewTelegramDriver(chatID, botID, title, values["botUsername"], conn.OrchestratorAgentID, nil, r.TelegramCall, r.Logf))
 		}
 	}
 	r.mu.Unlock()

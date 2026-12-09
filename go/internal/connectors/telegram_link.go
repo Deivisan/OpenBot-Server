@@ -232,7 +232,7 @@ func (r *Registry) LinkTelegramChat(ctx context.Context, botID, chatID, title st
 	// is released — RegisterDriver locks.
 	state := r.telegramChatStateFor(chatID, title)
 	state.botUsername = botUsername
-	driver := NewTelegramDriver(chatID, botID, title, botUsername, conn.OrchestratorAgentID, r.TelegramCall, r.Logf)
+	driver := NewTelegramDriver(chatID, botID, title, botUsername, conn.OrchestratorAgentID, nil, r.TelegramCall, r.Logf)
 	r.mu.Unlock()
 	r.RegisterDriver(chatID, driver)
 	return nil

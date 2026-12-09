@@ -57,11 +57,12 @@ import (
 //   - The turn text carries the reply quote inline ("> author:
 //     text") instead of Bun's structured replyTo origin: the Go turn
 //     has no origin metadata for quotes.
-//   - The adapter posts plain text, not markdown→HTML: the Go host
-//     has no telegramHtml renderer yet, and an unescaped parse_mode
-//     HTML post would fail on the agent's raw < or & or mis-nested
-//     tags. Bold/code rendering is a follow-up (port telegramHtml).
-//     Link previews stay disabled, like Bun.
+//   - The adapter posts markdown rendered to HTML (parse_mode
+//     HTML), one chunk at a time (Bun TelegramAdapter.#answerPart):
+//     a chunk whose rendered HTML is over the Telegram text limit,
+//     or whose HTML Telegram rejects as unparsable, goes out as
+//     plain text instead (telegramPlainText, no parse_mode). Link
+//     previews stay disabled, like Bun.
 //   - Inbound files are not downloaded into the turn: the file
 //     names ride as the message text when there is no text (Bun's
 //     fileNames fallback), and downloading them needs the
@@ -209,23 +210,46 @@ type TelegramDriver struct {
 	title        string
 	botUsername  string
 	orchestrator *string
+	names        map[string]string
 	call         telegramCall
 	logf         func(format string, args ...any)
 }
 
 // NewTelegramDriver builds the driver for a linked chat. A nil call
 // means the host has no telegram ingress: Send answers an honest
-// error instead of pretending the message went out.
-func NewTelegramDriver(chatID, botID, title, botUsername string, orchestrator *string, call telegramCall, logf func(format string, args ...any)) *TelegramDriver {
+// error instead of pretending the message went out. names is a
+// snapshot of the remembered display names for @mention rendering
+// (nil means no names are known); the driver copies it.
+func NewTelegramDriver(chatID, botID, title, botUsername string, orchestrator *string, names map[string]string, call telegramCall, logf func(format string, args ...any)) *TelegramDriver {
+	var snapshot map[string]string
+	if len(names) > 0 {
+		snapshot = make(map[string]string, len(names))
+		for id, name := range names {
+			snapshot[id] = name
+		}
+	}
 	return &TelegramDriver{
 		chatID:       chatID,
 		botID:        botID,
 		title:        title,
 		botUsername:  botUsername,
 		orchestrator: orchestrator,
+		names:        snapshot,
 		call:         call,
 		logf:         logf,
 	}
+}
+
+// mentionName resolves a numeric user id to its remembered display
+// name for a tg://user link (Bun telegramHtml mentionName: the chat
+// state's name, falling back to the id itself).
+func (d *TelegramDriver) mentionName(userID string) string {
+	if d.names != nil {
+		if name, ok := d.names[userID]; ok {
+			return name
+		}
+	}
+	return userID
 }
 
 func (d *TelegramDriver) Platform() Platform { return PlatformTelegram }
@@ -263,7 +287,11 @@ func (d *TelegramDriver) Send(ctx context.Context, msg OutgoingMessage) (string,
 // Post sends markdown text to a chat with placement: threadKey is
 // the telegram thread ("dm" for a direct chat, "t<N>" for a forum
 // topic, anything else is ignored for placement) and replyTo is the
-// message id to reply to. It returns the first chunk's message id.
+// message id to reply to. Each markdown chunk is rendered to HTML
+// and sent with parse_mode HTML (Bun TelegramAdapter.#answerPart);
+// a chunk whose HTML is over the Telegram text limit, or whose HTML
+// Telegram rejects as unparsable, goes out as plain text instead.
+// It returns the first chunk's message id.
 func (d *TelegramDriver) Post(ctx context.Context, chatID, threadKey, replyTo, markdown string) (string, error) {
 	if d.call == nil {
 		return "", errUnsupported("telegram driver is not configured on this host")
@@ -277,15 +305,7 @@ func (d *TelegramDriver) Post(ctx context.Context, chatID, threadKey, replyTo, m
 	}
 	var firstID string
 	for i, chunk := range telegramChunks(markdown, telegramChunkLimit) {
-		params := map[string]any{
-			"chat_id":              chatNum,
-			"text":                 chunk,
-			"link_preview_options": map[string]any{"is_disabled": true},
-		}
-		for key, value := range telegramPlacement(threadKey, replyTo) {
-			params[key] = value
-		}
-		id, err := d.sendMessage(ctx, params)
+		id, err := d.postTelegramChunk(ctx, chatNum, threadKey, replyTo, chunk)
 		if err != nil {
 			return "", err
 		}
@@ -294,6 +314,46 @@ func (d *TelegramDriver) Post(ctx context.Context, chatID, threadKey, replyTo, m
 		}
 	}
 	return firstID, nil
+}
+
+// postTelegramChunk sends one markdown chunk (Bun #answerPart): the
+// chunk is rendered to HTML and sent with parse_mode HTML, unless
+// the HTML is over the Telegram text limit (32_000 bytes), in which
+// case the plain text goes out without parse_mode. When Telegram
+// rejects the HTML as unparsable (400 "can't parse entities"), the
+// same chunk is retried once as plain text; any other failure is
+// returned as-is.
+func (d *TelegramDriver) postTelegramChunk(ctx context.Context, chatNum int64, threadKey, replyTo, markdown string) (string, error) {
+	html := telegramHTML(markdown, d.mentionName)
+	if len(html) > telegramTextLimit {
+		return d.sendTelegramText(ctx, chatNum, threadKey, replyTo, telegramPlainText(markdown), false)
+	}
+	id, err := d.sendTelegramText(ctx, chatNum, threadKey, replyTo, html, true)
+	if err != nil && telegramUnparsable(err) {
+		if d.logf != nil {
+			d.logf("connectors: telegram HTML rejected as unparsable, retrying as plain text: %v", err)
+		}
+		return d.sendTelegramText(ctx, chatNum, threadKey, replyTo, telegramPlainText(markdown), false)
+	}
+	return id, err
+}
+
+// sendTelegramText sends one sendMessage with the given text and
+// parse_mode (Bun #postText): HTML posts carry parse_mode HTML,
+// plain posts carry none. Link previews stay disabled either way.
+func (d *TelegramDriver) sendTelegramText(ctx context.Context, chatNum int64, threadKey, replyTo, text string, html bool) (string, error) {
+	params := map[string]any{
+		"chat_id":              chatNum,
+		"text":                 text,
+		"link_preview_options": map[string]any{"is_disabled": true},
+	}
+	if html {
+		params["parse_mode"] = "HTML"
+	}
+	for key, value := range telegramPlacement(threadKey, replyTo) {
+		params[key] = value
+	}
+	return d.sendMessage(ctx, params)
 }
 
 // sendMessage performs one sendMessage call and returns the posted
@@ -524,9 +584,9 @@ func telegramUTF16Len(s string) int {
 }
 
 // telegramEscapeHTML escapes text for an HTML parse_mode post (Bun
-// escapeHtml in telegram-render.ts). The transport posts plain text
-// (no parse_mode), so this is kept for the day the markdown→HTML
-// renderer lands.
+// escapeHtml in telegram-render.ts): & first, then < and >. It does
+// not escape quotes — the renderer only uses it on text content,
+// never on attribute values except the href it builds itself.
 func telegramEscapeHTML(text string) string {
 	replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 	return replacer.Replace(text)
@@ -553,7 +613,25 @@ func (r *Registry) telegramDriverFor(conn *MessagingConnection) *TelegramDriver 
 	if state := r.telegramChats[conn.WorkspaceID]; state != nil {
 		username = state.botUsername
 	}
-	return NewTelegramDriver(conn.WorkspaceID, botID, conn.WorkspaceName, username, conn.OrchestratorAgentID, r.TelegramCall, r.Logf)
+	return NewTelegramDriver(conn.WorkspaceID, botID, conn.WorkspaceName, username, conn.OrchestratorAgentID, r.telegramMentionNames(conn.WorkspaceID), r.TelegramCall, r.Logf)
+}
+
+// telegramMentionNames snapshots the remembered display names of a
+// chat for the driver's @mention rendering (Bun TelegramChats.name).
+// The copy is safe to read off the registry lock; the driver holds
+// the snapshot for the life of the post.
+func (r *Registry) telegramMentionNames(chatID string) map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	state := r.telegramChats[chatID]
+	if state == nil || len(state.names) == 0 {
+		return nil
+	}
+	names := make(map[string]string, len(state.names))
+	for id, name := range state.names {
+		names[id] = name
+	}
+	return names
 }
 
 // telegramChatStateFor returns the per-chat state, creating it when

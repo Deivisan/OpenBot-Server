@@ -216,11 +216,14 @@ func TestConnectCentralAuthTelegramNotReadySignedOut(t *testing.T) {
 // fakeTelegramCall records Telegram Bot API calls made through the
 // ingress relay and answers getMe with a fixed username.
 type fakeTelegramCall struct {
-	calls         []telegramCallRecord
-	getMe         json.RawMessage
-	getMeErr      error
-	leaveChatErr  error
-	nextMessageID int
+	calls        []telegramCallRecord
+	getMe        json.RawMessage
+	getMeErr     error
+	leaveChatErr error
+	// sendMessageErrs fails the next sendMessage calls in order
+	// (one error per call); empty means sendMessage succeeds.
+	sendMessageErrs []error
+	nextMessageID   int
 }
 
 type telegramCallRecord struct {
@@ -243,6 +246,11 @@ func (f *fakeTelegramCall) call(_ context.Context, botID, method string, params 
 	case "leaveChat":
 		return json.RawMessage(`{"ok":true}`), f.leaveChatErr
 	case "sendMessage":
+		if len(f.sendMessageErrs) > 0 {
+			err := f.sendMessageErrs[0]
+			f.sendMessageErrs = f.sendMessageErrs[1:]
+			return nil, err
+		}
 		f.nextMessageID++
 		return json.RawMessage(`{"messageId":` + strconv.Itoa(f.nextMessageID) + `}`), nil
 	case "answerCallbackQuery", "setMessageReaction":
