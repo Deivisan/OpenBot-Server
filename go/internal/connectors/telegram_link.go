@@ -52,12 +52,12 @@ import (
 // the link on the lease would break that, so Go does not gate either.
 //
 // Go differences, all documented where they bite:
-//   - There is no threads store and no live telegram transport yet,
-//     so "ensure" is an in-memory connection (disabled until the
-//     credentials seal, then enabled + connected) and #startConnection
-//     has nothing to start: the record reports connected (the Go
-//     overview already reports that for transport-less Slack/Discord
-//     connections) while Bun would derive "connecting" with no live
+//   - There is no threads store, so "ensure" is an in-memory
+//     connection (disabled until the credentials seal, then enabled
+//     + connected) and #startConnection is the transport in
+//     telegram_transport.go (driver + delivery handling, wired by
+//     the daemon through Registry.TurnRunner): the record reports
+//     connected while Bun would derive "connecting" with no live
 //     entry. The status post in step 8 is skipped for the same reason.
 //   - The daemon holds the telegram ingress for the host lifetime, so
 //     the lease has no hold to release; it is kept as the pending-link
@@ -200,7 +200,6 @@ func (r *Registry) LinkTelegramChat(ctx context.Context, botID, chatID, title st
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.connections[PlatformTelegram] == nil {
 		r.connections[PlatformTelegram] = map[string]*MessagingConnection{}
 	}
@@ -227,6 +226,15 @@ func (r *Registry) LinkTelegramChat(ctx context.Context, botID, chatID, title st
 	// "saved": the credential record is sealed (Bun #summary reports
 	// the credential status, not a kind label).
 	conn.Credentials = "saved"
+	// The transport needs the chat title and the bot username (for
+	// @mention stripping); the driver is what Registry.Send delivers
+	// through. Both are built from the final record, after the lock
+	// is released — RegisterDriver locks.
+	state := r.telegramChatStateFor(chatID, title)
+	state.botUsername = botUsername
+	driver := NewTelegramDriver(chatID, botID, title, botUsername, conn.OrchestratorAgentID, r.TelegramCall, r.Logf)
+	r.mu.Unlock()
+	r.RegisterDriver(chatID, driver)
 	return nil
 }
 
@@ -234,13 +242,12 @@ func (r *Registry) LinkTelegramChat(ctx context.Context, botID, chatID, title st
 // Telegram: it records the delivery (NoteTelegramDelivery) and, when
 // the update carries a valid /start link, creates the connection
 // from it (Bun #deliverTelegram: a link short-circuits the normal
-// delivery path). A delivery that is not linked, or carries no valid
-// code, is only recorded: Bun falls through to the connection's
-// transport, and this host has no telegram transport yet, so there
-// is nothing further to do with it. A link failure is logged and
-// swallowed — the delivery path has no route to answer to, and the
-// next /start retries the link. A successful link ends the pending
-// lease for the code.
+// delivery path). Any other delivery falls through to the live
+// transport (deliverTelegramUpdate): a message for the orchestrator
+// agent, a callback action, a removal, or a rename. A link failure
+// is logged and swallowed — the delivery path has no route to answer
+// to, and the next /start retries the link. A successful link ends
+// the pending lease for the code.
 //
 // MUST run off the ingress read loop: LinkTelegramChat calls
 // TelegramCall, which sends a telegram-call on the ingress socket
@@ -249,16 +256,17 @@ func (r *Registry) LinkTelegramChat(ctx context.Context, botID, chatID, title st
 // deadlock the ingress. The daemon wires it on a new goroutine.
 func (r *Registry) HandleTelegramDelivery(ctx context.Context, d ingress.Delivery) {
 	r.NoteTelegramDelivery(d)
-	if !d.Linked || d.LinkCode == "" {
-		return
-	}
-	if err := r.LinkTelegramChat(ctx, d.BotID, d.ChatID, d.Title); err != nil {
-		if r.Logf != nil {
-			r.Logf("connectors: telegram link for chat=%s failed: %v", d.ChatID, err)
+	if d.Linked && d.LinkCode != "" {
+		if err := r.LinkTelegramChat(ctx, d.BotID, d.ChatID, d.Title); err != nil {
+			if r.Logf != nil {
+				r.Logf("connectors: telegram link for chat=%s failed: %v", d.ChatID, err)
+			}
+			return
 		}
+		r.endTelegramLinkLease(d.LinkCode)
 		return
 	}
-	r.endTelegramLinkLease(d.LinkCode)
+	r.deliverTelegramUpdate(ctx, d)
 }
 
 // leaveTelegramChat asks the bot to leave the chat through the

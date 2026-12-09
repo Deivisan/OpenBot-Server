@@ -44,6 +44,12 @@
 // open: the Signal ingress drivers that would consume the
 // linked-route tickets (IssueSlackRoute/IssueDiscordRoute in the
 // account client; IssueTelegramRoute is consumed by the ingress).
+// The Telegram transport is live since the transport lane:
+// HandleTelegramDelivery falls through to deliverTelegramUpdate
+// (message → orchestrator turn → sendMessage reply, callback,
+// removal, rename) and the driver is registered at link/load so
+// Registry.Send delivers; Registry.TurnRunner is wired by the
+// daemon to the turn driver.
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
 //     code (only the user code and the verification URI are loggable).

@@ -293,11 +293,12 @@ func decodeServerMessage(data []byte) (*serverMessage, error) {
 	}
 }
 
-// parseTelegramUpdate validates one telegram-delivery body as a
+// ParseTelegramUpdate validates one telegram-delivery body as a
 // Telegram update object (Bun parseTelegramUpdate): the body must be
 // a JSON object, anything else is not an update and the delivery is
-// dropped.
-func parseTelegramUpdate(body []byte) (map[string]any, bool) {
+// dropped. Exported for the connectors transport, which re-parses
+// the delivery body the ingress already validated.
+func ParseTelegramUpdate(body []byte) (map[string]any, bool) {
 	var update map[string]any
 	if err := json.Unmarshal(body, &update); err != nil || update == nil {
 		return nil, false

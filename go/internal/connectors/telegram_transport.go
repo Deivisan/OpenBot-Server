@@ -1,0 +1,847 @@
+package connectors
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+)
+
+// Telegram live transport — receiving messages from a linked chat and
+// answering them through the orchestrator agent (Bun
+// src/backend/messaging/telegram/telegram-driver.ts,
+// telegram-transport.ts, telegram-updates.ts and the #receive path of
+// messaging-service.ts, fork pin e65d5921e7).
+//
+// Bun's flow, in order:
+//  1. The transport delivers the ingress update: parse it, dedup by
+//     update_id (last 2_000), and compute the event with
+//     telegramUpdateEvent: a message, a callback action, a removal
+//     (the bot left/was kicked, or the chat migrated), a rename
+//     (new_chat_title), or nothing (my_chat_member, /start commands,
+//     edited messages, anything for another chat).
+//  2. A message becomes a turn of the connection's orchestrator agent
+//     (#receive → #threads.receive): the agent is the record's
+//     orchestrator, else the platform's shared one; with no agent the
+//     adapter posts the telegramNoAgent status text. In a group only
+//     a mention of the bot, a reply to the bot, or a message in an
+//     ongoing reply chain reaches the agent; a direct message always
+//     does. The turn runs on the agent's thread and its reply is
+//     posted back through the adapter.
+//  3. The adapter posts with sendMessage: chat_id, HTML text,
+//     parse_mode HTML, link previews disabled, and telegramPlacement
+//     (message_thread_id for forum topics, reply_parameters for a
+//     reply). Answers are chunked at 3_800 characters
+//     (telegramChunks/chunkMarkdown, fence-aware) and the first
+//     chunk's message id is the answer's id. Reactions mark the
+//     states: received 👀, done 👌, failed 💔, stopped 🫡.
+//  4. A callback query is answered first (answerCallbackQuery, so
+//     the spinner stops) and then resolves a pending approval
+//     (a:/d:) or stop (s:) action.
+//
+// Go differences, all documented where they bite:
+//   - There is no threads store, so there is no per-chat thread for
+//     the app to open: the turn runs on the orchestrator agent's
+//     first task thread (Registry.TurnRunner, wired by the daemon to
+//     the turn driver), and every telegram chat of that agent shares
+//     it. The reply still goes to Telegram; the conversation is
+//     visible in the agent's chat. Per-chat threads are a follow-up
+//     (they need the threads store).
+//   - The turn text carries the reply quote inline ("> author:
+//     text") instead of Bun's structured replyTo origin: the Go turn
+//     has no origin metadata for quotes.
+//   - The adapter posts plain text, not markdown→HTML: the Go host
+//     has no telegramHtml renderer yet, and an unescaped parse_mode
+//     HTML post would fail on the agent's raw < or & or mis-nested
+//     tags. Bold/code rendering is a follow-up (port telegramHtml).
+//     Link previews stay disabled, like Bun.
+//   - Inbound files are not downloaded into the turn: the file
+//     names ride as the message text when there is no text (Bun's
+//     fileNames fallback), and downloading them needs the
+//     file-transfer store wired to the transport (follow-up).
+//   - Callback approval/stop actions are answered (the spinner
+//     stops) but not resolved: resolving them needs a
+//     pending-approval registry between the turn driver and the
+//     connectors (follow-up); the transport logs the action.
+//   - The ingress Call error carries no error code, so the Bun
+//     429 retry (up to 3 attempts, retryAfter capped at 60s, rate
+//     limited notice past 5s) cannot be mirrored: a failed call
+//     fails the send at once. Surfacing the call error code in the
+//     ingress is a follow-up.
+//   - Group messages that are only in a reply chain (no mention, no
+//     reply to the bot) still get a turn: Bun drops them when the
+//     thread does not exist yet and no ping matches, but the Go
+//     host has no threads store to know whether the thread exists.
+
+// telegramChunkLimit is the per-message chunk size (Bun
+// TELEGRAM_CHUNK_CHARACTERS = 3_800 in telegram-render.ts).
+const telegramChunkLimit = 3800
+
+// telegramRecentUpdates is the dedup window for update ids (Bun
+// RECENT_UPDATES = 2_000 in telegram-transport.ts).
+const telegramRecentUpdates = 2000
+
+// telegramMaxRememberedMessages bounds the per-chat reply-chain map
+// (message id -> thread key); the oldest entry is evicted past it.
+const telegramMaxRememberedMessages = 1000
+
+// telegramNoAgentText is the Bun user-facing text posted when no
+// agent can answer a Telegram chat yet
+// (status.messaging.telegramNoAgent, English source text
+// byte-for-byte).
+const telegramNoAgentText = "No agent can answer here yet. In OpenBot, open Marketplace > Apps > Telegram and click Add agent."
+
+// telegramBusyText is the Bun user-facing text posted when the
+// orchestrator agent already has a turn in flight
+// (status.messaging.busy, English source text byte-for-byte).
+const telegramBusyText = "Too many requests are waiting. Try again later."
+
+// telegramReactions maps the Bun status reactions (telegram-driver.ts
+// REACTIONS) to their emoji.
+var telegramReactions = map[string]string{
+	"received": "👀",
+	"done":     "👌",
+	"failed":   "💔",
+	"stopped":  "🫡",
+}
+
+// telegramCall is one Telegram Bot API call through the ingress relay
+// (Bun ingress.telegram.call). It is Registry.TelegramCall's type, so
+// the driver and the transport share the same seam.
+type telegramCall func(ctx context.Context, botID, method string, params json.RawMessage) (json.RawMessage, error)
+
+// telegramChatState is the in-memory per-chat state the transport
+// needs (Bun TelegramChats, telegram-chats.ts): the chat title, the
+// bot username (for @mention stripping), remembered author names,
+// the reply-chain map (message id -> thread key), and the recent
+// update ids for dedup. Memory-only, like Bun without a history
+// store: a restart drops it and it is rebuilt from new deliveries.
+// Guarded by Registry.mu.
+type telegramChatState struct {
+	title       string
+	botUsername string
+	names       map[string]string
+	threads     map[string]string
+	threadOrder []string
+	seen        map[int64]struct{}
+	seenOrder   []int64
+}
+
+func newTelegramChatState(title, botUsername string) *telegramChatState {
+	return &telegramChatState{
+		title:       title,
+		botUsername: botUsername,
+		names:       map[string]string{},
+		threads:     map[string]string{},
+		seen:        map[int64]struct{}{},
+	}
+}
+
+// name returns the remembered display name of a user id, or ""
+// when unknown (Bun TelegramChats.name).
+func (s *telegramChatState) name(userID string) string {
+	return s.names[userID]
+}
+
+// rememberName records a user's display name (Bun
+// TelegramChats.rememberName).
+func (s *telegramChatState) rememberName(userID, name string) {
+	if userID == "" || name == "" {
+		return
+	}
+	s.names[userID] = name
+}
+
+// threadOf returns the thread key a message id belongs to, if the
+// transport remembers it (Bun TelegramChats.threadOf).
+func (s *telegramChatState) threadOf(messageID string) (string, bool) {
+	key, ok := s.threads[messageID]
+	return key, ok
+}
+
+// rememberThread records that a message id belongs to a thread key
+// (Bun TelegramChats.rememberThread), evicting the oldest entry past
+// the cap.
+func (s *telegramChatState) rememberThread(messageID, threadKey string) {
+	if _, ok := s.threads[messageID]; !ok {
+		s.threadOrder = append(s.threadOrder, messageID)
+		if len(s.threadOrder) > telegramMaxRememberedMessages {
+			delete(s.threads, s.threadOrder[0])
+			s.threadOrder = s.threadOrder[1:]
+		}
+	}
+	s.threads[messageID] = threadKey
+}
+
+// rememberUpdate reports whether an update id was already delivered
+// (Bun TelegramTransport.#remember): true means a duplicate to drop.
+// The first sighting is recorded, evicting the oldest past the cap.
+func (s *telegramChatState) rememberUpdate(updateID int64) bool {
+	if _, ok := s.seen[updateID]; ok {
+		return true
+	}
+	s.seen[updateID] = struct{}{}
+	s.seenOrder = append(s.seenOrder, updateID)
+	if len(s.seenOrder) > telegramRecentUpdates {
+		delete(s.seen, s.seenOrder[0])
+		s.seenOrder = s.seenOrder[1:]
+	}
+	return false
+}
+
+// TelegramDriver is the Telegram adapter (Bun TelegramAdapter,
+// telegram-driver.ts): it posts, reacts and answers callbacks for
+// one linked chat through the ingress relay. It implements the
+// connectors Driver interface, so Registry.Send delivers through it.
+// The driver is stateless: the connection record stays the source of
+// truth in the registry, and the driver snapshot is only what
+// RegisterDriver stores at link/load time.
+type TelegramDriver struct {
+	chatID       string
+	botID        string
+	title        string
+	botUsername  string
+	orchestrator *string
+	call         telegramCall
+	logf         func(format string, args ...any)
+}
+
+// NewTelegramDriver builds the driver for a linked chat. A nil call
+// means the host has no telegram ingress: Send answers an honest
+// error instead of pretending the message went out.
+func NewTelegramDriver(chatID, botID, title, botUsername string, orchestrator *string, call telegramCall, logf func(format string, args ...any)) *TelegramDriver {
+	return &TelegramDriver{
+		chatID:       chatID,
+		botID:        botID,
+		title:        title,
+		botUsername:  botUsername,
+		orchestrator: orchestrator,
+		call:         call,
+		logf:         logf,
+	}
+}
+
+func (d *TelegramDriver) Platform() Platform { return PlatformTelegram }
+
+// Connection returns the connection shape this driver reports: the
+// link-time snapshot. The registry record is the live shape; the
+// driver snapshot is only stored by RegisterDriver at link/load.
+func (d *TelegramDriver) Connection() MessagingConnection {
+	return MessagingConnection{
+		WorkspaceID:         d.chatID,
+		Platform:            PlatformTelegram,
+		Enabled:             true,
+		State:               "connected",
+		WorkspaceName:       d.title,
+		BotUserID:           &d.botID,
+		MissingScopes:       []string{},
+		Credentials:         "saved",
+		OrchestratorAgentID: d.orchestrator,
+	}
+}
+
+// Send delivers msg to the chat: msg.To is the chat id (the driver's
+// own chat when empty), msg.ReplyTo is the message id to reply to.
+// The text is chunked at 3_800 UTF-16 units and each chunk is a
+// separate sendMessage; the first chunk's message id is returned (Bun
+// postAnswer returns firstId).
+func (d *TelegramDriver) Send(ctx context.Context, msg OutgoingMessage) (string, error) {
+	to := msg.To
+	if to == "" {
+		to = d.chatID
+	}
+	return d.Post(ctx, to, "", msg.ReplyTo, msg.Text)
+}
+
+// Post sends markdown text to a chat with placement: threadKey is
+// the telegram thread ("dm" for a direct chat, "t<N>" for a forum
+// topic, anything else is ignored for placement) and replyTo is the
+// message id to reply to. It returns the first chunk's message id.
+func (d *TelegramDriver) Post(ctx context.Context, chatID, threadKey, replyTo, markdown string) (string, error) {
+	if d.call == nil {
+		return "", errUnsupported("telegram driver is not configured on this host")
+	}
+	if strings.TrimSpace(markdown) == "" {
+		return "", errInvalid("message text must not be empty")
+	}
+	chatNum, err := telegramChatNumber(chatID)
+	if err != nil {
+		return "", err
+	}
+	var firstID string
+	for i, chunk := range telegramChunks(markdown, telegramChunkLimit) {
+		params := map[string]any{
+			"chat_id":              chatNum,
+			"text":                 chunk,
+			"link_preview_options": map[string]any{"is_disabled": true},
+		}
+		for key, value := range telegramPlacement(threadKey, replyTo) {
+			params[key] = value
+		}
+		id, err := d.sendMessage(ctx, params)
+		if err != nil {
+			return "", err
+		}
+		if i == 0 {
+			firstID = id
+		}
+	}
+	return firstID, nil
+}
+
+// sendMessage performs one sendMessage call and returns the posted
+// message id (Bun TelegramAdapter.#posted: no message id is an
+// adapter error).
+func (d *TelegramDriver) sendMessage(ctx context.Context, params map[string]any) (string, error) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return "", err
+	}
+	result, err := d.call(ctx, d.botID, "sendMessage", raw)
+	if err != nil {
+		return "", err
+	}
+	var answered struct {
+		MessageID *int64 `json:"messageId"`
+		Result    *struct {
+			MessageID *int64 `json:"message_id"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(result, &answered); err != nil {
+		return "", errHost("telegram sendMessage returned an unreadable result")
+	}
+	var id *int64
+	switch {
+	case answered.MessageID != nil:
+		id = answered.MessageID
+	case answered.Result != nil && answered.Result.MessageID != nil:
+		id = answered.Result.MessageID
+	}
+	if id == nil {
+		return "", errHost("telegram sendMessage returned no message id")
+	}
+	return strconv.FormatInt(*id, 10), nil
+}
+
+// React sets or clears a status reaction on a message (Bun
+// TelegramAdapter.react/addEmoji: setMessageReaction with one emoji
+// or an empty list). A failure is returned to the caller; the
+// transport treats it as best-effort.
+func (d *TelegramDriver) React(ctx context.Context, messageID, reaction string, on bool) error {
+	if d.call == nil {
+		return errUnsupported("telegram driver is not configured on this host")
+	}
+	chatNum, err := telegramChatNumber(d.chatID)
+	if err != nil {
+		return err
+	}
+	msgNum, err := strconv.ParseInt(strings.TrimSpace(messageID), 10, 64)
+	if err != nil {
+		return errInvalid("telegram message id must be numeric")
+	}
+	emoji, ok := telegramReactions[reaction]
+	if !ok {
+		return errInvalid("unknown telegram reaction")
+	}
+	var reactionList []any
+	if on {
+		reactionList = []any{map[string]any{"type": "emoji", "emoji": emoji}}
+	} else {
+		reactionList = []any{}
+	}
+	params, err := json.Marshal(map[string]any{
+		"chat_id":    chatNum,
+		"message_id": msgNum,
+		"reaction":   reactionList,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = d.call(ctx, d.botID, "setMessageReaction", params)
+	return err
+}
+
+// AnswerCallback answers a callback query so the client's spinner
+// stops (Bun TelegramTransport.deliver: answerCallbackQuery before
+// the action reaches the sink).
+func (d *TelegramDriver) AnswerCallback(ctx context.Context, callbackQueryID string) error {
+	if d.call == nil {
+		return errUnsupported("telegram driver is not configured on this host")
+	}
+	params, err := json.Marshal(map[string]any{"callback_query_id": callbackQueryID})
+	if err != nil {
+		return err
+	}
+	_, err = d.call(ctx, d.botID, "answerCallbackQuery", params)
+	return err
+}
+
+// telegramChatNumber parses a chat id into the JSON number
+// sendMessage needs (Bun #chatNumber: Number(platformChannelId)).
+// Telegram chat ids are decimal strings, negative for groups.
+func telegramChatNumber(chatID string) (int64, error) {
+	n, err := strconv.ParseInt(strings.TrimSpace(chatID), 10, 64)
+	if err != nil {
+		return 0, errInvalid("telegram chat id must be numeric")
+	}
+	return n, nil
+}
+
+// telegramPlacement builds the send placement for a target (Bun
+// telegramPlacement in telegram-updates.ts): message_thread_id for
+// a forum topic ("t<N>", N > 0) and reply_parameters when the reply
+// target is a numeric message id.
+func telegramPlacement(threadKey, replyTo string) map[string]any {
+	out := map[string]any{}
+	topic := int64(0)
+	if strings.HasPrefix(threadKey, "t") {
+		if n, err := strconv.ParseInt(threadKey[1:], 10, 64); err == nil {
+			topic = n
+		}
+	}
+	if topic > 0 {
+		out["message_thread_id"] = topic
+	}
+	replyID := int64(0)
+	if n, err := strconv.ParseInt(strings.TrimSpace(replyTo), 10, 64); err == nil {
+		replyID = n
+	} else if n, err := strconv.ParseInt(strings.TrimSpace(threadKey), 10, 64); err == nil {
+		replyID = n
+	}
+	if replyID > 0 {
+		out["reply_parameters"] = map[string]any{
+			"message_id":                  replyID,
+			"allow_sending_without_reply": true,
+		}
+	}
+	return out
+}
+
+// telegramChunks splits markdown into chunks of at most limit UTF-16
+// units, mirroring Bun chunkMarkdown (messaging-chunks.ts) at the
+// Telegram limit: lines accumulate, a line longer than the limit is
+// hard-split (never splitting a rune — astral characters count two
+// units), and code fences are closed at a chunk boundary and reopened
+// in the next chunk. Lengths are UTF-16 units, the unit JS .length
+// and the repo's wire rule count in.
+func telegramChunks(text string, limit int) []string {
+	const fence = "```"
+	reserve := len(fence) + 1
+	chunks := []string{}
+	current := ""
+	inFence := false
+	flush := func() {
+		if strings.TrimSpace(current) == "" {
+			return
+		}
+		if inFence {
+			chunks = append(chunks, current+"\n"+fence)
+			current = fence
+		} else {
+			chunks = append(chunks, current)
+			current = ""
+		}
+	}
+	for _, line := range strings.Split(text, "\n") {
+		pieces := []string{line}
+		if telegramUTF16Len(line) > limit-reserve*2 {
+			pieces = telegramHardSplit(line, limit-reserve*2)
+		}
+		for _, piece := range pieces {
+			next := piece
+			if current != "" {
+				next = current + "\n" + piece
+			}
+			extra := 0
+			if inFence {
+				extra = reserve
+			}
+			if telegramUTF16Len(next)+extra > limit {
+				flush()
+				if current != "" {
+					current = current + "\n" + piece
+				} else {
+					current = piece
+				}
+			} else {
+				current = next
+			}
+		}
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), fence) {
+			inFence = !inFence
+		}
+	}
+	if strings.TrimSpace(current) != "" && current != fence {
+		chunks = append(chunks, current)
+	}
+	if len(chunks) == 0 {
+		return []string{""}
+	}
+	return chunks
+}
+
+// telegramHardSplit splits a long line into pieces of at most size
+// runes.
+func telegramHardSplit(line string, size int) []string {
+	parts := []string{}
+	start := 0
+	units := 0
+	for i, r := range line {
+		w := 1
+		if r > 0xFFFF {
+			w = 2
+		}
+		if units+w > size {
+			parts = append(parts, line[start:i])
+			start = i
+			units = 0
+		}
+		units += w
+	}
+	parts = append(parts, line[start:])
+	return parts
+}
+
+// telegramUTF16Len is the length of s in UTF-16 code units — the
+// unit JS .length and the Telegram/Bun chunk limits count in.
+func telegramUTF16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+// telegramEscapeHTML escapes text for an HTML parse_mode post (Bun
+// escapeHtml in telegram-render.ts). The transport posts plain text
+// (no parse_mode), so this is kept for the day the markdown→HTML
+// renderer lands.
+func telegramEscapeHTML(text string) string {
+	replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return replacer.Replace(text)
+}
+
+// errTelegramTurnBusy reports whether err is a turn-busy failure
+// (teamapi turn_busy, surfaced by the turn driver when the agent
+// already has a turn in flight).
+func errTelegramTurnBusy(err error) bool {
+	var te *teamapi.Error
+	return errors.As(err, &te) && te.Code == "turn_busy"
+}
+
+// telegramDriverFor builds the transient driver for a connection
+// record: the transport posts through it instead of depending on the
+// registered driver, so a delivery is answered even when the record
+// was restored without a driver registration.
+func (r *Registry) telegramDriverFor(conn *MessagingConnection) *TelegramDriver {
+	var botID string
+	if conn.BotUserID != nil {
+		botID = *conn.BotUserID
+	}
+	username := ""
+	if state := r.telegramChats[conn.WorkspaceID]; state != nil {
+		username = state.botUsername
+	}
+	return NewTelegramDriver(conn.WorkspaceID, botID, conn.WorkspaceName, username, conn.OrchestratorAgentID, r.TelegramCall, r.Logf)
+}
+
+// telegramChatStateFor returns the per-chat state, creating it when
+// the chat is first seen. Call with r.mu held.
+func (r *Registry) telegramChatStateFor(chatID, title string) *telegramChatState {
+	if r.telegramChats == nil {
+		r.telegramChats = map[string]*telegramChatState{}
+	}
+	state, ok := r.telegramChats[chatID]
+	if !ok {
+		state = newTelegramChatState(title, "")
+		r.telegramChats[chatID] = state
+	}
+	if title != "" {
+		state.title = title
+	}
+	return state
+}
+
+// errTelegramTurnBusy reports whether err is a turn-busy failure
+// (teamapi turn_busy, surfaced by the turn driver when the agent
+// already has a turn in flight).
+func errTelegramTurnBusy(err error) bool {
+	var te *teamapi.Error
+	return errors.As(err, &te) && te.Code == "turn_busy"
+}
+
+// deliverTelegramUpdate is the transport entry point for a non-link
+// Telegram delivery (Bun MessagingService.#deliverTelegram after the
+// link short-circuit, plus TelegramTransport.deliver). It finds the
+// connection for the chat, drops deliveries for unknown chats, for a
+// bot id that does not match the record, and for disabled or removed
+// connections, then parses the update, dedups by update_id, computes
+// the event and dispatches it. A delivery that is not a link and not
+// a message, action, removal or rename is ignored without an error,
+// like Bun returning OK for it. The turn runs synchronously and can
+// take minutes; the daemon already runs HandleTelegramDelivery on a
+// goroutine off the ingress read loop.
+func (r *Registry) deliverTelegramUpdate(ctx context.Context, d ingress.Delivery) {
+	r.mu.Lock()
+	conn, ok := r.connections[PlatformTelegram][d.ChatID]
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
+	record := *conn
+	if record.BotUserID != nil && *record.BotUserID != "" && *record.BotUserID != d.BotID {
+		r.mu.Unlock()
+		return
+	}
+	if !record.Enabled || record.State == "removed" {
+		r.mu.Unlock()
+		return
+	}
+	state := r.telegramChatStateFor(d.ChatID, d.Title)
+	update, ok := ingress.ParseTelegramUpdate(d.Body)
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
+	if updateID, ok := telegramUpdateID(update); ok && state.rememberUpdate(updateID) {
+		r.mu.Unlock()
+		return
+	}
+	// The event computation only touches the in-memory chat state
+	// (names, reply chains), so it runs under the lock; the turn
+	// below runs unlocked.
+	event := telegramUpdateEvent(update, d.BotID, d.ChatID, state)
+	r.mu.Unlock()
+	if event == nil {
+		return
+	}
+	switch event.kind {
+	case telegramEventMessage:
+		r.receiveTelegramMessage(ctx, &record, event.message)
+	case telegramEventAction:
+		r.handleTelegramAction(ctx, &record, event.callbackQueryID, event.action)
+	case telegramEventRemoved:
+		r.handleTelegramRemoved(ctx, &record, event.migratedTo)
+	case telegramEventRenamed:
+		r.handleTelegramRenamed(ctx, &record, event.title)
+	}
+}
+
+// receiveTelegramMessage runs one inbound message through the
+// orchestrator agent and posts the reply (Bun #receive, minus the
+// threads store). The agent is the connection's orchestrator; with
+// none assigned the adapter posts the telegramNoAgent text. The
+// turn runs through Registry.TurnRunner; with none wired the
+// message is dropped with a warning. A busy agent posts the busy
+// text; a failed turn reacts failed and posts nothing; an empty
+// reply posts nothing. Reactions mark the outcome (received on
+// accept, done on post, failed on error); a reaction failure is
+// best-effort and never blocks the answer.
+func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingConnection, msg *telegramInboundMessage) {
+	driver := r.telegramDriverFor(conn)
+	react := func(reaction string, on bool) {
+		if msg.messageID == "" {
+			return
+		}
+		if err := driver.React(ctx, msg.messageID, reaction, on); err != nil && r.Logf != nil {
+			r.Logf("connectors: telegram react %s failed: %v", reaction, err)
+		}
+	}
+	if conn.OrchestratorAgentID == nil || *conn.OrchestratorAgentID == "" {
+		_, _ = driver.Post(ctx, conn.WorkspaceID, msg.threadKey, msg.messageID, telegramNoAgentText)
+		return
+	}
+	agentID := *conn.OrchestratorAgentID
+	if r.TurnRunner == nil {
+		if r.Logf != nil {
+			r.Logf("connectors: telegram message for chat=%s dropped: no turn runner wired", conn.WorkspaceID)
+		}
+		return
+	}
+	text := msg.text
+	if msg.replyTo != nil && msg.replyTo.text != "" {
+		text = "> " + msg.replyTo.authorName + ": " + msg.replyTo.text + "\n\n" + text
+	}
+	react("received", true)
+	reply, _, err := r.TurnRunner(ctx, agentID, text)
+	if err != nil {
+		if errTelegramTurnBusy(err) {
+			_, _ = driver.Post(ctx, conn.WorkspaceID, msg.threadKey, msg.messageID, telegramBusyText)
+		} else if r.Logf != nil {
+			r.Logf("connectors: telegram turn for chat=%s failed: %v", conn.WorkspaceID, err)
+		}
+		react("failed", true)
+		return
+	}
+	if strings.TrimSpace(reply) == "" {
+		return
+	}
+	if _, err := driver.Post(ctx, conn.WorkspaceID, msg.threadKey, msg.messageID, reply); err != nil {
+		if r.Logf != nil {
+			r.Logf("connectors: telegram reply for chat=%s failed: %v", conn.WorkspaceID, err)
+		}
+		react("failed", true)
+		return
+	}
+	react("done", true)
+}
+
+// handleTelegramAction answers a callback query and logs the action
+// (Bun TelegramTransport.deliver answers the query, then the sink
+// resolves the pending approval or stop). Answering stops the
+// client's spinner; resolving the approval/stop needs a
+// pending-approval registry between the turn driver and the
+// connectors, which this host does not have yet — the action is
+// logged and dropped, and the approval stays pending until it
+// expires.
+func (r *Registry) handleTelegramAction(ctx context.Context, conn *MessagingConnection, callbackQueryID string, action *telegramInboundAction) {
+	driver := r.telegramDriverFor(conn)
+	if err := driver.AnswerCallback(ctx, callbackQueryID); err != nil && r.Logf != nil {
+		r.Logf("connectors: telegram answerCallbackQuery failed: %v", err)
+	}
+	if action == nil {
+		return
+	}
+	if r.Logf != nil {
+		r.Logf("connectors: telegram callback action %s for chat=%s dropped: no pending-approval registry", action.kind, conn.WorkspaceID)
+	}
+}
+
+// handleTelegramRemoved marks a connection removed (Bun
+// #deliverTelegram: no live transport, stop the connection, mark
+// lastErrorCode "removed", unlink the chat). The record is kept with
+// state "removed" and the driver is dropped, so sends fail honestly
+// until the chat re-links; the credentials stay sealed for the
+// re-link. When the chat migrated, the record, driver, chat state
+// and sealed credential move to the new chat id instead (Bun
+// #rememberTelegramMove).
+func (r *Registry) handleTelegramRemoved(ctx context.Context, conn *MessagingConnection, migratedTo string) {
+	if migratedTo != "" && migratedTo != conn.WorkspaceID {
+		r.mu.Lock()
+		oldID := conn.WorkspaceID
+		moved := *conn
+		moved.WorkspaceID = migratedTo
+		delete(r.connections[PlatformTelegram], oldID)
+		var driver *TelegramDriver
+		if d, ok := r.drivers[PlatformTelegram][oldID]; ok {
+			delete(r.drivers[PlatformTelegram], oldID)
+			if telegramDriver, ok := d.(*TelegramDriver); ok {
+				driver = telegramDriver
+				driver.chatID = migratedTo
+			}
+		}
+		if r.connections[PlatformTelegram] == nil {
+			r.connections[PlatformTelegram] = map[string]*MessagingConnection{}
+		}
+		r.connections[PlatformTelegram][migratedTo] = &moved
+		if driver != nil {
+			if r.drivers[PlatformTelegram] == nil {
+				r.drivers[PlatformTelegram] = map[string]Driver{}
+			}
+			r.drivers[PlatformTelegram][migratedTo] = driver
+		}
+		if state, ok := r.telegramChats[oldID]; ok {
+			delete(r.telegramChats, oldID)
+			r.telegramChats[migratedTo] = state
+		}
+		r.mu.Unlock()
+		r.moveTelegramCredential(ctx, oldID, migratedTo)
+		if r.Logf != nil {
+			r.Logf("connectors: telegram chat %s migrated to %s", oldID, migratedTo)
+		}
+		return
+	}
+	r.mu.Lock()
+	record, ok := r.connections[PlatformTelegram][conn.WorkspaceID]
+	if ok {
+		record.State = "removed"
+	}
+	delete(r.drivers[PlatformTelegram], conn.WorkspaceID)
+	r.mu.Unlock()
+	if r.Logf != nil {
+		r.Logf("connectors: telegram chat %s removed", conn.WorkspaceID)
+	}
+}
+
+// moveTelegramCredential moves a sealed Telegram credential record
+// to a migrated chat id, updating the chatId inside the values.
+// Best-effort: a store failure only warns and the in-memory move
+// above still stands; the next link re-seals the record.
+func (r *Registry) moveTelegramCredential(ctx context.Context, oldChatID, newChatID string) {
+	if r.CredentialStore == nil {
+		return
+	}
+	stored, err := r.CredentialStore.LoadCredentials(ctx)
+	if err != nil {
+		if r.Logf != nil {
+			r.Logf("connectors: telegram migration %s -> %s: credential load failed: %v", oldChatID, newChatID, err)
+		}
+		return
+	}
+	oldKey := messagingConnectionID(PlatformTelegram, oldChatID)
+	values, ok := stored[oldKey]
+	if !ok {
+		return
+	}
+	values["chatId"] = newChatID
+	newKey := messagingConnectionID(PlatformTelegram, newChatID)
+	if err := r.CredentialStore.SaveCredentials(ctx, newKey, values); err != nil {
+		if r.Logf != nil {
+			r.Logf("connectors: telegram migration %s -> %s: credential save failed: %v", oldChatID, newChatID, err)
+		}
+		return
+	}
+	if err := r.CredentialStore.DeleteCredentials(ctx, oldKey); err != nil && r.Logf != nil {
+		r.Logf("connectors: telegram migration %s -> %s: credential delete failed: %v", oldChatID, newChatID, err)
+	}
+}
+
+// handleTelegramRenamed updates the chat title (Bun
+// MessagingService.#renamed: the record and the sealed credential
+// record). The sealed chatTitle is re-written best-effort; a store
+// failure only warns and the in-memory name still moves.
+func (r *Registry) handleTelegramRenamed(ctx context.Context, conn *MessagingConnection, title string) {
+	name := strings.TrimSpace(title)
+	if len(name) > 256 {
+		name = name[:256]
+	}
+	if name == "" {
+		return
+	}
+	r.mu.Lock()
+	record, ok := r.connections[PlatformTelegram][conn.WorkspaceID]
+	if ok {
+		record.WorkspaceName = name
+	}
+	if state, ok := r.telegramChats[conn.WorkspaceID]; ok {
+		state.title = name
+	}
+	r.mu.Unlock()
+	if !ok || r.CredentialStore == nil {
+		return
+	}
+	stored, err := r.CredentialStore.LoadCredentials(ctx)
+	if err != nil {
+		if r.Logf != nil {
+			r.Logf("connectors: telegram rename for chat=%s: credential load failed: %v", conn.WorkspaceID, err)
+		}
+		return
+	}
+	key := messagingConnectionID(PlatformTelegram, conn.WorkspaceID)
+	values, ok := stored[key]
+	if !ok {
+		return
+	}
+	values["chatTitle"] = name
+	if err := r.CredentialStore.SaveCredentials(ctx, key, values); err != nil && r.Logf != nil {
+		r.Logf("connectors: telegram rename for chat=%s: credential save failed: %v", conn.WorkspaceID, err)
+	}
+}

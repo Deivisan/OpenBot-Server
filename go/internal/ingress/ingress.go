@@ -596,7 +596,7 @@ func (in *Ingress) handleMessage(data []byte) error {
 		}
 		handler := in.OnDelivery
 		in.mu.Unlock()
-		update, ok := parseTelegramUpdate(msg.Body)
+		update, ok := ParseTelegramUpdate(msg.Body)
 		if !ok {
 			return nil
 		}

@@ -1,0 +1,582 @@
+package connectors
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+)
+
+// fakeTurnRunner records turn calls and answers with a scripted
+// reply/status/error. It stands in for the turn driver
+// (Registry.TurnRunner), which the daemon wires to
+// turns.Driver.SendMessage.
+type fakeTurnRunner struct {
+	calls  []turnCall
+	reply  string
+	status string
+	err    error
+}
+
+type turnCall struct {
+	agentID string
+	text    string
+}
+
+func (f *fakeTurnRunner) run(_ context.Context, agentID, text string) (string, string, error) {
+	f.calls = append(f.calls, turnCall{agentID: agentID, text: text})
+	return f.reply, f.status, f.err
+}
+
+const (
+	testTelegramBotID  = "123456789"
+	testTelegramChatID = "987654321"
+	testTelegramGroup  = "-1001234567890"
+)
+
+// newLinkedTelegramRegistry builds a registry with a linked Telegram
+// chat (bot username "testbot", orchestrator agent-1) and a fake turn
+// runner answering "ok". The fake telegram call answers getMe,
+// sendMessage (messageId 1, 2, ...), answerCallbackQuery and
+// setMessageReaction.
+func newLinkedTelegramRegistry(t *testing.T, chatID string) (*Registry, *fakeTelegramCall, *fakeTurnRunner) {
+	t.Helper()
+	r := NewRegistry()
+	r.CredentialStore = &MemoryMessagingCredentialStore{}
+	fake := &fakeTelegramCall{}
+	r.TelegramCall = fake.call
+	turns := &fakeTurnRunner{reply: "ok", status: "completed"}
+	r.TurnRunner = turns.run
+	ctx := context.Background()
+	if err := r.LinkTelegramChat(ctx, testTelegramBotID, chatID, "Chat"); err != nil {
+		t.Fatalf("LinkTelegramChat: %v", err)
+	}
+	if err := r.SetOrchestrator(PlatformTelegram, chatID, "agent-1"); err != nil {
+		t.Fatalf("SetOrchestrator: %v", err)
+	}
+	return r, fake, turns
+}
+
+// telegramUpdateJSON renders a Telegram update body from a message
+// map. Extra top-level keys (edited_message, callback_query,
+// my_chat_member, ...) are merged in.
+func telegramUpdateJSON(t *testing.T, updateID int, extra map[string]any) []byte {
+	t.Helper()
+	body := map[string]any{"update_id": updateID}
+	for key, value := range extra {
+		body[key] = value
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal update: %v", err)
+	}
+	return raw
+}
+
+func telegramMessage(chatID, chatType string, messageID int, fromID int, firstName, text string) map[string]any {
+	return map[string]any{
+		"message_id": messageID,
+		"date":       1700000000,
+		"from": map[string]any{
+			"id":         fromID,
+			"is_bot":     false,
+			"first_name": firstName,
+		},
+		"chat": map[string]any{
+			"id":   telegramJSONNumber(chatID),
+			"type": chatType,
+		},
+		"text": text,
+	}
+}
+
+// telegramJSONNumber renders a chat id the way Telegram sends it: a
+// JSON number, not a string.
+func telegramJSONNumber(id string) json.Number {
+	return json.Number(id)
+}
+
+func telegramDelivery(chatID string, body []byte) ingress.Delivery {
+	return ingress.Delivery{
+		ChatID: chatID,
+		BotID:  testTelegramBotID,
+		Body:   body,
+		Title:  "Chat",
+	}
+}
+
+// sendMessageParams decodes a recorded sendMessage call's params.
+func sendMessageParams(t *testing.T, call telegramCallRecord) map[string]any {
+	t.Helper()
+	var params map[string]any
+	if err := json.Unmarshal(call.params, &params); err != nil {
+		t.Fatalf("unmarshal sendMessage params: %v", err)
+	}
+	return params
+}
+
+func TestTelegramTransportDirectMessage(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
+	body := telegramUpdateJSON(t, 1, map[string]any{
+		"message": telegramMessage(testTelegramChatID, "private", 11, 555, "Deivi", "hello bot"),
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
+
+	if len(turns.calls) != 1 {
+		t.Fatalf("turns = %d, want 1", len(turns.calls))
+	}
+	if turns.calls[0].agentID != "agent-1" || turns.calls[0].text != "hello bot" {
+		t.Fatalf("turn = %+v, want agent-1 / %q", turns.calls[0], "hello bot")
+	}
+	sends := fake.callsFor("sendMessage")
+	if len(sends) != 1 {
+		t.Fatalf("sendMessage calls = %d, want 1", len(sends))
+	}
+	params := sendMessageParams(t, sends[0])
+	if fmt.Sprint(params["chat_id"]) != testTelegramChatID {
+		t.Fatalf("chat_id = %v, want %s", params["chat_id"], testTelegramChatID)
+	}
+	if params["text"] != "ok" {
+		t.Fatalf("text = %v, want %q", params["text"], "ok")
+	}
+	// The message got a received reaction first, then a done reaction.
+	reactions := fake.callsFor("setMessageReaction")
+	if len(reactions) != 2 {
+		t.Fatalf("reactions = %d, want 2 (received + done)", len(reactions))
+	}
+}
+
+func TestTelegramTransportGroupMention(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramGroup)
+	msg := telegramMessage(testTelegramGroup, "group", 21, 555, "Deivi", "@testbot hello group")
+	msg["entities"] = []any{map[string]any{"type": "mention", "offset": 0, "length": 8}}
+	body := telegramUpdateJSON(t, 2, map[string]any{"message": msg})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramGroup, body))
+
+	if len(turns.calls) != 1 || turns.calls[0].text != "hello group" {
+		t.Fatalf("turns = %+v, want one turn with %q", turns.calls, "hello group")
+	}
+	if len(fake.callsFor("sendMessage")) != 1 {
+		t.Fatalf("sendMessage calls = %d, want 1", len(fake.callsFor("sendMessage")))
+	}
+}
+
+func TestTelegramTransportGroupWithoutMentionIgnored(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramGroup)
+	body := telegramUpdateJSON(t, 3, map[string]any{
+		"message": telegramMessage(testTelegramGroup, "group", 22, 555, "Deivi", "just chatting"),
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramGroup, body))
+
+	if len(turns.calls) != 0 {
+		t.Fatalf("turns = %d, want 0", len(turns.calls))
+	}
+	if len(fake.calls) != 1 { // only the link-time getMe
+		t.Fatalf("telegram calls = %d, want 1 (getMe only)", len(fake.calls))
+	}
+}
+
+func TestTelegramTransportGroupReplyToBot(t *testing.T) {
+	r, _, turns := newLinkedTelegramRegistry(t, testTelegramGroup)
+	msg := telegramMessage(testTelegramGroup, "group", 23, 555, "Deivi", "and then?")
+	msg["reply_to_message"] = map[string]any{
+		"message_id": 20,
+		"from": map[string]any{
+			"id":         123456789,
+			"is_bot":     true,
+			"first_name": "TestBot",
+		},
+		"chat": map[string]any{"id": telegramJSONNumber(testTelegramGroup), "type": "group"},
+		"text": "previous answer",
+	}
+	body := telegramUpdateJSON(t, 4, map[string]any{"message": msg})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramGroup, body))
+
+	if len(turns.calls) != 1 {
+		t.Fatalf("turns = %d, want 1", len(turns.calls))
+	}
+	if !strings.HasPrefix(turns.calls[0].text, "> TestBot: previous answer") {
+		t.Fatalf("turn text = %q, want reply quote prefix", turns.calls[0].text)
+	}
+}
+
+func TestTelegramTransportMentionStripsAstralPrefix(t *testing.T) {
+	// The mention offset is in UTF-16 units: the emoji before it
+	// counts two, so the byte offset differs from the UTF-16 offset.
+	r, _, turns := newLinkedTelegramRegistry(t, testTelegramGroup)
+	msg := telegramMessage(testTelegramGroup, "group", 24, 555, "Deivi", "😀 @testbot hi there")
+	msg["entities"] = []any{map[string]any{"type": "mention", "offset": 3, "length": 8}}
+	body := telegramUpdateJSON(t, 5, map[string]any{"message": msg})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramGroup, body))
+
+	if len(turns.calls) != 1 || turns.calls[0].text != "😀  hi there" {
+		t.Fatalf("turns = %+v, want one turn with %q", turns.calls, "😀  hi there")
+	}
+}
+
+func TestTelegramTransportNonMessageIgnored(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramGroup)
+	// An edited message and a chat-member event: neither is a
+	// message, so neither starts a turn nor posts anything.
+	edited := telegramMessage(testTelegramGroup, "group", 25, 555, "Deivi", "edited")
+	body := telegramUpdateJSON(t, 6, map[string]any{"edited_message": edited})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramGroup, body))
+	member := map[string]any{
+		"chat": map[string]any{"id": telegramJSONNumber(testTelegramGroup), "type": "group"},
+		"from": map[string]any{"id": 555, "is_bot": false, "first_name": "Deivi"},
+		"date": 1700000000,
+		"new_chat_member": map[string]any{
+			"user":   map[string]any{"id": 777, "is_bot": false, "first_name": "Ana"},
+			"status": "member",
+		},
+	}
+	body = telegramUpdateJSON(t, 7, map[string]any{"my_chat_member": member})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramGroup, body))
+
+	if len(turns.calls) != 0 {
+		t.Fatalf("turns = %d, want 0", len(turns.calls))
+	}
+	if len(fake.callsFor("sendMessage")) != 0 {
+		t.Fatalf("sendMessage calls = %d, want 0", len(fake.callsFor("sendMessage")))
+	}
+}
+
+func TestTelegramTransportDedup(t *testing.T) {
+	r, _, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
+	body := telegramUpdateJSON(t, 8, map[string]any{
+		"message": telegramMessage(testTelegramChatID, "private", 12, 555, "Deivi", "once only"),
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
+
+	if len(turns.calls) != 1 {
+		t.Fatalf("turns = %d, want 1 (duplicate update_id dropped)", len(turns.calls))
+	}
+}
+
+func TestTelegramTransportNoOrchestrator(t *testing.T) {
+	r := NewRegistry()
+	r.CredentialStore = &MemoryMessagingCredentialStore{}
+	fake := &fakeTelegramCall{}
+	r.TelegramCall = fake.call
+	turns := &fakeTurnRunner{reply: "ok", status: "completed"}
+	r.TurnRunner = turns.run
+	ctx := context.Background()
+	if err := r.LinkTelegramChat(ctx, testTelegramBotID, testTelegramChatID, "Chat"); err != nil {
+		t.Fatalf("LinkTelegramChat: %v", err)
+	}
+	body := telegramUpdateJSON(t, 9, map[string]any{
+		"message": telegramMessage(testTelegramChatID, "private", 13, 555, "Deivi", "hello?"),
+	})
+	r.HandleTelegramDelivery(ctx, telegramDelivery(testTelegramChatID, body))
+
+	if len(turns.calls) != 0 {
+		t.Fatalf("turns = %d, want 0 (no orchestrator)", len(turns.calls))
+	}
+	sends := fake.callsFor("sendMessage")
+	if len(sends) != 1 {
+		t.Fatalf("sendMessage calls = %d, want 1 (no-agent text)", len(sends))
+	}
+	if !strings.Contains(fmt.Sprint(sendMessageParams(t, sends[0])["text"]), "No agent can answer here yet") {
+		t.Fatalf("text = %v, want the no-agent text", sendMessageParams(t, sends[0])["text"])
+	}
+}
+
+func TestTelegramTransportTurnBusy(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
+	turns.err = teamapi.ErrTurnBusy
+	body := telegramUpdateJSON(t, 10, map[string]any{
+		"message": telegramMessage(testTelegramChatID, "private", 14, 555, "Deivi", "are you busy?"),
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
+
+	sends := fake.callsFor("sendMessage")
+	if len(sends) != 1 {
+		t.Fatalf("sendMessage calls = %d, want 1 (busy text)", len(sends))
+	}
+	if !strings.Contains(fmt.Sprint(sendMessageParams(t, sends[0])["text"]), "Too many requests are waiting") {
+		t.Fatalf("text = %v, want the busy text", sendMessageParams(t, sends[0])["text"])
+	}
+	reactions := fake.callsFor("setMessageReaction")
+	if len(reactions) != 2 {
+		t.Fatalf("reactions = %d, want 2 (received + failed)", len(reactions))
+	}
+}
+
+func TestTelegramTransportCallbackQuery(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
+	body := telegramUpdateJSON(t, 11, map[string]any{
+		"callback_query": map[string]any{
+			"id": "cb-1",
+			"from": map[string]any{
+				"id":         555,
+				"is_bot":     false,
+				"first_name": "Deivi",
+			},
+			"message": telegramMessage(testTelegramChatID, "private", 15, 555, "Deivi", "approve?"),
+			"data":    "a:token-1",
+		},
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
+
+	if len(turns.calls) != 0 {
+		t.Fatalf("turns = %d, want 0 (callback is not a message)", len(turns.calls))
+	}
+	answers := fake.callsFor("answerCallbackQuery")
+	if len(answers) != 1 {
+		t.Fatalf("answerCallbackQuery calls = %d, want 1", len(answers))
+	}
+}
+
+func TestTelegramTransportRemoved(t *testing.T) {
+	r, fake, _ := newLinkedTelegramRegistry(t, testTelegramGroup)
+	body := telegramUpdateJSON(t, 12, map[string]any{
+		"my_chat_member": map[string]any{
+			"chat": map[string]any{"id": telegramJSONNumber(testTelegramGroup), "type": "group"},
+			"from": map[string]any{"id": 555, "is_bot": false, "first_name": "Deivi"},
+			"date": 1700000000,
+			"new_chat_member": map[string]any{
+				"user":   map[string]any{"id": 123456789, "is_bot": true, "first_name": "TestBot"},
+				"status": "left",
+			},
+		},
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramGroup, body))
+
+	// The connection stays, marked removed; the driver is gone, so
+	// Registry.Send fails honestly instead of posting to a dead chat.
+	if _, err := r.Send(context.Background(), PlatformTelegram, testTelegramGroup, OutgoingMessage{Text: "hi"}); err == nil {
+		t.Fatal("Send to removed chat succeeded, want error")
+	}
+	if len(fake.callsFor("sendMessage")) != 0 {
+		t.Fatalf("sendMessage calls = %d, want 0", len(fake.callsFor("sendMessage")))
+	}
+}
+
+func TestTelegramTransportRenamed(t *testing.T) {
+	r, _, _ := newLinkedTelegramRegistry(t, testTelegramGroup)
+	body := telegramUpdateJSON(t, 13, map[string]any{
+		"message": map[string]any{
+			"message_id": 26,
+			"date":       1700000000,
+			"from": map[string]any{
+				"id":         555,
+				"is_bot":     false,
+				"first_name": "Deivi",
+			},
+			"chat": map[string]any{
+				"id":   telegramJSONNumber(testTelegramGroup),
+				"type": "group",
+			},
+			"new_chat_title": "New Group Name",
+		},
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramGroup, body))
+
+	conn, ok := r.connections[PlatformTelegram][testTelegramGroup]
+	if !ok {
+		t.Fatal("connection gone after rename")
+	}
+	if conn.WorkspaceName != "New Group Name" {
+		t.Fatalf("WorkspaceName = %q, want %q", conn.WorkspaceName, "New Group Name")
+	}
+}
+
+func TestTelegramTransportMigration(t *testing.T) {
+	r, _, _ := newLinkedTelegramRegistry(t, testTelegramGroup)
+	body := telegramUpdateJSON(t, 14, map[string]any{
+		"message": map[string]any{
+			"message_id": 27,
+			"date":       1700000000,
+			"from": map[string]any{
+				"id":         555,
+				"is_bot":     false,
+				"first_name": "Deivi",
+			},
+			"chat": map[string]any{
+				"id":   telegramJSONNumber(testTelegramGroup),
+				"type": "group",
+			},
+			"migrate_to_chat_id": -100999888777,
+		},
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramGroup, body))
+
+	if _, ok := r.connections[PlatformTelegram][testTelegramGroup]; ok {
+		t.Fatal("old chat connection still present after migration")
+	}
+	moved, ok := r.connections[PlatformTelegram]["-100999888777"]
+	if !ok {
+		t.Fatal("migrated chat connection missing")
+	}
+	if moved.State != "connected" {
+		t.Fatalf("migrated state = %q, want connected", moved.State)
+	}
+}
+
+func TestTelegramTransportSendChunks(t *testing.T) {
+	r, fake, _ := newLinkedTelegramRegistry(t, testTelegramChatID)
+	long := strings.Repeat("x", 5000)
+	id, err := r.Send(context.Background(), PlatformTelegram, testTelegramChatID, OutgoingMessage{Text: long})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	sends := fake.callsFor("sendMessage")
+	if len(sends) != 2 {
+		t.Fatalf("sendMessage calls = %d, want 2 chunks", len(sends))
+	}
+	if id != "1" {
+		t.Fatalf("first id = %q, want %q (first chunk)", id, "1")
+	}
+	for _, send := range sends {
+		if got := telegramUTF16Len(fmt.Sprint(sendMessageParams(t, send)["text"])); got > telegramChunkLimit {
+			t.Fatalf("chunk length = %d UTF-16 units, want <= %d", got, telegramChunkLimit)
+		}
+	}
+}
+
+func TestTelegramChunksFenceAware(t *testing.T) {
+	text := "```\n" + strings.Repeat("code line\n", 400) + "```\n" + "after"
+	chunks := telegramChunks(text, telegramChunkLimit)
+	if len(chunks) < 2 {
+		t.Fatalf("chunks = %d, want >= 2", len(chunks))
+	}
+	for _, chunk := range chunks {
+		if telegramUTF16Len(chunk) > telegramChunkLimit {
+			t.Fatalf("chunk length = %d, want <= %d", telegramUTF16Len(chunk), telegramChunkLimit)
+		}
+	}
+	// The first chunk closes the fence it opened.
+	if !strings.HasSuffix(chunks[0], "```") {
+		t.Fatalf("first chunk = %q..., want it to close the fence", chunks[0][:40])
+	}
+}
+
+func TestTelegramChunksAstralCountsTwo(t *testing.T) {
+	// 2000 astral characters are 4000 UTF-16 units: over the limit,
+	// so they must split even though they are only 2000 runes.
+	text := strings.Repeat("😀", 2000)
+	chunks := telegramChunks(text, telegramChunkLimit)
+	if len(chunks) != 2 {
+		t.Fatalf("chunks = %d, want 2", len(chunks))
+	}
+	if telegramUTF16Len(chunks[0]) > telegramChunkLimit {
+		t.Fatalf("first chunk = %d UTF-16 units, want <= %d", telegramUTF16Len(chunks[0]), telegramChunkLimit)
+	}
+}
+
+func TestTelegramTransportLoadRestoresTelegram(t *testing.T) {
+	store := &MemoryMessagingCredentialStore{}
+	ctx := context.Background()
+	if err := store.SaveCredentials(ctx, "telegram:"+testTelegramChatID, map[string]string{
+		"botId":     testTelegramBotID,
+		"chatId":    testTelegramChatID,
+		"chatTitle": "Restored Chat",
+	}); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	r := NewRegistry()
+	r.CredentialStore = store
+	fake := &fakeTelegramCall{}
+	r.TelegramCall = fake.call
+	if err := r.Load(ctx); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	conn, ok := r.connections[PlatformTelegram][testTelegramChatID]
+	if !ok || !conn.Enabled || conn.State != "connected" {
+		t.Fatalf("restored connection = %+v, ok=%v, want enabled+connected", conn, ok)
+	}
+	id, err := r.Send(ctx, PlatformTelegram, testTelegramChatID, OutgoingMessage{Text: "restored"})
+	if err != nil {
+		t.Fatalf("Send after Load: %v", err)
+	}
+	if id != "1" {
+		t.Fatalf("first id = %q, want %q", id, "1")
+	}
+}
+
+func TestTelegramTransportUnknownChatIgnored(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
+	body := telegramUpdateJSON(t, 15, map[string]any{
+		"message": telegramMessage("111222333", "private", 30, 555, "Deivi", "wrong chat"),
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery("111222333", body))
+
+	if len(turns.calls) != 0 || len(fake.callsFor("sendMessage")) != 0 {
+		t.Fatalf("turns = %d, sends = %d, want 0/0 (unknown chat)", len(turns.calls), len(fake.callsFor("sendMessage")))
+	}
+}
+
+func TestTelegramTransportBotMismatchIgnored(t *testing.T) {
+	r, _, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
+	body := telegramUpdateJSON(t, 16, map[string]any{
+		"message": telegramMessage(testTelegramChatID, "private", 31, 555, "Deivi", "wrong bot"),
+	})
+	d := telegramDelivery(testTelegramChatID, body)
+	d.BotID = "999888777"
+	r.HandleTelegramDelivery(context.Background(), d)
+
+	if len(turns.calls) != 0 {
+		t.Fatalf("turns = %d, want 0 (bot id mismatch)", len(turns.calls))
+	}
+}
+
+func TestTelegramTransportEmptyReplyPostsNothing(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
+	turns.reply = ""
+	body := telegramUpdateJSON(t, 17, map[string]any{
+		"message": telegramMessage(testTelegramChatID, "private", 32, 555, "Deivi", "say nothing"),
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
+
+	if len(turns.calls) != 1 {
+		t.Fatalf("turns = %d, want 1", len(turns.calls))
+	}
+	if len(fake.callsFor("sendMessage")) != 0 {
+		t.Fatalf("sendMessage calls = %d, want 0 (empty reply)", len(fake.callsFor("sendMessage")))
+	}
+}
+
+func TestTelegramTransportTurnFailure(t *testing.T) {
+	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
+	turns.err = errors.New("boom")
+	body := telegramUpdateJSON(t, 18, map[string]any{
+		"message": telegramMessage(testTelegramChatID, "private", 33, 555, "Deivi", "break it"),
+	})
+	r.HandleTelegramDelivery(context.Background(), telegramDelivery(testTelegramChatID, body))
+
+	// A failed turn reacts failed and posts nothing: Bun posts
+	// nothing on failure either (the error surfaces in the app's
+	// thread, not in Telegram).
+	if len(fake.callsFor("sendMessage")) != 0 {
+		t.Fatalf("sendMessage calls = %d, want 0", len(fake.callsFor("sendMessage")))
+	}
+	reactions := fake.callsFor("setMessageReaction")
+	if len(reactions) != 2 {
+		t.Fatalf("reactions = %d, want 2 (received + failed)", len(reactions))
+	}
+}
+
+func TestTelegramTransportNoTurnRunnerDrops(t *testing.T) {
+	r := NewRegistry()
+	r.CredentialStore = &MemoryMessagingCredentialStore{}
+	fake := &fakeTelegramCall{}
+	r.TelegramCall = fake.call
+	ctx := context.Background()
+	if err := r.LinkTelegramChat(ctx, testTelegramBotID, testTelegramChatID, "Chat"); err != nil {
+		t.Fatalf("LinkTelegramChat: %v", err)
+	}
+	body := telegramUpdateJSON(t, 19, map[string]any{
+		"message": telegramMessage(testTelegramChatID, "private", 34, 555, "Deivi", "nobody home"),
+	})
+	r.HandleTelegramDelivery(ctx, telegramDelivery(testTelegramChatID, body))
+
+	if len(fake.callsFor("sendMessage")) != 0 {
+		t.Fatalf("sendMessage calls = %d, want 0 (no TurnRunner)", len(fake.callsFor("sendMessage")))
+	}
+}

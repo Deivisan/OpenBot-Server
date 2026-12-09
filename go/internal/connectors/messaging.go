@@ -308,6 +308,14 @@ type Registry struct {
 	// leaveChat (on disconnect) are skipped — a getMe failure is
 	// swallowed in Bun too, so nil behaves like a failed getMe.
 	TelegramCall func(ctx context.Context, botID, method string, params json.RawMessage) (json.RawMessage, error)
+	// TurnRunner runs one agent turn for an inbound Telegram message
+	// and returns the reply text and final status. The daemon wires
+	// it to the turn driver (SendMessage: the agent's first task
+	// thread, default timeout); nil means inbound Telegram messages
+	// are dropped with a warning. A turn-busy failure surfaces as
+	// the teamapi turn_busy error, and the transport posts the busy
+	// text for it.
+	TurnRunner func(ctx context.Context, agentID, text string) (reply, status string, err error)
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 
@@ -330,6 +338,10 @@ type Registry struct {
 	// (see telegram_link.go). A single slot, like Bun's
 	// #telegramLinkLease: a new connect ends any previous lease.
 	telegramLinkLease *telegramLinkLease
+	// telegramChats is the per-chat transport state (title, bot
+	// username, remembered names and reply chains, recent update ids
+	// for dedup) — see telegram_transport.go. Memory-only.
+	telegramChats map[string]*telegramChatState
 }
 
 // TelegramDeliveryRecord is the registry's record of one telegram
@@ -354,6 +366,7 @@ func NewRegistry() *Registry {
 		grants:        map[string]string{},
 		pendingGrants: map[string]pendingGrant{},
 		tokens:        map[Platform]map[string]string{},
+		telegramChats: map[string]*telegramChatState{},
 	}
 }
 
@@ -364,46 +377,84 @@ func (r *Registry) now() time.Time {
 	return time.Now()
 }
 
-// Load restores Slack connections from the credential store: every
-// stored record with a bot token and a workspace id becomes an
-// enabled, connected workspace with its token. Records without a bot
-// token (Bun-written Discord/Telegram records carry no secret) are
-// skipped — the Go host has no threads store to restore those
-// connections from. A record that does not decrypt is skipped and
-// the first such failure is returned after the readable ones are
-// applied, like the Bun store's load error. With no CredentialStore
-// this is a no-op. The host calls it once at startup.
+// Load restores connections from the credential store. Every stored
+// record with a bot token and a workspace id becomes an enabled,
+// connected Slack workspace with its token. Telegram records carry
+// no secret (botId, chatId, chatTitle, botUsername) and are restored
+// the same way — enabled, connected, with a driver — so a linked
+// chat keeps working after a restart; without the restore a restart
+// would drop every Telegram connection until the chat re-linked.
+// Discord records stay skipped: the Go host has no threads store to
+// restore those connections from, and Discord has no transport. A
+// record that does not decrypt is skipped and the first such failure
+// is returned after the readable ones are applied, like the Bun
+// store's load error. With no CredentialStore this is a no-op. The
+// host calls it once at startup.
 func (r *Registry) Load(ctx context.Context) error {
 	if r.CredentialStore == nil {
 		return nil
 	}
 	stored, err := r.CredentialStore.LoadCredentials(ctx)
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	telegramRestores := []*TelegramDriver{}
 	for _, values := range stored {
 		token, workspaceID := values["botToken"], values["workspaceId"]
-		if token == "" || workspaceID == "" {
+		if token != "" && workspaceID != "" {
+			botUserID := values["botUserId"]
+			conn := &MessagingConnection{
+				WorkspaceID:   workspaceID,
+				Platform:      PlatformSlack,
+				Enabled:       true,
+				State:         "connected",
+				WorkspaceName: values["workspaceName"],
+				BotUserID:     &botUserID,
+				MissingScopes: []string{},
+				Credentials:   "bot",
+			}
+			if r.connections[PlatformSlack] == nil {
+				r.connections[PlatformSlack] = map[string]*MessagingConnection{}
+			}
+			r.connections[PlatformSlack][workspaceID] = conn
+			if r.tokens[PlatformSlack] == nil {
+				r.tokens[PlatformSlack] = map[string]string{}
+			}
+			r.tokens[PlatformSlack][workspaceID] = token
 			continue
 		}
-		botUserID := values["botUserId"]
-		conn := &MessagingConnection{
-			WorkspaceID:   workspaceID,
-			Platform:      PlatformSlack,
-			Enabled:       true,
-			State:         "connected",
-			WorkspaceName: values["workspaceName"],
-			BotUserID:     &botUserID,
-			MissingScopes: []string{},
-			Credentials:   "bot",
+		// A Telegram record: botId + chatId, no secret. The key is
+		// "telegram:<chatId>" (messagingConnectionID).
+		if botID, chatID := values["botId"], values["chatId"]; botID != "" && chatID != "" {
+			title := values["chatTitle"]
+			if title == "" {
+				title = chatID
+			}
+			conn := &MessagingConnection{
+				WorkspaceID:   chatID,
+				Platform:      PlatformTelegram,
+				Enabled:       true,
+				State:         "connected",
+				WorkspaceName: title,
+				BotUserID:     &botID,
+				MissingScopes: []string{},
+				Credentials:   "saved",
+			}
+			if conn.OrchestratorAgentID == nil {
+				conn.OrchestratorAgentID = r.platformOrchestratorLocked(PlatformTelegram)
+			}
+			if r.connections[PlatformTelegram] == nil {
+				r.connections[PlatformTelegram] = map[string]*MessagingConnection{}
+			}
+			r.connections[PlatformTelegram][chatID] = conn
+			state := r.telegramChatStateFor(chatID, title)
+			state.botUsername = values["botUsername"]
+			telegramRestores = append(telegramRestores, NewTelegramDriver(chatID, botID, title, values["botUsername"], conn.OrchestratorAgentID, r.TelegramCall, r.Logf))
 		}
-		if r.connections[PlatformSlack] == nil {
-			r.connections[PlatformSlack] = map[string]*MessagingConnection{}
-		}
-		r.connections[PlatformSlack][workspaceID] = conn
-		if r.tokens[PlatformSlack] == nil {
-			r.tokens[PlatformSlack] = map[string]string{}
-		}
-		r.tokens[PlatformSlack][workspaceID] = token
+	}
+	r.mu.Unlock()
+	// RegisterDriver locks, so the drivers register after the lock
+	// above is released.
+	for _, driver := range telegramRestores {
+		r.RegisterDriver(driver.chatID, driver)
 	}
 	return err
 }
@@ -843,7 +894,19 @@ func (r *Registry) SetOrchestrator(platform Platform, workspaceID, agentID strin
 }
 
 // Send delivers a message through the driver of a platform workspace.
+// A Telegram workspace must be live (enabled and not removed): a
+// removed chat keeps its record but has no transport, so the send
+// fails honestly instead of going out through a stale driver.
 func (r *Registry) Send(ctx context.Context, platform Platform, workspaceID string, msg OutgoingMessage) (string, error) {
+	if platform == PlatformTelegram {
+		r.mu.Lock()
+		conn, ok := r.connections[platform][workspaceID]
+		live := ok && conn.Enabled && conn.State != "removed"
+		r.mu.Unlock()
+		if !live {
+			return "", errUnsupported("no live telegram driver is configured for this workspace")
+		}
+	}
 	r.mu.Lock()
 	driver, ok := r.drivers[platform][workspaceID]
 	r.mu.Unlock()

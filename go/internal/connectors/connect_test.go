@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -215,10 +216,11 @@ func TestConnectCentralAuthTelegramNotReadySignedOut(t *testing.T) {
 // fakeTelegramCall records Telegram Bot API calls made through the
 // ingress relay and answers getMe with a fixed username.
 type fakeTelegramCall struct {
-	calls        []telegramCallRecord
-	getMe        json.RawMessage
-	getMeErr     error
-	leaveChatErr error
+	calls         []telegramCallRecord
+	getMe         json.RawMessage
+	getMeErr      error
+	leaveChatErr  error
+	nextMessageID int
 }
 
 type telegramCallRecord struct {
@@ -240,9 +242,25 @@ func (f *fakeTelegramCall) call(_ context.Context, botID, method string, params 
 		return json.RawMessage(`{"username":"testbot"}`), nil
 	case "leaveChat":
 		return json.RawMessage(`{"ok":true}`), f.leaveChatErr
+	case "sendMessage":
+		f.nextMessageID++
+		return json.RawMessage(`{"messageId":` + strconv.Itoa(f.nextMessageID) + `}`), nil
+	case "answerCallbackQuery", "setMessageReaction":
+		return json.RawMessage(`{"ok":true}`), nil
 	default:
 		return nil, errors.New("unexpected telegram call method " + method)
 	}
+}
+
+// callsFor returns the fake's calls with the given method, in order.
+func (f *fakeTelegramCall) callsFor(method string) []telegramCallRecord {
+	var out []telegramCallRecord
+	for _, call := range f.calls {
+		if call.method == method {
+			out = append(out, call)
+		}
+	}
+	return out
 }
 
 func (f *fakeTelegramCall) methods() []string {
