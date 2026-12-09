@@ -140,8 +140,15 @@ func (r *Registry) deliverSlackEvents(ctx context.Context, conn *MessagingConnec
 	if typ != "event_callback" {
 		return 200
 	}
-	if appID, _ := body["api_app_id"].(string); appID != "" && !r.slackAppIDMatches(conn.WorkspaceID, appID) {
-		return 404
+	// Bun SlackEventsTransport.deliver checks event bodies
+	// unconditionally against the identified app id (a body
+	// without api_app_id is 404 too); interactivity only checks
+	// when the payload carries one. A workspace with no known
+	// app id skips the check either way — the documented gap.
+	if known, ok := r.slackKnownAppID(conn.WorkspaceID); ok {
+		if appID, _ := body["api_app_id"].(string); appID != known {
+			return 404
+		}
 	}
 	eventID, _ := body["event_id"].(string)
 	if eventID != "" && r.slackRememberEvent(d.TeamID, eventID) {
@@ -175,7 +182,7 @@ func (r *Registry) deliverSlackEvents(ctx context.Context, conn *MessagingConnec
 		}
 		return 200
 	}
-	msg := parseSlackInboundMessage(body, conn.WorkspaceID, slackBotUserID(conn), "")
+	msg := parseSlackInboundMessage(body, conn.WorkspaceID, slackBotUserID(conn), r.slackBotID(conn.WorkspaceID))
 	if msg == nil {
 		return 200
 	}
@@ -192,6 +199,15 @@ func (r *Registry) slackAppIDMatches(workspaceID, appID string) bool {
 	defer r.mu.Unlock()
 	known, ok := r.slackAppIDs[workspaceID]
 	return !ok || known == "" || known == appID
+}
+
+// slackKnownAppID returns the workspace's known app id, if any
+// (Bun identity.appId, learned from the grant or identify).
+func (r *Registry) slackKnownAppID(workspaceID string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	known, ok := r.slackAppIDs[workspaceID]
+	return known, ok && known != ""
 }
 
 // HandleDiscordDelivery routes one discord-delivery (Bun

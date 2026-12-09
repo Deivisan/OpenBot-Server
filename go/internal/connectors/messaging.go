@@ -438,6 +438,13 @@ type Registry struct {
 	// MessagingThreads.runningOrigin): the chat and thread the card
 	// goes to, and the user allowed to answer it. Memory-only.
 	telegramTurnOrigins map[string]telegramTurnOrigin
+	// slackBotIDs holds the Slack bot id (B...) of each workspace,
+	// learned by IdentifySlack from auth.test (Bun identity via
+	// SlackAdapter.identify): the grant never carries it. The
+	// transport parses messages addressed to the bot by this id
+	// through it. Memory-only; a workspace without one parses as
+	// if the bot id were unknown.
+	slackBotIDs map[string]string
 	// slackAppIDs holds the Slack app id of each workspace, opened
 	// from the grant and restored from the credential store (Bun
 	// identity.appId): the transport checks interactivity payloads
@@ -525,6 +532,7 @@ func NewRegistry() *Registry {
 		telegramApprovals:   map[string]*telegramPendingApproval{},
 		telegramStops:       map[string]*telegramPendingStop{},
 		telegramTurnOrigins: map[string]telegramTurnOrigin{},
+		slackBotIDs:         map[string]string{},
 		slackAppIDs:         map[string]string{},
 		discordAppIDs:       map[string]string{},
 		slackTurnOrigins:    map[string]slackTurnOrigin{},
@@ -1015,6 +1023,17 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 	}
 	if discordDriver != nil {
 		r.RegisterDriver(conn.WorkspaceID, discordDriver)
+	}
+	// Learn the bot id and app id from Slack (Bun identify at
+	// connection start): the grant never carries the bot id, and
+	// without it messages addressed to the bot by id never reach
+	// an agent. Best-effort — a failure only logs and the
+	// connection keeps the grant's ids; there is no 30s retry
+	// loop yet (see slack_identify.go).
+	if platform == PlatformSlack {
+		if _, err := r.IdentifySlack(ctx, conn.WorkspaceID); err != nil && r.Logf != nil {
+			r.Logf("slack identify for workspace=%s failed: %v", conn.WorkspaceID, err)
+		}
 	}
 	return true, nil
 }

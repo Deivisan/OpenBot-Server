@@ -120,6 +120,31 @@ func (c *SlackWebAPI) sleepOrDefault(ctx context.Context, d time.Duration) error
 // never appears in the returned error: it travels only in the
 // Authorization header. Params are nil for methods that take none.
 func (c *SlackWebAPI) Call(ctx context.Context, token, method string, params map[string]any) (map[string]any, error) {
+	envelope, _, err := c.callRaw(ctx, token, method, params)
+	return envelope, err
+}
+
+// AuthTest runs auth.test and reports the granted scopes (Bun
+// SlackWebApi.authTest): the payload carries team_id, user_id and
+// bot_id, and the scopes ride the x-oauth-scopes response header
+// (comma-separated). The header is why this is not Call: Call
+// discards response headers.
+func (c *SlackWebAPI) AuthTest(ctx context.Context, token string) (map[string]any, []string, error) {
+	envelope, header, err := c.callRaw(ctx, token, "auth.test", nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var scopes []string
+	for _, scope := range strings.Split(header.Get("X-Oauth-Scopes"), ",") {
+		if scope = strings.TrimSpace(scope); scope != "" {
+			scopes = append(scopes, scope)
+		}
+	}
+	return envelope, scopes, nil
+}
+
+// callRaw is Call plus the response headers (AuthTest needs them).
+func (c *SlackWebAPI) callRaw(ctx context.Context, token, method string, params map[string]any) (map[string]any, http.Header, error) {
 	form := url.Values{}
 	for key, value := range params {
 		if value == nil {
@@ -131,35 +156,36 @@ func (c *SlackWebAPI) Call(ctx context.Context, token, method string, params map
 		}
 		encoded, err := json.Marshal(value)
 		if err != nil {
-			return nil, fmt.Errorf("slack %s: %w", method, err)
+			return nil, nil, fmt.Errorf("slack %s: %w", method, err)
 		}
 		form.Set(key, string(encoded))
 	}
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/"+method, strings.NewReader(form.Encode()))
 		if err != nil {
-			return nil, fmt.Errorf("slack %s: %w", method, err)
+			return nil, nil, fmt.Errorf("slack %s: %w", method, err)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("slack %s: %w", method, err)
+			return nil, nil, fmt.Errorf("slack %s: %w", method, err)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, slackAPIEnvelopeMaxBytes))
+		header := resp.Header
 		resp.Body.Close()
 		if readErr != nil {
-			return nil, fmt.Errorf("slack %s: %w", method, readErr)
+			return nil, nil, fmt.Errorf("slack %s: %w", method, readErr)
 		}
 		if resp.StatusCode == http.StatusTooManyRequests && attempt < slackAPIMaxRateLimitRetries {
 			if err := c.sleepOrDefault(ctx, retryAfter(resp.Header.Get("Retry-After"))); err != nil {
-				return nil, fmt.Errorf("slack %s: %w", method, err)
+				return nil, nil, fmt.Errorf("slack %s: %w", method, err)
 			}
 			continue
 		}
 		var envelope map[string]any
 		if err := json.Unmarshal(body, &envelope); err != nil {
-			return nil, &SlackAPIError{Method: method, Code: fmt.Sprintf("http_%d", resp.StatusCode)}
+			return nil, nil, &SlackAPIError{Method: method, Code: fmt.Sprintf("http_%d", resp.StatusCode)}
 		}
 		ok, _ := envelope["ok"].(bool)
 		if !ok {
@@ -167,9 +193,9 @@ func (c *SlackWebAPI) Call(ctx context.Context, token, method string, params map
 			if code == "" {
 				code = fmt.Sprintf("http_%d", resp.StatusCode)
 			}
-			return nil, &SlackAPIError{Method: method, Code: code}
+			return nil, nil, &SlackAPIError{Method: method, Code: code}
 		}
-		return envelope, nil
+		return envelope, header, nil
 	}
 }
 

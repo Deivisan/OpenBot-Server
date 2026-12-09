@@ -159,7 +159,8 @@ func (r *Registry) slackTurnOriginFor(agentID, threadID string) (slackTurnOrigin
 
 // slackDriverFor builds the driver for a Slack connection: the bot
 // token comes from the registry's token map (opened from the grant,
-// sealed in the credential store), the app id from the app-id map.
+// sealed in the credential store), the bot id from the bot-id map
+// (learned by IdentifySlack), the app id from the app-id map.
 // A nil SlackAPI means the driver has no call seam and every post
 // fails honestly.
 func (r *Registry) slackDriverFor(conn *MessagingConnection) *SlackDriver {
@@ -182,7 +183,7 @@ func (r *Registry) slackDriverForLocked(conn *MessagingConnection) *SlackDriver 
 			return api.Call(ctx, token, method, params)
 		}
 	}
-	return NewSlackDriver(conn.WorkspaceID, conn.WorkspaceName, slackBotUserID(conn), "", r.slackAppIDs[conn.WorkspaceID], call, r.Logf)
+	return NewSlackDriver(conn.WorkspaceID, conn.WorkspaceName, slackBotUserID(conn), r.slackBotIDs[conn.WorkspaceID], r.slackAppIDs[conn.WorkspaceID], call, r.Logf)
 }
 
 func slackBotUserID(conn *MessagingConnection) string {
