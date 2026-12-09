@@ -138,7 +138,11 @@ func TestTelegramTransportDirectMessage(t *testing.T) {
 		t.Fatalf("sendMessage calls = %d, want 1", len(sends))
 	}
 	params := sendMessageParams(t, sends[0])
-	if fmt.Sprint(params["chat_id"]) != testTelegramChatID {
+	// chat_id travels as a JSON number (Bun #chatNumber); decoding
+	// into map[string]any gives float64, and fmt.Sprint of a
+	// float64 uses scientific notation — compare numerically.
+	chatID, ok := params["chat_id"].(float64)
+	if !ok || int64(chatID) != 987654321 {
 		t.Fatalf("chat_id = %v, want %s", params["chat_id"], testTelegramChatID)
 	}
 	if params["text"] != "ok" {
@@ -576,7 +580,14 @@ func TestTelegramTransportNoTurnRunnerDrops(t *testing.T) {
 	})
 	r.HandleTelegramDelivery(ctx, telegramDelivery(testTelegramChatID, body))
 
-	if len(fake.callsFor("sendMessage")) != 0 {
-		t.Fatalf("sendMessage calls = %d, want 0 (no TurnRunner)", len(fake.callsFor("sendMessage")))
+	// No orchestrator is assigned, so the adapter posts the
+	// telegramNoAgent text (Bun parity) — it does not need a turn
+	// runner to tell the user no agent can answer yet.
+	sends := fake.callsFor("sendMessage")
+	if len(sends) != 1 {
+		t.Fatalf("sendMessage calls = %d, want 1 (no-agent text)", len(sends))
+	}
+	if params := sendMessageParams(t, sends[0]); params["text"] != telegramNoAgentText {
+		t.Fatalf("text = %v, want the no-agent text", params["text"])
 	}
 }

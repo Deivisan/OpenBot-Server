@@ -268,6 +268,15 @@ func New(cfg Config) (*Daemon, error) {
 		Logf: d.logf,
 	})
 	d.router.WithTurnDriver(d.turns)
+	// Telegram transport: inbound messages run one orchestrator
+	// turn through the driver. Connectors are wired before the
+	// turns exist in New, so this assignment lives here.
+	if d.connectors != nil {
+		d.connectors.Messaging.TurnRunner = func(ctx context.Context, agentID, text string) (string, string, error) {
+			_, status, reply, err := d.turns.SendMessage(ctx, agentID, text, 0)
+			return reply, status, err
+		}
+	}
 	d.turns.AttachQueue(d.queue, func(agentID string) queue.Hooks {
 		return queue.Hooks{
 			Runner:   d.turns,

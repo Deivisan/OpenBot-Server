@@ -539,7 +539,7 @@ func TestTelegramLink(t *testing.T) {
 		t.Fatal("expected no link for a short code")
 	}
 	// Not a JSON object at all.
-	if _, ok := parseTelegramUpdate([]byte(`[1,2]`)); ok {
+	if _, ok := ParseTelegramUpdate([]byte(`[1,2]`)); ok {
 		t.Fatal("expected parseTelegramUpdate to reject a JSON array")
 	}
 }

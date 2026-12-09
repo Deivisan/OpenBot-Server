@@ -570,14 +570,6 @@ func (r *Registry) telegramChatStateFor(chatID, title string) *telegramChatState
 	return state
 }
 
-// errTelegramTurnBusy reports whether err is a turn-busy failure
-// (teamapi turn_busy, surfaced by the turn driver when the agent
-// already has a turn in flight).
-func errTelegramTurnBusy(err error) bool {
-	var te *teamapi.Error
-	return errors.As(err, &te) && te.Code == "turn_busy"
-}
-
 // deliverTelegramUpdate is the transport entry point for a non-link
 // Telegram delivery (Bun MessagingService.#deliverTelegram after the
 // link short-circuit, plus TelegramTransport.deliver). It finds the

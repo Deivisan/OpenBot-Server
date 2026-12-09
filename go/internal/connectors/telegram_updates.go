@@ -197,13 +197,13 @@ func telegramCallbackEvent(query map[string]any, chatID string, state *telegramC
 	data, dataOK := dynStr(query["data"])
 	messageID, messageIDOK := dynNum(message["message_id"])
 	if !fromOK || !messageOK || !chatOK || !dataOK || !messageIDOK || dynID(chat["id"]) != chatID {
-		return &telegramEvent{kind: telegramEventAction, callbackQueryId: id}
+		return &telegramEvent{kind: telegramEventAction, callbackQueryID: id}
 	}
 	actorID := dynID(from["id"])
 	state.rememberName(actorID, telegramPersonName(from))
 	event := &telegramEvent{
 		kind:            telegramEventAction,
-		callbackQueryId: id,
+		callbackQueryID: id,
 	}
 	common := &telegramInboundAction{actorID: actorID, messageID: strconv.FormatInt(int64(messageID), 10)}
 	if token, ok := strings.CutPrefix(data, telegramCallbackPrefixes["accept"]); ok {
@@ -248,7 +248,8 @@ func telegramMessageEvent(message map[string]any, botID, chatID string, state *t
 	rawText := telegramMessageText(message)
 	entities := telegramMessageEntities(message)
 	chat, _ := dynMap(message["chat"])
-	isDirect := dynStr(chat["type"]) == "private"
+	chatType, _ := dynStr(chat["type"])
+	isDirect := chatType == "private"
 	if telegramStartCommand.MatchString(strings.TrimSpace(rawText)) {
 		return nil
 	}
@@ -322,7 +323,7 @@ func telegramHasThreadID(message map[string]any) bool {
 // message id itself.
 func telegramThreadKeyOf(message map[string]any, state *telegramChatState) string {
 	chat, _ := dynMap(message["chat"])
-	if dynStr(chat["type"]) == "private" {
+	if chatType, _ := dynStr(chat["type"]); chatType == "private" {
 		return telegramDirectThread
 	}
 	threadID, hasThreadID := dynNum(message["message_thread_id"])
