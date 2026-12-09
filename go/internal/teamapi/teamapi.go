@@ -83,9 +83,27 @@ func errorResult(err *Error) Result {
 	}
 }
 
+// PeerContext is the authenticated peer's identity for one request,
+// carried from the Signal/WebRTC glue (internal/remote). SessionID and
+// MemberID come from the peer announcement + verified ticket; Protocol
+// is the host's current team protocol (the phone never sends the
+// negotiated protocol per request — the v2 frame has no such field, the
+// capability lists travel in the payload instead); Capabilities are the
+// phone's per-request claimed capabilities (RPCPayload.Capabilities).
+// Member-scoped routes read Request.Member; routes that need the full
+// viewer (push registration) read Request.Peer.
+type PeerContext struct {
+	SessionID    string
+	MemberID     string
+	Protocol     int
+	Capabilities []string
+}
+
 // Request is one dispatched request. Member is the requesting member
 // id (pins are per-member); the bridge fills it from the peer's auth
-// context via DispatchMember. Dispatch passes "".
+// context via DispatchMember/DispatchPeer. Dispatch passes "". Peer
+// carries the full authenticated peer context when the call arrived
+// over the bridge.
 type Request struct {
 	Method string
 	Path   string
@@ -93,6 +111,7 @@ type Request struct {
 	Body   json.RawMessage
 	Query  url.Values
 	Member string
+	Peer   PeerContext
 }
 
 // Handler serves one route. It returns a Result, or an *Error which the
@@ -232,6 +251,15 @@ func (r *Router) Dispatch(ctx context.Context, method, path string, body json.Ra
 // admin routes are served without a role gate until the bridge threads
 // the role through (PERGUNTA ao orquestrador).
 func (r *Router) DispatchMember(ctx context.Context, method, path, member string, body json.RawMessage) Result {
+	return r.DispatchPeer(ctx, method, path, PeerContext{MemberID: member}, body)
+}
+
+// DispatchPeer is Dispatch with the authenticated peer's full context
+// (session id, member id, protocol, claimed capabilities). The bridge
+// calls it for every RPC request once the peer is authenticated; routes
+// that need the viewer (push registration) read it from Request.Peer
+// and refuse the call when the context is empty (unauthenticated).
+func (r *Router) DispatchPeer(ctx context.Context, method, path string, peer PeerContext, body json.RawMessage) Result {
 	route, params, pathKnown := r.lookup(method, path)
 	if route.Pattern == "" {
 		if pathKnown {
@@ -247,7 +275,8 @@ func (r *Router) DispatchMember(ctx context.Context, method, path, member string
 		Path:   path,
 		Params: params,
 		Body:   body,
-		Member: member,
+		Member: peer.MemberID,
+		Peer:   peer,
 	})
 	if err != nil {
 		if rpcErr, ok := err.(*Error); ok {
@@ -492,12 +521,21 @@ func capabilityDefs() []CapabilityDef {
 			Announced: false,
 		},
 		{
+			// iOS push registration (push-notifications-v1.ts).
+			// Declared but unserved until WithPushRegistration
+			// attaches the handlers (same as the Android entry).
+			Name: "push-notifications-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/push-notifications/registration"},
+				{Method: "POST", Path: "/v1/push-notifications/registration/remove"},
+			},
+			Announced: false,
+		},
+		{
 			// Android push registration (the app calls register on
-			// every burst). Declared but unserved: the handler needs
-			// the peer/session context the bridge carries, which the
-			// Router does not have yet — the Signal/turn-driver lane
-			// attaches it. Until then the routes answer honest 400,
-			// not 404.
+			// every burst). Declared but unserved until
+			// WithPushRegistration attaches the handlers; until then
+			// the routes answer honest 400, not 404.
 			Name: "push-notifications-android-v1",
 			Routes: []RouteRef{
 				{Method: "POST", Path: "/v1/push-notifications/android-registration"},

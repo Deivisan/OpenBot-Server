@@ -187,6 +187,9 @@ func routes(store Store) []Route {
 		{Method: "POST", Pattern: "/v1/routines-once/list", Capability: "routines-once-v1"},
 		{Method: "POST", Pattern: "/v1/routines-once/create", Capability: "routines-once-v1"},
 		{Method: "POST", Pattern: "/v1/routines-once/update", Capability: "routines-once-v1"},
+		// Push notifications (registration is served by WithPushRegistration).
+		{Method: "POST", Pattern: "/v1/push-notifications/registration", Capability: "push-notifications-v1"},
+		{Method: "POST", Pattern: "/v1/push-notifications/registration/remove", Capability: "push-notifications-v1"},
 		{Method: "POST", Pattern: "/v1/push-notifications/android-registration", Capability: "push-notifications-android-v1"},
 		{Method: "POST", Pattern: "/v1/push-notifications/android-registration/remove", Capability: "push-notifications-android-v1"},
 	}
