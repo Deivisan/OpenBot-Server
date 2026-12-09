@@ -175,11 +175,11 @@ func (m *Mirror) Insert(ctx context.Context, agentID string, e Entry) error {
 		`INSERT OR REPLACE INTO projection_queue_deliveries
 		 (agent_id, delivery_id, message_id, client_message_id, text, attachments_json,
 		  attachment_draft_ids_json, reply_to_message_id, status, position, thread_id, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
 		  (SELECT COALESCE(MAX(position), 0) + 1 FROM projection_queue_deliveries WHERE agent_id = ?), ?, ?)`,
 		agentID, e.ID, e.MessageID, nullable(e.ClientMessageID), e.Text,
 		jsonText(atts), jsonText(drafts), nullable(e.ReplyToMessageID), e.Status,
-		e.ThreadID, agentID, e.CreatedAt); err != nil {
+		agentID, e.ThreadID, e.CreatedAt); err != nil {
 		return fmt.Errorf("queue: mirror insert: %w", err)
 	}
 	return nil
