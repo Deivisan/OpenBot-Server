@@ -1307,3 +1307,63 @@ registro armazenado. (2) O `member` vem do ticket verificado
 token do host (um só, da sessão — como implementado) ou por sessão?
 (4) `push-notification-threads-v1` e `push-notification-voice-call-v1`
 entram na próxima lane ou junto com o flush de held?
+
+### 2026-12-08 — P2: rotas push threads + voice-call (`push-notification-threads-v1`, `push-notification-voice-call-v1`) — lane `deivinho/go-p2-push-threads`
+
+- **Fluxo real (fork, pin `e65d5921e7`):**
+  `push-notification-threads-v1.ts` — `POST /v1/push-notifications/threads`,
+  `fields({replies: boolean})` -> `empty`; `push-notification-voice-call-v1.ts` —
+  `POST /v1/push-notifications/voice-call`,
+  `fields({agentIds: list(identifier, 100), threadIds: list(identifier, 100)})` ->
+  `empty`, `PUSH_NOTIFICATION_VOICE_CALL_QUIET_MS` = 3 × 60_000 ms. O Bun
+  (`src/main/team-api/route-push-notifications.ts`) responde 400
+  `pushNotificationsUnsupported` sem o serviço ou sem a capability
+  declarada pelo peer, e 200 `{}` no sucesso. O handler é tolerante
+  (`choice.replies === true`; ids filtrados por `isString`, ausentes -> `[]`),
+  mas o codec `fields`/`list` valida antes — o Go segue o codec (estrito).
+  `setThreadReplies` persiste a escolha no registro (no-op sem registro,
+  no-op se o valor não muda); `setVoiceCall` guarda o par agente/thread
+  com `until = now + QUIET_MS` e apaga a chamada quando qualquer lista vem
+  vazia. O gate de entrega do Bun (`push-notifications.ts:342`) suprime
+  notices de thread não-rotina quando `threadReplies === false` (salvo
+  capability de regras + member rules).
+- **Router (`teamapi/push_threads.go` novo):** `WithPushThreads(svc)` anexa
+  os 2 handlers e anuncia `push-notification-threads-v1` +
+  `push-notification-voice-call-v1` (entradas novas no manifesto,
+  `Announced: false` até o attach; rotas novas na tabela de `tasks.go`).
+  Handler: peer vazio → 401 `unauthenticated`; capability não declarada →
+  400 `unsupported`; corpo com chaves exatas do codec (todas required) → 400
+  `invalid_request` se faltar/sobrar ou se o tipo for inválido; sucesso →
+  200 `{}`. Decoders locais: `decodeBoolField` (boolean required — `null`
+  é rejeitado explicitamente porque `json.Unmarshal(null, &bool)` teria
+  sucesso silencioso com `false`) e `decodeVoiceCallIDs`
+  (`list(identifier, 100)`, `null` rejeitado, modelado em
+  `decodeDeliveryIDs`).
+- **Efeito no serviço:** voice-call quiet já vive em
+  `push.reachesLocked` (suprime o notice quando agente E thread batem e
+  `until` não expirou; expiração apaga a entrada) — provado no teste por
+  `Notify` + sender contador (quieto → 0 envios, outra thread → 1,
+  após limpar com listas vazias → envia de novo). `ThreadReplies`
+  persiste no store e sobrevive a re-registro, **mas o gate de entrega
+  não existe no Go ainda**: `Notice` não carrega flag de rotina e o
+  daemon não constrói notices de thread (o push recebe notices
+  pré-construídas) — o flag fica armazenado até o produtor existir.
+- **Testes:** `teamapi/push_threads_test.go` (set válido + persistência do
+  flag, threads sem registro → 200, voice-call quiet via `Notify` +
+  clear, inválidos — campo faltando, tipo errado, `null`, chave
+  desconhecida, 101 ids, id inválido — sem peer → 401, gate de
+  capability nos dois sentidos, anúncio + `Validate`).
+- **Falta no merge (coordenador):** em `daemon.go`, no bloco push, chamar
+  `d.router.WithPushThreads(svc)` ao lado de `WithPushRegistration(svc)`
+  (esta lane não tocou `daemon.go` nem `remote.go`). Opcional: estender
+  `daemon_test.go` (`TestNewWiresProducers`) com as 2 capabilities novas;
+  o smoke deve ir de 29 para **31 capabilities anunciadas**.
+- **Não verificado por build nesta lane (write-only); o coordenador roda
+  `gofmt` + `go vet` + `go test` após o merge.** `gofmt -l` limpo nos
+  pacotes tocados.
+
+**PERGUNTA ao orquestrador:** o gate de entrega de `threadReplies === false`
+(Bun `push-notifications.ts:342`) precisa de flag de rotina no `Notice` +
+produtor no daemon (que hoje não constrói notices de thread). Entra numa
+lane de follow-up agora ou fica para quando o daemon passar a construir
+notices de thread?
