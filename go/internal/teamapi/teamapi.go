@@ -236,6 +236,19 @@ func (r *Router) AddRoutes(routes []Route) {
 // route already in flight.
 func (r *Router) lookupLocked(method, path string) (Route, map[string]string, bool) {
 	pathKnown := false
+	// Exact (static) patterns win over parameterized ones: a literal
+	// route such as GET /v1/agents/usage must not be shadowed by
+	// /v1/agents/{id}, regardless of registration order (routes
+	// appended at startup come after the core table).
+	for i := range r.routes {
+		if r.routes[i].Pattern != path {
+			continue
+		}
+		pathKnown = true
+		if r.routes[i].Method == method {
+			return r.routes[i], nil, true
+		}
+	}
 	for i := range r.routes {
 		params, ok := matchSegments(r.routes[i].Pattern, path)
 		if !ok {

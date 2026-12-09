@@ -2387,3 +2387,50 @@ usage/credits e ui-blocks. Veredito: desempenho aprovado; compatibilidade
 parcial — serve para smoke controlado no aparelho, não para cutover diário sem
 fechar o p9 baseline. Nenhum host de produção foi parado/alterado.
 Detalhes: `docs/go-runtime-smoke-2026-12-09.md`.
+
+### 2026-12-09 — Onda de 6 lanes: 24 capabilities novas, 151 anunciadas (p10 54,1%)
+
+Primeira onda inteira com a metodologia de 6 lanes simultâneas (`go-lane`/Ember
+free, relatório durável em `docs/lanes/`, wiring no coordenador). 6/6
+concluíram; `gofmt` limpo, `go vet ./...` limpo e `go test ./...` verde no
+primeiro lote depois de 4 correções do coordenador.
+
+Anunciadas (+24): `agent-waits-v1`, `agent-voices-v1`, `host-voice-model-v1`,
+`sidebar-folder-pins-v1`, `channel-attention-v1`, `channel-seen-subtasks-v1`,
+`channel-task-starts-v1`, `channel-task-waits-v1`, `channel-task-waits-v2`,
+`routine-run-place-v1`, `routine-pause-reasons-v1`,
+`routine-check-scripts-v1`, `workspace-directory-v1`,
+`large-agent-lists-v1`, `conversation-file-search-v1`, `history-extent-v1` e os
+literais baseline `conversation-pagination`, `conversation-unread`,
+`media/eml/zip/mp4/svg/any-file-attachments`.
+
+Medido com `openbot-go-hostd --dump-capabilities` (flag nova, userData
+descartável, sem conta): **151 anunciadas (152 com a ponte)**. Régua do dono:
+**p9 73/135 (54,1%) · p10 105/194 (54,1%)**, faltando 62/89. Inventário
+re-auditado por linha: **DONE 122 · PARTIAL 50 · MISSING 115** (287).
+
+Correções do coordenador (erros dos lanes, comportamento preservado):
+- `lookupLocked` agora prefere padrão estático exato antes do parametrizado —
+  `GET /v1/agents/usage` era sombreado por `/v1/agents/{id}` (404
+  `agent_not_found`).
+- `large-agent-lists-v1` e `sidebar-folder-pins-v1`/`vault-member-save-v1`
+  ganharam a entrada de manifest antes do anúncio (`setAnnouncedLocked` só
+  marca def existente).
+- `agent_waits` criado pelo Go deixa de copiar a FK para
+  `projection_agent_routines` (INSERT falhava em DB Go-only sem a tabela pai;
+  a tabela escrita pelo Bun mantém a FK).
+- teste do canal: peer remoto sem claims usa slice vazio (nil = socket local,
+  que passa todos os gates) — era o próprio teste que não distinguia os dois.
+- `TestGitHubServiceStatusFlow`: espera connected **e** login (o poll publica
+  os dois em passos separados; flake pré-existente).
+
+Adiadas e motivo (registro honesto): usage/credits 8 caps (falta reader
+OpenCode Go para o seam de snapshot; rotas e projeções prontas), context-usage
+(sem emissor de `runtime-snapshot`), connectors 7 (Bun tem serviço real de
+password managers; Go só tem manager desconectado honesto), ui-blocks (sink de
+tool calls ACP), prompts/queue-hold (sem setter de sign-in/restart), e os
+marcadores sem emissor. Próxima onda: producer opencode-usage (fecha 6),
+ui-blocks over ACP tool calls, password managers, prompts/ACP detail.
+
+Relatórios: `docs/lanes/{baseline,usage2,channels2,conv2,routines2,agents2}.md` +
+`docs/lanes/wave-2026-12-09b.md`.

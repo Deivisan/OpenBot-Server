@@ -330,6 +330,15 @@ func New(cfg Config) (*Daemon, error) {
 	})
 	d.router.WithRoutinesOnce(d.routines, d.emitRoutinesChanged)
 	d.router.WithRoutinesRecurring(d.routines, d.emitRoutinesChanged)
+	// Routine extras (lane routines2): run places, pause reasons, check
+	// scripts, workspace directory and the large-agent-list marker.
+	attachedRoutExt := d.router.WithRoutExt(d.sqlStore, teamapi.RoutExtDeps{
+		Routines:          d.routines,
+		CheckScripts:      d.sqlStore,
+		PauseReasons:      d.sqlStore,
+		WorkspaceResolver: teamapi.NewAgentWorkspaceResolver(d.sqlStore, d.cfg.WorkDir),
+	})
+	d.logf("daemon: rout_ext attached: %v", attachedRoutExt)
 	// Channels base (L2): SQLite store mirroring Bun migration 0018,
 	// membership existence checked against the agents table.
 	channelStore := teamapi.NewChannelStore(db, func(ctx context.Context, id string) (bool, error) {
@@ -341,6 +350,13 @@ func New(cfg Config) (*Daemon, error) {
 		Store:     channelStore,
 		OnChanged: d.emitChannelsChanged,
 	})
+	// Channel extensions (lane channels2): attention/seen/starts/waits
+	// projections over the shared SQLite tables plus the picture store.
+	attachedChanExt := d.router.WithChanExt(d.sqlStore, teamapi.ChanExtDeps{
+		Channels: channelStore,
+		Logf:     d.logf,
+	})
+	d.logf("daemon: channel ext attached: %v", attachedChanExt)
 	// Conversation extensions: message delete (agent/task/channel),
 	// unread-from cursor, turn-retry routes on a nil driver seam
 	// (honest 400 until the turns lane produces requeue).
@@ -352,6 +368,16 @@ func New(cfg Config) (*Daemon, error) {
 		},
 	})
 	d.router.WithConversationUnreadFrom(d.sqlStore)
+	// Conversation extensions (lane conv2): file search, history extent
+	// and the chat-history delete/clear routes. Context compact/reset
+	// stay unannounced until an ACP context-op seam is wired.
+	attachedConvExt := d.router.WithConvExt(d.sqlStore, teamapi.ConvExtDeps{
+		Channels: channelStore,
+		OnChannelChanged: func(id string, rev int64) {
+			d.emitChannelsChanged(id, rev)
+		},
+	})
+	d.logf("daemon: conv ext attached: %v", attachedConvExt)
 	d.router.WithThreadExtensions(d.sqlStore)
 	d.router.WithThreadFiles(d.turns)
 	d.router.WithThreadReplies(d.turns)
@@ -515,6 +541,11 @@ func New(cfg Config) (*Daemon, error) {
 	// announces; usage-credits list stays unannounced until the
 	// providers lane wires a usage snapshot producer.
 	d.router.WithUsageCredits(teamapi.UsageCreditsDeps{Dir: d.userData})
+	// Usage/credits projections (lane usage2): the two baseline usage
+	// routes plus the limits[] side-projections. Announced only when a
+	// snapshot producer is wired; unwired they answer an honest empty
+	// [limits: []] and announce nothing.
+	d.router.WithUsageExt(d.sqlStore, teamapi.UsageExtDeps{Dir: d.userData})
 	// Providers/MCP gated (L4): parity with Bun headless — 400 named
 	// refusals under the opencode-only lock; model-sources announced.
 	d.router.WithProvidersGated(teamapi.ProvidersGatedDeps{})
@@ -552,6 +583,13 @@ func New(cfg Config) (*Daemon, error) {
 	// Browser honest-empty (L6): queries serve empty shapes, actions
 	// refuse with the headless host's exact texts (Bun parity).
 	d.router.WithBrowserEmpty()
+	// Baseline literals (lane baseline): ensure the Bun-proposed
+	// baseline capability defs and announce the ones whose producer
+	// is complete (conversation paging/unread and the attachment
+	// literals).
+	if announced := d.router.WithBaselineCapsExt(d.sqlStore); len(announced) > 0 {
+		d.logf("daemon: baseline capabilities announced: %v", announced)
+	}
 	// Telegram transport: inbound messages run one orchestrator
 	// turn through the driver. Connectors are wired before the
 	// turns exist in New, so this assignment lives here.

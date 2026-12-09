@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -66,6 +67,12 @@ func main() {
 		case "--help", "-h":
 			fmt.Print(usage)
 			return
+		case "--dump-capabilities":
+			if err := dumpCapabilities(version); err != nil {
+				fmt.Fprintf(os.Stderr, "openbot-go-hostd: %v\n", err)
+				os.Exit(1)
+			}
+			return
 		default:
 			if arg != "" {
 				fmt.Fprintf(os.Stderr, "openbot-go-hostd: unknown argument: %s\n\n%s", arg, usage)
@@ -98,6 +105,25 @@ func looksLikeHost(pid int) bool {
 	return strings.Contains(text, "openbot-headlessd") ||
 		strings.Contains(text, "openbot-go-hostd") ||
 		strings.Contains(text, "server-headless/src/main.ts")
+}
+
+// dumpCapabilities assembles the daemon's Team API router with the
+// current environment and prints the announced capabilities, one per
+// line. It binds nothing: the parity audit uses it to measure coverage
+// against the Bun-proposed set after each wave.
+func dumpCapabilities(version string) error {
+	workdir := envOr("OPENBOT_HEADLESS_WORKDIR", "/opt/openbot")
+	d, err := daemon.New(daemon.Config{Version: version, WorkDir: workdir})
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	caps := d.Router().Capabilities()
+	sort.Strings(caps)
+	for _, name := range caps {
+		fmt.Println(name)
+	}
+	return nil
 }
 
 func run(version string) error {

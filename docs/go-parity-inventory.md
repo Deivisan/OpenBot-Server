@@ -15,7 +15,7 @@ Scope decisions applied (both recorded at the tail of `docs/go-migration-prompt.
 | **(a) Contract universe** | **294 codecs** | `*-v1.ts` modules in `packages/contracts/src/team-protocol/` exporting a `*_CAPABILITY` constant at the pin (counting method in §2). |
 | **(b) Server-mode parity denominator** | **287 codecs** | (a) minus the 7 `ELECTRON-ONLY` modules itemized in §7. Go status below is measured **only** against (b). |
 
-**Go status against the denominator (287): DONE 107 · PARTIAL 51 · MISSING 129** (=287; re-audited 2026-12-09 at commit `d79126b` from the production wiring dump — 127 announced capabilities and 422 routes — replacing the original read-only audit at `c3e91e3`, which measured 29/11/247). DONE = handler served **and** capability announced (or announced absent-marker / event producer). PARTIAL = handler served but capability not announced, or announced with a missing producer behind part of the surface, or declared honest-400 at parity with the Bun headless default. MISSING = no route (404) or declared route with nil handler (honest 400), capability not announced.
+**Go status against the denominator (287): DONE 122 · PARTIAL 50 · MISSING 115** (=287; re-audited 2026-12-09 at commit `d79126b` from the production wiring dump — 127 announced capabilities and 422 routes — replacing the original read-only audit at `c3e91e3`, which measured 29/11/247). DONE = handler served **and** capability announced (or announced absent-marker / event producer). PARTIAL = handler served but capability not announced, or announced with a missing producer behind part of the surface, or declared honest-400 at parity with the Bun headless default. MISSING = no route (404) or declared route with nil handler (honest 400), capability not announced.
 
 Outside the 294 (addenda, §8–§9, not in either total): 14 versioned (`-v2`…`-v8`) codec modules — of which the Go host already serves `vault-v2/v3/v4` (DONE) — plus the baseline (uncapabilitied) route surface of `v1.ts` / `channels-v1.ts` / `mcp-v1.ts` / `storage-v1.ts` and `TEAM_API_ROUTES`.
 
@@ -74,7 +74,7 @@ Sources joined per module: contract file(s) in the fork clone (capability string
 
 ## 4. Announced-capability counts from code
 
-**Go today: 127 announced without an account, 128 with the remote bridge** — measured 2026-12-09 from the production daemon wiring at commit `d79126b` (throwaway userData, no account; a temporary `invdump` build printed `Router.Capabilities()` and the route table). The bridge flips `sync-v1` (`daemon/admin.go:110-113`), so a signed-in host announces 128. `Router.Validate()` (`teamapi/teamapi.go:352`) enforces announced ⇒ every declared route has a handler; 418 of 422 routes carry handlers, the four nil handlers being the owner-declined live-voice honest-400 pair. The original read-only audit at `c3e91e3` measured 35 announced; the server-mode wave between the two tips added the rest. The last number published from a bridge smoke is 31 (2026-12-08 23:00, `docs/go-migration-prompt.md`).
+**Go today: 151 announced without an account, 152 with the remote bridge** — measured 2026-12-09 after the six-lane wave (`docs/lanes/wave-2026-12-09b.md`) with `openbot-go-hostd --dump-capabilities` (throwaway userData, no account). The bridge flips `sync-v1` (`daemon/admin.go:110-113`), so a signed-in host announces 152. The previous measurement at `d79126b` was 127. `Router.Validate()` (`teamapi/teamapi.go:352`) enforces announced ⇒ every declared route has a handler; 418 of 422 routes carry handlers, the four nil handlers being the owner-declined live-voice honest-400 pair. The original read-only audit at `c3e91e3` measured 35 announced; the server-mode waves between the tips added the rest. The 24 added on 2026-12-09b: `agent-waits-v1`, `agent-voices-v1`, `host-voice-model-v1`, `sidebar-folder-pins-v1`, `channel-attention-v1`, `channel-seen-subtasks-v1`, `channel-task-starts-v1`, `channel-task-waits-v1`, `channel-task-waits-v2`, `routine-run-place-v1`, `routine-pause-reasons-v1`, `routine-check-scripts-v1`, `workspace-directory-v1`, `large-agent-lists-v1`, `conversation-file-search-v1`, `history-extent-v1`, and the baseline literals `conversation-pagination`, `conversation-unread`, `media-attachments`, `eml-attachments`, `zip-attachments`, `mp4-attachments`, `svg-attachments`, `any-file-attachments`. The last number published from a bridge smoke is 31 (2026-12-08 23:00, `docs/go-migration-prompt.md`).
 
 **Bun headless: ≈193–194 announced by the same code method** (protocol ≥ 7): 56 capability strings pass the switch with the headless options, 137 registry capabilities have no switch case and default to announced, plus `skill-library-v1` (admin.skills present). **Discrepancy flagged:** the brief/decision cites "Bun 82 announced on device". 82 is the **Rust** host's manifest count (`AGENTS.md` in OpenBot-Server: "82 capabilities anunciadas … array em `src/rpc.rs`"), not a number the Bun switch produces today. This inventory uses the code-derived ≈193–194 for the Bun column and records the 82 figure as unverified for Bun (see §12). No device measurement was taken (read-only lane).
 
@@ -82,17 +82,17 @@ Sources joined per module: contract file(s) in the fork clone (capability string
 
 | Area | DONE | PARTIAL | MISSING | ELECTRON-ONLY | Total |
 |---|---|---|---|---|---|
-| agents | 14 | 6 | 6 | 0 | 26 |
+| agents | 15 | 6 | 5 | 0 | 26 |
 | memories | 5 | 1 | 1 | 0 | 7 |
 | instructions | 1 | 0 | 0 | 0 | 1 |
 | folders & library | 2 | 0 | 3 | 0 | 5 |
-| sidebar & dashboard | 1 | 1 | 0 | 0 | 2 |
+| sidebar & dashboard | 2 | 0 | 0 | 0 | 2 |
 | pins & sidebar | 1 | 0 | 0 | 0 | 1 |
-| conversations & messages | 4 | 0 | 4 | 0 | 8 |
-| channels | 4 | 0 | 5 | 0 | 9 |
+| conversations & messages | 5 | 0 | 3 | 0 | 8 |
+| channels | 8 | 0 | 1 | 0 | 9 |
 | threads | 9 | 0 | 1 | 0 | 10 |
 | tasks & queue | 7 | 0 | 3 | 0 | 10 |
-| routines | 1 | 0 | 11 | 0 | 12 |
+| routines | 4 | 0 | 8 | 0 | 12 |
 | admin/host | 9 | 5 | 10 | 0 | 24 |
 | storage | 3 | 0 | 1 | 0 | 4 |
 | files & attachments | 5 | 3 | 0 | 0 | 8 |
@@ -105,10 +105,10 @@ Sources joined per module: contract file(s) in the fork clone (capability string
 | crm/email | 0 | 0 | 3 | 0 | 3 |
 | usage/credits | 1 | 2 | 6 | 0 | 9 |
 | push | 5 | 0 | 3 | 0 | 8 |
-| voice | 1 | 2 | 2 | 0 | 5 |
+| voice | 3 | 2 | 0 | 0 | 5 |
 | browser | 9 | 2 | 1 | 4 | 16 |
 | remote-screen | 0 | 0 | 1 | 0 | 1 |
-| misc (turns/context/webhooks) | 9 | 2 | 35 | 3 | 49 |
+| misc (turns/context/webhooks) | 12 | 2 | 32 | 3 | 49 |
 
 ## 6. Codec-by-codec table (the 294)
 
@@ -116,7 +116,7 @@ Evidence = Go registration site (file:line) for served paths; `—` = no Go rout
 
 Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived from the production wiring dump (127 announced capabilities, 422 routes, temp userData, no account) instead of the original hand citations. The Evidence column keeps the original audit references; `—` on a row that is now DONE/PARTIAL means the status came from the dump (served route and/or announced capability), not from a hand-cited registration site. Per-row statuses use the §3 definitions, with these manual overrides: `connectors-v1` and `whatsapp-connector-v1` stay PARTIAL (transport/smoke pending), `live-voice-v1`/`live-voice-account-v1` stay PARTIAL (declared honest-400), `quiet-turn-v1` stays PARTIAL (event producer exists, capability deliberately unannounced), and `attachment-preview-v1` counts DONE because its handler rides the remote REF dispatch (`remote/bridge_binary.go:172`), outside the Router table.
 
-### agents — 26 modules (DONE 14 · PARTIAL 6 · MISSING 6 · ELECTRON-ONLY 0)
+### agents — 26 modules (DONE 15 · PARTIAL 6 · MISSING 5 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
@@ -144,7 +144,7 @@ Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived
 | `agent-speed-v1.ts` (`agent-speed-v1`) | `/v1/agent-speed/models`, `/v1/agent-speed`, `/v1/agent-speed/update` | **DONE** | gated-off | — | L1 |
 | `agent-turn-retry-v1.ts` (`agent-turn-retry-v1`) | `/v1/agents/{}/retry-turn`, `/v1/agents/{}/retry-turn/model` | **PARTIAL** | announced | — | L1 (finish) |
 | `agent-update-v1.ts` (`agent-update-v1`) | `/v1/admin/agents/update-marketplace` | **PARTIAL** | gated-off | — | L1 |
-| `agent-waits-v1.ts` (`agent-waits-v1`) | `/v1/agent-waits/list`, `/v1/agent-waits/cancel` | **MISSING** | announced | — | L1 |
+| `agent-waits-v1.ts` (`agent-waits-v1`) | `/v1/agent-waits/list`, `/v1/agent-waits/cancel` | **DONE** | announced | — | L1 |
 | `agent-welcome-v1.ts` (`agent-welcome-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L1 |
 
 ### memories — 7 modules (DONE 5 · PARTIAL 1 · MISSING 1 · ELECTRON-ONLY 0)
@@ -175,12 +175,12 @@ Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived
 | `library-folders-v1.ts` (`library-folders-v1`) | `/v1/library-folders`, `/v1/library-folders/actions` | **DONE** | announced | `extras/service.go:107`, … | — |
 | `sidebar-folders-v1.ts` (`sidebar-folders-v1`) | `/v1/sidebar-folders`, `/v1/sidebar-folders/actions` | **DONE** | announced | `extras/service.go:105`, … | — |
 
-### sidebar & dashboard — 2 modules (DONE 1 · PARTIAL 1 · MISSING 0 · ELECTRON-ONLY 0)
+### sidebar & dashboard — 2 modules (DONE 2 · PARTIAL 0 · MISSING 0 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
 | `dashboard-v1.ts` (`dashboard-v1`) | `/v1/dashboard`, `/v1/dashboard/actions` | **DONE** | announced | `extras/service.go:100`, … | — |
-| `sidebar-pins-v1.ts` (`sidebar-pins-v1`, `sidebar-folder-pins-v1`) | `/v1/sidebar-pins`, `/v1/sidebar-pins/set`, `/v1/sidebar-pins/seed` | **PARTIAL** | announced | `extras/service.go:102`, … | L1 (finish) |
+| `sidebar-pins-v1.ts` (`sidebar-pins-v1`, `sidebar-folder-pins-v1`) | `/v1/sidebar-pins`, `/v1/sidebar-pins/set`, `/v1/sidebar-pins/seed` | **DONE** | announced | `extras/service.go:102`, … | — |
 
 ### pins & sidebar — 1 modules (DONE 1 · PARTIAL 0 · MISSING 0 · ELECTRON-ONLY 0)
 
@@ -188,32 +188,32 @@ Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived
 |---|---|---|---|---|---|
 | `message-pins-v1.ts` (`message-pins-v1`) | `/v1/message-pins/list`, `/v1/message-pins/set`, `/v1/message-pins/read-thread` | **DONE** | announced | `teamapi/tasks.go:180`, … | — |
 
-### conversations & messages — 8 modules (DONE 4 · PARTIAL 0 · MISSING 4 · ELECTRON-ONLY 0)
+### conversations & messages — 8 modules (DONE 5 · PARTIAL 0 · MISSING 3 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
 | `chat-colors-v1.ts` (`chat-colors-v1`) | `/v1/chat-colors`, `/v1/chat-colors/set` | **DONE** | announced | — | L2 |
 | `chat-history-v1.ts` (`chat-history-v1`) | `/v1/agent-history/delete`, `/v1/channels/context/clear`, `/v1/channels/context/compact`, `/v1/channels/history/delete` | **MISSING** | announced | — | L2 |
 | `conversation-delta-item-type-v1.ts` (`conversation-delta-item-type-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
-| `conversation-file-search-v1.ts` (`conversation-file-search-v1`) | `/v1/conversation-files/search` | **MISSING** | announced | — | L2 |
+| `conversation-file-search-v1.ts` (`conversation-file-search-v1`) | `/v1/conversation-files/search` | **DONE** | announced | — | L2 |
 | `conversation-unread-from-v1.ts` (`conversation-unread-from-v1`) | `/v1/conversations/unread-from` | **DONE** | announced | — | L2 |
 | `message-client-id-v1.ts` (`message-client-id-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
 | `message-delete-v1.ts` (`message-delete-v1`) | `/v1/messages/delete`, `/v1/messages/delete-task`, `/v1/channels/messages/delete` | **DONE** | announced | — | L2 |
 | `thread-message-search-v1.ts` (`thread-message-search-v1`) | `/v1/messages/search-threads` | **DONE** | announced | `teamapi/tasks.go:179` | — |
 
-### channels — 9 modules (DONE 4 · PARTIAL 0 · MISSING 5 · ELECTRON-ONLY 0)
+### channels — 9 modules (DONE 8 · PARTIAL 0 · MISSING 1 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
-| `channel-attention-v1.ts` (`channel-attention-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
+| `channel-attention-v1.ts` (`channel-attention-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
 | `channel-browser-v1.ts` (`channel-browser-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
 | `channel-compact-availability-v1.ts` (`channel-compact-availability-v1`) | `/v1/channels/context/compact-availability` | **DONE** | announced | — | L2 |
 | `channel-isolation-v1.ts` (`channel-isolation-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
 | `channel-page-tasks-v1.ts` (`channel-page-tasks-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
 | `channel-picture-v1.ts` (`channel-picture-v1`) | `/v1/channels/image` | **MISSING** | announced | — | L2 |
-| `channel-seen-subtasks-v1.ts` (`channel-seen-subtasks-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
-| `channel-task-starts-v1.ts` (`channel-task-starts-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
-| `channel-task-waits-v1.ts` (`channel-task-waits-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
+| `channel-seen-subtasks-v1.ts` (`channel-seen-subtasks-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
+| `channel-task-starts-v1.ts` (`channel-task-starts-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
+| `channel-task-waits-v1.ts` (`channel-task-waits-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
 
 ### threads — 10 modules (DONE 9 · PARTIAL 0 · MISSING 1 · ELECTRON-ONLY 0)
 
@@ -245,20 +245,20 @@ Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived
 | `queue-hold-v1.ts` (`queue-hold-v1`, `queue-hold-sign-in-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
 | `queue-welcome-v1.ts` (`queue-welcome-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
 
-### routines — 12 modules (DONE 1 · PARTIAL 0 · MISSING 11 · ELECTRON-ONLY 0)
+### routines — 12 modules (DONE 4 · PARTIAL 0 · MISSING 8 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
-| `routine-check-scripts-v1.ts` (`routine-check-scripts-v1`) | `/v1/routine-check-scripts`, `/v1/routine-check-scripts/remove` | **MISSING** | announced | — | L2 |
+| `routine-check-scripts-v1.ts` (`routine-check-scripts-v1`) | `/v1/routine-check-scripts`, `/v1/routine-check-scripts/remove` | **DONE** | announced | — | L2 |
 | `routine-flow-stop-v1.ts` (`routine-flow-stop-v1`) | `/v1/routine-flows/runs/stop` | **MISSING** | gated-off | — | L2 |
 | `routine-flows-v1.ts` (`routine-flows-v1`) | `/v1/routine-flows/canvas`, `/v1/routine-flows/positions/save`, `/v1/routine-flows/positions/remove`, `/v1/routine-flows/links/connect`, … (+2) | **MISSING** | gated-off | — | L2 |
-| `routine-pause-reasons-v1.ts` (`routine-pause-reasons-v1`) | `/v1/routine-pause-reasons` | **MISSING** | announced | — | L2 |
+| `routine-pause-reasons-v1.ts` (`routine-pause-reasons-v1`) | `/v1/routine-pause-reasons` | **DONE** | announced | — | L2 |
 | `routine-quiet-answers-v1.ts` (`routine-quiet-answers-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
 | `routine-recovery-v1.ts` (`routine-recovery-v1`) | `/v1/admin/routine-recovery/routines/list`, `/v1/admin/routine-recovery/routines/save`, `/v1/admin/routine-recovery/runs` | **MISSING** | gated-off | — | L2 |
 | `routine-results-v1.ts` (`routine-results-v1`) | `/v1/admin/routine-results/options`, `/v1/admin/routine-results/destination`, `/v1/admin/routine-results/destination/update` | **MISSING** | gated-off | — | L2 |
 | `routine-results-whatsapp-v1.ts` (`routine-results-whatsapp-v1`) | — (no own HTTP routes) | **MISSING** | gated-off | — | L2 |
 | `routine-run-command-v1.ts` (`routine-run-command-v1`) | `/v1/admin/routines/run-command` | **MISSING** | gated-off | — | L2 |
-| `routine-run-place-v1.ts` (`routine-run-place-v1`) | `/v1/routine-run-places`, `/v1/routine-run-places/set` | **MISSING** | announced | — | L2 |
+| `routine-run-place-v1.ts` (`routine-run-place-v1`) | `/v1/routine-run-places`, `/v1/routine-run-places/set` | **DONE** | announced | — | L2 |
 | `routine-thread-turn-v1.ts` (`routine-thread-turn-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
 | `routines-once-v1.ts` (`routines-once-v1`) | `/v1/routines-once/list`, `/v1/routines-once/create`, `/v1/routines-once/update` | **DONE** | announced | `teamapi/routines_once.go:39`, … | — |
 
@@ -454,12 +454,12 @@ Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived
 | `push-notifications-android-v1.ts` (`push-notifications-android-v1`) | `/v1/push-notifications/android-registration`, `/v1/push-notifications/android-registration/remove` | **DONE** | announced | `teamapi/push_registration.go:49`, … | — |
 | `push-notifications-v1.ts` (`push-notifications-v1`) | `/v1/push-notifications/registration`, `/v1/push-notifications/registration/remove` | **DONE** | announced | `teamapi/push_registration.go:45`, … | — |
 
-### voice — 5 modules (DONE 1 · PARTIAL 2 · MISSING 2 · ELECTRON-ONLY 0)
+### voice — 5 modules (DONE 3 · PARTIAL 2 · MISSING 0 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
-| `agent-voices-v1.ts` (`agent-voices-v1`) | `/v1/agent-voices`, `/v1/agent-voices/set` | **MISSING** | announced | — | L6 |
-| `host-voice-model-v1.ts` (`host-voice-model-v1`) | `/v1/admin/host/voice-model`, `/v1/admin/host/voice-model/change` | **MISSING** | announced | — | L6 |
+| `agent-voices-v1.ts` (`agent-voices-v1`) | `/v1/agent-voices`, `/v1/agent-voices/set` | **DONE** | announced | — | L6 |
+| `host-voice-model-v1.ts` (`host-voice-model-v1`) | `/v1/admin/host/voice-model`, `/v1/admin/host/voice-model/change` | **DONE** | announced | — | L6 |
 | `live-voice-account-v1.ts` (`live-voice-account-v1`) | `/v1/admin/providers/accounts/live-voice`, `/v1/admin/providers/accounts/live-voice/update` | **PARTIAL** | gated-off | — | L6 (finish) |
 | `live-voice-v1.ts` (`live-voice-v1`) | `/v1/live-voice/start`, `/v1/live-voice/stop` | **PARTIAL** | gated-off | — | L6 (finish) |
 | `voice-transcription-v1.ts` (`voice-transcription-v1`) | `/v1/voice/transcribe` | **DONE** | announced | — | L6 |
@@ -491,7 +491,7 @@ Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived
 |---|---|---|---|---|---|
 | `remote-chat-content-v1.ts` (`remote-chat-content-v1`) | `/v1/host/remote-chat-content`, `/v1/admin/host/remote-chat-content/update` | **MISSING** | gated-off | — | L6 |
 
-### misc (turns/context/webhooks) — 49 modules (DONE 9 · PARTIAL 2 · MISSING 35 · ELECTRON-ONLY 3)
+### misc (turns/context/webhooks) — 49 modules (DONE 12 · PARTIAL 2 · MISSING 32 · ELECTRON-ONLY 3)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
@@ -505,8 +505,8 @@ Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived
 | `events-v1.ts` (`events-v1`) | `/v1/admin/events/status`, `/v1/admin/events/routines/list`, `/v1/admin/events/routines/save`, `/v1/admin/events/routines/delete`, … (+3) | **DONE** | gated-off | — | L5 (finish) |
 | `feedback-withdraw-v1.ts` (`feedback-withdraw-v1`) | `/v1/feedback/withdraw` | **MISSING** | announced | — | L5 |
 | `hermes-import-v1.ts` (`hermes-import-v1`) | `/v1/hermes-import/read`, `/v1/hermes-import/apply`, `/v1/hermes-import/discard` | **PARTIAL** | announced | `extras/service.go:117`, … | L5 (finish) |
-| `history-extent-v1.ts` (`history-extent-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L5 (finish) |
-| `large-agent-lists-v1.ts` (`large-agent-lists-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L5 |
+| `history-extent-v1.ts` (`history-extent-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 (finish) |
+| `large-agent-lists-v1.ts` (`large-agent-lists-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 |
 | `mac-apps-limit-v1.ts` (`mac-apps-limit-v1`) | — (no own HTTP routes) | **DONE** | announced | — | — |
 | `media-approval-choice-v1.ts` (`media-approval-choice-v1`) | `/v1/agent-approvals/media/read`, `/v1/agent-approvals/media/respond`, `/v1/agent-approvals/media/hold`, `/v1/agent-approvals/media/muted`, … (+1) | **MISSING** | announced | — | L5 |
 | `model-steering-v1.ts` (`model-steering-v1`) | `/v1/model-steering/list` | **MISSING** | gated-off | — | L5 |
@@ -542,7 +542,7 @@ Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived
 | `webhook-domain-v1.ts` (`webhook-domain-v1`) | `/v1/admin/events/webhook-domain`, `/v1/admin/events/webhook-domain/update` | **MISSING** | gated-off | — | L5 |
 | `webhook-sender-secret-v1.ts` (`webhook-sender-secret-v1`) | `/v1/admin/events/routines/set-secret` | **MISSING** | gated-off | — | L5 |
 | `webhook-tests-v1.ts` (`webhook-tests-v1`) | `/v1/admin/webhook-tests/send` | **MISSING** | gated-off | — | L5 |
-| `workspace-directory-v1.ts` (`workspace-directory-v1`) | `/v1/workspace-directory` | **MISSING** | announced | — | L5 |
+| `workspace-directory-v1.ts` (`workspace-directory-v1`) | `/v1/workspace-directory` | **DONE** | announced | — | L5 |
 | `workspace-only-process-limit-v1.ts` (`workspace-only-process-limit-v1`) | — (no own HTTP routes) | **DONE** | announced | — | — |
 
 ## 7. ELECTRON-ONLY — itemized exclusions (7 of the 294)
@@ -570,7 +570,7 @@ These `-v2`…`-v8` modules export capabilities the 294 ruler does not count. Th
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) |
 |---|---|---|---|---|
 | `agent-import-v2.ts` (`agent-import-v2`) | `/v1/agent-import/v2/open`, `/v1/agent-import/v2/chunk`, `/v1/agent-import/v2/stage` | **MISSING** | announced | — |
-| `channel-task-waits-v2.ts` (`channel-task-waits-v2`) | — | **MISSING** | announced | — |
+| `channel-task-waits-v2.ts` (`channel-task-waits-v2`) | — | **DONE** | announced | `teamapi/chan_ext.go` |
 | `provider-account-relay-v2.ts` (`provider-account-relay-v2`) | `/v1/admin/sign-in-relay/provider-account/v2/start` | **MISSING** | gated-off | — |
 | `provider-many-accounts-v2.ts` (`provider-many-accounts-v2`) | — | **MISSING** | announced | — |
 | `provider-sign-in-relay-v2.ts` (`provider-sign-in-relay-v2`) | `/v1/admin/sign-in-relay/provider/v2/start` | **MISSING** | gated-off | — |

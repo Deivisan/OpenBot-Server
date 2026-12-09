@@ -243,7 +243,11 @@ func TestGitHubServiceStatusFlow(t *testing.T) {
 	svc.StartPolling()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if svc.Status().State == "connected" {
+		st := svc.Status()
+		// Wait for the full connected snapshot: the poll goroutine may
+		// flip the state and set the login in two steps, and asserting
+		// on state alone races (Login nil right after connected).
+		if st.State == "connected" && st.Login != nil {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)

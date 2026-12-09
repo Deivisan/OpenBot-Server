@@ -77,6 +77,15 @@ func (d *Daemon) AttachAdmin() error {
 		},
 	})
 	d.logf("daemon: admin attached: %v", attached)
+	// Agent extras (lane agents2): waits, voices, host voice model and
+	// the sidebar folder-pins gate. Retry/Publisher/Creator seams stay
+	// nil, so those capabilities remain unannounced.
+	attachedAgentExt := d.router.WithAgentExt(d.sqlStore, teamapi.AgentExtDeps{
+		Dir:    d.userData,
+		Vault:  d.vault,
+		Extras: svc,
+	})
+	d.logf("daemon: agent ext attached: %v", attachedAgentExt)
 	// Hidden agents: the user-hidden list (agent-hidden-v1) and the
 	// router's per-request hidden filter. The router owns the store
 	// reference, so no daemon field is needed; AttachAdmin runs once.
