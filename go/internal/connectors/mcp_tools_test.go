@@ -43,8 +43,8 @@ func mcpToolByName(t *testing.T, r *Registry, name string) mcp.Tool {
 func TestMessagingMCPToolsCatalog(t *testing.T) {
 	r := NewRegistry()
 	tools := r.MessagingMCPTools()
-	if len(tools) != 3 {
-		t.Fatalf("tools = %d, want 3 (messaging_list_places, messaging_history, and messaging_post have producers)", len(tools))
+	if len(tools) != 5 {
+		t.Fatalf("tools = %d, want 5 (messaging_list_places, messaging_history, messaging_post, messaging_remember, and messaging_forget_memory have producers)", len(tools))
 	}
 	tool := tools[0]
 	if tool.Name != "messaging_list_places" {
@@ -95,6 +95,42 @@ func TestMessagingMCPToolsCatalog(t *testing.T) {
 	required, _ = schema["required"].([]any)
 	if len(required) != 2 || required[0] != "connection" || required[1] != "place" {
 		t.Fatalf("required = %v, want [connection place]", required)
+	}
+	if schema["additionalProperties"] != false {
+		t.Fatalf("additionalProperties = %v, want false", schema["additionalProperties"])
+	}
+	tool = tools[3]
+	if tool.Name != "messaging_remember" {
+		t.Fatalf("tool = %q, want messaging_remember", tool.Name)
+	}
+	if tool.Description == "" || !strings.Contains(tool.Description, "Save one short, durable fact about this Slack workspace") {
+		t.Fatalf("description = %q, want the Bun text", tool.Description)
+	}
+	schema = tool.InputSchema
+	if schema["type"] != "object" {
+		t.Fatalf("schema type = %v, want object", schema["type"])
+	}
+	required, _ = schema["required"].([]any)
+	if len(required) != 1 || required[0] != "text" {
+		t.Fatalf("required = %v, want [text]", required)
+	}
+	if schema["additionalProperties"] != false {
+		t.Fatalf("additionalProperties = %v, want false", schema["additionalProperties"])
+	}
+	tool = tools[4]
+	if tool.Name != "messaging_forget_memory" {
+		t.Fatalf("tool = %q, want messaging_forget_memory", tool.Name)
+	}
+	if tool.Description == "" || !strings.Contains(tool.Description, "Delete one saved fact of this Slack workspace") {
+		t.Fatalf("description = %q, want the Bun text", tool.Description)
+	}
+	schema = tool.InputSchema
+	if schema["type"] != "object" {
+		t.Fatalf("schema type = %v, want object", schema["type"])
+	}
+	required, _ = schema["required"].([]any)
+	if len(required) != 1 || required[0] != "memoryId" {
+		t.Fatalf("required = %v, want [memoryId]", required)
 	}
 	if schema["additionalProperties"] != false {
 		t.Fatalf("additionalProperties = %v, want false", schema["additionalProperties"])
