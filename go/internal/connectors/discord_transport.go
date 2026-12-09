@@ -425,11 +425,13 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	var run func(ctx context.Context) (turnID, reply string, err error)
 	if threadID != "" {
 		run = func(ctx context.Context) (string, string, error) {
-			return r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
+			turnID, reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
+			return turnID, reply, err
 		}
 	} else if r.TurnRunner != nil {
 		run = func(ctx context.Context) (string, string, error) {
-			return r.TurnRunner(ctx, agentID, text, draftIDs)
+			turnID, reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
+			return turnID, reply, err
 		}
 	} else {
 		// The link lookup failed and there is no legacy runner

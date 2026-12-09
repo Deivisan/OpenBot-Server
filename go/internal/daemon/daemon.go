@@ -317,16 +317,16 @@ func New(cfg Config) (*Daemon, error) {
 		// drafts and ride the turn; nil seams keep the old
 		// names-only degraded mode.
 		d.connectors.Messaging.Files = d.files
-		d.connectors.Messaging.TurnRunner = func(ctx context.Context, agentID, text string, draftIDs []string) (string, string, error) {
-			_, status, reply, err := d.turns.SendMessageWithFiles(ctx, agentID, text, draftIDs, 0)
-			return reply, status, err
+		d.connectors.Messaging.TurnRunner = func(ctx context.Context, agentID, text string, draftIDs []string) (string, string, string, error) {
+			turnID, status, reply, err := d.turns.SendMessageWithFiles(ctx, agentID, text, draftIDs, 0)
+			return turnID, reply, status, err
 		}
 		// Per-chat threads: the transport resolves (agent, key)
 		// to a thread in the link store and runs the turn on it.
 		d.connectors.Messaging.MessagingThreads = d.sqlStore
-		d.connectors.Messaging.TurnRunnerToThread = func(ctx context.Context, agentID, threadID, text string, draftIDs []string) (string, string, error) {
-			_, status, reply, err := d.turns.SendMessageToThreadWithFiles(ctx, agentID, threadID, text, draftIDs, 0)
-			return reply, status, err
+		d.connectors.Messaging.TurnRunnerToThread = func(ctx context.Context, agentID, threadID, text string, draftIDs []string) (string, string, string, error) {
+			turnID, status, reply, err := d.turns.SendMessageToThreadWithFiles(ctx, agentID, threadID, text, draftIDs, 0)
+			return turnID, reply, status, err
 		}
 		// The Stop button on the Telegram "working" status post
 		// interrupts the agent's in-flight turn.
