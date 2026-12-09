@@ -27,7 +27,11 @@ type RoutinesOnceStore interface {
 // (`packages/contracts/src/team-protocol/routines-once-v1.ts`): exactly
 // three routes, no delete/read/test — a one-shot runs through the
 // scheduler and is cancelled by updating it with `active: false`.
-func (r *Router) WithRoutinesOnce(s RoutinesOnceStore) {
+//
+// onChanged, when set, fires after a successful create or update with
+// the owner agent id (the `routines-changed` event; the daemon emits
+// it to the bridge). It never fires when the store write fails.
+func (r *Router) WithRoutinesOnce(s RoutinesOnceStore, onChanged func(agentID string)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.routes {
@@ -35,9 +39,9 @@ func (r *Router) WithRoutinesOnce(s RoutinesOnceStore) {
 		case "/v1/routines-once/list":
 			r.routes[i].Handler = listRoutinesOnce(s)
 		case "/v1/routines-once/create":
-			r.routes[i].Handler = createRoutinesOnce(s)
+			r.routes[i].Handler = createRoutinesOnce(s, onChanged)
 		case "/v1/routines-once/update":
-			r.routes[i].Handler = updateRoutinesOnce(s)
+			r.routes[i].Handler = updateRoutinesOnce(s, onChanged)
 		}
 	}
 	for i := range r.defs {
@@ -184,7 +188,7 @@ func listRoutinesOnce(s RoutinesOnceStore) Handler {
 // name, instruction, active, timezone, schedule, limitPolicy?,
 // missedPolicy?, runIn?}` -> `{routine}`. The instant must be in the
 // future (400 otherwise) and the owner must stay under the codec cap.
-func createRoutinesOnce(s RoutinesOnceStore) Handler {
+func createRoutinesOnce(s RoutinesOnceStore, onChanged func(agentID string)) Handler {
 	return func(ctx context.Context, req Request) (Result, error) {
 		raw, err := decodeTurnBody(req.Body,
 			[]string{"owner", "name", "instruction", "active", "timezone", "schedule"},
@@ -232,6 +236,9 @@ func createRoutinesOnce(s RoutinesOnceStore) Handler {
 		if err != nil {
 			return Result{}, routineError(err)
 		}
+		if onChanged != nil {
+			onChanged(owner.ID)
+		}
 		return Result{Status: http.StatusOK, Body: map[string]any{"routine": routine}}, nil
 	}
 }
@@ -248,7 +255,7 @@ func createRoutinesOnce(s RoutinesOnceStore) Handler {
 // schedule may use any released kind; the row is then kept but hidden
 // from the once surface, so the answer is 404 `routine not found`
 // (the Rust host's `load_row` filters through the once wire too).
-func updateRoutinesOnce(s RoutinesOnceStore) Handler {
+func updateRoutinesOnce(s RoutinesOnceStore, onChanged func(agentID string)) Handler {
 	return func(ctx context.Context, req Request) (Result, error) {
 		raw, err := decodeTurnBody(req.Body,
 			[]string{"owner", "id"},
@@ -295,6 +302,9 @@ func updateRoutinesOnce(s RoutinesOnceStore) Handler {
 		})
 		if err != nil {
 			return Result{}, routineError(err)
+		}
+		if onChanged != nil {
+			onChanged(owner.ID)
 		}
 		return Result{Status: http.StatusOK, Body: map[string]any{"routine": routine}}, nil
 	}

@@ -23,10 +23,10 @@ func openOnceStore(t *testing.T) *routines.Store {
 	})
 }
 
-func onceRouter(t *testing.T) *Router {
+func onceRouter(t *testing.T, onChanged func(agentID string)) *Router {
 	t.Helper()
 	router := NewRouter(newFakeStore(), "test")
-	router.WithRoutinesOnce(openOnceStore(t))
+	router.WithRoutinesOnce(openOnceStore(t), onChanged)
 	return router
 }
 
@@ -60,7 +60,7 @@ const onceScheduleFuture = `{"kind":"once","date":"2099-12-24","time":"18:00"}`
 
 func TestRoutinesOnceCreateListUpdate(t *testing.T) {
 	ctx := context.Background()
-	router := onceRouter(t)
+	router := onceRouter(t, nil)
 
 	if err := router.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
@@ -128,7 +128,7 @@ func TestRoutinesOnceCreateListUpdate(t *testing.T) {
 
 func TestRoutinesOnceValidation(t *testing.T) {
 	ctx := context.Background()
-	router := onceRouter(t)
+	router := onceRouter(t, nil)
 
 	created := router.Dispatch(ctx, "POST", "/v1/routines-once/create", json.RawMessage(
 		`{"owner":{"kind":"agent","id":"a1"},"name":"Party","instruction":"remind me","active":true,"timezone":"UTC","schedule":`+onceScheduleFuture+`}`))
@@ -195,5 +195,38 @@ func TestRoutinesOnceUnattachedIs400(t *testing.T) {
 		if cap == "routines-once-v1" {
 			t.Errorf("capabilities %v: routines-once-v1 announced before attach", router.Capabilities())
 		}
+	}
+}
+
+// TestRoutinesOnceEmitsChanged proves a successful create and update
+// fire the onChanged hook exactly once each with the owner agent id,
+// and a failed create fires nothing.
+func TestRoutinesOnceEmitsChanged(t *testing.T) {
+	ctx := context.Background()
+	var changed []string
+	router := onceRouter(t, func(agentID string) { changed = append(changed, agentID) })
+
+	created := router.Dispatch(ctx, "POST", "/v1/routines-once/create", json.RawMessage(
+		`{"owner":{"kind":"agent","id":"a1"},"name":"Party","instruction":"remind me","active":true,"timezone":"UTC","schedule":`+onceScheduleFuture+`}`))
+	if created.Status != 200 {
+		t.Fatalf("create: status %d body %v, want 200", created.Status, created.Body)
+	}
+	routineID := onceRoutineID(t, decodeOnceBody(t, created))
+
+	updated := router.Dispatch(ctx, "POST", "/v1/routines-once/update", json.RawMessage(
+		`{"owner":{"kind":"agent","id":"a1"},"id":"`+routineID+`","name":"Party later","active":false}`))
+	if updated.Status != 200 {
+		t.Fatalf("update: status %d body %v, want 200", updated.Status, updated.Body)
+	}
+
+	// A failed create (past instant) must not fire the hook.
+	failed := router.Dispatch(ctx, "POST", "/v1/routines-once/create", json.RawMessage(
+		`{"owner":{"kind":"agent","id":"a1"},"name":"Late","instruction":"x","active":true,"timezone":"UTC","schedule":{"kind":"once","date":"2020-01-01","time":"00:00"}}`))
+	if failed.Status != 400 {
+		t.Fatalf("failed create: status %d, want 400", failed.Status)
+	}
+
+	if len(changed) != 2 || changed[0] != "a1" || changed[1] != "a1" {
+		t.Fatalf("changed = %v, want [a1 a1]", changed)
 	}
 }
