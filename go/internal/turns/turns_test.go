@@ -1069,6 +1069,257 @@ func TestQueueRunnerAndDrain(t *testing.T) {
 	}
 }
 
+// summaryJSON returns the attachment summary wire JSON for a staged draft.
+func summaryJSON(t *testing.T, f *files.Store, id string) json.RawMessage {
+	t.Helper()
+	summary, ok := f.Summary(id)
+	if !ok {
+		t.Fatalf("Summary(%q) missing", id)
+	}
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("marshal summary: %v", err)
+	}
+	return raw
+}
+
+// rpcErrCode extracts the team API code and status of an error.
+func rpcErrCode(t *testing.T, err error) (string, int) {
+	t.Helper()
+	var rpcErr *teamapi.Error
+	if !errors.As(err, &rpcErr) {
+		t.Fatalf("err = %v (%T), want a *teamapi.Error", err, err)
+	}
+	return rpcErr.Code, rpcErr.Status
+}
+
+// attachmentIDs returns the ids of an entry's attachment summaries.
+func attachmentIDs(t *testing.T, e queue.Entry) []string {
+	t.Helper()
+	ids := make([]string, 0, len(e.Attachments))
+	for _, raw := range e.Attachments {
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("summary JSON: %v", err)
+		}
+		id, _ := obj["id"].(string)
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func TestQueueUpdate(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, nil)
+
+	oldID := stageDraft(t, f, "u1", "old.txt", "text/plain", []byte("old file"))
+	newID := stageDraft(t, f, "u2", "new.txt", "text/plain", []byte("new file"))
+
+	entry := queue.NewEntry("d-1", "m-1", "original", nil)
+	entry.Attachments = []json.RawMessage{summaryJSON(t, f, oldID)}
+	entry.AttachmentDraftIDs = []string{oldID}
+	rt.Enqueue(ctx, "a1", entry)
+
+	// Keep the old attachment, add the new draft.
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "edited", []string{oldID}, []string{newID}); err != nil {
+		t.Fatalf("QueueUpdate: %v", err)
+	}
+	got, ok := rt.Get(ctx, "a1", "d-1")
+	if !ok {
+		t.Fatal("updated entry missing from the queue")
+	}
+	if got.Text != "edited" {
+		t.Fatalf("text = %q, want edited", got.Text)
+	}
+	if ids := attachmentIDs(t, got); len(ids) != 2 || ids[0] != oldID || ids[1] != newID {
+		t.Fatalf("attachment ids = %v, want [%s %s]", ids, oldID, newID)
+	}
+	if len(got.AttachmentDraftIDs) != 2 || got.AttachmentDraftIDs[0] != oldID || got.AttachmentDraftIDs[1] != newID {
+		t.Fatalf("draft ids = %v, want [%s %s]", got.AttachmentDraftIDs, oldID, newID)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(got.Body, &body); err != nil {
+		t.Fatalf("replay body: %v", err)
+	}
+	if drafts, _ := body["attachmentDraftIds"].([]any); len(drafts) != 2 {
+		t.Fatalf("replay body drafts = %v, want 2", body["attachmentDraftIds"])
+	}
+
+	// A rejected update leaves the entry intact.
+	intact := func(t *testing.T) {
+		t.Helper()
+		got, _ := rt.Get(ctx, "a1", "d-1")
+		if got.Text != "edited" || len(got.Attachments) != 2 || len(got.AttachmentDraftIDs) != 2 {
+			t.Fatalf("entry changed by a rejected update: %+v", got)
+		}
+	}
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "x", []string{oldID, oldID}, nil); err == nil {
+		t.Error("duplicate keep ids: want an error")
+	} else if code, _ := rpcErrCode(t, err); code != "invalid_request" {
+		t.Errorf("duplicate keep code = %q, want invalid_request", code)
+	}
+	intact(t)
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "x", nil, []string{newID, newID}); err == nil {
+		t.Error("duplicate draft ids: want an error")
+	} else if code, _ := rpcErrCode(t, err); code != "invalid_request" {
+		t.Errorf("duplicate drafts code = %q, want invalid_request", code)
+	}
+	intact(t)
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "x", []string{"nope"}, nil); err == nil {
+		t.Error("unknown keep id: want an error")
+	} else if code, _ := rpcErrCode(t, err); code != "invalid_request" {
+		t.Errorf("unknown keep code = %q, want invalid_request", code)
+	}
+	intact(t)
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "x", nil, []string{"nope"}); err == nil {
+		t.Error("unknown draft: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "attachment_not_found" || status != 404 {
+		t.Errorf("unknown draft = %q/%d, want attachment_not_found/404", code, status)
+	}
+	intact(t)
+
+	// A tampered draft file fails the hash check and changes nothing.
+	badID := stageDraft(t, f, "u3", "bad.txt", "text/plain", []byte("good file"))
+	staged, ok := f.Staged(badID)
+	if !ok {
+		t.Fatal("staged draft missing")
+	}
+	if err := os.WriteFile(staged.Path, []byte("tampered"), 0644); err != nil {
+		t.Fatalf("tamper file: %v", err)
+	}
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "x", nil, []string{badID}); err == nil {
+		t.Error("hash mismatch: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "hash_mismatch" || status != 400 {
+		t.Errorf("hash mismatch = %q/%d, want hash_mismatch/400", code, status)
+	}
+	intact(t)
+
+	// Empty text with no attachments is invalid.
+	empty := queue.NewEntry("d-empty", "m-empty", "was", nil)
+	rt.Enqueue(ctx, "a1", empty)
+	if err := d.QueueUpdate(ctx, "a1", "d-empty", "   ", []string{}, []string{}); err == nil {
+		t.Error("empty text without attachments: want an error")
+	} else if code, _ := rpcErrCode(t, err); code != "invalid_request" {
+		t.Errorf("empty text code = %q, want invalid_request", code)
+	}
+
+	// Keep + drafts together cap at 10 (Bun attachLimit).
+	capEntry := queue.NewEntry("d-cap", "m-cap", "cap", nil)
+	keep := make([]string, 0, 6)
+	for i := 0; i < 6; i++ {
+		id := stageDraft(t, f, "c"+string(rune('a'+i)), "cap.txt", "text/plain", []byte("cap"))
+		keep = append(keep, id)
+		capEntry.Attachments = append(capEntry.Attachments, summaryJSON(t, f, id))
+	}
+	rt.Enqueue(ctx, "a1", capEntry)
+	drafts := make([]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		drafts = append(drafts, stageDraft(t, f, "d"+string(rune('a'+i)), "cap.txt", "text/plain", []byte("cap")))
+	}
+	if err := d.QueueUpdate(ctx, "a1", "d-cap", "x", keep, drafts); err == nil {
+		t.Error("6 keep + 5 drafts: want an error")
+	} else if code, _ := rpcErrCode(t, err); code != "invalid_request" {
+		t.Errorf("combined cap code = %q, want invalid_request", code)
+	}
+
+	// An empty keep drops every attachment.
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "dropped", []string{}, []string{}); err != nil {
+		t.Fatalf("drop update: %v", err)
+	}
+	got, _ = rt.Get(ctx, "a1", "d-1")
+	if got.Text != "dropped" || len(got.Attachments) != 0 || len(got.AttachmentDraftIDs) != 0 {
+		t.Fatalf("dropped entry = %+v, want empty attachments", got)
+	}
+
+	// An entry held by an open edit session is refused; an unknown
+	// delivery is 404.
+	editEntry := queue.NewEntry("d-edit", "m-edit", "held", nil)
+	editEntry.Editing = true
+	editEntry.EditID = strptr("edit-1")
+	rt.Enqueue(ctx, "a1", editEntry)
+	if err := d.QueueUpdate(ctx, "a1", "d-edit", "x", nil, nil); err == nil {
+		t.Error("editing entry: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "conflict" || status != 409 {
+		t.Errorf("editing entry = %q/%d, want conflict/409", code, status)
+	}
+	if err := d.QueueUpdate(ctx, "a1", "nope", "x", nil, nil); err == nil {
+		t.Error("unknown delivery: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "not_found" || status != 404 {
+		t.Errorf("unknown delivery = %q/%d, want not_found/404", code, status)
+	}
+
+	// Without a queue runtime the update is unsupported.
+	d2, _ := newTestDriverFiles(t, s, f, "reply")
+	if err := d2.QueueUpdate(ctx, "a1", "d-1", "x", nil, nil); err == nil {
+		t.Error("no queue runtime: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "unsupported" || status != 400 {
+		t.Errorf("no queue runtime = %q/%d, want unsupported/400", code, status)
+	}
+
+	// Without a file store, drafts cannot resolve — but a keep-only
+	// update still works.
+	d3, _ := newTestDriver(t, s, "reply")
+	rt3 := queue.NewRuntime(queue.NewMirror(nil))
+	d3.AttachQueue(rt3, nil)
+	rt3.Enqueue(ctx, "a1", queue.NewEntry("d-3", "m-3", "keep me", nil))
+	if err := d3.QueueUpdate(ctx, "a1", "d-3", "x", nil, []string{newID}); err == nil {
+		t.Error("drafts without a file store: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "unsupported" || status != 400 {
+		t.Errorf("drafts without a file store = %q/%d, want unsupported/400", code, status)
+	}
+	if err := d3.QueueUpdate(ctx, "a1", "d-3", "kept", []string{}, []string{}); err != nil {
+		t.Errorf("keep-only update without a file store: %v", err)
+	}
+}
+
+func TestRunTurnWithAttachments(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, func(agentID string) queue.Hooks {
+		return queue.Hooks{Runner: d, TurnLock: d.TurnLock(agentID)}
+	})
+
+	draftID := stageDraft(t, f, "r1", "note.txt", "text/plain", []byte("queued file"))
+	entry := queue.NewEntry("d-rt", "m-rt", "queued with file", nil)
+	entry.AttachmentDraftIDs = []string{draftID}
+	result := d.RunTurn(ctx, "a1", entry)
+	if result.Err != nil {
+		t.Fatalf("RunTurn: %v", result.Err)
+	}
+	if result.TurnID == "" {
+		t.Fatal("RunTurn returned an empty turn id")
+	}
+	// The persisted user message carries the attachment.
+	msg := persistedUserMessage(t, s, result.TurnID)
+	atts, _ := msg["attachments"].([]any)
+	if len(atts) != 1 {
+		t.Fatalf("persisted attachments = %v, want 1", msg["attachments"])
+	}
+	// The stub echoes the prompt, so the assistant answer shows the
+	// attached-files list rode along with the turn.
+	rows, err := s.ListMessages(ctx, "th1", nil, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	found := false
+	for _, row := range rows {
+		if row.Author == "assistant" && strings.Contains(row.MessageJSON, "Attached local files:") &&
+			strings.Contains(row.MessageJSON, "note.txt") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("assistant answer with the attached-files list missing in %+v", rows)
+	}
+}
+
 func TestQueueListAndPromote(t *testing.T) {
 	s := testStore(t)
 	d, _ := newTestDriver(t, s, "reply")

@@ -443,6 +443,7 @@ func capabilityDefs() []CapabilityDef {
 			Routes: []RouteRef{
 				{Method: "POST", Path: "/v1/agent-thread-queue/list"},
 				{Method: "POST", Path: "/v1/agent-thread-queue/reorder"},
+				{Method: "POST", Path: "/v1/agents/{id}/queue/update"},
 			},
 			Announced: false,
 		},

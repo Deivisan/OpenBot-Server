@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -41,6 +42,12 @@ type TurnDriver interface {
 	Interrupt(agentID string) bool
 	QueueList(ctx context.Context, agentID string) (any, error)
 	QueueReorder(ctx context.Context, agentID, taskID string, deliveryIDs []string) error
+	// QueueUpdate rewrites one queued delivery's text and attachments
+	// (keepAttachmentIds + attachmentDraftIds). An unknown or
+	// no-longer-queued delivery is 404 delivery_not_found; a bad draft
+	// is 404 attachment_not_found / 400 hash_mismatch; a missing file
+	// store is 400 unsupported.
+	QueueUpdate(ctx context.Context, agentID, deliveryID, text string, keep, drafts []string) error
 	ActiveQueues(ctx context.Context, agentIDs []string) (any, error)
 	PromoteQueued(ctx context.Context, agentID, deliveryID string) (Task, error)
 }
@@ -67,6 +74,8 @@ func (r *Router) WithTurnDriver(d TurnDriver) {
 			r.routes[i].Handler = listThreadQueue(d)
 		case "/v1/agent-thread-queue/reorder":
 			r.routes[i].Handler = reorderThreadQueue(d)
+		case "/v1/agents/{id}/queue/update":
+			r.routes[i].Handler = queueUpdate(d)
 		case "/v1/agent-active-queues/list":
 			r.routes[i].Handler = listActiveQueues(d)
 		case "/v1/agent-tasks/from-queued-message":
@@ -217,28 +226,35 @@ func decodeAgentIDs(raw map[string]json.RawMessage) ([]string, error) {
 	return ids, nil
 }
 
-// decodeDraftIDs extracts an `attachmentDraftIds` array: at most
-// MaxAttachmentDrafts valid identifiers (the contract
-// list(identifier, 10) bound). A missing or null field reads as no
-// drafts.
-func decodeDraftIDs(raw map[string]json.RawMessage) ([]string, error) {
-	encoded, ok := raw["attachmentDraftIds"]
+// decodeIDList extracts an identifier-list field: at most max valid
+// identifiers (the contract list(identifier, N) bound). A missing or
+// null field reads as no ids.
+func decodeIDList(raw map[string]json.RawMessage, key string, max int) ([]string, error) {
+	encoded, ok := raw[key]
 	if !ok || string(encoded) == "null" {
 		return nil, nil
 	}
 	var ids []string
 	if err := json.Unmarshal(encoded, &ids); err != nil {
-		return nil, errInvalid("attachmentDraftIds must be an array of strings")
+		return nil, errInvalid(key + " must be an array of strings")
 	}
-	if len(ids) > MaxAttachmentDrafts {
-		return nil, errInvalid("attachmentDraftIds must hold at most 10 ids")
+	if len(ids) > max {
+		return nil, errInvalid(key + " must hold at most " + strconv.Itoa(max) + " ids")
 	}
 	for _, id := range ids {
 		if !validIdentifier(id) {
-			return nil, errInvalid("invalid attachmentDraftId")
+			return nil, errInvalid("invalid " + key + " id")
 		}
 	}
 	return ids, nil
+}
+
+// decodeDraftIDs extracts an `attachmentDraftIds` array: at most
+// MaxAttachmentDrafts valid identifiers (the contract
+// list(identifier, 10) bound). A missing or null field reads as no
+// drafts.
+func decodeDraftIDs(raw map[string]json.RawMessage) ([]string, error) {
+	return decodeIDList(raw, "attachmentDraftIds", MaxAttachmentDrafts)
 }
 
 // decodeTurnTextAllowEmpty is decodeTurnText with empty text allowed
@@ -371,6 +387,48 @@ func reorderThreadQueue(d TurnDriver) Handler {
 			return Result{}, err
 		}
 		if err := d.QueueReorder(ctx, agentID, taskID, deliveryIDs); err != nil {
+			return Result{}, err
+		}
+		return Result{Status: http.StatusOK, Body: map[string]any{}}, nil
+	}
+}
+
+// queueUpdate serves POST /v1/agents/{id}/queue/update
+// `{deliveryId, text, keepAttachmentIds, attachmentDraftIds}` -> `{}`.
+// The exact codec (v1.ts "POST queue-update") requires all four keys;
+// the app client always sends them (UpdateQueuedMessageInput). Text
+// may be empty when attachments survive — the driver enforces the
+// empty-text rule, since keep counts too. The Bun route answers 204
+// empty; this host answers 200 `{}` like its other queue mutations
+// (reorder) and the Rust host.
+func queueUpdate(d TurnDriver) Handler {
+	return func(ctx context.Context, req Request) (Result, error) {
+		agentID := req.Params["id"]
+		if !validIdentifier(agentID) {
+			return Result{}, errInvalid("invalid agentId")
+		}
+		raw, err := decodeTurnBody(req.Body,
+			[]string{"deliveryId", "text", "keepAttachmentIds", "attachmentDraftIds"}, nil)
+		if err != nil {
+			return Result{}, err
+		}
+		deliveryID, err := decodeStringField(raw, "deliveryId")
+		if err != nil {
+			return Result{}, err
+		}
+		keep, err := decodeIDList(raw, "keepAttachmentIds", MaxAttachmentDrafts)
+		if err != nil {
+			return Result{}, err
+		}
+		drafts, err := decodeDraftIDs(raw)
+		if err != nil {
+			return Result{}, err
+		}
+		text, err := decodeTurnTextAllowEmpty(raw, "text")
+		if err != nil {
+			return Result{}, err
+		}
+		if err := d.QueueUpdate(ctx, agentID, deliveryID, text, keep, drafts); err != nil {
 			return Result{}, err
 		}
 		return Result{Status: http.StatusOK, Body: map[string]any{}}, nil

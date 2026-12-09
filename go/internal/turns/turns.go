@@ -1149,6 +1149,115 @@ func (d *Driver) QueueReorder(ctx context.Context, agentID, taskID string, deliv
 	return nil
 }
 
+// QueueUpdate answers POST /v1/agents/{id}/queue/update: it rewrites
+// one queued delivery's text and attachments (Bun
+// mailbox-store.updateQueuedMessage parity, Rust queue::update
+// parity). keepAttachmentIds are ids of attachments already on the
+// entry (summaries or draft ids) — an unknown id is 400; the new
+// drafts resolve first, so an unknown draft (404
+// attachment_not_found), a tampered file (400 hash_mismatch) or a
+// missing file store (400 unsupported) never touches the entry. The
+// kept and new attachments together cap at MaxAttachmentDrafts, and
+// empty text is only valid when at least one attachment survives.
+// Validation and resolution all happen before the runtime applies
+// anything, so a rejected update leaves the entry intact; the runtime
+// then applies text and attachments in one lock hold and mirrors the
+// row. An entry held by an open queue/edit session is refused (Bun
+// editedOnOtherDevice; no Go route opens such a session today, so the
+// check is defensive).
+func (d *Driver) QueueUpdate(ctx context.Context, agentID, deliveryID, text string, keep, drafts []string) error {
+	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
+		return err
+	} else if !found {
+		return ErrAgentNotFound
+	}
+	d.queueMu.Lock()
+	rt := d.queueRT
+	d.queueMu.Unlock()
+	if rt == nil {
+		return ErrQueueUnavailable
+	}
+	if len(keep)+len(drafts) > teamapi.MaxAttachmentDrafts {
+		return &teamapi.Error{Code: "invalid_request", Message: "keepAttachmentIds and attachmentDraftIds together must hold at most 10 ids", Status: 400}
+	}
+	if hasDuplicates(keep) {
+		return &teamapi.Error{Code: "invalid_request", Message: "keepAttachmentIds has duplicate ids", Status: 400}
+	}
+	if hasDuplicates(drafts) {
+		return &teamapi.Error{Code: "invalid_request", Message: "attachmentDraftIds has duplicate ids", Status: 400}
+	}
+	entry, ok := rt.Get(ctx, agentID, deliveryID)
+	if !ok || entry.Status != queue.StatusQueued {
+		return ErrDeliveryNotFound
+	}
+	if entry.Editing {
+		return &teamapi.Error{Code: "conflict", Message: "delivery is being edited", Status: 409}
+	}
+	known := make(map[string]bool, len(entry.Attachments)+len(entry.AttachmentDraftIDs))
+	for _, raw := range entry.Attachments {
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) == nil {
+			if id, _ := obj["id"].(string); id != "" {
+				known[id] = true
+			}
+		}
+	}
+	for _, id := range entry.AttachmentDraftIDs {
+		known[id] = true
+	}
+	for _, id := range keep {
+		if !known[id] {
+			return &teamapi.Error{Code: "invalid_request", Message: "keepAttachmentIds has unknown attachment id " + id, Status: 400}
+		}
+	}
+	if strings.TrimSpace(text) == "" && len(keep) == 0 && len(drafts) == 0 {
+		return &teamapi.Error{Code: "invalid_request", Message: "text is required when the delivery has no attachments", Status: 400}
+	}
+	// Resolve before applying: a failed draft never mutates the entry.
+	// The drafts stay draft ids on the entry (they are not consumed —
+	// the file store serves draft and attachment from the one record,
+	// see the turn-files lane); the worker resolves them again at turn
+	// time, so the updated entry replays with the new files. No new
+	// drafts means no file store is needed.
+	var summaries []json.RawMessage
+	if len(drafts) > 0 {
+		attachments, err := d.resolveDrafts(drafts)
+		if err != nil {
+			return err
+		}
+		summaries = make([]json.RawMessage, 0, len(attachments))
+		for _, a := range attachments {
+			raw, err := json.Marshal(a.Summary)
+			if err != nil {
+				return err
+			}
+			summaries = append(summaries, raw)
+		}
+	}
+	keepCopy := append([]string(nil), keep...)
+	if !rt.Update(ctx, agentID, deliveryID, queue.UpdateSpec{
+		Text:              &text,
+		KeepAttachmentIDs: &keepCopy,
+		NewSummaries:      summaries,
+		NewDraftIDs:       drafts,
+	}) {
+		return ErrDeliveryNotFound
+	}
+	return nil
+}
+
+// hasDuplicates reports whether a list repeats an id.
+func hasDuplicates(ids []string) bool {
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			return true
+		}
+		seen[id] = true
+	}
+	return false
+}
+
 // ActiveQueues answers agent-active-queues/list.
 func (d *Driver) ActiveQueues(ctx context.Context, agentIDs []string) (any, error) {
 	d.queueMu.Lock()
@@ -1227,7 +1336,21 @@ func (d *Driver) RunTurn(ctx context.Context, agentID string, entry queue.Entry)
 		threadID = agentID
 	}
 	timeout := queue.QueuedTurnTimeout(entry.Body) / 2
-	turnID, err := d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{Timeout: timeout})
+	opts := RunOptions{Timeout: timeout}
+	if len(entry.AttachmentDraftIDs) > 0 {
+		// A queued delivery replays with its drafts (Rust send_chat
+		// parity: it reads body attachmentDraftIds at run time).
+		// queue/update stores the drafts on the entry, so an edited
+		// delivery turns with the new files. A draft that vanished
+		// since the update fails the entry before any turn starts,
+		// and the worker reports the failure.
+		atts, err := d.resolveDrafts(entry.AttachmentDraftIDs)
+		if err != nil {
+			return queue.TurnResult{TurnID: "", ReportedError: false, Err: err}
+		}
+		opts.Attachments = atts
+	}
+	turnID, err := d.StartTurnWithOptions(ctx, agentID, threadID, text, opts)
 	if err != nil {
 		// No turn started, so no frame went out: ReportedError false
 		// lets the worker report the failure (retry card) instead of

@@ -20,12 +20,14 @@ type fakeTurnDriver struct {
 	interruptFn            func(agentID string) bool
 	queueListFn            func(ctx context.Context, agentID string) (any, error)
 	queueReorderFn         func(ctx context.Context, agentID, taskID string, deliveryIDs []string) error
+	queueUpdateFn          func(ctx context.Context, agentID, deliveryID, text string, keep, drafts []string) error
 	activeQueuesFn         func(ctx context.Context, agentIDs []string) (any, error)
 	promoteQueuedFn        func(ctx context.Context, agentID, deliveryID string) (Task, error)
 
 	lastText     string
 	lastTimeout  time.Duration
 	lastDraftIDs []string
+	lastKeepIDs  []string
 	calls        []string
 }
 
@@ -99,6 +101,17 @@ func (f *fakeTurnDriver) QueueReorder(ctx context.Context, agentID, taskID strin
 	return nil
 }
 
+func (f *fakeTurnDriver) QueueUpdate(ctx context.Context, agentID, deliveryID, text string, keep, drafts []string) error {
+	f.record("queue-update")
+	f.lastText = text
+	f.lastKeepIDs = keep
+	f.lastDraftIDs = drafts
+	if f.queueUpdateFn != nil {
+		return f.queueUpdateFn(ctx, agentID, deliveryID, text, keep, drafts)
+	}
+	return nil
+}
+
 func (f *fakeTurnDriver) ActiveQueues(ctx context.Context, agentIDs []string) (any, error) {
 	f.record("active-queues")
 	if f.activeQueuesFn != nil {
@@ -138,6 +151,7 @@ func TestTurnRoutesHonest400BeforeWiring(t *testing.T) {
 	for _, path := range []string{
 		"/v1/agent-tasks/start", "/v1/agent-tasks/send", "/v1/agent-tasks/stop",
 		"/v1/agent-thread-queue/list", "/v1/agent-thread-queue/reorder",
+		"/v1/agents/a1/queue/update",
 		"/v1/agent-active-queues/list", "/v1/agent-tasks/from-queued-message",
 		"/v1/agents/a1/messages", "/v1/agents/a1/interrupt",
 	} {
@@ -269,6 +283,71 @@ func TestTurnDriverErrorMapping(t *testing.T) {
 	res = dispatchJSON(t, router, "POST", "/v1/agent-tasks/from-queued-message", `{"agentId":"a1","deliveryId":"nope"}`)
 	if res.Status != 404 {
 		t.Errorf("unknown delivery promote status = %d, want 404", res.Status)
+	}
+}
+
+func TestQueueUpdateRoute(t *testing.T) {
+	driver := &fakeTurnDriver{}
+	router := wiredTurnRouter(t, driver)
+
+	res := dispatchJSON(t, router, "POST", "/v1/agents/a1/queue/update",
+		`{"deliveryId":"d1","text":"edited","keepAttachmentIds":["a1"],"attachmentDraftIds":["n1"]}`)
+	if res.Status != 200 {
+		t.Fatalf("queue update status = %d, want 200 (%v)", res.Status, res.Body)
+	}
+	if body, ok := res.Body.(map[string]any); !ok || len(body) != 0 {
+		t.Fatalf("queue update body = %+v, want {}", res.Body)
+	}
+	if len(driver.calls) == 0 || driver.calls[len(driver.calls)-1] != "queue-update" {
+		t.Fatalf("calls = %v, want queue-update last", driver.calls)
+	}
+	if driver.lastText != "edited" || len(driver.lastKeepIDs) != 1 || driver.lastKeepIDs[0] != "a1" ||
+		len(driver.lastDraftIDs) != 1 || driver.lastDraftIDs[0] != "n1" {
+		t.Fatalf("driver args = text %q keep %v drafts %v, want edited [a1] [n1]",
+			driver.lastText, driver.lastKeepIDs, driver.lastDraftIDs)
+	}
+
+	// The exact codec requires all four keys.
+	for _, body := range []string{
+		`{"deliveryId":"d1","text":"x","keepAttachmentIds":[]}`,
+		`{"deliveryId":"d1","text":"x","attachmentDraftIds":[]}`,
+		`{"deliveryId":"d1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":[],"extra":1}`,
+		`{"deliveryId":"d1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":"n1"}`,
+	} {
+		if res := dispatchJSON(t, router, "POST", "/v1/agents/a1/queue/update", body); res.Status != 400 {
+			t.Errorf("body %s status = %d, want 400", body, res.Status)
+		}
+	}
+	// 11 draft ids break the contract bound.
+	var sb strings.Builder
+	sb.WriteString(`{"deliveryId":"d1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":[`)
+	for i := 0; i < 11; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(`"n"`)
+	}
+	sb.WriteString(`]}`)
+	if res := dispatchJSON(t, router, "POST", "/v1/agents/a1/queue/update", sb.String()); res.Status != 400 {
+		t.Errorf("11 draftIds status = %d, want 400", res.Status)
+	}
+	// A bad agent id in the path is 400; empty text rides through to
+	// the driver (it decides the empty-text rule, since keep counts).
+	if res := dispatchJSON(t, router, "POST", "/v1/agents/a!b/queue/update",
+		`{"deliveryId":"d1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":[]}`); res.Status != 400 {
+		t.Errorf("bad agentId status = %d, want 400", res.Status)
+	}
+	if res := dispatchJSON(t, router, "POST", "/v1/agents/a1/queue/update",
+		`{"deliveryId":"d1","text":"","keepAttachmentIds":[],"attachmentDraftIds":[]}`); res.Status != 200 {
+		t.Errorf("empty text status = %d, want 200 (driver decides)", res.Status)
+	}
+	// A driver error passes through with its status.
+	driver.queueUpdateFn = func(ctx context.Context, agentID, deliveryID, text string, keep, drafts []string) error {
+		return ErrDeliveryNotFound
+	}
+	if res := dispatchJSON(t, router, "POST", "/v1/agents/a1/queue/update",
+		`{"deliveryId":"nope","text":"x","keepAttachmentIds":[],"attachmentDraftIds":[]}`); res.Status != 404 {
+		t.Errorf("unknown delivery status = %d, want 404", res.Status)
 	}
 }
 
