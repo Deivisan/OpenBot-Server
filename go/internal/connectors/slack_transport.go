@@ -191,6 +191,12 @@ func (r *Registry) slackDriverForLocked(conn *MessagingConnection) *SlackDriver 
 		// UploadBytes). Nil means no Slack Web API and the files
 		// are skipped honestly.
 		driver.uploadBytes = api.UploadBytes
+		// The display-name seam rides the driver too: history
+		// entries resolve their authors through it (Bun
+		// SlackAdapter.authorName, cached on the registry).
+		driver.nameOf = func(ctx context.Context, userID string) string {
+			return r.slackUserName(ctx, conn.WorkspaceID, userID)
+		}
 	}
 	// The driver carries the connection's missing scopes, or
 	// RegisterDriver's Connection rebuild drops what identify
@@ -260,9 +266,8 @@ func (r *Registry) slackLinkTitle(conn *MessagingConnection, msg *slackInboundMe
 }
 
 // slackAuthorName is the display name of a Slack message author:
-// Slack events carry no name, so the author id stands in (Bun
-// resolves it through users.info; the Go driver has no name lookup
-// yet).
+// the users.info name resolved by receiveSlackMessage, else the
+// author id (Bun authorName with the same fallback).
 func slackAuthorName(msg *slackInboundMessage) string {
 	if msg.authorName != "" {
 		return msg.authorName
@@ -344,6 +349,17 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	draftIDs, skipped := r.slackDownloadFiles(ctx, conn, msg.files)
 	if note := missingFilesNote(skipped); note != "" {
 		text = text + "\n\n" + note
+	}
+	// Resolve the author's display name and the mentioned users
+	// (Bun #receive: authorName with a 5s deadline, mentionNames
+	// with 1.5s; both fall back to the id). The link title below
+	// uses the author name, and the turn text carries @name.
+	nameCtx, cancel := context.WithTimeout(ctx, slackReceiveNameTimeout)
+	msg.authorName = r.slackUserName(nameCtx, conn.WorkspaceID, msg.authorID)
+	cancel()
+	if names := r.slackMentionNames(ctx, conn.WorkspaceID, msg.mentionedUserIDs); len(names) > 0 {
+		msg.text = slackWithMentionNames(msg.text, names)
+		text = slackWithMentionNames(text, names)
 	}
 	// The prompt context rides the turn (Bun messagingPromptText
 	// via MessagingThreads.prepare): the earlier messages of the

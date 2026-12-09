@@ -13,10 +13,10 @@ import (
 // slack-driver.ts, fork pin e65d5921e7): conversations.replies on
 // the thread, limit 100, keeping the messages before beforeId and
 // after afterId, skipping the bot's own posts and bot messages.
-// The entries feed the Bun earlier-messages block. The author name
-// is the user id: Bun resolves display names via users.info, the
-// Go host does not (the turn already uses the id as the Slack
-// author name).
+// The entries feed the Bun earlier-messages block. The author
+// names resolve through users.info (Bun #entries calls #author
+// per message, and mentionNames for the @ids in the texts); a
+// lookup that fails leaves the id, never the history.
 
 // slackHistoryLimit is the Bun HISTORY_LIMIT for one history read.
 const slackHistoryLimit = 100
@@ -98,6 +98,37 @@ func (d *SlackDriver) History(ctx context.Context, channelID, threadKey, afterID
 		right, _ := strconv.ParseFloat(entries[j].id, 64)
 		return left < right
 	})
+	if d.nameOf != nil {
+		// Resolve the authors and the mentioned users (Bun
+		// #entries: #author per message, mentionNames over the
+		// thread's texts). A lookup that fails leaves the id.
+		seen := map[string]bool{}
+		var ids []string
+		for i := range entries {
+			if entries[i].authorName != "" && !seen[entries[i].authorName] {
+				seen[entries[i].authorName] = true
+				ids = append(ids, entries[i].authorName)
+			}
+			for _, id := range slackPlainMentionIDs(entries[i].text) {
+				if !seen[id] {
+					seen[id] = true
+					ids = append(ids, id)
+				}
+			}
+		}
+		names := map[string]string{}
+		for _, id := range ids {
+			if name := d.nameOf(ctx, id); name != "" && name != id {
+				names[id] = name
+			}
+		}
+		for i := range entries {
+			if name, ok := names[entries[i].authorName]; ok {
+				entries[i].authorName = name
+			}
+			entries[i].text = slackWithMentionNames(entries[i].text, names)
+		}
+	}
 	return entries, nil
 }
 

@@ -61,7 +61,11 @@ type SlackDriver struct {
 	// URL (SlackWebAPI.UploadBytes when the API is wired); nil
 	// means no Slack Web API and answer files are skipped.
 	uploadBytes func(ctx context.Context, url string, bytes []byte, mimeType string) error
-	logf        func(format string, args ...any)
+	// nameOf resolves a Slack user id to its display name
+	// (Registry.slackUserName when the API is wired); nil means
+	// the id stands in.
+	nameOf func(ctx context.Context, userID string) string
+	logf   func(format string, args ...any)
 }
 
 // NewSlackDriver builds the driver for a workspace. A nil call means

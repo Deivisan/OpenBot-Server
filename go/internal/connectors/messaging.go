@@ -476,6 +476,11 @@ type Registry struct {
 	// against it. Memory-only; a workspace without one skips the
 	// check.
 	slackAppIDs map[string]string
+	// slackUserNames caches Slack display names per workspace+user
+	// (Bun SlackAdapter.#names): users.info answers, kept for the
+	// registry lifetime — no TTL. Keys are workspace + "\x00" +
+	// user. Memory-only.
+	slackUserNames map[string]string
 	// discordAppIDs holds the Discord app id of each guild, opened
 	// from the grant (Bun identity.appId, and DiscordAdapter
 	// #identify reports it as the bot user id). Memory-only; a
@@ -561,6 +566,7 @@ func NewRegistry() *Registry {
 		slackBotIDs:          map[string]string{},
 		slackIdentifyRetries: map[string]*slackIdentifyRetry{},
 		slackAppIDs:          map[string]string{},
+		slackUserNames:       map[string]string{},
 		discordAppIDs:        map[string]string{},
 		slackTurnOrigins:     map[string]slackTurnOrigin{},
 		slackStops:           map[string]*slackPendingStop{},
