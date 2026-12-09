@@ -67,6 +67,7 @@ type Daemon struct {
 	speech     *voice.SpeechService
 	connectors *connectors.Service
 	push       *push.Service
+	notices    *NoticeProducer
 	queue      *queue.Runtime
 	routines   *routines.Store
 	vault      *vault.Vault
@@ -198,12 +199,19 @@ func New(cfg Config) (*Daemon, error) {
 	// exists (built below, once the files store is ready); until then
 	// they go to the log.
 	d.ctx, d.cancel = context.WithCancel(context.Background())
+	// Thread notices: turn-completed events become push notices
+	// (Bun parity, gate on threadReplies in the push service). The
+	// producer is a no-op when push or the store is nil.
+	d.notices = NewNoticeProducer(d.push, d.sqlStore, d.logf)
 	d.turns = turns.New(turns.Options{
 		Version: cfg.Version,
 		WorkDir: cfg.WorkDir,
 		Store:   d.sqlStore,
 		Files:   d.files,
 		Emit: func(ev turns.Event) {
+			if d.notices != nil {
+				d.notices.OnTurnEvent(d.ctx, ev)
+			}
 			if d.remoteGlue != nil {
 				d.remoteGlue.EmitTurnEvent(ev)
 				return
