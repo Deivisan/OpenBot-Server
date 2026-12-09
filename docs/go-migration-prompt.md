@@ -730,3 +730,49 @@ esta API); prova viva contra a CentralAuth real (depois do deploy).
 4. `MachineToken()` retorna o token armazenado sem rede; o bridge deve
    chamar `Register` no startup (paridade Rust `prepare`) em vez de
    confiar só no armazenado?
+
+### 2026-12-08 — Remoção do relay Codex / live voice — lane `deivinho/go-remove-codex`
+
+Decisão do dono (`84d22ff`, `docs/go-wave2-scope-addendum.md`): teste no
+aparelho POCO X7 Pro provou que a conta ChatGPT Go recebe 404 no endpoint
+realtime do Codex (só Plus/Pro/Business/Edu/Enterprise têm direito).
+Codex desinstalado do aparelho, credencial apagada, Server #23 fechada.
+**A exceção à regra "só opencode" está revogada; o relay Codex saiu da
+árvore do host Go.**
+
+Removido (merges `dd74fc4` + `4634f11` revertidos em conteúdo):
+`go/internal/voice/codex.go` (+ testes), `go/internal/voice/livevoice.go`
+(+ teste), `go/internal/teamapi/livevoice.go` (+ teste) — o cliente
+Codex app-server JSON-RPC, o relay de live voice e as rotas
+`POST /v1/live-voice/start|stop` e
+`GET|POST /v1/admin/providers/accounts/live-voice[/update]`. No
+`teamapi`: entradas `live-voice-v1` e `live-voice-account-v1` fora do
+manifesto de capabilities e as 4 rotas fora de `routes()`; o mapeamento
+`*voice.Error` → `*teamapi.Error` FICA, porque vive em
+`teamapi/speech.go` e serve a rota `POST /v1/voice/speak`, não o relay.
+No daemon: campo `liveVoice`, `LiveVoiceReady()`, `probeLiveVoice()`,
+o attach `WithLiveVoice` e o `acpRelay` inteiro (a delegação
+`ask_agent` → `turns.RunOnceAgent` morre junto; o `turns.Driver` fica
+— é o caminho de chat). No `daemon_test.go`: a checagem de
+`live-voice-v1` não-anunciada, o bloco de settle do probe e o
+`TestACPRelayEmptyRequest` (testavam código removido — apagados, não
+adaptados). Comentários que citavam o relay/`acpRelay` reescritos em
+`turns.go`, `turns/doc.go` e `teamapi/turns.go`.
+
+**Fica, justificado:** os campos `codexLive`/`codexLiveVoice` em
+`go/internal/voice/speech_settings.go` (+ fixtures em
+`speech_service_test.go`) — são compatibilidade de schema com o
+arquivo de settings do Bun (`ipc-voice.ts`); `SpeechService.Speak`
+nunca os lê, então são inertes, e removê-los faria o host Go
+descartar/alterar campos de um settings escrito pelo Bun (P0:
+mesmos stores, read+write). Se o dono quiser o schema limpo, é
+remoção separada.
+
+**Histórico preservado (não apagado):** as entradas do Progresso que
+citam o relay/`acpRelay` (turn driver) e a descrição do item 2 no
+adendo wave2, que já carrega a nota de supersede do `84d22ff`.
+`docs/acp-rust.md` cita `cola-io/codex-acp`, um facade ACP de
+terceiros sem relação com o relay — fora do escopo desta remoção.
+
+**Não verificado por build nesta lane (write-only); o coordenador roda
+`gofmt` + `go vet` + `go test` após o merge.**
