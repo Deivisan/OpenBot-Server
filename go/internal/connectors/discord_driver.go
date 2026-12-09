@@ -267,22 +267,7 @@ func discordClip(text string) string {
 // with the markdown content, the reply target, and no buttons. It
 // returns the created message id.
 func (d *DiscordDriver) Post(ctx context.Context, channelID, replyTo, markdown string) (string, error) {
-	res, err := d.call(ctx, map[string]any{
-		"op":        "createMessage",
-		"guildId":   d.guildID,
-		"channelId": channelID,
-		"content":   discordClip(markdown),
-		"replyTo":   nullableString(replyTo),
-		"buttons":   []any{},
-	})
-	if err != nil {
-		return "", err
-	}
-	id, _ := discordResponseID(res)
-	if id == "" {
-		return "", errors.New("discord: createMessage returned no message id")
-	}
-	return id, nil
+	return d.postMessage(ctx, channelID, replyTo, markdown, nil)
 }
 
 // PostButtons sends a message with buttons (Bun post with
