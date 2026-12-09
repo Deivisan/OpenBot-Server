@@ -256,6 +256,20 @@ func New(cfg Config) (*Daemon, error) {
 		WorkDir: cfg.WorkDir,
 		Store:   d.sqlStore,
 		Files:   d.files,
+		// Every turn runs on its own ACP client: install the
+		// pending-approval hook on each one, so a Telegram card
+		// is posted when a turn waits on the user. The daemon's
+		// long-lived d.acp never runs turns, so hooking it alone
+		// would never fire — and answering must go through the
+		// request's own client (PendingRequest.Respond), never
+		// d.acp.
+		NewClient: func() *acp.Client {
+			c := acp.NewFromEnv(cfg.Version)
+			if d.connectors != nil {
+				c.OnPending = d.connectors.Messaging.HandlePendingApproval
+			}
+			return c
+		},
 		Emit: func(ev turns.Event) {
 			if d.notices != nil {
 				d.notices.OnTurnEvent(d.ctx, ev)

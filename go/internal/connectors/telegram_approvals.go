@@ -58,6 +58,7 @@ const telegramApprovalTTL = 600 * time.Second
 // both tokens (accept/decline) name the same entry.
 type telegramPendingApproval struct {
 	requestID     json.RawMessage
+	request       *acp.PendingRequest // answers through its own client; nil in tests that use ApprovalResponder
 	agentID       string
 	connectionID  string // Telegram chat id the card was posted to
 	threadKey     string
@@ -202,6 +203,7 @@ func (r *Registry) telegramRegisterApproval(req *acp.PendingRequest, origin tele
 	r.telegramSweepApprovals(r.now())
 	entry := &telegramPendingApproval{
 		requestID:     req.ID,
+		request:       req,
 		agentID:       req.AgentID,
 		connectionID:  origin.chatID,
 		threadKey:     origin.threadKey,

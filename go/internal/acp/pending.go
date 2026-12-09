@@ -69,7 +69,22 @@ type PendingRequest struct {
 	Locations []string
 	Options   []PendingOption
 
+	// client is the ACP client holding this request: the turn
+	// driver's per-turn client, not the daemon's long-lived one.
+	// Respond answers through it.
+	client *Client
+
 	timer *time.Timer
+}
+
+// Respond answers the held request through the client that holds
+// it: accept picks the first allow option, anything else the first
+// reject option (see RespondToApproval).
+func (p *PendingRequest) Respond(decision string) error {
+	if p.client == nil {
+		return fmt.Errorf("acp: pending request has no client")
+	}
+	return p.client.RespondToApproval(p.ID, decision)
 }
 
 func (p *PendingRequest) stopTimer() {
@@ -290,6 +305,7 @@ func (c *Client) registerPending(params json.RawMessage, id json.RawMessage) boo
 		RawInput:   parsed.ToolCall.RawInput,
 		Locations:  locations,
 		Options:    options,
+		client:     c,
 	}
 	if !c.holdLive(entry.IsQuestion()) {
 		return false

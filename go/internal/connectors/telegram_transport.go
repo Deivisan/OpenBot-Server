@@ -1065,13 +1065,26 @@ func (r *Registry) resolveTelegramCallback(ctx context.Context, conn *MessagingC
 		messageID = action.messageID
 	}
 	ok := true
-	if r.ApprovalResponder == nil {
-		ok = false
-	} else if err := r.ApprovalResponder(ctx, entry.requestID, action.decision); err != nil {
-		ok = false
-		if r.Logf != nil {
-			r.Logf("connectors: telegram approval answer for chat=%s failed: %v", conn.WorkspaceID, err)
+	if r.ApprovalResponder != nil {
+		if err := r.ApprovalResponder(ctx, entry.requestID, action.decision); err != nil {
+			ok = false
+			if r.Logf != nil {
+				r.Logf("connectors: telegram approval answer for chat=%s failed: %v", conn.WorkspaceID, err)
+			}
 		}
+	} else if entry.request != nil {
+		// No explicit responder: answer through the client that
+		// holds the request (the turn driver's per-turn client —
+		// never the daemon's long-lived d.acp, which holds no
+		// turn requests at all).
+		if err := entry.request.Respond(action.decision); err != nil {
+			ok = false
+			if r.Logf != nil {
+				r.Logf("connectors: telegram approval answer for chat=%s failed: %v", conn.WorkspaceID, err)
+			}
+		}
+	} else {
+		ok = false
 	}
 	outcome := telegramApprovalOutcome(action.decision, action.actorID, ok)
 	_ = driver.Edit(ctx, conn.WorkspaceID, messageID, entry.text+"\n"+outcome)

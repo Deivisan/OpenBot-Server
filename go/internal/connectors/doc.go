@@ -70,8 +70,12 @@
 // user who started the turn is dropped. The stop button has no
 // producer yet — Bun mints it on the "working" status post, and
 // this host posts no working message — so stop taps are answered
-// and dropped. The daemon wires OnPending, ApprovalResponder (to
-// the ACP client) and the turn driver; questions (non-permission
+// and dropped. The daemon installs OnPending on every per-turn
+// ACP client (turns.Options.NewClient); the tap answers through
+// the request's own client (PendingRequest.Respond) — the
+// daemon's long-lived ACP client never runs turns, so answering
+// through it would never reach the held request. ApprovalResponder
+// is the test seam for the same answer. Questions (non-permission
 // prompts) never get a card.
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
