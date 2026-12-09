@@ -277,17 +277,18 @@ func decodeServerMessage(data []byte) (*serverMessage, error) {
 		// float-tolerantly — a fractional value truncates — so a
 		// relay that sends 2.5 does not poison the whole message.
 		if rawRetry, present := raw["retryAfter"]; present {
-			var num json.Number
-			if err := json.Unmarshal(rawRetry, &num); err != nil {
+			// A JSON string decodes into json.Number as the
+			// string itself ("3" would parse as 3), so decode
+			// into any first and only accept a real number.
+			var v any
+			if err := json.Unmarshal(rawRetry, &v); err != nil {
 				return nil, errInvalidIngressMessage
 			}
-			if v, err := num.Int64(); err == nil {
-				msg.RetryAfter = int(v)
-			} else if f, err := num.Float64(); err == nil {
-				msg.RetryAfter = int(f)
-			} else {
+			f, ok := v.(float64)
+			if !ok {
 				return nil, errInvalidIngressMessage
 			}
+			msg.RetryAfter = int(f)
 		}
 		return msg, nil
 	case "error":
