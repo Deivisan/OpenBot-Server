@@ -187,7 +187,16 @@ func New(cfg Config) (*Daemon, error) {
 		if acc, ok := cfg.Account.(ingress.Account); ok {
 			ing := ingress.New(ingress.Config{Account: acc, Logf: d.logf})
 			svc.Messaging.TelegramReady = ing.Available
-			ing.OnDelivery = svc.Messaging.NoteTelegramDelivery
+			// TelegramCall before Acquire: a delivery can arrive
+			// as soon as the run loop starts.
+			svc.Messaging.TelegramCall = ing.Call
+			// Never synchronous in the read loop:
+			// HandleTelegramDelivery calls ing.Call, which waits
+			// for the telegram-call-result only the read loop
+			// receives — synchronous would deadlock the ingress.
+			ing.OnDelivery = func(d ingress.Delivery) {
+				go svc.Messaging.HandleTelegramDelivery(context.Background(), d)
+			}
 			d.telegramIngress = ing
 			ing.Acquire() // hold for the host lifetime; Close stops it
 		}
