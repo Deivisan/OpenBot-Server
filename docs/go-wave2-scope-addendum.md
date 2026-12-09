@@ -79,3 +79,18 @@ dos `*-check.ts` do Bun e runner equivalente em `scripts/verify-go.sh`.
 Registre progresso datado em `docs/go-migration-prompt.md` a cada fase.
 Dúvida de produto (contrato novo, provider além do escopado acima):
 `PERGUNTA ao orquestrador:` no Progresso — não decida sozinho.
+
+## Atualização 2026-12-08 (noite) — item 2 (live voice/Codex) REMOVIDO do escopo
+
+Decisão do dono, após teste real no aparelho POCO X7 Pro: a conta ChatGPT Go
+não tem direito ao endpoint de realtime do Codex
+(`POST /backend-api/codex/realtime/calls` → 404 Not Found; a doc oficial
+limita ChatGPT Voice a Plus/Pro/Business/Edu/Enterprise). O wiring Bun foi
+implantado, gated e provado até a recusa da OpenAI; ainda assim o dono
+decidiu **não usar**: Codex desinstalado do aparelho, credencial apagada,
+envs removidas do conf.
+
+Portanto: **o item 2 acima está superseded — não implemente delegação Codex
+nem live voice no host Go.** A exceção à regra "só opencode" está revogada.
+Os demais itens (1 speech/TTS, 3 badge, 4 contas reais, 5 higiene) seguem
+valendo. Issue Server #23 fechada como removida do escopo.
