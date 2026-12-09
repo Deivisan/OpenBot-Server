@@ -650,6 +650,7 @@ func New(cfg Config) (*Daemon, error) {
 	// (Bun parity, gate on threadReplies in the push service). The
 	// producer is a no-op when push or the store is nil.
 	d.notices = NewNoticeProducer(d.push, d.sqlStore, d.logf)
+	var agentEventsApplyWiring *remote.AgentEventsApplyWiring
 	d.turns = turns.New(turns.Options{
 		Version: cfg.Version,
 		WorkDir: cfg.WorkDir,
@@ -671,6 +672,9 @@ func New(cfg Config) (*Daemon, error) {
 			if d.memoryReview != nil && ev.Type == "turn-completed" && ev.Status == turns.StatusCompleted && !ev.Quiet {
 				d.memoryReview.NoteTurnEnded(ev.AgentID, true, false)
 			}
+			if ev.Type == "turn-completed" && agentEventsApplyWiring != nil {
+				agentEventsApplyWiring.EmitSnapshot(d.ctx)
+			}
 			if d.remoteGlue != nil {
 				d.remoteGlue.EmitTurnEvent(ev)
 				return
@@ -680,6 +684,9 @@ func New(cfg Config) (*Daemon, error) {
 		Logf: d.logf,
 	})
 	d.router.WithTurnDriver(d.turns)
+	agentEventsApplyWiring = remote.NewAgentEventsApplyWiring(d.turns)
+	agentEventsApplyWiring.ResolveGlue = func() *remote.Glue { return d.remoteGlue }
+	agentEventsApplyWiring.Logf = d.logf
 	if attachment := d.router.WithPromptsExt(teamapi.PromptsExtDeps{UserAnswerTurnProjector: true}); len(attachment.Announced) > 0 {
 		d.logf("daemon: prompts ext attached: %v", attachment.Announced)
 	}
@@ -939,6 +946,9 @@ func New(cfg Config) (*Daemon, error) {
 	if announced := agentEventsWiring.Attach(d.router, d.sqlStore); len(announced) > 0 {
 		d.logf("daemon: agent events attached: %v", announced)
 	}
+	if attached := agentEventsApplyWiring.Attach(d.router, nil, d.sqlStore); len(attached.Announced) > 0 {
+		d.logf("daemon: agent events apply attached: %v", attached.Announced)
+	}
 	if announced := d.router.WithHostAnalytics(d.sqlStore); len(announced) > 0 {
 		d.logf("daemon: analytics capabilities announced: %v", announced)
 	}
@@ -1120,6 +1130,7 @@ func New(cfg Config) (*Daemon, error) {
 		})
 		if d.remoteGlue != nil {
 			d.remoteGlue.SetPeerCapabilitiesHook(d.turns.NoteClientCapabilities)
+			agentEventsApplyWiring.AttachGlue(d.remoteGlue)
 			d.remoteGlue.SetInstanceBinary(d.router.InstanceTransferSvc())
 			d.remoteGlue.ChannelImageApplyWirePicture(channelPicture, d.router)
 			if emailFilesSvc != nil {

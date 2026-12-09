@@ -2515,3 +2515,54 @@ cinco facets de ui-block (transporte do hold no MCP bridge), `context-usage` +
 `openbot-credits-events` (só o `usage-changed` do reader foi ligado), e
 queue-hold/welcome/member-leave (lifecycle/caller ausentes). Gate
 `scripts/go-gate.sh --full` verde no commit da onda.
+
+### 2026-12-09 — ondas 6/7: 250 capabilities (p10 88,1%), gate `--full` verde
+
+Ondas 6/7 fechadas: **249 anunciadas** no dump das ondas (`57e9dcc`) →
+**250** com o provider de `queue-hold-v1` (`de68bd6`); `a794947` atualiza o
+estado no `AGENTS.md`. Régua do dono: **p9 120/135 (88,9%) · p10 171/194
+(88,1%)**. Inventário re-auditado por linha: **DONE 189 · PARTIAL 51 ·
+MISSING 47** (287). Gate `scripts/go-gate.sh --full` verde; delta vs. wave-4
+(193): +56 strings, zero remoções.
+
+Fechadas com produtor real e anúncio: as 5 facets de ui-block
+(`ui-block-auto-answer-v1`, `ui-block-health-v1`, `ui-block-location-v1`,
+`ui-block-preview-edit-v1`, `ui-block-vault-v1`, attach final via
+`UiBlockFinalWiring`); `context-compact-v1`/`context-reset-v1` +
+`chat-history-v1` (sessões ACP vivas via `ContextSessionWiring`, com
+`prompt-detail-v1`/`prompt-multi-select-v1` e `reasoning-efforts-v1`
+juntos); agent-create/import (`agent-create-operation-v1`,
+`agent-welcome-v1`, `agent-import-v1`/`-v2`, `hermes-import-v1`,
+`agent-turn-retry-v1`); marketplace remoto (conta/bearer ligado;
+import/hermes DONE); email IMAP/SMTP com sync/suggest/files (8/9 strings
+do módulo anunciam — core `email-v1`, `crm-v1` e `email-drafts-v1` retidos
+atrás de attestations de produtor); MCP fechado 4/4 (`mcp-servers-v1` +
+`mcp-access-v1`/`mcp-sign-in-v1`/`mcp-sign-in-app-v1`, producers
+persistentes + OAuth); routine markers (`routine-flows-v1`,
+`routine-recovery-v1`, `routine-results-v1` DONE via `RoutinesRestWiring` +
+`routine-event-markers`/`routine-run-event-markers`; flow-stop, run-command
+e results-whatsapp servidos mas não anunciados); WhatsApp working
+(`whatsapp-working-message-v1` quando o producer whatsmeow está Live);
+channel picture (`channel-picture-v1` pelo REF dispatch) +
+`file-request-id-v1`; providers markers (`local-providers`/`-v2`/`-v3`,
+`open-providers-v1`, `opencode`, `provider-many-accounts-v2` como markers).
+
+Seguem gated/honestos (sem produtor, sem anúncio): media generator/video
+(sem registry — satellites de workflow media e `video-generation-v1` com
+seams nil); host destrutivo (restart/update/release/owner-transfer/audit/
+safe-mode — decisão do dono); providers reais sob o lock opencode-only
+(2 DONE · 22 PARTIAL · 6 MISSING: markers anunciam, contas reais gated);
+live-activity nativa servida mas nunca anunciada por política (produtor
+nativo ausente); `queue-hold-sign-in-v1` gated (o `queue-hold-v1` fechou
+via provider, o sign-in não); writers memory/delta sem fonte completa
+(`conversation-delta-item-type-v1` aguarda a fonte de streaming — Lote C;
+`context-usage-v1` sem token usage do ACP; `memory-changes-v1` fechou com
+o writer ligado, `agent-memory-source-v1` segue PARTIAL); browser secret
+headless (`browser-secret-vault-v1` sem registry de segredo pendente,
+`browser-vault-skip-v1` sem takeover producer); near-payment/hosted-site
+(sem serviço de wallet NEAR; sem método sites no CentralAuth).
+
+Commits: `57e9dcc` (ondas 6-7, 249) · `de68bd6` (queue-hold provider +
+reaudit de baseline, 250) · `a794947` (estado no AGENTS). Detalhe por
+módulo: [`docs/go-parity-inventory.md`](go-parity-inventory.md) §4/§6/§10–§11
+e relatórios em [`docs/lanes/`](lanes/).

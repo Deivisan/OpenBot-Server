@@ -1,13 +1,19 @@
-# Handoff — branch `go` após as ondas 5–7 (2026-12-09)
+# Handoff — branch `go` após as ondas 5–8 (2026-12-09)
 
-Ponto de retomada para continuar do PC. As ondas 6/7 estão na árvore e o
-gate `--full` fechou **verde** com dump real: **249 capabilities** anunciadas
-(+`sync-v1` com bridge = 250), p9 **120/135 (88,9%)**, p10 **170/194
-(87,6%)**. Os snapshots 228/243 abaixo ficam como histórico das auditorias
-intermediárias; o estado atual é o gate verde.
-
-- Branch: `go` (worktree PC); wave 5 commitada em `943ae44`, waves 6/7 no
-  commit da frente
+Ponto de retomada para continuar do PC. As ondas 6/7 foram commitadas
+(`57e9dcc`/`de68bd6`) e pushadas em `a794947` (`HEAD == origin/go`); a onda 8
+(`docs/lanes/wave-2026-12-09g.md`, 10 lanes sobre `a794947`) está em curso
+sobre essa base. O gate `--full` fechou **verde** na medição da lane
+`gate_verify` (2026-12-09T16:00:24-03:00) com dump real: **253 capabilities**
+anunciadas (+1 bridge-only, +2 absent markers no log do gate), p9
+**121/135 (89,6%)**, missing 14; p10 **174/194 (89,7%)**, missing 20; extras
+82. Os snapshots 228/243/249/250 abaixo ficam como histórico das auditorias
+intermediárias. Ressalva: o HEAD commitado dizia "249 capabilities green"
+(`a794947`) e o dump de 250 (gate-wave7c, 15:58 -03:00) já era pós-close; os
+253 do `gate_verify` foram medidos sobre a árvore **com WIP de lanes irmãs da
+onda 8 em voo** — o verde vale para a árvore no momento da execução, e o
+orquestrador deve re-rodar o gate sobre a árvore final antes de commitar esse
+WIP (ver `docs/lanes/gate_verify.md`).
 - Worktree: `~/Projetos/.wt/server-go` no celular; no PC
   `~/Projetos/OpenBot-Server-worktrees/go` (árvore Go em `go/`)
 - Base shipped (rollback): branch `bun` @ `2db64f5`
@@ -18,12 +24,13 @@ intermediárias; o estado atual é o gate verde.
 
 | Métrica | Valor |
 |---|---|
-| **Atual (waves 6/7, gate verde)** | **249** anunciadas sem conta (+1 só-bridge = 250); p9 **120/135 (88,9%)**, missing 15; p10 **170/194 (87,6%)**, missing 24 |
+| **Atual (onda 8, `gate_verify`, gate verde)** | **253** anunciadas sem conta (+1 bridge-only, +2 absent markers); p9 **121/135 (89,6%)**, missing 14; p10 **174/194 (89,7%)**, missing 20; extras 82 |
+| Commitado e pushado (`a794947`, ondas 6/7) | **249** anunciadas no commit; dump pós-close gate-wave7c = **250** (+`queue-hold-v1`); p9 120/135 (88,9%), missing 15; p10 171/194 (88,1%), missing 23 (22 server-mode) |
 | Base commitada (`943ae44`, wave 5) | **211** anunciadas; p9 95/135; p10 138/194; gate verde naquela árvore |
 | Snapshot audit_wave6 (histórico) | **228**; p9 109/135; p10 155/194 |
 | Snapshot audit_wave7 (histórico) | **243**; p9 117/135; p10 166/194 |
-| Inventário 287 codecs | wave-4: 155/58/74 → wave-6: **175/50/62** → wave-7: **184/47/56** (+7 ELECTRON-ONLY); zero regressões de anúncio |
-| Gate (árvore atual) | **VERDE** — `./scripts/go-gate.sh --full`, dump real de 249 |
+| Inventário 287 codecs | wave-4: 155/58/74 → wave-6: **175/50/62** → wave-7: **184/47/56** → medição 250: **190/51/46** (+7 ELECTRON-ONLY, `docs/lanes/inventory_250.md`); zero regressões de anúncio. Re-medição do inventário sobre o dump 253 ainda pendente do commit da onda 8 |
+| Gate (árvore medida por `gate_verify`) | **VERDE** — `./scripts/go-gate.sh --full` em 2026-12-09T16:00:24-03:00, 1ª execução, exit 0; dump real de 253 (árvore com WIP da onda 8 — re-rodar antes do commit, ver ressalva acima) |
 | Host idle (auditoria anterior) | ~30 MB RSS, ~0,1 s startup |
 
 `-race` não roda no aparelho: ThreadSanitizer aborta com `unsupported VMA
@@ -33,16 +40,74 @@ oficial continua sem ele.
 
 ### Gate atual — verde
 
-`./scripts/go-gate.sh --full` fechou **verde** (gofmt limpo, vet limpo,
-todos os pacotes ok, dump real de **249**). Os snapshots 228/243 foram
-medições intermediárias de árvore móvel e ficam como histórico nas
-auditorias `docs/lanes/audit_wave6.md` e `audit_wave7.md`.
+`./scripts/go-gate.sh --full` fechou **verde na 1ª execução** na medição de
+`gate_verify` (2026-12-09T16:00:24-03:00 → 16:00:55-03:00): host=pc
+(`nproc=16`, `GOMAXPROCS=8`), `gofmt -l` vazio, `go mod verify` ok,
+`go vet ./...` ok, `go test ./... -count=1` ok (**30 pacotes `ok`, 0
+`FAIL`**, 1 pacote sem testes: `cmd/openbot-go-hostd`), build do hostd ok,
+capability dump ok (253 linhas em `caps.txt`), parity coverage ok:
+p9 121/135 (89,6%), missing 14; p10 174/194 (89,7%), missing 20; extras 82
+(saída literal em `docs/lanes/gate_verify.md`). Os snapshots 228/243/249/250
+foram medições intermediárias de árvore móvel e ficam como histórico nas
+auditorias `docs/lanes/audit_wave6.md`, `audit_wave7.md` e no dump
+gate-wave7c (`docs/lanes/inventory_250.md`).
 
-Próximos alvos para 100%: produtores que faltam (media generator,
-workflow media ×11, host destrutivo com decisão do dono, providers reais
-sob o lock opencode-only, live-activity nativa, queue-hold sign-in,
-memory/delta writers sem fonte) e smoke on-device dos overrides de
-conector/browser.
+Próximos alvos para 100%: os 20 missing do p10 abaixo (produtores que faltam,
+não fiação trivial), o commit da onda 8 após gate fresco sobre a árvore
+final, e smoke on-device dos overrides de conector/browser.
+
+### Missing restantes (p10: 20; p9: 14)
+
+Lista literal da régua no gate `gate_verify`: `agent-analytics`,
+`agent-error-link-v1`, `agent-publish-v1`, `browser-secret-vault-v1`,
+`browser-vault-skip-v1`, `context-usage-v1`, `conversation-delta-item-type-v1`,
+`host-analytics`, `hosted-site-event-markers`, `near-payment-v1`,
+`openbot-credits-events-v1`, `phone-feedback-v1`, `queue-hold-sign-in-v1`,
+`remote-desktop`, `setting-link-markers-v1`, `video-generation-v1`,
+`workflows-media-account-v1`, `workflows-media-clips-v1`,
+`workflows-media-size-v1`, `workflows-media-transparent-v1`.
+São honestos — **nenhum dos 20 anuncia sem fonte** (regra do repo); a régua
+conta 20, mas **19 são server-mode** e 1 é ELECTRON-ONLY (abaixo):
+
+- **Produtor/fonte ausente (14):**
+  - schema v15 não satisfeito sob as condições do dump (DB descartável sem
+    v15): `agent-analytics`, `host-analytics` (inventário §4/§10.8; lane
+    `analytics_schema` da onda 8 trabalha as migrations v8..v15).
+  - seam/fonte ACP não suprida: `agent-error-link-v1` (`ErrorLinkSource`
+    ninguém supre; fonte Codex-only), `context-usage-v1` (ACP não reporta
+    token usage — projeção pura em `teamapi/usage_ext.go`), `openbot-credits-events-v1`
+    (sem accounting ACP de créditos), `queue-hold-sign-in-v1` (cliente ACP
+    não expõe sinal de auth; o irmão `queue-hold-v1` já anuncia pelo
+    produtor provider-restart).
+  - `agent-publish-v1`: seam `Publisher` ausente (signed-in marketplace);
+    rota servida, capability não anunciada (PARTIAL no inventário).
+  - browser vault **não** é ELECTRON-ONLY (Bun headless passa `vault`; é
+    escopo server-mode): `browser-secret-vault-v1` (sem pending-secret
+    registry seam), `browser-vault-skip-v1` (projeção pronta declarada não
+    anunciada; ativação exige o produtor de takeover).
+  - `conversation-delta-item-type-v1`: emitter/projetor prontos, mas a
+    ativação exige a fonte de streaming de turns (Lote C) com
+    messageId/createdAt/itemType/revision — anunciar antes inventaria
+    identidade de mensagem.
+  - markers sem produtor: `setting-link-markers-v1`, `hosted-site-event-markers`
+    (cliente CentralAuth sem método de sites autorizado / produtor desktop),
+    `phone-feedback-v1` (sem sender), `near-payment-v1` (sem serviço
+    wallet/payment NEAR).
+- **Media generator/gateway ausente (5):** `video-generation-v1`,
+  `workflows-media-account-v1`, `workflows-media-clips-v1`,
+  `workflows-media-size-v1`, `workflows-media-transparent-v1` — nenhum
+  media generator/registry produtor existe; os seams `wf_media` seguem nil
+  e `media_tail` declara sem anunciar (inventário §10.1; lane
+  `media_gateway` da onda 8 é o adaptador HTTP em curso). Só
+  `workflows-media-v1` (keep-picture) anuncia hoje.
+- **ELECTRON-ONLY (1):** `remote-desktop` — Sunshine (captura KMS/X11/Wayland)
+  é vendorizado pelo app desktop; o Bun headless nunca passa a opção
+  `remoteScreen`. Facility de desktop: não é missing de server-mode
+  (inventário §7) — por isso o missing server-mode efetivo é 19, não 20.
+- **Decisão do dono: nenhum dos 20.** As decisões do dono registradas no
+  inventário (§10.2 host destrutivo/lifecycle; par live-voice PARTIAL
+  honest-400 owner-declined, §12) **não** estão nesta lista da régua p10 —
+  não confundir ausência de produtor com bloqueio por decisão.
 
 ## Checkpoint PC (2026-12-09)
 
@@ -84,12 +149,13 @@ qualquer medição é dump manual equivalente, rotulada como snapshot.
 ```sh
 # PC
 cd ~/Projetos/OpenBot-Server-worktrees/go
-git fetch origin && git status -sb        # ATENÇÃO: hoje NÃO está limpo —
-                                          # ondas 6/7 WIP não commitadas sobre
-                                          # 943ae44 (wave 5). Não dar reset/checkout.
+git fetch origin && git status -sb        # ondas 6/7 commitadas e pushadas em
+                                          # a794947; a árvore pode ter WIP da onda 8
+                                          # em voo — não dar reset/checkout.
 
 ./scripts/go-gate.sh --full               # gofmt + vet + test + build + dump + régua
-                                          # (esperado vermelho até zerar § Gate pendente)
+                                          # (verde na medição gate_verify; re-rodar
+                                          # sobre a árvore final antes do commit)
 
 # equivalente manual (celular: GOMAXPROCS=2 taskset -c 0-3)
 cd go
@@ -116,22 +182,29 @@ Ver `docs/go-migration-prompt.md` (entradas 2026-12-09) e os relatórios em
 - **Commitado (wave 5, `943ae44`):** 211 anunciadas com gate verde naquela
   árvore; detalhe em `docs/lanes/wave-2026-12-09e.md` (baseline 170 em
   `221cf93` → 211).
-- **WIP ondas 6/7 (anunciado nos snapshots 228/243, ainda não commitado):**
-  onda 6 (`docs/lanes/wave-2026-12-09f.md`, 20 lanes listadas) + fila onda 7;
-  +15 caps novas entre wave-6 e wave-7 (`browser-control`, `email-files-v1`,
-  `email-suggest-v1`, `feedback-withdraw-v1`, `mcp-access-v1`,
-  `mcp-servers-v1`, `media-approval-choice-v1`, `routine-event-markers`,
-  `routine-run-event-markers`, facets ui-block ×5, `whatsapp-working-message-v1`)
-  — pelos relatórios das lanes, com produtor/attach real, mas **sem** o
-  gate verde nem o commit que transformam isso em estado promovido.
-  Verificação de qualidade honesto-vazia vs produtor real, linha a linha,
-  não foi feita pelas auditorias e segue pendente antes do commit.
+- **Commitado e pushado (ondas 6/7, `57e9dcc`/`de68bd6`/`a794947`):** HEAD
+  descrito como "249 capabilities green" (`a794947`); dump pós-close
+  gate-wave7c = 250 (único delta vs 249 = `queue-hold-v1`, produtor
+  provider-restart, commitado em `de68bd6`); detalhe em
+  `docs/lanes/wave-2026-12-09f.md`, `docs/lanes/audit_wave6.md`,
+  `audit_wave7.md` e `docs/lanes/inventory_250.md` (inventário 287 re-medido
+  no dump 250: DONE 190 · PARTIAL 51 · MISSING 46).
+- **Onda 8 em curso (sobre `a794947`, ainda não commitada):**
+  `docs/lanes/wave-2026-12-09g.md` (10 lanes: agent-events/context-usage/
+  conversation-delta/setting-link/analytics-schema/media-gateway/dedup/
+  gate-verify/docs-progress/inventory-250). A medição `gate_verify` (253
+  anunciadas, gate verde) foi feita sobre a árvore com WIP dessas lanes em
+  voo; a promoção a estado commitado exige gate fresco do orquestrador sobre
+  a árvore final + commit (regra ao fim deste arquivo).
 
 ## Próxima onda (ordem das auditorias wave-6/7)
 
-1. **Zerar o vermelho e committar a wave** — fonte única de stamp dos
-   markers de rotina; seam Publisher para `agent-publish-v1` signed-in;
-   gate `--full` verde com dump; dedup de attaches sobrepostos
+1. **Committar a onda 8** — gate `--full` fresco do orquestrador sobre a
+   árvore final (a medição 253 do `gate_verify` foi sobre WIP em voo),
+   re-medição do inventário 287 sobre esse dump e commit/push da branch
+   `go`. Pendências que as auditorias wave-6/7 já pediram e seguem na fila:
+   fonte única de stamp dos markers de rotina; seam Publisher para
+   `agent-publish-v1` signed-in; dedup de attaches sobrepostos
    (`chat-history-v1`, `media-approval-choice-v1`, welcome/queue-welcome,
    `installed-skills`, `agent-usage-limit-v1` duplo) e scrub de
    comentários stale no `daemon.go` (ui-block, whatsapp, markers).
@@ -139,10 +212,12 @@ Ver `docs/go-migration-prompt.md` (entradas 2026-12-09) e os relatórios em
    `file-request-id-v1` (REF), live-activity (`live=false` no dump),
    workflow-presence hook, `routine-flow-stop` (Stopper).
 3. **Produtores que não existem** (não é fiação; não anunciar sem fonte) —
-   media generator/registry de workflows (11 MISSING), `context-usage-v1`
-   (ACP não reporta), conversation-delta writer, `memory-changes-v1` writer,
-   CentralAuth sites, NEAR wallet/payment, sender de `phone-feedback-v1`,
-   produtor de `queue-hold*`, folders agent/channel.
+   é o grosso dos 19 missing server-mode do p10 listados acima: media
+   generator/registry de workflows, `context-usage-v1` (ACP não reporta),
+   fonte de streaming de conversation-delta, CentralAuth sites, NEAR
+   wallet/payment, sender de `phone-feedback-v1`, sinal de auth ACP para
+   `queue-hold-sign-in-v1` (o irmão `queue-hold-v1` já anuncia), folders
+   agent/channel.
 4. **Decisão do dono** — host destrutivo/lifecycle (9 MISSING em admin/host:
    restart/update/release/owner-transfer/safe-mode/audit/member-update +
    hosted-sites) e providers/MCP reais vs lock gated opencode-only
@@ -160,7 +235,10 @@ Ver `docs/go-migration-prompt.md` (entradas 2026-12-09) e os relatórios em
   para o artefato do aparelho.
 - Relatórios de lane em `docs/lanes/<prefixo>.md`; ondas em
   `docs/lanes/wave-2026-12-09e.md` (wave 5) / `wave-2026-12-09f.md`
-  (onda 6 + fila onda 7); medições em `docs/lanes/audit_wave6.md` e
-  `audit_wave7.md` (snapshot posterior, mesma árvore WIP).
-- Número anunciado em dump com gate vermelho é snapshot, não promoção:
-  só vira estado depois de gate `--full` verde + commit da wave.
+  (onda 6 + fila onda 7) / `wave-2026-12-09g.md` (onda 8); medições em
+  `docs/lanes/audit_wave6.md`, `audit_wave7.md`, `inventory_250.md` (dump
+  250) e `gate_verify.md` (dump 253, gate verde sobre WIP da onda 8).
+- Número de dump com gate vermelho é snapshot, não promoção; e dump com
+  gate verde sobre árvore WIP de lanes irmãs (caso dos 253) só vira estado
+  promovido depois de gate `--full` fresco sobre a árvore final + commit
+  da wave pelo orquestrador.

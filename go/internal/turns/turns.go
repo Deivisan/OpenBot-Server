@@ -637,11 +637,13 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 			d.log("turns: insert user message agent=%s turn=%s: %v", agentID, turnID, err)
 		} else {
 			d.notifySyncMessageAppended(agentID)
+			d.RecordAgentEventsFinalUserMessage(ctx, rec, turnID, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
 		}
 	} else if err := d.store.InsertMessage(ctx, threadID, turnID, turnID, "user", "completed", "", text); err != nil {
 		d.log("turns: insert user message agent=%s turn=%s: %v", agentID, turnID, err)
 	} else {
 		d.notifySyncMessageAppended(agentID)
+		d.RecordAgentEventsFinalUserMessage(ctx, rec, turnID, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
 	}
 	go d.runTurn(turnCtx, rec, text, opts, mu)
 	return turnID, nil
@@ -695,6 +697,8 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		}
 	}
 	reply, stopReason, err := d.promptTurn(ctx, rec, text, opts)
+	d.RecordAgentEventsFinalTurnStarted(ctx, rec)
+	d.RecordAgentEventsFinalPromptUsage(ctx, rec, rec.client.LastPromptUsage(), "")
 	rec.mu.Lock()
 	partial := rec.partial
 	rec.mu.Unlock()
@@ -725,11 +729,13 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 				d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 			} else {
 				d.notifySyncMessageAppended(rec.agentID)
+				d.RecordAgentEventsFinalAssistantMessage(ctx, rec)
 			}
 		} else if err := d.store.InsertMessage(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply); err != nil {
 			d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		} else {
 			d.notifySyncMessageAppended(rec.agentID)
+			d.RecordAgentEventsFinalAssistantMessage(ctx, rec)
 		}
 	}
 	result := TurnResult{Status: status, Text: reply, StopReason: stopReason}
@@ -745,6 +751,7 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	d.finishSubagents(rec)
 	rec.result = result
+	d.NoteAgentEventsFinalTurnFinished(rec, result.Status)
 	d.flushMemoryChanges(rec, result)
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,

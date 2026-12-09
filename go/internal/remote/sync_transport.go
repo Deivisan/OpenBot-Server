@@ -415,6 +415,9 @@ func (g *Glue) noteSyncCapabilities(peerID string, caps []string) {
 // sync frame or hub error) disconnects only that peer, never the
 // Signal socket.
 func (g *Glue) handleSyncEventsFrame(peerID string, data any) bool {
+	if g.handleAgentEventsApplySnapshotRequestFrame(peerID, data) {
+		return true
+	}
 	if g == nil || g.syncTransport == nil {
 		return false
 	}

@@ -101,6 +101,10 @@ type Client struct {
 	lastErr      *string
 	sink         func(string)
 	toolCallSink func(ToolCallUpdate)
+	// lastPromptUsage is the decoded session/prompt answer map of
+	// the last prompt (usage/cost/stopReason), cleared at the start
+	// of every promptBlocksOnce attempt (lane agent_events_wire_final).
+	lastPromptUsage map[string]any
 
 	// mcpServers are the host's own MCP servers, registered at
 	// session/new (see WithMCPServers). Empty means the host
@@ -826,6 +830,31 @@ func (c *Client) PromptBlocks(ctx context.Context, blocks []ContentBlock, cwd st
 	return reply, stopReason, nil
 }
 
+// setLastPromptUsage records the decoded session/prompt answer
+// map (usage/cost) for LastPromptUsage. A nil map clears any
+// previous record, so a failed or retried prompt never surfaces a
+// stale usage from an earlier turn.
+func (c *Client) setLastPromptUsage(resultMap map[string]any) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.lastPromptUsage = resultMap
+	c.mu.Unlock()
+}
+
+// LastPromptUsage returns the usage record of the last prompt
+// answer (nil before the first). The analytics recorder parses it
+// (turns.AgentEventsFinalParsePromptUsage).
+func (c *Client) LastPromptUsage() map[string]any {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastPromptUsage
+}
+
 func (c *Client) promptBlocksOnce(ctx context.Context, blocks []ContentBlock, cwd string, timeout time.Duration) (string, string, error) {
 	session, err := c.EnsureSession(ctx, cwd)
 	if err != nil {
@@ -834,6 +863,7 @@ func (c *Client) promptBlocksOnce(ctx context.Context, blocks []ContentBlock, cw
 	c.mu.Lock()
 	c.chunks = nil
 	c.mu.Unlock()
+	c.setLastPromptUsage(nil)
 	started := time.Now()
 	promptCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -853,6 +883,7 @@ func (c *Client) promptBlocksOnce(ctx context.Context, blocks []ContentBlock, cw
 		if reason, _ := resultMap["stopReason"].(string); reason != "" {
 			stop = reason
 		}
+		c.setLastPromptUsage(resultMap)
 	}
 	return reply, stop, nil
 }
