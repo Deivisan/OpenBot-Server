@@ -26,4 +26,7 @@ func TestChangedEvent(t *testing.T) {
 	if _, err := ParseChangedEvent([]byte(`not json`)); err == nil {
 		t.Fatal("expected error for invalid JSON")
 	}
+	if m := ev.Map(); m["type"] != EventSkillsChanged || m["agentId"] != "agent-1" {
+		t.Fatalf("map = %v", m)
+	}
 }

@@ -35,3 +35,8 @@ func ParseChangedEvent(data []byte) (ChangedEvent, error) {
 	}
 	return NewChangedEvent(ev.AgentID)
 }
+
+// Map renders the event as a wire map for the bridge event stream.
+func (e ChangedEvent) Map() map[string]any {
+	return map[string]any{"type": e.Type, "agentId": e.AgentID}
+}
