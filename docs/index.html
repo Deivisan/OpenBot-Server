@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OpenBot Android Server — your phone is the server</title>
+<title>OpenBot Server — your phone is the server</title>
 <meta name="description" content="Run the OpenBot host on your phone: the device becomes the server and the app, a desktop client or a CLI connect to it. Root is optional.">
 <meta name="color-scheme" content="dark">
 <meta property="og:type" content="website">
-<meta property="og:title" content="OpenBot Android Server 0.0.2">
+<meta property="og:title" content="OpenBot Server 0.0.2">
 <meta property="og:description" content="The phone is the host. Clients connect to it. Access: full root, scoped shell or none.">
 <meta property="og:image" content="https://deivisan.github.io/OpenBot-Server/screenshots/panel-online.png">
 <link rel="icon" href="assets/openbot-icon.svg">
@@ -193,7 +193,7 @@ footer a{color:var(--dim)}
 <nav>
   <div class="in">
     <img src="assets/openbot-icon.svg" alt="OpenBot">
-    <b>OpenBot Android Server</b>
+    <b>OpenBot Server</b>
     <span class="sp"></span>
     <ul>
       <li><a href="#clients">Clients</a></li>
@@ -328,7 +328,7 @@ git clone https://github.com/Deivisan/OpenBot-Server
 cd OpenBot-Server && sh bun/install.sh
 
 <span class="c"># module zip (from inside module/, so module.prop is at the zip root)</span>
-(cd module &amp;&amp; zip -r ../OpenBot-Android-Server.zip . -x '.*')
+(cd module &amp;&amp; zip -r ../OpenBot-Server.zip . -x '.*')
 sh /data/adb/modules/OpenBot/bin/openui.sh</pre>
   </details>
 
@@ -375,7 +375,7 @@ openbot start</pre>
 
 <footer>
   <div class="wrap in">
-    <div><b>OpenBot Android Server</b> 0.0.2 · MIT · built by <a href="https://github.com/Deivisan">DeiviCel</a></div>
+    <div><b>OpenBot Server</b> 0.0.2 · MIT · built by <a href="https://github.com/Deivisan">DeiviCel</a></div>
     <div>OpenBot name, icon and app artwork belong to <a href="https://github.com/nightly-labs/openbot">nightly-labs/openbot</a></div>
   </div>
 </footer>

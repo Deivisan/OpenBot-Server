@@ -1,4 +1,4 @@
-# OpenBot Android Server
+# OpenBot Server
 
 **Transforme o celular no servidor do OpenBot — com host 100% Rust.** O bot roda *no aparelho*,
 com o acesso que você decidir dar; você fala com ele pelo app oficial do Android — e, se quiser
@@ -157,7 +157,7 @@ git clone https://github.com/Deivisan/OpenBot-Server
 cd OpenBot-Server && sh bun/install.sh
 
 # o módulo KernelSU (gere o zip de dentro de module/, para o module.prop ficar na raiz do zip)
-(cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
+(cd module && zip -r ../OpenBot-Server.zip . -x '.*')
 # instale o zip, reinicie e abra o painel:
 sh /data/adb/modules/OpenBot/bin/openui.sh
 ```

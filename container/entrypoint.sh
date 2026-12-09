@@ -8,7 +8,7 @@ WORKDIR="${OPENBOT_HEADLESS_WORKDIR:-/app}"
 mkdir -p "$CTRL" "$DATA"
 chmod 700 "$CTRL" 2>/dev/null || true
 
-echo "OpenBot Android Server · container"
+echo "OpenBot Server · container"
 echo "workdir : $WORKDIR"
 echo "userData: $DATA"
 echo "control : $CTRL/control.sock"

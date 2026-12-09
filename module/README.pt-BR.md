@@ -1,4 +1,4 @@
-# Módulo família KernelSU — OpenBot Android Server
+# Módulo família KernelSU — OpenBot Server
 
 Um **adaptador de painel** para o host headless do OpenBot. O host roda no celular; o painel é
 uma das várias formas de gerenciá-lo (shell, botão Ação, control socket e seu próprio cliente
@@ -70,7 +70,7 @@ webroot/           index.html + ícone + banner (o painel; ícone oficial do Ope
 ## Instalação
 
 ```sh
-zip -r OpenBot-Android-Server.zip . -x '.*'
+zip -r OpenBot-Server.zip . -x '.*'
 # gerenciador família KernelSU -> Módulos -> Instalar -> reboot
 sh /data/adb/modules/OpenBot/bin/openui.sh     # ou o cartão do módulo
 ```
