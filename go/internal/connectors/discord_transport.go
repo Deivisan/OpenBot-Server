@@ -134,7 +134,10 @@ func (r *Registry) discordDriverFor(conn *MessagingConnection) *DiscordDriver {
 // discordDriverForLocked is discordDriverFor with the registry lock
 // held (completeGrant registers the driver while holding it).
 func (r *Registry) discordDriverForLocked(conn *MessagingConnection) *DiscordDriver {
-	return NewDiscordDriver(conn.WorkspaceID, conn.WorkspaceName, r.discordAppIDs[conn.WorkspaceID], r.DiscordCall, r.Logf)
+	driver := NewDiscordDriver(conn.WorkspaceID, conn.WorkspaceName, r.discordAppIDs[conn.WorkspaceID], r.DiscordCall, r.Logf)
+	driver.downloadClient = r.DiscordDownloadClient
+	driver.downloadBaseURL = r.DiscordDownloadBaseURL
+	return driver
 }
 
 // discordRememberEvent records a delivered Discord event id and
@@ -235,8 +238,8 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	text := msg.text
 	if text == "" && len(msg.files) > 0 {
 		// No text: the file names ride as the message text (Bun's
-		// fileNames fallback). Downloading Discord files needs the
-		// adapter download (follow-up).
+		// fileNames fallback); the files themselves are
+		// downloaded below, so the agent gets them as drafts.
 		names := make([]string, 0, len(msg.files))
 		for _, f := range msg.files {
 			names = append(names, strings.ReplaceAll(strings.TrimSpace(f.name), "\n", " "))
@@ -247,6 +250,15 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	// thread: the link lookup is local SQLite, but the reaction
 	// should not wait on it.
 	react("received", true)
+	// Download the message's own files before the turn: the turn
+	// carries their drafts (Bun #download before
+	// threads.receive). A file that does not arrive stays a name
+	// in the text, with the Bun note saying why, and the turn
+	// still runs.
+	draftIDs, skipped := r.discordDownloadFiles(ctx, conn, msg.files)
+	if note := missingFilesNote(skipped); note != "" {
+		text = text + "\n\n" + note
+	}
 	threadID := r.discordThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
 	// raises can find its approval card target and allowed user
@@ -255,12 +267,12 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	var run func(ctx context.Context) (string, error)
 	if threadID != "" {
 		run = func(ctx context.Context) (string, error) {
-			reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, nil)
+			reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
 			return reply, err
 		}
 	} else if r.TurnRunner != nil {
 		run = func(ctx context.Context) (string, error) {
-			reply, _, err := r.TurnRunner(ctx, agentID, text, nil)
+			reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
 			return reply, err
 		}
 	} else {

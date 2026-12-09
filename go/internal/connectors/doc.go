@@ -60,11 +60,12 @@
 // retries up to 3 times on the typed ingress.DiscordAPIError);
 // approval and stop taps resolve against the shared pending
 // registries, and `removed` marks the connection invalid_token.
-// What the Discord transport still needs: attachment download
-// (the relay has no Discord file download yet; Bun fetches the
-// CDN URL directly) and the reply/history context for turns
-// (Bun adapter.history has no Go producer yet). The Slack
-// transport is live:
+// What the Discord transport still needs: the reply/history
+// context for turns (Bun adapter.history has no Go producer yet).
+// Inbound Discord files are downloaded first — a plain GET of the
+// signed CDN URL (Bun DiscordAdapter.download, NOT through the
+// Signal relay, with no Authorization header) into attachment
+// drafts.
 // HandleSlackDelivery parses the Events API / interactivity body
 // (slack-events.ts), checks the app id, dedups by event_id, runs
 // the turn in a goroutine off the read loop and answers through

@@ -5,6 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
@@ -27,6 +33,33 @@ import (
 // discordChunkLimit is the per-chunk size for a Discord answer
 // (Bun CHUNK_CHARACTERS = 2_000 - 40).
 const discordChunkLimit = 1960
+
+// ErrDiscordFileTooLarge reports a Discord attachment over the
+// download cap (Bun DiscordApiError "too_large" for download).
+var ErrDiscordFileTooLarge = errors.New("connectors: discord file is over the download limit")
+
+// discordDownloadRedirectLimit is how many redirects a file
+// download follows (Bun REDIRECT_LIMIT = 3 in discord-driver.ts).
+const discordDownloadRedirectLimit = 3
+
+// discordCDNHosts are the only hosts a Discord attachment may be
+// fetched from (Bun CDN_HOSTS in discord-driver.ts): the signed
+// attachment URL is a plain CDN fetch, with no Authorization header
+// and no bot token involved.
+var discordCDNHosts = map[string]bool{
+	"cdn.discordapp.com":   true,
+	"media.discordapp.net": true,
+}
+
+// discordDefaultDownloadClient performs Discord CDN downloads: no
+// total timeout — Bun's download fetch has none either (the
+// caller's context bounds it) — and redirects are manual, like
+// the relay call client.
+var discordDefaultDownloadClient = &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 // discordMessageTextLimit is the Discord message cap (Bun
 // DISCORD_MESSAGE_TEXT_LIMIT); a longer single message clips with
@@ -84,6 +117,13 @@ type DiscordDriver struct {
 	callAPI   discordAPICall
 	logf      func(format string, args ...any)
 	sleep     func(ctx context.Context, d time.Duration) error
+	// downloadClient performs attachment downloads; nil uses
+	// discordDefaultDownloadClient. downloadBaseURL overrides the
+	// CDN trust check (tests point it at a fake origin); "" means
+	// the production CDN hosts. Both are wired by the registry
+	// (Registry.DiscordDownloadClient / DiscordDownloadBaseURL).
+	downloadClient  *http.Client
+	downloadBaseURL string
 }
 
 // NewDiscordDriver builds the driver for one guild. A nil sleep
@@ -364,4 +404,128 @@ func nullableString(s string) any {
 		return nil
 	}
 	return s
+}
+
+// Download fetches one Discord attachment (Bun DiscordAdapter.download
+// in src/backend/messaging/discord/discord-driver.ts): a plain GET of
+// the file's signed CDN URL — it does NOT go through the Signal relay
+// (the relay has no Discord file download) and it carries no
+// Authorization header and no bot token. The destination is written
+// 0600 and removed on any error.
+//
+// Trust (Bun trustedCdnUrl): only https URLs on cdn.discordapp.com
+// or media.discordapp.net are fetched; with a downloadBaseURL
+// override (tests) only URLs of that same origin. Redirects are
+// followed manually, up to 3, and each hop is re-trusted; a missing
+// Location or a fourth redirect is a redirect error. A non-2xx
+// status is http_<status>; a content-length above maxBytes, or more
+// than maxBytes streamed, is ErrDiscordFileTooLarge. There is no
+// 429 retry: Bun's download does not retry either.
+func (d *DiscordDriver) Download(ctx context.Context, rawURL, dest string, maxBytes int64) error {
+	client := d.downloadClient
+	if client == nil {
+		client = discordDefaultDownloadClient
+	}
+	current := rawURL
+	for redirects := 0; ; redirects++ {
+		if !d.trustedDownloadURL(current) {
+			return &ingress.DiscordAPIError{Op: "download", Code: "untrusted_file_url"}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
+		if err != nil {
+			return fmt.Errorf("discord download: %w", err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("discord download: %w", err)
+		}
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			location := resp.Header.Get("Location")
+			_ = resp.Body.Close()
+			if location == "" || redirects >= discordDownloadRedirectLimit {
+				return &ingress.DiscordAPIError{Op: "download", Code: "redirect"}
+			}
+			next, err := url.Parse(location)
+			if err != nil {
+				return &ingress.DiscordAPIError{Op: "download", Code: "redirect"}
+			}
+			base, err := url.Parse(current)
+			if err != nil {
+				return &ingress.DiscordAPIError{Op: "download", Code: "redirect"}
+			}
+			current = base.ResolveReference(next).String()
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.Body == nil {
+			_ = resp.Body.Close()
+			return &ingress.DiscordAPIError{Op: "download", Code: fmt.Sprintf("http_%d", resp.StatusCode)}
+		}
+		if length := resp.Header.Get("Content-Length"); length != "" {
+			if n, err := strconv.ParseInt(strings.TrimSpace(length), 10, 64); err == nil && n > maxBytes {
+				_ = resp.Body.Close()
+				// A pre-existing dest is removed on any error,
+				// like the streaming path below.
+				_ = os.Remove(dest)
+				return ErrDiscordFileTooLarge
+			}
+		}
+		err = d.downloadBody(resp.Body, dest, maxBytes)
+		_ = resp.Body.Close()
+		return err
+	}
+}
+
+// downloadBody streams one response body into dest (0600),
+// removing dest on any error. More than maxBytes streamed is
+// ErrDiscordFileTooLarge.
+func (d *DiscordDriver) downloadBody(body io.Reader, dest string, maxBytes int64) error {
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("discord download: %w", err)
+	}
+	var received int64
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			received += int64(n)
+			if received > maxBytes {
+				_ = f.Close()
+				_ = os.Remove(dest)
+				return ErrDiscordFileTooLarge
+			}
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				_ = f.Close()
+				_ = os.Remove(dest)
+				return fmt.Errorf("discord download: %w", werr)
+			}
+		}
+		if err != nil {
+			_ = f.Close()
+			if err == io.EOF {
+				return nil
+			}
+			_ = os.Remove(dest)
+			return fmt.Errorf("discord download: %w", err)
+		}
+	}
+}
+
+// trustedDownloadURL reports whether an attachment URL may be
+// fetched (Bun trustedCdnUrl): https on cdn.discordapp.com or
+// media.discordapp.net; with a downloadBaseURL override only URLs
+// of that same origin.
+func (d *DiscordDriver) trustedDownloadURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if d.downloadBaseURL != "" {
+		origin, err := url.Parse(d.downloadBaseURL)
+		if err != nil {
+			return false
+		}
+		return u.Scheme == origin.Scheme && u.Host == origin.Host
+	}
+	return u.Scheme == "https" && discordCDNHosts[u.Host]
 }

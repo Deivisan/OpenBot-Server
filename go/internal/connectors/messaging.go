@@ -363,6 +363,14 @@ type Registry struct {
 	// ingress.Ingress.DiscordCall; nil means no Discord call path
 	// exists and the driver fails every call.
 	DiscordCall func(ctx context.Context, request json.RawMessage) (json.RawMessage, error)
+	// DiscordDownloadClient performs Discord CDN attachment
+	// downloads (tests point it at a fake origin); nil uses the
+	// driver's default manual-redirect client. DiscordDownloadBaseURL
+	// overrides the CDN trust check the same way ("" means the
+	// production cdn.discordapp.com / media.discordapp.net). The
+	// daemon leaves both unset.
+	DiscordDownloadClient  *http.Client
+	DiscordDownloadBaseURL string
 	// MessagingThreads is the threads store the Telegram transport
 	// resolves per-chat threads against (Bun MessagingStore).
 	// The daemon wires it to the teamapi SQLStore; nil means the
