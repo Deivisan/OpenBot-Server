@@ -94,6 +94,8 @@ func (p *NoticeProducer) OnTurnEvent(ctx context.Context, ev turns.Event) {
 //     retry frame never notify (the failed turn already emits its own
 //     turn-completed);
 //   - quiet scheduled routine runs never announce;
+//   - teammate turns never announce, unless they answer the user
+//     (origin "agent" without answersUser — Bun teammateTurnCompleted);
 //   - only completed (reply) and failed turns notify — interrupted
 //     turns do not (the user stopped the turn in front of the app);
 //   - the agent must exist and have notifications enabled.
@@ -102,6 +104,16 @@ func (p *NoticeProducer) buildNotice(ctx context.Context, ev turns.Event) (push.
 		return push.Notice{}, false
 	}
 	if ev.Quiet {
+		return push.Notice{}, false
+	}
+	// Teammate turns stay quiet (Bun teammateTurnCompleted,
+	// team-client/agent-notifications.ts): a completed turn started
+	// by another agent notifies only when it answers the user — the
+	// final turn of a teammate chain (origin "agent" with
+	// answersUser). Failed teammate turns still notify: the Bun
+	// predicate requires status completed, and a failed turn is a
+	// reply the user is waiting for.
+	if ev.Status == turns.StatusCompleted && ev.Origin == turns.OriginAgent && !ev.AnswersUser {
 		return push.Notice{}, false
 	}
 	var kind push.Kind
