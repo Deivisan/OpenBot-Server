@@ -3,16 +3,19 @@ package turns
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
+	"github.com/Deivisan/OpenBot-Server/go/internal/files"
 	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
@@ -31,6 +34,11 @@ const (
 // MaxTextLength is the longest turn text in UTF-16 units (the contract
 // string(100_000) bound, same unit as every other wire string limit).
 const MaxTextLength = 100_000
+
+// maxPromptMediaBase64Bytes is the inline-media budget for one prompt
+// (Bun ACP_PROMPT_MEDIA_BASE64_BYTES, 24 MiB): images that would push
+// past it ride as text references instead. A test may lower it.
+var maxPromptMediaBase64Bytes = 24 * 1024 * 1024
 
 // Turn statuses, the `turn-completed` status values.
 const (
@@ -63,6 +71,14 @@ var (
 	ErrInterrupted = errors.New("turns: turn interrupted")
 	// ErrQueueUnavailable is a queue operation without a runtime.
 	ErrQueueUnavailable = teamapi.ErrQueueUnavailable
+	// ErrAttachmentNotFound is an unknown attachment draft id.
+	ErrAttachmentNotFound = teamapi.ErrAttachmentNotFound
+	// ErrAttachmentHashMismatch is a draft whose stored file no
+	// longer matches its recorded sha256.
+	ErrAttachmentHashMismatch = teamapi.ErrAttachmentHashMismatch
+	// ErrAttachmentsUnavailable is a turn with attachments when no
+	// file store is wired.
+	ErrAttachmentsUnavailable = teamapi.ErrAttachmentsUnavailable
 )
 
 // Event is one driver event, in the harness shapes
@@ -142,6 +158,22 @@ type TurnResult struct {
 type RunOptions struct {
 	Quiet   bool
 	Timeout time.Duration
+	// Attachments are resolved drafts for the turn: they are persisted
+	// on the user message and ride the prompt as local file paths
+	// (images inline as base64 blocks when they fit the media budget).
+	Attachments []Attachment
+}
+
+// Attachment is one resolved draft for a turn prompt: the staged file
+// plus the AttachmentSummary wire object the user message persists.
+type Attachment struct {
+	ID      string
+	Name    string
+	Mime    string
+	Size    uint64
+	Path    string
+	Image   bool
+	Summary map[string]any
 }
 
 // TurnStore is the persistence the driver needs: the teamapi Store
@@ -151,6 +183,7 @@ type RunOptions struct {
 type TurnStore interface {
 	teamapi.Store
 	InsertMessage(ctx context.Context, threadID, messageID, turnID, author, status, itemType, text string) error
+	InsertMessageWithAttachments(ctx context.Context, threadID, messageID, turnID, author, status, itemType, text string, attachments []map[string]any) error
 	CreateTask(ctx context.Context, agentID, title string) (taskID, threadID string, err error)
 	SetActiveTurn(ctx context.Context, threadID string, turnID *string) error
 	FirstTaskThread(ctx context.Context, agentID string) (string, error)
@@ -174,6 +207,10 @@ type Options struct {
 	// NewClient builds one ACP client per turn; nil means
 	// acp.NewFromEnv(Version). Tests inject the stub binary here.
 	NewClient func() *acp.Client
+	// Files resolves attachment drafts for turns with files; nil
+	// means turns with attachments answer ErrAttachmentsUnavailable.
+	// The daemon wires the file-transfer store here.
+	Files *files.Store
 }
 
 // Driver runs ACP turns, one per agent.
@@ -181,6 +218,7 @@ type Driver struct {
 	version   string
 	workDir   string
 	store     TurnStore
+	files     *files.Store
 	emit      func(Event)
 	logf      func(format string, args ...any)
 	newClient func() *acp.Client
@@ -199,17 +237,18 @@ type Driver struct {
 // stay in the map until the next turn for the agent replaces them, so
 // Wait can still read the result after a fast turn.
 type turnRecord struct {
-	id         string
-	agentID    string
-	threadID   string
-	deliveryID string
-	quiet      bool
-	cancel     context.CancelFunc
-	client     *acp.Client
-	done       chan struct{}
-	result     TurnResult
-	mu         sync.Mutex // guards partial
-	partial    string
+	id          string
+	agentID     string
+	threadID    string
+	deliveryID  string
+	quiet       bool
+	attachments []Attachment
+	cancel      context.CancelFunc
+	client      *acp.Client
+	done        chan struct{}
+	result      TurnResult
+	mu          sync.Mutex // guards partial
+	partial     string
 }
 
 // New builds a Driver. Store is required; Version defaults to
@@ -225,6 +264,7 @@ func New(opts Options) *Driver {
 		version: opts.Version,
 		workDir: opts.WorkDir,
 		store:   opts.Store,
+		files:   opts.Files,
 		emit:    opts.Emit,
 		logf:    opts.Logf,
 		locks:   make(map[string]*sync.Mutex),
@@ -292,8 +332,16 @@ func (d *Driver) EnsureQueueWorker(ctx context.Context, agentID string) {
 // --- validation -----------------------------------------------------------
 
 func validateText(text string) (string, error) {
+	return validateTurnText(text, false)
+}
+
+// validateTurnText trims and bounds turn text. Empty text is allowed
+// only with attachments (the contract: text may be empty when
+// attachmentDraftIds is non-empty; the prompt then uses the
+// attachments-only line).
+func validateTurnText(text string, allowEmpty bool) (string, error) {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
+	if trimmed == "" && !allowEmpty {
 		return "", ErrInvalidText
 	}
 	if len(utf16.Encode([]rune(trimmed))) > MaxTextLength {
@@ -345,9 +393,10 @@ func (d *Driver) StartTurn(ctx context.Context, agentID, threadID, text string) 
 }
 
 // StartTurnWithOptions is StartTurn with a quiet flag and a prompt
-// timeout override.
+// timeout override. Attachments in opts ride the prompt (see
+// SendMessageWithFiles) and allow empty text.
 func (d *Driver) StartTurnWithOptions(ctx context.Context, agentID, threadID, text string, opts RunOptions) (string, error) {
-	text, err := validateText(text)
+	text, err := validateTurnText(text, len(opts.Attachments) > 0)
 	if err != nil {
 		return "", err
 	}
@@ -378,14 +427,15 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 	client := d.newClient()
 	client.Stderr = io.Discard
 	rec := &turnRecord{
-		id:         turnID,
-		agentID:    agentID,
-		threadID:   threadID,
-		deliveryID: newUUID(),
-		quiet:      opts.Quiet,
-		cancel:     cancel,
-		client:     client,
-		done:       make(chan struct{}),
+		id:          turnID,
+		agentID:     agentID,
+		threadID:    threadID,
+		deliveryID:  newUUID(),
+		quiet:       opts.Quiet,
+		attachments: opts.Attachments,
+		cancel:      cancel,
+		client:      client,
+		done:        make(chan struct{}),
 	}
 	d.mu.Lock()
 	// Prune the agent's previous finished record, so the map holds at
@@ -404,7 +454,18 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 	d.mu.Unlock()
 	// Persist the user message before the prompt (best effort: a
 	// persist failure is logged, never blocks the turn — Rust parity).
-	if err := d.store.InsertMessage(ctx, threadID, turnID, turnID, "user", "completed", "", text); err != nil {
+	// The persisted text is the user's own text; the attachments ride
+	// the message JSON, and the prompt-only header lines are built in
+	// runTurn.
+	if len(opts.Attachments) > 0 {
+		summaries := make([]map[string]any, 0, len(opts.Attachments))
+		for _, a := range opts.Attachments {
+			summaries = append(summaries, a.Summary)
+		}
+		if err := d.store.InsertMessageWithAttachments(ctx, threadID, turnID, turnID, "user", "completed", "", text, summaries); err != nil {
+			d.log("turns: insert user message agent=%s turn=%s: %v", agentID, turnID, err)
+		}
+	} else if err := d.store.InsertMessage(ctx, threadID, turnID, turnID, "user", "completed", "", text); err != nil {
 		d.log("turns: insert user message agent=%s turn=%s: %v", agentID, turnID, err)
 	}
 	go d.runTurn(turnCtx, rec, text, opts, mu)
@@ -449,7 +510,7 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 			}
 		}
 	}
-	reply, stopReason, err := client.Prompt(ctx, text, d.workDir, promptTimeout(opts))
+	reply, stopReason, err := d.promptTurn(ctx, rec, text, opts)
 	rec.mu.Lock()
 	partial := rec.partial
 	rec.mu.Unlock()
@@ -835,6 +896,137 @@ func (d *Driver) SendMessage(ctx context.Context, agentID, text string, timeout 
 		return turnID, "", "", err
 	}
 	return turnID, result.Status, result.Text, result.Err
+}
+
+// SendMessageWithFiles runs one chat message with attachment drafts
+// (harness refMessages parity, minus the 400: drafts resolve first,
+// so a missing draft never creates a turn or a message). The drafts
+// are resolved against the wired file store, verified by sha256, and
+// ride the prompt as local file paths (images inline as base64 blocks
+// when they fit the media budget). The route caps draftIDs at the
+// contract bound (teamapi.MaxAttachmentDrafts) before calling.
+func (d *Driver) SendMessageWithFiles(ctx context.Context, agentID, text string, draftIDs []string, timeout time.Duration) (turnID, status, reply string, err error) {
+	attachments, err := d.resolveDrafts(draftIDs)
+	if err != nil {
+		return "", "", "", err
+	}
+	if _, err := validateTurnText(text, len(attachments) > 0); err != nil {
+		return "", "", "", err
+	}
+	threadID, err := d.store.FirstTaskThread(ctx, agentID)
+	if err != nil {
+		return "", "", "", err
+	}
+	if threadID == "" {
+		return "", "", "", ErrAgentNotFound
+	}
+	turnID, err = d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{Timeout: timeout, Attachments: attachments})
+	if err != nil {
+		return "", "", "", err
+	}
+	result, err := d.Wait(ctx, agentID, turnID)
+	if err != nil {
+		return turnID, "", "", err
+	}
+	return turnID, result.Status, result.Text, result.Err
+}
+
+// resolveDrafts resolves draft ids to turn attachments, deduplicated
+// in request order. A draft id that never existed (or whose file is
+// gone) is ErrAttachmentNotFound; a file that changed under the host
+// is ErrAttachmentHashMismatch.
+func (d *Driver) resolveDrafts(draftIDs []string) ([]Attachment, error) {
+	if d.files == nil {
+		return nil, ErrAttachmentsUnavailable
+	}
+	seen := make(map[string]bool, len(draftIDs))
+	out := make([]Attachment, 0, len(draftIDs))
+	for _, id := range draftIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		draft, err := d.files.Resolve(id)
+		if err != nil {
+			if errors.Is(err, files.ErrAttachmentNotFound) {
+				return nil, ErrAttachmentNotFound
+			}
+			if errors.Is(err, files.ErrHashMismatch) {
+				return nil, ErrAttachmentHashMismatch
+			}
+			return nil, err
+		}
+		summary := draft.Summary
+		if summary == nil {
+			summary = files.AttachmentJSON(id, draft.Name, draft.Size, draft.Mime)
+		}
+		kind, _ := summary["kind"].(string)
+		out = append(out, Attachment{
+			ID: id, Name: draft.Name, Mime: draft.Mime, Size: draft.Size,
+			Path: draft.Path, Image: kind == "image", Summary: summary,
+		})
+	}
+	return out, nil
+}
+
+// promptTurn runs the turn's prompt: plain text without attachments,
+// content blocks with them (Bun deliveryPromptInput + promptBlocks
+// parity — the text carries the attached-files list, images ride as
+// image blocks, everything else as a local-file text reference).
+func (d *Driver) promptTurn(ctx context.Context, rec *turnRecord, text string, opts RunOptions) (string, string, error) {
+	if len(rec.attachments) == 0 {
+		return rec.client.Prompt(ctx, text, d.workDir, promptTimeout(opts))
+	}
+	return rec.client.PromptBlocks(ctx, d.promptBlocks(text, rec.attachments), d.workDir, promptTimeout(opts))
+}
+
+// promptBlocks builds the prompt blocks for a turn with attachments:
+// the text block (user text, or the attachments-only line when empty,
+// plus the attached-files list) and one block per attachment.
+func (d *Driver) promptBlocks(text string, atts []Attachment) []acp.ContentBlock {
+	display := strings.TrimSpace(text)
+	if display == "" {
+		display = "The user shared attached local files."
+	}
+	var lines strings.Builder
+	lines.WriteString(display)
+	lines.WriteString("\n\nAttached local files:\n")
+	for _, a := range atts {
+		lines.WriteString("- " + a.Name + ": " + a.Path + "\n")
+	}
+	blocks := []acp.ContentBlock{{Type: "text", Text: strings.TrimSuffix(lines.String(), "\n")}}
+	mediaBytes := 0
+	for _, a := range atts {
+		if a.Image {
+			if block, ok := d.inlineImage(a, &mediaBytes); ok {
+				blocks = append(blocks, block)
+				continue
+			}
+		}
+		blocks = append(blocks, acp.ContentBlock{Type: "text", Text: "Attached local file: " + a.Path})
+	}
+	return blocks
+}
+
+// inlineImage reads an image attachment for an inline base64 block.
+// It reports false when the file cannot be read or the media budget
+// is spent: the caller falls back to a text reference, so the agent
+// still gets the path and can read the file itself.
+func (d *Driver) inlineImage(a Attachment, mediaBytes *int) (acp.ContentBlock, bool) {
+	raw, err := os.ReadFile(a.Path)
+	if err != nil {
+		d.log("turns: inline image %s unreadable: %v", a.Path, err)
+		return acp.ContentBlock{}, false
+	}
+	b64Len := (len(raw) + 2) / 3 * 4
+	if *mediaBytes+b64Len > maxPromptMediaBase64Bytes {
+		return acp.ContentBlock{}, false
+	}
+	*mediaBytes += b64Len
+	return acp.ContentBlock{
+		Type: "image", Data: base64.StdEncoding.EncodeToString(raw),
+		MimeType: a.Mime, URI: a.Path,
+	}, true
 }
 
 // --- queue ------------------------------------------------------------------

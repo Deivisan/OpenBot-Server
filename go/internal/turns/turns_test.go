@@ -3,6 +3,8 @@ package turns
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
+	"github.com/Deivisan/OpenBot-Server/go/internal/files"
 	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
@@ -72,9 +75,17 @@ func stubPromptText(msg map[string]any) string {
 	var parts []string
 	for _, raw := range prompt {
 		part, _ := raw.(map[string]any)
-		if part["type"] == "text" {
+		switch part["type"] {
+		case "text":
 			if text, ok := part["text"].(string); ok {
 				parts = append(parts, text)
+			}
+		case "image", "audio":
+			// Mark non-text blocks so tests can prove they were sent:
+			// the echo carries the marker instead of the block bytes.
+			if mime, ok := part["mimeType"].(string); ok {
+				typ, _ := part["type"].(string)
+				parts = append(parts, "["+typ+":"+mime+"]")
 			}
 		}
 	}
@@ -259,6 +270,89 @@ func newTestDriver(t *testing.T, s *teamapi.SQLStore, mode string) (*Driver, *ev
 }
 
 func strptr(s string) *string { return &s }
+
+// newTestDriverFiles is newTestDriver with the file store wired, so
+// turns can resolve attachment drafts.
+func newTestDriverFiles(t *testing.T, s *teamapi.SQLStore, f *files.Store, mode string) (*Driver, *eventLog) {
+	t.Helper()
+	log := &eventLog{}
+	d := New(Options{
+		Version: "test",
+		WorkDir: t.TempDir(),
+		Store:   s,
+		Files:   f,
+		Emit:    log.add,
+		Logf:    t.Logf,
+		NewClient: func() *acp.Client {
+			c := acp.New(os.Args[0], "test")
+			c.Stderr = io.Discard
+			c.Env = []string{"GO_TURNS_ACP_STUB=1", "GO_TURNS_STUB_MODE=" + mode}
+			return c
+		},
+	})
+	t.Cleanup(d.Close)
+	return d, log
+}
+
+// stageDraft uploads payload through the file store and saves it as an
+// attachment draft, returning the draft id.
+func stageDraft(t *testing.T, f *files.Store, id, name, mime string, payload []byte) string {
+	t.Helper()
+	sum := sha256.Sum256(payload)
+	replies := f.Control(map[string]any{
+		"version":    2,
+		"type":       "file-open",
+		"transferId": id,
+		"name":       name,
+		"size":       uint64(len(payload)),
+		"mimeType":   mime,
+		"sha256":     hex.EncodeToString(sum[:]),
+	})
+	if len(replies) != 1 || replies[0]["type"] != "file-ack" {
+		t.Fatalf("open: got %v, want one file-ack", replies)
+	}
+	if replies := f.Chunk(files.EncodeChunk(id, 0, payload)); len(replies) != 0 {
+		t.Fatalf("chunk: got %v, want no reply", replies)
+	}
+	if replies := f.Control(map[string]any{"type": "file-complete", "transferId": id}); len(replies) != 0 {
+		t.Fatalf("complete: got %v, want no reply", replies)
+	}
+	staged, ok := f.Staged(id)
+	if !ok {
+		t.Fatal("staged: upload not staged")
+	}
+	summary, ferr := f.SaveAttachment(staged, "", "")
+	if ferr != nil {
+		t.Fatalf("save: %v", ferr)
+	}
+	draftID, _ := summary["id"].(string)
+	if draftID == "" {
+		t.Fatal("summary has no id")
+	}
+	return draftID
+}
+
+// persistedUserMessage returns the persisted user message JSON for a
+// turn id.
+func persistedUserMessage(t *testing.T, s *teamapi.SQLStore, turnID string) map[string]any {
+	t.Helper()
+	rows, err := s.ListMessages(context.Background(), "th1", nil, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for _, row := range rows {
+		if row.MessageID != turnID || row.Author != "user" {
+			continue
+		}
+		var msg map[string]any
+		if err := json.Unmarshal([]byte(row.MessageJSON), &msg); err != nil {
+			t.Fatalf("message JSON: %v", err)
+		}
+		return msg
+	}
+	t.Fatalf("user message %q not persisted", turnID)
+	return nil
+}
 
 // ---------------------------------------------------------------------------
 // Turns
@@ -493,6 +587,225 @@ func TestSendMessage(t *testing.T) {
 	}
 	if _, _, _, err := d.SendMessage(ctx, "nope", "hello", 0); !errors.Is(err, ErrAgentNotFound) {
 		t.Fatalf("unknown agent SendMessage err = %v, want ErrAgentNotFound", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Messages with attachments
+// ---------------------------------------------------------------------------
+
+func TestSendMessageWithFiles(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+
+	textID := stageDraft(t, f, "t1", "nota.txt", "text/plain", []byte("hello attachment"))
+	imgID := stageDraft(t, f, "t2", "photo.png", "image/png", []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
+
+	turnID, status, reply, err := d.SendMessageWithFiles(ctx, "a1", "look at these", []string{textID, imgID}, 0)
+	if err != nil {
+		t.Fatalf("SendMessageWithFiles: %v", err)
+	}
+	if status != StatusCompleted {
+		t.Fatalf("status = %q, want completed", status)
+	}
+	// The stub echoes the prompt: the attached-files list, the
+	// local-file reference for the text file and the image marker.
+	for _, want := range []string{
+		"look at these",
+		"Attached local files:",
+		"- nota.txt: ",
+		"- photo.png: ",
+		"Attached local file: ",
+		"[image:image/png]",
+	} {
+		if !strings.Contains(reply, want) {
+			t.Fatalf("reply = %q, want it to contain %q", reply, want)
+		}
+	}
+	// Persistence: the user message carries the original text plus
+	// both attachment summaries.
+	msg := persistedUserMessage(t, s, turnID)
+	if msg["text"] != "look at these" {
+		t.Fatalf("persisted text = %v, want the user text without the header", msg["text"])
+	}
+	atts, _ := msg["attachments"].([]any)
+	if len(atts) != 2 {
+		t.Fatalf("persisted attachments = %v, want 2", msg["attachments"])
+	}
+	names := map[string]bool{}
+	for _, raw := range atts {
+		m, _ := raw.(map[string]any)
+		names[m["name"].(string)] = true
+	}
+	if !names["nota.txt"] || !names["photo.png"] {
+		t.Fatalf("persisted attachment names = %v, want nota.txt + photo.png", names)
+	}
+	// A duplicate draft id resolves once.
+	turnID2, _, _, err := d.SendMessageWithFiles(ctx, "a1", "again", []string{textID, textID}, 0)
+	if err != nil {
+		t.Fatalf("duplicate drafts SendMessageWithFiles: %v", err)
+	}
+	msg2 := persistedUserMessage(t, s, turnID2)
+	if atts2, _ := msg2["attachments"].([]any); len(atts2) != 1 {
+		t.Fatalf("duplicate drafts persisted attachments = %v, want 1", msg2["attachments"])
+	}
+}
+
+func TestSendMessageWithFilesEmptyText(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+
+	id := stageDraft(t, f, "t1", "nota.txt", "text/plain", []byte("hello attachment"))
+	_, status, reply, err := d.SendMessageWithFiles(ctx, "a1", "", []string{id}, 0)
+	if err != nil {
+		t.Fatalf("empty text SendMessageWithFiles: %v", err)
+	}
+	if status != StatusCompleted {
+		t.Fatalf("status = %q, want completed", status)
+	}
+	if !strings.Contains(reply, "The user shared attached local files.") {
+		t.Fatalf("reply = %q, want the attachments-only line", reply)
+	}
+}
+
+func TestSendMessageWithFilesUnknownDraft(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+
+	if _, _, _, err := d.SendMessageWithFiles(ctx, "a1", "hi", []string{"nope"}, 0); !errors.Is(err, ErrAttachmentNotFound) {
+		t.Fatalf("unknown draft err = %v, want ErrAttachmentNotFound", err)
+	}
+	// No turn was created: the agent is still idle.
+	if _, _, _, err := d.SendMessage(ctx, "a1", "hi", 0); err != nil {
+		t.Fatalf("agent should still be idle: %v", err)
+	}
+}
+
+func TestSendMessageWithFilesHashMismatch(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+
+	id := stageDraft(t, f, "t1", "x.bin", "application/octet-stream", []byte("abcd"))
+	staged, ok := f.Attachment(id)
+	if !ok {
+		t.Fatal("attachment: draft not found")
+	}
+	if err := os.WriteFile(staged.Path, []byte("wxyz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := d.SendMessageWithFiles(ctx, "a1", "hi", []string{id}, 0); !errors.Is(err, ErrAttachmentHashMismatch) {
+		t.Fatalf("tampered draft err = %v, want ErrAttachmentHashMismatch", err)
+	}
+}
+
+func TestSendMessageWithFilesNoStore(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+
+	if _, _, _, err := d.SendMessageWithFiles(ctx, "a1", "hi", []string{"x"}, 0); !errors.Is(err, ErrAttachmentsUnavailable) {
+		t.Fatalf("no store err = %v, want ErrAttachmentsUnavailable", err)
+	}
+}
+
+func TestSendMessageWithFilesMediaBudgetFallback(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+
+	old := maxPromptMediaBase64Bytes
+	maxPromptMediaBase64Bytes = 10
+	t.Cleanup(func() { maxPromptMediaBase64Bytes = old })
+
+	id := stageDraft(t, f, "t1", "photo.png", "image/png", []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
+	_, status, reply, err := d.SendMessageWithFiles(ctx, "a1", "look", []string{id}, 0)
+	if err != nil {
+		t.Fatalf("SendMessageWithFiles: %v", err)
+	}
+	if status != StatusCompleted {
+		t.Fatalf("status = %q, want completed", status)
+	}
+	if strings.Contains(reply, "[image:image/png]") {
+		t.Fatalf("reply = %q, want no image block past the budget", reply)
+	}
+	if !strings.Contains(reply, "Attached local file: ") {
+		t.Fatalf("reply = %q, want the text reference fallback", reply)
+	}
+}
+
+func TestSendMessageWithFilesChunkedLarge(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+
+	payload := make([]byte, 2*1024*1024)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	sum := sha256.Sum256(payload)
+	replies := f.Control(map[string]any{
+		"version":    2,
+		"type":       "file-open",
+		"transferId": "big",
+		"name":       "big.bin",
+		"size":       uint64(len(payload)),
+		"mimeType":   "application/octet-stream",
+		"sha256":     hex.EncodeToString(sum[:]),
+	})
+	if len(replies) != 1 || replies[0]["type"] != "file-ack" {
+		t.Fatalf("open: got %v, want one file-ack", replies)
+	}
+	const chunk = 256 * 1024
+	for off := 0; off < len(payload); off += chunk {
+		end := off + chunk
+		if end > len(payload) {
+			end = len(payload)
+		}
+		if replies := f.Chunk(files.EncodeChunk("big", uint64(off), payload[off:end])); len(replies) != 0 {
+			t.Fatalf("chunk at %d: got %v, want no reply", off, replies)
+		}
+	}
+	if replies := f.Control(map[string]any{"type": "file-complete", "transferId": "big"}); len(replies) != 0 {
+		t.Fatalf("complete: got %v, want no reply", replies)
+	}
+	staged, ok := f.Staged("big")
+	if !ok {
+		t.Fatal("staged: large upload not staged")
+	}
+	summary, ferr := f.SaveAttachment(staged, "", "")
+	if ferr != nil {
+		t.Fatalf("save: %v", ferr)
+	}
+	id, _ := summary["id"].(string)
+
+	turnID, status, reply, err := d.SendMessageWithFiles(ctx, "a1", "big file", []string{id}, 0)
+	if err != nil {
+		t.Fatalf("SendMessageWithFiles: %v", err)
+	}
+	if status != StatusCompleted {
+		t.Fatalf("status = %q, want completed", status)
+	}
+	if !strings.Contains(reply, "- big.bin: ") {
+		t.Fatalf("reply = %q, want the big file reference", reply)
+	}
+	msg := persistedUserMessage(t, s, turnID)
+	atts, _ := msg["attachments"].([]any)
+	if len(atts) != 1 {
+		t.Fatalf("persisted attachments = %v, want 1", msg["attachments"])
+	}
+	m, _ := atts[0].(map[string]any)
+	if m["size"] != float64(len(payload)) {
+		t.Fatalf("persisted size = %v, want %d", m["size"], len(payload))
 	}
 }
 

@@ -1017,3 +1017,62 @@ listagem recorrente exclui `kind:"once"` (device-bugs #4) e o once só
 vive em `routines-once/*`. (3) `routines-changed` deve ser emitido
 pelo daemon (log, como os eventos de turno) até o bridge existir, ou
 só quando o event stream existir?
+
+### 2026-12-08 — Arquivos no turno (`/messages` com `attachmentDraftIds`) — lane `deivinho/go-p2-turn-files`
+
+O 400 `unsupported` saiu: `POST /v1/agents/{id}/messages` agora
+consome drafts do `files.Store` e o agente recebe os arquivos no
+turno. Referência Bun lida antes de codar: `deliveryPromptInput`
+(`delivery-content.ts`) + `promptBlocksEffect` (`acp-client.ts`) —
+o texto leva `\n\nAttached local files:\n` + `- {name}: {path}` por
+anexo; `localImage` vira bloco image base64 (ou referência de texto
+quando não cabe no budget); `mention` vira `Attached local file:
+<path>`; áudio inline só quando o modelo aceita áudio.
+
+Implementado: `files.Store.Resolve` (re-verifica o sha256 gravado
+contra o arquivo em disco); `acp.ContentBlock` + `PromptBlocks`
+(`Prompt` delega para um bloco de texto só); `turns.Driver`
+ganha `SendMessageWithFiles` (resolve ANTES do turno, então um
+draft desconhecido nunca cria turno nem mensagem; dedupe em ordem;
+texto vazio permitido com anexos — paridade de contrato) e
+`RunOptions.Attachments` (a persistência usa
+`InsertMessageWithAttachments`, que só inclui a chave `attachments`
+no JSON quando há anexos — mensagem sem anexo fica byte-idêntica);
+o daemon liga o `files.Store` ao driver (`Files` em
+`turns.Options`). Limite: 10 drafts por mensagem
+(`list(identifier, 10)` do contrato, `teamapi.MaxAttachmentDrafts`).
+
+Erros honestos: draft desconhecido ou arquivo sumido → 404
+`attachment_not_found`; sha divergente → 400 `hash_mismatch`; sem
+file store → 400 `unsupported`; mais de 10 drafts ou id malformado
+→ 400 `invalid_request`.
+
+**Não feito (o Bun não aceita):** task start/send não levam anexo
+(`route-agent-tasks.ts` não tem `attachmentDraftIds`) — só o
+`/messages` consome drafts (e o `queue/update`, fora desta lane).
+Áudio não vai inline: o Go não conhece a capability de áudio do
+modelo, então vai só a referência de texto.
+
+**Decisão documentada:** o draft NÃO é apagado ao consumir. O
+store Go usa um só registro para draft e attachment (o Bun apaga o
+draft mas mantém o arquivo sob o novo dono); apagar quebraria o
+`GET /v1/attachments/{id}` da mensagem, que serve do mesmo registro.
+
+Testes herméticos: `files` Resolve (round-trip, desconhecido,
+hash, arquivo sumido, 2 MiB em 8 chunks); `acp` PromptBlocks
+(capture exato do `session/prompt` com texto + image); `turns`
+(texto + imagem, texto vazio, desconhecido, hash, sem store,
+fallback do budget de mídia, 2 MiB chunked, dedupe); `teamapi`
+(rota com drafts, texto vazio, limite 10, id malformado, 404).
+
+**PERGUNTA ao orquestrador:**
+1. Áudio inline: o host deve sondar a capability de áudio do modelo
+   via ACP (o Bun sabe via flavor do provider) ou a referência de
+   texto basta?
+2. Draft consumido: apagar após o turno (paridade Bun) ou manter
+   como attachment da mensagem (decisão atual)?
+3. `queue/update` com `keepAttachmentIds` + `attachmentDraftIds` é
+   a próxima lane ou fica fora de escopo?
+
+**Não verificado por build nesta lane (write-only); o coordenador roda
+`gofmt` + `go vet` + `go test` após o merge.**

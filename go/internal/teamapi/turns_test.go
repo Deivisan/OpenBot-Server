@@ -12,19 +12,21 @@ import (
 // fakeTurnDriver is a TurnDriver for seam tests: each method calls its
 // func field when set, else answers a canned value.
 type fakeTurnDriver struct {
-	startTaskFn     func(ctx context.Context, agentID, text, clientMessageID string) (Task, error)
-	sendTaskFn      func(ctx context.Context, agentID, taskID, text, clientMessageID string) (map[string]any, error)
-	stopTaskFn      func(ctx context.Context, agentID, taskID string) error
-	sendMessageFn   func(ctx context.Context, agentID, text string, timeout time.Duration) (string, string, string, error)
-	interruptFn     func(agentID string) bool
-	queueListFn     func(ctx context.Context, agentID string) (any, error)
-	queueReorderFn  func(ctx context.Context, agentID, taskID string, deliveryIDs []string) error
-	activeQueuesFn  func(ctx context.Context, agentIDs []string) (any, error)
-	promoteQueuedFn func(ctx context.Context, agentID, deliveryID string) (Task, error)
+	startTaskFn            func(ctx context.Context, agentID, text, clientMessageID string) (Task, error)
+	sendTaskFn             func(ctx context.Context, agentID, taskID, text, clientMessageID string) (map[string]any, error)
+	stopTaskFn             func(ctx context.Context, agentID, taskID string) error
+	sendMessageFn          func(ctx context.Context, agentID, text string, timeout time.Duration) (string, string, string, error)
+	sendMessageWithFilesFn func(ctx context.Context, agentID, text string, draftIDs []string, timeout time.Duration) (string, string, string, error)
+	interruptFn            func(agentID string) bool
+	queueListFn            func(ctx context.Context, agentID string) (any, error)
+	queueReorderFn         func(ctx context.Context, agentID, taskID string, deliveryIDs []string) error
+	activeQueuesFn         func(ctx context.Context, agentIDs []string) (any, error)
+	promoteQueuedFn        func(ctx context.Context, agentID, deliveryID string) (Task, error)
 
-	lastText    string
-	lastTimeout time.Duration
-	calls       []string
+	lastText     string
+	lastTimeout  time.Duration
+	lastDraftIDs []string
+	calls        []string
 }
 
 func (f *fakeTurnDriver) record(call string) { f.calls = append(f.calls, call) }
@@ -59,6 +61,16 @@ func (f *fakeTurnDriver) SendMessage(ctx context.Context, agentID, text string, 
 	f.lastTimeout = timeout
 	if f.sendMessageFn != nil {
 		return f.sendMessageFn(ctx, agentID, text, timeout)
+	}
+	return "turn-1", "completed", "hello", nil
+}
+
+func (f *fakeTurnDriver) SendMessageWithFiles(ctx context.Context, agentID, text string, draftIDs []string, timeout time.Duration) (string, string, string, error) {
+	f.record("messages-with-files")
+	f.lastTimeout = timeout
+	f.lastDraftIDs = draftIDs
+	if f.sendMessageWithFilesFn != nil {
+		return f.sendMessageWithFilesFn(ctx, agentID, text, draftIDs, timeout)
 	}
 	return "turn-1", "completed", "hello", nil
 }
@@ -320,10 +332,48 @@ func TestTurnDriverMessagesRoute(t *testing.T) {
 		t.Fatalf("driver timeout = %v, want 5s", driver.lastTimeout)
 	}
 
-	// Attachments ride the with-files routes, not this one.
-	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"hi","attachmentDraftIds":["att-1"]}`)
+	// Attachment drafts go through SendMessageWithFiles, with the ids.
+	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"hi","attachmentDraftIds":["att-1","att-2"]}`)
+	if res.Status != 200 {
+		t.Errorf("attachments messages status = %d, want 200 (%v)", res.Status, res.Body)
+	}
+	if len(driver.calls) == 0 || driver.calls[len(driver.calls)-1] != "messages-with-files" {
+		t.Errorf("attachments messages calls = %v, want messages-with-files last", driver.calls)
+	}
+	if len(driver.lastDraftIDs) != 2 || driver.lastDraftIDs[0] != "att-1" || driver.lastDraftIDs[1] != "att-2" {
+		t.Errorf("draft ids = %v, want [att-1 att-2]", driver.lastDraftIDs)
+	}
+	// Empty text is allowed with drafts (contract parity).
+	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"","attachmentDraftIds":["att-1"]}`)
+	if res.Status != 200 {
+		t.Errorf("empty text with drafts status = %d, want 200 (%v)", res.Status, res.Body)
+	}
+	// 11 draft ids break the contract bound.
+	var sb strings.Builder
+	sb.WriteString(`{"text":"hi","attachmentDraftIds":[`)
+	for i := 0; i < 11; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(`"att"`)
+	}
+	sb.WriteString(`]}`)
+	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", sb.String())
 	if res.Status != 400 {
-		t.Errorf("attachments messages status = %d, want 400", res.Status)
+		t.Errorf("11 draftIds status = %d, want 400", res.Status)
+	}
+	// A malformed draft id is invalid.
+	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"hi","attachmentDraftIds":["bad id"]}`)
+	if res.Status != 400 {
+		t.Errorf("malformed draftId status = %d, want 400", res.Status)
+	}
+	// A driver attachment error passes through with its status.
+	driver.sendMessageWithFilesFn = func(ctx context.Context, agentID, text string, draftIDs []string, timeout time.Duration) (string, string, string, error) {
+		return "", "", "", ErrAttachmentNotFound
+	}
+	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"hi","attachmentDraftIds":["att-1"]}`)
+	if res.Status != 404 {
+		t.Errorf("unknown draft status = %d, want 404 (%v)", res.Status, res.Body)
 	}
 	// A fractional timeout is invalid.
 	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"hi","timeout":1.5}`)

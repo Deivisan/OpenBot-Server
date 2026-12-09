@@ -6,7 +6,10 @@
 // ACP client per turn (the harness pattern),
 // streaming chunks as events, the user message persisted before the
 // prompt and the assistant answer after it, `turn-completed` at the
-// end. The harness's fake Signal gateway and stub ACP are not here —
+// end. Turns with attachments resolve the drafts first (sha256-
+// verified), persist the summaries on the user message and ride the
+// prompt as local file paths, images inline as base64 blocks (Bun
+// deliveryPromptInput + promptBlocks parity). The harness's fake Signal gateway and stub ACP are not here —
 // the client is the real one (acp.NewFromEnv), injectable through
 // Options.NewClient for hermetic tests.
 //
