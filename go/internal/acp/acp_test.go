@@ -250,6 +250,41 @@ func TestPromptBasic(t *testing.T) {
 	}
 }
 
+// TestPromptBlocks sends text + image blocks and asserts the exact
+// session/prompt params the stub received (capture file).
+func TestPromptBlocks(t *testing.T) {
+	c, capPath := newStubClient(t, "basic")
+	ctx := context.Background()
+	blocks := []ContentBlock{
+		{Type: "text", Text: "look at this"},
+		{Type: "image", Data: "aGVsbG8=", MimeType: "image/png", URI: "/tmp/photo.png"},
+	}
+	reply, stop, err := c.PromptBlocks(ctx, blocks, "/tmp", 10*time.Second)
+	if err != nil {
+		t.Fatalf("PromptBlocks: %v", err)
+	}
+	if reply != "Hello world" || stop != "end_turn" {
+		t.Fatalf("PromptBlocks = (%q, %q), want (Hello world, end_turn)", reply, stop)
+	}
+	if !waitCapture(t, capPath, func(msg map[string]any) bool {
+		if msg["method"] != "session/prompt" {
+			return false
+		}
+		params, _ := msg["params"].(map[string]any)
+		prompt, _ := params["prompt"].([]any)
+		if len(prompt) != 2 {
+			return false
+		}
+		text, _ := prompt[0].(map[string]any)
+		image, _ := prompt[1].(map[string]any)
+		return text["type"] == "text" && text["text"] == "look at this" &&
+			image["type"] == "image" && image["data"] == "aGVsbG8=" &&
+			image["mimeType"] == "image/png" && image["uri"] == "/tmp/photo.png"
+	}) {
+		t.Fatalf("no session/prompt with text+image blocks captured: %v", readCapture(t, capPath))
+	}
+}
+
 func TestPromptChunkSink(t *testing.T) {
 	c, _ := newStubClient(t, "basic")
 	var got []string

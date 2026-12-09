@@ -416,6 +416,14 @@ func (s *SQLStore) SetActiveTurn(ctx context.Context, threadID string, turnID *s
 // ahead of the streamed deltas, like the Rust host's persist. An empty
 // itemType stores NULL.
 func (s *SQLStore) InsertMessage(ctx context.Context, threadID, messageID, turnID, author, status, itemType, text string) error {
+	return s.InsertMessageWithAttachments(ctx, threadID, messageID, turnID, author, status, itemType, text, nil)
+}
+
+// InsertMessageWithAttachments is InsertMessage with the message's
+// attachments carried in the persisted message JSON (the Bun
+// conversation message shape). The attachments key is omitted when
+// empty, so a message without attachments stays byte-identical.
+func (s *SQLStore) InsertMessageWithAttachments(ctx context.Context, threadID, messageID, turnID, author, status, itemType, text string, attachments []map[string]any) error {
 	rows, err := s.db.Query(ctx,
 		"SELECT COALESCE(MAX(ordinal),0) AS m FROM projection_thread_messages WHERE thread_id = ?", threadID)
 	if err != nil {
@@ -426,11 +434,15 @@ func (s *SQLStore) InsertMessage(ctx context.Context, threadID, messageID, turnI
 		ordinal = rowInt(rows[0], "m") + 1
 	}
 	now := nowRFC3339Millis()
-	msgJSON, err := json.Marshal(map[string]any{
+	msg := map[string]any{
 		"id": messageID, "turnId": turnID, "author": author, "text": text,
 		"createdAt": now, "status": status, "itemType": itemType,
 		"reactions": []any{}, "reaction": nil,
-	})
+	}
+	if len(attachments) > 0 {
+		msg["attachments"] = attachments
+	}
+	msgJSON, err := json.Marshal(msg)
 	if err != nil {
 		return err
 	}

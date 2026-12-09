@@ -167,6 +167,10 @@ func New(cfg Config) (*Daemon, error) {
 		return found, err
 	})
 
+	// File-transfer store, before the turn driver: the driver resolves
+	// attachment drafts for turns with files.
+	d.files = files.New(userData)
+
 	// Turn driver: one ACP turn per agent, serving the task, queue and
 	// messages routes, the queue drain worker (Runner) and the routines
 	// scheduler (Executor). The daemon never blocks boot on a turn:
@@ -178,6 +182,7 @@ func New(cfg Config) (*Daemon, error) {
 		Version: cfg.Version,
 		WorkDir: cfg.WorkDir,
 		Store:   d.sqlStore,
+		Files:   d.files,
 		Emit: func(ev turns.Event) {
 			d.logf("daemon: turn event: %+v", ev.Map())
 		},
@@ -220,15 +225,14 @@ func New(cfg Config) (*Daemon, error) {
 	d.scheduler = routines.NewScheduler(d.routines, d.turns)
 	go d.scheduler.Loop(d.ctx)
 
-	// Vault (obk1 local store) and the file-transfer store. Their
-	// admin routes do not exist in the Router yet; the admin
-	// dispatcher lane serves them.
+	// Vault (obk1 local store). Its admin routes do not exist in the
+	// Router yet; the admin dispatcher lane serves them. The
+	// file-transfer store was built above, for the turn driver.
 	if v, err := vault.New(userData); err != nil {
 		d.logf("daemon: vault unavailable: %v", err)
 	} else {
 		d.vault = v
 	}
-	d.files = files.New(userData)
 
 	return d, nil
 }

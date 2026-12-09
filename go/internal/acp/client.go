@@ -762,10 +762,30 @@ func (c *Client) Cancel() bool {
 	return sent
 }
 
+// ContentBlock is one ACP session/prompt content block: text, an
+// inline image (base64 data + mimeType + the local uri it came from)
+// or inline audio. The Bun promptBlocks shape
+// (acp-client.ts promptBlocksEffect): images ride as image blocks,
+// everything else as text references to the local path.
+type ContentBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Data     string `json:"data,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	URI      string `json:"uri,omitempty"`
+}
+
 // Prompt runs one prompt turn, with one restart-and-retry when the agent
 // transport died (a killed `opencode` leaves a broken pipe behind).
 func (c *Client) Prompt(ctx context.Context, text, cwd string, timeout time.Duration) (reply, stopReason string, err error) {
-	reply, stopReason, err = c.promptOnce(ctx, text, cwd, timeout)
+	return c.PromptBlocks(ctx, []ContentBlock{{Type: "text", Text: text}}, cwd, timeout)
+}
+
+// PromptBlocks runs one prompt turn with explicit content blocks (text
+// plus inline image/audio blocks), with the same restart-and-retry as
+// Prompt.
+func (c *Client) PromptBlocks(ctx context.Context, blocks []ContentBlock, cwd string, timeout time.Duration) (reply, stopReason string, err error) {
+	reply, stopReason, err = c.promptBlocksOnce(ctx, blocks, cwd, timeout)
 	if err == nil {
 		return reply, stopReason, nil
 	}
@@ -774,14 +794,14 @@ func (c *Client) Prompt(ctx context.Context, text, cwd string, timeout time.Dura
 	}
 	fmt.Fprintf(os.Stderr, "acp: agent transport failed (%v); restarting the agent and retrying once\n", err)
 	c.resetState()
-	reply, stopReason, err = c.promptOnce(ctx, text, cwd, timeout)
+	reply, stopReason, err = c.promptBlocksOnce(ctx, blocks, cwd, timeout)
 	if err != nil {
 		return "", "", fmt.Errorf("prompt failed after restart: %w", err)
 	}
 	return reply, stopReason, nil
 }
 
-func (c *Client) promptOnce(ctx context.Context, text, cwd string, timeout time.Duration) (string, string, error) {
+func (c *Client) promptBlocksOnce(ctx context.Context, blocks []ContentBlock, cwd string, timeout time.Duration) (string, string, error) {
 	session, err := c.EnsureSession(ctx, cwd)
 	if err != nil {
 		return "", "", err
@@ -794,7 +814,7 @@ func (c *Client) promptOnce(ctx context.Context, text, cwd string, timeout time.
 	defer cancel()
 	result, err := c.Request(promptCtx, "session/prompt", map[string]any{
 		"sessionId": session,
-		"prompt":    []any{map[string]any{"type": "text", "text": text}},
+		"prompt":    blocks,
 	})
 	c.mu.Lock()
 	reply := strings.Join(c.chunks, "")

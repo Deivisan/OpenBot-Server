@@ -17,6 +17,10 @@ const (
 	maxTurnTextLength  = 100_000
 	defaultTurnTimeout = 240 * time.Second
 	maxTurnTimeout     = 600 * time.Second
+	// MaxAttachmentDrafts is the most draft ids one /messages call
+	// carries (the contract list(identifier, 10) bound in
+	// agent-thread-replies-v1).
+	MaxAttachmentDrafts = 10
 )
 
 // TurnDriver is the turn driver the router calls: task start/send/stop,
@@ -29,6 +33,11 @@ type TurnDriver interface {
 	SendTask(ctx context.Context, agentID, taskID, text, clientMessageID string) (map[string]any, error)
 	StopTask(ctx context.Context, agentID, taskID string) error
 	SendMessage(ctx context.Context, agentID, text string, timeout time.Duration) (turnID, status, reply string, err error)
+	// SendMessageWithFiles is SendMessage with attachment drafts: the
+	// driver resolves them (404 attachment_not_found, 400
+	// hash_mismatch), persists them on the user message and rides
+	// them in the prompt as local file paths.
+	SendMessageWithFiles(ctx context.Context, agentID, text string, draftIDs []string, timeout time.Duration) (turnID, status, reply string, err error)
 	Interrupt(agentID string) bool
 	QueueList(ctx context.Context, agentID string) (any, error)
 	QueueReorder(ctx context.Context, agentID, taskID string, deliveryIDs []string) error
@@ -208,6 +217,45 @@ func decodeAgentIDs(raw map[string]json.RawMessage) ([]string, error) {
 	return ids, nil
 }
 
+// decodeDraftIDs extracts an `attachmentDraftIds` array: at most
+// MaxAttachmentDrafts valid identifiers (the contract
+// list(identifier, 10) bound). A missing or null field reads as no
+// drafts.
+func decodeDraftIDs(raw map[string]json.RawMessage) ([]string, error) {
+	encoded, ok := raw["attachmentDraftIds"]
+	if !ok || string(encoded) == "null" {
+		return nil, nil
+	}
+	var ids []string
+	if err := json.Unmarshal(encoded, &ids); err != nil {
+		return nil, errInvalid("attachmentDraftIds must be an array of strings")
+	}
+	if len(ids) > MaxAttachmentDrafts {
+		return nil, errInvalid("attachmentDraftIds must hold at most 10 ids")
+	}
+	for _, id := range ids {
+		if !validIdentifier(id) {
+			return nil, errInvalid("invalid attachmentDraftId")
+		}
+	}
+	return ids, nil
+}
+
+// decodeTurnTextAllowEmpty is decodeTurnText with empty text allowed
+// (the contract: text may be empty when attachmentDraftIds is
+// non-empty). The length bound still applies.
+func decodeTurnTextAllowEmpty(raw map[string]json.RawMessage, key string) (string, error) {
+	var value string
+	if err := json.Unmarshal(raw[key], &value); err != nil {
+		return "", errInvalid(key + " must be a string")
+	}
+	value = strings.TrimSpace(value)
+	if len(utf16.Encode([]rune(value))) > maxTurnTextLength {
+		return "", errInvalid(key + " is required and must fit 100000 UTF-16 units")
+	}
+	return value, nil
+}
+
 // --- task routes ------------------------------------------------------------
 
 // startTask serves POST /v1/agent-tasks/start `{agentId, text,
@@ -384,11 +432,14 @@ func fromQueuedMessage(d TurnDriver) Handler {
 // `{text, clientMessageId?, replyToMessageId?, timeout_s?/timeout?/
 // timeoutSec?, attachmentDraftIds?}` -> `{id, status, text}` when the
 // turn ends. The thread is the agent's newest live task (harness
-// parity: no live task is 404 `agent_not_found`). Files ride the
-// start/send-with-files routes, not this one: a non-empty
-// attachmentDraftIds is an honest 400 `unsupported`. A failed turn
-// answers 500 (harness parity); a turn that does not unwind in time
-// answers 500 too, and its answer still lands in the thread.
+// parity: no live task is 404 `agent_not_found`). Attachment drafts
+// resolve through the turn driver (unknown draft is 404
+// `attachment_not_found`, a tampered file is 400 `hash_mismatch`);
+// text may be empty when drafts are present (contract parity). A
+// failed turn answers 500 (harness parity); a turn that does not
+// unwind in time answers 500 too, and its answer still lands in the
+// thread. Task start/send take no attachments in Bun, so this route
+// is the only one that consumes drafts.
 func agentMessages(d TurnDriver) Handler {
 	return func(ctx context.Context, req Request) (Result, error) {
 		agentID := req.Params["id"]
@@ -401,18 +452,18 @@ func agentMessages(d TurnDriver) Handler {
 		if err != nil {
 			return Result{}, err
 		}
-		text, err := decodeTurnText(raw, "text")
+		drafts, err := decodeDraftIDs(raw)
 		if err != nil {
 			return Result{}, err
 		}
-		if encoded, ok := raw["attachmentDraftIds"]; ok && string(encoded) != "null" {
-			var drafts []string
-			if err := json.Unmarshal(encoded, &drafts); err != nil {
-				return Result{}, errInvalid("attachmentDraftIds must be an array of strings")
-			}
-			if len(drafts) > 0 {
-				return Result{}, errUnsupported("messages with attachments use start/send-with-files")
-			}
+		var text string
+		if len(drafts) > 0 {
+			text, err = decodeTurnTextAllowEmpty(raw, "text")
+		} else {
+			text, err = decodeTurnText(raw, "text")
+		}
+		if err != nil {
+			return Result{}, err
 		}
 		timeout, err := decodeTimeoutSeconds(raw, defaultTurnTimeout)
 		if err != nil {
@@ -420,7 +471,12 @@ func agentMessages(d TurnDriver) Handler {
 		}
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		turnID, status, reply, err := d.SendMessage(ctx, agentID, text, timeout)
+		var turnID, status, reply string
+		if len(drafts) > 0 {
+			turnID, status, reply, err = d.SendMessageWithFiles(ctx, agentID, text, drafts, timeout)
+		} else {
+			turnID, status, reply, err = d.SendMessage(ctx, agentID, text, timeout)
+		}
 		if err != nil {
 			if rpcErr, ok := err.(*Error); ok {
 				return Result{}, rpcErr

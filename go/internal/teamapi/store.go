@@ -127,6 +127,19 @@ var ErrQueueUnavailable = &Error{Code: "unsupported", Message: "queue unavailabl
 // 400 `invalid_request`.
 var ErrInvalidText = &Error{Code: "invalid_request", Message: "text is required and must fit 100000 UTF-16 units", Status: 400}
 
+// ErrAttachmentNotFound marks an unknown attachment draft id. Handlers
+// map it to 404 `attachment_not_found` (the e2e harness code).
+var ErrAttachmentNotFound = &Error{Code: "attachment_not_found", Message: "attachment draft not found", Status: 404}
+
+// ErrAttachmentHashMismatch marks a draft whose stored file no longer
+// matches its recorded sha256. Handlers answer 400 `hash_mismatch`
+// (the files-channel fault code for the same failure).
+var ErrAttachmentHashMismatch = &Error{Code: "hash_mismatch", Message: "attachment failed sha256 verification", Status: 400}
+
+// ErrAttachmentsUnavailable marks a turn with attachments when no file
+// store is wired. Handlers answer 400 `unsupported`.
+var ErrAttachmentsUnavailable = &Error{Code: "unsupported", Message: "attachments unavailable", Status: 400}
+
 // MessageRow is one raw row of `projection_thread_messages`. Nullable
 // grouping columns are nil pointers; the order key applies the COALESCE
 // defaults of the Rust host (see OrderKey).
