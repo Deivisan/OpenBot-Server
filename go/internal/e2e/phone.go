@@ -241,11 +241,8 @@ func (p *Phone) signalReadLoop() {
 			return
 		}
 		var msg struct {
-			Type   string `json:"type"`
-			Answer *struct {
-				Type string `json:"type"`
-				SDP  string `json:"sdp"`
-			} `json:"answer"`
+			Type          string  `json:"type"`
+			SDP           string  `json:"sdp"`
 			Candidate     string  `json:"candidate"`
 			SDPMid        *string `json:"sdpMid"`
 			SDPMLineIndex *uint16 `json:"sdpMLineIndex"`
@@ -257,9 +254,13 @@ func (p *Phone) signalReadLoop() {
 		case "ready":
 			close(p.readyCh)
 		case "answer":
-			if msg.Answer != nil {
+			// Flat answer (same protocol): sdp is top-level. The bridge
+			// sends it flat (answerMessage in internal/webrtc/signal.go);
+			// expecting a nested "answer" object dropped every answer,
+			// so even a decoded offer would never complete.
+			if msg.SDP != "" {
 				select {
-				case p.answerCh <- msg.Answer.SDP:
+				case p.answerCh <- msg.SDP:
 				default:
 				}
 			}
@@ -286,15 +287,17 @@ func (p *Phone) Offer() error {
 		return fmt.Errorf("e2e: phone set local description: %w", err)
 	}
 	p.localSDP = offer.SDP
+	// Flat Signal shape (packages/contracts/src/signal-protocol/decode.ts
+	// and packages/team-client/src/remote-peer.ts): sdp rides top-level,
+	// not nested under "offer". The nested shape was never valid: the
+	// bridge's strict decoder rejects it with errInvalidSignal, the
+	// offer was never answered, and Offer waited the full 60s in CI.
 	p.sendSignal(map[string]any{
 		"version":      1,
 		"type":         "offer",
 		"connectionId": p.connectionID,
 		"channel":      "team",
-		"offer": map[string]any{
-			"type": "offer",
-			"sdp":  offer.SDP,
-		},
+		"sdp":          offer.SDP,
 	})
 	select {
 	case sdp := <-p.answerCh:
