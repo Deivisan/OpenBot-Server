@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -51,6 +52,15 @@ func (a *fakePushAccount) VerifyClientTicket(ctx context.Context, ticket string)
 }
 func (a *fakePushAccount) HostPrivateKey() (ed25519.PrivateKey, error) {
 	return nil, nil
+}
+func (a *fakePushAccount) AuthorizeSlack(ctx context.Context, hostNonce, hostPublicKey string) (string, error) {
+	return "", errors.New("messaging authorize not supported by test account")
+}
+func (a *fakePushAccount) AuthorizeDiscord(ctx context.Context, hostNonce, hostPublicKey string) (string, error) {
+	return "", errors.New("messaging authorize not supported by test account")
+}
+func (a *fakePushAccount) CreateTelegramLink(ctx context.Context) (string, string, error) {
+	return "", "", errors.New("messaging authorize not supported by test account")
 }
 
 var _ remote.Account = (*fakePushAccount)(nil)

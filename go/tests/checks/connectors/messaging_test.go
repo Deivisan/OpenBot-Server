@@ -100,10 +100,11 @@ func TestCheckMessagingDriverSend(t *testing.T) {
 }
 
 func TestCheckMessagingConnectPage(t *testing.T) {
+	ctx := context.Background()
 	reg := connectors.NewRegistry()
 
 	// No relay configured: Connect cannot mint a URL and refuses honestly.
-	if _, err := reg.Connect(connectors.PlatformSlack, "group"); err == nil {
+	if _, err := reg.Connect(ctx, connectors.PlatformSlack, "group"); err == nil {
 		t.Errorf("Connect with no relay succeeded, want an error")
 	} else if te := asTeamAPIError(t, err); te.Code != "unsupported" || te.Status != 400 {
 		t.Errorf("no-relay error = %v (code %q status %d), want unsupported/400", err, te.Code, te.Status)
@@ -111,7 +112,7 @@ func TestCheckMessagingConnectPage(t *testing.T) {
 
 	// With a relay: a page URL + nonce, usable once.
 	reg.RelayBaseURL = "https://relay.example.invalid"
-	page, err := reg.Connect(connectors.PlatformSlack, "group")
+	page, err := reg.Connect(ctx, connectors.PlatformSlack, "group")
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -126,12 +127,12 @@ func TestCheckMessagingConnectPage(t *testing.T) {
 	}
 
 	// Unknown platform and bad place are honest 400s.
-	if _, err := reg.Connect("whatsapp", ""); err == nil {
+	if _, err := reg.Connect(ctx, "whatsapp", ""); err == nil {
 		t.Errorf("Connect with unknown platform succeeded, want an error")
 	} else if te := asTeamAPIError(t, err); te.Code != "invalid_request" {
 		t.Errorf("unknown platform error code = %q, want invalid_request", te.Code)
 	}
-	if _, err := reg.Connect(connectors.PlatformSlack, "nowhere"); err == nil {
+	if _, err := reg.Connect(ctx, connectors.PlatformSlack, "nowhere"); err == nil {
 		t.Errorf("Connect with bad place succeeded, want an error")
 	}
 

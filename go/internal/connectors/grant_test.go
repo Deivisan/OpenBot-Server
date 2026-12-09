@@ -36,7 +36,10 @@ func sealGrant(t *testing.T, kind grantKind, hostPub, nonce string, grant any) s
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := hkdf.Key(sha256.New, shared, ephPub, []byte(kind.info), 32)
+	key, err := hkdf.Key(sha256.New, shared, ephPub, kind.info, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		t.Fatal(err)

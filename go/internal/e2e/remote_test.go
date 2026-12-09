@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -124,6 +125,17 @@ func (a *remoteTestAccount) VerifyClientTicket(ctx context.Context, ticket strin
 
 func (a *remoteTestAccount) HostPrivateKey() (ed25519.PrivateKey, error) {
 	return a.priv, nil
+}
+
+// Messaging authorize is not exercised by the remote e2e harness.
+func (a *remoteTestAccount) AuthorizeSlack(ctx context.Context, hostNonce, hostPublicKey string) (string, error) {
+	return "", errors.New("messaging authorize not supported by test account")
+}
+func (a *remoteTestAccount) AuthorizeDiscord(ctx context.Context, hostNonce, hostPublicKey string) (string, error) {
+	return "", errors.New("messaging authorize not supported by test account")
+}
+func (a *remoteTestAccount) CreateTelegramLink(ctx context.Context) (string, string, error) {
+	return "", "", errors.New("messaging authorize not supported by test account")
 }
 
 func (a *remoteTestAccount) HostPublicKeyPEM() string { return a.pubPEM }

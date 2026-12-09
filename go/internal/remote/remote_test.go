@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -213,6 +214,17 @@ func (a *fakeAccount) ticketRole() string {
 
 func (a *fakeAccount) HostPrivateKey() (ed25519.PrivateKey, error) {
 	return a.priv, nil
+}
+
+// Messaging authorize is not exercised by the remote tests.
+func (a *fakeAccount) AuthorizeSlack(ctx context.Context, hostNonce, hostPublicKey string) (string, error) {
+	return "", errors.New("messaging authorize not supported by test account")
+}
+func (a *fakeAccount) AuthorizeDiscord(ctx context.Context, hostNonce, hostPublicKey string) (string, error) {
+	return "", errors.New("messaging authorize not supported by test account")
+}
+func (a *fakeAccount) CreateTelegramLink(ctx context.Context) (string, string, error) {
+	return "", "", errors.New("messaging authorize not supported by test account")
 }
 
 func (a *fakeAccount) HostPublicKeyPEM() string {

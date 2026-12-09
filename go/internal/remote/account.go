@@ -46,4 +46,13 @@ type Account interface {
 	// HostPrivateKey returns the host Ed25519 private key used to sign
 	// the auth transcript.
 	HostPrivateKey() (ed25519.PrivateKey, error)
+	// AuthorizeSlack asks CentralAuth for a Slack connect URL for
+	// this host (host nonce + P-256 public key). The URL is opened
+	// by the app; the grant completes through the connectors flow.
+	AuthorizeSlack(ctx context.Context, hostNonce, hostPublicKey string) (string, error)
+	// AuthorizeDiscord is the Discord counterpart of AuthorizeSlack.
+	AuthorizeDiscord(ctx context.Context, hostNonce, hostPublicKey string) (string, error)
+	// CreateTelegramLink asks CentralAuth for a Telegram link
+	// (bot username + code) for this host.
+	CreateTelegramLink(ctx context.Context) (botUsername, code string, err error)
 }

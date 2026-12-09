@@ -115,7 +115,10 @@ func openGrant(kind grantKind, priv *ecdh.PrivateKey, nonce, payload string) ([]
 	}
 	// HKDF-SHA-256: salt is the ephemeral public key bytes, info is
 	// the grant kind string — host-grant.ts contentKey.
-	key := hkdf.Key(sha256.New, shared, epkRaw, []byte(kind.info), 32)
+	key, err := hkdf.Key(sha256.New, shared, epkRaw, kind.info, 32)
+	if err != nil {
+		return nil, errors.New("invalid connect grant")
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, errors.New("invalid connect grant")

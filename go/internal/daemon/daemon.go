@@ -163,6 +163,12 @@ func New(cfg Config) (*Daemon, error) {
 		d.logf("daemon: connectors unavailable: %v", err)
 	} else {
 		d.connectors = svc
+		// Messaging connect via CentralAuth authorize: the account
+		// client is only injected when signed in (main.go), so
+		// signed-out hosts keep the honest 400.
+		if cfg.Account != nil {
+			svc.Messaging.Authorizer = cfg.Account
+		}
 		// Restore a token saved on disk (Bun-written files included);
 		// non-fatal like the Bun load, which catches and warns.
 		if err := svc.GitHub.Load(context.Background()); err != nil {
