@@ -345,6 +345,24 @@ type Registry struct {
 	// means no download: files stay names in the text. The daemon
 	// wires it from ingress.Ingress.DownloadTelegramFile.
 	TelegramFileDownload func(ctx context.Context, fileToken, dest string, maxBytes int64) error
+	// SlackReady reports whether Slack deliveries can arrive:
+	// the Signal socket is online and the hello carried a slack
+	// route ticket (Bun: the slack route is what enables
+	// deliveries; there is no server capability for Slack).
+	// Nil means no slack ingress exists on this host. The daemon
+	// wires the live ingress check here (internal/ingress).
+	SlackReady func() bool
+	// DiscordReady reports whether Discord calls can run: the
+	// socket is online, the hello carried a discord route ticket
+	// and a discord-session arrived. Nil means no discord ingress
+	// exists on this host. The daemon wires the live ingress
+	// check here (internal/ingress).
+	DiscordReady func() bool
+	// DiscordCall performs one Discord API call through the relay
+	// (Bun: ingress.discord). The daemon wires it from
+	// ingress.Ingress.DiscordCall; nil means the future Discord
+	// transport has no call path yet.
+	DiscordCall func(ctx context.Context, request json.RawMessage) (json.RawMessage, error)
 	// MessagingThreads is the threads store the Telegram transport
 	// resolves per-chat threads against (Bun MessagingStore).
 	// The daemon wires it to the teamapi SQLStore; nil means the
@@ -379,6 +397,15 @@ type Registry struct {
 	// received on the ingress socket (see NoteTelegramDelivery):
 	// the last 10, newest last. The update bodies are never kept.
 	telegramDeliveries []TelegramDeliveryRecord
+	// slackDeliveries is the bounded record of Slack deliveries
+	// received on the ingress socket (see HandleSlackDelivery):
+	// the last 10, newest last. The delivery bodies are never kept.
+	slackDeliveries []SlackDeliveryRecord
+	// discordDeliveries is the bounded record of Discord
+	// deliveries received on the ingress socket (see
+	// HandleDiscordDelivery): the last 10, newest last. The
+	// delivery bodies are never kept.
+	discordDeliveries []DiscordDeliveryRecord
 	// telegramLinkLease is the pending Telegram link (code + expiry),
 	// minted by connect and ended by a successful link or by expiry
 	// (see telegram_link.go). A single slot, like Bun's

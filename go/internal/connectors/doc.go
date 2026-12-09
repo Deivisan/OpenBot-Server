@@ -40,11 +40,27 @@
 // ensure, getMe best-effort, sealed credentials, enabled + connected;
 // the code is never matched against the pending lease — Bun does not
 // match it either). Disconnect asks the bot to leave the chat through
-// the ingress (leaveChat, best-effort). Still
-// open: the Signal ingress drivers that would consume the
-// linked-route tickets (IssueSlackRoute/IssueDiscordRoute in the
-// account client; IssueTelegramRoute is consumed by the ingress).
-// The Telegram transport is live since the transport lane:
+// the ingress (leaveChat, best-effort). The Signal ingress now
+// also consumes the Slack and Discord route tickets: one socket
+// serves all three platforms (Bun #issueOpening), the hello
+// carries the slack, discord and telegram tickets, and the
+// ingress dispatches slack-delivery (answered with a
+// slack-delivery-result — 404 unknown team, 200 disabled, 503
+// while no Slack transport exists), discord-session (the relay
+// session token + guilds, enabling DiscordCall) and
+// discord-delivery to the registry, which records each delivery
+// (bounded, last 10, no bodies) and routes it to the connection.
+// What the transports still need: a Slack transport (parse
+// events/interactivity bodies per slack-events.ts, verify the
+// app id, run turns, reply via the Slack Web API with the sealed
+// bot token, answer interactivity through the delivery-result
+// body ≤ 4 KiB) and a Discord transport (parse DiscordDelivery
+// per discord-api.ts, run turns, reply via DiscordCall, resolve
+// button interactions per DISCORD_CUSTOM_ID_PREFIX, download
+// attachments — the relay has no Discord file download yet).
+// The daemon wires SlackReady/DiscordAvailable/DiscordCall and
+// the OnSlackDelivery/OnDiscordDelivery handlers here. The
+// Telegram transport is live since the transport lane:
 // HandleTelegramDelivery falls through to deliverTelegramUpdate
 // (message → orchestrator turn → sendMessage reply, callback,
 // removal, rename) and the driver is registered at link/load so

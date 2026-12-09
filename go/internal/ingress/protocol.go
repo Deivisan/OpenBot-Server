@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -26,10 +27,65 @@ const (
 	// telegram-delivery body (TELEGRAM_UPDATE_BYTES_LIMIT).
 	telegramUpdateBytesLimit = 64 * 1024
 
+	// slackDeliveryBodyBytesLimit is the decoded size cap of one
+	// slack-delivery body (SLACK_DELIVERY_BODY_BYTES_LIMIT).
+	slackDeliveryBodyBytesLimit = 512 * 1024
+
+	// slackDeliveryResponseBytesLimit is the cap of a
+	// slack-delivery-result answer body
+	// (SLACK_DELIVERY_RESPONSE_BYTES_LIMIT): a longer answer body
+	// is dropped from the result, like Bun.
+	slackDeliveryResponseBytesLimit = 4 * 1024
+
+	// discordRouteGuildsLimit caps the guild list of one
+	// discord-session (DISCORD_ROUTE_GUILDS_LIMIT).
+	discordRouteGuildsLimit = 32
+
+	// discordAPIPath is the relay path of the Discord API
+	// (DISCORD_API_PATH): the session URL is the signal origin
+	// with this path, and Discord calls are plain HTTP POSTs to
+	// it — never socket messages.
+	discordAPIPath = "/v1/discord/api"
+
 	// telegramCallMethods are the methods the Signal relay accepts in
 	// a telegram-call (TELEGRAM_CALL_METHODS).
 	telegramCallMethods = "getMe sendMessage editMessageText deleteMessage setMessageReaction answerCallbackQuery leaveChat getFile sendDocument"
 )
+
+// SlackDelivery is one Slack event/interactivity payload received
+// on the ingress socket (Bun slack-delivery). Body is the raw
+// delivery body; it is never logged.
+type SlackDelivery struct {
+	RequestID   string
+	TeamID      string
+	Kind        string // "events" | "interactivity"
+	RetryNum    *int   // nil when the server sent null
+	RetryReason string
+	Body        []byte
+}
+
+// SlackAnswer is the answer to a slack-delivery (Bun
+// IngressAnswer): the status the relay returns to Slack, plus an
+// optional body the relay sends back as the delivery response
+// (only when ContentType is set and the body fits
+// slackDeliveryResponseBytesLimit). Statuses are 200, 400, 401,
+// 404 or 503.
+type SlackAnswer struct {
+	Status      int
+	ContentType string // "application/json" | "text/plain" | ""
+	Body        string
+}
+
+// DiscordDelivery is one Discord event received on the ingress
+// socket (Bun discord-delivery). Delivery is the raw delivery
+// JSON ({kind: message|interaction|removed, ...}); it is never
+// logged. There is no answer: unlike Slack, Discord deliveries
+// get no result message back.
+type DiscordDelivery struct {
+	GuildID  string
+	Kind     string // "message" | "interaction" | "removed"
+	Delivery json.RawMessage
+}
 
 var (
 	errInvalidIngressMessage = errors.New("ingress: Signal returned an invalid message")
@@ -44,22 +100,77 @@ var (
 	startCommand = regexp.MustCompile(`^/start(?:@[A-Za-z0-9_]{1,64})?(?:\s+(\S+))?\s*$`)
 )
 
+// helloRoutes are the route tickets the hello carries: one per
+// platform held. A nil ticket omits the route from the hello.
+type helloRoutes struct {
+	Telegram *string
+	Slack    *string
+	Discord  *string
+}
+
 // helloMessage builds the ingress hello: peer "ingress" with the
-// bootstrap ticket and, when a telegram route was issued, its ticket.
-// No ingressResume: this host does not implement resume grants, so
+// bootstrap ticket and, when a route was issued, its ticket. No
+// ingressResume: this host does not implement resume grants, so
 // it never advertises them.
-func helloMessage(token string, telegramRoute *string) []byte {
+func helloMessage(token string, routes helloRoutes) []byte {
 	msg := map[string]any{
 		"type":    "hello",
 		"version": webrtc.SignalProtocolVersion,
 		"peer":    "ingress",
 		"token":   token,
 	}
-	if telegramRoute != nil {
-		msg["telegramRoute"] = *telegramRoute
+	if routes.Telegram != nil {
+		msg["telegramRoute"] = *routes.Telegram
+	}
+	if routes.Slack != nil {
+		msg["slackRoute"] = *routes.Slack
+	}
+	if routes.Discord != nil {
+		msg["discordRoute"] = *routes.Discord
 	}
 	data, _ := json.Marshal(msg)
 	return data
+}
+
+// slackDeliveryResultMessage builds one slack-delivery-result: the
+// answer to a slack-delivery. The body rides only when the
+// handler set a content type and the body fits the response
+// limit, like Bun.
+func slackDeliveryResultMessage(requestID string, ans SlackAnswer) []byte {
+	msg := map[string]any{
+		"type":      "slack-delivery-result",
+		"version":   webrtc.SignalProtocolVersion,
+		"requestId": requestID,
+		"status":    ans.Status,
+	}
+	if ans.ContentType != "" && ans.Body != "" && len(ans.Body) <= slackDeliveryResponseBytesLimit {
+		msg["contentType"] = ans.ContentType
+		msg["body"] = ans.Body
+	}
+	data, _ := json.Marshal(msg)
+	return data
+}
+
+// discordAPIURL derives the Discord API URL from a Signal URL
+// (Bun discordApiUrl): same origin, DISCORD_API_PATH, no query
+// or fragment. "" when the Signal URL does not parse.
+func discordAPIURL(signalURL string) string {
+	u, err := url.Parse(signalURL)
+	if err != nil {
+		return ""
+	}
+	switch u.Scheme {
+	case "ws":
+		u.Scheme = "http"
+	case "wss":
+		u.Scheme = "https"
+	default:
+		return ""
+	}
+	u.Path = discordAPIPath
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 // telegramCallMessage builds one telegram-call request.
@@ -101,9 +212,9 @@ func newRequestID() string {
 
 // serverMessage is one decoded Signal server message for the ingress
 // socket. Only the fields this socket consumes are decoded; the
-// rest of the Signal protocol (peer-ready, offers, discord, slack,
-// webhooks, github, watch, queued deliveries) never arrives on an
-// ingress socket and decodes as Type "other".
+// rest of the Signal protocol (peer-ready, offers, webhooks,
+// github, watch, queued deliveries) never arrives on an ingress
+// socket and decodes as Type "other".
 type serverMessage struct {
 	Type string
 
@@ -137,6 +248,23 @@ type serverMessage struct {
 	// to retryAfter by the relay — Bun TelegramCallAnswer). Zero
 	// means the server sent none.
 	RetryAfter int
+
+	// slack-delivery
+	SlackRequestID   string
+	SlackTeamID      string
+	SlackKind        string
+	SlackRetryNum    *int
+	SlackRetryReason string
+	SlackBody        []byte
+
+	// discord-session
+	DiscordToken  string
+	DiscordGuilds []string
+
+	// discord-delivery
+	DiscordGuildID  string
+	DiscordKind     string
+	DiscordDelivery json.RawMessage
 
 	// error
 	Code string
@@ -290,6 +418,96 @@ func decodeServerMessage(data []byte) (*serverMessage, error) {
 			}
 			msg.RetryAfter = int(f)
 		}
+		return msg, nil
+	case "slack-delivery":
+		id, ok := stringField(raw, "requestId")
+		if !ok || id == "" {
+			return nil, errInvalidIngressMessage
+		}
+		teamID, ok := stringField(raw, "teamId")
+		if !ok || teamID == "" {
+			return nil, errInvalidIngressMessage
+		}
+		kind, ok := stringField(raw, "kind")
+		if !ok || (kind != "events" && kind != "interactivity") {
+			return nil, errInvalidIngressMessage
+		}
+		msg.SlackRequestID, msg.SlackTeamID, msg.SlackKind = id, teamID, kind
+		if retry, present := raw["retryNum"]; present {
+			var v any
+			if err := json.Unmarshal(retry, &v); err != nil {
+				return nil, errInvalidIngressMessage
+			}
+			if v != nil {
+				f, ok := v.(float64)
+				if !ok || f != float64(int(f)) || int(f) < 0 {
+					return nil, errInvalidIngressMessage
+				}
+				n := int(f)
+				msg.SlackRetryNum = &n
+			}
+		}
+		if reason, present := raw["retryReason"]; present {
+			var v any
+			if err := json.Unmarshal(reason, &v); err != nil {
+				return nil, errInvalidIngressMessage
+			}
+			if v != nil {
+				s, ok := v.(string)
+				if !ok {
+					return nil, errInvalidIngressMessage
+				}
+				msg.SlackRetryReason = s
+			}
+		}
+		encoded, ok := stringField(raw, "bodyBase64")
+		if !ok {
+			return nil, errInvalidIngressMessage
+		}
+		body, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || len(body) == 0 || len(body) > slackDeliveryBodyBytesLimit {
+			return nil, errInvalidIngressMessage
+		}
+		msg.SlackBody = body
+		return msg, nil
+	case "discord-session":
+		token, ok := stringField(raw, "token")
+		if !ok || token == "" {
+			return nil, errInvalidIngressMessage
+		}
+		var guilds []string
+		if err := json.Unmarshal(raw["guilds"], &guilds); err != nil {
+			return nil, errInvalidIngressMessage
+		}
+		if len(guilds) > discordRouteGuildsLimit {
+			return nil, errInvalidIngressMessage
+		}
+		for _, g := range guilds {
+			if g == "" {
+				return nil, errInvalidIngressMessage
+			}
+		}
+		msg.DiscordToken, msg.DiscordGuilds = token, guilds
+		return msg, nil
+	case "discord-delivery":
+		guildID, ok := stringField(raw, "guildId")
+		if !ok || guildID == "" {
+			return nil, errInvalidIngressMessage
+		}
+		delivery, present := raw["delivery"]
+		if !present {
+			return nil, errInvalidIngressMessage
+		}
+		var item struct {
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal(delivery, &item); err != nil {
+			return nil, errInvalidIngressMessage
+		}
+		if item.Kind != "message" && item.Kind != "interaction" && item.Kind != "removed" {
+			return nil, errInvalidIngressMessage
+		}
+		msg.DiscordGuildID, msg.DiscordKind, msg.DiscordDelivery = guildID, item.Kind, delivery
 		return msg, nil
 	case "error":
 		code, ok := stringField(raw, "code")

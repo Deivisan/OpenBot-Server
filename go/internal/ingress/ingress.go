@@ -1,13 +1,16 @@
 package ingress
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"net/http"
 	"sync"
 	"time"
 
@@ -47,6 +50,12 @@ const (
 	defaultDialTimeout   = 10 * time.Second
 	defaultHandshakeMax  = 256 * 1024
 	onlineCloseSpreadMax = 14 * time.Second
+	// defaultDiscordSessionWait caps the wait for a discord-session
+	// before a DiscordCall gives up (DISCORD_SESSION_WAIT_MS).
+	defaultDiscordSessionWait = 15 * time.Second
+	// defaultDiscordCallTimeout caps one Discord API call through
+	// the relay (DISCORD_CALL_TIMEOUT_MS).
+	defaultDiscordCallTimeout = 60 * time.Second
 )
 
 // Account is the minimal account-client surface the ingress needs:
@@ -56,6 +65,8 @@ type Account interface {
 	HostID() string
 	IssueTicket(ctx context.Context, failedSignalURL string) (signalURL, ticket string, err error)
 	IssueTelegramRoute(ctx context.Context) (account.LinkedRoute, error)
+	IssueSlackRoute(ctx context.Context) (account.LinkedRoute, error)
+	IssueDiscordRoute(ctx context.Context) (string, error)
 }
 
 // Delivery is one telegram update received on the ingress socket.
@@ -124,11 +135,20 @@ type routeRequest struct {
 	ids []string
 }
 
-// Ingress is the minimal Signal ingress socket for Telegram. It
-// mirrors the Bun SignalIngress telegram paths: acquire/release
-// holders, backoff reconnects, hello with the telegram route ticket,
-// ready/capabilities, telegram-delivery, telegram-call and the
-// late-route ingress-routes retry.
+// Ingress is the Signal ingress socket for Telegram, Slack and
+// Discord. It mirrors the Bun SignalIngress paths: acquire/release
+// holders, backoff reconnects, hello with the route tickets, ready,
+// telegram-delivery, telegram-call, slack-delivery,
+// discord-session/discord-delivery and the late-route
+// ingress-routes retry (telegram only).
+//
+// One socket serves all three platforms, like Bun: the hello
+// carries the slack, discord and telegram route tickets, and the
+// server delivers each platform's updates on it. Slack and
+// Discord routes are required at opening (Bun #issueOpening
+// fails the whole opening when a required route cannot be
+// issued); only the telegram route is optional, with a background
+// retry.
 //
 // The daemon holds one Acquire for the host lifetime; Acquire is the
 // only entry that starts the run loop and Release/Stop are the only
@@ -154,11 +174,26 @@ type Ingress struct {
 	conn            *websocket.Conn
 	sendMu          sync.Mutex
 	linkedChats     map[string]bool
+	linkedTeams     map[string]bool
 	telegramMissing bool
-	pendingCalls    map[string]chan callResult
-	routeReq        *routeRequest
-	routeRetry      bool
-	failedSignal    string
+	// slackIssued/discordIssued record that the hello carried the
+	// route ticket: that ticket — not a server capability, which
+	// does not exist for Slack/Discord — is what enables
+	// deliveries for the platform.
+	slackIssued   bool
+	discordIssued bool
+	// discordSession is the live Discord relay session (token +
+	// API URL) from the last discord-session; nil until the first
+	// session arrives, cleared when the socket ends (Bun clears
+	// #discordSession on close). sessionCh broadcasts arrivals
+	// to DiscordCall waiters.
+	discordSession *discordSession
+	discordGuilds  map[string]bool
+	sessionCh      chan struct{}
+	pendingCalls   map[string]chan callResult
+	routeReq       *routeRequest
+	routeRetry     bool
+	failedSignal   string
 
 	// signalURL is the Signal URL from the last successful ticket
 	// issue; DownloadTelegramFile derives its HTTP origin from it.
@@ -169,6 +204,27 @@ type Ingress struct {
 	// order, synchronously in the read loop. The handler must not
 	// block: the socket stalls while it runs.
 	OnDelivery func(Delivery)
+
+	// OnSlackDelivery answers one slack-delivery, synchronously
+	// in the read loop: the answer is sent back as a
+	// slack-delivery-result right after the handler returns, so
+	// the handler must be fast (registry lookup, not a turn).
+	// Nil means no Slack transport: every delivery answers 503.
+	OnSlackDelivery func(SlackDelivery) SlackAnswer
+
+	// OnDiscordDelivery receives every discord-delivery, in read
+	// order, synchronously in the read loop. There is no answer
+	// to send back, so the handler must not block: the socket
+	// stalls while it runs.
+	OnDiscordDelivery func(DiscordDelivery)
+}
+
+// discordSession is one live Discord relay session: the token from
+// the last discord-session plus the API URL derived from the
+// Signal URL (Bun discordApiUrl).
+type discordSession struct {
+	token string
+	url   string
 }
 
 func (in *Ingress) logfOrDefault(format string, args ...any) {
@@ -204,6 +260,7 @@ func New(cfg Config) *Ingress {
 		capabilities: map[string]bool{},
 		pendingCalls: map[string]chan callResult{},
 		stateCh:      make(chan struct{}),
+		sessionCh:    make(chan struct{}),
 		stopCh:       make(chan struct{}),
 	}
 }
@@ -214,6 +271,28 @@ func (in *Ingress) Available() bool {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	return in.state == StateOnline && in.capabilities[telegramCapability]
+}
+
+// SlackAvailable reports whether Slack deliveries can arrive:
+// the socket is online and the hello carried a slack route
+// ticket. Unlike telegram there is no server capability for
+// Slack — the route ticket is what enables deliveries — so this
+// is route-based, not capability-based.
+func (in *Ingress) SlackAvailable() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.state == StateOnline && in.slackIssued
+}
+
+// DiscordAvailable reports whether Discord calls can run: the
+// socket is online, the hello carried a discord route ticket,
+// and a discord-session arrived (the session token is what the
+// relay API calls authenticate with — Bun discord() waits up to
+// 15s for it).
+func (in *Ingress) DiscordAvailable() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.state == StateOnline && in.discordIssued && in.discordSession != nil
 }
 
 // State returns the current ingress state.
@@ -237,6 +316,31 @@ func (in *Ingress) LinkedChats() []string {
 	defer in.mu.Unlock()
 	out := make([]string, 0, len(in.linkedChats))
 	for id := range in.linkedChats {
+		out = append(out, id)
+	}
+	return out
+}
+
+// LinkedTeams returns the Slack team ids the server has linked to
+// this ingress (the slack route's team list, plus teams seen in
+// slack-deliveries).
+func (in *Ingress) LinkedTeams() []string {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	out := make([]string, 0, len(in.linkedTeams))
+	for id := range in.linkedTeams {
+		out = append(out, id)
+	}
+	return out
+}
+
+// DiscordGuilds returns the Discord guild ids of the last
+// discord-session.
+func (in *Ingress) DiscordGuilds() []string {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	out := make([]string, 0, len(in.discordGuilds))
+	for id := range in.discordGuilds {
 		out = append(out, id)
 	}
 	return out
@@ -314,6 +418,11 @@ func (in *Ingress) closeConn() {
 	in.mu.Lock()
 	conn := in.conn
 	in.conn = nil
+	// The Discord session belongs to the socket: a new socket
+	// gets a fresh discord-session (Bun clears #discordSession
+	// and #discordGuilds on close).
+	in.discordSession = nil
+	in.discordGuilds = nil
 	in.mu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
@@ -453,14 +562,39 @@ func (in *Ingress) open() bool {
 	in.signalURL = signalURL
 	in.mu.Unlock()
 
-	// Issue the telegram route before opening the socket, like the
-	// Bun #issueOpening: a missing route does not block the socket
-	// — the socket opens without it and the route is retried in
-	// the background (#retryRoutes).
-	var route *string
+	// Issue the routes before opening the socket, like the Bun
+	// #issueOpening. Slack and Discord routes are required: a
+	// failure fails the whole opening (the run loop backs off
+	// and retries, like a ticket failure). Only the telegram
+	// route is optional — the socket opens without it and the
+	// route is retried in the background (#retryRoutes).
 	in.mu.Lock()
-	in.telegramMissing = false
+	in.slackIssued, in.discordIssued, in.telegramMissing = false, false, false
 	in.mu.Unlock()
+	slackRoute, err := in.cfg.Account.IssueSlackRoute(ctx)
+	if err != nil {
+		in.logfOrDefault("ingress: issue slack route failed: %v", err)
+		in.setState(StateUnavailable, FailureNone)
+		return false
+	}
+	discordTicket, err := in.cfg.Account.IssueDiscordRoute(ctx)
+	if err != nil {
+		in.logfOrDefault("ingress: issue discord route failed: %v", err)
+		in.setState(StateUnavailable, FailureNone)
+		return false
+	}
+	routes := helloRoutes{Slack: &slackRoute.Ticket, Discord: &discordTicket}
+	in.mu.Lock()
+	if len(slackRoute.IDs) > 0 {
+		in.linkedTeams = map[string]bool{}
+		for _, id := range slackRoute.IDs {
+			in.linkedTeams[id] = true
+		}
+	}
+	in.slackIssued, in.discordIssued = true, true
+	in.mu.Unlock()
+
+	var route *string
 	linked, err := in.cfg.Account.IssueTelegramRoute(ctx)
 	if err != nil {
 		in.logfOrDefault("ingress: issue telegram route failed, opening without it: %v", err)
@@ -479,6 +613,7 @@ func (in *Ingress) open() bool {
 		}
 		in.mu.Unlock()
 	}
+	routes.Telegram = route
 
 	conn, err := in.dial(ctx, signalURL)
 	if err != nil {
@@ -498,7 +633,7 @@ func (in *Ingress) open() bool {
 	in.conn = conn
 	in.mu.Unlock()
 
-	if err := in.send(helloMessage(ticket, route)); err != nil {
+	if err := in.send(helloMessage(ticket, routes)); err != nil {
 		in.logfOrDefault("ingress: hello failed: %v", err)
 		in.closeConn()
 		in.setState(StateUnavailable, FailureNone)
@@ -641,6 +776,61 @@ func (in *Ingress) handleMessage(data []byte) error {
 				Title:    title,
 			})
 		}
+		return nil
+	case "slack-delivery":
+		in.mu.Lock()
+		if in.linkedTeams != nil {
+			in.linkedTeams[msg.SlackTeamID] = true
+		}
+		handler := in.OnSlackDelivery
+		in.mu.Unlock()
+		// The relay expects a result for every delivery (it
+		// retries otherwise): no handler means 503, like Bun
+		// answering 503 when the messaging service has no
+		// transport for the workspace.
+		ans := SlackAnswer{Status: 503}
+		if handler != nil {
+			ans = handler(SlackDelivery{
+				RequestID:   msg.SlackRequestID,
+				TeamID:      msg.SlackTeamID,
+				Kind:        msg.SlackKind,
+				RetryNum:    msg.SlackRetryNum,
+				RetryReason: msg.SlackRetryReason,
+				Body:        msg.SlackBody,
+			})
+		}
+		if ans.Status != 200 && ans.Status != 400 && ans.Status != 401 && ans.Status != 404 && ans.Status != 503 {
+			ans.Status = 503
+		}
+		_ = in.send(slackDeliveryResultMessage(msg.SlackRequestID, ans))
+		return nil
+	case "discord-session":
+		in.mu.Lock()
+		in.discordSession = &discordSession{token: msg.DiscordToken, url: discordAPIURL(in.signalURL)}
+		guilds := map[string]bool{}
+		for _, g := range msg.DiscordGuilds {
+			guilds[g] = true
+		}
+		in.discordGuilds = guilds
+		close(in.sessionCh)
+		in.sessionCh = make(chan struct{})
+		in.mu.Unlock()
+		return nil
+	case "discord-delivery":
+		handler := func() func(DiscordDelivery) {
+			in.mu.Lock()
+			defer in.mu.Unlock()
+			return in.OnDiscordDelivery
+		}()
+		if handler == nil {
+			in.logfOrDefault("ingress: discord delivery guild=%s dropped: no handler", msg.DiscordGuildID)
+			return nil
+		}
+		handler(DiscordDelivery{
+			GuildID:  msg.DiscordGuildID,
+			Kind:     msg.DiscordKind,
+			Delivery: msg.DiscordDelivery,
+		})
 		return nil
 	case "telegram-call-result":
 		in.mu.Lock()
@@ -847,6 +1037,79 @@ func (in *Ingress) waitAvailable(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+}
+
+// waitDiscordSession waits for a discord-session, up to
+// defaultDiscordSessionWait (Bun DISCORD_SESSION_WAIT_MS): the
+// session token is what relay Discord API calls authenticate
+// with. The session channel is closed on every arrival, so a
+// waiter that read the channel before the arrival still wakes
+// and re-checks.
+func (in *Ingress) waitDiscordSession(ctx context.Context) (*discordSession, error) {
+	deadline := time.NewTimer(defaultDiscordSessionWait)
+	defer deadline.Stop()
+	for {
+		in.mu.Lock()
+		sess := in.discordSession
+		ch := in.sessionCh
+		in.mu.Unlock()
+		if sess != nil {
+			return sess, nil
+		}
+		select {
+		case <-ch:
+		case <-deadline.C:
+			return nil, errors.New("ingress: discord session not available")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// DiscordCall performs one Discord API call through the relay
+// (Bun SignalIngress.discord): it waits for a discord-session,
+// then POSTs the JSON request to the session URL with the session
+// token as Bearer, up to defaultDiscordCallTimeout. The request
+// is the DiscordApiRequest JSON ({op, ...}); the response is the
+// decoded answer JSON. A non-2xx answer is an error carrying the
+// HTTP status; the body is never logged. File upload (Bun's
+// multipart form) is not supported yet — the Discord transport
+// lane adds it when it needs to send files.
+func (in *Ingress) DiscordCall(ctx context.Context, request json.RawMessage) (json.RawMessage, error) {
+	if !json.Valid(request) {
+		return nil, errors.New("ingress: discord call request is not valid JSON")
+	}
+	sess, err := in.waitDiscordSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if sess.url == "" {
+		return nil, errors.New("ingress: discord session has no api url")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, defaultDiscordCallTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, sess.url, bytes.NewReader(request))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+sess.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("ingress: discord call unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("ingress: discord call read failed: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("ingress: discord call http_%d", resp.StatusCode)
+	}
+	if !json.Valid(body) {
+		return nil, errors.New("ingress: discord call invalid answer")
+	}
+	return json.RawMessage(body), nil
 }
 
 // Reconnect closes the current socket; the run loop re-issues the

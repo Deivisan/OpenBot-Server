@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -31,17 +32,23 @@ func testConfig() Config {
 }
 
 // fakeAccount is a hermetic account client: no CentralAuth, no
-// network. routeErr makes IssueTelegramRoute fail; ticketErr makes
+// network. routeErr makes IssueTelegramRoute fail; slackRouteErr
+// / discordRouteErr make the Slack / Discord route fail (a
+// required route, so the socket never opens); ticketErr makes
 // IssueTicket fail.
 type fakeAccount struct {
-	mu        sync.Mutex
-	state     string
-	hostID    string
-	tickets   int
-	routes    int
-	routeErr  error
-	ticketErr error
-	signalURL string
+	mu              sync.Mutex
+	state           string
+	hostID          string
+	tickets         int
+	routes          int
+	slackRoutes     int
+	discordRoutes   int
+	routeErr        error
+	slackRouteErr   error
+	discordRouteErr error
+	ticketErr       error
+	signalURL       string
 }
 
 func (f *fakeAccount) State() string { return f.state }
@@ -69,6 +76,24 @@ func (f *fakeAccount) IssueTelegramRoute(ctx context.Context) (account.LinkedRou
 	f.routes++
 	return account.LinkedRoute{Ticket: "route-ticket-1", IDs: []string{"-100123"}}, nil
 }
+func (f *fakeAccount) IssueSlackRoute(ctx context.Context) (account.LinkedRoute, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.slackRouteErr != nil {
+		return account.LinkedRoute{}, f.slackRouteErr
+	}
+	f.slackRoutes++
+	return account.LinkedRoute{Ticket: "slack-route-ticket-1", IDs: []string{"T123"}}, nil
+}
+func (f *fakeAccount) IssueDiscordRoute(ctx context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.discordRouteErr != nil {
+		return "", f.discordRouteErr
+	}
+	f.discordRoutes++
+	return "discord-route-ticket-1", nil
+}
 
 // fakeSignal is a hermetic Signal server for the ingress socket. It
 // records every hello, answers ready with the configured
@@ -95,6 +120,19 @@ type fakeSignal struct {
 	// exercised; "tok-redir" redirects to tok-1.
 	fileBytes  map[string][]byte
 	fileStatus int
+	// slackResults records every slack-delivery-result the client
+	// sends back, in order. discordCalls records every POST to
+	// the Discord relay API path, with the Authorization header
+	// value and the raw body. discordStatus overrides the
+	// Discord API status (0 = 200).
+	slackResults  []map[string]any
+	discordCalls  []discordCallRecord
+	discordStatus int
+}
+
+type discordCallRecord struct {
+	auth string
+	body []byte
 }
 
 func newFakeSignal(t *testing.T) *fakeSignal {
@@ -105,6 +143,25 @@ func newFakeSignal(t *testing.T) *fakeSignal {
 	}
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The Discord relay API shares this origin (Bun
+		// discordApiUrl): POST /v1/discord/api with the session
+		// token as Bearer.
+		if r.URL.Path == discordAPIPath {
+			body, _ := io.ReadAll(r.Body)
+			f.mu.Lock()
+			f.discordCalls = append(f.discordCalls, discordCallRecord{auth: r.Header.Get("Authorization"), body: body})
+			status := f.discordStatus
+			f.mu.Unlock()
+			if status == 0 {
+				status = http.StatusOK
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			if status == http.StatusOK {
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}
+			return
+		}
 		// The Telegram file relay shares this origin (Bun
 		// signalHttpOrigin): file requests are plain HTTP, the
 		// Signal socket is the websocket upgrade.
@@ -212,6 +269,10 @@ func newFakeSignal(t *testing.T) *fakeSignal {
 					"type": "ingress-routes-result", "version": 1,
 					"requestId": reqID, "status": "accepted",
 				})
+			case "slack-delivery-result":
+				f.mu.Lock()
+				f.slackResults = append(f.slackResults, msg)
+				f.mu.Unlock()
 			}
 		}
 	}))
@@ -272,6 +333,25 @@ func TestIngressOpenReadyAvailable(t *testing.T) {
 	}
 	if hello["telegramRoute"] != "route-ticket-1" {
 		t.Fatalf("hello telegramRoute = %v, want route-ticket-1", hello["telegramRoute"])
+	}
+	// One socket serves all three platforms: the hello carries
+	// the slack and discord route tickets too (Bun #issueOpening).
+	if hello["slackRoute"] != "slack-route-ticket-1" {
+		t.Fatalf("hello slackRoute = %v, want slack-route-ticket-1", hello["slackRoute"])
+	}
+	if hello["discordRoute"] != "discord-route-ticket-1" {
+		t.Fatalf("hello discordRoute = %v, want discord-route-ticket-1", hello["discordRoute"])
+	}
+	if !ing.SlackAvailable() {
+		t.Fatal("expected SlackAvailable() true after ready with a slack route")
+	}
+	// Discord also needs a session: no discord-session arrived
+	// yet, so DiscordAvailable stays false.
+	if ing.DiscordAvailable() {
+		t.Fatal("expected DiscordAvailable() false before any discord-session")
+	}
+	if got := ing.LinkedTeams(); len(got) != 1 || got[0] != "T123" {
+		t.Fatalf("LinkedTeams = %v, want [T123]", got)
 	}
 	acct.mu.Lock()
 	routes := acct.routes
