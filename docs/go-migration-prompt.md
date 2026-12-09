@@ -2166,3 +2166,30 @@ Provas: `go/internal/turns/turns.go:948` (`StopTask`, só `Interrupt`) + `turns.
 **Não feito (follow-up):** filtrar o `ListThreadQueue` por thread agora que as entradas carregam o link; `tasks.changed` como evento próprio do host (o Go não tem produtor de eventos de task).
 
 PERGUNTAS ao orquestrador: (1) **O cancelamento por task precisa do thread id na entrada da fila, ou há outro vínculo?** Sim, precisou — o vínculo é o `thread_id` da entrada, persistido no espelho; não há outro vínculo (a fila é por agente, não por task). (2) **O `ListThreadQueue` deve passar a filtrar por thread?** Hoje ele devolve a fila inteira do agente sob qualquer task id; com o link, filtrar seria correto, mas muda o que a rota responde.
+
+### 2026-12-09 — Orquestrador: verify-go PASS no tip `652ae8a` + smoke isolado no aparelho
+
+Verificação do coordenador no POCO X7 Pro (rodin), aparelho frio, `taskset -c 0-6`,
+`scripts/verify-go.sh` completo: **VERIFY PASS** — gofmt limpo, `go build` 99s,
+`go vet` 26s, `go test -p 1 -count=1 ./...` **323s / 29 pacotes** (go1.27.4 linux/arm64
+nativo), capability guard (nenhuma capability anunciada sem handler), testes herméticos
+sem dial/listener, cross-compile `openbot-go-hostd` linux/arm64 **28.183.325 B**.
+
+Smoke isolado (userData e control dir temporários em `/tmp/opencode/go-smoke`,
+`OPENBOT_HEADLESS_ACP_BIN` = shim do Rodin, **sem tocar no host Bun** — conferido
+online/`signed_in` no mesmo pid antes/depois): daemon sobe e responde no control socket
+— `version=0.0.1-go-headless`, `host_impl=go`, `server=online`, `server_name=DeiviCel`,
+`memory_level=ok`, `agent_state=starting` (sem conta injetada: `account=signed_out`,
+esperado em userData temporário). RSS idle ~10s: **18.172 kB, 9 threads** (alvo P4 ≤80 MB
+cumprido com folga no early idle). SIGTERM limpo (rc=0, socket removido).
+`/v1/compatibility` no control socket responde `not_found` — compatibilidade é superfície
+da Team API/bridge, não do control socket; a contagem fresca de capabilities anunciadas
+exige smoke com conta injetada (o número do README, 31 @ 2026-12-08 23:00, segue como
+última medição com bridge).
+
+Pendente após esta verificação (fila conhecida): 13 bugs de superfície de agente da
+auditoria 2026-12-09 (issues `go`, pior primeiro), prova de compatibilidade com bytes
+reais do Bun (fixture/turno real), WhatsApp linking (400 honesto), e a decisão de escopo
+do dono (brief P0–P4 ~96% vs paridade total dos 294 codecs ~10%). Nenhuma fiação de
+coordenador pendente no `daemon.go` — `MessagingConnections`, `MessagingMemories`,
+bridge MCP (`mcp.New` + `WorkDir` + `WithMCPServers`) já ligados no tip.
