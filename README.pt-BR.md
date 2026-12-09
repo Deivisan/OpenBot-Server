@@ -1,9 +1,14 @@
 # OpenBot Android Server
 
-**Transforme o celular no servidor do OpenBot — com host 100% Rust.** O bot roda *no aparelho*,
+**Transforme o celular no servidor do OpenBot — com host Go (branch `go`).** O bot roda *no aparelho*,
 com o acesso que você decidir dar; você fala com ele pelo app oficial do Android — e, se quiser
 um desktop, o desktop se conecta ao celular. O painel do KernelSU é **uma superfície de
 controle a mais**, não o produto.
+
+> **Nota da branch (2026-12-09):** esta branch carrega o host Go, candidato a substituir o host
+> em produção. O host Bun está em produção e completo na branch `bun` (release `v0.1.0-bun`); o
+> host Rust está arquivado como blueprint na branch `rust`. O brief da migração Go, as fases e
+> o log vivo de progresso estão em [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md).
 
 <p align="center">
   <img src="docs/assets/openbot-icon.png" alt="OpenBot" width="96">
@@ -12,14 +17,16 @@ controle a mais**, não o produto.
 [![Release](https://img.shields.io/github/v/release/Deivisan/OpenBot-Server?color=a855f7&label=release)](https://github.com/Deivisan/OpenBot-Server/releases/latest)
 [![Licença](https://img.shields.io/badge/license-MIT-ec4899)](LICENSE)
 [![Android](https://img.shields.io/badge/android-arm64-34d399)](https://github.com/Deivisan/OpenBot-Server)
-[![Host](https://img.shields.io/badge/host-100%25%20Rust-f97316)](rust/openbot-headlessd)
+[![Host](https://img.shields.io/badge/host-Go-00ADD8)](go/)
 [![Root](https://img.shields.io/badge/root-opcional%20%C2%B7%20qualquer%20gerenciador-a855f7)](docs/access-and-control.md)
 [![Landing](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/OpenBot-Server/)
 
 **[Landing (PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [(EN)](https://deivisan.github.io/OpenBot-Server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
 
-**Estado: 85% do uso diário do app é atendido por este host, 63% de todas as telas.**
-O detalhamento está em [Completude](#completude) — atualizado a cada release.
+**Estado: ~96% do escopo P0–P4 do brief (2026-12-09, `go@c6d1eb5` + fixes).**
+O detalhamento está em [Completude](#completude) — atualizado a cada merge. A pergunta aberta é
+o que "100%" significa: o escopo do brief, ou paridade total com os 294 codecs v1 dos contratos
+pinados (cerca de 270 ainda na cauda longa).
 
 ---
 
@@ -32,7 +39,7 @@ a coisa que você quer que o bot controle.
 ```
         celular = servidor                          clientes
   ┌──────────────────────────────────┐      ┌────────────────────────┐
-  │  host OpenBot (Rust + WebRTC)    │◄────►│ app oficial no celular  │
+  │  host OpenBot (Go + WebRTC)      │◄────►│ app oficial no celular  │
   │   ├─ runtime do agente (ACP)     │      │ app desktop             │
   │   ├─ control socket (HTTP/JSON)  │◄────►│ outro celular / navegador│
   │   └─ ferramentas: shell, intents │      │ CLI / seu próprio cliente│
@@ -63,52 +70,55 @@ Nada aqui obriga root, e nada obriga "sem root".
 
 Detalhes e a matriz completa de capacidades: [`docs/access-and-control.md`](docs/access-and-control.md).
 
-## O host é 100% Rust
+## O host é Go (branch `go`)
 
-Este repositório entrega **um** host, em Rust: [`rust/openbot-headlessd`](rust/openbot-headlessd).
-É ele que pareia com o app, faz streaming do chat, move anexos e responde ao painel. Não há
-runtime Bun no caminho do servidor.
+Esta branch entrega **um** host, em Go: [`go/`](go/) (`openbot-go-hostd`). É ele que pareia com
+o app, faz streaming do chat, move anexos e responde ao painel. Não há runtime Bun no caminho
+do servidor nem Rust nele — o host Rust vive na branch `rust` como o blueprint contra o qual
+esta migração foi revalidada, e o host Bun vive na branch `bun` como a referência em produção
+e o rollback (`openbot-host-mode bun`).
 
 | | Este host |
 |---|---|
-| Binário / RSS | **1,2 MB estático · ~5 MB ocioso** (o agente é a parte cara) |
+| Binário / RSS | **~26 MB arm64 · 17,6 MiB ocioso** (host Bun: ~450 MB estabilizado) |
 | Transporte | websocket Signal → WebRTC answerer → auth Ed25519 → canais `rpc` / `events` / `files` |
-| RPC | a superfície `http.request` do app, despachada em `src/rpc.rs` |
+| RPC | a superfície `http.request` do app, despachada pelo router `teamapi` |
 | Controle | unix socket + `openbot-headless start\|stop\|restart\|status --json` |
-| Agente | o processo externo `opencode acp` — o agente é upstream, o host é nosso |
-| Verificado por | `scripts/verify-headless.sh` (build, testes unitários, contrato, ACP, e2e remoto offline) |
+| Agente | o processo externo `opencode acp`, provider `opencode` apenas — o agente é upstream, o host é nosso |
+| Verificado por | `scripts/verify-go.sh` (gofmt, build, vet, testes herméticos, guarda de capabilities, cross-compile arm64) + CI (`.github/workflows/go.yml`) |
 
 O host Bun do fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot) (branch
-`headless-server-mode-0850`) é **dependência pinada**: é a referência de protocolo contra a qual
-este host foi escrito e o caminho de rollback (`openbot-host-mode bun`), não um segundo produto.
-A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode adicionar arquivos.
+`headless-server-mode-0850`, pin `e65d5921e7`) é **dependência pinada**: é a referência de
+protocolo contra a qual este host foi escrito e o caminho de rollback
+(`openbot-host-mode bun`), não um segundo produto. A regra do overlay é checada por
+`scripts/check-host-sync.sh` — ele só pode adicionar arquivos.
 
 ## Completude
 
-As porcentagens são a fatia da superfície do app que este host responde hoje. "Uso diário"
-pesa o que a pessoa realmente faz (parear, conversar, anexar, buscar, gerenciar agentes);
-"todas as telas" trata cada tela de ajuste/admin como igual. O número duro por trás delas:
-**118 capabilities anunciadas em `GET /v1/compatibility`** (84 antes da migração Rust 100%
-de 2026-12-08; providers/MCP/skills admin e host admin entraram nessa migração), e uma capability só é anunciada quando todas as rotas dela existem. Auditoria
-rota-a-rota em 2026-12-07 fechou as últimas capabilities anunciadas com rota faltando
-(páginas de `agent-memories-v1`, models do `agent-fast-mode-v1`) e deixou
-**nenhuma capability anunciada sem rota**; a cobertura, o que resta em escopo e as
-capabilities sem produtor estão no
-[`ROADMAP.md`](ROADMAP.md#p15--capability-coverage-and-producers-audited-2026-12-07).
+As porcentagens são a fatia do escopo P0–P4 do brief que este host implementa hoje — não a
+fatia da superfície completa do app. Os números duros por trás delas: **o host anunciou 31
+capabilities no smoke de 2026-12-08 às 23:00** (o número cresceu desde então — connectors,
+tools MCP de messaging — um smoke novo está pendente), o host Bun anuncia 82, e os contratos
+pinados carregam **294 codecs v1**, dos quais cerca de 270 ainda estão na cauda longa
+(admin/host, memórias, pastas, limites, instruções, modelos de backup, canais,
+desktop/navegador, CRM/email/workflows/credits/mailbox). Uma capability só é anunciada quando
+existe um produtor real por trás dela. O brief completo, a auditoria de escopo e o log vivo de
+progresso estão em [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md).
 
 | Área | Pronto |
 |---|---|
-| Transporte — Signal, WebRTC, auth Ed25519, RPC, `events`, `files` | 90% |
-| Chat do dia a dia — histórico/paginação, streaming, parar, retry, lido, fila | 95% |
-| Anexos — upload 100 MiB, download em chunks, preview, apagar | 85% |
-| Agentes — criar/editar/apagar, modelo, memórias, rotinas + agendador, pins, threads, pastas, session settings, limites | 94% |
-| Sidebar e estado de UI — pastas, pins, cores, agentes ocultos, níveis de notificação | 100% |
-| Busca, reações, apagar mensagem, mensagens fixadas, "novo chat" | 99% |
-| Threads / tarefas / fila — branches, paginação de arquivadas, tarefa iniciar/enviar/parar/fechar, fila→tarefa | ~95% |
-| Config do servidor — uso, métricas da máquina, fuso, armazenamento, cache/compactação, processos em background | ~90% |
-| Canais, voz, navegador, desktop remoto | 5% |
-| **Geral — uso diário** | **~90%** |
-| **Geral — todas as telas do app** | **~75%** |
+| Transporte — Signal, WebRTC, auth Ed25519, RPC, `events`, `files` | ~100% (brief) |
+| Chat do dia a dia — histórico/paginação, streaming, parar, retry, lido, fila | ~95% (brief) |
+| Anexos — upload 100 MiB, download em chunks, preview, apagar | ~90% (brief) |
+| Agentes — criar/editar/apagar, modelo, memórias, rotinas + agendador, pins, threads, pastas, session settings, limites | ~95% (brief) |
+| Sidebar e estado de UI — pastas, pins, cores, agentes ocultos, níveis de notificação | ~100% (brief) |
+| Busca, reações, apagar mensagem, mensagens fixadas, "novo chat" | ~95% (brief) |
+| Threads / tarefas / fila — branches, paginação de arquivadas, tarefa iniciar/enviar/parar/fechar, fila→tarefa | ~90% (brief; 15 bugs de superfície de agentes auditados em 2026-12-09, 2 corrigidos — ver as issues) |
+| Config do servidor — uso, métricas da máquina, fuso, armazenamento, cache/compactação, processos em background | ~90% (brief) |
+| Messaging — ingress Slack/Discord/Telegram, transporte, arquivos, aprovações, tools MCP (`messaging_post`, `messaging_list_places`, `messaging_history`, `messaging_remember`, `messaging_forget_memory`) | ~95% (brief; link do WhatsApp ainda 400 honesto) |
+| Canais, voz, navegador, desktop remoto | ~5% |
+| **Geral — escopo P0–P4 do brief** | **~96%** |
+| **Geral — paridade total dos 294 codecs** | **~10% (pergunta de escopo aberta)** |
 
 O que falta está em [O que ainda não funciona](#o-que-ainda-não-funciona); uma capability só é
 anunciada em `GET /v1/compatibility` quando a rota por trás existe, então o app esconde o que
@@ -124,9 +134,12 @@ ficar preso:
 | **Runtime** | `openbot-headless start\|stop\|restart\|status --json` | chroot Arch, chroot de qualquer distro, Termux, container, desktop |
 | **Root** | um shell com algum uid | qualquer gerenciador, shell de ADB, ou nenhum |
 | **Superfície de controle** | `openbotctl … --json` | painel WebUI do KernelSU, botão de ação, shell, control socket, seu cliente |
-| **Host** | unix socket + `/v1/status` JSON + o protocolo do app | o host Rust deste repo (o fork Bun fica como referência/rollback) |
+| **Host** | unix socket + `/v1/status` JSON + o protocolo do app | o host Go deste repo (branch `go`); Rust é o blueprint arquivado (branch `rust`), Bun é o host em produção (branch `bun`) |
 | **Modelo** | config de provider do agente | qualquer provider/modelo |
 | **Clientes** | protocolo OpenBot (v9/v10) | app oficial, app desktop, outro celular, CLI |
+
+O host Go é o candidato nesta branch; o Bun fica como referência de protocolo e rollback
+(`openbot-host-mode bun`).
 
 Rodando mais de um bot: dê a cada instância config (`OPENBOT_HEADLESS_CONFIG`), runtime dir e
 userData próprios — eles não compartilham estado.
@@ -170,7 +183,7 @@ simplesmente não aparece; o resto continua funcionando pelo shell.
 sh bun/install.sh          # dentro do chroot
 openbot-headless start
 openbot-headless status --json
-openbot-host-mode rust     # o host Rust é o servidor
+openbot-host-mode go       # o host Go é o servidor
 ```
 
 ### C. Container (Docker / Podman)
@@ -200,7 +213,8 @@ workdir, runtime dir, userData, state dir, modelo, timeouts, caminho de log e at
 | Resposta a uma ação do painel | **31 ms** |
 | Start frio → control socket | 6–9 s (morno 1–3 s) |
 | `status` | 0,17 s no chroot · 0,19–0,30 s pela ponte WebUI |
-| RSS do host Rust (ocioso) | **~5 MB** (host Bun: 237 MB) |
+| RSS do host Rust (ocioso) | **~5 MB** (host Bun: 237 MB) — branch Rust, blueprint arquivado |
+| RSS do host Go (ocioso) | **17,6 MiB estabilizado** (host Bun: ~450 MB estabilizado) — medido em 2026-12-08, `scripts/ram-idle-sample.sh` |
 | RSS da árvore (com o agente) | 686–883 MB, oscilando, sem vazamento (threads 21→13, fds 32–41→32) |
 | CPU ociosa | 0,1–0,5 % de 8 núcleos |
 | RAM livre no aparelho | 423 MB → 2,85 GB depois de liberar caches |
@@ -212,8 +226,24 @@ funcionar igual — os contratos são shell + socket, nada específico de fabric
 ## O que ainda não funciona
 
 Lista honesta; cada item é rota ou canal ausente, não bug. A fila priorizada, com as rotas
-e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md).
+e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md) e na auditoria de bugs de
+superfície de agentes de 2026-12-09 (ver as issues com o selo `go`).
 
+- **Link do WhatsApp** — 400 honesto, ainda sem runtime Baileys.
+- **Voz live / Codex** — removido do escopo pelo dono (2026-12-08): o endpoint realtime do
+  Codex responde 404 para esta conta. As quatro rotas respondem 400 honesto, como o Bun com
+  a flag desligada. Provider é só `opencode`.
+- **Cauda longa — ~270 dos 294 codecs v1** — admin/host, memórias, pastas, limites,
+  instruções, modelos de backup, canais, desktop/navegador, CRM/email/workflows/credits/
+  mailbox. Se "100%" significa o escopo P0–P4 do brief ou paridade total de codecs é uma
+  pergunta de escopo aberta para o dono.
+- **Fixture do Bun / turno real no aparelho** — a prova de compatibilidade de dados contra
+  bytes reais do Bun ainda está pendente; nenhum deploy ou restart do aparelho acontece daqui.
+- **Bugs de superfície de agentes (auditados em 2026-12-09)** — 15 encontrados, 2 corrigidos;
+  o resto está nas issues, do pior para o melhor: `closeTask` não para o turno em execução,
+  `agent-tasks/list` com limite fixo 1 (Bun: 4), `queuedMessages` sempre vazio,
+  `agents-changed` nunca emitido, queue list na task errada, `PromoteQueued` falhando para
+  entrega só-com-anexos.
 - **Desktop remoto / canal `desktop`** — host headless não tem tela para compartilhar, e a
   capability não é anunciada, então o app esconde a tela.
 - **Controle de navegador** — o host expõe lista de abas vazia e não anuncia `browser-control`.
@@ -223,7 +253,6 @@ e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md).
 - **Rotação de chave do host e transferência de instância** — a rotação está bloqueada na
   decisão do keystore, e a transferência (`apply` é destrutivo) precisa da decisão do dono;
   ambos ficam sem anúncio até lá.
-- **Voz (live) e side questions** — não implementados.
 - **Adaptadores de protocolo 4–8** — pares abaixo do protocolo 9 recebem
   `client_update_required` (426) por decisão de produto; não há down-conversion.
 - **Nenhum renderer de desktop no host.** Sem janela Electron, sem view de navegador. É
@@ -238,7 +267,7 @@ e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md).
   O nome, ícone, wordmark e a arte em `docs/assets/` são deles (arte oficial, usada para
   identificar o projeto que este repositório serve).
 - **KernelSU / KernelSU Next** — framework de módulo e a ponte WebUI (`ksu.exec`).
-- **Arch Linux ARM**, **Rust**, **Bun**, **Docker/Podman**, **Termux** — os runtimes.
+- **Arch Linux ARM**, **Go**, **Rust**, **Bun**, **Docker/Podman**, **Termux** — os runtimes.
 - Implementação e testes: **DeiviCel** ([@Deivisan](https://github.com/Deivisan)).
 
 Sem vínculo com os mantenedores do OpenBot.

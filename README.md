@@ -1,9 +1,14 @@
 # OpenBot Android Server
 
-**Turn your phone into the OpenBot server — with a 100% Rust host.** The bot runs *on the
+**Turn your phone into the OpenBot server — with a Go host (branch `go`).** The bot runs *on the
 device*, with the access you decide to give it; you talk to it from the official Android app —
 and if you want a desktop, the desktop connects to the phone. The KernelSU panel is **an extra
 control surface**, not the product.
+
+> **Branch note (2026-12-09):** this branch carries the Go host, the candidate to replace the
+> shipped host. The Bun host is shipped and complete on branch `bun` (release `v0.1.0-bun`);
+> the Rust host is archived as a blueprint on branch `rust`. The Go migration brief, phases
+> and live progress log are in [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md).
 
 <p align="center">
   <img src="docs/assets/openbot-icon.png" alt="OpenBot" width="96">
@@ -12,14 +17,16 @@ control surface**, not the product.
 [![Release](https://img.shields.io/github/v/release/Deivisan/OpenBot-Server?color=a855f7&label=release)](https://github.com/Deivisan/OpenBot-Server/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-ec4899)](LICENSE)
 [![Android](https://img.shields.io/badge/android-arm64-34d399)](https://github.com/Deivisan/OpenBot-Server)
-[![Host](https://img.shields.io/badge/host-100%25%20Rust-f97316)](rust/openbot-headlessd)
+[![Host](https://img.shields.io/badge/host-Go-00ADD8)](go/)
 [![Root](https://img.shields.io/badge/root-optional%20%C2%B7%20any%20manager-a855f7)](docs/access-and-control.md)
 [![Landing](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/OpenBot-Server/)
 
 **[Landing (EN)](https://deivisan.github.io/OpenBot-Server/) · [(PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
 
-**Status: 85% of the app's daily use is served by this host, 63% of every screen.**
-The breakdown is in [Completion](#completion) — it is updated with every release.
+**Status: ~96% of the brief's P0–P4 scope (2026-12-09, `go@c6d1eb5` + fixes).**
+The breakdown is in [Completion](#completion) — it is updated with every merge. The open
+question is what "100%" means: the brief's scope, or full parity with the 294 v1 codecs of
+the pinned contracts (about 270 still in the long tail).
 
 ---
 
@@ -32,7 +39,7 @@ a phone becomes a perfectly good **server**: it is always on, always online, and
 ```
         your phone (the server)                     clients
   ┌──────────────────────────────────┐      ┌────────────────────────┐
-  │  OpenBot host (Rust + WebRTC)    │◄────►│ official mobile app     │
+  │  OpenBot host (Go + WebRTC)      │◄────►│ official mobile app     │
   │   ├─ agent runtime (ACP)         │      │ desktop app             │
   │   ├─ control socket (HTTP/JSON)  │◄────►│ another phone / browser │
   │   └─ tools: shell, intents, …    │      │ CLI / your own client   │
@@ -63,53 +70,56 @@ Nothing here forces root, and nothing forces "no root".
 
 Details and the full capability matrix: [`docs/access-and-control.md`](docs/access-and-control.md).
 
-## The host is 100% Rust
+## The host is Go (branch `go`)
 
-This repository ships **one** host, in Rust: [`rust/openbot-headlessd`](rust/openbot-headlessd).
-It is what pairs with the app, streams chat, moves attachments and answers the panel. There is
-no Bun runtime in the server path.
+This branch ships **one** host, in Go: [`go/`](go/) (`openbot-go-hostd`). It is what pairs
+with the app, streams chat, moves attachments and answers the panel. There is no Bun runtime
+in the server path and no Rust in it either — the Rust host lives on branch `rust` as the
+blueprint this migration was revalidated against, and the Bun host lives on branch `bun` as
+the shipped reference and rollback (`openbot-host-mode bun`).
 
 | | This host |
 |---|---|
-| Binary / RSS | **1.2 MB static binary · ~5 MB idle** (the agent is the expensive part) |
+| Binary / RSS | **~26 MB arm64 binary · 17.6 MiB idle** (Bun host: ~450 MB settled) |
 | Transport | Signal websocket → WebRTC answerer → Ed25519 auth → `rpc` / `events` / `files` channels |
-| RPC | the app's `http.request` surface, dispatched in `src/rpc.rs` |
+| RPC | the app's `http.request` surface, dispatched by the `teamapi` router |
 | Control | unix socket + `openbot-headless start\|stop\|restart\|status --json` |
-| Agent | the external `opencode acp` process — the agent is upstream, the host is ours |
-| Verified by | `scripts/verify-headless.sh` (build, unit tests, contract, ACP, offline remote e2e) |
+| Agent | the external `opencode acp` process, provider `opencode` only — the agent is upstream, the host is ours |
+| Verified by | `scripts/verify-go.sh` (gofmt, build, vet, hermetic tests, capability guard, arm64 cross-compile) + CI (`.github/workflows/go.yml`) |
 
 The Bun host in the fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot) (branch
-`headless-server-mode-0850`) is a **pinned dependency**: it is the protocol reference this host
-was written against and the rollback path (`openbot-host-mode bun`), not a second product. The
-overlay rule is checked by `scripts/check-host-sync.sh` — it may only add files.
+`headless-server-mode-0850`, pin `e65d5921e7`) is a **pinned dependency**: it is the protocol
+reference this host was written against and the rollback path (`openbot-host-mode bun`), not a
+second product. The overlay rule is checked by `scripts/check-host-sync.sh` — it may only add
+files.
 
 ## Completion
 
-Percentages are the share of the app's surface this host answers today. "Daily use" weights
-what a person actually does (pair, chat, attach, search, manage agents); "every screen" counts
-each settings/admin screen as equal. The hard number behind them: **118 capabilities are
-advertised in `GET /v1/compatibility`** (84 before the 2026-12-08 Rust 100% migration;
-providers/MCP/skills admin and host admin landed in that migration), and a
-capability is only listed when every route behind it exists. A route-by-route audit on
-2026-12-07 closed the last advertised capabilities that were missing routes
-(`agent-memories-v1` pages, `agent-fast-mode-v1` models) and left
-**no advertised capability without a route**; coverage, the routes still in scope and the
-producer-less capabilities are tracked in
-[`ROADMAP.md`](ROADMAP.md#p15--capability-coverage-and-producers-audited-2026-12-07).
+Percentages are the share of the brief's P0–P4 scope this host implements today — not the
+share of the app's full surface. The hard numbers behind them: **the host announced 31
+capabilities at the 2026-12-08 23:00 smoke** (the count has grown since — connectors,
+messaging MCP tools — a fresh smoke is pending), the Bun host announces 82, and the pinned
+contracts carry **294 v1 codecs**, of which about 270 are still in the long tail (admin/host,
+memories, folders, limits, instructions, backup models, channels, desktop/browser,
+CRM/email/workflows/credits/mailbox). A capability is only listed when a real producer exists
+behind it. The full brief, the scope audit and the live progress log are in
+[`docs/go-migration-prompt.md`](docs/go-migration-prompt.md); the mission status is in
+`~/workspace/missions/openbot-go-100/STATUS.md` (outside the repo).
 
 | Area | Done |
 |---|---|
-| Transport — Signal, WebRTC, Ed25519 auth, RPC, `events`, `files` | 90% |
-| Day-to-day chat — history/pagination, streaming, stop, retry, read state, queue | 95% |
-| Attachments — upload 100 MiB, download chunks, preview, delete | 85% |
-| Agents — create/edit/delete, model, memories, routines + scheduler, pins, threads, folders, session settings, limits | 94% |
-| Sidebar & UI state — folders, pins, colours, hidden agents, notification levels | 100% |
-| Search, reactions, message delete, pinned messages, "new chat" | 99% |
-| Threads / tasks / queue — branches, archived paging, task start/send/stop/close, queue→task | ~95% |
-| Server config — usage, machine metrics, timezone, storage, cache/compaction, background processes | ~90% |
-| Channels, voice, browser, remote desktop | 5% |
-| **Overall — daily use** | **~90%** |
-| **Overall — every screen in the app** | **~75%** |
+| Transport — Signal, WebRTC, Ed25519 auth, RPC, `events`, `files` | ~100% (brief) |
+| Day-to-day chat — history/pagination, streaming, stop, retry, read state, queue | ~95% (brief) |
+| Attachments — upload 100 MiB, download chunks, preview, delete | ~90% (brief) |
+| Agents — create/edit/delete, model, memories, routines + scheduler, pins, threads, folders, session settings, limits | ~95% (brief) |
+| Sidebar & UI state — folders, pins, colours, hidden agents, notification levels | ~100% (brief) |
+| Search, reactions, message delete, pinned messages, "new chat" | ~95% (brief) |
+| Threads / tasks / queue — branches, archived paging, task start/send/stop/close, queue→task | ~90% (brief; 15 agent-surface bugs audited 2026-12-09, 2 fixed — see issues) |
+| Server config — usage, machine metrics, timezone, storage, cache/compaction, background processes | ~90% (brief) |
+| Messaging — Slack/Discord/Telegram ingress, transport, files, approvals, MCP tools (`messaging_post`, `messaging_list_places`, `messaging_history`, `messaging_remember`, `messaging_forget_memory`) | ~95% (brief; WhatsApp linking still honest 400) |
+| Channels, voice, browser, remote desktop | ~5% |
+| **Overall — brief P0–P4 scope** | **~96%** |
+| **Overall — full 294-codec parity** | **~10% (open scope question)** |
 
 What is missing is listed under [What does not work yet](#what-does-not-work-yet); a capability
 is only advertised in `GET /v1/compatibility` when the route behind it exists, so the app hides
@@ -125,11 +135,11 @@ locked in:
 | **Runtime** | `openbot-headless start\|stop\|restart\|status --json` | Arch chroot, any distro chroot, Termux, container, plain desktop |
 | **Root** | a shell as some uid | any manager, ADB shell, or none |
 | **Control surface** | `openbotctl … --json` | KernelSU WebUI panel, KernelSU action button, shell, control socket, your client |
-| **Host** | unix socket + `/v1/status` JSON + the app protocol | the Rust host in this repo (the Bun fork stays as reference/rollback) |
+| **Host** | unix socket + `/v1/status` JSON + the app protocol | the Go host in this repo (branch `go`); Rust is the archived blueprint (branch `rust`), Bun is the shipped host (branch `bun`) |
 | **Model** | the agent's provider config | any provider/model |
 | **Clients** | OpenBot protocol (v9/v10) | official mobile app, desktop app, another phone, CLI |
 
-The Rust host is the default; Bun stays as the protocol reference and rollback
+The Go host is the candidate on this branch; Bun stays as the protocol reference and rollback
 (`openbot-host-mode bun`).
 
 Running more than one bot: give each instance its own config
@@ -174,7 +184,7 @@ panel is simply not available; everything else keeps working from a shell.
 sh bun/install.sh          # inside the chroot
 openbot-headless start
 openbot-headless status --json
-openbot-host-mode rust     # the Rust host is the server
+openbot-host-mode go       # the Go host is the server
 ```
 
 ### C. Container (Docker / Podman)
@@ -204,7 +214,8 @@ binary (any executable that speaks the same CLI/socket contract can replace it).
 | Panel action answer | **31 ms** |
 | Cold start → control socket | 6–9 s (warm 1–3 s) |
 | `status` | 0.17 s chroot · 0.19–0.30 s through the WebUI bridge |
-| Rust host RSS (idle) | **~5 MB** (Bun host: 237 MB) |
+| Rust host RSS (idle) | **~5 MB** (Bun host: 237 MB) — Rust branch, archived blueprint |
+| Go host RSS (idle) | **17.6 MiB settled** (Bun host: ~450 MB settled) — measured 2026-12-08, `scripts/ram-idle-sample.sh` |
 | Host tree RSS (with the agent) | 686–883 MB, oscillating, no leak (threads 21→13, fds 32–41→32) |
 | Idle CPU | 0.1–0.5 % of 8 cores |
 | Device free RAM | 423 MB → 2.85 GB after freeing caches |
@@ -216,8 +227,23 @@ expected to work the same — the contracts are shell + socket, nothing vendor-s
 ## What does not work yet
 
 Honest list; each item is a missing route or channel, not a bug. The prioritised queue,
-with the routes and the effort behind each item, is in [ROADMAP.md](ROADMAP.md).
+with the routes and the effort behind each item, is in [ROADMAP.md](ROADMAP.md) and in the
+agent-surface bug audit of 2026-12-09 (see the issues labeled `go`).
 
+- **WhatsApp linking** — honest 400, no Baileys runtime yet.
+- **Live voice / Codex** — removed from scope by the owner (2026-12-08): the Codex realtime
+  endpoint answers 404 for this account. The four routes answer honest 400, like Bun with
+  the flag off. Provider is `opencode` only.
+- **Long tail — ~270 of 294 v1 codecs** — admin/host, memories, folders, limits,
+  instructions, backup models, channels, desktop/browser, CRM/email/workflows/credits/
+  mailbox. Whether "100%" means the brief's P0–P4 scope or full codec parity is an open
+  scope question for the owner.
+- **Bun fixture / real device turn** — data-compatibility proof against real Bun bytes is
+  still pending; no deploy or restart of the device happens from here.
+- **Agent-surface bugs (audited 2026-12-09)** — 15 found, 2 fixed; the rest are tracked as
+  issues, worst first: `closeTask` not stopping the running turn, `agent-tasks/list` fixed
+  limit 1 (Bun: 4), `queuedMessages` always empty, `agents-changed` never emitted, queue
+  list under the wrong task, `PromoteQueued` failing for attachments-only deliveries.
 - **Remote desktop / `desktop` channel** — a headless host has no screen to share, and the
   capability is not advertised, so the app hides the screen.
 - **Browser control** — the host exposes an empty tab list and does not advertise
@@ -228,7 +254,6 @@ with the routes and the effort behind each item, is in [ROADMAP.md](ROADMAP.md).
 - **Host key rotation and instance transfer** — key rotation is blocked on the keystore
   decision, and instance transfer (`apply` is destructive) needs the owner's decision; both
   stay unannounced until then.
-- **Voice (live) and side questions** — not implemented.
 - **Protocol 4–8 adapters** — peers below protocol 9 get `client_update_required` (426) by
   design; there is no down-conversion.
 - **No desktop renderer on the host.** No Electron window, no browser view. That is the whole
@@ -243,7 +268,7 @@ with the routes and the effort behind each item, is in [ROADMAP.md](ROADMAP.md).
   The OpenBot name, icon, wordmark and app artwork in `docs/assets/` are theirs (official art,
   used to identify the project this repository serves).
 - **KernelSU / KernelSU Next** — module framework and the WebUI bridge (`ksu.exec`).
-- **Arch Linux ARM**, **Rust**, **Bun**, **Docker/Podman**, **Termux** — the runtimes.
+- **Arch Linux ARM**, **Go**, **Rust**, **Bun**, **Docker/Podman**, **Termux** — the runtimes.
 - Implementation and testing: **DeiviCel** ([@Deivisan](https://github.com/Deivisan)).
 
 Not affiliated with the OpenBot maintainers.
