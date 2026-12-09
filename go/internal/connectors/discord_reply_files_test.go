@@ -21,9 +21,17 @@ func discordTestSnowflake(ms int64) string {
 const discordTestBaseMS = 1795000000000 // a fixed 2026 timestamp
 
 // discordHistoryFixtureMessage builds one relay history message.
+// The author id is a real snowflake: decodeDiscordHistory is
+// strict (Bun decodeDiscordHistory) and rejects a non-snowflake
+// author id.
 func discordHistoryFixtureMessage(id, authorName string, bot bool, content, replyToID string, attachments []any) map[string]any {
+	if attachments == nil {
+		// The relay never sends null: decodeDiscordHistory is
+		// strict and rejects a null attachments list.
+		attachments = []any{}
+	}
 	m := map[string]any{
-		"id": id, "authorId": "u1", "authorName": authorName,
+		"id": id, "authorId": discordTestSnowflake(discordTestBaseMS), "authorName": authorName,
 		"authorIsBot": bot, "content": content,
 		"replyToId": replyToID, "sentAt": "2026-12-09T00:00:00Z",
 		"attachments": attachments, "embeds": []any{}, "forwarded": false,
@@ -236,8 +244,8 @@ func discordHistoryRegistry(t *testing.T, fileBody []byte, history []map[string]
 }
 
 func TestDiscordReplyFilesMergedIntoOwn(t *testing.T) {
-	r, f, _, threadRunner := discordHistoryRegistry(t, []byte("discord-bytes"), nil)
-	msg := discordFileMessage(f.url("/attachments/1/own.pdf"), "own.pdf", "application/pdf", 16, "see this")
+	r, fake, cdn, threadRunner := discordHistoryRegistry(t, []byte("discord-bytes"), nil)
+	msg := discordFileMessage(cdn.url("/attachments/1/own.pdf"), "own.pdf", "application/pdf", 16, "see this")
 	msg["replyTo"] = map[string]any{
 		"messageId": "m0", "authorIsBot": false, "rootId": nil,
 		"quote": map[string]any{
@@ -245,7 +253,7 @@ func TestDiscordReplyFilesMergedIntoOwn(t *testing.T) {
 			"sentAt": "2026-12-09T00:00:00Z",
 			"attachments": []any{map[string]any{
 				"id": "a0", "filename": "quoted.pdf", "contentType": "application/pdf",
-				"size": float64(16), "url": f.url("/attachments/1/quoted.pdf"),
+				"size": float64(16), "url": cdn.url("/attachments/1/quoted.pdf"),
 			}},
 			"embeds": []any{}, "forwarded": false,
 		},
@@ -264,7 +272,7 @@ func TestDiscordEarlierFilesGiven(t *testing.T) {
 	before := discordTestSnowflake(discordTestBaseMS)
 	earlier := []map[string]any{
 		discordHistoryFixtureMessage(discordTestSnowflake(discordTestBaseMS-5*60_000), "Ana", false, "earlier", "", []any{map[string]any{
-			"id": "a1", "filename": "earlier.pdf", "contentType": "application/pdf",
+			"id": discordTestSnowflake(discordTestBaseMS), "filename": "earlier.pdf", "contentType": "application/pdf",
 			"size": float64(16), "url": "",
 		}}),
 	}
@@ -293,7 +301,7 @@ func TestDiscordEarlierFilesNotGivenTwice(t *testing.T) {
 	before := discordTestSnowflake(discordTestBaseMS)
 	earlier := []map[string]any{
 		discordHistoryFixtureMessage(discordTestSnowflake(discordTestBaseMS-5*60_000), "Ana", false, "earlier", "", []any{map[string]any{
-			"id": "a1", "filename": "earlier.pdf", "contentType": "application/pdf",
+			"id": discordTestSnowflake(discordTestBaseMS), "filename": "earlier.pdf", "contentType": "application/pdf",
 			"size": float64(16), "url": "",
 		}}),
 	}
@@ -331,7 +339,7 @@ func TestDiscordEarlierFilesSharedCap(t *testing.T) {
 		var out []any
 		for i := 0; i < 6; i++ {
 			out = append(out, map[string]any{
-				"id": fmt.Sprintf("a%d", from+i), "filename": fmt.Sprintf("f%02d.pdf", from+i),
+				"id": discordTestSnowflake(discordTestBaseMS + int64(from+i)), "filename": fmt.Sprintf("f%02d.pdf", from+i),
 				"contentType": "application/pdf", "size": float64(16), "url": "",
 			})
 		}
@@ -366,7 +374,7 @@ func TestDiscordEarlierFilesSharedCap(t *testing.T) {
 }
 
 func TestDiscordHistoryFailureKeepsTurn(t *testing.T) {
-	r, fake, _, threadRunner := newDiscordTransportRegistry(t)
+	r, fake, _, threadRunner, _ := newDiscordTransportRegistry(t)
 	fake.answer = func(request map[string]any) (json.RawMessage, error) {
 		if request["op"] == "listMessages" {
 			return nil, fmt.Errorf("relay down")
