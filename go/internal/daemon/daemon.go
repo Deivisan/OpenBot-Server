@@ -207,6 +207,7 @@ func New(cfg Config) (*Daemon, error) {
 			svc.Messaging.SlackReady = ing.SlackAvailable
 			svc.Messaging.DiscordReady = ing.DiscordAvailable
 			svc.Messaging.DiscordCall = ing.DiscordCall
+			svc.Messaging.DiscordCallWithFile = ing.DiscordCallWithFile
 			ing.OnSlackDelivery = func(d ingress.SlackDelivery) ingress.SlackAnswer {
 				return svc.Messaging.HandleSlackDelivery(context.Background(), d)
 			}
