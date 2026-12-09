@@ -235,6 +235,11 @@ func (r *Registry) LinkTelegramChat(ctx context.Context, botID, chatID, title st
 	driver := NewTelegramDriver(chatID, botID, title, botUsername, conn.OrchestratorAgentID, nil, r.TelegramCall, r.TelegramSleep, r.Logf)
 	r.mu.Unlock()
 	r.RegisterDriver(chatID, driver)
+	// The opaque connection id lives in the durable connections
+	// table (Bun ensureConnection at link): adopt the stored row
+	// or mint one. Best-effort — the chat works without it, it is
+	// only unreachable by opaque id.
+	r.ensureMessagingConnectionID(ctx, PlatformTelegram, chatID, title)
 	return nil
 }
 

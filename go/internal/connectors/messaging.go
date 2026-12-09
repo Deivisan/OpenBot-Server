@@ -19,6 +19,7 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/account"
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
 	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
 
 // Platform is a messaging platform the connectors-v1 contract speaks.
@@ -393,6 +394,19 @@ type Registry struct {
 	// transport runs every message on the first task thread via
 	// TurnRunner, as before.
 	MessagingThreads MessagingThreads
+	// MessagingConnections is the durable connections table the
+	// connection-id mapping lives in (Bun MessagingStore,
+	// connection half — see connection_ids.go). The daemon wires
+	// it to the teamapi SQLStore, before Load, so restored
+	// connections adopt their stored rows at boot; nil means the
+	// mapping is process-local only.
+	MessagingConnections MessagingConnectionStore
+	// connectionIDs is the in-memory connection-id mapping:
+	// (platform + NUL + workspace) → opaque `messaging-<uuid>`
+	// id, and back. The durable table is the source of truth;
+	// these maps are only the cache (see connection_ids.go).
+	connectionIDs     map[string]string
+	connectionIDToKey map[string]string
 	// ApprovalResponder answers a held ACP permission request
 	// (Bun MessagingAgents.respondToApproval). The daemon wires it
 	// to the ACP client; nil means callback approvals cannot
@@ -573,6 +587,8 @@ func NewRegistry() *Registry {
 		slackAppIDs:          map[string]string{},
 		slackUserNames:       map[string]string{},
 		slackPlaceNames:      map[string]string{},
+		connectionIDs:        map[string]string{},
+		connectionIDToKey:    map[string]string{},
 		discordAppIDs:        map[string]string{},
 		slackTurnOrigins:     map[string]slackTurnOrigin{},
 		slackStops:           map[string]*slackPendingStop{},
@@ -612,6 +628,7 @@ func (r *Registry) Load(ctx context.Context) error {
 	r.mu.Lock()
 	telegramRestores := []*TelegramDriver{}
 	slackRestores := []*SlackDriver{}
+	var restored []messagingConnectionRestore
 	for _, values := range stored {
 		token, workspaceID := values["botToken"], values["workspaceId"]
 		if token != "" && workspaceID != "" {
@@ -644,6 +661,7 @@ func (r *Registry) Load(ctx context.Context) error {
 				r.slackAppIDs[workspaceID] = appID
 			}
 			slackRestores = append(slackRestores, r.slackDriverForLocked(conn))
+			restored = append(restored, messagingConnectionRestore{platform: PlatformSlack, workspaceID: workspaceID, workspaceName: values["workspaceName"]})
 			continue
 		}
 		// A Telegram record: botId + chatId, no secret. The key is
@@ -673,9 +691,20 @@ func (r *Registry) Load(ctx context.Context) error {
 			state := r.telegramChatStateFor(chatID, title)
 			state.botUsername = values["botUsername"]
 			telegramRestores = append(telegramRestores, NewTelegramDriver(chatID, botID, title, values["botUsername"], conn.OrchestratorAgentID, nil, r.TelegramCall, r.TelegramSleep, r.Logf))
+			restored = append(restored, messagingConnectionRestore{platform: PlatformTelegram, workspaceID: chatID, workspaceName: title})
 		}
 	}
 	r.mu.Unlock()
+	// The opaque connection ids for the restored connections (Bun
+	// ensureConnection at boot): only when the durable store is
+	// wired — with no store the ids are minted lazily on first
+	// use, so a seam wired after Load still adopts the stored rows
+	// instead of finding process-local ids in the cache.
+	if r.MessagingConnections != nil {
+		for _, c := range restored {
+			r.ensureMessagingConnectionID(ctx, c.platform, c.workspaceID, c.workspaceName)
+		}
+	}
 	// RegisterDriver locks, so the drivers register after the lock
 	// above is released.
 	for _, driver := range telegramRestores {
@@ -1057,6 +1086,11 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 		discordDriver = r.discordDriverForLocked(&conn)
 	}
 	r.mu.Unlock()
+	// The opaque connection id lives in the durable connections
+	// table (Bun ensureConnection at grant open): adopt the stored
+	// row or mint one. Best-effort — the connection works without
+	// it, it is only unreachable by opaque id.
+	r.ensureMessagingConnectionID(ctx, platform, conn.WorkspaceID, conn.WorkspaceName)
 	if slackDriver != nil {
 		r.RegisterDriver(conn.WorkspaceID, slackDriver)
 	}
@@ -1120,7 +1154,7 @@ func (r *Registry) Disconnect(ctx context.Context, platform Platform, workspaceI
 		}
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	connectionID := r.connectionIDs[messagingConnectionKey(platform, workspaceID)]
 	delete(r.connections[platform], workspaceID)
 	delete(r.drivers[platform], workspaceID)
 	delete(r.tokens[platform], workspaceID)
@@ -1132,6 +1166,21 @@ func (r *Registry) Disconnect(ctx context.Context, platform Platform, workspaceI
 	// cancelling here stops the wait at once instead of in 30s.
 	delete(r.slackBotIDs, workspaceID)
 	r.cancelSlackIdentifyRetryLocked(workspaceID)
+	r.mu.Unlock()
+	// The durable row stays, flipped to disabled (Bun
+	// updateConnection {enabled: false} on disconnect): the id
+	// keeps resolving, but with no live connection the post
+	// answers not-running. Best-effort — a store failure only
+	// logs; the disconnect itself already happened.
+	if connectionID != "" {
+		r.dropMessagingConnectionID(platform, workspaceID, connectionID)
+		if r.MessagingConnections != nil {
+			enabled := false
+			if err := r.MessagingConnections.UpdateMessagingConnection(ctx, connectionID, teamapi.MessagingConnectionChanges{Enabled: &enabled, ClearLastErrorCode: true}); err != nil && r.Logf != nil {
+				r.Logf("connectors: messaging connection %s disable failed: %v", connectionID, err)
+			}
+		}
+	}
 	return nil
 }
 

@@ -83,9 +83,12 @@ const messagingCredentialFile = "openbot-messaging-credentials-v1.json"
 // credentials directly — no migration step. Go writes its entries
 // under "<platform>:<workspaceId>"; Bun writes under its opaque
 // "messaging-<uuid>" connection id, which lives in its SQLite threads
-// store. The values carry the workspace id, so a Bun-written Slack
-// record still restores here; the reverse needs the threads store
-// mapping and does not work (documented in the Progresso entry).
+// store (`projection_messaging_connections` — the Go host reads and
+// writes that table too, see connection_ids.go, so the id behind a
+// credential key is resolvable either way). The values carry the
+// workspace id, so a Bun-written Slack record still restores here;
+// the credential keys themselves stay Go-style (re-keying them to
+// the opaque id is a separate gap).
 type messagingCredentialEnvelope struct {
 	Version     int               `json:"version"`
 	Connections map[string]string `json:"connections"`

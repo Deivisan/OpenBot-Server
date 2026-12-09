@@ -45,9 +45,11 @@ import (
 // Deliberate deviations, all documented:
 //   - Bun addresses a connection by its opaque id
 //     (messaging-<uuid>); Go addresses it by (platform,
-//     workspaceId), so OutboundPost takes those directly. The
-//     connection-id mapping is a separate open gap (Go has no
-//     connectionId ↔ workspace mapping yet).
+//     workspaceId) in memory, and the durable mapping between the
+//     two is `projection_messaging_connections` (see
+//     connection_ids.go). OutboundPost takes (platform,
+//     workspaceId) directly; OutboundPostByConnection resolves
+//     the opaque id first.
 //   - The text is not redacted (Bun redactPostText masks
 //     registered secrets): the Go host has no secret registry,
 //     and the turn transports post agent text as-is too.
@@ -151,6 +153,20 @@ func (r *Registry) OutboundPost(ctx context.Context, platform Platform, workspac
 		// general path: post the text, then upload the file.
 	}
 	return r.outboundPostTextFirst(ctx, platform, conn, target, text, files, embeds)
+}
+
+// OutboundPostByConnection sends an explicit post addressed by
+// the Bun opaque connection id (Bun #outboundPost: the id is the
+// connection — #live is keyed by it). An unknown id answers the
+// Bun not-running result: #outboundPost returns
+// MESSAGING_NOT_RUNNING when #live has no such connection, never
+// a new error shape.
+func (r *Registry) OutboundPostByConnection(ctx context.Context, connectionID string, target OutboundTarget, text string, files []messagingAnswerFile, embeds []DiscordEmbed) OutboundPostResult {
+	platform, workspaceID, ok := r.resolveMessagingConnectionID(ctx, connectionID)
+	if !ok {
+		return outboundNotRunning()
+	}
+	return r.OutboundPost(ctx, platform, workspaceID, target, text, files, embeds)
 }
 
 // outboundConnection returns the enabled connection for a platform
@@ -329,9 +345,9 @@ func discordMessageURL(guildID, channelID, messageID string) string {
 // parseMessagingOutboundTool, messaging-tools.ts): the connection
 // id, the place, the optional reply target, the text, the local
 // file paths, and the Discord embeds. Connection is the Bun
-// connection id — resolving it to a Go (platform, workspace) is
-// the caller's job; Go has no connectionId ↔ workspace mapping
-// yet (see the OutboundPost note).
+// connection id — OutboundPostByConnection resolves it to a Go
+// (platform, workspace) through the durable connections table
+// (see connection_ids.go).
 type MessagingPostCall struct {
 	Connection string
 	Place      string
