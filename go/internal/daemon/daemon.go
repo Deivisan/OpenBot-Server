@@ -191,6 +191,7 @@ func New(cfg Config) (*Daemon, error) {
 			// as soon as the run loop starts.
 			svc.Messaging.TelegramCall = ing.Call
 			svc.Messaging.TelegramFileDownload = ing.DownloadTelegramFile
+			svc.Messaging.TelegramFileUpload = ing.UploadTelegramFile
 			// Never synchronous in the read loop:
 			// HandleTelegramDelivery calls ing.Call, which waits
 			// for the telegram-call-result only the read loop

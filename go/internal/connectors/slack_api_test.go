@@ -1,6 +1,7 @@
 package connectors
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -54,6 +55,10 @@ func newSlackAPIFixture(t *testing.T, handle func(w http.ResponseWriter, r *http
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		// The body is restored after recording: a handler that
+		// reads it (the upload URL fake) must see the same bytes
+		// the client sent, not an empty stream.
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		f.mu.Lock()
 		f.requests = append(f.requests, slackAPIRequest{
 			method:      r.Method,
