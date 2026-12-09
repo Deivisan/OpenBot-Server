@@ -399,7 +399,7 @@ func TestStartTurnValidation(t *testing.T) {
 	if _, err := d.StartTurn(ctx, "nope", "th1", "hi"); !errors.Is(err, ErrAgentNotFound) {
 		t.Fatalf("unknown agent err = %v, want ErrAgentNotFound", err)
 	}
-	if _, _, err := d.Wait(ctx, "a1", "no-such-turn"); !errors.Is(err, ErrTurnNotFound) {
+	if _, err := d.Wait(ctx, "a1", "no-such-turn"); !errors.Is(err, ErrTurnNotFound) {
 		t.Fatalf("unknown turn err = %v, want ErrTurnNotFound", err)
 	}
 }

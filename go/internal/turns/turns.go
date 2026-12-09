@@ -256,7 +256,7 @@ func (d *Driver) emitEvent(ev Event) {
 // TurnLock returns the agent's turn slot: the drain worker probes it
 // (Lock then Unlock) before marking an entry running, so the snapshot
 // never claims `running` for a turn still waiting behind another one.
-func (d *Driver) TurnLock(agentID string) sync.Locker {
+func (d *Driver) TurnLock(agentID string) *sync.Mutex {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	mu, ok := d.locks[agentID]
@@ -598,7 +598,7 @@ func (d *Driver) interruptRecord(rec *turnRecord) bool {
 	select {
 	case <-rec.done:
 		return false
-	case <-time.After(0):
+	default:
 	}
 	rec.client.Cancel()
 	rec.cancel()
