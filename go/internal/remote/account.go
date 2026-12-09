@@ -41,6 +41,4 @@ type Account interface {
 	// HostPrivateKey returns the host Ed25519 private key used to sign
 	// the auth transcript.
 	HostPrivateKey() (ed25519.PrivateKey, error)
-	// HostPublicKeyPEM returns the host public key (SPKI PEM).
-	HostPublicKeyPEM() string
 }

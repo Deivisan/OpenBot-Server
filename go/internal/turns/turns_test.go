@@ -771,7 +771,13 @@ func TestSendMessageWithFilesChunkedLarge(t *testing.T) {
 		if end > len(payload) {
 			end = len(payload)
 		}
-		if replies := f.Chunk(files.EncodeChunk("big", uint64(off), payload[off:end])); len(replies) != 0 {
+		replies := f.Chunk(files.EncodeChunk("big", uint64(off), payload[off:end]))
+		// Acks fire every 1 MiB: the chunks ending at 1 MiB and 2 MiB ack.
+		if end%(1024*1024) == 0 {
+			if len(replies) != 1 || replies[0]["type"] != "file-ack" || replies[0]["receivedThrough"] != uint64(end) {
+				t.Fatalf("chunk at %d: got %v, want one file-ack through %d", off, replies, end)
+			}
+		} else if len(replies) != 0 {
 			t.Fatalf("chunk at %d: got %v, want no reply", off, replies)
 		}
 	}

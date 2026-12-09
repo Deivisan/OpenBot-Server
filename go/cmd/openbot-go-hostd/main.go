@@ -12,6 +12,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -22,8 +23,11 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Deivisan/OpenBot-Server/go/internal/account"
 	"github.com/Deivisan/OpenBot-Server/go/internal/daemon"
 	"github.com/Deivisan/OpenBot-Server/go/internal/host"
+	"github.com/Deivisan/OpenBot-Server/go/internal/remote"
+	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 )
 
 const usage = `openbot-go-hostd — the OpenBot headless host (Go front)
@@ -129,11 +133,23 @@ func run(version string) error {
 	}
 
 	app := host.New(version, acpBin, logPath)
+	// Account client (CentralAuth): signed out (no session/identity)
+	// means the remote bridge stays disabled and the host serves the
+	// control socket only; any other load failure is a warning, not
+	// fatal — the host must still serve locally.
+	var acct remote.Account
+	if c, err := account.Load(store.UserDataDir()); err == nil {
+		acct = c
+		fmt.Fprintf(os.Stderr, "openbot-go-hostd: account %s (%s), remote bridge enabled\n", c.HostID(), c.HostName())
+	} else if !errors.Is(err, account.ErrSignedOut) {
+		fmt.Fprintf(os.Stderr, "openbot-go-hostd: warning: account client unavailable: %v\n", err)
+	}
 	// The daemon assembles the Team API producers (store, router,
 	// session-settings, speech, connectors, push, queue/routines
-	// runtimes, live voice). A store failure is fatal — without it
-	// nothing serves; a single producer failing degrades inside New.
-	d, err := daemon.New(daemon.Config{Version: version, WorkDir: workdir})
+	// runtimes, remote bridge when an account is signed in). A store
+	// failure is fatal — without it nothing serves; a single producer
+	// failing degrades inside New.
+	d, err := daemon.New(daemon.Config{Version: version, WorkDir: workdir, Account: acct})
 	if err != nil {
 		return err
 	}
