@@ -1,18 +1,18 @@
 # Bun-proposed capabilities vs Go — coverage at the pin
 
-Update 2026-12-09c (second six-lane wave, `docs/lanes/wave-2026-12-09c.md`):
-Go now announces **166** capabilities (167 with the remote bridge; was 151).
-Coverage: **80/135 (59.3%) at protocol 9** and **119/194 (61.3%) at protocol
-10**; the missing lists below were pruned of this wave's capabilities and the
-per-row Go column was flipped. Wave b added 24 (151); wave c added 15
-(usage/credits + OpenCode Go reader, ui-blocks, routine quiet/thread-turn,
-model-switch, library-folders events, server-recap, queue-window,
-sidebar-layout). `sync-v1` is marked `bridge-only`: it announces only with a
-signed-in account and counts as covered for the bridge-enabled host.
-`agent-analytics`/`host-analytics` are wired but announce only against a DB
-that carries the Bun usage schema (migration v15); the fresh-userData dump
-reports them missing honestly.
-Date: 2026-12-09. Contract pin: fork `Deivisan/openbot` clone `~/Projetos/openbot-0850` @ `5221b9a222`. Go tip: `d79126b` + the inventory re-audit.
+Update 2026-12-09d (baseline_docs regeneration over the wave-4 working tree):
+Go now announces **206** capabilities (207 with the remote bridge).
+Coverage: **95/135 (70.4%) at protocol 9** and **138/194 (71.1%) at protocol
+10**; the missing lists below were regenerated from the fresh dump and the
+per-row Go column was flipped. The 71 protocol-10 extras are the 68 audited in
+`docs/lanes/baseline_extras.md` (pinned in
+`go/internal/teamapi/baseline_extras_caps.go`) plus 3 announced since that
+audit — `acp-registry-v1`, `email-domain-rules-v1`, `email-multi-account-v1`
+(daemon attaches visible in the dump run; they still need the same
+per-capability re-audit before the pinned table grows).
+`sync-v1` is marked `bridge-only`: it announces only with a
+signed-in account and counts as covered for the bridge-enabled host. `agent-analytics`/`host-analytics` are wired but announce only against a DB that carries the Bun usage schema (migration v15); the fresh-userData dump reports them missing honestly.
+Date: 2026-12-09. Contract pin: fork `Deivisan/openbot` clone `~/Projetos/openbot-0850` @ `5221b9a222`. Go tip: `f9d7b40` + uncommitted attaches; fresh dump 206 caps at 2026-12-09 15:31 -03:00.
 
 Owner scope decision (2026-12-09): **100% = every capability the Bun headless host proposes in `/v1/compatibility`** (`#servedCapabilities` + the headless options), not the 294/287 contract universe. This file is the measured coverage against that ruler; `docs/go-parity-inventory.md` remains the per-module audit.
 
@@ -27,44 +27,35 @@ Stubs for non-option predicates: `canConfineProcesses() = false` (Android/Linux 
 | Metric | Protocol 9 | Protocol 10 |
 |---|---|---|
 | Bun headless proposes | **135** | **194** |
-| Go announces (plus 2 absent markers) | 166 | 166 |
-| Covered by Go (announced + absent) | **80 (59.3%)** | **119 (61.3%)** |
-| Missing (Bun proposes, Go neither announces nor marks absent) | **55** | **75** |
-| Go extras (announced, Bun gates off) | 73 | 49 |
+| Go announces (plus 2 absent markers) | 206 | 206 |
+| Covered by Go (announced + absent) | **95 (70.4%)** | **138 (71.1%)** |
+| Missing (Bun proposes, Go neither announces nor marks absent) | **40** | **56** |
+| Go extras (announced, Bun gates off) | 113 | 71 |
 
 The previous 98–99% figure was route/surface coverage under a different ruler; it is **not** capability coverage of the Bun-proposed set.
 
-## Missing at protocol 10 (75), by inventory area
+## Missing at protocol 10 (56), by inventory area
 
-### admin/host (1)
+### admin/host (0)
 
-
-### agents (9)
+### agents (5)
 
 - `agent-background-work-v1` — MISSING
-- `agent-create-operation-v1` — MISSING
 - `agent-error-link-v1` — MISSING
-- `agent-import-v1` — PARTIAL
 - `agent-plan-steps-v1` — MISSING
 - `agent-publish-v1` — PARTIAL
 - `agent-turn-retry-v1` — PARTIAL
-- `agent-welcome-v1` — MISSING
 
-### baseline/literal/other (35)
+### baseline/literal/other (18)
 
-- `agent-activity`
 - `agent-analytics`
-- `agent-create-model`
 - `agent-duplication`
-- `agent-import-v2`
 - `agent-profile-generation`
 - `agent-runtime-snapshots`
 - `browser-control`
-- `direct-messages`
 - `file-request-id-v1`
 - `host-analytics`
 - `hosted-site-event-markers`
-- `installed-skills`
 - `local-providers`
 - `local-providers-v2`
 - `local-providers-v3`
@@ -81,45 +72,36 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 - `browser-secret-vault-v1` — PARTIAL
 - `browser-vault-skip-v1` — MISSING
 
-### channels (5)
+### channels (1)
 
 - `channel-picture-v1` — MISSING
 
-### connectors (7)
+### connectors (1)
 
-- `bitwarden-connector-v1` — MISSING
-- `discord-access-v1` — MISSING
-- `onepassword-connector-v1` — MISSING
-- `password-managers-v1` — MISSING
-- `whatsapp-agent-connector-v1` — MISSING
-- `whatsapp-status-reactions-v1` — MISSING
 - `whatsapp-working-message-v1` — MISSING
 
-### conversations & messages (4)
+### conversations & messages (3)
 
 - `chat-history-v1` — MISSING
 - `conversation-delta-item-type-v1` — MISSING
 - `message-client-id-v1` — MISSING
 
-### folders & library (1)
-
+### folders & library (0)
 
 ### memories (1)
 
 - `memory-changes-v1` — MISSING
 
-### misc (turns/context/webhooks) (25)
+### misc (turns/context/webhooks) (16)
 
 - `context-compact-v1` — MISSING
 - `context-reset-v1` — MISSING
 - `feedback-withdraw-v1` — MISSING
-- `hermes-import-v1` — PARTIAL
 - `media-approval-choice-v1` — MISSING
 - `near-payment-v1` — MISSING
 - `phone-feedback-v1` — MISSING
 - `prompt-detail-v1` — MISSING
 - `prompt-multi-select-v1` — MISSING
-- `quiet-turn-v1` — PARTIAL
 - `reasoning-efforts-v1` — MISSING
 - `setting-link-markers-v1` — MISSING
 - `ui-block-auto-answer-v1` — MISSING
@@ -127,33 +109,26 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 - `ui-block-location-v1` — MISSING
 - `ui-block-preview-edit-v1` — MISSING
 - `ui-block-vault-v1` — MISSING
-- `user-answer-turn-v1` — MISSING
 - `video-generation-v1` — MISSING
 
-### routines (5)
+### routines (0)
 
+### sidebar & dashboard (0)
 
-### sidebar & dashboard (1)
-
-
-### tasks & queue (3)
+### tasks & queue (2)
 
 - `queue-hold-sign-in-v1` — MISSING
 - `queue-hold-v1` — MISSING
-- `queue-welcome-v1` — MISSING
 
-### usage/credits (8)
+### usage/credits (3)
 
 - `agent-usage-limit-v1` — PARTIAL
 - `context-usage-v1` — MISSING
 - `openbot-credits-events-v1` — MISSING
 
-### vault (1)
+### vault (0)
 
-- `vault-member-save-v1` — MISSING
-
-### voice (2)
-
+### voice (0)
 
 ### workflows (4)
 
@@ -162,9 +137,7 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 - `workflows-media-size-v1` — MISSING
 - `workflows-media-transparent-v1` — MISSING
 
-
-
-## Missing at protocol 10 only (20) 
+## Missing at protocol 10 only (16) 
 
 - `agent-background-work-v1` — MISSING
 - `agent-error-link-v1` — MISSING
@@ -179,16 +152,13 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 - `provider-many-accounts-v2`
 - `queue-hold-sign-in-v1` — MISSING
 - `queue-hold-v1` — MISSING
-- `queue-welcome-v1` — MISSING
 - `ui-block-health-v1` — MISSING
 - `ui-block-location-v1` — MISSING
-- `user-answer-turn-v1` — MISSING
-- `vault-member-save-v1` — MISSING
-- `whatsapp-agent-connector-v1` — MISSING
 - `workflows-media-clips-v1` — MISSING
 
-## Go extras (Bun gates off), protocol 10 (49)
+## Go extras (Bun gates off), protocol 10 (71)
 
+- `acp-registry-v1` — DONE
 - `agent-access-v1` — DONE
 - `agent-admin-v1` — DONE
 - `agent-archived-threads-v1` — DONE
@@ -208,6 +178,7 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 - `agent-session-settings-v1` — DONE
 - `agent-speed-v1` — DONE
 - `agent-task-limit-v1` — DONE
+- `agent-task-ui-blocks-v1` — DONE
 - `agent-tasks-v1` — DONE
 - `agent-thread-branches-v1` — DONE
 - `agent-thread-files-v1` — DONE
@@ -220,6 +191,13 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 - `attachment-thumbhash-v1` — DONE
 - `background-processes-v1` — DONE
 - `browsing-memory-v1` — DONE
+- `cache-expiry-compaction-v1` — DONE
+- `context-compaction-sizes-v1` — DONE
+- `email-domain-rules-v1` — DONE
+- `email-multi-account-v1` — DONE
+- `email-order-v1` — DONE
+- `email-signature-cards-v1` — DONE
+- `email-templates-v1` — DONE
 - `events-v1` — DONE
 - `host-agent-limit-v1` — DONE
 - `host-personality-v1` — DONE
@@ -231,21 +209,35 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 - `media-approval-credits-v1` — DONE
 - `memory-review-v1` — DONE
 - `notification-rules-v1` — DONE
+- `prompt-cache-ttl-pi-v1` — DONE
+- `prompt-cache-ttl-v1` — DONE
+- `remote-chat-content-v1` — DONE
+- `routine-flows-v1` — DONE
+- `routine-recovery-v1` — DONE
 - `shared-tables-v1` — DONE
 - `storage-channel-v1` — DONE
 - `storage-disk-v1` — DONE
 - `storage-user-files-v1` — DONE
+- `webhook-domain-v1` — DONE
+- `webhook-sender-secret-v1` — DONE
+- `webhook-tests-v1` — DONE
 - `workflow-folders-v1` — DONE
+- `workflows-agent-files-v1` — DONE
+- `workflows-answers-v1` — DONE
+- `workflows-channels-v1` — DONE
+- `workflows-media-v1` — DONE
 - `workflows-pause-v1` — DONE
+- `workflows-step-settings-v1` — DONE
 - `workflows-v1` — DONE
 
 ## Full table (Bun p9 / p10 / Go)
 
 | Capability | Bun p9 | Bun p10 | Go | Area |
 |---|---|---|---|---|
+| `acp-registry-v1` | — | — | announced | misc (turns/context/webhooks) |
 | `agent-access-v1` | — | — | announced | agents |
 | `agent-active-queues-v1` | yes | yes | announced | tasks & queue |
-| `agent-activity` | yes | yes | not-in-inventory |  |
+| `agent-activity` | yes | yes | announced |  |
 | `agent-admin-v1` | — | — | announced | agents |
 | `agent-analytics` | yes | yes | not-in-inventory |  |
 | `agent-archived-threads-v1` | — | — | announced | threads |
@@ -254,16 +246,16 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `agent-backup-models-v1` | — | — | announced | agents |
 | `agent-builtin-memory-v1` | — | — | announced | memories |
 | `agent-colors-v1` | yes | yes | announced | agents |
-| `agent-create-model` | yes | yes | not-in-inventory |  |
-| `agent-create-operation-v1` | yes | yes | missing | agents |
+| `agent-create-model` | yes | yes | announced |  |
+| `agent-create-operation-v1` | yes | yes | announced | agents |
 | `agent-defaults-v1` | — | — | announced | agents |
 | `agent-duplication` | yes | yes | not-in-inventory |  |
 | `agent-error-link-v1` | — | yes | missing | agents |
 | `agent-fast-mode-v1` | — | — | announced | agents |
 | `agent-hidden-v1` | — | — | announced | agents |
 | `agent-host-settings-v1` | — | — | announced | agents |
-| `agent-import-v1` | yes | yes | served-unannounced | agents |
-| `agent-import-v2` | yes | yes | not-in-inventory |  |
+| `agent-import-v1` | yes | yes | announced | agents |
+| `agent-import-v2` | yes | yes | announced |  |
 | `agent-instructions-v1` | — | — | announced | instructions |
 | `agent-memories-v1` | yes | yes | announced | memories |
 | `agent-memory-limit-v1` | — | — | announced | memories |
@@ -279,6 +271,7 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `agent-session-settings-v1` | — | — | announced | agents |
 | `agent-speed-v1` | — | — | announced | agents |
 | `agent-task-limit-v1` | — | — | announced | tasks & queue |
+| `agent-task-ui-blocks-v1` | — | — | announced | tasks & queue |
 | `agent-tasks-v1` | — | — | announced | tasks & queue |
 | `agent-thread-branches-v1` | — | — | announced | threads |
 | `agent-thread-files-v1` | — | — | announced | threads |
@@ -293,7 +286,7 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `agent-usage-limit-v1` | yes | yes | served-unannounced | usage/credits |
 | `agent-voices-v1` | — | yes | announced | voice |
 | `agent-waits-v1` | yes | yes | announced | agents |
-| `agent-welcome-v1` | yes | yes | missing | agents |
+| `agent-welcome-v1` | yes | yes | announced | agents |
 | `any-file-attachments` | yes | yes | announced |  |
 | `attachment-dimensions-v1` | — | yes | announced | files & attachments |
 | `attachment-preview-v1` | — | — | announced | files & attachments |
@@ -301,7 +294,7 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `attachment-thumbhash-v1` | — | — | announced | files & attachments |
 | `attention-queue-v1` | — | yes | announced | tasks & queue |
 | `background-processes-v1` | — | — | announced | admin/host |
-| `bitwarden-connector-v1` | yes | yes | missing | connectors |
+| `bitwarden-connector-v1` | yes | yes | announced | connectors |
 | `browser-control` | yes | yes | not-in-inventory |  |
 | `browser-element-notes` | — | yes | announced | browser |
 | `browser-http-sign-in` | — | yes | announced | browser |
@@ -325,6 +318,7 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `browser-view-page-copy-v1` | yes | yes | announced | browser |
 | `browser-view-viewport` | yes | yes | announced | browser |
 | `browsing-memory-v1` | — | — | announced | memories |
+| `cache-expiry-compaction-v1` | — | — | announced | misc (turns/context/webhooks) |
 | `capability-baseline-v1` | — | yes | announced |  |
 | `channel-attention-v1` | yes | yes | announced | channels |
 | `channel-browser-v1` | yes | yes | announced | channels |
@@ -344,6 +338,7 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `computer-activity-v1` | yes | yes | announced | admin/host |
 | `connectors-v1` | yes | yes | announced | connectors |
 | `context-compact-v1` | yes | yes | missing | misc (turns/context/webhooks) |
+| `context-compaction-sizes-v1` | — | — | announced | misc (turns/context/webhooks) |
 | `context-reset-v1` | yes | yes | missing | misc (turns/context/webhooks) |
 | `context-usage-v1` | yes | yes | missing | usage/credits |
 | `conversation-delta-item-type-v1` | — | yes | missing | conversations & messages |
@@ -352,14 +347,19 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `conversation-unread` | yes | yes | announced |  |
 | `conversation-unread-from-v1` | yes | yes | announced | conversations & messages |
 | `dashboard-v1` | — | yes | announced | sidebar & dashboard |
-| `direct-messages` | yes | yes | not-in-inventory |  |
-| `discord-access-v1` | yes | yes | missing | connectors |
+| `direct-messages` | yes | yes | announced |  |
+| `discord-access-v1` | yes | yes | announced | connectors |
+| `email-domain-rules-v1` | — | — | announced | crm/email |
+| `email-multi-account-v1` | — | — | announced | crm/email |
+| `email-order-v1` | — | — | announced | crm/email |
+| `email-signature-cards-v1` | — | — | announced | crm/email |
+| `email-templates-v1` | — | — | announced | crm/email |
 | `eml-attachments` | yes | yes | announced |  |
 | `events-v1` | — | — | announced | misc (turns/context/webhooks) |
 | `feedback-withdraw-v1` | yes | yes | missing | misc (turns/context/webhooks) |
 | `file-request-id-v1` | — | yes | not-in-inventory |  |
 | `github-skills-v1` | yes | yes | announced | skills |
-| `hermes-import-v1` | yes | yes | served-unannounced | misc (turns/context/webhooks) |
+| `hermes-import-v1` | yes | yes | announced | misc (turns/context/webhooks) |
 | `history-extent-v1` | yes | yes | announced | misc (turns/context/webhooks) |
 | `host-agent-limit-v1` | — | — | announced | admin/host |
 | `host-analytics` | yes | yes | not-in-inventory |  |
@@ -370,7 +370,7 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `host-voice-model-v1` | — | yes | announced | voice |
 | `hosted-site-event-markers` | yes | yes | not-in-inventory |  |
 | `inline-file-bodies-v1` | — | yes | announced | files & attachments |
-| `installed-skills` | yes | yes | not-in-inventory |  |
+| `installed-skills` | yes | yes | announced |  |
 | `large-agent-lists-v1` | — | yes | announced | misc (turns/context/webhooks) |
 | `library-folders-events-v1` | yes | yes | announced | folders & library |
 | `library-folders-v1` | yes | yes | announced | folders & library |
@@ -396,14 +396,16 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `mp4-attachments` | yes | yes | announced |  |
 | `near-payment-v1` | — | yes | missing | misc (turns/context/webhooks) |
 | `notification-rules-v1` | — | — | announced | push |
-| `onepassword-connector-v1` | yes | yes | missing | connectors |
+| `onepassword-connector-v1` | yes | yes | announced | connectors |
 | `open-providers-v1` | yes | yes | not-in-inventory |  |
 | `openbot-credits-events-v1` | — | yes | missing | usage/credits |
 | `opencode` | yes | yes | not-in-inventory |  |
-| `password-managers-v1` | yes | yes | missing | connectors |
+| `password-managers-v1` | yes | yes | announced | connectors |
 | `pending-approval-v1` | yes | yes | announced | misc (turns/context/webhooks) |
 | `pending-prompts-v1` | — | yes | announced | misc (turns/context/webhooks) |
 | `phone-feedback-v1` | yes | yes | missing | misc (turns/context/webhooks) |
+| `prompt-cache-ttl-pi-v1` | — | — | announced | misc (turns/context/webhooks) |
+| `prompt-cache-ttl-v1` | — | — | announced | misc (turns/context/webhooks) |
 | `prompt-detail-v1` | — | yes | missing | misc (turns/context/webhooks) |
 | `prompt-multi-select-v1` | yes | yes | missing | misc (turns/context/webhooks) |
 | `provider-many-accounts-v1` | — | yes | announced | providers |
@@ -416,15 +418,18 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `queue-edit-v1` | yes | yes | announced | tasks & queue |
 | `queue-hold-sign-in-v1` | — | yes | missing | tasks & queue |
 | `queue-hold-v1` | — | yes | missing | tasks & queue |
-| `queue-welcome-v1` | — | yes | missing | tasks & queue |
+| `queue-welcome-v1` | — | yes | announced | tasks & queue |
 | `queue-window-v1` | yes | yes | announced |  |
-| `quiet-turn-v1` | yes | yes | served-unannounced | misc (turns/context/webhooks) |
+| `quiet-turn-v1` | yes | yes | announced | misc (turns/context/webhooks) |
 | `reasoning-efforts-v1` | yes | yes | missing | misc (turns/context/webhooks) |
+| `remote-chat-content-v1` | — | — | announced | remote-screen |
 | `remote-desktop` | yes | yes | not-in-inventory |  |
 | `routine-check-scripts-v1` | — | yes | announced | routines |
 | `routine-event-markers` | yes | yes | not-in-inventory |  |
+| `routine-flows-v1` | — | — | announced | routines |
 | `routine-pause-reasons-v1` | yes | yes | announced | routines |
 | `routine-quiet-answers-v1` | — | yes | announced | routines |
+| `routine-recovery-v1` | — | — | announced | routines |
 | `routine-run-event-markers` | yes | yes | not-in-inventory |  |
 | `routine-run-place-v1` | yes | yes | announced | routines |
 | `routine-thread-turn-v1` | — | yes | announced | routines |
@@ -461,27 +466,35 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `usage-read-failed-reason-v1` | — | yes | announced | usage/credits |
 | `usage-read-failed-v1` | — | yes | announced | usage/credits |
 | `usage-tertiary-v1` | yes | yes | announced | usage/credits |
-| `user-answer-turn-v1` | — | yes | missing | misc (turns/context/webhooks) |
+| `user-answer-turn-v1` | — | yes | announced | misc (turns/context/webhooks) |
 | `vault-import-v1` | yes | yes | announced | vault |
-| `vault-member-save-v1` | — | yes | missing | vault |
+| `vault-member-save-v1` | — | yes | announced | vault |
 | `vault-v1` | yes | yes | announced | vault |
 | `vault-v2` | yes | yes | announced |  |
 | `vault-v3` | yes | yes | announced |  |
 | `vault-v4` | yes | yes | announced |  |
 | `video-generation-v1` | yes | yes | missing | misc (turns/context/webhooks) |
 | `voice-transcription-v1` | — | yes | announced | voice |
-| `whatsapp-agent-connector-v1` | — | yes | missing | connectors |
+| `webhook-domain-v1` | — | — | announced | misc (turns/context/webhooks) |
+| `webhook-sender-secret-v1` | — | — | announced | misc (turns/context/webhooks) |
+| `webhook-tests-v1` | — | — | announced | misc (turns/context/webhooks) |
+| `whatsapp-agent-connector-v1` | — | yes | announced | connectors |
 | `whatsapp-connector-v1` | yes | yes | announced | connectors |
 | `whatsapp-every-message-v1` | — | yes | announced | connectors |
 | `whatsapp-read-only-v1` | — | yes | announced | connectors |
-| `whatsapp-status-reactions-v1` | yes | yes | missing | connectors |
+| `whatsapp-status-reactions-v1` | yes | yes | announced | connectors |
 | `whatsapp-working-message-v1` | yes | yes | missing | connectors |
 | `workflow-folders-v1` | — | — | announced | workflows |
+| `workflows-agent-files-v1` | — | — | announced | workflows |
+| `workflows-answers-v1` | — | — | announced | workflows |
+| `workflows-channels-v1` | — | — | announced | workflows |
 | `workflows-media-account-v1` | yes | yes | missing | workflows |
 | `workflows-media-clips-v1` | — | yes | missing | workflows |
 | `workflows-media-size-v1` | yes | yes | missing | workflows |
 | `workflows-media-transparent-v1` | yes | yes | missing | workflows |
+| `workflows-media-v1` | — | — | announced | workflows |
 | `workflows-pause-v1` | — | — | announced | workflows |
+| `workflows-step-settings-v1` | — | — | announced | workflows |
 | `workflows-v1` | — | — | announced | workflows |
 | `workspace-directory-v1` | yes | yes | announced | misc (turns/context/webhooks) |
 | `workspace-only-process-limit-v1` | yes | yes | absent-marker | misc (turns/context/webhooks) |

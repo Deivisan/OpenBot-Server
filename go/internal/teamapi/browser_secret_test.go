@@ -328,6 +328,48 @@ func TestBrowserSecretRegistryAttachOnlyWithVaultBackedRegistry(t *testing.T) {
 	}
 }
 
+func TestBrowserSecretRegistryAttachBeforeBrowserTailStore(t *testing.T) {
+	// Coordinator order: helper first (secret seam installs), then
+	// the daemon's tail call with the remote-chat store. Both
+	// surfaces must survive the second call.
+	saver := &browserSecretFakeSaver{}
+	reg := NewBrowserSecretRegistry(BrowserSecretRegistryOptions{VaultSaver: saver})
+	prepared := newBrowserSecretFakePrepared(BrowserSecretSubmitOutcomeSubmitted)
+	handle := browserSecretMustRegister(t, reg, browserSecretInput(`"req-1"`, "password", prepared))
+
+	router := NewRouter(newFakeStore(), "test")
+	router.WithBrowserEmpty()
+	first := router.WithBrowserSecretVaultRegistry(reg)
+	second := router.WithBrowserTailCapabilities(BrowserTailOptions{
+		RemoteChatContent: NewBrowserTailRemoteChatContentStore(""),
+	})
+	if !browserTailContains(first, BrowserSecretVaultCapability) {
+		t.Fatalf("first attach = %v, want browser-secret-vault-v1", first)
+	}
+	if !browserTailContains(second, RemoteChatContentCapability) {
+		t.Fatalf("second attach = %v, want remote-chat-content-v1", second)
+	}
+	for _, capability := range []string{BrowserSecretVaultCapability, RemoteChatContentCapability} {
+		if !browserTailContains(router.Capabilities(), capability) {
+			t.Errorf("capabilities = %v, want %s announced", router.Capabilities(), capability)
+		}
+	}
+	if err := router.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+	peer := browserEmptyPeer(BrowserSecretHandoffCapability, BrowserSecretVaultCapability)
+	result := router.DispatchPeer(context.Background(), "POST", "/v1/browser-secrets/respond-and-save", peer,
+		json.RawMessage(`{"requestId":"req-1","agentId":"a1","secret":"`+browserSecretTestPassword+`"}`))
+	if result.Status != 200 {
+		t.Fatalf("secret route after tail attach: status %d (body %s), want 200", result.Status, browserEmptyBodyText(t, result))
+	}
+	if r := browserSecretResolution(t, handle); r.Outcome != BrowserSecretOutcomeSubmitted {
+		t.Errorf("resolution = %+v, want submitted", r)
+	}
+	result = router.Dispatch(context.Background(), "POST", "/v1/host/remote-chat-content", nil)
+	browserEmptyExpect(t, result, 200, `{"enabled":true}`)
+}
+
 func TestBrowserSecretRegistryRouteGatesForcedSubmitAndInactive(t *testing.T) {
 	saver := &browserSecretFakeSaver{}
 	reg := NewBrowserSecretRegistry(BrowserSecretRegistryOptions{VaultSaver: saver})
@@ -489,6 +531,25 @@ func TestBrowserSecretRegistrySubmitOutcomes(t *testing.T) {
 			t.Errorf("VaultNote = %q, want typed-not-saved text", resolution.VaultNote)
 		}
 		browserSecretAssertNoSecret(t, "resolution", resolution)
+	})
+
+	t.Run("vaultNotSaved note also rides a cancel resolution", func(t *testing.T) {
+		reg := NewBrowserSecretRegistry(BrowserSecretRegistryOptions{})
+		prepared := newBrowserSecretFakePrepared(BrowserSecretSubmitOutcomeTakeover)
+		handle := browserSecretMustRegister(t, reg, browserSecretInput(`"r1"`, "password", prepared))
+		if err := reg.RespondAndSaveBrowserSecret(ctx, BrowserTailSecretSave{
+			RequestID: json.RawMessage(`"r1"`), AgentID: "a1", Secret: browserSecretTestPassword,
+		}); err != nil {
+			t.Fatalf("RespondAndSave: %v", err)
+		}
+		if err := reg.ResolveTakeover(json.RawMessage(`"r1"`), "a1", BrowserSecretResolutionCancel); err != nil {
+			t.Fatalf("ResolveTakeover cancel: %v", err)
+		}
+		resolution := browserSecretResolution(t, handle)
+		if resolution.Decision != BrowserSecretResolutionCancel || !resolution.VaultNotSaved ||
+			resolution.VaultNote != browserSecretTypedPasswordNotSaved {
+			t.Errorf("resolution = %+v, want cancel + vaultNotSaved note", resolution)
+		}
 	})
 
 	t.Run("otp submit never saves to vault", func(t *testing.T) {

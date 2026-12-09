@@ -225,6 +225,18 @@ func (d *Daemon) emitEmailTemplatesChanged() {
 	d.logf("daemon: email templates changed")
 }
 
+func (d *Daemon) emitEmailSyncChanged(event teamapi.EmailIMAPSyncEvent) {
+	payload, ok := teamapi.EmailIMAPSyncChangedWireMap(event)
+	if !ok {
+		return
+	}
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(payload)
+		return
+	}
+	d.logf("daemon: email sync changed: %d account(s)", len(payload["accounts"].([]any)))
+}
+
 // emitWorkflowsChanged broadcasts one `workflows-changed` event
 // (`workflows-v1`: `{type, workflowId}`) after a workflow mutation.
 func (d *Daemon) emitWorkflowsChanged(workflowID string) {

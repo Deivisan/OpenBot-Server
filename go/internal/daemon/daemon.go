@@ -77,6 +77,8 @@ type Daemon struct {
 	whatsAppEngine *connectors.WhatsAppEngine
 	// whatsAppAgentTransport polls the WhatsApp Agent Cloud API.
 	whatsAppAgentTransport *connectors.WhatsAppAgentTransportManager
+	// emailSyncWatcher polls IMAP folder statuses.
+	emailSyncWatcher *teamapi.EmailSyncWatcher
 
 	// onePassword / bitwarden are the vault connectors built in the
 	// connectors block; bitwarden is shut down in Close.
@@ -208,6 +210,23 @@ func New(cfg Config) (*Daemon, error) {
 		})
 		if announced := d.router.WithCrmEmailCapabilities(teamapi.CrmEmailCapabilityProducers{Order: true}); len(announced) > 0 {
 			d.logf("daemon: crm/email side capabilities announced: %v", announced)
+		}
+		emailDial := teamapi.NewEmailWireIMAPDialer(teamapi.EmailWireOptions{})
+		emailAccess := teamapi.EmailWireAccessResolver{Store: emailStore}
+		emailWatcher, announced := d.router.WithEmailSyncCapabilities(teamapi.EmailSyncDeps{
+			Email:          emailStore,
+			Dial:           emailDial,
+			SMTP:           teamapi.NewEmailWireSMTPVerifier(teamapi.EmailWireOptions{}),
+			Access:         emailAccess,
+			Folders:        &teamapi.EmailWireFolderCache{Dial: emailDial, Access: emailAccess},
+			OnSyncChanged:  d.emitEmailSyncChanged,
+			OnEmailChanged: d.emitEmailChanged,
+		})
+		if emailWatcher != nil {
+			d.emailSyncWatcher = emailWatcher
+		}
+		if len(announced) > 0 {
+			d.logf("daemon: email IMAP capabilities announced: %v", announced)
 		}
 	}
 
@@ -488,6 +507,18 @@ func New(cfg Config) (*Daemon, error) {
 	}); len(announced) > 0 {
 		d.logf("daemon: chat history attached: %v", announced)
 	}
+	if attached := teamapi.NewChannelTailDirectWiring(teamapi.DirectWireDeps{
+		DB: d.db,
+		ResolveEmitter: func() teamapi.DirectWirePeerEmitter {
+			if d.remoteGlue == nil {
+				return nil
+			}
+			return d.remoteGlue
+		},
+		Logf: d.logf,
+	}).Attach(d.router); len(attached) > 0 {
+		d.logf("daemon: direct messages attached: %v", attached)
+	}
 	d.router.WithThreadExtensions(d.sqlStore)
 	d.router.WithThreadFiles(d.turns)
 	d.router.WithThreadReplies(d.turns)
@@ -557,6 +588,9 @@ func New(cfg Config) (*Daemon, error) {
 	// exists (built below, once the files store is ready); until then
 	// they go to the log.
 	d.ctx, d.cancel = context.WithCancel(context.Background())
+	if d.emailSyncWatcher != nil {
+		go d.emailSyncWatcher.Run(d.ctx)
+	}
 	// Thread notices: turn-completed events become push notices
 	// (Bun parity, gate on threadReplies in the push service). The
 	// producer is a no-op when push or the store is nil.
@@ -633,6 +667,13 @@ func New(cfg Config) (*Daemon, error) {
 	// turns driver, so the run routes are attached here (llm and
 	// condition-rule steps use Text; image/output stay on their
 	// seams).
+	finishedWiring := teamapi.NewWorkflowFinishedWiring(teamapi.FinishedAttachDeps{
+		PushService:      d.push,
+		Store:            workflowStore,
+		Router:           d.router,
+		LiveActivityPath: filepath.Join(d.userData, "openbot-live-activity-push-v1.json"),
+		Logf:             d.logf,
+	})
 	if workflowCipher, cerr := store.EnsureCipher(store.KeyPath(userData)); cerr != nil {
 		d.logf("daemon: workflow runner unavailable: %v", cerr)
 	} else {
@@ -651,11 +692,35 @@ func New(cfg Config) (*Daemon, error) {
 					return detail.Summary.Title
 				},
 			}),
-			Cipher:    workflowCipher,
-			OnChanged: d.emitWorkflowsChanged,
-			Logf:      d.logf,
+			Cipher:             workflowCipher,
+			OnChanged:          d.emitWorkflowsChanged,
+			OnWorkflowFinished: finishedWiring.OnWorkflowFinished(),
+			Logf:               d.logf,
 		})
+		if attached := finishedWiring.Attach(d.router); attached.Attached {
+			d.logf("daemon: workflow finished push attached: workflows=%v live=%v",
+				attached.AnnouncedWorkflows, attached.LiveActivityAnnounced)
+		}
 	}
+	var githubToken teamapi.WorkflowWireGitHubTokenSource
+	var routineResultSource teamapi.WorkflowWireRoutineResultSource
+	if d.connectors != nil {
+		githubToken = connectors.WorkflowGitHubTokenSource(d.connectors.GitHub)
+		routineResultSource = connectors.WorkflowRoutineResultSource(d.connectors.Messaging)
+	}
+	workflowWiring := teamapi.NewWorkflowDaemonWiring(teamapi.WorkflowDaemonWiringDeps{
+		WorkflowStore:  workflowStore,
+		Router:         d.router,
+		SQLStore:       d.sqlStore,
+		Channels:       channelStore,
+		Files:          d.files,
+		GitHubToken:    githubToken,
+		RoutineResults: routineResultSource,
+		Runs:           d.workflowProducer,
+		AppVersion:     cfg.Version,
+		Presence:       cfg.Account != nil,
+	})
+	d.logf("daemon: workflow producers attached: %v", workflowWiring.Attach(d.router))
 	d.router.AnnounceSubagents()
 	d.turns.AttachThreadReadsChangedHook(d.emitThreadReadsChanged)
 	d.turns.AttachSyncMessageAppendedHook(d.emitSyncMessageAppended)
@@ -713,6 +778,9 @@ func New(cfg Config) (*Daemon, error) {
 	// refusals under the opencode-only lock; model-sources announced.
 	d.router.WithProvidersGated(teamapi.ProvidersGatedDeps{})
 	d.router.WithProvidersTailCapabilities()
+	if announced := d.router.WithProvidersPartialCapabilities(); len(announced) > 0 {
+		d.logf("daemon: providers partial capabilities announced: %v", announced)
+	}
 	d.router.WithMCPAdmin(teamapi.MCPAdminDeps{})
 	if announced := d.router.WithMCPTailCapabilities(teamapi.MCPTailDeps{}); len(announced) > 0 {
 		d.logf("daemon: mcp tail capabilities announced: %v", announced)
@@ -756,9 +824,11 @@ func New(cfg Config) (*Daemon, error) {
 	browserTailStore := teamapi.NewBrowserTailRemoteChatContentStore(
 		filepath.Join(d.userData, "openbot-remote-chat-content-v1.json"))
 	browserTailStore.OnChange(d.emitRemoteChatContent)
-	if announced := d.router.WithBrowserTailCapabilities(teamapi.BrowserTailOptions{
-		RemoteChatContent: browserTailStore,
-	}); len(announced) > 0 {
+	browserTailOpts := teamapi.BrowserTailOptions{RemoteChatContent: browserTailStore}
+	if d.vault != nil {
+		browserTailOpts.SecretVault = teamapi.NewBrowserSecretRegistryWithVault(d.vault, teamapi.BrowserSecretRegistryOptions{})
+	}
+	if announced := d.router.WithBrowserTailCapabilities(browserTailOpts); len(announced) > 0 {
 		d.logf("daemon: browser tail capabilities announced: %v", announced)
 	}
 	// Baseline literals (lane baseline): ensure the Bun-proposed

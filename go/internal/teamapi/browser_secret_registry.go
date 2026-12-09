@@ -690,7 +690,9 @@ func (r *BrowserSecretRegistry) ResolveTakeover(requestID json.RawMessage, agent
 		outcome = BrowserSecretOutcomeCancelled
 	}
 	vaultNote := ""
-	if decision == BrowserSecretResolutionComplete && entry.vaultNotSaved {
+	if entry.vaultNotSaved {
+		// Bun's #resolveBrowserTakeover substitutes the
+		// typed-not-saved note for any decision when the flag is set.
 		vaultNote = browserSecretTypedPasswordNotSaved
 	}
 	actions := new(browserSecretActions)

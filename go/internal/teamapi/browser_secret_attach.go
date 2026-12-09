@@ -81,10 +81,16 @@ func NewBrowserSecretRegistryWithVault(v *vault.Vault, opts BrowserSecretRegistr
 // thin gate over WithBrowserTailCapabilities, which owns the route
 // replacement, the handoff->vault claim order, the forced-submit
 // validation and the 409 mapping. Call it once at startup AFTER
-// WithBrowserEmpty (the daemon's existing WithBrowserTailCapabilities
-// call may instead carry SecretVault: reg directly — see the
-// coordinator lines in docs/lanes/browser_secret.md). It returns
-// the capability names announced (nil when gated off).
+// WithBrowserEmpty and BEFORE any WithBrowserTailCapabilities call
+// that carries the remote-chat-content store: a later tail call
+// without SecretVault leaves the secret handler and announcement
+// untouched, but a later tail call is what installs the store
+// handler — reversing the order would reinstall the nil-store
+// remote-chat handler over it. The single-call alternative is to
+// pass SecretVault: reg in that same tail call, gated on a non-nil
+// vault (see the coordinator lines in
+// docs/lanes/browser_secret.md). It returns the capability names
+// announced (nil when gated off).
 func (r *Router) WithBrowserSecretVaultRegistry(reg *BrowserSecretRegistry) []string {
 	if reg == nil || !reg.HasVaultSaver() {
 		return nil

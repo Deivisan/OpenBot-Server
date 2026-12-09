@@ -183,6 +183,16 @@ func NewPushWireWorkflowHook(deps PushWireWorkflowDeps) WorkflowFinishedHook {
 				}
 			}
 		}
+		if title == "" {
+			// Explicit-producer path (no Store): the producer's
+			// Detail is the title source the push service will
+			// prefer for preview-off registrations anyway;
+			// resolving it here keeps preview-on titles honest
+			// instead of empty.
+			if detailTitle, ok := producer.Detail(step.WorkflowID); ok {
+				title = detailTitle
+			}
+		}
 		notice, ok := PushWireNoticeFromStep(step, end, title, plain, deps.FallbackOutput, deps.FallbackApproval)
 		if !ok {
 			return

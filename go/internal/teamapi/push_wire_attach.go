@@ -51,8 +51,8 @@ type PushWireAttachDeps struct {
 // (see the file header); it exists so a future producer flip
 // is a one-line, greppable change.
 type PushWireAttachResult struct {
-	Attached             bool
-	AnnouncedWorkflows   bool
+	Attached              bool
+	AnnouncedWorkflows    bool
 	LiveActivityAnnounced bool
 }
 
@@ -65,8 +65,8 @@ func (r *Router) WithPushWire(deps PushWireAttachDeps) PushWireAttachResult {
 		return PushWireAttachResult{}
 	}
 	r.WithLiveActivityCapabilities(LiveActivityDeps{
-		Store:              deps.Store,
-		AnnounceWorkflows:  deps.WorkflowHook.Ready(),
+		Store:             deps.Store,
+		AnnounceWorkflows: deps.WorkflowHook.Ready(),
 	})
 	return PushWireAttachResult{
 		Attached:              true,
@@ -87,6 +87,7 @@ func (r *Router) pushWireAnnounced(name string) bool {
 	}
 	return false
 }
+
 // HiddenSetSnapshot returns a fresh copy of the router's
 // user-hidden agent set (nil when no hidden store is attached).
 // It is the read seam PushWireWorkflowDeps.HiddenSet needs at

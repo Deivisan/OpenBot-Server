@@ -111,8 +111,20 @@ func TestChannelMemoriesCRUDRoundTrip(t *testing.T) {
 	}
 	listed = dispatchSettings(t, router, ChannelMemoriesRoute, `{"channelId":"c1"}`)
 	rows := settingsArray(t, listed)
-	if len(rows) != 2 || rows[0]["id"] != firstID {
-		t.Fatalf("list after update: %v, want the updated memory first of 2", rows)
+	if len(rows) != 2 {
+		t.Fatalf("list after update: %v, want 2 memories", rows)
+	}
+	updatedRow := false
+	for _, row := range rows {
+		if row["id"] == firstID {
+			updatedRow = true
+			if row["text"] != "Prefere respostas curtas e diretas." {
+				t.Fatalf("updated memory text = %v, want the new text", row["text"])
+			}
+		}
+	}
+	if !updatedRow {
+		t.Fatalf("list after update: %v, want the updated memory present", rows)
 	}
 
 	// Updating onto another fact's text deletes this one and

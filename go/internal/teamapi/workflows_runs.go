@@ -203,12 +203,13 @@ type WorkflowWebhookSecretRotator interface {
 // pump failures (single handling rule: the pump logs there instead
 // of returning errors nobody reads).
 type WorkflowRunsDeps struct {
-	Store     *WorkflowStore
-	Runner    WorkflowTurnRunner
-	Rotator   WorkflowWebhookSecretRotator
-	Cipher    *store.Cipher
-	OnChanged func(workflowID string)
-	Logf      func(format string, args ...any)
+	Store              *WorkflowStore
+	Runner             WorkflowTurnRunner
+	Rotator            WorkflowWebhookSecretRotator
+	Cipher             *store.Cipher
+	OnChanged          func(workflowID string)
+	OnWorkflowFinished WorkflowFinishedHook
+	Logf               func(format string, args ...any)
 }
 
 // WorkflowRunProducer owns the execution engine: the serialization
@@ -216,12 +217,13 @@ type WorkflowRunsDeps struct {
 // turn derives from. The zero value is not usable; build it
 // through WithWorkflowRuns. Close must be called at shutdown.
 type WorkflowRunProducer struct {
-	store     *WorkflowStore
-	runner    WorkflowTurnRunner
-	rotator   WorkflowWebhookSecretRotator
-	cipher    *store.Cipher
-	onChanged func(workflowID string)
-	logf      func(format string, args ...any)
+	store              *WorkflowStore
+	runner             WorkflowTurnRunner
+	rotator            WorkflowWebhookSecretRotator
+	cipher             *store.Cipher
+	onChanged          func(workflowID string)
+	onWorkflowFinished WorkflowFinishedHook
+	logf               func(format string, args ...any)
 
 	// ctx is the producer lifetime (see the file header).
 	ctx    context.Context
@@ -1227,6 +1229,9 @@ func (p *WorkflowRunProducer) settleLocked(ctx context.Context, step StoredWorkf
 	}
 	if settled {
 		p.changed(step.WorkflowID)
+		if p.onWorkflowFinished != nil {
+			p.onWorkflowFinished(ctx, step, end)
+		}
 	}
 	return settled, nil
 }

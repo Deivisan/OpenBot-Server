@@ -294,6 +294,18 @@ func (d *Daemon) AttachAdmin() error {
 		ImportSpoolDir: filepath.Join(d.userData, "agent-import-v2-spool"),
 	})
 	d.logf("daemon: agent tail attached: %v", attachedAgentTail)
+	createWiring := teamapi.NewAgentCreateWiring(teamapi.AgentCreateAttachDeps{
+		Store:           d.sqlStore,
+		Welcome:         d.turns,
+		Sender:          d.turns,
+		Extras:          svc,
+		KnownAgentIDs:   d.knownAgentIDs,
+		OnAgentsChanged: d.emitAgentsChanged,
+		UserData:        d.userData,
+	})
+	if attachedCreate := createWiring.Attach(d.router); len(attachedCreate) > 0 {
+		d.logf("daemon: agent create attached: %v", attachedCreate)
+	}
 	attachedAudit := d.router.WithAnnounceAuditCapabilities(teamapi.AnnounceAuditDeps{
 		Store:                   d.sqlStore,
 		Extras:                  svc,
@@ -302,10 +314,29 @@ func (d *Daemon) AttachAdmin() error {
 		OnHostAppearanceChanged: d.emitHostAppearance,
 	})
 	d.logf("daemon: announce audit attached: %v", attachedAudit)
+	marketplaceWiring := teamapi.NewAgentMarketplaceWiring(teamapi.AgentMarketplaceDeps{
+		Store:           d.sqlStore,
+		TailStore:       d.sqlStore,
+		Channels:        d.channelStore,
+		AgentsRoot:      filepath.Join(d.userData, "agents"),
+		HermesLinksPath: filepath.Join(d.userData, "openbot-hermes-imports-v1.json"),
+		ImportSpoolDir:  filepath.Join(d.userData, "agent-import-v2-spool"),
+	})
+	if attachedMarket := marketplaceWiring.Attach(d.router, svc); len(attachedMarket) > 0 {
+		d.logf("daemon: agent marketplace attached: %v", attachedMarket)
+	}
 	attachedMiscAdmin := d.router.WithMiscAdminCapabilities(teamapi.MiscAdminDeps{
 		Dir: d.userData,
 	})
 	d.logf("daemon: misc admin attached: %v", attachedMiscAdmin)
+	acpRegistryWiring, err := teamapi.NewACPRegistryWiring(d.userData)
+	if err != nil {
+		d.logf("daemon: acp registry unavailable: %v", err)
+		acpRegistryWiring = &teamapi.ACPRegistryWiring{}
+	}
+	if attached := acpRegistryWiring.Attach(d.router); len(attached) > 0 {
+		d.logf("daemon: acp registry attached: %v", attached)
+	}
 	if attached := skillsWiring.Attach(d.router); len(attached) > 0 {
 		d.logf("daemon: skills tail attached: %v", attached)
 	}
