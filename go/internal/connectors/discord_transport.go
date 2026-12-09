@@ -316,16 +316,18 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	}
 	var earlier []discordEarlierFile
 	var historyIDs []string
+	// contextEntries is the earlier-messages block of the Bun
+	// prompt context (messagingPromptText): the live channel
+	// history before this message. Bun #promptContext fetches it
+	// for every turn, while the earlier FILES only ride when the
+	// message has none (hasOwnFiles) — so the history is fetched
+	// here for the context even with own files, and only reused
+	// for files below when there are none.
+	var contextEntries []discordHistoryEntry
 	budget := &discordDownloadBudget{}
 	var draftIDs []string
 	var notes []string
-	if len(msg.files) > 0 {
-		ownDrafts, ownSkipped := r.discordDownloadFiles(ctx, conn, msg.files, budget)
-		draftIDs = append(draftIDs, ownDrafts...)
-		if note := missingFilesNote(ownSkipped); note != "" {
-			notes = append(notes, note)
-		}
-	} else if !msg.isDirect {
+	if !msg.isDirect {
 		histCtx, cancel := context.WithTimeout(ctx, discordReceiveHistoryTimeout)
 		entries, err := driver.History(histCtx, msg.channelID, msg.threadKey, "", msg.messageID)
 		cancel()
@@ -334,18 +336,27 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 				r.Logf("connectors: discord history for guild=%s failed: %v", conn.WorkspaceID, err)
 			}
 		} else {
+			contextEntries = entries
 			for _, entry := range entries {
 				historyIDs = append(historyIDs, entry.id)
 			}
-			// Newest first (Bun toReversed on the history entries).
-			for i := len(entries) - 1; i >= 0; i-- {
-				entry := entries[i]
-				if r.discordIsGiven(conn.WorkspaceID, msg.channelID, entry.id) {
-					continue
-				}
-				for _, f := range entry.files {
-					earlier = append(earlier, discordEarlierFile{file: f, label: entry.authorName + ": " + f.name})
-				}
+		}
+	}
+	if len(msg.files) > 0 {
+		ownDrafts, ownSkipped := r.discordDownloadFiles(ctx, conn, msg.files, budget)
+		draftIDs = append(draftIDs, ownDrafts...)
+		if note := missingFilesNote(ownSkipped); note != "" {
+			notes = append(notes, note)
+		}
+	} else if len(contextEntries) > 0 {
+		// Newest first (Bun toReversed on the history entries).
+		for i := len(contextEntries) - 1; i >= 0; i-- {
+			entry := contextEntries[i]
+			if r.discordIsGiven(conn.WorkspaceID, msg.channelID, entry.id) {
+				continue
+			}
+			for _, f := range entry.files {
+				earlier = append(earlier, discordEarlierFile{file: f, label: entry.authorName + ": " + f.name})
 			}
 		}
 		if len(earlier) > 0 {
@@ -378,6 +389,25 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	if len(notes) > 0 {
 		text = text + "\n\n" + strings.Join(notes, "\n")
 	}
+	// The prompt context rides the turn (Bun messagingPromptText
+	// via MessagingThreads.prepare): the earlier messages of the
+	// channel, then the message this one replies to, then the
+	// message itself. With neither section the text is unchanged.
+	var contextMessages []turnContextMessage
+	for _, entry := range contextEntries {
+		contextMessages = append(contextMessages, turnContextMessage{
+			id: entry.id, authorName: entry.authorName,
+			text: entry.text, sentAt: entry.sentAt,
+		})
+	}
+	var replyTo *turnContextMessage
+	if msg.replyTo != nil {
+		replyTo = &turnContextMessage{
+			authorName: msg.replyTo.authorName, text: msg.replyTo.text,
+			sentAt: msg.replyTo.sentAt,
+		}
+	}
+	text = turnContextText(contextMessages, replyTo, text)
 	threadID := r.discordThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
 	// raises can find its approval card target and allowed user

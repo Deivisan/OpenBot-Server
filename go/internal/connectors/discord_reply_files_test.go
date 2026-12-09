@@ -263,8 +263,8 @@ func TestDiscordReplyFilesMergedIntoOwn(t *testing.T) {
 	if len(threadRunner.calls[0].draftIDs) != 2 {
 		t.Fatalf("drafts = %d, want 2 (own + quoted)", len(threadRunner.calls[0].draftIDs))
 	}
-	if got := len(fake.callsFor("listMessages")); got != 0 {
-		t.Fatalf("listMessages calls = %d, want 0: own files suppress the earlier group", got)
+	if got := len(fake.callsFor("listMessages")); got != 1 {
+		t.Fatalf("listMessages calls = %d, want 1: the history is still read for the prompt context (Bun #promptContext), even though own files suppress the earlier FILES", got)
 	}
 }
 

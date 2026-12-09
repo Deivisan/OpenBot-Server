@@ -52,10 +52,13 @@ type telegramInboundMessage struct {
 }
 
 // telegramReplyRef is the quoted message a message replies to (Bun
-// InboundMessage.replyTo, trimmed to author and text).
+// InboundMessage.replyTo, trimmed to author and text). sentAt is
+// the quoted message's unix date, for the Bun replyTo context
+// block ([sentAt] author: text).
 type telegramReplyRef struct {
 	authorName string
 	text       string
+	sentAt     int64
 }
 
 // telegramInboundFile is one file attached to a message (Bun
@@ -279,9 +282,11 @@ func telegramMessageEvent(message map[string]any, botID, chatID string, state *t
 			quotedText, _ = dynStr(quote["text"])
 		}
 		if quotedText != "" || replyText != "" {
+			replyDate, _ := dynNum(reply["date"])
 			replyTo = &telegramReplyRef{
 				authorName: state.name(dynID(replyFrom["id"])),
 				text:       firstNonEmpty(quotedText, replyText),
+				sentAt:     int64(replyDate),
 			}
 			if replyTo.authorName == "" {
 				replyTo.authorName = telegramPersonName(replyFrom)
@@ -320,6 +325,7 @@ func telegramMessageEvent(message map[string]any, botID, chatID string, state *t
 				threadKey:  threadKey,
 				authorID:   replyAuthorID,
 				authorName: replyAuthorName,
+				text:       replyText,
 				sentAt:     int64(replySentAt),
 				files:      replyFiles,
 			})
@@ -330,6 +336,7 @@ func telegramMessageEvent(message map[string]any, botID, chatID string, state *t
 		threadKey:  threadKey,
 		authorID:   authorID,
 		authorName: authorName,
+		text:       text,
 		sentAt:     int64(sentAt),
 		files:      files,
 	})

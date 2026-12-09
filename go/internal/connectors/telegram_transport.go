@@ -57,9 +57,12 @@ import (
 //     first task thread (Registry.TurnRunner) and every telegram
 //     chat of that agent shares it. The reply still goes to
 //     Telegram; the conversation is visible in the agent's chat.
-//   - The turn text carries the reply quote inline ("> author:
-//     text") instead of Bun's structured replyTo origin: the Go turn
-//     has no origin metadata for quotes.
+//   - The turn text carries the Bun prompt context
+//     (messagingPromptText): the earlier messages of the thread
+//     and the message this one replies to, in the Bun sections,
+//     before the message itself. The full Bun prompt header
+//     (platform, place, author, guidance, saved memories) is
+//     not built: those producers do not exist in the Go host.
 //   - The adapter posts markdown rendered to HTML (parse_mode
 //     HTML), one chunk at a time (Bun TelegramAdapter.#answerPart):
 //     a chunk whose rendered HTML is over the Telegram text limit,
@@ -217,9 +220,14 @@ type telegramRememberedMessage struct {
 	threadKey  string
 	authorID   string
 	authorName string
-	sentAt     int64 // unix seconds (Bun sentAt, ISO)
-	files      []telegramInboundFile
-	given      bool
+	// text is the message text as the turn sees it (the
+	// mention-stripped text, or the file names when there is no
+	// text): the Bun prompt context renders it in the earlier
+	// messages block.
+	text   string
+	sentAt int64 // unix seconds (Bun sentAt, ISO)
+	files  []telegramInboundFile
+	given  bool
 }
 
 // telegramRecentMessages is the Bun RECENT_MESSAGES cap
@@ -1116,9 +1124,6 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 		return
 	}
 	text := msg.text
-	if msg.replyTo != nil && msg.replyTo.text != "" {
-		text = "> " + msg.replyTo.authorName + ": " + msg.replyTo.text + "\n\n" + text
-	}
 	// Accept first (the received reaction), then resolve the
 	// thread: the link lookup is local SQLite, but the reaction
 	// should not wait on it.
@@ -1145,6 +1150,13 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	}
 	var earlier []telegramEarlierFile
 	var historyIDs []string
+	// contextMessages is the earlier-messages block of the Bun
+	// prompt context (messagingPromptText): every remembered
+	// message before this one, oldest first — unlike the files
+	// above, the context rides whether or not the message has
+	// its own files, and whether or not an entry was already
+	// given (Bun #promptContext returns the whole history).
+	var contextMessages []turnContextMessage
 	if !msg.isDirect {
 		r.mu.Lock()
 		state := r.telegramChatStateFor(conn.WorkspaceID, conn.WorkspaceName)
@@ -1152,6 +1164,14 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 		r.mu.Unlock()
 		for _, entry := range entries {
 			historyIDs = append(historyIDs, entry.id)
+			sentAt := ""
+			if entry.sentAt != 0 {
+				sentAt = turnContextTime(entry.sentAt)
+			}
+			contextMessages = append(contextMessages, turnContextMessage{
+				id: entry.id, authorName: entry.authorName,
+				text: entry.text, sentAt: sentAt,
+			})
 		}
 		// Newest first (Bun toReversed on the history entries).
 		for i := len(entries) - 1; i >= 0; i-- {
@@ -1202,6 +1222,24 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	if len(notes) > 0 {
 		text = text + "\n\n" + strings.Join(notes, "\n")
 	}
+	// The prompt context rides the turn (Bun messagingPromptText
+	// via MessagingThreads.prepare): the earlier messages of the
+	// thread, then the message this one replies to, then the
+	// message itself — replacing the old "> author: text" quote
+	// prefix, which was not the Bun shape. With neither section
+	// the text is unchanged.
+	var replyTo *turnContextMessage
+	if msg.replyTo != nil {
+		sentAt := ""
+		if msg.replyTo.sentAt != 0 {
+			sentAt = turnContextTime(msg.replyTo.sentAt)
+		}
+		replyTo = &turnContextMessage{
+			authorName: msg.replyTo.authorName, text: msg.replyTo.text,
+			sentAt: sentAt,
+		}
+	}
+	text = turnContextText(contextMessages, replyTo, text)
 	threadID := r.telegramThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
 	// raises can find its approval card target and allowed user

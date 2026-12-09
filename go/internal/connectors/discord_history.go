@@ -113,7 +113,12 @@ type discordHistoryMessage struct {
 type discordHistoryEntry struct {
 	id         string
 	authorName string
-	files      []discordInboundFile
+	// text and sentAt ride the Bun prompt context (Bun #entries
+	// renders discordContextText with the message sentAt); files
+	// ride the earlier-files download.
+	text   string
+	sentAt string
+	files  []discordInboundFile
 }
 
 // decodeDiscordHistory decodes one relay listMessages answer (Bun
@@ -426,7 +431,11 @@ func discordHistoryEntries(messages []discordHistoryMessage, afterID string) []d
 				continue
 			}
 		}
-		entry := discordHistoryEntry{id: msg.id, authorName: msg.authorName, files: msg.attachments}
+		entry := discordHistoryEntry{
+			id: msg.id, authorName: msg.authorName, files: msg.attachments,
+			text:   discordContextText(discordPlainText(msg.content), msg.attachments, msg.embeds, msg.forwarded),
+			sentAt: msg.sentAt,
+		}
 		out = append(out, entry)
 	}
 	return out

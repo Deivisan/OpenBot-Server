@@ -48,8 +48,11 @@ import (
 //     held ACP request synchronously (a small stdin write, fast) and
 //     edits its card in a goroutine, so the read loop never waits
 //     on a Slack HTTP call.
-//   - The turn text carries no quote metadata: Slack has no reply
-//     chain in the Go turn, and the file names ride as the message
+//   - The turn text carries the Bun prompt context
+//     (messagingPromptText): the earlier messages of the thread,
+//     in the Bun section, before the message itself. Slack has
+//     no replyTo in Bun (the parser never fills it), so there is
+//     no reply section here. The file names ride as the message
 //     text when there is no text; the files themselves are
 //     downloaded into attachment drafts first (slackDownloadFiles)
 //     and ride the turn, with the Bun missing-files note for the
@@ -327,6 +330,28 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	if note := missingFilesNote(skipped); note != "" {
 		text = text + "\n\n" + note
 	}
+	// The prompt context rides the turn (Bun messagingPromptText
+	// via MessagingThreads.prepare): the earlier messages of the
+	// thread, in the Bun section, before the message itself.
+	// Slack has no replyTo in Bun (the parser never fills it), so
+	// there is no reply section here. A failed lookup leaves the
+	// turn without context instead of stalling it (Bun's 5s
+	// context timeout); with no Web API wired there is no
+	// history at all.
+	var contextMessages []turnContextMessage
+	if r.SlackAPI != nil {
+		histCtx, cancel := context.WithTimeout(ctx, slackReceiveHistoryTimeout)
+		entries, err := driver.History(histCtx, msg.channelID, msg.threadKey, "", msg.messageID)
+		cancel()
+		if err != nil {
+			if r.Logf != nil {
+				r.Logf("connectors: slack history for workspace=%s failed: %v", conn.WorkspaceID, err)
+			}
+		} else {
+			contextMessages = entries
+		}
+	}
+	text = turnContextText(contextMessages, nil, text)
 	threadID := r.slackThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
 	// raises can find its approval card target and allowed user

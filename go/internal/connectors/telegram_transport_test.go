@@ -219,8 +219,11 @@ func TestTelegramTransportGroupReplyToBot(t *testing.T) {
 	if len(turns.calls) != 1 {
 		t.Fatalf("turns = %d, want 1", len(turns.calls))
 	}
-	if !strings.HasPrefix(turns.calls[0].text, "> TestBot: previous answer") {
-		t.Fatalf("turn text = %q, want reply quote prefix", turns.calls[0].text)
+	// The reply rides the Bun replyTo context block now, not the
+	// old "> author: text" prefix.
+	want := "--- the message this one replies to (context) ---\nTestBot: previous answer\n--- message ---\nand then?"
+	if turns.calls[0].text != want {
+		t.Fatalf("turn text = %q, want %q", turns.calls[0].text, want)
 	}
 }
 

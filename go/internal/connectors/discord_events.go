@@ -20,14 +20,15 @@ import (
 // invalid.
 //
 // Go differences, all documented where they bite:
-//   - The turn text carries no quote text: Bun puts the quote in
-//     the turn origin (origin.replyTo), not in the message text,
-//     so there is nothing to prefix here either. The quote's
-//     attachments do ride the turn: Bun merges them into
-//     message.files (discord-events.ts), and so does the parser
-//     below. Bun's quoted group in #receive is dead for Discord
-//     too — InboundMessage.replyTo carries no messageId/files,
-//     like Telegram — so the reply's files arrive as own files,
+//   - The turn text carries the Bun prompt context
+//     (messagingPromptText): the earlier messages of the channel
+//     and the message this one replies to, in the Bun sections,
+//     before the message itself. The quote's attachments ride
+//     the turn too: Bun merges them into message.files
+//     (discord-events.ts), and so does the parser below. Bun's
+//     quoted group in #receive is dead for Discord too —
+//     InboundMessage.replyTo carries no messageId/files, like
+//     Telegram — so the reply's files arrive as own files,
 //     never as a separate quoted group.
 //   - Attachments travel as file names in the text when there is
 //     no text (Bun's fileNames fallback in discordContextText);
@@ -71,6 +72,46 @@ type discordInboundMessage struct {
 	threadKey        string // reply root when replying to the bot, else the message id
 	isDirect         bool   // always false, like Bun: Discord has no DM flag here
 	requiresLink     bool   // always false, like Bun
+	replyTo          *discordReplyRef
+}
+
+// discordReplyRef is the quoted message a message replies to (Bun
+// InboundMessage.replyTo: authorName, text, sentAt). text is the
+// Bun discordContextText of the quote: forward marker, plain text,
+// attached file names, embeds.
+type discordReplyRef struct {
+	authorName string
+	text       string
+	sentAt     string
+}
+
+// discordContextText renders one message for the prompt context
+// (Bun discord-events.ts discordContextText): a forwarded marker,
+// the text, the attached file names, and the embeds, joined with
+// newlines, dropping the empty parts.
+func discordContextText(text string, attachments []discordInboundFile, embeds []string, forwarded bool) string {
+	var parts []string
+	if forwarded {
+		if text != "" || len(attachments) > 0 || len(embeds) > 0 {
+			parts = append(parts, "(Forwarded message)")
+		} else {
+			parts = append(parts, "(Forwarded message: Discord did not give its text or files)")
+		}
+	}
+	if text != "" {
+		parts = append(parts, text)
+	}
+	if len(attachments) > 0 {
+		names := make([]string, 0, len(attachments))
+		for _, file := range attachments {
+			names = append(names, file.name)
+		}
+		parts = append(parts, "(Attached files: "+strings.Join(names, ", ")+")")
+	}
+	for _, embed := range embeds {
+		parts = append(parts, "(Embed)\n"+discordPlainText(embed))
+	}
+	return strings.Join(parts, "\n")
 }
 
 // discordInboundAction is one Discord button tap (Bun
@@ -129,6 +170,31 @@ func parseDiscordInboundMessage(delivery map[string]any) *discordInboundMessage 
 	if reply, ok := dynMap(message["replyTo"]); ok {
 		if quote, ok := dynMap(reply["quote"]); ok {
 			msg.files = append(msg.files, discordInboundFiles(quote["attachments"])...)
+			// The quote rides the Bun prompt context as
+			// origin.replyTo (authorName, text, sentAt): the
+			// reply's files already merged into msg.files
+			// above, so only the context triple is kept here.
+			authorName, _ := dynStr(quote["authorName"])
+			content, _ := dynStr(quote["content"])
+			sentAt, _ := dynStr(quote["sentAt"])
+			embeds := make([]string, 0)
+			if rawEmbeds, ok := quote["embeds"].([]any); ok {
+				for _, raw := range rawEmbeds {
+					if s, ok := raw.(string); ok {
+						embeds = append(embeds, s)
+					}
+				}
+			}
+			forwarded, _ := quote["forwarded"].(bool)
+			msg.replyTo = &discordReplyRef{
+				authorName: authorName,
+				text: discordContextText(
+					discordPlainText(content),
+					discordInboundFiles(quote["attachments"]),
+					embeds, forwarded,
+				),
+				sentAt: sentAt,
+			}
 		}
 	}
 	if roles, ok := message["authorRoleIds"].([]any); ok {
