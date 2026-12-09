@@ -1307,3 +1307,13 @@ registro armazenado. (2) O `member` vem do ticket verificado
 token do host (um só, da sessão — como implementado) ou por sessão?
 (4) `push-notification-threads-v1` e `push-notification-voice-call-v1`
 entram na próxima lane ou junto com o flush de held?
+
+### 2026-12-08 ~23:00 -03 — e2e auth-ready: phone descartava todo frame de texto (lane `deivinho/go-p2-e2e-auth`)
+- **Causa raiz (prova):** o `Phone.OnMessage` passava `msg.Data` ([]byte) direto ao `PayloadDecoder.Push`, que roteia []byte ao parser binário OBW2 — um frame de texto JSON (`{"type":"auth-ready",...}`) falha no magic e é descartado em silêncio. O bridge (`peer.go:onChannelMessage`) e o test peer do pacote webrtc (`bridge_test.go:286`) fazem a conversão `IsString → string`, mas o phone do e2e não fazia. `auth-ready` é o primeiro frame host→phone no fluxo, então `Auth()` esperava os 60s inteiros (CI run `48207159053`: `e2e_test.go:191` e `remote_test.go:236`, `phone: rpc frame timeout`). O mesmo bug descartaria também respostas RPC, eventos e acks de arquivo — todo o pós-pareamento nos dois testes vivos.
+- **Não é bug do glue:** o `handleAuthInit` emite `auth-ready` (e o harness loga falhas de verificação — nenhuma apareceu no log do CI); a lógica de auth já era coberta hermeticamente (`remote/authPeer`, `TestFakeSignalRelay`, `TestAuthTranscript`).
+- **Fix:** `phone.go:onChannelMessage` (extraído do closure) converte `IsString → string(msg.Data)` antes do decode, espelhando o bridge.
+- **Testes (sem UDP):** `e2e/phone_frames_test.go` — `TestPhoneReceivesTextFrame` (auth-ready como text frame chega ao `waitRPCFrame`; inclui a prova no nível do decoder de que []byte JSON não é frame OBW2 válido) e `TestPhoneReceivesBinaryFrame` (reassemble de payload OBW2 chunkado).
+- **Não verificado por build nesta lane (write-only); o coordenador roda `gofmt` + `go vet` + `go test` no merge.** `gofmt -l` limpo.
+- **A confirmar:** verde dos dois testes vivos na próxima run do CI após o merge — os passos depois do auth (RPC, chat, anexo, interrupt) ainda não foram provados vivos; se algo mais quebrar lá, é outro bug, não este.
+
+**PERGUNTA ao orquestrador:** `auth-ready` é frame do host (emitido por `handleAuthInit` em resposta ao `auth-init` do phone, no canal RPC) — confirmado; o glue já o emitia, o phone é que o descartava. Nenhuma emissão nova foi necessária. Fica a pergunta da lane anterior, ainda aberta: vale logar (redigido) o shape de mensagens Signal rejeitadas pelo decoder do bridge, para a próxima falha de protocolo apontar o culpado no log?
