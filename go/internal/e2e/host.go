@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
+	"github.com/Deivisan/OpenBot-Server/go/internal/extras"
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
@@ -534,9 +535,10 @@ func (h *Host) dispatch(peerID, method, path string, query url.Values, body json
 		return h.refAttachmentDownload(peerID, id)
 	}
 	// REF: sidebar-folders (no route in the Router yet; the harness
-	// returns an empty folder list).
+	// has no extras service, so it answers the empty layout snapshot
+	// — the same wire shape the production glue serves).
 	if method == "POST" && path == "/v1/sidebar-folders" {
-		return dispatchResult{status: 200, body: map[string]any{"folders": []any{}}}
+		return dispatchResult{status: 200, body: extras.EmptySidebarLayout}
 	}
 
 	// Everything else goes to the Router (served routes + honest 400s).

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Deivisan/OpenBot-Server/go/internal/extras"
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
 	"github.com/Deivisan/OpenBot-Server/go/internal/push"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
@@ -114,6 +115,7 @@ type Glue struct {
 	router  *teamapi.Router
 	files   *files.Store
 	push    *push.Service
+	extras  *extras.Service
 	logf    func(format string, args ...any)
 
 	b bridge

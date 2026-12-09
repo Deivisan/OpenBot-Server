@@ -141,11 +141,10 @@ func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path st
 		id := strings.TrimPrefix(path, "/v1/attachments/")
 		return g.refAttachmentDownload(peerID, id)
 	}
-	// REF: sidebar-folders (no route in the Router yet; the daemon
-	// does not expose the extras layout store, so the list is empty.
-	// Documented gap — PERGUNTA: serve it from the real store?)
+	// REF: sidebar-folders (the Router only serves the GET read; the
+	// app reads with POST, as in the Bun route module).
 	if method == "POST" && path == "/v1/sidebar-folders" {
-		return 200, map[string]any{"folders": []any{}}, nil, nil
+		return g.refSidebarFolders()
 	}
 
 	// Everything else goes to the Router (served routes + honest 400s).

@@ -480,10 +480,9 @@ func TestRPCCompatibilityAndSidebarFolders(t *testing.T) {
 		t.Fatalf("sidebar-folders result %v", folders)
 	}
 	body, _ = result["body"].(map[string]any)
-	list, _ := body["folders"].([]any)
-	if list == nil || len(list) != 0 {
-		t.Fatalf("sidebar-folders body %v, want empty folders", body)
-	}
+	// No extras service wired: the REF answers the empty layout
+	// snapshot (revision 0, built-in sections only).
+	assertEmptySidebarLayout(t, body)
 }
 
 func TestAttachmentUploadIncompleteThenOK(t *testing.T) {
