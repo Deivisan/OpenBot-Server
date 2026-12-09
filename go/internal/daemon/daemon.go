@@ -302,6 +302,11 @@ func New(cfg Config) (*Daemon, error) {
 			_, status, reply, err := d.turns.SendMessageToThreadWithFiles(ctx, agentID, threadID, text, draftIDs, 0)
 			return reply, status, err
 		}
+		// The Stop button on the Telegram "working" status post
+		// interrupts the agent's in-flight turn.
+		d.connectors.Messaging.TurnInterrupt = func(ctx context.Context, agentID string) bool {
+			return d.turns.Interrupt(agentID)
+		}
 	}
 	d.turns.AttachQueue(d.queue, func(agentID string) queue.Hooks {
 		return queue.Hooks{

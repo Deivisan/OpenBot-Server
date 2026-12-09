@@ -301,8 +301,8 @@ func TestTelegramWorkingFailureRemovesIt(t *testing.T) {
 }
 
 func TestTelegramWorkingInterruptedEditsStopped(t *testing.T) {
-	r, fake, turns := newLinkedTelegramRegistry(t, testTelegramChatID)
-	turns.err = turns.ErrInterrupted
+	r, fake, runner := newLinkedTelegramRegistry(t, testTelegramChatID)
+	runner.err = turns.ErrInterrupted
 	body := telegramUpdateJSON(t, 19, map[string]any{
 		"message": telegramMessage(testTelegramChatID, "private", 34, 555, "Deivi", "stop me"),
 	})
