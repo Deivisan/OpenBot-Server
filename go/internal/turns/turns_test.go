@@ -731,6 +731,55 @@ func TestSendMessage(t *testing.T) {
 	}
 }
 
+// SendMessageToThread runs the turn on the given thread instead of
+// the agent's first task thread: the messaging link thread is a
+// plain projection_threads row (no task registry row), and the
+// user message must land in it, not in the first task thread.
+func TestSendMessageToThread(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+
+	// The first link adopts th1; the second key gets a fresh
+	// thread with no task registry row.
+	if _, err := s.EnsureMessagingLink(ctx, teamapi.MessagingLinkInput{
+		ConnectionID: "telegram:111", AgentID: "a1",
+		PlatformChannelID: "111", ThreadKey: "dm", Title: "Deivi",
+	}); err != nil {
+		t.Fatalf("EnsureMessagingLink dm: %v", err)
+	}
+	link, err := s.EnsureMessagingLink(ctx, teamapi.MessagingLinkInput{
+		ConnectionID: "telegram:111", AgentID: "a1",
+		PlatformChannelID: "111", ThreadKey: "t5", Title: "Topic 5",
+	})
+	if err != nil {
+		t.Fatalf("EnsureMessagingLink t5: %v", err)
+	}
+	if link.ThreadID == "th1" {
+		t.Fatalf("link thread = th1, want a fresh thread for the second key")
+	}
+	turnID, status, reply, err := d.SendMessageToThread(ctx, "a1", link.ThreadID, "hello", 0)
+	if err != nil {
+		t.Fatalf("SendMessageToThread: %v", err)
+	}
+	if status != StatusCompleted || reply != "hello" || turnID == "" {
+		t.Fatalf("SendMessageToThread = (%q, %q, %q), want (id, completed, hello)", turnID, status, reply)
+	}
+	rows, err := s.ListMessages(ctx, link.ThreadID, nil, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	found := false
+	for _, row := range rows {
+		if row.Author == "user" && strings.Contains(row.MessageJSON, "hello") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("messages in %s = %+v, want the user hello in the link thread", link.ThreadID, rows)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Messages with attachments
 // ---------------------------------------------------------------------------

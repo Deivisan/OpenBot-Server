@@ -311,11 +311,25 @@ type Registry struct {
 	// TurnRunner runs one agent turn for an inbound Telegram message
 	// and returns the reply text and final status. The daemon wires
 	// it to the turn driver (SendMessage: the agent's first task
-	// thread, default timeout); nil means inbound Telegram messages
-	// are dropped with a warning. A turn-busy failure surfaces as
-	// the teamapi turn_busy error, and the transport posts the busy
-	// text for it.
+	// thread, default timeout). It is the fallback when the
+	// per-chat threads are not wired; nil means inbound Telegram
+	// messages are dropped with a warning unless TurnRunnerToThread
+	// serves them. A turn-busy failure surfaces as the teamapi
+	// turn_busy error, and the transport posts the busy text for it.
 	TurnRunner func(ctx context.Context, agentID, text string) (reply, status string, err error)
+	// TurnRunnerToThread runs one agent turn on a specific thread
+	// and returns the reply text and final status. The daemon wires
+	// it to the turn driver (SendMessageToThread, default timeout)
+	// together with MessagingThreads: the transport resolves the
+	// per-chat link thread and runs the turn on it. Nil means the
+	// transport falls back to TurnRunner.
+	TurnRunnerToThread func(ctx context.Context, agentID, threadID, text string) (reply, status string, err error)
+	// MessagingThreads is the threads store the Telegram transport
+	// resolves per-chat threads against (Bun MessagingStore).
+	// The daemon wires it to the teamapi SQLStore; nil means the
+	// transport runs every message on the first task thread via
+	// TurnRunner, as before.
+	MessagingThreads MessagingThreads
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 

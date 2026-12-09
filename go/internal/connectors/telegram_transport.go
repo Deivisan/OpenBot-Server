@@ -44,13 +44,16 @@ import (
 //     (a:/d:) or stop (s:) action.
 //
 // Go differences, all documented where they bite:
-//   - There is no threads store, so there is no per-chat thread for
-//     the app to open: the turn runs on the orchestrator agent's
-//     first task thread (Registry.TurnRunner, wired by the daemon to
-//     the turn driver), and every telegram chat of that agent shares
-//     it. The reply still goes to Telegram; the conversation is
-//     visible in the agent's chat. Per-chat threads are a follow-up
-//     (they need the threads store).
+//   - Per-chat threads live in the threads store
+//     (teamapi.EnsureMessagingLink over
+//     projection_messaging_threads, wired by the daemon): the turn
+//     runs on the chat's own thread (Registry.TurnRunnerToThread,
+//     wired by the daemon to the turn driver), and every telegram
+//     chat of that agent has its own conversation. Without the
+//     store wired, the turn falls back to the orchestrator agent's
+//     first task thread (Registry.TurnRunner) and every telegram
+//     chat of that agent shares it. The reply still goes to
+//     Telegram; the conversation is visible in the agent's chat.
 //   - The turn text carries the reply quote inline ("> author:
 //     text") instead of Bun's structured replyTo origin: the Go turn
 //     has no origin metadata for quotes.
@@ -628,15 +631,18 @@ func (r *Registry) deliverTelegramUpdate(ctx context.Context, d ingress.Delivery
 }
 
 // receiveTelegramMessage runs one inbound message through the
-// orchestrator agent and posts the reply (Bun #receive, minus the
-// threads store). The agent is the connection's orchestrator; with
-// none assigned the adapter posts the telegramNoAgent text. The
-// turn runs through Registry.TurnRunner; with none wired the
-// message is dropped with a warning. A busy agent posts the busy
-// text; a failed turn reacts failed and posts nothing; an empty
-// reply posts nothing. Reactions mark the outcome (received on
-// accept, done on post, failed on error); a reaction failure is
-// best-effort and never blocks the answer.
+// orchestrator agent and posts the reply (Bun #receive). The agent
+// is the connection's orchestrator; with none assigned the adapter
+// posts the telegramNoAgent text. With the threads store wired the
+// turn runs on the chat's own thread (Bun MessagingThreads.receive
+// over the link store); without it, or when the link lookup fails,
+// it falls back to the agent's first task thread through
+// TurnRunner. With neither runner wired the message is dropped
+// with a warning. A busy agent posts the busy text; a failed turn
+// reacts failed and posts nothing; an empty reply posts nothing.
+// Reactions mark the outcome (received on accept, done on post,
+// failed on error); a reaction failure is best-effort and never
+// blocks the answer.
 func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingConnection, msg *telegramInboundMessage) {
 	driver := r.telegramDriverFor(conn)
 	react := func(reaction string, on bool) {
@@ -652,7 +658,7 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 		return
 	}
 	agentID := *conn.OrchestratorAgentID
-	if r.TurnRunner == nil {
+	if r.TurnRunner == nil && r.TurnRunnerToThread == nil {
 		if r.Logf != nil {
 			r.Logf("connectors: telegram message for chat=%s dropped: no turn runner wired", conn.WorkspaceID)
 		}
@@ -662,8 +668,26 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	if msg.replyTo != nil && msg.replyTo.text != "" {
 		text = "> " + msg.replyTo.authorName + ": " + msg.replyTo.text + "\n\n" + text
 	}
+	// Accept first (the received reaction), then resolve the
+	// thread: the link lookup is local SQLite, but the reaction
+	// should not wait on it.
 	react("received", true)
-	reply, _, err := r.TurnRunner(ctx, agentID, text)
+	threadID := r.telegramThreadFor(ctx, conn, agentID, msg)
+	var reply string
+	var err error
+	if threadID != "" {
+		reply, _, err = r.TurnRunnerToThread(ctx, agentID, threadID, text)
+	} else if r.TurnRunner != nil {
+		reply, _, err = r.TurnRunner(ctx, agentID, text)
+	} else {
+		// The link lookup failed and there is no legacy runner
+		// to fall back to: nothing to run the turn on.
+		if r.Logf != nil {
+			r.Logf("connectors: telegram message for chat=%s dropped: no thread and no turn runner", conn.WorkspaceID)
+		}
+		react("failed", true)
+		return
+	}
 	if err != nil {
 		if errTelegramTurnBusy(err) {
 			_, _ = driver.Post(ctx, conn.WorkspaceID, msg.threadKey, msg.messageID, telegramBusyText)

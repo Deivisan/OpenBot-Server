@@ -49,7 +49,11 @@
 // (message → orchestrator turn → sendMessage reply, callback,
 // removal, rename) and the driver is registered at link/load so
 // Registry.Send delivers; Registry.TurnRunner is wired by the
-// daemon to the turn driver.
+// daemon to the turn driver (first task thread, the fallback when
+// the threads store is not wired), and Registry.TurnRunnerToThread
+// with Registry.MessagingThreads (per-chat threads in
+// projection_messaging_threads) run the turn on the chat's own
+// thread.
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
 //     code (only the user code and the verification URI are loggable).

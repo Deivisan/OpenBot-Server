@@ -972,6 +972,30 @@ func (d *Driver) SendMessage(ctx context.Context, agentID, text string, timeout 
 	if threadID == "" {
 		return "", "", "", ErrAgentNotFound
 	}
+	return d.sendMessageOnThread(ctx, agentID, threadID, text, timeout)
+}
+
+// SendMessageToThread runs one chat message on a specific thread
+// (Bun MessagingThreads.receive runs the turn on the link's thread
+// id) and waits for the turn. The thread must already exist in
+// projection_threads — the messaging link store creates it — and
+// the agent must exist; an unknown thread id surfaces as the
+// store's insert error, not a 404. The caller answers
+// `{id, status, text}`.
+func (d *Driver) SendMessageToThread(ctx context.Context, agentID, threadID, text string, timeout time.Duration) (turnID, status, reply string, err error) {
+	text, err = validateText(text)
+	if err != nil {
+		return "", "", "", err
+	}
+	return d.sendMessageOnThread(ctx, agentID, threadID, text, timeout)
+}
+
+// sendMessageOnThread starts one turn on the given thread and waits
+// for it. StartTurnWithOptions checks the agent exists; the thread
+// row itself is only touched by the message insert and the active
+// turn bookkeeping, so a messaging link thread (a plain
+// projection_threads row, no task registry row) works here.
+func (d *Driver) sendMessageOnThread(ctx context.Context, agentID, threadID, text string, timeout time.Duration) (turnID, status, reply string, err error) {
 	turnID, err = d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{Timeout: timeout})
 	if err != nil {
 		return "", "", "", err
