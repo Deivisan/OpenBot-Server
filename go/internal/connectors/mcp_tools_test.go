@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Deivisan/OpenBot-Server/go/internal/mcp"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
 
@@ -23,6 +24,20 @@ func newMCPPostRegistry(t *testing.T) (*Registry, *fakeDiscordCall, *fakeDiscord
 	}
 	r.MessagingConnections = store
 	return r, calls, fileCalls, rec.ConnectionID
+}
+
+// mcpToolByName finds one tool in the registry catalog by name:
+// the catalog order is not part of the contract (list_places was
+// added before messaging_post), so tests must not index it.
+func mcpToolByName(t *testing.T, r *Registry, name string) mcp.Tool {
+	t.Helper()
+	for _, tool := range r.MessagingMCPTools() {
+		if tool.Name == name {
+			return tool
+		}
+	}
+	t.Fatalf("no tool named %q in the catalog", name)
+	return mcp.Tool{}
 }
 
 func TestMessagingMCPToolsCatalog(t *testing.T) {
@@ -70,7 +85,7 @@ func TestMessagingMCPToolsCatalog(t *testing.T) {
 
 func TestMessagingPostToolDiscordText(t *testing.T) {
 	r, calls, _, connectionID := newMCPPostRegistry(t)
-	tool := r.MessagingMCPTools()[0]
+	tool := mcpToolByName(t, r, "messaging_post")
 	value, err := tool.Call(context.Background(), map[string]any{
 		"connection": connectionID,
 		"place":      "c1",
@@ -94,7 +109,7 @@ func TestMessagingPostToolDiscordText(t *testing.T) {
 
 func TestMessagingPostToolUnknownConnection(t *testing.T) {
 	r, _, _, _ := newMCPPostRegistry(t)
-	tool := r.MessagingMCPTools()[0]
+	tool := mcpToolByName(t, r, "messaging_post")
 	value, err := tool.Call(context.Background(), map[string]any{
 		"connection": "messaging-nope",
 		"place":      "c1",
@@ -114,7 +129,7 @@ func TestMessagingPostToolUnknownConnection(t *testing.T) {
 
 func TestMessagingPostToolBadArgs(t *testing.T) {
 	r, _, _, _ := newMCPPostRegistry(t)
-	tool := r.MessagingMCPTools()[0]
+	tool := mcpToolByName(t, r, "messaging_post")
 	for _, args := range []map[string]any{
 		{"place": "c1", "text": "hello"},                                      // no connection
 		{"connection": "messaging-x", "text": "hello"},                        // no place
@@ -139,7 +154,7 @@ func TestMessagingPostToolFiles(t *testing.T) {
 	if err := os.WriteFile(report, []byte("hello"), 0o600); err != nil {
 		t.Fatalf("write report: %v", err)
 	}
-	tool := r.MessagingMCPTools()[0]
+	tool := mcpToolByName(t, r, "messaging_post")
 	value, err := tool.Call(context.Background(), map[string]any{
 		"connection": connectionID,
 		"place":      "c1",
@@ -184,7 +199,7 @@ func TestMessagingPostToolFileFailures(t *testing.T) {
 		t.Fatalf("truncate big: %v", err)
 	}
 	_ = f.Close()
-	tool := r.MessagingMCPTools()[0]
+	tool := mcpToolByName(t, r, "messaging_post")
 	for name, files := range map[string][]any{
 		"missing":      {"Shared/nope.txt"},
 		"outside":      {"/etc/hostname"},
