@@ -1,0 +1,711 @@
+package turns
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
+	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
+	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
+	"github.com/Deivisan/OpenBot-Server/go/internal/store"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+)
+
+// TestMain gates the stub ACP server: when the test binary is
+// re-executed as the fake opencode (GO_TURNS_ACP_STUB=1) it runs the
+// stub on stdio and never reaches the tests (the acp package's TestMain
+// pattern).
+func TestMain(m *testing.M) {
+	if os.Getenv("GO_TURNS_ACP_STUB") == "1" {
+		runStubACP()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// ---------------------------------------------------------------------------
+// Stub ACP server (mirrors internal/e2e/stub.go, plus a "fail" mode).
+// Modes via GO_TURNS_STUB_MODE: "reply" (echo the prompt text back as
+// agent_message_chunk chunks, then end_turn), "hang" (never reply to
+// session/prompt, for the interrupt test) and "fail" (answer
+// session/prompt with a JSON-RPC error, for the failed-turn test).
+// ---------------------------------------------------------------------------
+
+func stubConfigOptions() []any {
+	return []any{
+		map[string]any{"id": "model", "name": "Model", "type": "select", "currentValue": "opencode/test-model",
+			"options": []any{
+				map[string]any{"value": "opencode/test-model", "name": "Test Model"},
+			}},
+	}
+}
+
+func stubSessionNew() map[string]any {
+	return map[string]any{
+		"sessionId":     "turns-session-1",
+		"configOptions": stubConfigOptions(),
+	}
+}
+
+func stubUpdate(text string) map[string]any {
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{"update": map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": text},
+		}},
+	}
+}
+
+func stubPromptText(msg map[string]any) string {
+	params, _ := msg["params"].(map[string]any)
+	prompt, _ := params["prompt"].([]any)
+	var parts []string
+	for _, raw := range prompt {
+		part, _ := raw.(map[string]any)
+		if part["type"] == "text" {
+			if text, ok := part["text"].(string); ok {
+				parts = append(parts, text)
+			}
+		}
+	}
+	return strings.Join(parts, "")
+}
+
+func runStubACP() {
+	mode := os.Getenv("GO_TURNS_STUB_MODE")
+	in := bufio.NewReader(os.Stdin)
+	out := bufio.NewWriter(os.Stdout)
+	write := func(v any) {
+		b, _ := json.Marshal(v)
+		out.Write(b)
+		out.WriteByte('\n')
+		out.Flush()
+	}
+	for {
+		line, err := in.ReadString('\n')
+		if err != nil {
+			return
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var msg map[string]any
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+		method, _ := msg["method"].(string)
+		id := msg["id"]
+		switch method {
+		case "initialize":
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1}})
+		case "session/new":
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": stubSessionNew()})
+		case "session/prompt":
+			switch mode {
+			case "hang":
+				continue
+			case "fail":
+				write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32000, "message": "stub failure"}})
+			default:
+				text := stubPromptText(msg)
+				half := len(text) / 2
+				write(stubUpdate(text[:half]))
+				write(stubUpdate(text[half:]))
+				write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+			}
+		case "session/set_config_option":
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"configOptions": stubConfigOptions()}})
+		case "session/cancel":
+			// Notification; no reply.
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+// turnsSchema is the Bun projection schema the driver writes, with the
+// registry columns the real table carries (last_event_sequence,
+// branch_source_*, routine_id) — the teamapi/e2e fixtures predate
+// them, so this fixture carries the full shape.
+const turnsSchema = `
+CREATE TABLE projection_agents (
+	agent_id TEXT PRIMARY KEY, thread_id TEXT, model TEXT,
+	updated_at TEXT, agent_json TEXT, sort_order INTEGER
+);
+CREATE TABLE projection_agent_threads (
+	thread_id TEXT PRIMARY KEY, agent_id TEXT, legacy_task_id TEXT,
+	origin TEXT, title TEXT, title_source TEXT, outcome TEXT, error TEXT,
+	created_at TEXT, updated_at TEXT, archived_at TEXT,
+	last_event_sequence INTEGER, branch_source_thread_id TEXT,
+	branch_source_message_id TEXT, branch_through_message_id TEXT,
+	routine_id TEXT
+);
+CREATE TABLE projection_threads (
+	thread_id TEXT PRIMARY KEY, agent_id TEXT, title TEXT,
+	active_turn_id TEXT, created_at TEXT, updated_at TEXT,
+	last_event_sequence INTEGER
+);
+CREATE TABLE projection_thread_messages (
+	message_id TEXT, thread_id TEXT, turn_id TEXT, author TEXT,
+	status TEXT, created_at TEXT, ordinal INTEGER, group_start TEXT,
+	group_first INTEGER, group_id TEXT, turn_rank INTEGER,
+	message_json TEXT, item_type TEXT,
+	PRIMARY KEY (thread_id, message_id)
+);
+`
+
+func testStore(t *testing.T) *teamapi.SQLStore {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	for _, stmt := range strings.Split(turnsSchema, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if _, err := db.Exec(ctx, stmt); err != nil {
+			t.Fatalf("create schema: %v", err)
+		}
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, query, args...); err != nil {
+			t.Fatalf("fixture exec %q: %v", query, err)
+		}
+	}
+	exec(`INSERT INTO projection_agents (agent_id, thread_id, model, updated_at, agent_json, sort_order)
+		VALUES ('a1', 'th1', 'opencode/test-model', '2026-12-08T00:00:00Z', '{"id":"a1","name":"Rodin","threadId":"th1"}', 1)`)
+	exec(`INSERT INTO projection_agent_threads
+		(thread_id, agent_id, legacy_task_id, origin, title, title_source, outcome, error, created_at, updated_at, archived_at, last_event_sequence, branch_source_thread_id, branch_source_message_id, branch_through_message_id, routine_id)
+		VALUES ('th1', 'a1', NULL, 'user', 'First chat', 'auto', NULL, NULL, '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z', NULL, 3, NULL, NULL, NULL, NULL)`)
+	exec(`INSERT INTO projection_threads
+		(thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence)
+		VALUES ('th1', 'a1', 'First chat', NULL, '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z', 3)`)
+	return teamapi.NewSQLStore(db)
+}
+
+// eventLog collects driver events in order.
+type eventLog struct {
+	mu     sync.Mutex
+	events []Event
+}
+
+func (l *eventLog) add(ev Event) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, ev)
+}
+
+func (l *eventLog) ofType(typ string) []Event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []Event
+	for _, ev := range l.events {
+		if ev.Type == typ {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func (l *eventLog) types() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.events))
+	for i, ev := range l.events {
+		out[i] = ev.Type
+	}
+	return out
+}
+
+// newTestDriver builds a driver against the fixture store with the stub
+// ACP client in the given mode.
+func newTestDriver(t *testing.T, s *teamapi.SQLStore, mode string) (*Driver, *eventLog) {
+	t.Helper()
+	log := &eventLog{}
+	d := New(Options{
+		Version: "test",
+		WorkDir: t.TempDir(),
+		Store:   s,
+		Emit:    log.add,
+		Logf:    t.Logf,
+		NewClient: func() *acp.Client {
+			c := acp.New(os.Args[0], "test")
+			c.Stderr = io.Discard
+			c.Env = []string{"GO_TURNS_ACP_STUB=1", "GO_TURNS_STUB_MODE=" + mode}
+			return c
+		},
+	})
+	t.Cleanup(d.Close)
+	return d, log
+}
+
+func strptr(s string) *string { return &s }
+
+// ---------------------------------------------------------------------------
+// Turns
+// ---------------------------------------------------------------------------
+
+func TestStartTurnCompleted(t *testing.T) {
+	s := testStore(t)
+	d, log := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+
+	turnID, err := d.StartTurn(ctx, "a1", "th1", "hello world")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	result, err := d.Wait(ctx, "a1", turnID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Status != StatusCompleted {
+		t.Fatalf("status = %q, want completed (err %v)", result.Status, result.Err)
+	}
+	if result.Text != "hello world" {
+		t.Fatalf("reply = %q, want %q", result.Text, "hello world")
+	}
+
+	// Events: turn-started, two chunks spelling the reply, completed.
+	chunks := log.ofType("agent_message_chunk")
+	if len(chunks) != 2 {
+		t.Fatalf("chunks = %d, want 2 (%v)", len(chunks), log.types())
+	}
+	if chunks[0].Text+chunks[1].Text != "hello world" {
+		t.Fatalf("chunks = %q + %q, want the reply", chunks[0].Text, chunks[1].Text)
+	}
+	completed := log.ofType("turn-completed")
+	if len(completed) != 1 || completed[0].Status != StatusCompleted {
+		t.Fatalf("turn-completed = %+v, want one completed", completed)
+	}
+	if len(log.ofType("turn-started")) != 1 {
+		t.Fatalf("turn-started events = %v, want 1", log.types())
+	}
+
+	// Persistence: the user message (id == turn id) and the assistant
+	// answer (id == turn id + ":assistant") are in the thread, and the
+	// active turn is cleared.
+	rows, err := s.ListMessages(ctx, "th1", nil, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	authors := map[string]bool{}
+	for _, row := range rows {
+		authors[row.Author+":"+row.MessageID] = true
+	}
+	if !authors["user:"+turnID] {
+		t.Fatalf("user message %q missing in %+v", turnID, rows)
+	}
+	if !authors["assistant:"+turnID+":assistant"] {
+		t.Fatalf("assistant message %q missing in %+v", turnID+":assistant", rows)
+	}
+	if _, active, err := s.ThreadMeta(ctx, "a1", "th1"); err != nil {
+		t.Fatalf("ThreadMeta: %v", err)
+	} else if active != nil {
+		t.Fatalf("active turn = %q, want cleared", *active)
+	}
+}
+
+func TestStartTurnBusyAndInterrupt(t *testing.T) {
+	s := testStore(t)
+	d, log := newTestDriver(t, s, "hang")
+	ctx := context.Background()
+
+	turnID, err := d.StartTurn(ctx, "a1", "th1", "first")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if _, err := d.StartTurn(ctx, "a1", "th1", "second"); !errors.Is(err, ErrTurnBusy) {
+		t.Fatalf("second StartTurn err = %v, want ErrTurnBusy", err)
+	}
+	if !d.Interrupt("a1") {
+		t.Fatal("Interrupt = false, want true while a turn runs")
+	}
+	result, err := d.Wait(ctx, "a1", turnID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Status != StatusInterrupted {
+		t.Fatalf("status = %q, want interrupted", result.Status)
+	}
+	if d.Interrupt("a1") {
+		t.Error("Interrupt after the turn ended = true, want false")
+	}
+	completed := log.ofType("turn-completed")
+	if len(completed) != 1 || completed[0].Status != StatusInterrupted {
+		t.Fatalf("turn-completed = %+v, want one interrupted", completed)
+	}
+}
+
+func TestStartTurnFailed(t *testing.T) {
+	s := testStore(t)
+	d, log := newTestDriver(t, s, "fail")
+	ctx := context.Background()
+
+	turnID, err := d.StartTurn(ctx, "a1", "th1", "boom")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	result, err := d.Wait(ctx, "a1", turnID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Status != StatusFailed {
+		t.Fatalf("status = %q, want failed", result.Status)
+	}
+	if result.Err == nil {
+		t.Fatal("failed turn has nil Err")
+	}
+	// The failure emits the `error` retry frame plus turn-completed.
+	errs := log.ofType("error")
+	if len(errs) != 1 {
+		t.Fatalf("error events = %d, want 1 (%v)", len(errs), log.types())
+	}
+	if errs[0].Code != "turn_failed" || errs[0].Retry == nil {
+		t.Fatalf("error event = %+v, want code turn_failed with a retry card", errs[0])
+	}
+	completed := log.ofType("turn-completed")
+	if len(completed) != 1 || completed[0].Status != StatusFailed {
+		t.Fatalf("turn-completed = %+v, want one failed", completed)
+	}
+}
+
+func TestStartTurnValidation(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+
+	if _, err := d.StartTurn(ctx, "a1", "th1", "   "); !errors.Is(err, ErrInvalidText) {
+		t.Fatalf("empty text err = %v, want ErrInvalidText", err)
+	}
+	if _, err := d.StartTurn(ctx, "nope", "th1", "hi"); !errors.Is(err, ErrAgentNotFound) {
+		t.Fatalf("unknown agent err = %v, want ErrAgentNotFound", err)
+	}
+	if _, _, err := d.Wait(ctx, "a1", "no-such-turn"); !errors.Is(err, ErrTurnNotFound) {
+		t.Fatalf("unknown turn err = %v, want ErrTurnNotFound", err)
+	}
+}
+
+func TestRunOnceAgent(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+
+	reply, status, err := d.RunOnce(ctx, "a1", "th1", "ping", RunOptions{})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if status != StatusCompleted || reply != "ping" {
+		t.Fatalf("RunOnce = (%q, %q), want (ping, completed)", reply, status)
+	}
+	reply, err = d.RunOnceAgent(ctx, "a1", "ping2", RunOptions{})
+	if err != nil {
+		t.Fatalf("RunOnceAgent: %v", err)
+	}
+	if reply != "ping2" {
+		t.Fatalf("RunOnceAgent reply = %q, want ping2", reply)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Tasks
+// ---------------------------------------------------------------------------
+
+func TestStartTaskSendStop(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+
+	task, err := d.StartTask(ctx, "a1", "first line\nsecond line", "")
+	if err != nil {
+		t.Fatalf("StartTask: %v", err)
+	}
+	if task.ID == "" || task.ThreadID == "" {
+		t.Fatalf("task = %+v, want ids", task)
+	}
+	if !strings.HasPrefix(task.ThreadID, "openbot-thread-") {
+		t.Fatalf("thread %q, want openbot-thread- prefix", task.ThreadID)
+	}
+	if task.Title != "first line" {
+		t.Fatalf("title = %q, want first line", task.Title)
+	}
+	if task.State != "idle" {
+		t.Fatalf("state = %q, want idle (the first turn finished)", task.State)
+	}
+	// The agent now points at the new thread.
+	if threadID, err := s.RequireAgent(ctx, "a1"); err != nil || threadID != task.ThreadID {
+		t.Fatalf("agent thread = %q (%v), want %q", threadID, err, task.ThreadID)
+	}
+
+	receipt, err := d.SendTask(ctx, "a1", task.ID, "follow up", "")
+	if err != nil {
+		t.Fatalf("SendTask: %v", err)
+	}
+	deliveries, _ := receipt["deliveries"].([]any)
+	if len(deliveries) != 1 {
+		t.Fatalf("receipt = %+v, want one delivery", receipt)
+	}
+	delivery, _ := deliveries[0].(map[string]any)
+	if delivery["status"] != StatusCompleted {
+		t.Fatalf("delivery = %+v, want status completed", delivery)
+	}
+
+	if err := d.StopTask(ctx, "a1", task.ID); err != nil {
+		t.Fatalf("StopTask: %v", err)
+	}
+	if err := d.StopTask(ctx, "a1", "no-such-task"); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown task StopTask err = %v, want ErrTaskNotFound", err)
+	}
+	if _, err := d.SendTask(ctx, "nope", task.ID, "hi", ""); !errors.Is(err, ErrAgentNotFound) {
+		t.Fatalf("unknown agent SendTask err = %v, want ErrAgentNotFound", err)
+	}
+}
+
+func TestSendMessage(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+
+	turnID, status, reply, err := d.SendMessage(ctx, "a1", "hello", 0)
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if status != StatusCompleted || reply != "hello" || turnID == "" {
+		t.Fatalf("SendMessage = (%q, %q, %q), want (id, completed, hello)", turnID, status, reply)
+	}
+	if _, _, _, err := d.SendMessage(ctx, "nope", "hello", 0); !errors.Is(err, ErrAgentNotFound) {
+		t.Fatalf("unknown agent SendMessage err = %v, want ErrAgentNotFound", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Queue
+// ---------------------------------------------------------------------------
+
+func TestSendTaskEnqueuesWhenBusy(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "hang")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	// No hooks: no drain worker starts, so the queued delivery stays
+	// put for the assertions below (the drain path is covered by
+	// TestQueueRunnerAndDrain in reply mode).
+	d.AttachQueue(rt, nil)
+
+	// A hanging turn holds the agent slot.
+	turnID, err := d.StartTurn(ctx, "a1", "th1", "busy work")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	taskID, _, err := s.CreateTask(ctx, "a1", "queued task")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	receipt, err := d.SendTask(ctx, "a1", taskID, "hello behind", "")
+	if err != nil {
+		t.Fatalf("SendTask: %v", err)
+	}
+	deliveries, _ := receipt["deliveries"].([]any)
+	if len(deliveries) != 1 {
+		t.Fatalf("receipt = %+v, want one delivery", receipt)
+	}
+	delivery, _ := deliveries[0].(map[string]any)
+	if delivery["status"] != "queued" || delivery["position"] != 1 {
+		t.Fatalf("delivery = %+v, want queued at position 1", delivery)
+	}
+
+	// The delivery stays queued while the turn runs; interrupting the
+	// turn does not drain it without a worker.
+	if !d.Interrupt("a1") {
+		t.Fatal("Interrupt = false, want true")
+	}
+	result, err := d.Wait(ctx, "a1", turnID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Status != StatusInterrupted {
+		t.Fatalf("status = %q, want interrupted", result.Status)
+	}
+	list, err := d.QueueList(ctx, "a1")
+	if err != nil {
+		t.Fatalf("QueueList: %v", err)
+	}
+	ql, ok := list.(queue.ThreadQueueList)
+	if !ok {
+		t.Fatalf("QueueList = %T, want ThreadQueueList", list)
+	}
+	if len(ql.Threads) != 1 || len(ql.Threads[0].Deliveries) != 1 {
+		t.Fatalf("QueueList = %+v, want one delivery still queued", ql)
+	}
+}
+
+func TestQueueRunnerAndDrain(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, func(agentID string) queue.Hooks {
+		return queue.Hooks{Runner: d, TurnLock: d.TurnLock(agentID)}
+	})
+
+	// The Runner runs one entry end to end.
+	entry := queue.NewEntry("d-1", "m-1", "queued hello", nil)
+	result := d.RunTurn(ctx, "a1", entry)
+	if result.Err != nil {
+		t.Fatalf("RunTurn: %v", result.Err)
+	}
+	if result.TurnID == "" {
+		t.Fatal("RunTurn returned an empty turn id")
+	}
+	d.CancelTurn(ctx, "a1") // no turn running: a no-op
+	d.ShutdownAgent(ctx, "a1")
+
+	// The drain worker picks a queued entry up and runs it.
+	entry2 := queue.NewEntry("d-2", "m-2", "drain me", nil)
+	if pos := rt.Enqueue(ctx, "a1", entry2); pos != 1 {
+		t.Fatalf("Enqueue position = %d, want 1", pos)
+	}
+	d.EnsureQueueWorker(ctx, "a1")
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(rt.Snapshot(ctx, "a1").Deliveries) == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := rt.Snapshot(ctx, "a1").Deliveries; len(got) != 0 {
+		t.Fatalf("queue still holds %d deliveries after the drain", len(got))
+	}
+	rows, err := s.ListMessages(ctx, "th1", nil, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	found := false
+	for _, row := range rows {
+		if row.Author == "assistant" && strings.Contains(row.MessageJSON, "drain me") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("drained turn answer missing in %+v", rows)
+	}
+}
+
+func TestQueueListAndPromote(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, func(agentID string) queue.Hooks {
+		return queue.Hooks{Runner: d, TurnLock: d.TurnLock(agentID)}
+	})
+
+	entry := queue.NewEntry("d-9", "m-9", "promote me", nil)
+	rt.Enqueue(ctx, "a1", entry)
+
+	list, err := d.QueueList(ctx, "a1")
+	if err != nil {
+		t.Fatalf("QueueList: %v", err)
+	}
+	ql, ok := list.(queue.ThreadQueueList)
+	if !ok {
+		t.Fatalf("QueueList = %T, want ThreadQueueList", list)
+	}
+	if len(ql.Threads) != 1 || len(ql.Threads[0].Deliveries) != 1 {
+		t.Fatalf("QueueList = %+v, want one thread with one delivery", ql)
+	}
+
+	task, err := d.PromoteQueued(ctx, "a1", "d-9")
+	if err != nil {
+		t.Fatalf("PromoteQueued: %v", err)
+	}
+	if task.Title != "promote me" {
+		t.Fatalf("promoted task title = %q, want the entry text", task.Title)
+	}
+	if _, err := d.PromoteQueued(ctx, "a1", "d-9"); !errors.Is(err, ErrDeliveryNotFound) {
+		t.Fatalf("second PromoteQueued err = %v, want ErrDeliveryNotFound", err)
+	}
+	if _, err := d.PromoteQueued(ctx, "a1", "nope"); !errors.Is(err, ErrDeliveryNotFound) {
+		t.Fatalf("unknown delivery err = %v, want ErrDeliveryNotFound", err)
+	}
+
+	active, err := d.ActiveQueues(ctx, nil)
+	if err != nil {
+		t.Fatalf("ActiveQueues: %v", err)
+	}
+	al, ok := active.(queue.ActiveQueuesList)
+	if !ok {
+		t.Fatalf("ActiveQueues = %T, want ActiveQueuesList", active)
+	}
+	if len(al.Queues) != 0 {
+		t.Fatalf("ActiveQueues = %+v, want empty after the promote", al)
+	}
+	if err := d.QueueReorder(ctx, "a1", "th1", []string{}); err != nil {
+		t.Fatalf("QueueReorder: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Routines
+// ---------------------------------------------------------------------------
+
+func TestRoutinesExecutor(t *testing.T) {
+	s := testStore(t)
+	d, log := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+
+	run := routines.RunContext{
+		Routine: routines.Routine{ID: "r1", AgentID: strptr("a1"), Instruction: "routine work"},
+		RunID:   "run-1",
+		Kind:    "scheduled",
+		Quiet:   true,
+	}
+	if err := d.Execute(ctx, run); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	// A quiet run emits only turn-completed (with quiet:true): no
+	// chunks, no turn-started, no live notification.
+	if got := log.ofType("agent_message_chunk"); len(got) != 0 {
+		t.Fatalf("quiet run emitted %d chunks, want none", len(got))
+	}
+	if got := log.ofType("turn-started"); len(got) != 0 {
+		t.Fatalf("quiet run emitted turn-started, want none")
+	}
+	completed := log.ofType("turn-completed")
+	if len(completed) != 1 || !completed[0].Quiet {
+		t.Fatalf("turn-completed = %+v, want one quiet", completed)
+	}
+
+	run.Routine.Instruction = "   "
+	if err := d.Execute(ctx, run); err == nil {
+		t.Error("empty instruction: want an error")
+	}
+	run.Routine.Instruction = "x"
+	run.Routine.AgentID = nil
+	run.Routine.BotID = nil
+	if err := d.Execute(ctx, run); err == nil {
+		t.Error("routine without an agent: want an error")
+	}
+	run.Routine.BotID = strptr("a1")
+	if err := d.Execute(ctx, run); err != nil {
+		t.Fatalf("Execute with BotID fallback: %v", err)
+	}
+}

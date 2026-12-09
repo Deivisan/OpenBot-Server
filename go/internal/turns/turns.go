@@ -1,0 +1,1035 @@
+package turns
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf16"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
+	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
+	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+)
+
+// Turn timeouts. DefaultPromptTimeout is the prompt timeout when the
+// caller names none: 240s, the harness (e2e startTurn) and daemon
+// acpRelay value. MaxPromptTimeout caps a caller-supplied timeout at
+// 600s, the queue per-turn cap. InterruptWait is how long Interrupt
+// waits for a cancelled turn to unwind (harness parity, 10s).
+const (
+	DefaultPromptTimeout = 240 * time.Second
+	MaxPromptTimeout     = 600 * time.Second
+	InterruptWait        = 10 * time.Second
+)
+
+// MaxTextLength is the longest turn text in UTF-16 units (the contract
+// string(100_000) bound, same unit as every other wire string limit).
+const MaxTextLength = 100_000
+
+// Turn statuses, the `turn-completed` status values.
+const (
+	StatusCompleted   = "completed"
+	StatusInterrupted = "interrupted"
+	StatusFailed      = "failed"
+)
+
+// Driver errors. The mappable ones are aliases of the teamapi error
+// values, so handlers pass them straight through (Dispatch renders a
+// *teamapi.Error as-is) and the driver never invents HTTP statuses.
+// ErrTurnNotFound and ErrInterrupted stay plain: they only surface
+// inside the driver, never on a route.
+var (
+	// ErrAgentNotFound is an unknown agent id.
+	ErrAgentNotFound = teamapi.ErrAgentNotFound
+	// ErrTaskNotFound is an unknown task id for a known agent.
+	ErrTaskNotFound = teamapi.ErrTaskNotFound
+	// ErrDeliveryNotFound is an unknown queue delivery id.
+	ErrDeliveryNotFound = teamapi.ErrDeliveryNotFound
+	// ErrTurnBusy is a second turn for an agent that already has one
+	// in flight.
+	ErrTurnBusy = teamapi.ErrTurnBusy
+	// ErrTurnNotFound is a wait for a turn that is not (or no longer)
+	// tracked.
+	ErrTurnNotFound = errors.New("turns: turn not found")
+	// ErrInvalidText is empty or over-long turn text.
+	ErrInvalidText = teamapi.ErrInvalidText
+	// ErrInterrupted is a turn cancelled before it completed.
+	ErrInterrupted = errors.New("turns: turn interrupted")
+	// ErrQueueUnavailable is a queue operation without a runtime.
+	ErrQueueUnavailable = teamapi.ErrQueueUnavailable
+)
+
+// Event is one driver event, in the harness shapes
+// (e2e/host.go startTurn): `agent_message_chunk` per streamed chunk and
+// `turn-completed` at the end, plus the `error` retry frame on failure
+// (queue.FailureEvents shape, verbatim, code + retry card). Map renders
+// the wire object; both `agentId` and `botId` carry the agent id (see
+// doc.go). Quiet marks a scheduled routine run: the turn still
+// completes, but no live notification may go out (the bridge skips
+// quiet events).
+type Event struct {
+	Type       string
+	AgentID    string
+	ThreadID   string
+	TurnID     string
+	Text       string
+	Status     string
+	StopReason string
+	Error      string
+	Code       string
+	Retry      map[string]any
+	Quiet      bool
+}
+
+// Map renders the event in its wire shape.
+func (e Event) Map() map[string]any {
+	out := map[string]any{"type": e.Type}
+	if e.AgentID != "" {
+		out["agentId"] = e.AgentID
+		out["botId"] = e.AgentID
+	}
+	if e.ThreadID != "" {
+		out["threadId"] = e.ThreadID
+	}
+	if e.TurnID != "" {
+		out["turnId"] = e.TurnID
+	}
+	if e.Text != "" {
+		out["text"] = e.Text
+	}
+	if e.Status != "" {
+		out["status"] = e.Status
+	}
+	if e.StopReason != "" {
+		out["stopReason"] = e.StopReason
+	}
+	if e.Error != "" {
+		out["error"] = e.Error
+	}
+	if e.Code != "" {
+		out["code"] = e.Code
+	}
+	if e.Retry != nil {
+		out["retry"] = e.Retry
+	}
+	if e.Quiet {
+		out["quiet"] = true
+	}
+	return out
+}
+
+// TurnResult is one finished turn.
+type TurnResult struct {
+	// Status is completed, interrupted or failed.
+	Status string
+	// Text is the full reply (completed) or the partial chunks so far
+	// (interrupted).
+	Text string
+	// StopReason is the ACP stop reason ("" when the turn failed).
+	StopReason string
+	// Err is non-nil when the turn failed.
+	Err error
+}
+
+// RunOptions tunes one turn. Zero values mean the defaults: not quiet,
+// DefaultPromptTimeout.
+type RunOptions struct {
+	Quiet   bool
+	Timeout time.Duration
+}
+
+// TurnStore is the persistence the driver needs: the teamapi Store
+// reads plus the turn writes (message insert, task creation, active
+// turn bookkeeping, first live task thread). *teamapi.SQLStore
+// implements it.
+type TurnStore interface {
+	teamapi.Store
+	InsertMessage(ctx context.Context, threadID, messageID, turnID, author, status, itemType, text string) error
+	CreateTask(ctx context.Context, agentID, title string) (taskID, threadID string, err error)
+	SetActiveTurn(ctx context.Context, threadID string, turnID *string) error
+	FirstTaskThread(ctx context.Context, agentID string) (string, error)
+	RepointAgentThread(ctx context.Context, agentID, threadID string) error
+}
+
+// Options builds a Driver.
+type Options struct {
+	// Version is the clientInfo version for the ACP client.
+	Version string
+	// WorkDir is the cwd for ACP turns ("" means /opt/openbot).
+	WorkDir string
+	// Store is the team store (required).
+	Store TurnStore
+	// Emit receives driver events; nil drops them. The daemon passes
+	// a sink that logs until the bridge owns the event stream.
+	Emit func(Event)
+	// Logf receives diagnostics (persist failures, model failures).
+	// Nil discards them.
+	Logf func(format string, args ...any)
+	// NewClient builds one ACP client per turn; nil means
+	// acp.NewFromEnv(Version). Tests inject the stub binary here.
+	NewClient func() *acp.Client
+}
+
+// Driver runs ACP turns, one per agent.
+type Driver struct {
+	version   string
+	workDir   string
+	store     TurnStore
+	emit      func(Event)
+	logf      func(format string, args ...any)
+	newClient func() *acp.Client
+
+	mu      sync.Mutex
+	locks   map[string]*sync.Mutex // per-agent turn slot
+	turns   map[string]*turnRecord // by turnID; a finished record stays until the agent's next turn replaces it
+	byAgent map[string]string      // agentID -> current turnID
+
+	queueMu    sync.Mutex
+	queueRT    *queue.Runtime
+	queueHooks func(agentID string) queue.Hooks
+}
+
+// turnRecord is one turn, running or just finished. Finished records
+// stay in the map until the next turn for the agent replaces them, so
+// Wait can still read the result after a fast turn.
+type turnRecord struct {
+	id         string
+	agentID    string
+	threadID   string
+	deliveryID string
+	quiet      bool
+	cancel     context.CancelFunc
+	client     *acp.Client
+	done       chan struct{}
+	result     TurnResult
+	mu         sync.Mutex // guards partial
+	partial    string
+}
+
+// New builds a Driver. Store is required; Version defaults to
+// acp.DefaultVersion and WorkDir to /opt/openbot.
+func New(opts Options) *Driver {
+	if opts.Version == "" {
+		opts.Version = acp.DefaultVersion
+	}
+	if opts.WorkDir == "" {
+		opts.WorkDir = "/opt/openbot"
+	}
+	d := &Driver{
+		version: opts.Version,
+		workDir: opts.WorkDir,
+		store:   opts.Store,
+		emit:    opts.Emit,
+		logf:    opts.Logf,
+		locks:   make(map[string]*sync.Mutex),
+		turns:   make(map[string]*turnRecord),
+		byAgent: make(map[string]string),
+	}
+	if opts.NewClient != nil {
+		d.newClient = opts.NewClient
+	} else {
+		version := d.version
+		d.newClient = func() *acp.Client { return acp.NewFromEnv(version) }
+	}
+	return d
+}
+
+func (d *Driver) log(format string, args ...any) {
+	if d.logf != nil {
+		d.logf(format, args...)
+	}
+}
+
+func (d *Driver) emitEvent(ev Event) {
+	if d.emit != nil {
+		d.emit(ev)
+	}
+}
+
+// TurnLock returns the agent's turn slot: the drain worker probes it
+// (Lock then Unlock) before marking an entry running, so the snapshot
+// never claims `running` for a turn still waiting behind another one.
+func (d *Driver) TurnLock(agentID string) sync.Locker {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	mu, ok := d.locks[agentID]
+	if !ok {
+		mu = &sync.Mutex{}
+		d.locks[agentID] = mu
+	}
+	return mu
+}
+
+// AttachQueue wires the queue runtime the driver drains through and
+// the hooks factory the drain worker needs. The daemon calls it once
+// at startup; without it, queue operations answer ErrQueueUnavailable
+// and busy sends answer ErrTurnBusy instead of enqueueing.
+func (d *Driver) AttachQueue(rt *queue.Runtime, hooks func(agentID string) queue.Hooks) {
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+	d.queueRT = rt
+	d.queueHooks = hooks
+}
+
+// EnsureQueueWorker claims the drain worker for the agent when a
+// runtime and hooks are attached; otherwise it is a no-op.
+func (d *Driver) EnsureQueueWorker(ctx context.Context, agentID string) {
+	d.queueMu.Lock()
+	rt, hooks := d.queueRT, d.queueHooks
+	d.queueMu.Unlock()
+	if rt == nil || hooks == nil {
+		return
+	}
+	rt.EnsureWorker(ctx, agentID, hooks(agentID))
+}
+
+// --- validation -----------------------------------------------------------
+
+func validateText(text string) (string, error) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", ErrInvalidText
+	}
+	if len(utf16.Encode([]rune(trimmed))) > MaxTextLength {
+		return "", ErrInvalidText
+	}
+	return trimmed, nil
+}
+
+func newUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// taskTitle is the task title for opening text: its first line, 120
+// runes (the Rust `start` title rule).
+func taskTitle(text string) string {
+	first := strings.SplitN(text, "\n", 2)[0]
+	first = strings.TrimSpace(first)
+	runes := []rune(first)
+	if len(runes) > 120 {
+		return string(runes[:120])
+	}
+	return first
+}
+
+func promptTimeout(opts RunOptions) time.Duration {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultPromptTimeout
+	}
+	if timeout > MaxPromptTimeout {
+		timeout = MaxPromptTimeout
+	}
+	return timeout
+}
+
+// --- turn core ------------------------------------------------------------
+
+// StartTurn starts one async turn on the agent's thread: the user
+// message is persisted first (message id == turn id, Rust parity),
+// then the turn runs in a goroutine. It returns the turn id at once;
+// Wait reads the outcome. A turn already in flight answers
+// ErrTurnBusy.
+func (d *Driver) StartTurn(ctx context.Context, agentID, threadID, text string) (string, error) {
+	return d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{})
+}
+
+// StartTurnWithOptions is StartTurn with a quiet flag and a prompt
+// timeout override.
+func (d *Driver) StartTurnWithOptions(ctx context.Context, agentID, threadID, text string, opts RunOptions) (string, error) {
+	text, err := validateText(text)
+	if err != nil {
+		return "", err
+	}
+	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
+		return "", err
+	} else if !found {
+		return "", ErrAgentNotFound
+	}
+	mu := d.TurnLock(agentID)
+	if !mu.TryLock() {
+		return "", ErrTurnBusy
+	}
+	turnID, err := d.beginTurn(ctx, agentID, threadID, text, opts, mu)
+	if err != nil {
+		mu.Unlock()
+		return "", err
+	}
+	return turnID, nil
+}
+
+// beginTurn starts the turn goroutine with the agent slot already
+// held; the goroutine releases it when the turn ends. The turn context
+// derives from the caller's (deadline and cancellation included), so a
+// route that stops waiting also stops the turn.
+func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, opts RunOptions, mu sync.Locker) (string, error) {
+	turnID := newUUID()
+	turnCtx, cancel := context.WithCancel(ctx)
+	client := d.newClient()
+	client.Stderr = io.Discard
+	rec := &turnRecord{
+		id:         turnID,
+		agentID:    agentID,
+		threadID:   threadID,
+		deliveryID: newUUID(),
+		quiet:      opts.Quiet,
+		cancel:     cancel,
+		client:     client,
+		done:       make(chan struct{}),
+	}
+	d.mu.Lock()
+	// Prune the agent's previous finished record, so the map holds at
+	// most one finished turn per agent plus the in-flight ones.
+	if prevID, ok := d.byAgent[agentID]; ok {
+		if prev, ok := d.turns[prevID]; ok {
+			select {
+			case <-prev.done:
+				delete(d.turns, prevID)
+			default:
+			}
+		}
+	}
+	d.turns[turnID] = rec
+	d.byAgent[agentID] = turnID
+	d.mu.Unlock()
+	// Persist the user message before the prompt (best effort: a
+	// persist failure is logged, never blocks the turn — Rust parity).
+	if err := d.store.InsertMessage(ctx, threadID, turnID, turnID, "user", "completed", "", text); err != nil {
+		d.log("turns: insert user message agent=%s turn=%s: %v", agentID, turnID, err)
+	}
+	go d.runTurn(turnCtx, rec, text, opts, mu)
+	return turnID, nil
+}
+
+// runTurn executes one turn: model, turn context, prompt, assistant
+// persist, events. It runs in its own goroutine and releases the agent
+// slot when done.
+func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts RunOptions, mu sync.Locker) {
+	defer func() {
+		rec.client.CancelAllPending()
+		rec.client.ClearTurnContext()
+		rec.client.Shutdown()
+		_ = d.store.SetActiveTurn(context.Background(), rec.threadID, nil)
+		close(rec.done)
+		mu.Unlock()
+	}()
+	_ = d.store.SetActiveTurn(context.Background(), rec.threadID, &rec.id)
+	if !rec.quiet {
+		d.emitEvent(Event{Type: "turn-started", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id})
+	}
+	client := rec.client
+	client.SetChunkSink(func(chunk string) {
+		if chunk == "" {
+			return
+		}
+		rec.mu.Lock()
+		rec.partial += chunk
+		rec.mu.Unlock()
+		if !rec.quiet {
+			d.emitEvent(Event{Type: "agent_message_chunk", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Text: chunk})
+		}
+	})
+	client.SetTurnContext(acp.TurnContext{AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Cwd: d.workDir})
+	// The agent's own model wins over the shared session default
+	// (daemon acpRelay parity); a switch failure never blocks the turn.
+	if model, err := d.store.AgentModel(ctx, rec.agentID); err == nil && model != "" {
+		if _, err := client.EnsureSession(ctx, d.workDir); err == nil {
+			if _, err := client.SetModel(ctx, model, d.workDir); err != nil {
+				d.log("turns: model %q for agent %s not applied: %v", model, rec.agentID, err)
+			}
+		}
+	}
+	reply, stopReason, err := client.Prompt(ctx, text, d.workDir, promptTimeout(opts))
+	rec.mu.Lock()
+	partial := rec.partial
+	rec.mu.Unlock()
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			d.finishTurn(rec, TurnResult{Status: StatusInterrupted, Text: partial, StopReason: stopReason})
+			return
+		}
+		d.finishTurn(rec, TurnResult{Status: StatusFailed, Text: partial, StopReason: stopReason, Err: err})
+		return
+	}
+	status := StatusCompleted
+	if stopReason == "cancelled" {
+		status = StatusInterrupted
+	} else if reply == "" && stopReason != "end_turn" {
+		status = StatusFailed
+	}
+	if status == StatusCompleted && reply != "" {
+		// Persist the assistant answer after the turn (best effort,
+		// Rust parity: only when the thread exists and the reply is
+		// non-empty).
+		if err := d.store.InsertMessage(context.Background(), rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", "final_answer", reply); err != nil {
+			d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
+		}
+	}
+	result := TurnResult{Status: status, Text: reply, StopReason: stopReason}
+	if status == StatusFailed {
+		result.Err = errors.New("turns: turn ended without a reply")
+	}
+	d.finishTurn(rec, result)
+}
+
+// finishTurn records the outcome and emits its frames: `turn-completed`
+// always (quiet runs carry quiet:true and nothing else), plus the
+// `error` retry frame on a non-quiet failure (Rust send_chat parity).
+func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
+	rec.result = result
+	ev := Event{
+		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,
+		TurnID: rec.id, Status: result.Status, StopReason: result.StopReason, Quiet: rec.quiet,
+	}
+	if result.Status == StatusFailed && result.Err != nil {
+		ev.Error = result.Err.Error()
+	}
+	d.emitEvent(ev)
+	if result.Status == StatusFailed && !rec.quiet {
+		errEv, _ := queue.FailureEvents(rec.agentID, queue.Entry{MessageID: rec.id}, rec.id, rec.threadID)
+		code, _ := errEv["code"].(string)
+		retry, _ := errEv["retry"].(map[string]any)
+		text, _ := errEv["message"].(string)
+		d.emitEvent(Event{Type: "error", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Text: text, Code: code, Retry: retry})
+	}
+}
+
+// Wait blocks until the turn ends and returns its outcome. When the
+// caller's context ends first, the turn is interrupted (like the
+// harness interrupt) and the outcome is still returned. The interrupt
+// targets this turn record, never whatever turn the agent started
+// next: a turn that finished in the same instant the context ended is
+// returned as-is.
+func (d *Driver) Wait(ctx context.Context, agentID, turnID string) (TurnResult, error) {
+	d.mu.Lock()
+	rec, ok := d.turns[turnID]
+	d.mu.Unlock()
+	if !ok || rec.agentID != agentID {
+		return TurnResult{}, ErrTurnNotFound
+	}
+	select {
+	case <-rec.done:
+		return rec.result, nil
+	case <-ctx.Done():
+	}
+	select {
+	case <-rec.done:
+		return rec.result, nil
+	default:
+	}
+	d.interruptRecord(rec)
+	select {
+	case <-rec.done:
+		return rec.result, nil
+	case <-time.After(InterruptWait):
+		return TurnResult{Status: StatusInterrupted, Text: rec.partialText()}, ctx.Err()
+	}
+}
+
+func (rec *turnRecord) partialText() string {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return rec.partial
+}
+
+// RunOnceAgent runs one turn on the agent's current thread (agent id
+// when it has none) and returns the reply. The live-voice relay uses
+// it: a relay ask is a turn like any other, persisted and evented.
+func (d *Driver) RunOnceAgent(ctx context.Context, agentID, text string, opts RunOptions) (string, error) {
+	threadID, err := d.store.RequireAgent(ctx, agentID)
+	if err != nil || threadID == "" {
+		threadID = agentID
+	}
+	reply, _, err := d.RunOnce(ctx, agentID, threadID, text, opts)
+	return reply, err
+}
+
+// RunOnce runs one turn synchronously and returns the reply and final
+// status. An interrupted turn returns ("", interrupted, ErrInterrupted);
+// a failed turn returns ("", failed, err).
+func (d *Driver) RunOnce(ctx context.Context, agentID, threadID, text string, opts RunOptions) (reply, status string, err error) {
+	turnID, err := d.StartTurnWithOptions(ctx, agentID, threadID, text, opts)
+	if err != nil {
+		return "", "", err
+	}
+	result, err := d.Wait(ctx, agentID, turnID)
+	if err != nil {
+		return "", "", err
+	}
+	switch result.Status {
+	case StatusCompleted:
+		return result.Text, result.Status, nil
+	case StatusInterrupted:
+		return result.Text, result.Status, ErrInterrupted
+	default:
+		if result.Err == nil {
+			result.Err = errors.New("turns: turn failed")
+		}
+		return result.Text, result.Status, result.Err
+	}
+}
+
+// Interrupt cancels the agent's in-flight turn (ACP session/cancel +
+// context cancel) and waits up to InterruptWait for it to unwind. It
+// returns true when a turn was running.
+func (d *Driver) Interrupt(agentID string) bool {
+	rec := d.currentTurn(agentID)
+	if rec == nil {
+		return false
+	}
+	return d.interruptRecord(rec)
+}
+
+// interruptRecord cancels one turn record (ACP session/cancel +
+// context cancel) and waits up to InterruptWait for it to unwind. It
+// returns true when the turn was running.
+func (d *Driver) interruptRecord(rec *turnRecord) bool {
+	select {
+	case <-rec.done:
+		return false
+	case <-time.After(0):
+	}
+	rec.client.Cancel()
+	rec.cancel()
+	select {
+	case <-rec.done:
+	case <-time.After(InterruptWait):
+	}
+	return true
+}
+
+// currentTurn returns the agent's current turn record, or nil.
+func (d *Driver) currentTurn(agentID string) *turnRecord {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	turnID, ok := d.byAgent[agentID]
+	if !ok {
+		return nil
+	}
+	return d.turns[turnID]
+}
+
+// Close interrupts every in-flight turn. The daemon calls it on
+// shutdown; the ACP children are reaped by the turn goroutines. Every
+// turn is cancelled first, then all are awaited together (one shared
+// InterruptWait), so a slow agent cannot stall the rest.
+func (d *Driver) Close() {
+	d.mu.Lock()
+	recs := make([]*turnRecord, 0, len(d.byAgent))
+	for _, turnID := range d.byAgent {
+		if rec, ok := d.turns[turnID]; ok {
+			recs = append(recs, rec)
+		}
+	}
+	d.mu.Unlock()
+	running := make([]*turnRecord, 0, len(recs))
+	for _, rec := range recs {
+		select {
+		case <-rec.done:
+		default:
+			rec.client.Cancel()
+			rec.cancel()
+			running = append(running, rec)
+		}
+	}
+	deadline := time.After(InterruptWait)
+	for _, rec := range running {
+		select {
+		case <-rec.done:
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// --- tasks -----------------------------------------------------------------
+
+// StartTask creates a thread + registry row and runs the first turn
+// through it (Rust `start` parity, minus the enqueue-when-busy path:
+// a turn already in flight answers ErrTurnBusy and no task is created).
+// The returned task is re-read from the registry so `state` reflects
+// the turn; a failed turn still leaves a created, idle task behind.
+func (d *Driver) StartTask(ctx context.Context, agentID, text, clientMessageID string) (teamapi.Task, error) {
+	text, err := validateText(text)
+	if err != nil {
+		return teamapi.Task{}, err
+	}
+	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
+		return teamapi.Task{}, err
+	} else if !found {
+		return teamapi.Task{}, ErrAgentNotFound
+	}
+	mu := d.TurnLock(agentID)
+	if !mu.TryLock() {
+		return teamapi.Task{}, ErrTurnBusy
+	}
+	taskID, threadID, err := d.store.CreateTask(ctx, agentID, taskTitle(text))
+	if err != nil {
+		mu.Unlock()
+		return teamapi.Task{}, err
+	}
+	turnID, err := d.beginTurn(ctx, agentID, threadID, text, RunOptions{}, mu)
+	if err != nil {
+		// The task exists; only the turn failed to start. Release the
+		// slot: beginTurn did not start a goroutine to release it.
+		mu.Unlock()
+		d.log("turns: start task %s: turn did not start: %v", taskID, err)
+		return d.loadTask(ctx, agentID, taskID, threadID), nil
+	}
+	_ = clientMessageID // the receipt id is the turn id; the client id rides no row (Rust drops it the same way when unused)
+	_, _ = d.Wait(ctx, agentID, turnID)
+	return d.loadTask(ctx, agentID, taskID, threadID), nil
+}
+
+// loadTask re-reads one task as the wire object, falling back to a
+// minimal idle object when the row vanished (Rust load_task_value).
+func (d *Driver) loadTask(ctx context.Context, agentID, taskID, threadID string) teamapi.Task {
+	if task, err := d.store.TaskRow(ctx, agentID, taskID); err == nil {
+		return task
+	}
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	return teamapi.Task{
+		ID: taskID, AgentID: agentID, ThreadID: threadID, Origin: "user",
+		Title: "", State: "idle", QueuedMessages: []any{},
+		CreatedAt: now, UpdatedAt: now,
+	}
+}
+
+// SendTask sends one message to a task's thread: idle runs the turn
+// now, busy enqueues it in the queue runtime (Rust dispatch parity)
+// and returns the queued receipt. The receipt is the contract
+// `{messageId, deliveries:[{id, recipientAgentId, status, position}]}`.
+func (d *Driver) SendTask(ctx context.Context, agentID, taskID, text, clientMessageID string) (map[string]any, error) {
+	text, err := validateText(text)
+	if err != nil {
+		return nil, err
+	}
+	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
+		return nil, err
+	} else if !found {
+		return nil, ErrAgentNotFound
+	}
+	threadID, err := d.store.ResolveTaskThread(ctx, agentID, taskID)
+	if err != nil {
+		return nil, ErrTaskNotFound
+	}
+	if err := d.store.RepointAgentThread(ctx, agentID, threadID); err != nil {
+		return nil, err
+	}
+	mu := d.TurnLock(agentID)
+	if !mu.TryLock() {
+		return d.enqueueSend(ctx, agentID, threadID, text, clientMessageID)
+	}
+	turnID, err := d.beginTurn(ctx, agentID, threadID, text, RunOptions{}, mu)
+	if err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	result, err := d.Wait(ctx, agentID, turnID)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	rec := d.turns[turnID]
+	d.mu.Unlock()
+	deliveryID := ""
+	if rec != nil {
+		deliveryID = rec.deliveryID
+	}
+	status := StatusCompleted
+	if result.Status == StatusInterrupted {
+		status = StatusInterrupted
+	} else if result.Status == StatusFailed {
+		status = StatusFailed
+	}
+	return map[string]any{
+		"messageId": turnID,
+		"deliveries": []any{map[string]any{
+			"id": deliveryID, "recipientAgentId": agentID,
+			"status": status, "position": 1,
+		}},
+	}, nil
+}
+
+// enqueueSend queues one message when the agent is busy: the delivery
+// id and message id are fresh uuids (the client id, when a valid
+// identifier, becomes the message id, Rust build_queued_entry parity).
+func (d *Driver) enqueueSend(ctx context.Context, agentID, threadID, text, clientMessageID string) (map[string]any, error) {
+	d.queueMu.Lock()
+	rt := d.queueRT
+	d.queueMu.Unlock()
+	if rt == nil {
+		return nil, ErrQueueUnavailable
+	}
+	messageID := clientMessageID
+	if messageID == "" {
+		messageID = newUUID()
+	}
+	body, _ := json.Marshal(map[string]any{"text": text})
+	entry := queue.NewEntry(newUUID(), messageID, text, body)
+	position := rt.Enqueue(ctx, agentID, entry)
+	d.EnsureQueueWorker(ctx, agentID)
+	_ = threadID // the worker resolves the agent's current thread at run time
+	return map[string]any{
+		"messageId": entry.MessageID,
+		"deliveries": []any{map[string]any{
+			"id": entry.ID, "recipientAgentId": agentID,
+			"status": "queued", "position": position,
+		}},
+	}, nil
+}
+
+// StopTask cancels the task's active turn, if any (Rust `stop` parity:
+// the stop answers {} whether or not a turn was running).
+func (d *Driver) StopTask(ctx context.Context, agentID, taskID string) error {
+	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
+		return err
+	} else if !found {
+		return ErrAgentNotFound
+	}
+	threadID, err := d.store.ResolveTaskThread(ctx, agentID, taskID)
+	if err != nil {
+		return ErrTaskNotFound
+	}
+	_, activeTurnID, err := d.store.ThreadMeta(ctx, agentID, threadID)
+	if err != nil {
+		return err
+	}
+	if activeTurnID != nil {
+		d.Interrupt(agentID)
+	}
+	return nil
+}
+
+// SendMessage runs one chat message on the agent's newest live task
+// (harness refMessages parity: no live task is 404 agent_not_found)
+// and waits for the turn. The caller answers `{id, status, text}`.
+func (d *Driver) SendMessage(ctx context.Context, agentID, text string, timeout time.Duration) (turnID, status, reply string, err error) {
+	text, err = validateText(text)
+	if err != nil {
+		return "", "", "", err
+	}
+	threadID, err := d.store.FirstTaskThread(ctx, agentID)
+	if err != nil {
+		return "", "", "", err
+	}
+	if threadID == "" {
+		return "", "", "", ErrAgentNotFound
+	}
+	turnID, err = d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{Timeout: timeout})
+	if err != nil {
+		return "", "", "", err
+	}
+	result, err := d.Wait(ctx, agentID, turnID)
+	if err != nil {
+		return turnID, "", "", err
+	}
+	return turnID, result.Status, result.Text, result.Err
+}
+
+// --- queue ------------------------------------------------------------------
+
+// QueueList answers agent-thread-queue/list for the agent.
+func (d *Driver) QueueList(ctx context.Context, agentID string) (any, error) {
+	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
+		return nil, err
+	} else if !found {
+		return nil, ErrAgentNotFound
+	}
+	d.queueMu.Lock()
+	rt := d.queueRT
+	d.queueMu.Unlock()
+	if rt == nil {
+		return nil, ErrQueueUnavailable
+	}
+	taskID, err := d.store.FirstTaskThread(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
+	if taskID == "" {
+		taskID = agentID
+	}
+	return rt.ListThreadQueue(ctx, agentID, taskID), nil
+}
+
+// QueueReorder answers agent-thread-queue/reorder for the agent.
+func (d *Driver) QueueReorder(ctx context.Context, agentID, taskID string, deliveryIDs []string) error {
+	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
+		return err
+	} else if !found {
+		return ErrAgentNotFound
+	}
+	if _, err := d.store.ResolveTaskThread(ctx, agentID, taskID); err != nil {
+		return ErrTaskNotFound
+	}
+	d.queueMu.Lock()
+	rt := d.queueRT
+	d.queueMu.Unlock()
+	if rt == nil {
+		return ErrQueueUnavailable
+	}
+	rt.ReorderThreadQueue(ctx, agentID, deliveryIDs)
+	return nil
+}
+
+// ActiveQueues answers agent-active-queues/list.
+func (d *Driver) ActiveQueues(ctx context.Context, agentIDs []string) (any, error) {
+	d.queueMu.Lock()
+	rt := d.queueRT
+	d.queueMu.Unlock()
+	if rt == nil {
+		return nil, ErrQueueUnavailable
+	}
+	return rt.ListActiveQueues(ctx, agentIDs), nil
+}
+
+// PromoteQueued turns one queued delivery into a task (Rust
+// from_queued_message parity): the delivery is taken out of the line
+// first so the worker cannot run it twice, then StartTask creates the
+// task; on failure the delivery is restored to the end of the line.
+func (d *Driver) PromoteQueued(ctx context.Context, agentID, deliveryID string) (teamapi.Task, error) {
+	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
+		return teamapi.Task{}, err
+	} else if !found {
+		return teamapi.Task{}, ErrAgentNotFound
+	}
+	d.queueMu.Lock()
+	rt := d.queueRT
+	d.queueMu.Unlock()
+	if rt == nil {
+		return teamapi.Task{}, ErrQueueUnavailable
+	}
+	entry, taken, err := rt.TakeForPromotion(ctx, agentID, deliveryID)
+	if err != nil {
+		if errors.Is(err, queue.ErrDeliveryNotFound) {
+			return teamapi.Task{}, ErrDeliveryNotFound
+		}
+		return teamapi.Task{}, err
+	}
+	if !taken {
+		// The delivery is running already; the task is still created
+		// (Rust logs the failed cancel and proceeds).
+		d.log("turns: promote delivery %s is running; creating the task anyway", deliveryID)
+	}
+	task, err := d.StartTask(ctx, agentID, entry.Text, stringOrNil(entry.ClientMessageID))
+	if err != nil {
+		if taken {
+			rt.Restore(ctx, agentID, entry)
+		}
+		return teamapi.Task{}, err
+	}
+	return task, nil
+}
+
+func stringOrNil(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// --- queue.Runner -----------------------------------------------------------
+
+// RunTurn runs one queued entry's turn (queue.Runner). The thread is
+// the agent's current thread (agent id when the agent has none, Rust
+// send_chat parity). The outcome mapping is the worker's contract: a
+// failed turn reports its error AND ReportedError (the driver already
+// emitted the error + turn-completed frames, so the worker must not
+// emit a second pair); an interrupted turn reports no error (the
+// interrupted frame already went out) so the worker treats it as done.
+func (d *Driver) RunTurn(ctx context.Context, agentID string, entry queue.Entry) queue.TurnResult {
+	text := entry.Text
+	if strings.TrimSpace(text) == "" && len(entry.Body) > 0 {
+		var body map[string]any
+		if json.Unmarshal(entry.Body, &body) == nil {
+			text, _ = body["text"].(string)
+		}
+	}
+	threadID, err := d.store.RequireAgent(ctx, agentID)
+	if err != nil || threadID == "" {
+		threadID = agentID
+	}
+	timeout := queue.QueuedTurnTimeout(entry.Body) / 2
+	turnID, err := d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{Timeout: timeout})
+	if err != nil {
+		// No turn started, so no frame went out: ReportedError false
+		// lets the worker report the failure (retry card) instead of
+		// dropping the delivery silently. A lost slot race to a direct
+		// turn fails the entry rather than looping it.
+		return queue.TurnResult{TurnID: "", ReportedError: false, Err: err}
+	}
+	result, err := d.Wait(ctx, agentID, turnID)
+	if err != nil {
+		return queue.TurnResult{TurnID: turnID, ReportedError: true, Err: err}
+	}
+	switch result.Status {
+	case StatusCompleted:
+		return queue.TurnResult{TurnID: turnID, ReportedError: false, Err: nil}
+	case StatusInterrupted:
+		return queue.TurnResult{TurnID: turnID, ReportedError: true, Err: nil}
+	default:
+		if result.Err == nil {
+			result.Err = errors.New("turns: turn failed")
+		}
+		return queue.TurnResult{TurnID: turnID, ReportedError: true, Err: result.Err}
+	}
+}
+
+// CancelTurn cancels the agent's in-flight turn (queue.Runner).
+func (d *Driver) CancelTurn(ctx context.Context, agentID string) {
+	d.Interrupt(agentID)
+}
+
+// ShutdownAgent kills the agent child when a cancelled turn does not
+// unwind (queue.Runner): interrupt, then kill the client process
+// outright when the turn is still alive after the grace.
+func (d *Driver) ShutdownAgent(ctx context.Context, agentID string) {
+	d.Interrupt(agentID)
+	rec := d.currentTurn(agentID)
+	if rec == nil {
+		return
+	}
+	select {
+	case <-rec.done:
+	default:
+		rec.client.Shutdown()
+	}
+}
+
+// --- routines.Executor ------------------------------------------------------
+
+// Execute runs one routine's instruction as a normal agent turn on the
+// agent's current thread (agent id when it has none). Quiet scheduled
+// runs stream nothing live; the answer is still persisted. A failed or
+// interrupted turn is an error, so the scheduler marks the run failed.
+func (d *Driver) Execute(ctx context.Context, run routines.RunContext) error {
+	agentID := ""
+	if run.Routine.AgentID != nil {
+		agentID = *run.Routine.AgentID
+	}
+	// The routine wire value carries both agentId and botId; the store
+	// reads agent_id, so AgentID wins, BotID is the fallback.
+	if agentID == "" && run.Routine.BotID != nil {
+		agentID = *run.Routine.BotID
+	}
+	if agentID == "" {
+		return errors.New("turns: routine has no agent")
+	}
+	instruction := strings.TrimSpace(run.Routine.Instruction)
+	if instruction == "" {
+		return errors.New("turns: routine has no instruction")
+	}
+	_, err := d.RunOnceAgent(ctx, agentID, instruction, RunOptions{Quiet: run.Quiet})
+	return err
+}
