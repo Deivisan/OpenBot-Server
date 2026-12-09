@@ -3,6 +3,7 @@ package extras
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 )
 
@@ -147,8 +148,9 @@ func TestPinsSetVisiblePreservesHiddenPins(t *testing.T) {
 	if visible := pins.GetVisible("member-1", nil); len(visible.Items) != 3 || len(visible.FolderItems) != 1 {
 		t.Fatalf("unhidden pins %+v, want all pins back", visible)
 	}
-	// The stored pin survives a reload from disk.
-	reloaded, err := LoadPins(pins.path)
+	// The stored pin survives a reload from disk. LoadPins takes the
+	// userData dir, not the store file path.
+	reloaded, err := LoadPins(filepath.Dir(pins.path))
 	if err != nil {
 		t.Fatalf("LoadPins reload: %v", err)
 	}
