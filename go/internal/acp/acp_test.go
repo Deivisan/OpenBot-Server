@@ -87,12 +87,40 @@ func TestInitializeAndSessionNewParams(t *testing.T) {
 	if info["name"] != "openbot-go-hostd" || info["version"] != "test" {
 		t.Fatalf("clientInfo = %v", info)
 	}
-	created := sessionNewParams("/opt/openbot")
+	created := New("opencode", "test").sessionNewParams("/opt/openbot")
 	if created["cwd"] != "/opt/openbot" {
 		t.Fatalf("cwd = %v", created["cwd"])
 	}
 	if servers, ok := created["mcpServers"].([]any); !ok || len(servers) != 0 {
 		t.Fatalf("mcpServers = %v", created["mcpServers"])
+	}
+}
+
+func TestClientWithMCPServers(t *testing.T) {
+	client := New("opencode", "test").WithMCPServers([]MCPServer{{
+		Type: "http",
+		Name: "openbot",
+		URL:  "http://127.0.0.1:1234/mcp",
+		Headers: []MCPHeader{
+			{Name: "Authorization", Value: "Bearer secret"},
+		},
+	}})
+	params := client.sessionNewParams("/opt/openbot")
+	servers, ok := params["mcpServers"].([]any)
+	if !ok || len(servers) != 1 {
+		t.Fatalf("mcpServers = %v, want 1 server", params["mcpServers"])
+	}
+	entry, _ := servers[0].(map[string]any)
+	if entry["type"] != "http" || entry["name"] != "openbot" || entry["url"] != "http://127.0.0.1:1234/mcp" {
+		t.Fatalf("server entry = %v, want the bridge entry", entry)
+	}
+	headers, _ := entry["headers"].([]any)
+	if len(headers) != 1 {
+		t.Fatalf("headers = %v, want 1", entry["headers"])
+	}
+	header, _ := headers[0].(map[string]any)
+	if header["name"] != "Authorization" || header["value"] != "Bearer secret" {
+		t.Fatalf("header = %v, want the bearer token", header)
 	}
 }
 

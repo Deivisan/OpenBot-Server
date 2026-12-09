@@ -1,0 +1,189 @@
+package connectors
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+)
+
+// newMCPPostRegistry builds a Discord registry whose connection id
+// resolves through the fake connection store, for the
+// messaging_post tool tests.
+func newMCPPostRegistry(t *testing.T) (*Registry, *fakeDiscordCall, *fakeDiscordFileCall, string) {
+	t.Helper()
+	r, calls, fileCalls := newOutboundDiscordRegistry(t)
+	store := &fakeMessagingConnectionStore{byID: map[string]teamapi.MessagingConnectionRecord{}}
+	rec, err := store.EnsureMessagingConnection(context.Background(), string(PlatformDiscord), "g1", "Guild")
+	if err != nil {
+		t.Fatalf("ensure connection: %v", err)
+	}
+	r.MessagingConnections = store
+	return r, calls, fileCalls, rec.ConnectionID
+}
+
+func TestMessagingMCPToolsCatalog(t *testing.T) {
+	r := NewRegistry()
+	tools := r.MessagingMCPTools()
+	if len(tools) != 1 {
+		t.Fatalf("tools = %d, want 1 (only messaging_post has a producer)", len(tools))
+	}
+	tool := tools[0]
+	if tool.Name != "messaging_post" {
+		t.Fatalf("tool = %q, want messaging_post", tool.Name)
+	}
+	if tool.Description == "" || !strings.Contains(tool.Description, "Post markdown as OpenBot") {
+		t.Fatalf("description = %q, want the Bun text", tool.Description)
+	}
+	schema := tool.InputSchema
+	if schema["type"] != "object" {
+		t.Fatalf("schema type = %v, want object", schema["type"])
+	}
+	required, _ := schema["required"].([]any)
+	if len(required) != 2 || required[0] != "connection" || required[1] != "place" {
+		t.Fatalf("required = %v, want [connection place]", required)
+	}
+	if schema["additionalProperties"] != false {
+		t.Fatalf("additionalProperties = %v, want false", schema["additionalProperties"])
+	}
+}
+
+func TestMessagingPostToolDiscordText(t *testing.T) {
+	r, calls, _, connectionID := newMCPPostRegistry(t)
+	tool := r.MessagingMCPTools()[0]
+	value, err := tool.Call(context.Background(), map[string]any{
+		"connection": connectionID,
+		"place":      "c1",
+		"text":       "hello **world**",
+	})
+	if err != nil {
+		t.Fatalf("tool call: %v", err)
+	}
+	result, _ := value.(map[string]any)
+	if result["posted"] != true || result["messageId"] != "msg-1" {
+		t.Fatalf("result = %v, want posted msg-1", result)
+	}
+	if result["url"] != "https://discord.com/channels/g1/c1/msg-1" {
+		t.Fatalf("url = %v, want the discord message url", result["url"])
+	}
+	posts := calls.callsFor("createMessage")
+	if len(posts) != 1 || posts[0]["content"] != "hello **world**" {
+		t.Fatalf("createMessage calls = %v, want one hello post", posts)
+	}
+}
+
+func TestMessagingPostToolUnknownConnection(t *testing.T) {
+	r, _, _, _ := newMCPPostRegistry(t)
+	tool := r.MessagingMCPTools()[0]
+	value, err := tool.Call(context.Background(), map[string]any{
+		"connection": "messaging-nope",
+		"place":      "c1",
+		"text":       "hello",
+	})
+	if err != nil {
+		t.Fatalf("tool call: %v (an unknown id is a result, not a tool error)", err)
+	}
+	result, _ := value.(map[string]any)
+	if result["posted"] != false || result["failure"] != "not-running" {
+		t.Fatalf("result = %v, want not-running", result)
+	}
+	if result["error"] != "This connection does not run now." {
+		t.Fatalf("error = %v, want the Bun not-running text", result["error"])
+	}
+}
+
+func TestMessagingPostToolBadArgs(t *testing.T) {
+	r, _, _, _ := newMCPPostRegistry(t)
+	tool := r.MessagingMCPTools()[0]
+	for _, args := range []map[string]any{
+		{"place": "c1", "text": "hello"},                                      // no connection
+		{"connection": "messaging-x", "text": "hello"},                        // no place
+		{"connection": "messaging-x", "place": "c1"},                          // nothing to send
+		{"connection": "messaging-x", "place": "c1", "text": "hi", "nope": 1}, // unknown key
+	} {
+		if _, err := tool.Call(context.Background(), args); err == nil {
+			t.Fatalf("args = %v: want a tool error", args)
+		}
+	}
+}
+
+func TestMessagingPostToolFiles(t *testing.T) {
+	r, _, fileCalls, connectionID := newMCPPostRegistry(t)
+	workDir := t.TempDir()
+	r.WorkDir = workDir
+	shared := filepath.Join(workDir, "Shared")
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatalf("mkdir shared: %v", err)
+	}
+	report := filepath.Join(shared, "report.txt")
+	if err := os.WriteFile(report, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("write report: %v", err)
+	}
+	tool := r.MessagingMCPTools()[0]
+	value, err := tool.Call(context.Background(), map[string]any{
+		"connection": connectionID,
+		"place":      "c1",
+		"text":       "the report",
+		"files":      []any{"Shared/report.txt"},
+	})
+	if err != nil {
+		t.Fatalf("tool call: %v", err)
+	}
+	result, _ := value.(map[string]any)
+	if result["posted"] != true {
+		t.Fatalf("result = %v, want posted", result)
+	}
+	uploads := fileCalls.recorded()
+	if len(uploads) != 1 || uploads[0].request["filename"] != "report.txt" {
+		t.Fatalf("uploads = %v, want one captioned upload", uploads)
+	}
+}
+
+func TestMessagingPostToolFileFailures(t *testing.T) {
+	r, _, _, connectionID := newMCPPostRegistry(t)
+	workDir := t.TempDir()
+	r.WorkDir = workDir
+	shared := filepath.Join(workDir, "Shared")
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatalf("mkdir shared: %v", err)
+	}
+	real := filepath.Join(shared, "real.txt")
+	if err := os.WriteFile(real, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write real: %v", err)
+	}
+	link := filepath.Join(shared, "link.txt")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	big := filepath.Join(shared, "big.bin")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatalf("create big: %v", err)
+	}
+	if err := f.Truncate(101 * 1024 * 1024); err != nil {
+		t.Fatalf("truncate big: %v", err)
+	}
+	_ = f.Close()
+	tool := r.MessagingMCPTools()[0]
+	for name, files := range map[string][]any{
+		"missing":      {"Shared/nope.txt"},
+		"outside":      {"/etc/hostname"},
+		"symlink":      {"Shared/link.txt"},
+		"over the cap": {"Shared/big.bin"},
+		"no work dir":  nil, // set below
+	} {
+		args := map[string]any{"connection": connectionID, "place": "c1", "text": "hi", "files": files}
+		if name == "no work dir" {
+			r.WorkDir = ""
+			args["files"] = []any{"Shared/real.txt"}
+		} else {
+			r.WorkDir = workDir
+		}
+		if _, err := tool.Call(context.Background(), args); err == nil {
+			t.Fatalf("%s: want a tool error", name)
+		}
+	}
+}
