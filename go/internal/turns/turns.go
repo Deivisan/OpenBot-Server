@@ -19,8 +19,7 @@ import (
 )
 
 // Turn timeouts. DefaultPromptTimeout is the prompt timeout when the
-// caller names none: 240s, the harness (e2e startTurn) and daemon
-// acpRelay value. MaxPromptTimeout caps a caller-supplied timeout at
+// caller names none: 240s, the harness (e2e startTurn) value. MaxPromptTimeout caps a caller-supplied timeout at
 // 600s, the queue per-turn cap. InterruptWait is how long Interrupt
 // waits for a cancelled turn to unwind (harness parity, 10s).
 const (
@@ -441,8 +440,8 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		}
 	})
 	client.SetTurnContext(acp.TurnContext{AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Cwd: d.workDir})
-	// The agent's own model wins over the shared session default
-	// (daemon acpRelay parity); a switch failure never blocks the turn.
+	// The agent's own model wins over the shared session default;
+	// a switch failure never blocks the turn.
 	if model, err := d.store.AgentModel(ctx, rec.agentID); err == nil && model != "" {
 		if _, err := client.EnsureSession(ctx, d.workDir); err == nil {
 			if _, err := client.SetModel(ctx, model, d.workDir); err != nil {
@@ -544,8 +543,8 @@ func (rec *turnRecord) partialText() string {
 }
 
 // RunOnceAgent runs one turn on the agent's current thread (agent id
-// when it has none) and returns the reply. The live-voice relay uses
-// it: a relay ask is a turn like any other, persisted and evented.
+// when it has none) and returns the reply. The ask is a turn like any
+// other, persisted and evented.
 func (d *Driver) RunOnceAgent(ctx context.Context, agentID, text string, opts RunOptions) (string, error) {
 	threadID, err := d.store.RequireAgent(ctx, agentID)
 	if err != nil || threadID == "" {

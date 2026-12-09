@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
-	"time"
 )
 
 // TestNewWiresProducers builds a daemon in a temp userData dir and
@@ -39,7 +38,7 @@ func TestNewWiresProducers(t *testing.T) {
 			t.Errorf("capabilities %v: %s not announced", router.Capabilities(), cap)
 		}
 	}
-	for _, cap := range []string{"connectors-v1", "whatsapp-connector-v1", "live-voice-v1", "push-notifications-android-v1"} {
+	for _, cap := range []string{"connectors-v1", "whatsapp-connector-v1", "push-notifications-android-v1"} {
 		if announced[cap] {
 			t.Errorf("capability %q announced, want unannounced", cap)
 		}
@@ -67,31 +66,5 @@ func TestNewWiresProducers(t *testing.T) {
 	res = router.Dispatch(ctx, "POST", "/v1/nope", json.RawMessage(`{}`))
 	if res.Status != 404 {
 		t.Errorf("unknown route status = %d, want 404", res.Status)
-	}
-
-	// The live-voice Ready probe settles (no Codex binary here, so it
-	// refuses) without blocking New.
-	deadline := time.Now().Add(10 * time.Second)
-	for !d.LiveVoiceReady() && time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !d.LiveVoiceReady() {
-		t.Error("live-voice probe did not settle in 10s")
-	}
-	if announced["live-voice-v1"] {
-		t.Error("live-voice-v1 announced without a signed-in account")
-	}
-}
-
-// TestACPRelayEmptyRequest refuses an empty ask without spawning a client.
-func TestACPRelayEmptyRequest(t *testing.T) {
-	d, err := New(Config{Version: "0.0.1-test", UserData: t.TempDir(), WorkDir: t.TempDir()})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer d.Close()
-	relay := &acpRelay{driver: d.turns}
-	if _, err := relay.Ask(context.Background(), "agent-1", "   ", nil); err == nil {
-		t.Error("empty Ask: want an error")
 	}
 }

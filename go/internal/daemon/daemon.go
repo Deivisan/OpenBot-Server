@@ -8,12 +8,12 @@
 // Wiring state (2026-12-08): session-settings, speech, connectors and
 // push are attached; the turn driver is attached too (task/queue/
 // messages routes announced, the queue drain restarted at boot and the
-// routines scheduler running); live voice attaches asynchronously once
-// its Ready probe reports a signed-in ChatGPT account, and its relay
-// now delegates to the driver instead of running its own ACP turn; the
-// Signal bridge and the account client do not exist yet, so the router
-// is not reachable from a phone — the daemon serves the control socket
-// only until the bridge lane lands. The push registration routes are
+// routines scheduler running). Live voice was removed from scope on
+// 2026-12-08 (owner decision, commit 84d22ff): the ChatGPT Go account
+// gets 404 on the Codex realtime endpoint, so no Codex relay exists
+// here; the Signal bridge does not exist yet, so the router is not
+// reachable from a phone — the daemon serves the control socket only
+// until the bridge lane lands. The push registration routes are
 // declared but unserved for the same reason: the handler needs the
 // peer/session context the bridge carries, which the Router does not
 // have yet.
@@ -26,9 +26,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
 	"github.com/Deivisan/OpenBot-Server/go/internal/connectors"
@@ -70,19 +68,14 @@ type Daemon struct {
 	routines   *routines.Store
 	vault      *vault.Vault
 	files      *files.Store
-	liveVoice  *voice.LiveVoice
 	turns      *turns.Driver
 	scheduler  *routines.Scheduler
 
 	// ctx is the daemon lifetime: the queue drain workers and the
 	// routines scheduler loop run under it, and Close cancels it.
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	// liveVoiceDone closes when the Ready probe settles (attached or
-	// refused); the daemon never blocks startup on it.
-	liveVoiceDone chan struct{}
-	closeOnce     sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closeOnce sync.Once
 }
 
 func (d *Daemon) logf(format string, args ...any) {
@@ -94,21 +87,11 @@ func (d *Daemon) logf(format string, args ...any) {
 }
 
 // Router is the Team API dispatcher (for the bridge, once it lands, and
-// for tests). Live voice routes attach asynchronously; see New.
+// for tests).
 func (d *Daemon) Router() *teamapi.Router { return d.router }
 
 // UserData is the userData directory the daemon opened.
 func (d *Daemon) UserData() string { return d.userData }
-
-// LiveVoiceReady reports whether the Ready probe settled.
-func (d *Daemon) LiveVoiceReady() bool {
-	select {
-	case <-d.liveVoiceDone:
-		return true
-	default:
-		return false
-	}
-}
 
 // New assembles the host. A producer that fails to construct is logged
 // and skipped (its routes stay honest-400 / unannounced) — a missing
@@ -130,10 +113,9 @@ func New(cfg Config) (*Daemon, error) {
 		return nil, fmt.Errorf("daemon: open store: %w", err)
 	}
 	d := &Daemon{
-		cfg:           cfg,
-		userData:      userData,
-		db:            db,
-		liveVoiceDone: make(chan struct{}),
+		cfg:      cfg,
+		userData: userData,
+		db:       db,
 	}
 	d.sqlStore = teamapi.NewSQLStore(db)
 	d.router = teamapi.NewRouter(d.sqlStore, cfg.Version)
@@ -248,40 +230,10 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	d.files = files.New(userData)
 
-	// Live voice: the relay runs one ACP turn per ask_agent call
-	// through the turn driver (see acpRelay); events go to the log
-	// until the bridge owns the event stream. Ready runs in the
-	// background: the routes attach only on a signed-in ChatGPT
-	// account, never at startup cost.
-	d.liveVoice = voice.NewLiveVoice(voice.LiveVoiceOptions{
-		Relay: &acpRelay{driver: d.turns, logf: d.logf},
-		Emit: func(ev voice.Event) {
-			d.logf("daemon: live-voice event: %+v", ev)
-		},
-	})
-	go d.probeLiveVoice()
-
 	return d, nil
 }
 
-// probeLiveVoice runs the Codex Ready probe once (30s cap) and attaches
-// the live-voice routes only on success. A missing binary, no account
-// or an API-key account all refuse honestly and leave the capability
-// unannounced.
-func (d *Daemon) probeLiveVoice() {
-	defer close(d.liveVoiceDone)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	account, err := d.liveVoice.Ready(ctx)
-	if err != nil {
-		d.logf("daemon: live voice not ready: %v", err)
-		return
-	}
-	d.router.WithLiveVoice(d.liveVoice, d.sqlStore, d.userData)
-	d.logf("daemon: live voice ready (account type %s); routes attached", account.Type)
-}
-
-// Close releases the store, the ACP client and the live-voice sessions.
+// Close releases the store and the ACP client.
 // The daemon context goes first (the scheduler loop and the drain
 // workers stop), then the driver interrupts any turn in flight.
 func (d *Daemon) Close() {
@@ -291,9 +243,6 @@ func (d *Daemon) Close() {
 		}
 		if d.turns != nil {
 			d.turns.Close()
-		}
-		if d.liveVoice != nil {
-			d.liveVoice.Close()
 		}
 		if d.acp != nil {
 			d.acp.Shutdown()
@@ -365,44 +314,4 @@ func (l pushLogger) Warn(msg string, args ...any) {
 	if l.logf != nil {
 		l.logf("push: "+msg, args...)
 	}
-}
-
-// acpRelay is the live-voice ask_agent delegation: one user request
-// becomes one ACP turn on the agent, through the turn driver. A relay
-// ask is a turn like any other: it takes the agent's turn slot (a busy
-// agent answers turn_busy instead of running a second turn), the user
-// message and the answer are persisted in the agent's current thread,
-// and the turn events go to the daemon log until the bridge owns the
-// event stream. The agent must exist in the store; the old relay ran
-// the turn even for an unknown agent, the driver does not.
-type acpRelay struct {
-	driver *turns.Driver
-	logf   func(format string, args ...any)
-}
-
-func (r *acpRelay) Ask(ctx context.Context, agentID, request string, heard []voice.HeardLine) (string, error) {
-	if strings.TrimSpace(request) == "" {
-		for i := len(heard) - 1; i >= 0; i-- {
-			if heard[i].Role == "user" && strings.TrimSpace(heard[i].Text) != "" {
-				request = heard[i].Text
-				break
-			}
-		}
-	}
-	if strings.TrimSpace(request) == "" {
-		return "", errors.New("daemon: empty relay request")
-	}
-	return r.turn(ctx, agentID, request)
-}
-
-func (r *acpRelay) Summarize(ctx context.Context, agentID, prompt string) (string, error) {
-	return r.turn(ctx, agentID, prompt)
-}
-
-func (r *acpRelay) turn(ctx context.Context, agentID, text string) (string, error) {
-	reply, err := r.driver.RunOnceAgent(ctx, agentID, text, turns.RunOptions{})
-	if err != nil && r.logf != nil {
-		r.logf("daemon: relay turn for agent %s failed: %v", agentID, err)
-	}
-	return reply, err
 }

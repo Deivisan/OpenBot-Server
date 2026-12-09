@@ -12,8 +12,7 @@ import (
 
 // Turn text and timeout bounds: the contract string(100_000) bound in
 // UTF-16 units, the default prompt timeout the routes wait for (240s,
-// harness + daemon acpRelay parity) and the cap for a caller-supplied
-// timeout (600s, the queue per-turn cap).
+// harness parity) and the cap for a caller-supplied timeout (600s, the queue per-turn cap).
 const (
 	maxTurnTextLength  = 100_000
 	defaultTurnTimeout = 240 * time.Second

@@ -3,7 +3,7 @@
 //
 // It is the production port of the e2e harness glue
 // (internal/e2e/host.go startTurn/interruptTurn/insertMessage): a fresh
-// ACP client per turn (the harness and daemon acpRelay pattern),
+// ACP client per turn (the harness pattern),
 // streaming chunks as events, the user message persisted before the
 // prompt and the assistant answer after it, `turn-completed` at the
 // end. The harness's fake Signal gateway and stub ACP are not here —
@@ -38,7 +38,6 @@
 //     and `botId` (the Rust wire convention) with the same value; the
 //     `error` retry frame is queue.FailureEvents verbatim (`botId`
 //     only), shared with the queue worker path.
-//   - The default prompt timeout is 240s (harness + daemon acpRelay
-//     parity); the Rust send_chat defaults to 180s. A body timeout
+//   - The default prompt timeout is 240s (harness parity); the Rust send_chat defaults to 180s. A body timeout
 //     overrides it, capped at 600s.
 package turns

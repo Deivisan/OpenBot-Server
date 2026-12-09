@@ -127,8 +127,7 @@ type CapabilityDef struct {
 // Router dispatches Team API requests against the route table.
 //
 // The table mutates after construction: the daemon attaches producers
-// (WithSessionSettings/WithSpeech/WithLiveVoice/AddRoutes) at startup,
-// and live voice attaches later still, when its Ready probe succeeds.
+// (WithSessionSettings/WithSpeech/AddRoutes) at startup.
 // A RWMutex guards routes and defs so a late attach is safe while the
 // bridge dispatches: lookup copies the Route value under RLock and the
 // handler runs after the lock is released.
@@ -432,22 +431,6 @@ func capabilityDefs() []CapabilityDef {
 				{Method: "POST", Path: "/v1/routines-once/list"},
 				{Method: "POST", Path: "/v1/routines-once/create"},
 				{Method: "POST", Path: "/v1/routines-once/update"},
-			},
-			Announced: false,
-		},
-		{
-			Name: "live-voice-v1",
-			Routes: []RouteRef{
-				{Method: "POST", Path: "/v1/live-voice/start"},
-				{Method: "POST", Path: "/v1/live-voice/stop"},
-			},
-			Announced: false,
-		},
-		{
-			Name: "live-voice-account-v1",
-			Routes: []RouteRef{
-				{Method: "GET", Path: "/v1/admin/providers/accounts/live-voice"},
-				{Method: "POST", Path: "/v1/admin/providers/accounts/live-voice/update"},
 			},
 			Announced: false,
 		},

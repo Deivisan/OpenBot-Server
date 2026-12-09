@@ -42,13 +42,13 @@
 //     is announced for it. The cloud path renders through the
 //     ElevenLabs adapter; the local path honestly reports
 //     runtime-unavailable.
-//   - Live voice is the Codex relay in livevoice.go (P3 addendum item
-//     5, Server #23): one `codex app-server` process per session,
-//     thread/realtime/* with the phone's SDP, transcript deltas, and
-//     the ask_agent bridge to the opencode agent. Codex is voice-only
-//     here — never an agent/chat provider. The routes stay honest-400
-//     and live-voice-v1 unannounced until LiveVoice.Ready reports a
-//     signed-in ChatGPT account (see Router.WithLiveVoice).
+//   - Live voice was removed from scope on 2026-12-08 (owner
+//     decision, commit 84d22ff in docs/go-wave2-scope-addendum.md):
+//     the ChatGPT Go account gets 404 on the Codex realtime
+//     endpoint, so the Codex relay (P3 addendum item 5, Server #23)
+//     was deleted from this package, its routes and capabilities
+//     from the Team API, and its wiring from the daemon. The
+//     opencode-only rule stands with no exception.
 //   - Voice-server remote dictation is unwired (no settings surface
 //     here) — same as the Bun host.
 //
