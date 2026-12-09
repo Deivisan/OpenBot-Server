@@ -39,7 +39,8 @@
 //     code (only the user code and the verification URI are loggable).
 //   - No real credential appears in tests: the GitHub flow is tested
 //     against an httptest server and the token store is in-memory or a
-//     temp-dir file.
-//     against an httptest server and the token store is in-memory or a
-//     temp-dir file.
+//     temp-dir file. Disconnect revokes the Slack bot token via
+//     auth.revoke (best-effort, before the sealed credentials are
+//     cleared), through Registry.SlackAPI; Discord and Telegram have
+//     no token to revoke on disconnect.
 package connectors

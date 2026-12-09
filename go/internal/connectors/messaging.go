@@ -286,6 +286,14 @@ type Registry struct {
 	// tokens). Nil means memory-only: Complete keeps the token for
 	// the process lifetime and a restart drops the connection.
 	CredentialStore MessagingCredentialStore
+	// SlackAPI is the Slack Web API client used to revoke the bot
+	// token on disconnect (Bun: auth.revoke, best-effort, before the
+	// credentials are cleared). Nil means no revoke attempt:
+	// Disconnect only deletes locally.
+	SlackAPI *SlackWebAPI
+	// Logf logs best-effort failures the way Bun warns on a failed
+	// revoke. Nil means silent.
+	Logf func(format string, args ...any)
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 
@@ -639,15 +647,24 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 }
 
 // Disconnect removes a workspace connection, its driver, its token
-// and its sealed credentials. The store entry goes first: a store
-// failure aborts the disconnect (like the GitHub disconnect), so a
-// token on disk cannot outlive the connection in memory.
+// and its sealed credentials. For Slack the bot token is revoked at
+// Slack first (auth.revoke, best-effort like the Bun: a revoke
+// failure only warns and never aborts the disconnect), while the
+// token is still known. The store entry goes next: a store failure
+// aborts the disconnect (like the GitHub disconnect), so a token on
+// disk cannot outlive the connection in memory.
 func (r *Registry) Disconnect(ctx context.Context, platform Platform, workspaceID string) error {
 	r.mu.Lock()
 	_, ok := r.connections[platform][workspaceID]
+	token := r.tokens[platform][workspaceID]
 	r.mu.Unlock()
 	if !ok {
 		return errNotFound("messaging workspace not found")
+	}
+	if platform == PlatformSlack && token != "" && r.SlackAPI != nil {
+		if err := r.SlackAPI.RevokeToken(ctx, token); err != nil && r.Logf != nil {
+			r.Logf("connectors: slack auth.revoke failed: %v", err)
+		}
 	}
 	if r.CredentialStore != nil {
 		if err := r.CredentialStore.DeleteCredentials(ctx, messagingConnectionID(platform, workspaceID)); err != nil {
