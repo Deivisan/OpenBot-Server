@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -238,5 +239,90 @@ func TestSchedulerRunNowEmitsRoutinesChanged(t *testing.T) {
 	}
 	if len(changed) != 1 || changed[0] != "agent-1" {
 		t.Fatalf("changed = %v, want [agent-1]", changed)
+	}
+}
+
+// TestSchedulerRunNowOnceRoutine proves a manual test run (RunNow) works
+// on a one-shot routine: it executes with the agent id, inserts a
+// manual run, reports routines-changed, and does NOT retire the
+// one-shot — the Bun test never completes the trigger, so the one-shot
+// still fires at its scheduled time afterwards.
+func TestSchedulerRunNowOnceRoutine(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	created := saveDueOnceRoutine(t, s, "agent-1", nil)
+	exec := &fakeExecutor{}
+	sch := NewScheduler(s, exec)
+	var changed []string
+	sch.OnChanged = func(agentID string) { changed = append(changed, agentID) }
+
+	run, err := sch.RunNow(ctx, "agent-1", created.ID)
+	if err != nil {
+		t.Fatalf("RunNow once: %v", err)
+	}
+	if run.Status == nil || *run.Status != "succeeded" {
+		t.Fatalf("run status = %v, want succeeded", run.Status)
+	}
+	if len(exec.calls) != 1 || exec.calls[0].Quiet {
+		t.Fatalf("manual test run must not be quiet (calls=%d)", len(exec.calls))
+	}
+	if exec.calls[0].Kind != "manual" {
+		t.Fatalf("run kind = %q, want manual", exec.calls[0].Kind)
+	}
+	if exec.calls[0].Routine.AgentID == nil || *exec.calls[0].Routine.AgentID != "agent-1" {
+		t.Fatalf("run agent = %v, want agent-1", exec.calls[0].Routine.AgentID)
+	}
+	if len(changed) != 1 || changed[0] != "agent-1" {
+		t.Fatalf("changed = %v, want [agent-1]", changed)
+	}
+	// The one-shot is NOT retired by the manual test: it stays active
+	// and still fires at its scheduled time (Bun parity).
+	loaded, err := s.LoadOnce(ctx, Owner{Kind: "agent", ID: "agent-1"}, created.ID)
+	if err != nil {
+		t.Fatalf("LoadOnce: %v", err)
+	}
+	if !loaded.Active {
+		t.Fatalf("once routine should stay active after a manual test")
+	}
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T00:30:00Z")); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if len(exec.calls) != 2 {
+		t.Fatalf("executor calls = %d after tick, want 2", len(exec.calls))
+	}
+	if !exec.calls[1].Quiet || exec.calls[1].Kind != "scheduled" {
+		t.Fatalf("scheduled run = quiet=%v kind=%q, want quiet scheduled", exec.calls[1].Quiet, exec.calls[1].Kind)
+	}
+}
+
+// TestSchedulerRunNowOnceNotFound proves RunNow 404s an unknown id and a
+// one-shot owned by another agent, and that a retired one-shot can still
+// be tested manually: the Bun test looks the record up with no active
+// filter.
+func TestSchedulerRunNowOnceNotFound(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	created := saveDueOnceRoutine(t, s, "agent-1", nil)
+	exec := &fakeExecutor{}
+	sch := NewScheduler(s, exec)
+
+	if _, err := sch.RunNow(ctx, "agent-1", "no-such-routine"); err == nil {
+		t.Fatal("RunNow unknown id must fail")
+	} else if rerr, ok := err.(*Error); !ok || rerr.Status != http.StatusNotFound {
+		t.Fatalf("RunNow unknown id error = %v, want 404", err)
+	}
+	if _, err := sch.RunNow(ctx, "agent-2", created.ID); err == nil {
+		t.Fatal("RunNow with another agent must fail")
+	} else if rerr, ok := err.(*Error); !ok || rerr.Status != http.StatusNotFound {
+		t.Fatalf("RunNow other-agent error = %v, want 404", err)
+	}
+	if err := s.RetireOnce(ctx, created.ID); err != nil {
+		t.Fatalf("RetireOnce: %v", err)
+	}
+	if _, err := sch.RunNow(ctx, "agent-1", created.ID); err != nil {
+		t.Fatalf("RunNow retired once: %v", err)
+	}
+	if len(exec.calls) != 1 {
+		t.Fatalf("executor calls = %d, want 1", len(exec.calls))
 	}
 }

@@ -2,6 +2,8 @@ package routines
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -249,13 +251,33 @@ func (sch *Scheduler) execute(ctx context.Context, routine Routine, kind string,
 // RunNow runs a routine immediately as a manual test (the `test`
 // endpoint): it inserts a "manual" run with source "test", executes it
 // (not quiet), and returns the finished run's wire value. Mirrors the
-// Rust host's `run_routine_now`. A run row exists even when the turn
-// failed, so the agent's routines changed and OnChanged fires (the Bun
-// scheduler emits `routines-changed` after a manual test too).
+// Rust host's `run_routine_now` and the Bun scheduler's `test`
+// (routine-scheduler.ts): a manual test only creates the run — it never
+// completes the trigger, so a tested one-shot stays active and still
+// fires at its scheduled time. The Bun store is unified, so its test
+// finds a one-shot by id; Go splits recurring and once rows across two
+// tables, so a recurring miss falls back to LoadOnce with the agent as
+// owner (only a not-found falls through — any other load error is
+// returned as-is). The once wire value carries no owner, so the agent
+// id is set on the loaded routine before executing: the executor and
+// the run row both need it, like DueOnce does. A run row exists even
+// when the turn failed, so the agent's routines changed and OnChanged
+// fires (the Bun scheduler emits `routines-changed` after a manual
+// test too).
 func (sch *Scheduler) RunNow(ctx context.Context, agentID, routineID string) (RoutineRun, error) {
 	routine, err := sch.store.LoadRoutine(ctx, agentID, routineID)
 	if err != nil {
-		return RoutineRun{}, err
+		var rerr *Error
+		if !errors.As(err, &rerr) || rerr.Status != http.StatusNotFound {
+			return RoutineRun{}, err
+		}
+		once, loadErr := sch.store.LoadOnce(ctx, Owner{Kind: "agent", ID: agentID}, routineID)
+		if loadErr != nil {
+			return RoutineRun{}, loadErr
+		}
+		routine = once
+		routine.AgentID = &agentID
+		routine.BotID = &agentID
 	}
 	source := "test"
 	runID, err := sch.execute(ctx, routine, "manual", &source, nowRFC3339Millis(), false)
