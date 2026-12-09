@@ -153,7 +153,16 @@ func (e Event) Map() map[string]any {
 		out["turnId"] = e.TurnID
 	}
 	if e.Text != "" {
-		out["text"] = e.Text
+		// The contract `error` event carries its human text as
+		// `message` (ipc-agent-events AgentErrorEvent; the client
+		// validator requires a string `message` — a `text` key made
+		// every turn-failure frame malformed and dropped the peer).
+		// Every other event type keeps the harness `text` key.
+		if e.Type == "error" {
+			out["message"] = e.Text
+		} else {
+			out["text"] = e.Text
+		}
 	}
 	if e.Status != "" {
 		out["status"] = e.Status

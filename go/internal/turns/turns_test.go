@@ -181,7 +181,7 @@ CREATE TABLE projection_thread_messages (
 	message_id TEXT, thread_id TEXT, turn_id TEXT, author TEXT,
 	status TEXT, created_at TEXT, ordinal INTEGER, group_start TEXT,
 	group_first INTEGER, group_id TEXT, turn_rank INTEGER,
-	message_json TEXT, item_type TEXT,
+	message_json TEXT, item_type TEXT, last_event_sequence INTEGER NOT NULL,
 	PRIMARY KEY (thread_id, message_id)
 );
 `
@@ -717,6 +717,20 @@ func TestStartTurnFailed(t *testing.T) {
 	}
 	if errs[0].Code != "turn_failed" || errs[0].Retry == nil {
 		t.Fatalf("error event = %+v, want code turn_failed with a retry card", errs[0])
+	}
+	// Wire shape (device regression): the contract `error` event
+	// requires a string `message`; emitting the harness `text` key
+	// made the client reject the frame as malformed and drop the
+	// peer on every failed turn.
+	wire := errs[0].Map()
+	if wire["message"] != errs[0].Text || wire["message"] == "" {
+		t.Fatalf("error wire message = %v, want the event text %q", wire["message"], errs[0].Text)
+	}
+	if _, present := wire["text"]; present {
+		t.Fatalf("error wire carries harness text key: %v", wire)
+	}
+	if wire["code"] != "turn_failed" {
+		t.Fatalf("error wire code = %v, want turn_failed", wire["code"])
 	}
 	completed := log.ofType("turn-completed")
 	if len(completed) != 1 || completed[0].Status != StatusFailed {
