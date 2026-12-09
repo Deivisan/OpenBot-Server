@@ -374,6 +374,16 @@ func TestSQLStoreTurnWrites(t *testing.T) {
 	if got, err := s.FirstTaskThread(ctx, "a1"); err != nil || got != threadID {
 		t.Fatalf("FirstTaskThread = %q (%v), want %q", got, err, threadID)
 	}
+	// Legacy agent with no registry row: falls back to the agent's
+	// own thread_id (device: 5 of 8 Bun-created agents have no
+	// registry row and their sends 404ed agent_not_found).
+	if _, err := s.db.Exec(ctx, `INSERT INTO projection_agents (agent_id, thread_id, model, updated_at, agent_json, sort_order)
+		VALUES ('legacy1', 'th-legacy', 'opencode-go/muse-ember-1.1-free', '2026-12-08T00:00:00Z', '{"id":"legacy1"}', 9)`); err != nil {
+		t.Fatalf("insert legacy agent: %v", err)
+	}
+	if got, err := s.FirstTaskThread(ctx, "legacy1"); err != nil || got != "th-legacy" {
+		t.Fatalf("FirstTaskThread legacy = %q (%v), want th-legacy", got, err)
+	}
 	// The task reads back as idle with the given title.
 	task, err := s.TaskRow(ctx, "a1", taskID)
 	if err != nil {

@@ -228,10 +228,21 @@ func markConversationRead(store Store) Handler {
 		}
 		return Result{Status: http.StatusOK, Body: conversationReadWire{
 			UnreadCount:          state.UnreadCount,
-			FirstUnreadMessageID: state.FirstUnreadMessageID,
-			ThroughMessageID:     state.ThroughMessageID,
+			FirstUnreadMessageID: clampReadID(state.FirstUnreadMessageID),
+			ThroughMessageID:     clampReadID(state.ThroughMessageID),
 		}}, nil
 	}
+}
+
+// clampReadID projects a stored message id onto the client
+// validator bound (identifier ≤128 UTF-16 units): an overlong or
+// malformed stored id answers null instead of poisoning the whole
+// read-state response.
+func clampReadID(id *string) *string {
+	if id == nil || utf16Len(*id) > 128 {
+		return nil
+	}
+	return id
 }
 
 // conversationReads serves GET /v1/agents/conversation-reads (Bun

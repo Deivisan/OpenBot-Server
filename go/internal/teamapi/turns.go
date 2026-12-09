@@ -709,11 +709,11 @@ func agentMessages(d TurnDriver) Handler {
 		}
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		var turnID, status, reply string
+		var turnID, status string
 		if len(drafts) > 0 {
-			turnID, status, reply, err = d.SendMessageWithFiles(ctx, agentID, text, drafts, timeout)
+			turnID, status, _, err = d.SendMessageWithFiles(ctx, agentID, text, drafts, timeout)
 		} else {
-			turnID, status, reply, err = d.SendMessage(ctx, agentID, text, timeout)
+			turnID, status, _, err = d.SendMessage(ctx, agentID, text, timeout)
 		}
 		if err != nil {
 			if rpcErr, ok := err.(*Error); ok {
@@ -723,7 +723,25 @@ func agentMessages(d TurnDriver) Handler {
 		}
 		switch status {
 		case "completed", "interrupted":
-			return Result{Status: http.StatusOK, Body: map[string]any{"id": turnID, "status": status, "text": reply}}, nil
+			// Wire receipt (Bun route-agent-conversation.ts answers
+			// 202 with {messageId, deliveries}); the phone's core
+			// codec requires exactly that shape — the harness
+			// {id,status,text} body made every successful turn an
+			// invalid HTTP response and dropped the peer. The
+			// reply text itself rides the turn events/sync log.
+			// The driver mirrors the user message id in the turn
+			// id (send_chat parity), and the single delivery is
+			// the agent's own, already finished.
+			return Result{Status: http.StatusAccepted, Body: map[string]any{
+				"messageId": turnID,
+				"deliveries": []any{map[string]any{
+					"id":               turnID,
+					"recipientBotId":   agentID,
+					"recipientAgentId": agentID,
+					"status":           status,
+					"position":         1,
+				}},
+			}}, nil
 		default:
 			return Result{}, &Error{Code: "host_error", Message: "turn ended with status " + status, Status: 500}
 		}

@@ -82,7 +82,9 @@ func TestPromptsExtProjectTurnEventForPeer(t *testing.T) {
 		if !reflect.DeepEqual(got, payload) {
 			t.Fatalf("projected %v, want untouched %v", got, payload)
 		}
-		if got["type"] != "turn-completed" || got["answersUser"] != true || got["origin"] != OriginAgent {
+		if got["type"] != "turn-completed" || got["answersUser"] != true || got["origin"] != "bot" {
+			// Wire origin is "bot": the internal OriginAgent sender
+			// kind maps to the transport enum {user,routine,bot,unknown}.
 			t.Fatalf("untouched payload lost fields: %v", got)
 		}
 	})

@@ -519,8 +519,9 @@ func TestStartTurnOriginEvent(t *testing.T) {
 	if len(agent) != 1 || agent[0].Origin != OriginAgent || agent[0].AnswersUser {
 		t.Fatalf("turn-completed = %+v, want one agent turn without answersUser", agent)
 	}
-	if got := agent[0].Map()["origin"]; got != OriginAgent {
-		t.Fatalf("wire origin = %v, want agent", got)
+	if got := agent[0].Map()["origin"]; got != "bot" {
+		// Wire enum maps the internal agent origin to "bot".
+		t.Fatalf("wire origin = %v, want bot", got)
 	}
 	if _, ok := agent[0].Map()["answersUser"]; ok {
 		t.Fatal("wire has answersUser, want none when the turn does not answer the user")
@@ -843,6 +844,71 @@ func TestSendMessage(t *testing.T) {
 	}
 	if _, _, _, err := d.SendMessage(ctx, "nope", "hello", 0); !errors.Is(err, ErrAgentNotFound) {
 		t.Fatalf("unknown agent SendMessage err = %v, want ErrAgentNotFound", err)
+	}
+}
+
+// TestSendMessageLandsInCurrentThread pins the thread selection: a
+// plain agent send must land in the agent's CURRENT thread
+// (projection_agents.thread_id, what the app's main chat reads),
+// not the newest registry task — when they diverge (device:
+// Deivinho Home), replies split into side topics.
+func TestSendMessageLandsInCurrentThread(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	for _, stmt := range strings.Split(turnsSchema, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if _, err := db.Exec(ctx, stmt); err != nil {
+			t.Fatalf("create schema: %v", err)
+		}
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, query, args...); err != nil {
+			t.Fatalf("fixture exec %q: %v", query, err)
+		}
+	}
+	exec(`INSERT INTO projection_agents (agent_id, thread_id, model, updated_at, agent_json, sort_order)
+		VALUES ('a1', 'th-main', 'opencode/test-model', '2026-12-08T00:00:00Z', '{"id":"a1","name":"Rodin","threadId":"th-main"}', 1)`)
+	exec(`INSERT INTO projection_agent_threads
+		(thread_id, agent_id, legacy_task_id, origin, title, title_source, outcome, error, created_at, updated_at, archived_at, last_event_sequence, branch_source_thread_id, branch_source_message_id, branch_through_message_id, routine_id)
+		VALUES ('th-main', 'a1', NULL, 'user', 'Main', 'auto', NULL, NULL, '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z', NULL, 3, NULL, NULL, NULL, NULL),
+		       ('th-newer', 'a1', NULL, 'user', 'Newer task', 'auto', NULL, NULL, '2026-12-08T01:00:00Z', '2026-12-08T01:00:00Z', NULL, 3, NULL, NULL, NULL, NULL)`)
+	exec(`INSERT INTO projection_threads
+		(thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence)
+		VALUES ('th-main', 'a1', 'Main', NULL, '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z', 3),
+		       ('th-newer', 'a1', 'Newer task', NULL, '2026-12-08T01:00:00Z', '2026-12-08T01:00:00Z', 3)`)
+
+	s := teamapi.NewSQLStore(db)
+	d, _ := newTestDriver(t, s, "reply")
+	if _, status, _, err := d.SendMessage(ctx, "a1", "hello main", 0); err != nil || status != StatusCompleted {
+		t.Fatalf("SendMessage = (%q, %v), want completed", status, err)
+	}
+	count := func(threadID string) int {
+		rows, err := db.Query(ctx, "SELECT COUNT(*) AS n FROM projection_thread_messages WHERE thread_id = ?", threadID)
+		if err != nil || len(rows) == 0 {
+			t.Fatalf("count messages in %s: %v", threadID, err)
+		}
+		switch n := rows[0]["n"].(type) {
+		case int64:
+			return int(n)
+		case float64:
+			return int(n)
+		}
+		return 0
+	}
+	if got := count("th-main"); got != 2 {
+		t.Fatalf("main thread messages = %d, want 2 (user+assistant)", got)
+	}
+	if got := count("th-newer"); got != 0 {
+		t.Fatalf("newer task thread messages = %d, want 0 (send must land in current thread)", got)
 	}
 }
 

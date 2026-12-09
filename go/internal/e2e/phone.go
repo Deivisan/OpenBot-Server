@@ -628,6 +628,14 @@ func (p *Phone) SendMessage(agentID, text, marker string) (string, error) {
 						if b, err := json.Marshal(res["body"]); err == nil && strings.Contains(string(b), marker) {
 							return "rpc", nil
 						}
+						// Contract receipt {messageId, deliveries}:
+						// the reply text rides turn events/sync, not
+						// the receipt (Bun 202 shape). Accept it;
+						// callers verify the marker via the
+						// conversation page.
+						if b, err := json.Marshal(res["body"]); err == nil && strings.Contains(string(b), `"messageId"`) {
+							return "rpc", nil
+						}
 					}
 					// RPC answered but the marker was not in it; keep
 					// watching events for a short grace window.

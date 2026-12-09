@@ -190,7 +190,14 @@ func (e Event) Map() map[string]any {
 	// and only when true (the contract type is `answersUser?: true`).
 	if e.Type == "turn-started" || e.Type == "turn-completed" {
 		if e.Origin != "" {
-			out["origin"] = e.Origin
+			// Wire enum is {user,routine,bot,unknown}: the internal
+			// "agent" origin (teammate sender kind) must ride as
+			// "bot" or the transport codec rejects the frame.
+			origin := e.Origin
+			if origin == "agent" {
+				origin = "bot"
+			}
+			out["origin"] = origin
 		}
 	}
 	if e.Type == "turn-completed" && e.AnswersUser {
@@ -1157,12 +1164,29 @@ func (d *Driver) StopTask(ctx context.Context, agentID, taskID string) error {
 // SendMessage runs one chat message on the agent's newest live task
 // (harness refMessages parity: no live task is 404 agent_not_found)
 // and waits for the turn. The caller answers `{id, status, text}`.
+// agentCurrentThread resolves where a plain agent send lands: the
+// agent's CURRENT thread (projection_agents.thread_id, the thread
+// the app's main chat reads), not the newest registry task. Using
+// the newest registry thread split replies into side topics
+// whenever the two diverged (device: Deivinho Home). An agent with
+// no current thread yet falls back to the newest live task.
+func (d *Driver) agentCurrentThread(ctx context.Context, agentID string) (string, error) {
+	threadID, err := d.store.RequireAgent(ctx, agentID)
+	if err != nil {
+		return "", err
+	}
+	if threadID != "" {
+		return threadID, nil
+	}
+	return d.store.FirstTaskThread(ctx, agentID)
+}
+
 func (d *Driver) SendMessage(ctx context.Context, agentID, text string, timeout time.Duration) (turnID, status, reply string, err error) {
 	text, err = validateText(text)
 	if err != nil {
 		return "", "", "", err
 	}
-	threadID, err := d.store.FirstTaskThread(ctx, agentID)
+	threadID, err := d.agentCurrentThread(ctx, agentID)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -1220,7 +1244,7 @@ func (d *Driver) SendMessageWithFiles(ctx context.Context, agentID, text string,
 	if _, err := validateTurnText(text, len(attachments) > 0); err != nil {
 		return "", "", "", err
 	}
-	threadID, err := d.store.FirstTaskThread(ctx, agentID)
+	threadID, err := d.agentCurrentThread(ctx, agentID)
 	if err != nil {
 		return "", "", "", err
 	}

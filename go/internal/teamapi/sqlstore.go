@@ -392,11 +392,12 @@ func (s *SQLStore) ReopenTask(ctx context.Context, agentID, threadID string) err
 // (refMessages resolves ListTasks[0]) without materialising the task
 // list. A database without the registry reads as no live task.
 func (s *SQLStore) FirstTaskThread(ctx context.Context, agentID string) (string, error) {
-	if _, err := s.RequireAgent(ctx, agentID); err != nil {
+	agentThreadID, err := s.RequireAgent(ctx, agentID)
+	if err != nil {
 		return "", err
 	}
 	if !s.tableExists(ctx, "projection_agent_threads") {
-		return "", nil
+		return agentThreadID, nil
 	}
 	rows, err := s.db.Query(ctx,
 		`SELECT thread_id FROM projection_agent_threads
@@ -406,7 +407,11 @@ func (s *SQLStore) FirstTaskThread(ctx context.Context, agentID string) (string,
 		return "", err
 	}
 	if len(rows) == 0 {
-		return "", nil
+		// Legacy agents (created before the registry existed, or by
+		// the Bun host without a registry row) keep their current
+		// thread only in projection_agents.thread_id: sending to
+		// them must resolve that thread, not 404 agent_not_found.
+		return agentThreadID, nil
 	}
 	return rowString(rows[0], "thread_id"), nil
 }

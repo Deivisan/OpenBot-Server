@@ -512,12 +512,22 @@ func TestTurnDriverMessagesRoute(t *testing.T) {
 	router := wiredTurnRouter(t, driver)
 
 	res := dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"hi","timeout_s":5}`)
-	if res.Status != 200 {
-		t.Fatalf("messages status = %d, want 200 (%v)", res.Status, res.Body)
+	if res.Status != 202 {
+		t.Fatalf("messages status = %d, want 202 (%v)", res.Status, res.Body)
 	}
+	// Wire receipt (Bun 202 {messageId, deliveries}); the harness
+	// {id,status,text} shape failed the phone's core response codec.
 	body, ok := res.Body.(map[string]any)
-	if !ok || body["id"] != "turn-1" || body["status"] != "completed" || body["text"] != "hello" {
-		t.Fatalf("messages body = %+v, want {id, completed, hello}", res.Body)
+	if !ok || body["messageId"] != "turn-1" {
+		t.Fatalf("messages body = %+v, want receipt with messageId turn-1", res.Body)
+	}
+	deliveries, ok := body["deliveries"].([]any)
+	if !ok || len(deliveries) != 1 {
+		t.Fatalf("messages deliveries = %+v, want one delivery", body["deliveries"])
+	}
+	delivery, ok := deliveries[0].(map[string]any)
+	if !ok || delivery["recipientBotId"] != "a1" || delivery["status"] != "completed" {
+		t.Fatalf("messages delivery = %+v, want completed delivery to a1", deliveries[0])
 	}
 	if driver.lastTimeout != 5*time.Second {
 		t.Fatalf("driver timeout = %v, want 5s", driver.lastTimeout)
@@ -525,8 +535,8 @@ func TestTurnDriverMessagesRoute(t *testing.T) {
 
 	// Attachment drafts go through SendMessageWithFiles, with the ids.
 	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"hi","attachmentDraftIds":["att-1","att-2"]}`)
-	if res.Status != 200 {
-		t.Errorf("attachments messages status = %d, want 200 (%v)", res.Status, res.Body)
+	if res.Status != 202 {
+		t.Errorf("attachments messages status = %d, want 202 (%v)", res.Status, res.Body)
 	}
 	if len(driver.calls) == 0 || driver.calls[len(driver.calls)-1] != "messages-with-files" {
 		t.Errorf("attachments messages calls = %v, want messages-with-files last", driver.calls)
@@ -536,8 +546,8 @@ func TestTurnDriverMessagesRoute(t *testing.T) {
 	}
 	// Empty text is allowed with drafts (contract parity).
 	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"","attachmentDraftIds":["att-1"]}`)
-	if res.Status != 200 {
-		t.Errorf("empty text with drafts status = %d, want 200 (%v)", res.Status, res.Body)
+	if res.Status != 202 {
+		t.Errorf("empty text with drafts status = %d, want 202 (%v)", res.Status, res.Body)
 	}
 	// 11 draft ids break the contract bound.
 	var sb strings.Builder
