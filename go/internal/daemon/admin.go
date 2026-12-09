@@ -74,6 +74,11 @@ func (d *Daemon) AttachAdmin() error {
 		},
 	})
 	d.logf("daemon: admin attached: %v", attached)
+	if d.remoteGlue != nil {
+		// The sidebar-folders REF serves the real extras layout;
+		// without it the glue falls back to the empty snapshot.
+		d.remoteGlue.SetExtras(svc)
+	}
 	return nil
 }
 
