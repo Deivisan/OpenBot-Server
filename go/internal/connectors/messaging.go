@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/account"
+	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 )
 
 // Platform is a messaging platform the connectors-v1 contract speaks.
@@ -298,8 +299,8 @@ type Registry struct {
 	// the Signal socket is online and the server granted the
 	// telegram capability (Bun: SignalIngress.telegram.available()).
 	// Nil means no telegram ingress exists on this host, so the
-	// Telegram link is never issued (see Connect). The future
-	// telegram ingress lane wires the live check here.
+	// Telegram link is never issued (see Connect). The daemon wires
+	// the live ingress check here (internal/ingress).
 	TelegramReady func() bool
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
@@ -314,6 +315,23 @@ type Registry struct {
 	// platform and workspace id. A driver reads them through the
 	// registry; the sealed credential store is the durable copy.
 	tokens map[Platform]map[string]string
+	// telegramDeliveries is the bounded record of telegram updates
+	// received on the ingress socket (see NoteTelegramDelivery):
+	// the last 10, newest last. The update bodies are never kept.
+	telegramDeliveries []TelegramDeliveryRecord
+}
+
+// TelegramDeliveryRecord is the registry's record of one telegram
+// update received on the ingress socket. It carries no update body
+// and no link code — only the fact that a delivery arrived, where,
+// and whether it carried a /start link.
+type TelegramDeliveryRecord struct {
+	ChatID      string    `json:"chatId"`
+	BotID       string    `json:"botId"`
+	Linked      bool      `json:"linked"`
+	HasLinkCode bool      `json:"hasLinkCode"`
+	Title       string    `json:"title"`
+	ReceivedAt  time.Time `json:"receivedAt"`
 }
 
 // NewRegistry builds an empty registry.
@@ -545,6 +563,45 @@ const telegramServiceUnavailableText = "OpenBot cannot connect Telegram now. Try
 // ingress exists, so the link is never ready.
 func (r *Registry) telegramReady() bool {
 	return r.TelegramReady != nil && r.TelegramReady()
+}
+
+// NoteTelegramDelivery records one telegram update received on the
+// ingress socket. The daemon wires this as the ingress OnDelivery
+// handler. The record keeps only the delivery summary (chat, bot,
+// linked flag, whether a /start code was present, title, time) and
+// never the update body or the link code itself.
+//
+// This is the "registered/delivered to the registry" step of the
+// ingress: creating the connection from a /start update (matching
+// the code against the minted lease, ensureConnection, credentials,
+// getMe, start) is follow-up work and is not done here.
+func (r *Registry) NoteTelegramDelivery(d ingress.Delivery) {
+	r.mu.Lock()
+	r.telegramDeliveries = append(r.telegramDeliveries, TelegramDeliveryRecord{
+		ChatID:      d.ChatID,
+		BotID:       d.BotID,
+		Linked:      d.Linked,
+		HasLinkCode: d.LinkCode != "",
+		Title:       d.Title,
+		ReceivedAt:  r.now(),
+	})
+	if len(r.telegramDeliveries) > 10 {
+		r.telegramDeliveries = append([]TelegramDeliveryRecord(nil), r.telegramDeliveries[len(r.telegramDeliveries)-10:]...)
+	}
+	r.mu.Unlock()
+	if r.Logf != nil {
+		r.Logf("telegram delivery chat=%s bot=%s linked=%v link=%v", d.ChatID, d.BotID, d.Linked, d.LinkCode != "")
+	}
+}
+
+// TelegramDeliveries returns the recorded telegram deliveries,
+// oldest first.
+func (r *Registry) TelegramDeliveries() []TelegramDeliveryRecord {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]TelegramDeliveryRecord, len(r.telegramDeliveries))
+	copy(out, r.telegramDeliveries)
+	return out
 }
 
 func (r *Registry) mapAuthorizeError(platform Platform, err error) error {

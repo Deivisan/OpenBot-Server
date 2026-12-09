@@ -32,12 +32,14 @@
 // sealed in openbot-messaging-credentials-v1.json (Bun envelope
 // shape) and restored on boot. The Telegram link is only issued
 // when the telegram ingress is ready (Registry.TelegramReady);
-// this host has no telegram ingress yet, so Connect holds the link
-// with a 500 host_error carrying the Bun telegramServiceUnavailable
-// text until the ingress lane wires the live check. Still open: the
-// Signal ingress drivers that would consume the linked-route tickets
-// (IssueSlackRoute/IssueDiscordRoute/IssueTelegramRoute in the account
-// client).
+// the ingress lives in internal/ingress and the daemon wires its
+// Available() here and its OnDelivery to
+// Registry.NoteTelegramDelivery, which records only a bounded
+// delivery summary (no update body, no link code). Creating the
+// connection from a /start update is still follow-up work. Still
+// open: the Signal ingress drivers that would consume the
+// linked-route tickets (IssueSlackRoute/IssueDiscordRoute in the
+// account client; IssueTelegramRoute is consumed by the ingress).
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
 //     code (only the user code and the verification URI are loggable).

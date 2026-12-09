@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"fmt"
 	"github.com/Deivisan/OpenBot-Server/go/internal/account"
+	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
 
@@ -332,5 +334,40 @@ func TestCompleteGrantExpiry(t *testing.T) {
 	sealed := sealGrant(t, slackGrantKind, auth.slackPubKey, *page.Nonce, grant)
 	if accepted, err := r.Complete(context.Background(), PlatformSlack, *page.Nonce, sealed); err != nil || accepted {
 		t.Fatalf("expired pending grant = %v, %v; want accepted=false, nil error", accepted, err)
+	}
+}
+
+func TestNoteTelegramDelivery(t *testing.T) {
+	r := NewRegistry()
+	var logged []string
+	r.Logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	now := time.Now()
+	r.Now = func() time.Time { return now }
+
+	r.NoteTelegramDelivery(ingress.Delivery{
+		ChatID: "-100123", BotID: "123456", Body: []byte(`{"update_id":1}`),
+		Linked: true, LinkCode: "secret-code-12345678901234567890", Title: "DeiviTech",
+	})
+	got := r.TelegramDeliveries()
+	if len(got) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(got))
+	}
+	rec := got[0]
+	if rec.ChatID != "-100123" || rec.BotID != "123456" || !rec.Linked || !rec.HasLinkCode || rec.Title != "DeiviTech" || !rec.ReceivedAt.Equal(now) {
+		t.Fatalf("record = %+v, want the delivery summary", rec)
+	}
+	// The log line and the record never carry the code or the body.
+	for _, line := range logged {
+		if strings.Contains(line, "secret-code") {
+			t.Fatalf("log line leaks the link code: %q", line)
+		}
+	}
+
+	// The record is bounded to the last 10.
+	for i := 0; i < 11; i++ {
+		r.NoteTelegramDelivery(ingress.Delivery{ChatID: fmt.Sprint(i), BotID: "1"})
+	}
+	if got := r.TelegramDeliveries(); len(got) != 10 || got[0].ChatID != "1" || got[9].ChatID != "10" {
+		t.Fatalf("bounded deliveries = %v, want chats 1..10", got)
 	}
 }
