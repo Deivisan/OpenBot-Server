@@ -35,6 +35,7 @@ func (g *Glue) handleAuthInit(peerID string, frame map[string]any) {
 	sessionID := p.sessionID
 	clientFP := p.clientFP
 	hostFP := p.hostFP
+	peerRole := p.role
 	g.mu.Unlock()
 
 	claims, err := g.account.VerifyClientTicket(g.ctx, ticket)
@@ -53,9 +54,23 @@ func (g *Glue) handleAuthInit(peerID string, frame map[string]any) {
 		fail()
 		return
 	}
-	if v, ok := claims["role"].(string); ok && v != "" && v != "owner" && v != "host" {
-		fail()
-		return
+	// The ticket role is the member's team role (owner/admin/member —
+	// the same domain VerifyClientTicket and the Signal peer-ready
+	// decoder enforce). It must agree with the role Signal attested
+	// for this peer; a mismatch means the ticket is not this peer's.
+	// The old check admitted only owner/host, so admin/member peers
+	// could never authenticate even though their tickets verify:
+	// the ticket role is the member role, not the host role (fork
+	// central-auth-manager.ts validates owner/admin/member).
+	if v, ok := claims["role"].(string); ok && v != "" {
+		if v != "owner" && v != "admin" && v != "member" {
+			fail()
+			return
+		}
+		if peerRole != "" && v != peerRole {
+			fail()
+			return
+		}
 	}
 	if v, ok := claims["clientPublicKey"].(string); ok && v != "" && v != clientPubPEM {
 		fail()
