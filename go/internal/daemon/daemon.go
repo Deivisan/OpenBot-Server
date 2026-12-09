@@ -226,7 +226,7 @@ func New(cfg Config) (*Daemon, error) {
 			Runner:   d.turns,
 			TurnLock: d.turns.TurnLock(agentID),
 			OnQueueChanged: func(ctx context.Context, agentID string, snap queue.Snapshot) {
-				d.logf("daemon: queue changed agent=%s deliveries=%d", agentID, len(snap.Deliveries))
+				d.emitQueueChanged(agentID, snap)
 			},
 			// The worker only calls this when the turn did NOT report
 			// its own failure (a timed-out turn): the driver already

@@ -2,8 +2,6 @@ package turns
 
 import (
 	"context"
-
-	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 )
 
 // emitQueueChanged notifies the queue hooks of a queue mutation with
