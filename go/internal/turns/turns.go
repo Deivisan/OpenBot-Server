@@ -19,6 +19,7 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+	"github.com/Deivisan/OpenBot-Server/go/internal/usage"
 )
 
 // Turn timeouts. DefaultPromptTimeout is the prompt timeout when the
@@ -343,6 +344,10 @@ type Driver struct {
 	mcpIdentityMu   sync.Mutex
 	mcpIdentityHook MCPIdentityHook
 
+	// conversationDelta, when attached, streams conversation-delta
+	// events from turn chunks (conversation_delta_tracker.go); nil = off.
+	conversationDelta *ConversationDeltaTracker
+
 	// memoryChangesWriter, when attached, receives the per-turn
 	// memory-changes stamp at finishTurn (memory_changes_apply.go).
 	memoryChangesMu     sync.Mutex
@@ -352,6 +357,12 @@ type Driver struct {
 	turnsExtMu            sync.Mutex
 	modelSwitchErrorHook  func(agentID, model, reason string)
 	routineThreadTurnHook func(ev Event, taskID string)
+}
+
+// AttachConversationDeltaTracker attaches the streaming source the
+// chunk sink feeds; nil detaches (chunks then ride agent_message_chunk only).
+func (d *Driver) AttachConversationDeltaTracker(t *ConversationDeltaTracker) {
+	d.conversationDelta = t
 }
 
 // turnRecord is one turn, running or just finished. Finished records
@@ -679,7 +690,13 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		rec.partial += chunk
 		rec.mu.Unlock()
 		if !rec.quiet {
-			d.emitEvent(Event{Type: "agent_message_chunk", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Text: chunk})
+			ev := Event{Type: "agent_message_chunk", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Text: chunk}
+			d.emitEvent(ev)
+			if d.conversationDelta != nil {
+				if err := d.conversationDelta.ObserveEvent(ctx, ev); err != nil {
+					d.log("turns: conversation delta chunk dropped: %v", err)
+				}
+			}
 		}
 	})
 	// One multiplexed sink: subagent folding (unchanged) plus the
@@ -698,7 +715,11 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 	}
 	reply, stopReason, err := d.promptTurn(ctx, rec, text, opts)
 	d.RecordAgentEventsFinalTurnStarted(ctx, rec)
-	d.RecordAgentEventsFinalPromptUsage(ctx, rec, rec.client.LastPromptUsage(), "")
+	usageResp := rec.client.LastPromptUsage()
+	d.RecordAgentEventsFinalPromptUsage(ctx, rec, usageResp, "")
+	if tokens, _, ok := AgentEventsFinalParsePromptUsage(usageResp); ok {
+		usage.ObserveContextUsagePrompt(rec.agentID, rec.threadID, rec.id, rec.client.SessionID(), tokens)
+	}
 	rec.mu.Lock()
 	partial := rec.partial
 	rec.mu.Unlock()
@@ -725,13 +746,13 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		// reply text.
 		ctx := context.Background()
 		if summaries := d.attachAnswerFiles(ctx, rec, reply); len(summaries) > 0 {
-			if err := d.store.InsertMessageWithAttachments(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply, summaries); err != nil {
+			if err := d.store.InsertMessageWithAttachments(ctx, rec.threadID, ConversationDeltaAssistantMessageID(rec.id), rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply, summaries); err != nil {
 				d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 			} else {
 				d.notifySyncMessageAppended(rec.agentID)
 				d.RecordAgentEventsFinalAssistantMessage(ctx, rec)
 			}
-		} else if err := d.store.InsertMessage(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply); err != nil {
+		} else if err := d.store.InsertMessage(ctx, rec.threadID, ConversationDeltaAssistantMessageID(rec.id), rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply); err != nil {
 			d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		} else {
 			d.notifySyncMessageAppended(rec.agentID)
@@ -762,6 +783,9 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 		ev.Error = result.Err.Error()
 	}
 	d.emitEvent(ev)
+	if d.conversationDelta != nil {
+		d.conversationDelta.ForgetTurn(rec.threadID, rec.id)
+	}
 	d.observeTurnsExtRoutineThreadTurn(ev)
 	if result.Status == StatusFailed && !rec.quiet {
 		errEv, _ := queue.FailureEvents(rec.agentID, queue.Entry{MessageID: rec.id}, rec.id, rec.threadID)

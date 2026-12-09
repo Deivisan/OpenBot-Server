@@ -1,10 +1,10 @@
 ---
 lane: context_usage_producer
-status: in_progress
+status: done
 model: Muse Ember 1.1 Free
 session: ses_da3d36d70ffeDetrn8rRGlzBWS
 host: pc
-updated: 2026-12-09T16:05:00-03:00
+updated: 2026-12-09T16:06:00-03:00
 ---
 
 # Lane context_usage_producer — produtor real de `context-usage-v1` (+ gate de créditos)
@@ -102,3 +102,140 @@ seam (gate pronto e testado).
 - `go/internal/teamapi/context_usage_producer_attach.go` —
   `Router.WithContextUsageProducer`: anuncia context-usage só com
   contexto+base; credits só com produtor declarado.
+
+## Conclusão (2026-12-09)
+
+### Arquivos criados (somente novos, prefixo `context_usage_producer_`)
+
+- `go/internal/usage/context_usage_producer.go` — produtor real:
+  `TurnUsageFact`/`TurnFactsFunc`, store de fatos via
+  `ObservePromptUsage` (+ hook package-level
+  `ObserveContextUsagePrompt`/`SetActiveContextUsageProducer`),
+  `States` (classificação main/thread pelo roster, usage só com
+  janela real, fatos inválidos descartados), `SnapshotBase` real
+  (`AgentEventsFinalBuildSnapshot` sobre store+Driver+Pending),
+  `EmitterOptions`/`Attach`/`WithContextUsageProducer` (injeção por
+  reconstrução + announce) e `EmitOpenBotCreditsChanged` (seam).
+- `go/internal/teamapi/context_usage_producer_attach.go` —
+  `Router.WithContextUsageProducer(deps)`: defs garantidos;
+  `context-usage-v1` só com `ContextReady`; `openbot-credits-events-v1`
+  só com `CreditsReady` (produtor real declarado).
+- Testes: `context_usage_producer_test.go` (usage, 7) e
+  `context_usage_producer_attach_test.go` (teamapi, 2 c/ matriz);
+  herméticos (fakes + SQLite `t.TempDir()`), zero rede/chaves.
+
+### Implementado vs. bloqueado
+
+| Capability | Após fiação | Por quê |
+|---|---|---|
+| `context-usage-v1` | **ANUNCIA** com as linhas 1–3 | estados de fatos reais (prompt usage parseado do `LastPromptUsage`) + base real (`AgentEventsFinalBuildSnapshot`); usage fica `null` (paridade Bun handoff: sem `modelContextWindow`/`thread/tokenUsage/updated` no host) até uma fonte real injetar `WindowTokens` no fato |
+| `openbot-credits-events-v1` | **NÃO anuncia** | sem produtor media/conta no host headless (evidência acima); gate pronto: `CreditsProducer:true` + chamada a `producer.EmitOpenBotCreditsChanged()` anuncia e emite |
+
+Sem as linhas do coordenador, nada muda (Attach nunca é chamado;
+`ObserveContextUsagePrompt` é no-op sem produtor ativo).
+Divergências honestas: (a) tokens são **por prompt**, não total
+de contexto acumulado — `usedTokens` só sai com janela real e
+marcado `estimated:true`; (b) compaction display fica `null`
+(client ACP Go não superficializa eventos de compactação);
+(c) estados via poll de 5 min do emitter (o snapshot imediato do
+`agent_events_apply` não carrega contextStates — território da
+fiação do apply, não desta lane).
+
+### Linhas do coordenador (exatas; âncoras conferidas no disco)
+
+**1. `go/internal/turns/turns.go:701`** — logo após
+`d.RecordAgentEventsFinalPromptUsage(ctx, rec, rec.client.LastPromptUsage(), "")`:
+
+```go
+	if usageTokens, _, usageOK := AgentEventsFinalParsePromptUsage(rec.client.LastPromptUsage()); usageOK {
+		usage.ObserveContextUsagePrompt(rec.agentID, rec.threadID, rec.id, rec.client.SessionID(), usageTokens)
+	}
+```
++ import `"github.com/Deivisan/OpenBot-Server/go/internal/usage"`
+na lista de imports de turns.go (sem ciclo: usage importa só
+teamapi). Sem produtor ativo é no-op.
+
+**2. `go/internal/daemon/daemon.go`** — campo ao lado de
+`usageEmitter` (linha atual 109):
+
+```go
+	// contextUsageProducer feeds context-usage states from real
+	// per-prompt tokens (nil until the remote bridge is built).
+	contextUsageProducer *usage.ContextUsageProducer
+```
+
+**3. `go/internal/daemon/daemon.go:1141-1150`** — substituir o
+bloco atual (comentário + `usage.NewEmitter`) por:
+
+```go
+			d.contextUsageProducer = usage.NewContextUsageProducer(usage.ContextUsageProducerDeps{
+				Store:   d.sqlStore,
+				Driver:  d.turns,
+				Pending: d.turns,
+				// CreditsProducer stays false: no media/account
+				// credits producer exists in this host yet, so
+				// openbot-credits-events-v1 stays unannounced.
+			})
+			var usageAnnounced []string
+			d.usageEmitter, usageAnnounced = d.contextUsageProducer.Attach(d.router, usage.EmitterOptions{
+				Snapshot: opencodeUsageSnapshot,
+				Sink:     d.remoteGlue,
+			})
+			if len(usageAnnounced) > 0 {
+				d.logf("daemon: context usage producer attached: %v", usageAnnounced)
+			}
+```
+(manter o goroutine do ticker logo abaixo como está).
+
+**4. Futuro (não agora):** quando um produtor media/conta real
+existir, ligar `CreditsProducer: true` na linha 3 e chamar
+`d.contextUsageProducer.EmitOpenBotCreditsChanged()` no ponto do
+gasto — aí `openbot-credits-events-v1` anuncia junto.
+
+### Testes executados (PC, focados)
+
+```
+gofmt -w <4 arquivos>                                             # limpo (-l vazio)
+GOMAXPROCS=4 go build ./internal/usage ./internal/turns ./internal/teamapi   # OK
+GOMAXPROCS=4 go vet ./internal/usage ./internal/turns ./internal/teamapi     # limpo
+GOMAXPROCS=4 go test ./internal/usage -count=1                    # ok (pacote inteiro)
+GOMAXPROCS=4 go test ./internal/usage -run TestContextUsageProducer -race -count=1  # ok
+GOMAXPROCS=4 go test ./internal/teamapi -run TestContextUsageProducer -count=1 -v   # ok (matriz 4/4)
+GOMAXPROCS=4 go test ./internal/teamapi -count=1                  # ok 5.9s (pacote inteiro)
+GOMAXPROCS=4 go test ./internal/turns -run 'TestAgentEventsFinal|TestContextUsage' -count=1  # ok
+```
+Nota: durante a lane o coordenador commitou a árvore
+(`4d37f16`, 253 caps) incluindo estes arquivos; testes rodados
+sobre o disco atual, sem overlay.
+
+### Rascunho para docs/go-migration-prompt.md (Progresso)
+
+> Lane `context_usage_producer` (2026-12-09): produtor real dos
+> seams do emitter de contexto — fatos por agente/thread do
+> `LastPromptUsage` parseado (hook em turns.go ao lado do recorder
+> de analytics), classificação main/task pelo roster, `SnapshotBase`
+> via `AgentEventsFinalBuildSnapshot` e attach
+> `WithContextUsageProducer` injetando no emitter reconstruído.
+> `context-usage-v1` anuncia com a fiação (estados `usage:null`
+> em paridade com o Bun/handoff — sem janela de contexto real no
+> host, nada é fabricado; `usedTokens` sai só com janela real
+> injetada, `estimated:true`). `openbot-credits-events-v1` segue
+> não anunciada: sem produtor media/conta no headless; gate e
+> seam `EmitOpenBotCreditsChanged` prontos. Testes herméticos
+> verdes (usage com -race, teamapi pacote inteiro). Fiação:
+> 3 pontos exatos em docs/lanes/context_usage_producer.md.
+
+### Riscos/divergências honestas
+
+- `usedTokens` por prompt ≠ total do contexto: se uma fonte
+  futura injetar `WindowTokens` sem ser `modelContextWindow`
+  (total), o número rotulado `estimated:true` continua sendo a
+  entrada do último prompt — documentado no código.
+- Primeira sequência de estados é baseline silencioso (regra do
+  emitter entregue): clientes recebem o estado pelo
+  runtime-snapshot imediato do apply (sem contextStates hoje) e
+  pelo poll seguinte com contextStates.
+- Snapshot imediato (`agent_events_apply`) e poll do emitter são
+  dois caminhos de runtime-snapshot; unificar (sources.ContextStates
+  no builder) é trabalho de fiação do coordenador, fora do
+  prefixo desta lane.

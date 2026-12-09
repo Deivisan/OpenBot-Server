@@ -83,6 +83,8 @@ type Daemon struct {
 	browserSecretBridge *teamapi.BrowserSecretFinalProducerBridge
 	// contextWiring owns live ACP sessions per (agent, thread).
 	contextWiring *turns.ContextSessionWiring
+	// contextUsageProducer feeds context-usage states from ACP usage.
+	contextUsageProducer *usage.ContextUsageProducer
 
 	// onePassword / bitwarden are the vault connectors built in the
 	// connectors block; bitwarden is shut down in Close.
@@ -949,7 +951,7 @@ func New(cfg Config) (*Daemon, error) {
 	if attached := agentEventsApplyWiring.Attach(d.router, nil, d.sqlStore); len(attached.Announced) > 0 {
 		d.logf("daemon: agent events apply attached: %v", attached.Announced)
 	}
-	if announced := d.router.WithHostAnalytics(d.sqlStore); len(announced) > 0 {
+	if announced := d.router.WithAnalyticsSchema(d.sqlStore); len(announced) > 0 {
 		d.logf("daemon: analytics capabilities announced: %v", announced)
 	}
 	// Telegram transport: inbound messages run one orchestrator
@@ -1130,6 +1132,14 @@ func New(cfg Config) (*Daemon, error) {
 		})
 		if d.remoteGlue != nil {
 			d.remoteGlue.SetPeerCapabilitiesHook(d.turns.NoteClientCapabilities)
+			conversationDelta := turns.NewConversationDeltaTracker(remote.ConversationDeltaSink(d.remoteGlue), d.sqlStore)
+			conversationDelta.SetTaskResolver(func(ctx context.Context, threadID string) (string, bool, error) {
+				return d.sqlStore.TurnsExtTaskIDForThread(ctx, threadID)
+			})
+			d.turns.AttachConversationDeltaTracker(conversationDelta)
+			if announced := d.router.WithConversationDeltaSource(d.remoteGlue, conversationDelta); len(announced) > 0 {
+				d.logf("daemon: conversation delta attached: %v", announced)
+			}
 			agentEventsApplyWiring.AttachGlue(d.remoteGlue)
 			d.remoteGlue.SetInstanceBinary(d.router.InstanceTransferSvc())
 			d.remoteGlue.ChannelImageApplyWirePicture(channelPicture, d.router)
@@ -1144,10 +1154,19 @@ func New(cfg Config) (*Daemon, error) {
 			// emitter is built without those seams and the
 			// context-usage/credits-event capabilities stay
 			// unannounced until they exist.
-			d.usageEmitter = usage.NewEmitter(usage.EmitterOptions{
+			d.contextUsageProducer = usage.NewContextUsageProducer(usage.ContextUsageProducerDeps{
+				Store:   d.sqlStore,
+				Driver:  d.turns,
+				Pending: d.turns,
+			})
+			emitter, announcedUsage := d.contextUsageProducer.Attach(d.router, usage.EmitterOptions{
 				Snapshot: opencodeUsageSnapshot,
 				Sink:     d.remoteGlue,
 			})
+			d.usageEmitter = emitter
+			if len(announcedUsage) > 0 {
+				d.logf("daemon: context usage attached: %v", announcedUsage)
+			}
 			go func() {
 				ticker := time.NewTicker(5 * time.Minute)
 				defer ticker.Stop()
