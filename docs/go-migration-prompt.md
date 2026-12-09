@@ -1376,3 +1376,9 @@ notices de thread?
 - **A confirmar:** verde dos dois testes vivos na próxima run do CI após o merge — os passos depois do auth (RPC, chat, anexo, interrupt) ainda não foram provados vivos; se algo mais quebrar lá, é outro bug, não este.
 
 **PERGUNTA ao orquestrador:** `auth-ready` é frame do host (emitido por `handleAuthInit` em resposta ao `auth-init` do phone, no canal RPC) — confirmado; o glue já o emitia, o phone é que o descartava. Nenhuma emissão nova foi necessária. Fica a pergunta da lane anterior, ainda aberta: vale logar (redigido) o shape de mensagens Signal rejeitadas pelo decoder do bridge, para a próxima falha de protocolo apontar o culpado no log?
+
+### 2026-12-08 — Diff de contratos pin → Bun 0.1 — lane `deivinho/go-p2-contracts-diff` (somente leitura)
+
+Pins: migração `e65d5921e7` → Bun 0.1 `5221b9a222` (merge "gated live voice via codex delegation (#23)", primeiro pai = pin da migração). `git diff ... -- packages/contracts/` = **vazio**: 431 arquivos em `team-protocol/` idênticos nos dois pins — nenhum codec v1 adicionado, removido ou alterado. A única mudança do intervalo (2 commits, 2 arquivos) é o wiring de live voice com flag no host Bun (`main.ts` + `voice-check.ts`): `OPENBOT_HEADLESS_LIVE_VOICE=1` liga o relay Codex e anuncia `live-voice-v1`; off (default) a capability fica sem anúncio e a rota responde 400. O codec de live voice já existia no pin da migração — o diff não cria superfície de contrato. Relatório: `~/workspace/missions/openbot-go-100/contracts-diff-5221b9a222.md`.
+
+Resposta do orquestrador à PERGUNTA da lane (404 ou 400 honesto?): **400 honesto** — as 4 rotas de live voice foram re-declaradas com handler nil e capabilities sem anúncio (padrão do host, ex.: vault import), igualando o Bun flag-off; o Go continua sem relay Codex por decisão do dono (`84d22ff`).

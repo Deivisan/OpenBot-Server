@@ -153,6 +153,16 @@ func routes(store Store) []Route {
 		{Method: "POST", Pattern: "/v1/agents/{id}/messages"},
 		{Method: "POST", Pattern: "/v1/agents/{id}/interrupt"},
 		{Method: "POST", Pattern: "/v1/voice/speak"},
+		// Live voice (Codex) — out of scope by owner decision (84d22ff):
+		// the ChatGPT Go account gets 404 on the Codex realtime
+		// endpoint, so no producer will ever attach. The routes stay
+		// declared-but-unserved (honest 400) and the capabilities
+		// unannounced — the same shape the Bun host shows with its
+		// OPENBOT_HEADLESS_LIVE_VOICE flag off (default in Bun 0.1).
+		{Method: "POST", Pattern: "/v1/live-voice/start", Capability: "live-voice-v1"},
+		{Method: "POST", Pattern: "/v1/live-voice/stop", Capability: "live-voice-v1"},
+		{Method: "GET", Pattern: "/v1/admin/providers/accounts/live-voice", Capability: "live-voice-account-v1"},
+		{Method: "POST", Pattern: "/v1/admin/providers/accounts/live-voice/update", Capability: "live-voice-account-v1"},
 		{Method: "POST", Pattern: "/v1/agent-tasks/list", Capability: "agent-tasks-v1", Handler: listTasks(store)},
 		{Method: "POST", Pattern: "/v1/agent-tasks/read", Capability: "agent-tasks-v1", Handler: readTask(store)},
 		{Method: "POST", Pattern: "/v1/agent-tasks/start", Capability: "agent-tasks-v1"},

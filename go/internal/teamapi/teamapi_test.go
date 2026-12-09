@@ -64,11 +64,20 @@ func TestDispatchKnownUnservedRouteIs400(t *testing.T) {
 		"/v1/admin/agents/session-settings",
 		"/v1/admin/agents/session-settings/set",
 		"/v1/admin/agents/session-settings/reset",
+		// Live voice (Codex) — out of scope (84d22ff); declared so the
+		// host answers the Bun flag-off 400 instead of 404.
+		"/v1/live-voice/start",
+		"/v1/live-voice/stop",
+		"/v1/admin/providers/accounts/live-voice/update",
 	} {
 		result := router.Dispatch(context.Background(), "POST", path, json.RawMessage(`{"agentId":"a1"}`))
 		if result.Status != 400 || errorCode(t, result) != "unsupported" {
 			t.Fatalf("%s: got status %d body %v, want 400 unsupported", path, result.Status, result.Body)
 		}
+	}
+	result := router.Dispatch(context.Background(), "GET", "/v1/admin/providers/accounts/live-voice", nil)
+	if result.Status != 400 || errorCode(t, result) != "unsupported" {
+		t.Fatalf("GET /v1/admin/providers/accounts/live-voice: got status %d body %v, want 400 unsupported", result.Status, result.Body)
 	}
 	// The routines REST routes are baseline (no capability): also 400.
 	for _, tc := range []struct{ method, path string }{

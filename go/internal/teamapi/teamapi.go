@@ -544,6 +544,26 @@ func capabilityDefs() []CapabilityDef {
 			Announced: false,
 		},
 		{
+			// Live voice (Codex) — out of scope by owner decision
+			// (84d22ff); no producer will ever attach. Declared so the
+			// host answers the Bun flag-off 400 `unsupported` instead
+			// of 404, unannounced.
+			Name: "live-voice-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/live-voice/start"},
+				{Method: "POST", Path: "/v1/live-voice/stop"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "live-voice-account-v1",
+			Routes: []RouteRef{
+				{Method: "GET", Path: "/v1/admin/providers/accounts/live-voice"},
+				{Method: "POST", Path: "/v1/admin/providers/accounts/live-voice/update"},
+			},
+			Announced: false,
+		},
+		{
 			// Push thread replies (push-notification-threads-v1.ts).
 			// Declared but unserved until WithPushThreads attaches
 			// the handler (same as the registration entries).
