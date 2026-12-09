@@ -297,6 +297,11 @@ type Registry struct {
 	// Logf logs best-effort failures the way Bun warns on a failed
 	// revoke. Nil means silent.
 	Logf func(format string, args ...any)
+	// WorkDir is the daemon work dir (the turns cwd, "/opt/openbot"
+	// by default). The messaging_post MCP tool resolves the agent's
+	// file paths inside it (see resolveMessagingPostFile); empty
+	// means no file resolves — the tool then refuses any files.
+	WorkDir string
 	// TelegramReady reports whether the telegram ingress is ready:
 	// the Signal socket is online and the server granted the
 	// telegram capability (Bun: SignalIngress.telegram.available()).

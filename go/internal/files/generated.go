@@ -14,10 +14,10 @@ import (
 // its input, so SaveGenerated copies to a staging file first and
 // lets SaveAttachment move the staging copy.
 
-// mimeByExtension maps an answer-file extension to the MIME type
+// MimeByExtension maps an answer-file extension to the MIME type
 // the AttachmentSummary carries. Only the extensions the answer
 // path extractor accepts are listed; anything else is octet-stream.
-func mimeByExtension(ext string) string {
+func MimeByExtension(ext string) string {
 	switch strings.ToLower(ext) {
 	case "png":
 		return "image/png"
@@ -92,7 +92,7 @@ func (s *Store) SaveGenerated(srcPath string) (map[string]any, string, *Fault) {
 	if err := copyFile(srcPath, tmp); err != nil {
 		return nil, "", fault("host_error", "cannot stage the generated file")
 	}
-	summary, f := s.SaveAttachment(Staged{Path: tmp, Name: name, Mime: mimeByExtension(ext), Size: uint64(info.Size())}, name, mimeByExtension(ext))
+	summary, f := s.SaveAttachment(Staged{Path: tmp, Name: name, Mime: MimeByExtension(ext), Size: uint64(info.Size())}, name, MimeByExtension(ext))
 	if f != nil {
 		_ = os.Remove(tmp)
 		return nil, "", f

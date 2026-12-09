@@ -101,6 +101,11 @@ type Client struct {
 	lastErr  *string
 	sink     func(string)
 
+	// mcpServers are the host's own MCP servers, registered at
+	// session/new (see WithMCPServers). Empty means the host
+	// contributes none.
+	mcpServers []MCPServer
+
 	// sessionMu serializes session establishment (initialize + session/new).
 	// Cancel reads the session with TryLock so a deadline handler never
 	// blocks behind a warm-up.
@@ -579,11 +584,12 @@ func initializeParams(version string) map[string]any {
 	}
 }
 
-// sessionNewParams for session/new. The host contributes no MCP servers of
-// its own — the agent's MCPs come from the user's opencode config — so the
-// list is honestly empty.
-func sessionNewParams(cwd string) map[string]any {
-	return map[string]any{"cwd": cwd, "mcpServers": []any{}}
+// sessionNewParams for session/new. The host's own MCP servers ride
+// the list when registered with WithMCPServers; the agent's MCPs
+// still come from the user's opencode config, so the list is honestly
+// empty without them.
+func (c *Client) sessionNewParams(cwd string) map[string]any {
+	return map[string]any{"cwd": cwd, "mcpServers": c.mcpServersParam()}
 }
 
 // EnsureSession returns the live session id, creating it (initialize +
@@ -609,7 +615,7 @@ func (c *Client) EnsureSession(ctx context.Context, cwd string) (string, error) 
 	}
 	newCtx, cancel2 := context.WithTimeout(ctx, sessionNewTimeout)
 	defer cancel2()
-	created, err := c.Request(newCtx, "session/new", sessionNewParams(cwd))
+	created, err := c.Request(newCtx, "session/new", c.sessionNewParams(cwd))
 	if err != nil {
 		return "", fmt.Errorf("session/new failed: %w", err)
 	}
