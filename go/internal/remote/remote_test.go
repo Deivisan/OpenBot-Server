@@ -7,6 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -520,7 +523,7 @@ func TestEventsOnlyPostAuth(t *testing.T) {
 	}
 
 	// Quiet turn events never reach the app.
-	g.EmitTurnEvent(turns.Event{AgentID: "agent-1", Kind: "chunk", Quiet: true, Text: "x"})
+	g.EmitTurnEvent(turns.Event{AgentID: "agent-1", Type: "agent_message_chunk", Quiet: true, Text: "x"})
 	if frames := br.sentFrames(webrtc.ChannelEvents); len(frames) != 0 {
 		t.Fatalf("quiet event sent: %v", frames)
 	}
@@ -528,6 +531,18 @@ func TestEventsOnlyPostAuth(t *testing.T) {
 
 func TestSignalLifecycle(t *testing.T) {
 	account := newFakeAccount("host-1", "session-1", "")
+	// The run loop probes /health/ready before connecting; point the
+	// fake account at a local server that answers it, or the probe
+	// burns a second ticket and the first connect is ticket-2.
+	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health/ready" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer health.Close()
+	account.signalURL = "ws://" + strings.TrimPrefix(health.URL, "http://") + "/signal"
 	g, br := testGlue(t, account)
 	g.Start()
 	defer g.Stop()
@@ -607,7 +622,7 @@ func TestSignalLifecycle(t *testing.T) {
 	account.mu.Lock()
 	failed := account.failedURLs
 	account.mu.Unlock()
-	if len(failed) == 0 || failed[len(failed)-1] != "wss://signal.test/signal" {
+	if len(failed) == 0 || failed[len(failed)-1] != account.signalURL {
 		t.Fatalf("go-away did not report the failing home (failedURLs=%v)", failed)
 	}
 

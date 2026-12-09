@@ -181,11 +181,10 @@ func TestRemoteProductionE2E(t *testing.T) {
 	router := teamapi.NewRouter(sqlStore, "0.0.0-e2e")
 	fileStore := files.New(userData)
 	glue := remote.NewGlue(remote.Config{
-		Account:     account,
-		Router:      router,
-		Files:       fileStore,
-		UserDataDir: userData,
-		Logf:        t.Logf,
+		Account: account,
+		Router:  router,
+		Files:   fileStore,
+		Logf:    t.Logf,
 	})
 	if glue == nil {
 		t.Fatal("remote glue is nil")

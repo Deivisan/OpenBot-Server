@@ -493,9 +493,9 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 type dispatchResult struct {
 	status int
 	body   any
-	file   *FileMeta // download metadata (goes in result.file, not body)
-	async  bool      // the response is sent later by a goroutine
-	after  func()    // run after the RPC response is sent
+	file   *webrtc.FileMeta // download metadata (goes in result.file, not body)
+	async  bool             // the response is sent later by a goroutine
+	after  func()           // run after the RPC response is sent
 }
 
 // dispatch routes one http.request: reference handlers (REF) first for the

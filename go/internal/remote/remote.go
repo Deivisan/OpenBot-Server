@@ -94,7 +94,6 @@ type Config struct {
 	Account            Account
 	Router             *teamapi.Router
 	Files              *files.Store
-	UserDataDir        string
 	Logf               func(format string, args ...any)
 	Bridge             bridge
 	ReconnectDelay     time.Duration
@@ -166,8 +165,7 @@ func NewGlue(cfg Config) *Glue {
 		g.b = cfg.Bridge
 	} else {
 		g.b = webrtc.New(g, webrtc.Options{
-			UserDataDir: cfg.UserDataDir,
-			Logf:        cfg.Logf,
+			Logf: cfg.Logf,
 		})
 	}
 	return g

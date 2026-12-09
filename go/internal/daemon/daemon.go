@@ -261,11 +261,10 @@ func New(cfg Config) (*Daemon, error) {
 	// takes its ticket and connects in its own goroutine.
 	if cfg.Account != nil {
 		d.remoteGlue = remote.NewGlue(remote.Config{
-			Account:     cfg.Account,
-			Router:      d.router,
-			Files:       d.files,
-			UserDataDir: userData,
-			Logf:        d.logf,
+			Account: cfg.Account,
+			Router:  d.router,
+			Files:   d.files,
+			Logf:    d.logf,
 		})
 		if d.remoteGlue != nil {
 			d.remoteGlue.Start()
