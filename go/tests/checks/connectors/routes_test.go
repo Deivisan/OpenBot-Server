@@ -229,12 +229,12 @@ func TestCheckRoutesMessagingConnectTelegramGate(t *testing.T) {
 	if res.Status != 200 {
 		t.Fatalf("messaging/connect telegram status = %d, want 200", res.Status)
 	}
-	body, ok := res.Body.(map[string]any)
-	if !ok || body["url"] != "https://t.me/testbot?startgroup=0123456789abcdef0123456789abcdef" {
+	page, ok := res.Body.(connectors.MessagingPage)
+	if !ok || page.URL == nil || *page.URL != "https://t.me/testbot?startgroup=0123456789abcdef0123456789abcdef" {
 		t.Errorf("connect body = %#v, want the group t.me link", res.Body)
 	}
-	if body["nonce"] != nil {
-		t.Errorf("connect nonce = %#v, want nil (Telegram has no complete step)", body["nonce"])
+	if page.Nonce != nil {
+		t.Errorf("connect nonce = %#v, want nil (Telegram has no complete step)", page.Nonce)
 	}
 }
 
