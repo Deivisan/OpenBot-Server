@@ -2473,7 +2473,7 @@ certa), ordenação estável nos asserts de store. `-race` **não roda neste
 aparelho** (ThreadSanitizer `unsupported VMA range`, kernel/proot ARM64) —
 registro de limitação de ambiente, não de código.
 
-Vistas: `docs/lanes/wave-2026-12-09c.md` + 6 relatórios. Próxima onda:
+Vistas: `docs/lanes/wave-2026-12-09c.md` + 6 relatórios. Ponto de retomada para o PC: [`docs/go-handoff-2026-12-09.md`](go-handoff-2026-12-09.md). Próxima onda:
 password managers/1Password/Bitwarden/Discord/WhatsApp-agent (7), ui-block
 facets (5), providers markers (opencode/local-providers), `context-usage`
 (emissor runtime-snapshot), prompts/chat-history sobre o seam ACP.
