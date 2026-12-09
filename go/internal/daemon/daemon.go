@@ -182,6 +182,7 @@ func New(cfg Config) (*Daemon, error) {
 		_, found, err := d.sqlStore.Agent(ctx, id)
 		return found, err
 	})
+	d.router.WithRoutinesOnce(d.routines)
 
 	// Turn driver: one ACP turn per agent, serving the task, queue and
 	// messages routes, the queue drain worker (Runner) and the routines

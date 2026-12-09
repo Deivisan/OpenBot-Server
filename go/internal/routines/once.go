@@ -56,6 +56,70 @@ const onceRowColumns = `routine_id, name, instruction, active, timezone, schedul
 // kept but hidden.
 const onceRowSQL = `json_extract(schedule_json, '$.kind') = 'once'`
 
+// DueOnce returns the one-shot routines due at `now`: active agent-owned
+// rows whose next run is at or before now, oldest first, capped at
+// `limit`. Channel-owned rows are never due here: the Go host has no
+// channel store or channel executor, and the once routes already refuse
+// channel owners.
+//
+// The returned routines carry the owner as AgentID/BotID: the executor
+// needs an agent to run the turn, and the once wire value carries no
+// owner. This is the firing shape, not the wire shape — never serialize
+// these into a response (the list/create/update paths use OnceFromRow
+// directly, which leaves both fields unset).
+//
+// The Bun scheduler's `due` has no schedule-kind filter, so a one-shot
+// whose instant passed is due like any other routine; the Rust host's
+// tick only reads the recurring tables, so a one-shot stored there never
+// fires. Go follows Bun: the scheduler fires due one-shots.
+func (s *Store) DueOnce(ctx context.Context, now time.Time, limit int) ([]Routine, error) {
+	if err := s.EnsureSchema(ctx); err != nil {
+		return nil, err
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	nowText := now.UTC().Format("2006-01-02T15:04:05.000Z")
+	rows, err := s.db.Query(ctx,
+		`SELECT `+onceRowColumns+`, owner_kind, owner_id FROM projection_routine_once
+		 WHERE active = 1 AND owner_kind = 'agent' AND next_run_at <= ? AND `+onceRowSQL+`
+		 ORDER BY next_run_at LIMIT ?`,
+		nowText, limit)
+	if err != nil {
+		if isNoSuchTable(err) {
+			return []Routine{}, nil
+		}
+		return nil, err
+	}
+	out := make([]Routine, 0, len(rows))
+	for _, row := range rows {
+		if routine, ok := OnceFromRow(row); ok {
+			ownerID := rowString(row, "owner_id")
+			routine.AgentID = &ownerID
+			routine.BotID = &ownerID
+			out = append(out, routine)
+		}
+	}
+	return out, nil
+}
+
+// RetireOnce deactivates a one-shot routine whose instant has passed:
+// the scheduler calls this before firing it (Bun's `completeTrigger`),
+// so a failing run can never make it fire again. The row stays for
+// history and listing; only its `active` flips.
+func (s *Store) RetireOnce(ctx context.Context, routineID string) error {
+	if err := s.EnsureSchema(ctx); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(ctx,
+		`UPDATE projection_routine_once SET active = 0, updated_at = ? WHERE routine_id = ?`,
+		nowRFC3339Millis(), routineID)
+	if err != nil {
+		return fmt.Errorf("routines: retire once routine: %w", err)
+	}
+	return nil
+}
+
 // ListOnce returns the owner's one-shot routines, newest first, capped
 // at OnceListLimit. Rows updated to a released kind are hidden (they are
 // kept, not deleted).

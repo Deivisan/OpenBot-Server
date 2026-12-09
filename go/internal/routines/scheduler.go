@@ -72,13 +72,21 @@ func NewScheduler(store *Store, exec Executor) *Scheduler {
 }
 
 // Tick is one scheduler pass at `now`: it fires every trigger that is
-// due. It mirrors the Rust host's `scheduler_tick`:
+// due. It mirrors the Rust host's `scheduler_tick`, plus the Bun
+// scheduler's once handling (the Rust tick never sees one-shot rows,
+// but the Bun `due` has no schedule-kind filter, so a one-shot whose
+// instant passed is due like any other routine):
 //
 //   - Due means active routines whose trigger's next run is at or before
-//     now, oldest first, at most MaxDuePerTick.
+//     now, oldest first, at most MaxDuePerTick in total: the recurring
+//     pass takes its share first and the one-shot pass takes what is
+//     left of the budget.
 //   - The trigger is advanced FIRST (next occurrence, or retire the
 //     routine when its schedule has passed): a failing run must not make
-//     the routine fire again on the next tick.
+//     the routine fire again on the next tick. A one-shot trigger is
+//     completed first instead (the row is deactivated, Bun's
+//     `completeTrigger`): a `once` schedule has no next occurrence, so
+//     advancing it would retire the routine without ever running it.
 //   - `limitPolicy: "skip"` with a run still going drops this occurrence:
 //     a "scheduled" run is inserted and finished as "cancelled" with
 //     "the previous run was still going".
@@ -86,7 +94,7 @@ func NewScheduler(store *Store, exec Executor) *Scheduler {
 //     finishes "succeeded" or "failed" with the executor's error.
 //
 // A tick never fails the loop: per-routine errors are skipped (the next
-// tick retries), and Tick returns nil unless the due query itself fails.
+// tick retries), and Tick returns nil unless a due query itself fails.
 func (sch *Scheduler) Tick(ctx context.Context, now time.Time) error {
 	sch.mu.Lock()
 	defer sch.mu.Unlock()
@@ -98,6 +106,15 @@ func (sch *Scheduler) Tick(ctx context.Context, now time.Time) error {
 	for _, routine := range due {
 		sch.fireDue(ctx, routine, now)
 	}
+	if remaining := MaxDuePerTick - len(due); remaining > 0 {
+		onceDue, err := sch.store.DueOnce(ctx, now, remaining)
+		if err != nil {
+			return err
+		}
+		for _, routine := range onceDue {
+			sch.fireDueOnce(ctx, routine)
+		}
+	}
 	return nil
 }
 
@@ -105,13 +122,31 @@ func (sch *Scheduler) fireDue(ctx context.Context, routine Routine, now time.Tim
 	// Advance the trigger first.
 	next, err := NextOccurrence(routine.Trigger.Schedule, routine.Timezone, now)
 	if err != nil {
-		// A one-off schedule that has passed: retire the routine.
+		// A schedule that has passed: retire the routine.
 		_ = sch.store.RetireRoutine(ctx, routine.ID)
 		return
 	}
 	if err := sch.store.AdvanceTrigger(ctx, routine.ID, next); err != nil {
 		return
 	}
+	sch.fireScheduled(ctx, routine)
+}
+
+// fireDueOnce fires one due one-shot routine: the trigger is completed
+// first (the once row is deactivated, Bun's `completeTrigger`), so a
+// failing run can never make it fire again, then the run executes like
+// any other scheduled run. A `once` schedule has no next occurrence, so
+// the recurring path (advance, or retire without running) would never
+// execute it.
+func (sch *Scheduler) fireDueOnce(ctx context.Context, routine Routine) {
+	_ = sch.store.RetireOnce(ctx, routine.ID)
+	sch.fireScheduled(ctx, routine)
+}
+
+// fireScheduled is the shared tail of a due fire: the "skip" drop and
+// the scheduled execution. The caller has already advanced (recurring)
+// or completed (one-shot) the trigger.
+func (sch *Scheduler) fireScheduled(ctx context.Context, routine Routine) {
 	scheduledFor := ""
 	if routine.Trigger.NextRunAt != nil {
 		scheduledFor = *routine.Trigger.NextRunAt

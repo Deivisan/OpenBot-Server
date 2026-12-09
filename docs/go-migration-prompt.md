@@ -956,3 +956,64 @@ com a fase remota (follow-up, não esta lane); reescrita do
    da lane do push para definir.
 6. `EventAccountServersChanged` hoje só loga — deve forçar um
    re-ticket?
+
+### 2026-12-08 — P2: rotas routines-once (`routines-once-v1`) + disparo de one-shots no scheduler — lane `deivinho/go-p2-routines-once`
+
+Contrato (`packages/contracts/src/team-protocol/routines-once-v1.ts`):
+exatamente 3 rotas — `list` `{owner}` → `{routines}`,
+`create` `{owner, name, instruction, active, timezone, schedule: once}`
+→ `{routine}`, `update` `{owner, id}` + opcionais → `{routine}`.
+Não há `delete`, `read` nem `test`: um one-shot roda pelo scheduler
+e é cancelado com `update` + `active: false`. Em `teamapi`
+(`routines_once.go`): `Router.WithRoutinesOnce(store)` anexa as 3
+rotas e anuncia `routines-once-v1`; handlers com decode exato por
+contrato (`decodeTurnBody`), owner `{kind, id}` resolvido pelo store
+(agente desconhecido e `channel` = 404), erros `*routines.Error`
+retraduzidos p/ `*teamapi.Error`. O daemon chama `WithRoutinesOnce`
+na construção do store; `Validate()` verde e o smoke do daemon lista
+a capability. Testes herméticos (`routines_once_test.go`): store real
+sobre SQLite em `t.TempDir()`, create/list/update, wire sem `agentId`
+(o cliente adiciona o owner), e a tabela de validação (404 agente/
+channel/desconhecido, 400 instante passado, data impossível, schedule
+ausente, `active` não-booleano, política inválida, chave extra, e
+`timezone` no update — rejeitado por não constar no contrato, embora
+o Rust o leia com leniência e o store o honraria).
+
+**Disparo de one-shots (achado da lane):** o scheduler do Go — como
+o tick do Rust — só lia as tabelas recorrentes, e o `fireDue`
+aposenta sem executar quando `NextOccurrence` falha; um one-shot
+criado pela rota nunca dispararia. No Bun o `due` não filtra kind,
+então one-shots disparam: `createRun` + `completeTrigger` e depois a
+execução. Go segue o Bun: `Store.DueOnce` (ativos, `owner_kind =
+'agent' e `next_run_at` vencido, mais antigos primeiro) +
+`Store.RetireOnce` (desativa a linha, `completeTrigger`) +
+`Scheduler.fireDueOnce` (aposenta primeiro, depois executa como
+`scheduled` quiet, com o mesmo drop `skip` quando há run em curso).
+`Tick` reparte o teto de 8: recorrentes primeiro, one-shots com o
+restante. `DueOnce` devolve as rotinas com o owner em `AgentID`/
+`BotID` (shape de disparo, não de wire — o executor exige um agente;
+as respostas usam `OnceFromRow` direto, sem owner). Testes
+(`scheduler_once_test.go`): disparo + aposentadoria + sem re-disparo,
+skip com run em curso, teto compartilhado (8 recorrentes + 1 once =
+once espera o próximo tick), falha de execução sem re-disparo.
+
+**Desvios documentados:** create responde 200 (Rust/Go), não 201
+(Bun); `timezone` rejeitado no update (contrato; Rust lê com
+leniência); o store conta limites de nome/instrução em runes, não em
+unidades UTF-16 (só diverge p/ caracteres astrais). **Não emite
+`routines-changed`:** o Rust notifica o agente em create/update, mas
+o host Go ainda não tem um sink de eventos de rotinas (o bridge é o
+dono do event stream) — gap p/ a lane do bridge. **Não verificado por
+build nesta lane (write-only); o coordenador roda `gofmt` + `go vet`
++ `go test` após o merge.**
+
+PERGUNTA ao orquestrador: (1) existe rotina sem instrução? O
+executor (`turns.Driver.Execute`) recusa instrução vazia, então um
+one-shot sem instrução falha o run como `failed` — o create exige
+instrução não-vazia (contrato), mas uma linha escrita pelo Bun sem
+instrução chegaria ao scheduler e falharia sempre; aposentar ou
+manter? (2) one-shot aparece na listagem de recurring? Não — a
+listagem recorrente exclui `kind:"once"` (device-bugs #4) e o once só
+vive em `routines-once/*`. (3) `routines-changed` deve ser emitido
+pelo daemon (log, como os eventos de turno) até o bridge existir, ou
+só quando o event stream existir?

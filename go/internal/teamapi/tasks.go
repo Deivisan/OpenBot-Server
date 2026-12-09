@@ -142,7 +142,10 @@ func decodeAgentID(body json.RawMessage) (string, error) {
 //     capability: the pin has no speech contract, so there is no
 //     capability name to announce until the contract gains one.
 //   - the routines REST routes need the routines store validation plus
-//     the scheduler runtime that makes routines fire.
+//     the scheduler runtime that makes routines fire. The routines-once
+//     routes are attached by Router.WithRoutinesOnce at startup (the
+//     recurring REST routes are still unserved; the admin dispatcher
+//     lane owns them).
 func routes(store Store) []Route {
 	return []Route{
 		{Method: "GET", Pattern: "/v1/agents", Handler: listAgents(store)},
