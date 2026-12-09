@@ -19,6 +19,23 @@ Scope decisions applied (both recorded at the tail of `docs/go-migration-prompt.
 
 Outside the 294 (addenda, §8–§9, not in either total): 14 versioned (`-v2`…`-v8`) codec modules — of which the Go host already serves `vault-v2/v3/v4` (DONE) — plus the baseline (uncapabilitied) route surface of `v1.ts` / `channels-v1.ts` / `mcp-v1.ts` / `storage-v1.ts` and `TEAM_API_ROUTES`.
 
+## 1.1 Owner scope decision (2026-12-09): Bun-proposed capabilities
+
+Parity scope = the capabilities the Bun host **proposes** in its compatibility answer (`#servedCapabilities` + the headless options in `packages/server-headless/src/main.ts:1088`), not the 294/287 contract universe. **100% = every capability Bun proposes is served/announced by Go with a real producer and a hermetic test.** Capabilities Bun gates off do not count against the denominator (Go may still serve them, recorded as ahead).
+
+Measured at the pin (`5221b9a222`); full per-capability table and method in `docs/bun-proposed-capabilities.md`:
+
+| Metric | Protocol 9 | Protocol 10 |
+|---|---|---|
+| Bun headless proposes | **135** | **194** |
+| Go announces (+2 absent markers) | 127 | 127 |
+| Covered by Go (announced + absent) | **56 (41.5%)** | **80 (41.2%)** |
+| Covered if served-but-unannounced also counts | 63 (46.7%) | 89 (45.9%) |
+| Missing (Bun proposes, Go neither announces nor marks absent) | **79** | **114** |
+| Go extras (Bun gates off) | 73 | 49 |
+
+The 98–99% figure used before this decision was route/surface coverage under a different ruler; it is **not** capability coverage of the Bun-proposed set. The phone WebRTC client ceiling is protocol 9; protocol 10 is kept because the code path is explicit and several wave2 capabilities are V10.
+
 ## 2. Counting method — how 294 reconciles
 
 The 294 is a count of **codec modules (files)**, enumerated as follows at pin `5221b9a222` in `packages/contracts/src/team-protocol/`:

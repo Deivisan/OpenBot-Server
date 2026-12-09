@@ -2336,3 +2336,38 @@ e `attachment-preview-v1` conta DONE porque o handler vive no dispatch REF remot
 (`remote/bridge_binary.go:172`), fora da tabela do Router.
 
 Nenhuma mudança de código nesta entrada; só documentação/medição.
+
+### 2026-12-09 — DECISÃO DO DONO: régua de 100% = capabilities propostas pelo Bun headless
+
+Escopo confirmado: paridade = capabilities que o Bun headless **propõe** no
+`/v1/compatibility` (`#servedCapabilities` + options do `main.ts:1088`), não o
+universo 294/287. 100% = toda capability proposta pelo Bun servida/anunciada
+pelo Go com produtor real + teste hermético.
+
+Medição no pin `5221b9a222` (switch avaliado verbatim com as options do headless):
+- protocolo 9 (teto do cliente WebRTC): **135** capabilities; protocolo 10: **194**.
+- Go anuncia 127 (+2 absent markers). Cobertura anunciada+absent:
+  **p9 56/135 = 41,5% · p10 80/194 = 41,2%**. Contando servidas-mas-não-anunciadas:
+  p9 63/135 = 46,7% · p10 89/194 = 45,9%.
+- Faltam **79 (p9) / 114 (p10)**; Go tem 73/49 capabilities extras que o Bun gateia.
+- O “98–99%” anterior era cobertura de rotas/superfície, não de capabilities.
+
+Tabela completa por capability em `docs/bun-proposed-capabilities.md`; §1.1 do
+inventário registra a decisão. Próxima onda deve atacar a lista de faltantes do
+p10 por área para chegar a 100% da régua do dono.
+
+### 2026-12-09 — Auditoria das skills `golang-*`: coerentes, sem atrito bloqueante
+
+46 skills, 507 KB, 27,9k caracteres de descrição (~7k tokens listados/sessão).
+Frontmatter válido, 44 referências cruzadas e nenhuma quebrada, zero comandos
+destrutivos. São opt-in e nenhuma foi carregada nesta sessão.
+
+Atritos: `gopls` e `golangci-lint` não instalados (fluxos LSP/lint inertes;
+gate real é `go vet` + `go test`); `golang-lint` sugere `--fix` em background,
+o que colide com o brief write-only do lane — o brief prevalece; `golang-modernize`
+é Go 1.27 e o módulo declara 1.26.0 (respeitar `stdversion`); testify não é dep
+direta. Recomendações: lane carrega uma skill primária; não carregar
+`golang-how-to` no orquestrador por padrão; desabilitar as ~17 famílias sem uso
+se o contexto apertar; opcional instalar `gopls`.
+
+Detalhes e lista de skills sem uso: `docs/skills-audit-2026-12-09.md`.
