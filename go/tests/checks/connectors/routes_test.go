@@ -204,6 +204,40 @@ func (routeFakeAuthorizer) CreateTelegramLink(_ context.Context) (string, string
 	return "testbot", "0123456789abcdef0123456789abcdef", nil
 }
 
+func TestCheckRoutesMessagingConnectTelegramGate(t *testing.T) {
+	svc := testRoutesService(t)
+	svc.Messaging.Authorizer = routeFakeAuthorizer{}
+	routes := connectors.Routes(svc)
+	connect := findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/connect")
+
+	// No telegram ingress on this host: the link is held with the
+	// Bun telegramServiceUnavailable text (500 host_error), not
+	// issued — without the ingress the chat would link on the
+	// server but the host would never receive the /start update.
+	_, err := callRoute(t, connect, `{"platform":"telegram"}`)
+	checkRouteError(t, err, "host_error", 500)
+	if te := asTeamAPIError(t, err); te.Message != "OpenBot cannot connect Telegram now. Try again later." {
+		t.Errorf("message = %q, want the Bun telegramServiceUnavailable text", te.Message)
+	}
+
+	// With the ingress ready the route issues the t.me link.
+	svc.Messaging.TelegramReady = func() bool { return true }
+	res, err := callRoute(t, connect, `{"platform":"telegram"}`)
+	if err != nil {
+		t.Fatalf("messaging/connect telegram ready: %v", err)
+	}
+	if res.Status != 200 {
+		t.Fatalf("messaging/connect telegram status = %d, want 200", res.Status)
+	}
+	body, ok := res.Body.(map[string]any)
+	if !ok || body["url"] != "https://t.me/testbot?startgroup=0123456789abcdef0123456789abcdef" {
+		t.Errorf("connect body = %#v, want the group t.me link", res.Body)
+	}
+	if body["nonce"] != nil {
+		t.Errorf("connect nonce = %#v, want nil (Telegram has no complete step)", body["nonce"])
+	}
+}
+
 func TestCheckRoutesMessagingCompleteGrantOpen(t *testing.T) {
 	svc := testRoutesService(t)
 	svc.Messaging.Authorizer = routeFakeAuthorizer{}

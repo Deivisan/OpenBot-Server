@@ -294,6 +294,13 @@ type Registry struct {
 	// Logf logs best-effort failures the way Bun warns on a failed
 	// revoke. Nil means silent.
 	Logf func(format string, args ...any)
+	// TelegramReady reports whether the telegram ingress is ready:
+	// the Signal socket is online and the server granted the
+	// telegram capability (Bun: SignalIngress.telegram.available()).
+	// Nil means no telegram ingress exists on this host, so the
+	// Telegram link is never issued (see Connect). The future
+	// telegram ingress lane wires the live check here.
+	TelegramReady func() bool
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 
@@ -409,7 +416,11 @@ func (r *Registry) Overview(platform Platform) []MessagingConnection {
 // Slack/Discord mint a fresh P-256 grant keypair and nonce and ask
 // /v2/<platform>/authorize for the URL; Telegram asks CentralAuth for
 // a link and gets a t.me URL with a null nonce (Telegram has no
-// complete step — the chat links through the /start code). Without an
+// complete step — the chat links through the /start code), but only
+// when the telegram ingress is ready (Registry.TelegramReady): Bun
+// waits up to 15s for SignalIngress.telegram.available() and fails
+// otherwise, and this host has no telegram ingress yet, so the link
+// is held with a 500 host_error instead of issued. Without an
 // Authorizer the relay fallback below applies; with neither, it
 // answers an honest 400.
 //
@@ -482,13 +493,24 @@ func (r *Registry) connectCentralAuth(ctx context.Context, platform Platform, pl
 		return MessagingPage{URL: &pageURL, Nonce: &nonce}, nil
 	case PlatformTelegram:
 		// No authorize endpoint and no nonce: the link carries the
-		// code, and the chat links through it. Bun waits for the
-		// telegram ingress to be ready before issuing the link; this
-		// host has no telegram ingress yet, so the link is issued
-		// without that wait (see the Progresso entry).
+		// code, and the chat links through it. The link is created
+		// first and only issued when the telegram ingress is ready:
+		// Bun runs createLink in parallel with #telegramReady and
+		// discards the minted link when readiness fails, so a
+		// signed-out account still answers the honest 400 here
+		// (mapAuthorizeError below) instead of the not-ready 500.
+		// Without the ingress the chat would link on the server
+		// but the host would never receive the /start update, so
+		// the connection would never appear in the app — the link
+		// is held, not issued. This host has no telegram ingress
+		// yet, so TelegramReady is nil and the link is never
+		// issued until the ingress lane wires the live check.
 		username, code, err := r.Authorizer.CreateTelegramLink(ctx)
 		if err != nil {
 			return MessagingPage{}, r.mapAuthorizeError(platform, err)
+		}
+		if !r.telegramReady() {
+			return MessagingPage{}, errHost(telegramServiceUnavailableText)
 		}
 		param := "start"
 		if place != "direct" {
@@ -510,6 +532,21 @@ func (r *Registry) connectCentralAuth(ctx context.Context, platform Platform, pl
 // mapAuthorizeError maps an Authorizer failure to the route error:
 // signed out is the honest 400 with the Bun text, anything else is a
 // 500 host_error.
+// telegramServiceUnavailableText is the Bun text for a Telegram
+// connect while the telegram ingress is not ready
+// (error.messaging.telegramServiceUnavailable, the
+// MessagingService.#telegramReady failure when the host is online
+// without the telegram capability): "OpenBot cannot connect
+// Telegram now. Try again later."
+const telegramServiceUnavailableText = "OpenBot cannot connect Telegram now. Try again later."
+
+// telegramReady reports whether the Telegram link may be issued:
+// the telegram ingress must be ready. Nil TelegramReady means no
+// ingress exists, so the link is never ready.
+func (r *Registry) telegramReady() bool {
+	return r.TelegramReady != nil && r.TelegramReady()
+}
+
 func (r *Registry) mapAuthorizeError(platform Platform, err error) error {
 	if errors.Is(err, account.ErrSignedOut) {
 		return errUnsupported(relayUnavailableText[platform])

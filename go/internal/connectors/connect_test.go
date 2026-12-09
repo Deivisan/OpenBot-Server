@@ -132,6 +132,10 @@ func TestConnectCentralAuthTelegram(t *testing.T) {
 	r := NewRegistry()
 	auth := &fakeAuthorizer{tgUsername: "openbot_link_bot", tgCode: strings.Repeat("c", 40)}
 	r.Authorizer = auth
+	// The telegram ingress is ready in this test (the daemon wires
+	// the live check; this host has no ingress yet, so nil means
+	// never ready — see TestConnectCentralAuthTelegramNotReady).
+	r.TelegramReady = func() bool { return true }
 	ctx := context.Background()
 
 	// No place means a group link (Bun default).
@@ -151,6 +155,57 @@ func TestConnectCentralAuthTelegram(t *testing.T) {
 	}
 	if page.URL == nil || !strings.Contains(*page.URL, "?start="+strings.Repeat("c", 40)) {
 		t.Fatalf("page url = %+v, want the direct t.me link", page.URL)
+	}
+}
+
+func TestConnectCentralAuthTelegramNotReady(t *testing.T) {
+	// Bun parity: the link is only issued when the telegram ingress
+	// is ready (Signal online + telegram capability); otherwise the
+	// connect fails with the telegramServiceUnavailable text and no
+	// page. This host has no telegram ingress yet, so the default
+	// (nil predicate) never issues the link.
+	for _, ready := range []struct {
+		name string
+		fn   func() bool
+	}{
+		{"nil predicate (no ingress)", nil},
+		{"predicate false", func() bool { return false }},
+	} {
+		t.Run(ready.name, func(t *testing.T) {
+			r := NewRegistry()
+			r.Authorizer = &fakeAuthorizer{tgUsername: "openbot_link_bot", tgCode: strings.Repeat("c", 40)}
+			r.TelegramReady = ready.fn
+			page, err := r.Connect(context.Background(), PlatformTelegram, "")
+			if err == nil {
+				t.Fatalf("Connect = page %+v, want the not-ready error", page)
+			}
+			te, ok := err.(*teamapi.Error)
+			if !ok || te.Code != "host_error" || te.Status != 500 {
+				t.Fatalf("err = %v, want 500 host_error", err)
+			}
+			if te.Message != telegramServiceUnavailableText {
+				t.Fatalf("message = %q, want the Bun telegramServiceUnavailable text", te.Message)
+			}
+			if page.URL != nil {
+				t.Fatalf("page url = %v, want no page when the ingress is not ready", page.URL)
+			}
+		})
+	}
+}
+
+// The signed-out 400 survives the gate: the link is created (and
+// discarded) before the readiness check, so a signed-out account
+// still answers relayUnavailable instead of the not-ready 500.
+func TestConnectCentralAuthTelegramNotReadySignedOut(t *testing.T) {
+	r := NewRegistry()
+	r.Authorizer = &fakeAuthorizer{err: account.ErrSignedOut}
+	_, err := r.Connect(context.Background(), PlatformTelegram, "")
+	te, ok := err.(*teamapi.Error)
+	if !ok || te.Code != "unsupported" || te.Status != 400 {
+		t.Fatalf("err = %v, want 400 unsupported", err)
+	}
+	if te.Message != relayUnavailableText[PlatformTelegram] {
+		t.Fatalf("message = %q, want the Telegram relayUnavailable text", te.Message)
 	}
 }
 

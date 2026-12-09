@@ -30,10 +30,14 @@
 // grant keypair, Telegram link creation, and complete opens the
 // sealed grant and creates the connection. The Slack bot token is
 // sealed in openbot-messaging-credentials-v1.json (Bun envelope
-// shape) and restored on boot. Still open: the Signal
-// ingress drivers that would consume the linked-route tickets
+// shape) and restored on boot. The Telegram link is only issued
+// when the telegram ingress is ready (Registry.TelegramReady);
+// this host has no telegram ingress yet, so Connect holds the link
+// with a 500 host_error carrying the Bun telegramServiceUnavailable
+// text until the ingress lane wires the live check. Still open: the
+// Signal ingress drivers that would consume the linked-route tickets
 // (IssueSlackRoute/IssueDiscordRoute/IssueTelegramRoute in the account
-// client) and telegram ingress readiness before issuing the link.
+// client).
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
 //     code (only the user code and the verification URI are loggable).
