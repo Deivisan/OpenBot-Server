@@ -44,6 +44,31 @@ func TestNewChangedEventMap(t *testing.T) {
 	}
 }
 
+// TestChangedEventKeepsSnapshotOrder: the event carries the store
+// snapshot as given — in hiddenAt order, the same order the read
+// route serves — so the app's hidden-agents view from the event
+// matches the view from a read.
+func TestChangedEventKeepsSnapshotOrder(t *testing.T) {
+	snap := []Entry{
+		{AgentID: "b2", HiddenAt: "2026-12-09T00:00:00Z"},
+		{AgentID: "c3", HiddenAt: "2026-12-09T01:00:00Z"},
+		{AgentID: "a1", HiddenAt: "2026-12-09T02:00:00Z"},
+	}
+	ev, err := NewChangedEvent(snap)
+	if err != nil {
+		t.Fatalf("NewChangedEvent: %v", err)
+	}
+	agents, ok := ev.Map()["agents"].([]map[string]any)
+	if !ok || len(agents) != 3 {
+		t.Fatalf("agents = %v, want 3 entries", ev.Map()["agents"])
+	}
+	for i, want := range []string{"b2", "c3", "a1"} {
+		if agents[i]["agentId"] != want {
+			t.Fatalf("agents[%d] = %v, want %q", i, agents[i]["agentId"], want)
+		}
+	}
+}
+
 func TestNewChangedEventEmptySnapshot(t *testing.T) {
 	ev, err := NewChangedEvent([]Entry{})
 	if err != nil {

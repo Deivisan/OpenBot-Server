@@ -76,18 +76,62 @@ func TestStoreCorruptFileStartsEmpty(t *testing.T) {
 	}
 }
 
-func TestStoreSnapshotSorted(t *testing.T) {
-	s := Load(t.TempDir())
-	for _, id := range []string{"c3", "a1", "b2"} {
-		if _, err := s.Set(id, true); err != nil {
-			t.Fatal(err)
+// TestStoreSnapshotSortedByHiddenAt: the snapshot is ordered by
+// hiddenAt ascending, then agent id (Bun parity:
+// listHiddenAgents sorts hiddenAt.localeCompare, then
+// agentId.localeCompare). The file is written directly so the
+// timestamps are exact — Set generates them from the clock and
+// could straddle a second boundary.
+func TestStoreSnapshotSortedByHiddenAt(t *testing.T) {
+	dir := t.TempDir()
+	raw := `{"version":1,"agents":[` +
+		`{"agentId":"a1","hiddenAt":"2026-12-09T02:00:00Z"},` +
+		`{"agentId":"b2","hiddenAt":"2026-12-09T00:00:00Z"},` +
+		`{"agentId":"c3","hiddenAt":"2026-12-09T01:00:00Z"},` +
+		`{"agentId":"d4","hiddenAt":"2026-12-09T00:30:00Z"},` +
+		`{"agentId":"e5","hiddenAt":"2026-12-09T00:30:00Z"}]}`
+	if err := os.WriteFile(filepath.Join(dir, fileName), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap := Load(dir).Snapshot()
+	for i, want := range []string{"b2", "d4", "e5", "c3", "a1"} {
+		if snap[i].AgentID != want {
+			t.Fatalf("snapshot[%d] = %q, want %q (full snapshot %+v)", i, snap[i].AgentID, want, snap)
 		}
 	}
-	snap := s.Snapshot()
-	for i, want := range []string{"a1", "b2", "c3"} {
-		if snap[i].AgentID != want {
-			t.Fatalf("snapshot[%d] = %q, want %q", i, snap[i].AgentID, want)
-		}
+}
+
+// TestStoreRehideKeepsTimestamp: re-hiding an already-hidden agent
+// is a no-op — it does not refresh hiddenAt (Bun parity:
+// setAgentHidden returns early when isHidden == input.hidden, and
+// the agent store's setHidden is itself a no-op when the flag
+// matches), so a re-hide never moves the agent in the snapshot
+// order. Unhiding an agent that is not hidden is likewise a no-op.
+func TestStoreRehideKeepsTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	raw := `{"version":1,"agents":[{"agentId":"a1","hiddenAt":"2026-01-01T00:00:00Z"}]}`
+	path := filepath.Join(dir, fileName)
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := Load(dir)
+	snap, err := s.Set("a1", true)
+	if err != nil {
+		t.Fatalf("re-hide a1: %v", err)
+	}
+	if len(snap) != 1 || snap[0].HiddenAt != "2026-01-01T00:00:00Z" {
+		t.Fatalf("snapshot after re-hide = %+v, want a1 with the original hiddenAt", snap)
+	}
+	snap, err = s.Set("b2", false)
+	if err != nil {
+		t.Fatalf("re-unhide b2: %v", err)
+	}
+	if len(snap) != 1 || snap[0].AgentID != "a1" || snap[0].HiddenAt != "2026-01-01T00:00:00Z" {
+		t.Fatalf("snapshot after re-unhide = %+v, want only a1 with the original hiddenAt", snap)
+	}
+	// Neither no-op touched the file.
+	if got, err := os.ReadFile(path); err != nil || string(got) != raw {
+		t.Fatalf("file after no-ops = %q, want unchanged %q (err %v)", got, raw, err)
 	}
 }
 

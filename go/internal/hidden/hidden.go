@@ -48,10 +48,11 @@ type Store struct {
 	// snapshot is persisted. It is not called when Set leaves the
 	// membership unchanged (re-hiding an already-hidden agent,
 	// unhiding an agent that is not hidden) or when the persist
-	// fails. The hook receives the new snapshot (sorted by id) and
-	// runs after the store lock is released, so it must not call
-	// back into the store. Set it once at startup, before the first
-	// Set — the daemon wires it to the bridge event emitter.
+	// fails. The hook receives the new snapshot (sorted by hiddenAt,
+	// then agent id) and runs after the store lock is released, so
+	// it must not call back into the store. Set it once at startup,
+	// before the first Set — the daemon wires it to the bridge event
+	// emitter.
 	OnChanged func(snapshot []Entry)
 }
 
@@ -78,8 +79,13 @@ func Load(userData string) *Store {
 	return s
 }
 
-// Snapshot returns the hidden agents sorted by id, or an empty non-nil
-// slice so the wire renders [] instead of null.
+// Snapshot returns the hidden agents sorted by hiddenAt ascending,
+// then agent id — the Bun order (AgentService.listHiddenAgents:
+// hiddenAt.localeCompare, then agentId.localeCompare). hiddenAt is
+// RFC3339 UTC, so string order is chronological order. The read
+// route and the hidden-agents-changed event both serve this
+// snapshot, so they always agree. Returns an empty non-nil slice
+// so the wire renders [] instead of null.
 func (s *Store) Snapshot() []Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -87,8 +93,20 @@ func (s *Store) Snapshot() []Entry {
 	for _, e := range s.byID {
 		out = append(out, e)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].AgentID < out[j].AgentID })
+	sortEntries(out)
 	return out
+}
+
+// sortEntries orders a snapshot the Bun way: by hiddenAt ascending,
+// then agent id. The tie-break keeps the order deterministic when
+// two agents share a timestamp (RFC3339 is second-precision).
+func sortEntries(out []Entry) {
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].HiddenAt != out[j].HiddenAt {
+			return out[i].HiddenAt < out[j].HiddenAt
+		}
+		return out[i].AgentID < out[j].AgentID
+	})
 }
 
 // HiddenSet returns the hidden agent ids as a set (a fresh map).
@@ -111,10 +129,15 @@ func (s *Store) IsHidden(agentID string) bool {
 }
 
 // Set hides (hidden=true) or unhides (hidden=false) one agent and
-// returns the new snapshot. Hiding an already-hidden agent refreshes
-// its timestamp; unhiding an agent that is not hidden is a no-op. The
+// returns the new snapshot. Hiding an already-hidden agent is a
+// no-op — it does not refresh the timestamp (Bun parity:
+// AgentService.setAgentHidden returns early when isHidden ==
+// input.hidden, and the agent store's setHidden is itself a no-op
+// when the flag matches, so hiddenAt is set once at hide time and
+// a re-hide never moves the agent in the snapshot order).
+// Unhiding an agent that is not hidden is likewise a no-op. The
 // snapshot is persisted atomically (temp file + rename) before Set
-// returns.
+// returns, only when the membership changed.
 func (s *Store) Set(agentID string, hidden bool) ([]Entry, error) {
 	if !validAgentID(agentID) {
 		return nil, fmt.Errorf("hidden: invalid agent id")
@@ -124,10 +147,13 @@ func (s *Store) Set(agentID string, hidden bool) ([]Entry, error) {
 	// The Bun host emits hidden-agents-changed only when the flag
 	// actually changes (AgentService.setAgentHidden returns the
 	// snapshot without emitting when isHidden == input.hidden), so
-	// the hook fires on membership change only. Re-hiding an
-	// already-hidden agent still refreshes its timestamp below —
-	// that is store-internal and emits nothing.
-	changed := (hidden && !exists) || (!hidden && exists)
+	// the hook fires on membership change only. A no-op Set returns
+	// the current snapshot without touching the file.
+	if hidden == exists {
+		snapshot := s.snapshotLocked()
+		s.mu.Unlock()
+		return snapshot, nil
+	}
 	if hidden {
 		s.byID[agentID] = Entry{AgentID: agentID, HiddenAt: time.Now().UTC().Format(time.RFC3339)}
 	} else {
@@ -140,7 +166,7 @@ func (s *Store) Set(agentID string, hidden bool) ([]Entry, error) {
 	snapshot := s.snapshotLocked()
 	hook := s.OnChanged
 	s.mu.Unlock()
-	if changed && hook != nil {
+	if hook != nil {
 		hook(snapshot)
 	}
 	return snapshot, nil
@@ -151,7 +177,7 @@ func (s *Store) snapshotLocked() []Entry {
 	for _, e := range s.byID {
 		out = append(out, e)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].AgentID < out[j].AgentID })
+	sortEntries(out)
 	return out
 }
 

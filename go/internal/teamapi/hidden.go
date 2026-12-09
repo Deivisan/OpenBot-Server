@@ -32,7 +32,8 @@ import (
 type HiddenAgentStore interface {
 	// HiddenSet returns the hidden agent ids as a fresh set.
 	HiddenSet() map[string]bool
-	// Snapshot returns the hidden agents sorted by id.
+	// Snapshot returns the hidden agents sorted by hiddenAt, then
+	// agent id (the Bun order).
 	Snapshot() []hidden.Entry
 	// Set hides or unhides one agent and returns the new snapshot.
 	Set(agentID string, hidden bool) ([]hidden.Entry, error)
