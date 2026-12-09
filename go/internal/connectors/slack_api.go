@@ -3,10 +3,12 @@ package connectors
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -50,10 +52,25 @@ func (e *SlackAPIError) Error() string {
 	return fmt.Sprintf("Slack %s failed: %s", e.Method, e.Code)
 }
 
+// ErrSlackFileTooLarge reports a Slack file download that exceeded
+// maxBytes (Bun too_large, from the content-length header or from
+// the streamed byte count).
+var ErrSlackFileTooLarge = errors.New("slack file exceeds the size limit")
+
+// slackDownloadRedirectLimit is how many redirects a file download
+// follows (Bun REDIRECT_LIMIT = 3 in slack-web-api.ts).
+const slackDownloadRedirectLimit = 3
+
 // SlackWebAPI is a minimal Slack Web API client: auth.revoke only.
 type SlackWebAPI struct {
 	httpClient *http.Client
-	baseURL    string
+	// downloadClient performs file downloads: no total timeout —
+	// Bun's download fetch has none either (the caller's context
+	// bounds it) — and redirects are manual, like the API client.
+	// Nil falls back to httpClient (test fixtures that build the
+	// struct literally).
+	downloadClient *http.Client
+	baseURL        string
 	// sleep waits between 429 retries; nil uses a context-aware
 	// time.Sleep. Tests inject a fake to stay hermetic and fast.
 	sleep func(ctx context.Context, d time.Duration) error
@@ -61,12 +78,16 @@ type SlackWebAPI struct {
 
 // NewSlackWebAPI builds the client against https://slack.com.
 func NewSlackWebAPI() *SlackWebAPI {
+	redirectManual := func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &SlackWebAPI{
 		httpClient: &http.Client{
-			Timeout: slackAPIRevocationTimeout,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Timeout:       slackAPIRevocationTimeout,
+			CheckRedirect: redirectManual,
+		},
+		downloadClient: &http.Client{
+			CheckRedirect: redirectManual,
 		},
 		baseURL: slackAPIBaseURL,
 	}
@@ -160,6 +181,130 @@ func (c *SlackWebAPI) Call(ctx context.Context, token, method string, params map
 func (c *SlackWebAPI) RevokeToken(ctx context.Context, token string) error {
 	_, err := c.Call(ctx, token, "auth.revoke", nil)
 	return err
+}
+
+// Download fetches one Slack file (Bun SlackWebApi.download in
+// src/backend/messaging/slack/slack-web-api.ts): a direct GET of
+// the file's url_private_download with Authorization: Bearer
+// <token> — it does NOT go through the Signal relay (unlike the
+// Telegram download, which has no direct URL). The destination is
+// written 0600 and removed on any error. The token never appears
+// in the returned error: it travels only in the Authorization
+// header.
+//
+// Trust (Bun #trusted): with the default origin only https URLs
+// on slack.com or *.slack.com are fetched; with a custom origin
+// (tests) only URLs of that same origin. Redirects are followed
+// manually, up to 3, and each hop is re-trusted; a missing
+// Location or a fourth redirect is a redirect error. A non-2xx
+// status is http_<status>; a content-length above maxBytes, or
+// more than maxBytes streamed, is ErrSlackFileTooLarge. There is
+// no 429 retry: Bun's download does not retry either.
+func (c *SlackWebAPI) Download(ctx context.Context, token, rawURL, dest string, maxBytes int64) error {
+	client := c.downloadClient
+	if client == nil {
+		client = c.httpClient
+	}
+	current := rawURL
+	for redirects := 0; ; redirects++ {
+		if !c.trustedDownloadURL(current) {
+			return &SlackAPIError{Method: "files.download", Code: "untrusted_file_url"}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
+		if err != nil {
+			return fmt.Errorf("slack files.download: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("slack files.download: %w", err)
+		}
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			location := resp.Header.Get("Location")
+			_ = resp.Body.Close()
+			if location == "" || redirects >= slackDownloadRedirectLimit {
+				return &SlackAPIError{Method: "files.download", Code: "redirect"}
+			}
+			next, err := url.Parse(location)
+			if err != nil {
+				return &SlackAPIError{Method: "files.download", Code: "redirect"}
+			}
+			base, err := url.Parse(current)
+			if err != nil {
+				return &SlackAPIError{Method: "files.download", Code: "redirect"}
+			}
+			current = base.ResolveReference(next).String()
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.Body == nil {
+			_ = resp.Body.Close()
+			return &SlackAPIError{Method: "files.download", Code: fmt.Sprintf("http_%d", resp.StatusCode)}
+		}
+		if length := resp.Header.Get("Content-Length"); length != "" {
+			if n, err := strconv.ParseInt(strings.TrimSpace(length), 10, 64); err == nil && n > maxBytes {
+				_ = resp.Body.Close()
+				return ErrSlackFileTooLarge
+			}
+		}
+		err = c.downloadBody(resp.Body, dest, maxBytes)
+		_ = resp.Body.Close()
+		return err
+	}
+}
+
+// downloadBody streams one response body into dest (0600),
+// removing dest on any error. More than maxBytes streamed is
+// ErrSlackFileTooLarge.
+func (c *SlackWebAPI) downloadBody(body io.Reader, dest string, maxBytes int64) error {
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("slack files.download: %w", err)
+	}
+	var received int64
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			received += int64(n)
+			if received > maxBytes {
+				_ = f.Close()
+				_ = os.Remove(dest)
+				return ErrSlackFileTooLarge
+			}
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				_ = f.Close()
+				_ = os.Remove(dest)
+				return fmt.Errorf("slack files.download: %w", werr)
+			}
+		}
+		if err != nil {
+			_ = f.Close()
+			if err == io.EOF {
+				return nil
+			}
+			_ = os.Remove(dest)
+			return fmt.Errorf("slack files.download: %w", err)
+		}
+	}
+}
+
+// trustedDownloadURL reports whether a download URL may be fetched
+// (Bun SlackWebApi.#trusted): with the default origin only https
+// slack.com / *.slack.com; with a custom origin only URLs of that
+// same origin.
+func (c *SlackWebAPI) trustedDownloadURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if c.baseURL != slackAPIBaseURL {
+		origin, err := url.Parse(c.baseURL)
+		if err != nil {
+			return false
+		}
+		return u.Scheme == origin.Scheme && u.Host == origin.Host
+	}
+	return u.Scheme == "https" && (u.Host == "slack.com" || strings.HasSuffix(u.Host, ".slack.com"))
 }
 
 // retryAfter parses a Retry-After header in seconds, clamped to at

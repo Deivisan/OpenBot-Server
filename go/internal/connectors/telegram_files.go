@@ -24,19 +24,19 @@ const (
 	telegramAttachmentMaxFiles   = 10
 )
 
-// telegramSkippedFile is one inbound file that did not reach the
+// missingFile is one inbound file that did not reach the
 // turn, with the Bun skip reason (#download in
 // messaging-service.ts): "too large", "more than 10 files", or
 // "the download failed; the sender can send it again".
-type telegramSkippedFile struct {
+type missingFile struct {
 	name   string
 	reason string
 }
 
-// telegramMissingFilesNote renders the Bun #receive note for files
+// missingFilesNote renders the Bun #receive note for files
 // that did not arrive, appended to the turn text so the agent (and
 // the user, through the reply) knows the file is missing and why.
-func telegramMissingFilesNote(skipped []telegramSkippedFile) string {
+func missingFilesNote(skipped []missingFile) string {
 	if len(skipped) == 0 {
 		return ""
 	}
@@ -90,7 +90,7 @@ func (d *TelegramDriver) GetFile(ctx context.Context, fileID string) (string, in
 // stays a name in the text, as today. Without a file store, a
 // telegram call, or a file download seam the download is skipped
 // entirely (degraded mode: names only, as before this lane).
-func (r *Registry) telegramDownloadFiles(ctx context.Context, conn *MessagingConnection, inbound []telegramInboundFile) (draftIDs []string, skipped []telegramSkippedFile) {
+func (r *Registry) telegramDownloadFiles(ctx context.Context, conn *MessagingConnection, inbound []telegramInboundFile) (draftIDs []string, skipped []missingFile) {
 	if len(inbound) == 0 || r.Files == nil || r.TelegramCall == nil || r.TelegramFileDownload == nil {
 		return nil, nil
 	}
@@ -98,19 +98,19 @@ func (r *Registry) telegramDownloadFiles(ctx context.Context, conn *MessagingCon
 	var total int64
 	for _, file := range inbound {
 		if len(draftIDs) >= telegramAttachmentMaxFiles {
-			skipped = append(skipped, telegramSkippedFile{file.name, fmt.Sprintf("more than %d files", telegramAttachmentMaxFiles)})
+			skipped = append(skipped, missingFile{file.name, fmt.Sprintf("more than %d files", telegramAttachmentMaxFiles)})
 			continue
 		}
 		// The caps use the declared size, like Bun: a file whose
 		// update carries no size (0) passes and the relay enforces
 		// its 20 MiB cap during the download.
 		if file.size > telegramAttachmentFileBytes || total+file.size > telegramAttachmentTotalBytes {
-			skipped = append(skipped, telegramSkippedFile{file.name, "too large"})
+			skipped = append(skipped, missingFile{file.name, "too large"})
 			continue
 		}
 		id, reason := r.telegramDownloadOneFile(ctx, driver, file, total)
 		if reason != "" {
-			skipped = append(skipped, telegramSkippedFile{file.name, reason})
+			skipped = append(skipped, missingFile{file.name, reason})
 			continue
 		}
 		draftIDs = append(draftIDs, id)

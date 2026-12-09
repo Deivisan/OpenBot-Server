@@ -265,7 +265,7 @@ func TestTelegramFilesCapAtTen(t *testing.T) {
 	if len(down.calls) != 10 {
 		t.Fatalf("downloads = %d, want 10", len(down.calls))
 	}
-	if note := telegramMissingFilesNote(skipped); note != "(Files that did not arrive: f11.bin (more than 10 files))" {
+	if note := missingFilesNote(skipped); note != "(Files that did not arrive: f11.bin (more than 10 files))" {
 		t.Fatalf("note = %q, want the Bun missing-files shape", note)
 	}
 }

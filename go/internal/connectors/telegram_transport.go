@@ -997,7 +997,7 @@ func (r *Registry) receiveTelegramMessage(ctx context.Context, conn *MessagingCo
 	// in the text, with the Bun note saying why, and the turn
 	// still runs.
 	draftIDs, skipped := r.telegramDownloadFiles(ctx, conn, msg.files)
-	if note := telegramMissingFilesNote(skipped); note != "" {
+	if note := missingFilesNote(skipped); note != "" {
 		text = text + "\n\n" + note
 	}
 	threadID := r.telegramThreadFor(ctx, conn, agentID, msg)

@@ -69,7 +69,12 @@
 // (slack-events.ts), checks the app id, dedups by event_id, runs
 // the turn in a goroutine off the read loop and answers through
 // the Slack Web API with the sealed bot token; approval and stop
-// taps resolve against the shared pending registries.
+// taps resolve against the shared pending registries. Inbound
+// Slack files are downloaded first — a direct GET of the
+// url_private_download with the bot token (Bun
+// SlackWebApi.download, NOT through the Signal relay) into
+// attachment drafts — and ride the turn; a file that does not
+// arrive stays a name in the text, with the Bun note saying why.
 // The daemon wires SlackReady/DiscordAvailable/DiscordCall and
 // the OnSlackDelivery/OnDiscordDelivery handlers here. The
 // Telegram transport is live since the transport lane:

@@ -36,10 +36,12 @@ var slackActionIDs = map[string]string{
 
 // slackInboundFile is one file attached to a Slack message (Bun
 // InboundFile): only the id, the name, the mime type, the declared
-// size and the private download URL. The Go host does not download
-// Slack files yet — the names ride as the message text when there
-// is no text (Bun's fileNames fallback), like Telegram before the
-// download lane.
+// size and the private download URL. Files are downloaded into
+// attachment drafts before the turn (slackDownloadFiles); when
+// there is no text the names ride as the message text (Bun's
+// fileNames fallback on Telegram — Slack's Bun text has no such
+// fallback, but the Go host keeps the names line so a text-less
+// message still reads).
 type slackInboundFile struct {
 	id       string
 	name     string

@@ -50,8 +50,10 @@ import (
 //     on a Slack HTTP call.
 //   - The turn text carries no quote metadata: Slack has no reply
 //     chain in the Go turn, and the file names ride as the message
-//     text when there is no text (Bun's fileNames fallback);
-//     downloading Slack files needs the adapter download (follow-up).
+//     text when there is no text; the files themselves are
+//     downloaded into attachment drafts first (slackDownloadFiles)
+//     and ride the turn, with the Bun missing-files note for the
+//     ones that did not arrive.
 //   - Slack workflow mentions (slackWorkflowMention) are not run:
 //     the Go host has no workflows producer.
 //   - Pinged users in the answer are rendered as real <@U...> pings
@@ -310,6 +312,15 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	// thread: the link lookup is local SQLite, but the reaction
 	// should not wait on it.
 	react("received", true)
+	// Download the message's own files before the turn: the turn
+	// carries their drafts (Bun #download before
+	// threads.receive). A file that does not arrive stays a name
+	// in the text, with the Bun note saying why, and the turn
+	// still runs.
+	draftIDs, skipped := r.slackDownloadFiles(ctx, conn, msg.files)
+	if note := missingFilesNote(skipped); note != "" {
+		text = text + "\n\n" + note
+	}
 	threadID := r.slackThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
 	// raises can find its approval card target and allowed user
@@ -318,12 +329,12 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	var run func(ctx context.Context) (string, error)
 	if threadID != "" {
 		run = func(ctx context.Context) (string, error) {
-			reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, nil)
+			reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
 			return reply, err
 		}
 	} else if r.TurnRunner != nil {
 		run = func(ctx context.Context) (string, error) {
-			reply, _, err := r.TurnRunner(ctx, agentID, text, nil)
+			reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
 			return reply, err
 		}
 	} else {
