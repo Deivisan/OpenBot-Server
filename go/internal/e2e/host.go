@@ -436,6 +436,12 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 	payload, _ := frame["payload"].(map[string]any)
 	method, _ := payload["method"].(string)
 	path, _ := payload["path"].(string)
+	// Strip the query string before routing (the app posts attachments
+	// as POST /v1/attachments?name=...); the production glue does the
+	// same (Rust rpc.rs parity: raw_path.split('?')).
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
 	bodyRaw, _ := json.Marshal(payload["body"])
 	bodyTransferID, _ := payload["bodyTransferId"].(string)
 

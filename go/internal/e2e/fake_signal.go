@@ -146,6 +146,19 @@ func (f *FakeSignal) Close() {
 	}
 }
 
+// DropHost closes the host Signal socket server-side, simulating a
+// dropped gateway connection. The host must reconnect with a fresh
+// ticket; the phone re-pairs after that.
+func (f *FakeSignal) DropHost() {
+	f.mu.Lock()
+	conn := f.hostConn
+	f.hostConn = nil
+	f.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
 // HTTPURL is the fake account base URL (http://127.0.0.1:port).
 func (f *FakeSignal) HTTPURL() string { return f.server.URL }
 
@@ -340,6 +353,10 @@ func (f *FakeSignal) serveConn(conn *websocket.Conn) {
 	f.mu.Lock()
 	if hello.Peer == "host" {
 		f.hostConn = conn
+		// A (re)connecting host gets the live sessions re-announced,
+		// like the real gateway: the next client message triggers a
+		// fresh peer-ready.
+		f.peerReadySent = false
 	} else {
 		f.clientConn = conn
 	}
