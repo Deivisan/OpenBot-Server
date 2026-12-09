@@ -207,13 +207,13 @@ func TestCheckMessagingRegistrySend(t *testing.T) {
 	if got := reg.Overview(connectors.PlatformSlack); len(got) != 1 || got[0].Enabled {
 		t.Errorf("after SetEnabled(false) Enabled = %v, want false", got[0].Enabled)
 	}
-	if err := reg.Disconnect(connectors.PlatformSlack, "ws-1"); err != nil {
+	if err := reg.Disconnect(ctx, connectors.PlatformSlack, "ws-1"); err != nil {
 		t.Fatalf("Disconnect: %v", err)
 	}
 	if got := reg.Overview(connectors.PlatformSlack); len(got) != 0 {
 		t.Errorf("after Disconnect Overview = %d, want 0", len(got))
 	}
-	if err := reg.Disconnect(connectors.PlatformSlack, "ws-1"); err == nil {
+	if err := reg.Disconnect(ctx, connectors.PlatformSlack, "ws-1"); err == nil {
 		t.Errorf("second Disconnect succeeded, want not_found")
 	} else {
 		var te *teamapi.Error

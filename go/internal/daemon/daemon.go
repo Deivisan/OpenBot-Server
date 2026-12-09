@@ -174,6 +174,9 @@ func New(cfg Config) (*Daemon, error) {
 		if err := svc.GitHub.Load(context.Background()); err != nil {
 			d.logf("daemon: github token did not load: %v", err)
 		}
+		if err := svc.Messaging.Load(context.Background()); err != nil {
+			d.logf("daemon: messaging credentials did not load: %v", err)
+		}
 		d.router.WithConnectors(connectors.Routes(svc))
 	}
 
@@ -355,6 +358,7 @@ func newConnectors(userData string) (*connectors.Service, error) {
 		connectors.NewFileTokenStore(cipher, userData),
 	)
 	registry := connectors.NewRegistry()
+	registry.CredentialStore = connectors.NewFileMessagingCredentialStore(cipher, userData)
 	whatsapp := connectors.NewWhatsAppService()
 	return &connectors.Service{
 		GitHub:    github,
