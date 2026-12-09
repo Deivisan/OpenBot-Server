@@ -84,6 +84,22 @@ func NewRuntime(mirror *Mirror) *Runtime {
 	}
 }
 
+// MirrorAgentIDs lists every agent with mirrored deliveries (the
+// daemon restarts the drain for each of them at boot). A nil mirror or
+// a mirror failure reads as empty: the boot drain is best-effort, and
+// the next queue access hydrates the agent anyway.
+func (rt *Runtime) MirrorAgentIDs(ctx context.Context) []string {
+	if rt.mirror == nil {
+		return nil
+	}
+	ids, err := rt.mirror.AgentIDs(ctx)
+	if err != nil {
+		rt.mirrorFailed("agent ids", "", err)
+		return nil
+	}
+	return ids
+}
+
 // mirrorFailed logs a mirror failure. Memory stays authoritative: the
 // operation already happened in memory, the row is only for hydration.
 func (rt *Runtime) mirrorFailed(op, agentID string, err error) {

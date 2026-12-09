@@ -57,6 +57,31 @@ func (m *Mirror) EnsureSchema(ctx context.Context) error {
 	return nil
 }
 
+// AgentIDs lists every agent with mirrored deliveries, so the daemon
+// can restart the drain for each of them at boot. A host with no
+// mirror table yet reads as empty instead of creating one.
+func (m *Mirror) AgentIDs(ctx context.Context) ([]string, error) {
+	exists, err := m.db.TableExists(ctx, "projection_queue_deliveries")
+	if err != nil {
+		return nil, fmt.Errorf("queue: mirror agent ids: %w", err)
+	}
+	if !exists {
+		return nil, nil
+	}
+	rows, err := m.db.Query(ctx,
+		`SELECT DISTINCT agent_id FROM projection_queue_deliveries ORDER BY agent_id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("queue: mirror agent ids: %w", err)
+	}
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if id := rowString(row, "agent_id"); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
 // Load returns the pending deliveries of one agent, in queue order. A
 // host with no database table yet reads as empty instead of creating
 // one just to answer a snapshot. Every row comes back as `queued` with
