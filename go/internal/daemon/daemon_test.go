@@ -77,6 +77,15 @@ func TestNewWiresProducers(t *testing.T) {
 	if res.Status != 401 {
 		t.Errorf("push registration status = %d, want 401", res.Status)
 	}
+	// Hidden agents are announced and the read route answers the empty
+	// snapshot on the local socket (no peer, so no admin gate).
+	if !announced["agent-hidden-v1"] {
+		t.Errorf("capabilities %v: agent-hidden-v1 not announced", router.Capabilities())
+	}
+	res = router.Dispatch(ctx, "POST", "/v1/hidden-agents", json.RawMessage(`{}`))
+	if res.Status != 200 {
+		t.Errorf("hidden read status = %d, want 200", res.Status)
+	}
 	// Unknown route still 404s.
 	res = router.Dispatch(ctx, "POST", "/v1/nope", json.RawMessage(`{}`))
 	if res.Status != 404 {

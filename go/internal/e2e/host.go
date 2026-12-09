@@ -307,8 +307,16 @@ func (h *Host) handleAuthInit(peerID string, frame map[string]any) {
 		fail()
 		return
 	}
-	if role, _ := claims["role"].(string); role != "owner" && role != "host" {
+	// The ticket role is the member's team role (owner/admin/member —
+	// the same domain the ticket verifier and the Signal peer-ready
+	// decoder enforce) and must agree with the role Signal attested
+	// for this peer.
+	if role, _ := claims["role"].(string); role != "owner" && role != "admin" && role != "member" {
 		h.logf("e2e: auth ticket role %q", role)
+		fail()
+		return
+	} else if role != "" && peer.role != "" && role != peer.role {
+		h.logf("e2e: auth ticket role %q != peer role %q", role, peer.role)
 		fail()
 		return
 	}

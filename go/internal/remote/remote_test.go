@@ -136,6 +136,8 @@ type fakeAccount struct {
 	tickets      int
 	failedURLs   []string
 	verifyCalls  int
+	// role is the role VerifyClientTicket claims ("" = "owner").
+	role string
 }
 
 func newFakeAccount(hostID, sessionID, clientPubPEM string) *fakeAccount {
@@ -195,9 +197,17 @@ func (a *fakeAccount) VerifyClientTicket(ctx context.Context, ticket string) (ma
 	return map[string]any{
 		"hostId":          a.hostID,
 		"sessionId":       a.sessionID,
-		"role":            "owner",
+		"role":            a.ticketRole(),
 		"clientPublicKey": a.clientPubPEM,
 	}, nil
+}
+
+// ticketRole is the role the fake ticket claims (default "owner").
+func (a *fakeAccount) ticketRole() string {
+	if a.role == "" {
+		return "owner"
+	}
+	return a.role
 }
 
 func (a *fakeAccount) HostPrivateKey() (ed25519.PrivateKey, error) {
@@ -235,7 +245,13 @@ func testGlue(t *testing.T, account *fakeAccount) (*Glue, *fakeBridge) {
 
 // pairPeer simulates Signal peer-ready + connected with the given DTLS
 // fingerprints, returning the client keypair for the auth handshake.
+// The peer role is "owner".
 func pairPeer(t *testing.T, g *Glue, peerID, sessionID string) (ed25519.PrivateKey, string) {
+	return pairPeerWithRole(t, g, peerID, sessionID, "owner")
+}
+
+// pairPeerWithRole is pairPeer with an explicit Signal-attested role.
+func pairPeerWithRole(t *testing.T, g *Glue, peerID, sessionID, role string) (ed25519.PrivateKey, string) {
 	t.Helper()
 	_, clientPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -250,7 +266,7 @@ func pairPeer(t *testing.T, g *Glue, peerID, sessionID string) (ed25519.PrivateK
 			SessionID:    sessionID,
 			UserID:       "user-1",
 			MembershipID: "member-1",
-			Role:         "owner",
+			Role:         role,
 		},
 	})
 	g.OnEvent(webrtc.Event{

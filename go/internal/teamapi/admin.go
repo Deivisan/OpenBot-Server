@@ -29,9 +29,11 @@
 // honest 400: unlike session-settings and speech, the admin routes are
 // appended by the seam (the connectors pattern), not pre-declared.
 //
-// Member checks (requireAdmin, hidden agents) are NOT enforced here:
-// the Router has no role context yet — the bridge owns the peer's role
-// and threads the member id through DispatchMember. Pins are
+// Member checks (requireAdmin, hidden agents) ARE enforced here: the
+// Router gates Admin routes by the peer's role in DispatchQuery and
+// answers 404 for hidden agent ids (path/query/body) plus drops hidden
+// ids from GET /v1/agents. The bridge threads the role through
+// PeerContext; the local socket (empty peer) is never gated. Pins are
 // per-member through Request.Member.
 package teamapi
 
@@ -94,17 +96,27 @@ type AdminDeps struct {
 // AddAdminRoutes appends the admin routes for the producers present in
 // deps and flips their manifest entries to announced. Call it once at
 // startup; a second call would duplicate the routes. It returns the
-// capability names it announced, for the daemon to log.
+// capability names it announced, for the daemon to log. Every appended
+// route is Admin: only an admin peer (or the local socket) may call it
+// (requireAdmin); the vault import route has no handler and stays an
+// honest 400 for allowed callers.
 func (r *Router) AddAdminRoutes(deps AdminDeps) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	attached := []string{}
+	markAdmin := func(from int) {
+		for i := from; i < len(r.routes); i++ {
+			r.routes[i].Admin = true
+		}
+	}
 	if deps.Store != nil && deps.Skills.LibraryRoot != "" &&
 		deps.Skills.GitHub != nil && deps.Skills.Learning != nil &&
 		deps.Skills.Suggestions != nil {
+		from := len(r.routes)
 		for _, route := range skillsAdminRoutes(deps) {
 			r.routes = append(r.routes, route)
 		}
+		markAdmin(from)
 		for _, name := range []string{
 			skills.CapabilityLibrary, skills.CapabilityAdmin,
 			skills.CapabilityLearning, skills.CapabilityProblems,
@@ -115,18 +127,22 @@ func (r *Router) AddAdminRoutes(deps AdminDeps) []string {
 		}
 	}
 	if deps.Vault != nil {
+		from := len(r.routes)
 		for _, route := range vaultAdminRoutes(deps.Vault) {
 			r.routes = append(r.routes, route)
 		}
+		markAdmin(from)
 		for _, name := range []string{"vault-v1", "vault-v2", "vault-v3", "vault-v4"} {
 			r.setAnnouncedLocked(name)
 			attached = append(attached, name)
 		}
 	}
 	if deps.Extras != nil {
+		from := len(r.routes)
 		for _, route := range deps.Extras.Routes() {
 			r.routes = append(r.routes, extrasAdminRoute(deps.Extras, route))
 		}
+		markAdmin(from)
 		for _, cap := range extras.Capabilities() {
 			if cap.Announced {
 				r.setAnnouncedLocked(cap.Name)

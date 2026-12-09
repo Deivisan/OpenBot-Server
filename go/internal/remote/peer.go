@@ -19,10 +19,11 @@ import (
 const peerProtocol = 10
 
 // peerContext builds the authenticated peer's teamapi context for one
-// RPC request: session id and member id from the peer announcement +
-// verified ticket, protocol from the host maximum, capabilities from
-// the phone's per-request claimed list (RPCPayload.Capabilities — the
-// phone sends teamCapabilitiesForProtocol on every request).
+// RPC request: session id, member id and team role from the peer
+// announcement + verified ticket, protocol from the host maximum,
+// capabilities from the phone's per-request claimed list
+// (RPCPayload.Capabilities — the phone sends
+// teamCapabilitiesForProtocol on every request).
 func (g *Glue) peerContext(peerID string, req webrtc.RPCRequest) teamapi.PeerContext {
 	g.mu.Lock()
 	p, ok := g.peers[peerID]
@@ -36,5 +37,6 @@ func (g *Glue) peerContext(peerID string, req webrtc.RPCRequest) teamapi.PeerCon
 	}
 	peer.SessionID = p.sessionID
 	peer.MemberID = p.membershipID
+	peer.Role = p.role
 	return peer
 }

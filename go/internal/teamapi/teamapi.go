@@ -97,21 +97,29 @@ type PeerContext struct {
 	MemberID     string
 	Protocol     int
 	Capabilities []string
+	// Role is the member's team role ("owner" | "admin" | "member")
+	// attested by Signal peer-ready and the verified client ticket.
+	// "" means unknown (local socket, or a peer that predates role
+	// threading): unknown roles never administer the server.
+	Role string
 }
 
 // Request is one dispatched request. Member is the requesting member
 // id (pins are per-member); the bridge fills it from the peer's auth
 // context via DispatchMember/DispatchPeer. Dispatch passes "". Peer
 // carries the full authenticated peer context when the call arrived
-// over the bridge.
+// over the bridge. HiddenAgents is the snapshot of user-hidden agent
+// ids for this request (nil when the router has no hidden store or
+// nothing is hidden); list handlers drop those ids.
 type Request struct {
-	Method string
-	Path   string
-	Params map[string]string
-	Body   json.RawMessage
-	Query  url.Values
-	Member string
-	Peer   PeerContext
+	Method       string
+	Path         string
+	Params       map[string]string
+	Body         json.RawMessage
+	Query        url.Values
+	Member       string
+	Peer         PeerContext
+	HiddenAgents map[string]bool
 }
 
 // Handler serves one route. It returns a Result, or an *Error which the
@@ -122,12 +130,16 @@ type Handler func(ctx context.Context, req Request) (Result, error)
 // capability name ("" for baseline routes owned by no single capability,
 // e.g. GET /v1/agents, which the base protocol decoders speak). Handler
 // nil means the route is known but has no producer yet: it answers an
-// honest 400 and its capability is not announced.
+// honest 400 and its capability is not announced. Admin marks routes
+// only an admin peer (or the local socket) may call: DispatchQuery
+// answers 403 `admin_required` to a remote non-admin peer before the
+// handler runs.
 type Route struct {
 	Method     string
 	Pattern    string
 	Capability string
 	Handler    Handler
+	Admin      bool
 }
 
 // RouteRef identifies one route of a capability manifest entry.
@@ -158,6 +170,9 @@ type Router struct {
 	routes  []Route
 	defs    []CapabilityDef
 	mu      sync.RWMutex
+	// hidden is the user-hidden agents source (nil = nothing hidden).
+	// Set by WithHiddenAgents; read under RLock per request.
+	hidden HiddenAgentStore
 }
 
 // NewRouter builds the dispatcher for a store. Version is the
@@ -246,10 +261,10 @@ func (r *Router) Dispatch(ctx context.Context, method, path string, body json.Ra
 
 // DispatchMember is Dispatch with the requesting member id. The bridge
 // calls it once the peer is authenticated; member-scoped routes
-// (sidebar pins) read it from Request.Member. Role checks (requireAdmin)
-// are not enforced here yet: the bridge owns the peer's role and the
-// admin routes are served without a role gate until the bridge threads
-// the role through (PERGUNTA ao orquestrador).
+// (sidebar pins) read it from Request.Member. Admin routes are gated
+// here by role: a remote peer without an admin role gets 403
+// `admin_required` (the local socket, with an empty peer, is never
+// gated).
 func (r *Router) DispatchMember(ctx context.Context, method, path, member string, body json.RawMessage) Result {
 	return r.DispatchPeer(ctx, method, path, PeerContext{MemberID: member}, body)
 }
@@ -274,17 +289,44 @@ func (r *Router) DispatchQuery(ctx context.Context, method, path string, peer Pe
 		}
 		return errorResult(errNotFound("route not found"))
 	}
+	// Admin routes (requireAdmin, Bun request-helpers.ts): a remote
+	// peer without an admin role gets 403 before the handler runs.
+	// The local socket has no peer and is never gated.
+	if route.Admin && peer.IsRemote() && !peer.IsAdmin() {
+		return errorResult(errAdminRequired())
+	}
 	if route.Handler == nil {
 		return errorResult(errUnsupported("route not served by this host"))
 	}
+	// Hidden agents (Bun team-api-server.ts #handle): a hidden agent id
+	// in the path, query or body answers 404 `agent_not_found`, and
+	// list handlers drop hidden ids from the snapshot in Request.
+	hidden := r.hiddenSet()
+	if len(hidden) > 0 {
+		if id, ok := params["id"]; ok && hidden[id] {
+			return errorResult(errAgentNotFound())
+		}
+		if id := query.Get("agentId"); id != "" && hidden[id] {
+			return errorResult(errAgentNotFound())
+		}
+		if id := query.Get("botId"); id != "" && hidden[id] {
+			return errorResult(errAgentNotFound())
+		}
+		if bodyAgentIDChecked(route.Pattern) {
+			if id := bodyAgentID(body); id != "" && hidden[id] {
+				return errorResult(errAgentNotFound())
+			}
+		}
+	}
 	result, err := route.Handler(ctx, Request{
-		Method: method,
-		Path:   path,
-		Params: params,
-		Body:   body,
-		Query:  query,
-		Member: peer.MemberID,
-		Peer:   peer,
+		Method:       method,
+		Path:         path,
+		Params:       params,
+		Body:         body,
+		Query:        query,
+		Member:       peer.MemberID,
+		Peer:         peer,
+		HiddenAgents: hidden,
 	})
 	if err != nil {
 		if rpcErr, ok := err.(*Error); ok {
@@ -444,6 +486,16 @@ func capabilityDefs() []CapabilityDef {
 				{Method: "POST", Path: "/v1/agent-thread-queue/list"},
 				{Method: "POST", Path: "/v1/agent-thread-queue/reorder"},
 				{Method: "POST", Path: "/v1/agents/{id}/queue/update"},
+			},
+			Announced: false,
+		},
+		{
+			// agent-hidden-v1: the user-hidden agents list. Announced
+			// once WithHiddenAgents attaches the store.
+			Name: "agent-hidden-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/hidden-agents"},
+				{Method: "POST", Path: "/v1/hidden-agents/set"},
 			},
 			Announced: false,
 		},
