@@ -41,7 +41,7 @@ func TestNewWiresProducers(t *testing.T) {
 	if !announced["routines-once-v1"] {
 		t.Errorf("capabilities %v: routines-once-v1 not announced", router.Capabilities())
 	}
-	for _, cap := range []string{"push-notifications-v1", "push-notifications-android-v1"} {
+	for _, cap := range []string{"push-notifications-v1", "push-notifications-android-v1", "push-notification-threads-v1", "push-notification-voice-call-v1"} {
 		if !announced[cap] {
 			t.Errorf("capabilities %v: %s not announced", router.Capabilities(), cap)
 		}

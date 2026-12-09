@@ -175,6 +175,7 @@ func New(cfg Config) (*Daemon, error) {
 	} else {
 		d.push = svc
 		d.router.WithPushRegistration(svc)
+		d.router.WithPushThreads(svc)
 	}
 
 	// Queue runtime (SQLite mirror) and routines store.
