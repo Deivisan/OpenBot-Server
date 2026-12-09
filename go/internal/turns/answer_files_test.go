@@ -175,11 +175,12 @@ func TestAttachAnswerFilesSkips(t *testing.T) {
 		t.Fatalf("summaries = %v, want none (same digest as the inbound file)", got)
 	}
 
-	// The cap is 10 files.
+	// The cap is 10 files. Each file needs distinct content, or
+	// the sha256 dedupe collapses them into one.
 	var many []string
 	for i := 0; i < 11; i++ {
 		p := filepath.Join(ws, "f"+string(rune('a'+i))+".txt")
-		writeAnswerFile(t, p, "x")
+		writeAnswerFile(t, p, "content-"+string(rune('a'+i)))
 		many = append(many, p)
 	}
 	rec = &turnRecord{agentID: "a1"}
