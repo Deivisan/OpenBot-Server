@@ -121,9 +121,15 @@ func decodeAgentID(body json.RawMessage) (string, error) {
 // real producer; declared routes with a nil handler answer an honest 400
 // and their capability stays unannounced until a producer exists:
 //
-//   - agent-tasks start/send/stop need the ACP client (P1).
-//   - agent-thread-queue / agent-active-queues / agent-queue-task need
-//     the in-memory queue runtime (not in the Go host yet).
+//   - agent-tasks start/send/stop need the turn driver (internal/turns);
+//     agent-thread-queue / agent-active-queues / agent-queue-task need
+//     the driver too (it implements queue.Runner and owns the queue
+//     runtime). All of them are attached by Router.WithTurnDriver at
+//     startup, until when the routes stay honest-400 and their
+//     capabilities unannounced.
+//   - POST /v1/agents/{id}/messages and /interrupt are host-defined REF
+//     routes (the e2e harness serves them); they are attached by
+//     Router.WithTurnDriver as well and announce no capability.
 //   - agent-thread-files start/send need the ACP client plus the binary
 //     file-transfer path (attachments are staged bytes, not JSON).
 //   - agent-session-settings read/set/reset have a producer
@@ -146,6 +152,8 @@ func routes(store Store) []Route {
 	return []Route{
 		{Method: "GET", Pattern: "/v1/agents", Handler: listAgents(store)},
 		{Method: "GET", Pattern: "/v1/agents/{id}", Handler: readAgent(store)},
+		{Method: "POST", Pattern: "/v1/agents/{id}/messages"},
+		{Method: "POST", Pattern: "/v1/agents/{id}/interrupt"},
 		{Method: "POST", Pattern: "/v1/voice/speak"},
 		{Method: "POST", Pattern: "/v1/agent-tasks/list", Capability: "agent-tasks-v1", Handler: listTasks(store)},
 		{Method: "POST", Pattern: "/v1/agent-tasks/read", Capability: "agent-tasks-v1", Handler: readTask(store)},

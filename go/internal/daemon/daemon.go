@@ -6,15 +6,17 @@
 // attachments.
 //
 // Wiring state (2026-12-08): session-settings, speech, connectors and
-// push are attached; live voice attaches asynchronously once its Ready
-// probe reports a signed-in ChatGPT account; the queue runtime and the
-// routines store are constructed but their routes stay honest-400 until
-// the turn driver lands (no Runner/Executor yet); the Signal bridge and
-// the account client do not exist yet, so the router is not reachable
-// from a phone — the daemon serves the control socket only until the
-// bridge lane lands. The push registration routes are declared but
-// unserved for the same reason: the handler needs the peer/session
-// context the bridge carries, which the Router does not have yet.
+// push are attached; the turn driver is attached too (task/queue/
+// messages routes announced, the queue drain restarted at boot and the
+// routines scheduler running); live voice attaches asynchronously once
+// its Ready probe reports a signed-in ChatGPT account, and its relay
+// now delegates to the driver instead of running its own ACP turn; the
+// Signal bridge and the account client do not exist yet, so the router
+// is not reachable from a phone — the daemon serves the control socket
+// only until the bridge lane lands. The push registration routes are
+// declared but unserved for the same reason: the handler needs the
+// peer/session context the bridge carries, which the Router does not
+// have yet.
 package daemon
 
 import (
@@ -36,6 +38,7 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+	"github.com/Deivisan/OpenBot-Server/go/internal/turns"
 	"github.com/Deivisan/OpenBot-Server/go/internal/vault"
 	"github.com/Deivisan/OpenBot-Server/go/internal/voice"
 )
@@ -68,6 +71,13 @@ type Daemon struct {
 	vault      *vault.Vault
 	files      *files.Store
 	liveVoice  *voice.LiveVoice
+	turns      *turns.Driver
+	scheduler  *routines.Scheduler
+
+	// ctx is the daemon lifetime: the queue drain workers and the
+	// routines scheduler loop run under it, and Close cancels it.
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	// liveVoiceDone closes when the Ready probe settles (attached or
 	// refused); the daemon never blocks startup on it.
@@ -168,14 +178,65 @@ func New(cfg Config) (*Daemon, error) {
 		d.push = svc
 	}
 
-	// Queue runtime (SQLite mirror) and routines store. Neither runs
-	// yet: the drain worker needs a Runner and the scheduler an
-	// Executor, both of which are the turn driver (next lane).
+	// Queue runtime (SQLite mirror) and routines store.
 	d.queue = queue.NewRuntime(queue.NewMirror(db))
 	d.routines = routines.NewStore(db, func(ctx context.Context, id string) (bool, error) {
 		_, found, err := d.sqlStore.Agent(ctx, id)
 		return found, err
 	})
+
+	// Turn driver: one ACP turn per agent, serving the task, queue and
+	// messages routes, the queue drain worker (Runner) and the routines
+	// scheduler (Executor). The daemon never blocks boot on a turn:
+	// the driver starts turns in goroutines and the drain/scheduler run
+	// in the background. Driver events go to the log until the bridge
+	// owns the event stream.
+	d.ctx, d.cancel = context.WithCancel(context.Background())
+	d.turns = turns.New(turns.Options{
+		Version: cfg.Version,
+		WorkDir: cfg.WorkDir,
+		Store:   d.sqlStore,
+		Emit: func(ev turns.Event) {
+			d.logf("daemon: turn event: %+v", ev.Map())
+		},
+		Logf: d.logf,
+	})
+	d.router.WithTurnDriver(d.turns)
+	d.turns.AttachQueue(d.queue, func(agentID string) queue.Hooks {
+		return queue.Hooks{
+			Runner:   d.turns,
+			TurnLock: d.turns.TurnLock(agentID),
+			OnQueueChanged: func(ctx context.Context, agentID string, snap queue.Snapshot) {
+				d.logf("daemon: queue changed agent=%s deliveries=%d", agentID, len(snap.Deliveries))
+			},
+			// The worker only calls this when the turn did NOT report
+			// its own failure (a timed-out turn): the driver already
+			// emitted `turn-completed`, so only the `error` retry
+			// frame is missing — log it here until the bridge owns
+			// the event stream.
+			OnTurnFailure: func(ctx context.Context, agentID string, entry queue.Entry, turnID, threadID string) {
+				errEv, _ := queue.FailureEvents(agentID, entry, turnID, threadID)
+				d.logf("daemon: turn failed agent=%s turn=%s: %+v", agentID, turnID, errEv)
+			},
+			ResolveThread: func(ctx context.Context, agentID string) string {
+				threadID, err := d.sqlStore.RequireAgent(ctx, agentID)
+				if err != nil {
+					return ""
+				}
+				return threadID
+			},
+		}
+	})
+	// Restart the drain for every agent with mirrored deliveries, so a
+	// restart resumes the line instead of leaving it parked.
+	for _, agentID := range d.queue.MirrorAgentIDs(d.ctx) {
+		d.turns.EnsureQueueWorker(d.ctx, agentID)
+	}
+
+	// Routines scheduler (tick 30s, the Rust cadence): due routines run
+	// their instruction as a normal agent turn through the driver.
+	d.scheduler = routines.NewScheduler(d.routines, d.turns)
+	go d.scheduler.Loop(d.ctx)
 
 	// Vault (obk1 local store) and the file-transfer store. Their
 	// admin routes do not exist in the Router yet; the admin
@@ -187,12 +248,13 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	d.files = files.New(userData)
 
-	// Live voice: the relay runs one ACP turn per ask_agent call (see
-	// acpRelay); events go to the log until the bridge owns the event
-	// stream. Ready runs in the background: the routes attach only on
-	// a signed-in ChatGPT account, never at startup cost.
+	// Live voice: the relay runs one ACP turn per ask_agent call
+	// through the turn driver (see acpRelay); events go to the log
+	// until the bridge owns the event stream. Ready runs in the
+	// background: the routes attach only on a signed-in ChatGPT
+	// account, never at startup cost.
 	d.liveVoice = voice.NewLiveVoice(voice.LiveVoiceOptions{
-		Relay: &acpRelay{version: cfg.Version, workDir: cfg.WorkDir, store: d.sqlStore, logf: d.logf},
+		Relay: &acpRelay{driver: d.turns, logf: d.logf},
 		Emit: func(ev voice.Event) {
 			d.logf("daemon: live-voice event: %+v", ev)
 		},
@@ -220,8 +282,16 @@ func (d *Daemon) probeLiveVoice() {
 }
 
 // Close releases the store, the ACP client and the live-voice sessions.
+// The daemon context goes first (the scheduler loop and the drain
+// workers stop), then the driver interrupts any turn in flight.
 func (d *Daemon) Close() {
 	d.closeOnce.Do(func() {
+		if d.cancel != nil {
+			d.cancel()
+		}
+		if d.turns != nil {
+			d.turns.Close()
+		}
 		if d.liveVoice != nil {
 			d.liveVoice.Close()
 		}
@@ -298,15 +368,16 @@ func (l pushLogger) Warn(msg string, args ...any) {
 }
 
 // acpRelay is the live-voice ask_agent delegation: one user request
-// becomes one ACP turn on the agent. A fresh client runs each turn (the
-// e2e harness pattern); the agent's model is applied when the store
-// knows it, and a model that fails to apply leaves the default session
-// in place rather than failing the ask.
+// becomes one ACP turn on the agent, through the turn driver. A relay
+// ask is a turn like any other: it takes the agent's turn slot (a busy
+// agent answers turn_busy instead of running a second turn), the user
+// message and the answer are persisted in the agent's current thread,
+// and the turn events go to the daemon log until the bridge owns the
+// event stream. The agent must exist in the store; the old relay ran
+// the turn even for an unknown agent, the driver does not.
 type acpRelay struct {
-	version string
-	workDir string
-	store   *teamapi.SQLStore
-	logf    func(format string, args ...any)
+	driver *turns.Driver
+	logf   func(format string, args ...any)
 }
 
 func (r *acpRelay) Ask(ctx context.Context, agentID, request string, heard []voice.HeardLine) (string, error) {
@@ -329,15 +400,9 @@ func (r *acpRelay) Summarize(ctx context.Context, agentID, prompt string) (strin
 }
 
 func (r *acpRelay) turn(ctx context.Context, agentID, text string) (string, error) {
-	client := acp.NewFromEnv(r.version)
-	defer client.Shutdown()
-	if model, err := r.store.AgentModel(ctx, agentID); err == nil && model != "" {
-		if _, err := client.EnsureSession(ctx, r.workDir); err == nil {
-			if _, err := client.SetModel(ctx, model, r.workDir); err != nil && r.logf != nil {
-				r.logf("daemon: relay model %q for agent %s not applied: %v", model, agentID, err)
-			}
-		}
+	reply, err := r.driver.RunOnceAgent(ctx, agentID, text, turns.RunOptions{})
+	if err != nil && r.logf != nil {
+		r.logf("daemon: relay turn for agent %s failed: %v", agentID, err)
 	}
-	reply, _, err := client.Prompt(ctx, text, r.workDir, 240*time.Second)
 	return reply, err
 }

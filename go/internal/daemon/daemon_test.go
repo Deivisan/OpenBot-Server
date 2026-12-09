@@ -8,10 +8,11 @@ import (
 )
 
 // TestNewWiresProducers builds a daemon in a temp userData dir and
-// checks the router state: the guard passes, session-settings is the
-// only newly announced capability, connectors routes exist but stay
-// unannounced, and the push registration routes answer honest 400
-// (declared, unserved) instead of 404.
+// checks the router state: the guard passes, session-settings and the
+// four turn-driver capabilities are the newly announced ones,
+// connectors routes exist but stay unannounced, and the push
+// registration routes answer honest 400 (declared, unserved) instead
+// of 404.
 func TestNewWiresProducers(t *testing.T) {
 	d, err := New(Config{Version: "0.0.1-test", UserData: t.TempDir(), WorkDir: t.TempDir()})
 	if err != nil {
@@ -32,6 +33,11 @@ func TestNewWiresProducers(t *testing.T) {
 	}
 	if !announced["agent-session-settings-v1"] {
 		t.Errorf("capabilities %v: agent-session-settings-v1 not announced", router.Capabilities())
+	}
+	for _, cap := range []string{"agent-tasks-v1", "agent-thread-queue-v1", "agent-active-queues-v1", "agent-queue-task-v1"} {
+		if !announced[cap] {
+			t.Errorf("capabilities %v: %s not announced", router.Capabilities(), cap)
+		}
 	}
 	for _, cap := range []string{"connectors-v1", "whatsapp-connector-v1", "live-voice-v1", "push-notifications-android-v1"} {
 		if announced[cap] {
@@ -84,7 +90,7 @@ func TestACPRelayEmptyRequest(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer d.Close()
-	relay := &acpRelay{version: "0.0.1-test", workDir: t.TempDir(), store: d.sqlStore}
+	relay := &acpRelay{driver: d.turns}
 	if _, err := relay.Ask(context.Background(), "agent-1", "   ", nil); err == nil {
 		t.Error("empty Ask: want an error")
 	}
