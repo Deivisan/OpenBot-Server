@@ -133,7 +133,7 @@ func (s *SQLStore) CountMessagingMemories(ctx context.Context, connectionID stri
 	if len(rows) == 0 {
 		return 0, nil
 	}
-	return rowInt(rows[0], "n"), nil
+	return int(rowInt(rows[0], "n")), nil
 }
 
 // messagingMemoryByNormalizedText finds the fact whose normalized
@@ -212,6 +212,7 @@ func (s *SQLStore) SaveMessagingMemory(ctx context.Context, connectionID, text, 
 	}
 	var previous *MessagingMemory
 	if memoryID != "" {
+		var err error
 		previous, err = s.messagingMemoryByID(ctx, connectionID, memoryID)
 		if err != nil {
 			return MessagingMemory{}, err
@@ -240,6 +241,18 @@ func (s *SQLStore) SaveMessagingMemory(ctx context.Context, connectionID, text, 
 		}
 	} else {
 		id = newUUID()
+		// A new fact also lands after the connection's newest
+		// updatedAt: Bun only guarantees monotonicity per fact
+		// (save: previous.updatedAt + 1ms on replace), so two
+		// new facts in the same millisecond tie and list order
+		// falls to memory_id — nondeterministic. The Go store
+		// keeps updatedAt strictly increasing per connection so
+		// newest-first list order is deterministic.
+		if maxAt, err := s.messagingMemoryMaxUpdatedAt(ctx, connectionID); err != nil {
+			return MessagingMemory{}, err
+		} else if maxAt != "" && now <= maxAt {
+			updatedAt = messagingMemoryNextUpdatedAt(maxAt)
+		}
 	}
 	memory := MessagingMemory{
 		ID:             id,
@@ -275,6 +288,25 @@ func (s *SQLStore) SaveMessagingMemory(ctx context.Context, connectionID, text, 
 		return MessagingMemory{}, err
 	}
 	return memory, nil
+}
+
+// messagingMemoryMaxUpdatedAt returns the connection's newest
+// updatedAt, or "" when it holds no facts.
+func (s *SQLStore) messagingMemoryMaxUpdatedAt(ctx context.Context, connectionID string) (string, error) {
+	if !s.tableExists(ctx, "projection_messaging_memories") {
+		return "", nil
+	}
+	rows, err := s.db.Query(ctx,
+		`SELECT MAX(updated_at) AS m FROM projection_messaging_memories
+		 WHERE connection_id = ?`,
+		connectionID)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) == 0 {
+		return "", nil
+	}
+	return rowString(rows[0], "m"), nil
 }
 
 // messagingMemoryNextUpdatedAt is the Bun monotonic-updatedAt rule

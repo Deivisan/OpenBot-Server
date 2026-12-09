@@ -198,6 +198,11 @@ func New(cfg Config) (*Daemon, error) {
 		// Messaging.Load so restored connections adopt their
 		// Bun-written rows instead of minting process-local ids.
 		svc.Messaging.MessagingConnections = d.sqlStore
+		// Per-place memories (messaging_remember /
+		// messaging_forget_memory) persist in
+		// projection_messaging_memories; without this seam the
+		// tools fail honestly ("not available").
+		svc.Messaging.MessagingMemories = d.sqlStore
 		// Telegram ingress: issues the route and stays online so the
 		// Telegram link gate (TelegramReady) can open. Only the real
 		// account client satisfies the ingress Account surface;
