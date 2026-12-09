@@ -278,6 +278,12 @@ func New(cfg Config) (*Daemon, error) {
 		d.logf("daemon: remote bridge disabled: no account client")
 	}
 
+	// Admin dispatcher (skills/vault/extras): exactly once — a second
+	// call would duplicate the routes.
+	if err := d.AttachAdmin(); err != nil {
+		d.logf("daemon: admin unavailable: %v", err)
+	}
+
 	return d, nil
 }
 
@@ -285,7 +291,6 @@ func New(cfg Config) (*Daemon, error) {
 // first (Signal socket and peers drop cleanly), then the daemon context
 // goes (the scheduler loop and the drain workers stop), then the driver
 // interrupts any turn in flight.
-// workers stop), then the driver interrupts any turn in flight.
 func (d *Daemon) Close() {
 	d.closeOnce.Do(func() {
 		if d.remoteGlue != nil {

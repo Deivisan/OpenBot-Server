@@ -1076,3 +1076,83 @@ fallback do budget de mídia, 2 MiB chunked, dedupe); `teamapi`
 
 **Não verificado por build nesta lane (write-only); o coordenador roda
 `gofmt` + `go vet` + `go test` após o merge.**
+
+### 2026-12-08 — P2/P3: admin dispatcher — skills, vault, extras routes + daemon wiring — lane `deivinho/go-p2-admin`
+
+**Implementado** (branch `deivinho/go-p2-admin`, base `go@37d859c`):
+
+- `go/internal/teamapi/admin.go` (`7999337`): `Router.AddAdminRoutes(deps
+  AdminDeps)` — deps como interfaces pequenas sobre os pacotes reais.
+  **Skills** (10 rotas): library list/delete, admin
+  list/install/uninstall/set-enabled, learning get/update, suggestion
+  save, GitHub read. **Vault** (22 rotas servidas + import declarada): v1–v4
+  list/save/delete/reveal/reset + codes em v3/v4, com o wire shaping
+  por versão do `route-vault.ts` (v1 esconde apiKey, tira hasTwoStep e
+  agents; v2 soma apiKey e o reveal `key`; v3 soma twoStepKey e codes;
+  v4 mantém agents) e o decoder estrito de `vault-inputs.ts` (chaves
+  obrigatórias por kind, segredos nulos = mantém, Luhn no cartão,
+  website http(s), twoStepKey só v3+, agents só v4). **Extras** (20
+  rotas): a tabela do `extras.Service` traduzida 1:1, com o member
+  repassado nas rotas de pins. `Request.Member` + `Router.DispatchMember`
+  (o `Dispatch` delega com `""`). 19 entradas novas no manifesto,
+  todas `Announced=false` até o attach.
+- `go/internal/daemon/admin.go` (`5900cec`): `Daemon.AttachAdmin()` —
+  constrói os skills deps do userData (library root
+  `<userData>/local-skills`, home skills de `$HOME`, GitHub source,
+  stores de learning/suggestion), carrega o extras service com
+  `AgentExists` vivo sobre o SQL store, `KnownAgentIDs` snapshot no
+  attach e `AgentSource` lendo id+nome do store, pega o vault já
+  construído pelo daemon e chama `AddAdminRoutes`. **O `New` NÃO chama
+  `AttachAdmin` ainda** (`daemon.go` é de outra lane em paralelo): a
+  única chamada que falta, para o coordenador pôr no merge, depois do
+  bloco vault/files em `New` e antes do `return d, nil`:
+  `if err := d.AttachAdmin(); err != nil { d.logf("daemon: admin unavailable: %v", err) }`.
+- Testes herméticos (`d921280`): `go/internal/teamapi/admin_test.go`
+  (split de capabilities, 404 antes do attach, skills, library,
+  learning/sugestões, GitHub com cliente falso, vault v1–v4 + TOTP,
+  pins por member) e `go/internal/daemon/admin_test.go` (`AttachAdmin`
+  de ponta a ponta: `Validate` verde, capabilities, uma rota por
+  superfície servida, import com 400 honesto).
+
+**Capabilities anunciadas (14):** `skill-library-v1`, `skills-admin-v1`,
+`skill-learning-v1`, `skill-problems-v1`, `skills-events-v1`,
+`github-skills-v1`, `vault-v1..v4`, `dashboard-v1`, `sidebar-pins-v1`,
+`sidebar-folders-v1`, `library-folders-v1`. **Servidas mas não
+anunciadas:** template preview (de `agent-publish-v1`, sem produtor
+para publish/unpublish) e as rotas de install/import/Hermes (400
+honesto). **Declarada sem handler:** `POST /v1/admin/vault/import`
+(`vault-import-v1`, sem importador CSV no vault Go — 400 honesto, não
+404).
+
+**Decisões da lane (para o coordenador):** skills Library/Marketplace
+são montados por request a partir do roster (fresco, sem restart);
+workspaces `<WorkDir>/Agents/<id>` (blueprint Rust); `OnSkillsChanged`
+só loga o evento `skills-changed` até a bridge ter o event stream;
+`requireAdmin`/hidden-agent NÃO são impostos (a bridge ainda não
+passa o papel do peer); uninstall ignora `removeModified` (o Go
+nunca recusa por modified); ids de marketplace/GitHub no install
+respondem 400 honesto (sem catálogo neste host); `KnownAgentIDs` é
+snapshot no attach (agentes criados depois do boot ficam de fora
+até o restart — `AgentExists` é o check vivo).
+
+**Divergência encontrada (não resolvida):** a lista da library tem
+três semânticas diferentes nas três fontes — o Bun `listLibrary`
+retorna só os bundles locais do root, o blueprint Rust lista os
+instalados (lock) de todos os agentes + home skills, e o
+`Library.List()` do Go lista folder skills + home skills (nunca
+varre o root). A rota serve o produtor Go como está; o delete aceita
+também um bundle local que ainda exista em disco (via `Get`), mesmo
+que a lista nunca o mostre.
+
+**PERGUNTA ao orquestrador:** como a bridge passa o papel do peer
+(`requireAdmin`) para o `Dispatch` — `Request` ganha um campo de
+papel, ou o `DispatchMember` passa a receber o papel junto com o
+member? E qual semântica vale para a library list: a do Go (folder
++ home), a do Bun (só bundles locais) ou a do Rust (instalados +
+home)?
+
+**Não verificado por build nesta lane (write-only); o coordenador roda
+`gofmt` + `go vet` + `go test` após o merge.** `gofmt -l` limpo;
+conferência manual de identificadores (todos os símbolos de
+`vault`/`skills`/`extras`/`teamapi` usados existem; faltava o import
+de `strconv`, corrigido).

@@ -83,13 +83,16 @@ func errorResult(err *Error) Result {
 	}
 }
 
-// Request is one dispatched request.
+// Request is one dispatched request. Member is the requesting member
+// id (pins are per-member); the bridge fills it from the peer's auth
+// context via DispatchMember. Dispatch passes "".
 type Request struct {
 	Method string
 	Path   string
 	Params map[string]string
 	Body   json.RawMessage
 	Query  url.Values
+	Member string
 }
 
 // Handler serves one route. It returns a Result, or an *Error which the
@@ -219,6 +222,16 @@ func (r *Router) lookup(method, path string) (Route, map[string]string, bool) {
 // under a wrong method answers 405, and a known route with no producer
 // answers an honest 400.
 func (r *Router) Dispatch(ctx context.Context, method, path string, body json.RawMessage) Result {
+	return r.DispatchMember(ctx, method, path, "", body)
+}
+
+// DispatchMember is Dispatch with the requesting member id. The bridge
+// calls it once the peer is authenticated; member-scoped routes
+// (sidebar pins) read it from Request.Member. Role checks (requireAdmin)
+// are not enforced here yet: the bridge owns the peer's role and the
+// admin routes are served without a role gate until the bridge threads
+// the role through (PERGUNTA ao orquestrador).
+func (r *Router) DispatchMember(ctx context.Context, method, path, member string, body json.RawMessage) Result {
 	route, params, pathKnown := r.lookup(method, path)
 	if route.Pattern == "" {
 		if pathKnown {
@@ -234,6 +247,7 @@ func (r *Router) Dispatch(ctx context.Context, method, path string, body json.Ra
 		Path:   path,
 		Params: params,
 		Body:   body,
+		Member: member,
 	})
 	if err != nil {
 		if rpcErr, ok := err.(*Error); ok {
@@ -488,6 +502,204 @@ func capabilityDefs() []CapabilityDef {
 			Routes: []RouteRef{
 				{Method: "POST", Path: "/v1/push-notifications/android-registration"},
 				{Method: "POST", Path: "/v1/push-notifications/android-registration/remove"},
+			},
+			Announced: false,
+		},
+		{
+			// Skills admin (skills-admin-v1.ts): the library and the
+			// marketplace producers live in internal/skills; the
+			// routes are appended by Router.AddAdminRoutes and the
+			// capability flips to announced there. Unannounced until
+			// then.
+			Name: "skill-library-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/skills/library/list"},
+				{Method: "POST", Path: "/v1/admin/skills/library/delete"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "skills-admin-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/skills/list"},
+				{Method: "POST", Path: "/v1/admin/skills/install"},
+				{Method: "POST", Path: "/v1/admin/skills/uninstall"},
+				{Method: "POST", Path: "/v1/admin/skills/set-enabled"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "skill-learning-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/host/skill-learning"},
+				{Method: "POST", Path: "/v1/admin/host/skill-learning/update"},
+				{Method: "POST", Path: "/v1/skill-suggestions/save"},
+			},
+			Announced: false,
+		},
+		{
+			// Problems ride in the installed-skill `problem` field
+			// of the admin list; there is no problems HTTP route.
+			// Announced with the other skills capabilities once the
+			// admin routes are attached.
+			Name:      "skill-problems-v1",
+			Routes:    []RouteRef{},
+			Announced: false,
+		},
+		{
+			// Events only (`skills-changed` {agentId}); there is no
+			// events HTTP route. Announced with the other skills
+			// capabilities once the admin routes are attached.
+			Name:      "skills-events-v1",
+			Routes:    []RouteRef{},
+			Announced: false,
+		},
+		{
+			Name: "github-skills-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/skills/github/read"},
+			},
+			Announced: false,
+		},
+		{
+			// Vault v1 (vault-v1.ts): no apiKey kind, no twoStepKey
+			// in the save input, no `key` reveal field, hasTwoStep
+			// stripped from login summaries, agents stripped from
+			// every summary.
+			Name: "vault-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/vault/list"},
+				{Method: "POST", Path: "/v1/admin/vault/save"},
+				{Method: "POST", Path: "/v1/admin/vault/delete"},
+				{Method: "POST", Path: "/v1/admin/vault/reveal"},
+				{Method: "POST", Path: "/v1/admin/vault/reset"},
+			},
+			Announced: false,
+		},
+		{
+			// Vault v2 adds the apiKey kind and the `key` reveal
+			// field; hasTwoStep is still stripped from logins.
+			Name: "vault-v2",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/vault/v2/list"},
+				{Method: "POST", Path: "/v1/admin/vault/v2/save"},
+				{Method: "POST", Path: "/v1/admin/vault/v2/delete"},
+				{Method: "POST", Path: "/v1/admin/vault/v2/reveal"},
+				{Method: "POST", Path: "/v1/admin/vault/v2/reset"},
+			},
+			Announced: false,
+		},
+		{
+			// Vault v3 adds twoStepKey in the save input, the codes
+			// route and hasTwoStep in login summaries.
+			Name: "vault-v3",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/vault/v3/list"},
+				{Method: "POST", Path: "/v1/admin/vault/v3/save"},
+				{Method: "POST", Path: "/v1/admin/vault/v3/delete"},
+				{Method: "POST", Path: "/v1/admin/vault/v3/reveal"},
+				{Method: "POST", Path: "/v1/admin/vault/v3/reset"},
+				{Method: "POST", Path: "/v1/admin/vault/v3/codes"},
+			},
+			Announced: false,
+		},
+		{
+			// Vault v4 adds per-item agent scope (agents kept in
+			// summaries and accepted in the save input).
+			Name: "vault-v4",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/vault/v4/list"},
+				{Method: "POST", Path: "/v1/admin/vault/v4/save"},
+				{Method: "POST", Path: "/v1/admin/vault/v4/delete"},
+				{Method: "POST", Path: "/v1/admin/vault/v4/reveal"},
+				{Method: "POST", Path: "/v1/admin/vault/v4/reset"},
+				{Method: "POST", Path: "/v1/admin/vault/v4/codes"},
+			},
+			Announced: false,
+		},
+		{
+			// Vault CSV import: the Go vault has no CSV importer,
+			// so the route stays declared-but-unserved (honest 400)
+			// and the capability unannounced.
+			Name: "vault-import-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/vault/import"},
+			},
+			Announced: false,
+		},
+		{
+			// Extras local-file surfaces (extras.Capabilities):
+			// announced once AddAdminRoutes attaches the service.
+			Name: "dashboard-v1",
+			Routes: []RouteRef{
+				{Method: "GET", Path: "/v1/dashboard"},
+				{Method: "POST", Path: "/v1/dashboard/actions"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "sidebar-pins-v1",
+			Routes: []RouteRef{
+				{Method: "GET", Path: "/v1/sidebar-pins"},
+				{Method: "POST", Path: "/v1/sidebar-pins/set"},
+				{Method: "POST", Path: "/v1/sidebar-pins/seed"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "sidebar-folders-v1",
+			Routes: []RouteRef{
+				{Method: "GET", Path: "/v1/sidebar-folders"},
+				{Method: "POST", Path: "/v1/sidebar-folders/actions"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "library-folders-v1",
+			Routes: []RouteRef{
+				{Method: "GET", Path: "/v1/library-folders"},
+				{Method: "POST", Path: "/v1/library-folders/actions"},
+			},
+			Announced: false,
+		},
+		{
+			// Template publish needs the remote marketplace
+			// service; preview is served from the agent roster but
+			// the capability stays unannounced while publish and
+			// unpublish have no producer.
+			Name: "agent-publish-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/agents/template-preview"},
+				{Method: "POST", Path: "/v1/admin/agents/template-publish"},
+				{Method: "POST", Path: "/v1/admin/agents/template-unpublish"},
+			},
+			Announced: false,
+		},
+		{
+			// Installs are gated on the marketplaceAgents slot;
+			// the gate is closed on this host.
+			Name: "agent-install-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/agents/install-marketplace"},
+				{Method: "POST", Path: "/v1/admin/agents/install-template"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "agent-import-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-import/stage"},
+				{Method: "POST", Path: "/v1/agent-import/apply"},
+				{Method: "POST", Path: "/v1/agent-import/discard"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "hermes-import-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/hermes-import/read"},
+				{Method: "POST", Path: "/v1/hermes-import/apply"},
+				{Method: "POST", Path: "/v1/hermes-import/discard"},
 			},
 			Announced: false,
 		},
