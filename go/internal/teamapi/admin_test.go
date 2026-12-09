@@ -458,7 +458,7 @@ func TestAdminVaultCRUDAndVersions(t *testing.T) {
 	if missing.Status != 404 {
 		t.Errorf("delete unknown status = %d, want 404", missing.Status)
 	}
-	deleted := dispatch(t, router, "POST", "/v1/admin/vault/delete", `{"id":"`+id+`"}`)
+	deleted := dispatch(t, router, "POST", "/v1/admin/vault/v4/delete", `{"id":"`+id+`"}`)
 	if deleted.Status != 200 || len(vaultItems(t, deleted)) != 2 {
 		t.Fatalf("delete status = %d items %v, want 200 with 2 left", deleted.Status, deleted.Body)
 	}

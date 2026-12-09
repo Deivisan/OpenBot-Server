@@ -161,21 +161,6 @@ func utf16Len(s string) int {
 	return len(utf16.Encode([]rune(s)))
 }
 
-func truncateUTF16(s string, limit int) string {
-	units := 0
-	for i, r := range s {
-		w := 1
-		if r > 0xFFFF {
-			w = 2
-		}
-		if units+w > limit {
-			return s[:i]
-		}
-		units += w
-	}
-	return s
-}
-
 // decodeSkillIDField extracts a required skill id: a non-empty string
 // of at most 256 UTF-16 units (skills-admin-v1.ts string(256)). Skill
 // ids carry prefixes (`workspace:`, `home:`, `github:`), so they are
@@ -679,7 +664,7 @@ func wireVaultState(state vault.State, version vaultVersion) map[string]any {
 		if version == vaultV1 && item.Kind == vault.KindAPIKey {
 			continue
 		}
-		raw, err := json.Marshal(item.Summary())
+		raw, err := json.Marshal(item)
 		if err != nil {
 			continue
 		}
