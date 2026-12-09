@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "agents": {
+    "general": {
+      "model": "opencode-go/muse-ember-1.1-free"
+    },
+    "explore": {
+      "model": "opencode-go/muse-ember-1.1-free"
+    }
+  }
+}

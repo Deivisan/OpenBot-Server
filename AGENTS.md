@@ -268,3 +268,17 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   por query (mitigado com busy-timeout; fix estrutural = conexão persistente).
 - Endpoints locais sem WebRTC:
   `curl --unix-socket /run/openbot-headless/control.sock http://openbot/v1/{status,metrics,models,logs}`.
+
+## Política de modelos (OpenCode)
+
+- **Modelo principal (orquestrador/auditor):** `opencode-go/deepseek-v4.1-flash`
+  — forte em repo-scale, correção com compilador no loop e recuperação de
+  intenção; é quem compila, revisa e corrige o lote.
+- **Subagentes (`general`/`explore`):** `opencode-go/muse-ember-1.1-free` —
+  tier gratuito, desenhado para volume de subtarefas (worker), custo ~$0.
+- Fixado em [`opencode.jsonc`](opencode.jsonc) na raiz do repo (config de
+  projeto, sobrepõe a global). Lanes de subagente são write-only: o
+  orquestrador é quem roda `gofmt`/`go vet`/`go test` e corrige.
+- Resultado observado: Ember entrega volume e documentação bons, mas erra
+  aridade/constantes (não compila) e tem ponto cego em nil tipado; DeepSeek
+  audita e corrige. Manter essa divisão.
