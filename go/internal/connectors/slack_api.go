@@ -243,6 +243,9 @@ func (c *SlackWebAPI) Download(ctx context.Context, token, rawURL, dest string, 
 		if length := resp.Header.Get("Content-Length"); length != "" {
 			if n, err := strconv.ParseInt(strings.TrimSpace(length), 10, 64); err == nil && n > maxBytes {
 				_ = resp.Body.Close()
+				// A pre-existing dest is removed on any error,
+				// like the streaming path below.
+				_ = os.Remove(dest)
 				return ErrSlackFileTooLarge
 			}
 		}
