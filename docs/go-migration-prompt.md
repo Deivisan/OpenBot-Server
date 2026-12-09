@@ -668,3 +668,65 @@ depois do deploy); o contrato `voice-speech-v1` (ver PERGUNTA).
    daemon o carrega no startup. Falta alguma rota team API de
    settings (get/set) para o app editar o modelo/voz, ou o arquivo
    + daemon bastam?
+
+### 2026-12-08 — Account client (CentralAuth) — lane `deivinho/go-p2-account` (`dd1c277`)
+
+Novo pacote `go/internal/account`: `Load(userData)` lê a sessão obk1
+(`openbot-central-auth-v1.bin`, via `store.Cipher`) e a identidade
+(`openbot-team-server-v2.json`: host pelos members do `activeAccountId`,
+senão o primeiro; owner = member `role=="owner"`, senão o primeiro;
+`secret_pem` = `privateKey` PKCS#8 Ed25519). `State()` signed_in só com
+token + identidade; sem arquivo/token = signed out (`ErrSignedOut`,
+nunca pânico). Bearer via `POST /v1/auth/access-token` com fallback p/
+o session token; `Register` (`POST /v2/remote/hosts/register`,
+`rotateCredential` iff sem token armazenado) persiste o machine token
+novo de volta no arquivo de sessão (re-`Seal`, atômico, campos
+desconhecidos preservados — paridade TS); `IssueTicket`
+(`POST /v2/remote/hosts/{id}/ticket`, `signalHome: false` ou `true` +
+`failedSignalUrl`) valida o signalUrl (wss, ws só loopback);
+`VerifyClientTicket` verifica o JWT ES256 contra
+`{api}/.well-known/jwks.json`, audience `openbot-remote`, JWKS em cache
++ refetch único quando o kid falta, e valida os claims
+(`verifyRemoteSessionTicket` do `central-auth-manager.ts`). Timeout 15s
+por request (10s no JWKS). Stdlib só; `HTTP *http.Client` injetável.
+Nenhum token chega a erro ou log (status + 200 runes no máximo).
+Testes herméticos (`account_test.go`): fixtures com o `store.Cipher`
+real + `httptest` como CentralAuth (register/ticket/access-token,
+401, token ausente, signalUrl inválido, signed-out, round-trip do
+token persistido, PEM) e JWT ES256 assinado p/ a verificação (incl. o
+refetch do JWKS). **Não verificado por build nesta lane (write-only);
+o coordenador roda `go vet` + `go test` após o merge.**
+
+**Desvios documentados (Rust vs TS vs Go):**
+- Sessão presente sem `sessionToken`: o Go trata como signed out (brief);
+  o Rust (`load_session`) erra. Arquivo ausente = signed out nos dois.
+- Register persiste o token (TS); o Rust não persistia.
+- `IssueTicket` com `failedSignalURL`: `signalHome: true` +
+  `failedSignalUrl` (TS); o Rust sempre manda `signalHome: false`.
+- Seleção de host: o Go/Rust aceitam QUALQUER member com
+  `accountId == activeAccountId`; o TS (`team-store.ts`) compara o
+  `accountId` do owner. Na prática o ativo é o owner, então concordam
+  nos dados reais.
+- `verify_ticket_jwt` do Rust diz "without verifying its signature" no
+  comentário, mas o código VERIFICA (JWKS + ES256 + audience
+  `openbot-remote`) — o Go segue o código, não o comentário.
+- `VerifyClientTicket` NÃO confere o `hostId` do ticket contra o host
+  local (igual ao TS): o bridge confere os claims contra o AuthContext,
+  como o gateway faz.
+
+**O que falta:** wiring no daemon/bridge (o lane do bridge coda contra
+esta API); prova viva contra a CentralAuth real (depois do deploy).
+
+**PERGUNTA ao orquestrador:**
+1. O endpoint exato de verificação do ticket do cliente: confirmado
+   como verificação local ES256 via `{api}/.well-known/jwks.json`
+   (TS + Rust concordam no código) — sem chamada extra. Confirma que
+   não há endpoint de verificação no servidor?
+2. `rotateCredential` = true só quando não há token armazenado (TS e
+   Rust concordam). Manter?
+3. Vários hosts no team store: o Go pega o primeiro cujos members
+   incluem o `activeAccountId`, senão o primeiro. Se houver mais de um
+   host válido, qual vale — o ativo, ou precisa de seleção explícita?
+4. `MachineToken()` retorna o token armazenado sem rede; o bridge deve
+   chamar `Register` no startup (paridade Rust `prepare`) em vez de
+   confiar só no armazenado?
