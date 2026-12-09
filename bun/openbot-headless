@@ -280,6 +280,11 @@ cmd_start() {
   # The fork picks the newest opencode build unless this is set; forward it so a pinned
   # agent version survives a restart instead of silently upgrading (or breaking).
   [ -n "${OPENBOT_OPENCODE_PATH:-}" ] && host_env+=("OPENBOT_OPENCODE_PATH=$OPENBOT_OPENCODE_PATH")
+  # Live voice (#23): gated in the fork by OPENBOT_HEADLESS_LIVE_VOICE; the codex
+  # binary/home only travel with it so an unwired host never resolves a stray codex.
+  [ -n "${OPENBOT_HEADLESS_LIVE_VOICE:-}" ] && host_env+=("OPENBOT_HEADLESS_LIVE_VOICE=$OPENBOT_HEADLESS_LIVE_VOICE")
+  [ -n "${OPENBOT_CODEX_PATH:-}" ] && host_env+=("OPENBOT_CODEX_PATH=$OPENBOT_CODEX_PATH")
+  [ -n "${CODEX_HOME:-}" ] && host_env+=("CODEX_HOME=$CODEX_HOME")
   [ -n "${OPENBOT_HEADLESS_PUBLISH:-}" ] && host_env+=("OPENBOT_HEADLESS_PUBLISH=$OPENBOT_HEADLESS_PUBLISH")
   [ -n "${OPENBOT_HEADLESS_SIGNAL:-}" ] && host_env+=("OPENBOT_HEADLESS_SIGNAL=$OPENBOT_HEADLESS_SIGNAL")
   [ -n "${OPENBOT_HEADLESS_DEBUG_FRAMES:-}" ] && host_env+=("OPENBOT_HEADLESS_DEBUG_FRAMES=$OPENBOT_HEADLESS_DEBUG_FRAMES")

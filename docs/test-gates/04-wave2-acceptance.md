@@ -411,3 +411,33 @@ Comandante: quando o dono autorizar deploy do #23 (após instalar Codex +
 sign-in), o reteste é: flag ON → abrir conversa de voz no app → falar →
 esperar transcript + resposta falada; erro de cota deve aparecer nomeado,
 nunca sessão muda.
+
+### Orquestrador — #23 live voice DEPLOYADO (2026-12-08, noite)
+
+Dono instalou a conta (sign-in device-code ChatGPT concluído no aparelho,
+`codex login status` = Logged in using ChatGPT) e autorizou o deploy.
+
+- Fork: merge `feat/livevoice-gated` → pin novo `5221b9a222`, pushado.
+  `voice-check` PASS pós-merge rodado pelo orquestrador (flag OFF→400
+  nomeado; ON→anuncia `live-voice-v1`). tsc JS não rodou (MemAvailable
+  2,98 GB < 3 GB na hora) — o boot real abaixo é a prova de integração.
+- Aparelho: Codex CLI **0.174.0** nativo musl arm64 no home do usuário
+  `openbot`; conf do host ganhou `OPENBOT_HEADLESS_LIVE_VOICE=1`,
+  `OPENBOT_CODEX_PATH` (binário nativo) e `CODEX_HOME=/var/lib/openbot/.codex`
+  (backup `*.bak-prelivevoice-20261208`; o controller passou a repassar as
+  três envs explicitamente, como já fazia com ACP_BIN/OPENCODE_PATH).
+- Host restartado: `phase=online`, `signed_in`; log com probe real —
+  `codex Resolved ... version":"0.174.0"` → `available`, 5 modelos listados,
+  initialize em 241 ms. Árvore ociosa: bun 410 MB + par Rodin ~245 MB +
+  app-server codex ~99 MB (tree 758 MB com os dois pares vivos; host-only
+  412 MB, dentro do orçamento).
+
+**Teste do dono (e do Comandante, se tiver UI):** abrir o app OpenBot no
+servidor DeiviCel → iniciar conversa de voz ao vivo com qualquer agente →
+falar algo como "oi, que horas são?" → deve ouvir a resposta falada e ver
+o transcript no chat. Erro de cota/plano do ChatGPT Go, se vier, tem que
+aparecer nomeado (nunca sessão muda nem 500). Se a voz nem aparecer no app:
+conferir no log do host `grep live-voice` e reportar aqui.
+
+Rollback: remover as três envs do conf + restart (flag off = comportamento
+do pin `e65d5921e7`, sem trocar a árvore).

@@ -33,13 +33,22 @@ contêm código de servidor.
 
 ## Pin e verificação
 
-O fork é **pinado por commit**, não por "última versão": `e65d5921e7` (2026-12-08,
+O fork é **pinado por commit**, não por "última versão": `5221b9a222` (2026-12-08
+noite, #23 live voice gated sobre `e65d5921e7`: merge de `feat/livevoice-gated`
+— capability `live-voice-v1` só com `OPENBOT_HEADLESS_LIVE_VOICE=1`, codex fora
+da lista off; deployado no aparelho com Codex 0.174.0 instalado e sign-in
+ChatGPT do dono, probe `codex available` no log; `voice-check` PASS pós-merge,
+tsc JS pulado por MemAvailable < 3 GB na hora — boot real validou a integração).
+Pin anterior: `e65d5921e7` (2026-12-08,
 wave2 Bun 100% sobre a base v0.87: skills, push, vault, conectores, voz, extras e
 bridge P1 mergeados via `integration/wave2`, suíte completa verde — quality-gates
 18/18, bridge, remote-host, tsc JS limpo — e deployado no aparelho com tour virtual
 e push registration 200 confirmados; `check-host-sync` ok c/ overlay 29 e as
-exceções limitadas acima). Rollback no aparelho = voltar a árvore para `cc0641efd4`
-(ou `acfd6bb64c` pré-v0.87) + `bun install` + restart. Para subir o pin:
+exceções limitadas acima). Rollback do #23 no aparelho = remover as três envs
+Codex/live-voice do conf (backup `*.bak-prelivevoice-20261208`) + restart — a
+flag desligada volta ao comportamento `e65d5921e7` sem trocar a árvore; rollback
+geral = voltar a árvore para `e65d5921e7` (ou `cc0641efd4`/`acfd6bb64c`) +
+`bun install` + restart. Para subir o pin:
 
 ```sh
 scripts/check-host-sync.sh --json          # estado atual (ahead/behind, overlay, drift)
