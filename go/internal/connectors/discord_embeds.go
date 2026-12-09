@@ -20,9 +20,9 @@ import (
 // Lengths are UTF-16 units, like every Bun `.length` check.
 
 // discordEmbedLimits mirrors DISCORD_EMBED_LIMITS (contracts) and
-// the embedsSchema caps (messaging-tools.ts).
+// the embedsSchema caps (messaging-tools.ts). discordEmbedsLimit
+// lives in discord_history.go (same value, same Bun constant).
 const (
-	discordEmbedsLimit     = 10
 	discordEmbedTextLimit  = 6000
 	discordEmbedTitleLimit = 256
 	discordEmbedDescLimit  = 4096
