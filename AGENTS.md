@@ -96,6 +96,13 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   interno com `scripts/verify-headless.sh --fast`; gate completo (com `--fork`) no
   merge. Nada de capability anunciada sem rota: o guard
   (`scripts/check-capability-routes.py`) é step do gate.
+- Skills Go de referência (adotadas pelo dono, 2026-12-09):
+  [`samber/cc-skills-golang`](https://github.com/samber/cc-skills-golang)
+  (46 skills `golang-*` instaladas em `~/.config/opencode/skills/` no aparelho) —
+  lanes de código Go devem carregar a skill do domínio (`golang-how-to` orquestra
+  as demais; `golang-context`, `golang-error-handling`, `golang-safety`,
+  `golang-testing` são as mais usadas aqui). Referência de consulta, não
+  dependência de código: nada do repo as importa em `go.mod`.
 
 ## Estado conhecido (2026-12-07)
 
