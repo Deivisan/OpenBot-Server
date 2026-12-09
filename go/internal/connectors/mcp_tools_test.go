@@ -28,17 +28,34 @@ func newMCPPostRegistry(t *testing.T) (*Registry, *fakeDiscordCall, *fakeDiscord
 func TestMessagingMCPToolsCatalog(t *testing.T) {
 	r := NewRegistry()
 	tools := r.MessagingMCPTools()
-	if len(tools) != 1 {
-		t.Fatalf("tools = %d, want 1 (only messaging_post has a producer)", len(tools))
+	if len(tools) != 2 {
+		t.Fatalf("tools = %d, want 2 (messaging_list_places and messaging_post have producers)", len(tools))
 	}
 	tool := tools[0]
+	if tool.Name != "messaging_list_places" {
+		t.Fatalf("tool = %q, want messaging_list_places", tool.Name)
+	}
+	if tool.Description == "" || !strings.Contains(tool.Description, "List the connected Slack workspaces") {
+		t.Fatalf("description = %q, want the Bun text", tool.Description)
+	}
+	schema := tool.InputSchema
+	if schema["type"] != "object" {
+		t.Fatalf("schema type = %v, want object", schema["type"])
+	}
+	if _, ok := schema["required"]; ok {
+		t.Fatalf("required = %v, want none (connection is optional)", schema["required"])
+	}
+	if schema["additionalProperties"] != false {
+		t.Fatalf("additionalProperties = %v, want false", schema["additionalProperties"])
+	}
+	tool = tools[1]
 	if tool.Name != "messaging_post" {
 		t.Fatalf("tool = %q, want messaging_post", tool.Name)
 	}
 	if tool.Description == "" || !strings.Contains(tool.Description, "Post markdown as OpenBot") {
 		t.Fatalf("description = %q, want the Bun text", tool.Description)
 	}
-	schema := tool.InputSchema
+	schema = tool.InputSchema
 	if schema["type"] != "object" {
 		t.Fatalf("schema type = %v, want object", schema["type"])
 	}

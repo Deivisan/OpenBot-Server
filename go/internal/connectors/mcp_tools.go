@@ -20,12 +20,14 @@ import (
 // is never advertised, so the agent cannot call it and get a
 // failure it could have avoided.
 //
-// Today that is one tool:
+// Today those are two tools:
 //
 //   - messaging_post — the explicit post (Registry.OutboundPost,
-//     reached through the MCP tool of the same name in Bun). The
-//     other messaging tools of the Bun catalog have no Go producer
-//     yet: messaging_list_places has no list-places implementation,
+//     reached through the MCP tool of the same name in Bun).
+//   - messaging_list_places — the discovery tool
+//     (Registry.messagingListPlacesTool): the enabled connections
+//     and, for one connection, its places. The other messaging
+//     tools of the Bun catalog have no Go producer yet:
 //     messaging_history has no unified place-history reader, and
 //     messaging_remember / messaging_forget_memory have no agent
 //     memories producer. They stay out of the catalog until a lane
@@ -57,16 +59,27 @@ func messagingPostInputSchema() map[string]any {
 
 // MessagingMCPTools returns the host tools for the local MCP bridge
 // (see internal/mcp). The bridge serves them under the `openbot`
-// namespace, so the agent calls them as openbot.messaging_post.
+// namespace, so the agent calls them as openbot.messaging_post and
+// openbot.messaging_list_places.
 func (r *Registry) MessagingMCPTools() []mcp.Tool {
-	return []mcp.Tool{{
-		Name:        "messaging_post",
-		Description: messagingPostToolDescription,
-		InputSchema: messagingPostInputSchema(),
-		Call: func(ctx context.Context, args map[string]any) (any, error) {
-			return r.messagingPostTool(ctx, args)
+	return []mcp.Tool{
+		{
+			Name:        "messaging_list_places",
+			Description: messagingListPlacesToolDescription,
+			InputSchema: messagingListPlacesInputSchema(),
+			Call: func(ctx context.Context, args map[string]any) (any, error) {
+				return r.messagingListPlacesTool(ctx, args)
+			},
 		},
-	}}
+		{
+			Name:        "messaging_post",
+			Description: messagingPostToolDescription,
+			InputSchema: messagingPostInputSchema(),
+			Call: func(ctx context.Context, args map[string]any) (any, error) {
+				return r.messagingPostTool(ctx, args)
+			},
+		},
+	}
 }
 
 // messagingPostTool runs one messaging_post tool call (Bun
