@@ -180,6 +180,8 @@ func updateLiveVoiceAccount(lv LiveVoiceService, dir string) Handler {
 // both capabilities unannounced, like session-settings before
 // wiring.
 func (r *Router) WithLiveVoice(lv LiveVoiceService, store Store, userData string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for i := range r.routes {
 		switch r.routes[i].Pattern {
 		case "/v1/live-voice/start":

@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 )
 
 // Error is an RPC error: code + message + HTTP status. It renders as the
@@ -124,10 +125,18 @@ type CapabilityDef struct {
 }
 
 // Router dispatches Team API requests against the route table.
+//
+// The table mutates after construction: the daemon attaches producers
+// (WithSessionSettings/WithSpeech/WithLiveVoice/AddRoutes) at startup,
+// and live voice attaches later still, when its Ready probe succeeds.
+// A RWMutex guards routes and defs so a late attach is safe while the
+// bridge dispatches: lookup copies the Route value under RLock and the
+// handler runs after the lock is released.
 type Router struct {
 	version string
 	routes  []Route
 	defs    []CapabilityDef
+	mu      sync.RWMutex
 }
 
 // NewRouter builds the dispatcher for a store. Version is the
@@ -170,10 +179,20 @@ func splitPath(path string) []string {
 	return strings.Split(trimmed, "/")
 }
 
-// lookup finds the route for method+path. It returns the route, the path
-// params, and whether any route matches the path under another method
-// (for the 405 answer).
-func (r *Router) lookup(method, path string) (*Route, map[string]string, bool) {
+// AddRoutes appends routes the core table does not own (connectors,
+// push registration). The daemon calls it once at startup; the routes
+// ride with the manifest the coordinator added for their capabilities.
+func (r *Router) AddRoutes(routes []Route) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.routes = append(r.routes, routes...)
+}
+
+// lookupLocked finds the route for method+path. The caller holds at
+// least RLock. It returns a copy of the Route: the handler runs after
+// the lock is released, so a later attach must never invalidate a
+// route already in flight.
+func (r *Router) lookupLocked(method, path string) (Route, map[string]string, bool) {
 	pathKnown := false
 	for i := range r.routes {
 		params, ok := matchSegments(r.routes[i].Pattern, path)
@@ -182,10 +201,19 @@ func (r *Router) lookup(method, path string) (*Route, map[string]string, bool) {
 		}
 		pathKnown = true
 		if r.routes[i].Method == method {
-			return &r.routes[i], params, true
+			return r.routes[i], params, true
 		}
 	}
-	return nil, nil, pathKnown
+	return Route{}, nil, pathKnown
+}
+
+// lookup finds the route for method+path. It returns the route, the path
+// params, and whether any route matches the path under another method
+// (for the 405 answer).
+func (r *Router) lookup(method, path string) (Route, map[string]string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lookupLocked(method, path)
 }
 
 // Dispatch routes one request. Unknown path answers 404, a known path
@@ -193,7 +221,7 @@ func (r *Router) lookup(method, path string) (*Route, map[string]string, bool) {
 // answers an honest 400.
 func (r *Router) Dispatch(ctx context.Context, method, path string, body json.RawMessage) Result {
 	route, params, pathKnown := r.lookup(method, path)
-	if route == nil {
+	if route.Pattern == "" {
 		if pathKnown {
 			return errorResult(&Error{Code: "method_not_allowed", Message: "method not allowed", Status: 405})
 		}
@@ -223,13 +251,15 @@ func (r *Router) Dispatch(ctx context.Context, method, path string, body json.Ra
 // and in tests; a failing Validate means the compatibility answer would
 // advertise a button that fails.
 func (r *Router) Validate() error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	for _, def := range r.defs {
 		if !def.Announced {
 			continue
 		}
 		for _, ref := range def.Routes {
-			route, _, _ := r.lookup(ref.Method, ref.Path)
-			if route == nil || route.Handler == nil {
+			route, _, _ := r.lookupLocked(ref.Method, ref.Path)
+			if route.Pattern == "" || route.Handler == nil {
 				return fmt.Errorf("capability %q announced but route %s %s has no handler", def.Name, ref.Method, ref.Path)
 			}
 		}
@@ -242,6 +272,8 @@ func (r *Router) Validate() error {
 // that fails validation is never listed here; Validate is the gate that
 // reports it.
 func (r *Router) Capabilities() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	announced := make([]string, 0, len(r.defs))
 	for _, def := range r.defs {
 		if !def.Announced {
@@ -249,8 +281,8 @@ func (r *Router) Capabilities() []string {
 		}
 		served := true
 		for _, ref := range def.Routes {
-			route, _, _ := r.lookup(ref.Method, ref.Path)
-			if route == nil || route.Handler == nil {
+			route, _, _ := r.lookupLocked(ref.Method, ref.Path)
+			if route.Pattern == "" || route.Handler == nil {
 				served = false
 				break
 			}
@@ -416,6 +448,63 @@ func capabilityDefs() []CapabilityDef {
 			Routes: []RouteRef{
 				{Method: "GET", Path: "/v1/admin/providers/accounts/live-voice"},
 				{Method: "POST", Path: "/v1/admin/providers/accounts/live-voice/update"},
+			},
+			Announced: false,
+		},
+		{
+			// Connectors routes are appended by the daemon
+			// (Router.AddRoutes, connectors.Routes); the manifest
+			// entries exist so the guard can check them. Unannounced:
+			// the relay base URL for messaging connect pages is
+			// unconfirmed (PERGUNTA) and GitHub token readability
+			// against Bun-written files is unverified.
+			Name: "connectors-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/connectors/github/status"},
+				{Method: "POST", Path: "/v1/admin/connectors/github/connect"},
+				{Method: "POST", Path: "/v1/admin/connectors/github/cancel"},
+				{Method: "POST", Path: "/v1/admin/connectors/github/disconnect"},
+				{Method: "POST", Path: "/v1/admin/connectors/github/repositories"},
+				{Method: "POST", Path: "/v1/admin/connectors/messaging/overview"},
+				{Method: "POST", Path: "/v1/admin/connectors/messaging/connect"},
+				{Method: "POST", Path: "/v1/admin/connectors/messaging/complete"},
+				{Method: "POST", Path: "/v1/admin/connectors/messaging/disconnect"},
+				{Method: "POST", Path: "/v1/admin/connectors/messaging/reconnect"},
+				{Method: "POST", Path: "/v1/admin/connectors/messaging/enabled"},
+				{Method: "POST", Path: "/v1/admin/connectors/messaging/orchestrator"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "whatsapp-connector-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/overview"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/link/start"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/link/state"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/link/cancel"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/disconnect"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/reconnect"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/enabled"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/orchestrator"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/groups"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/senders/add"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/senders/remove"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/requests/answer"},
+				{Method: "POST", Path: "/v1/admin/connectors/whatsapp/own-number"},
+			},
+			Announced: false,
+		},
+		{
+			// Android push registration (the app calls register on
+			// every burst). Declared but unserved: the handler needs
+			// the peer/session context the bridge carries, which the
+			// Router does not have yet — the Signal/turn-driver lane
+			// attaches it. Until then the routes answer honest 400,
+			// not 404.
+			Name: "push-notifications-android-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/push-notifications/android-registration"},
+				{Method: "POST", Path: "/v1/push-notifications/android-registration/remove"},
 			},
 			Announced: false,
 		},

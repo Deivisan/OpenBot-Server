@@ -185,5 +185,7 @@ func routes(store Store) []Route {
 		{Method: "POST", Pattern: "/v1/live-voice/stop", Capability: "live-voice-v1"},
 		{Method: "GET", Pattern: "/v1/admin/providers/accounts/live-voice", Capability: "live-voice-account-v1"},
 		{Method: "POST", Pattern: "/v1/admin/providers/accounts/live-voice/update", Capability: "live-voice-account-v1"},
+		{Method: "POST", Pattern: "/v1/push-notifications/android-registration", Capability: "push-notifications-android-v1"},
+		{Method: "POST", Pattern: "/v1/push-notifications/android-registration/remove", Capability: "push-notifications-android-v1"},
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Deivisan/OpenBot-Server/go/internal/daemon"
 	"github.com/Deivisan/OpenBot-Server/go/internal/host"
 )
 
@@ -128,6 +129,16 @@ func run(version string) error {
 	}
 
 	app := host.New(version, acpBin, logPath)
+	// The daemon assembles the Team API producers (store, router,
+	// session-settings, speech, connectors, push, queue/routines
+	// runtimes, live voice). A store failure is fatal — without it
+	// nothing serves; a single producer failing degrades inside New.
+	d, err := daemon.New(daemon.Config{Version: version, WorkDir: workdir})
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	fmt.Fprintf(os.Stderr, "openbot-go-hostd: daemon userData %s, %d capabilities announced\n", d.UserData(), len(d.Router().Capabilities()))
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return err

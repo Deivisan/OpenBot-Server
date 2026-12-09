@@ -397,6 +397,8 @@ func resetSessionSetting(s *SessionSettings) Handler {
 // the userData directory and the host workdir. Until it is called the
 // routes answer an honest 400 and the capability stays unannounced.
 func (r *Router) WithSessionSettings(s *SessionSettings) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for i := range r.routes {
 		switch r.routes[i].Pattern {
 		case "/v1/admin/agents/session-settings":

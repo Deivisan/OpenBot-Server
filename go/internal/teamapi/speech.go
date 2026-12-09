@@ -121,6 +121,8 @@ func decodeSpeechInput(body json.RawMessage) (voice.SpeechInput, error) {
 // capability in the pinned contracts to announce. Until it is called
 // the route answers an honest 400.
 func (r *Router) WithSpeech(s SpeechSpeaker) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for i := range r.routes {
 		if r.routes[i].Pattern == "/v1/voice/speak" {
 			r.routes[i].Handler = speakVoice(s)
