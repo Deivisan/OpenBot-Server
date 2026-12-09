@@ -1239,3 +1239,71 @@ timeout — o `failSignal(protocol_error)` do bridge não deixa rastro
 útil do payload rejeitado. Vale logar (redigido) o shape da mensagem
 Signal rejeitada pelo decoder, para a próxima falha de protocolo
 apontar o culpado no log em vez de exigir essa investigação?
+
+### 2026-12-08 — P2: rotas de registro de push + relay com machine token (lane `deivinho/go-p2-push-reg`)
+
+- **Fluxo real (fork, pin `e65d5921e7`):** `push-notifications-v1.ts` (iOS) e
+  `push-notifications-android-v1.ts`. Register recebe o corpo completo
+  (serverId, token, environment só iOS, secret 43 base64url, locale,
+  away, level, mutedUntil, preview, sound, liveActivityStartedAt só
+  iOS) e responde `{}`; remove recebe corpo vazio e é idempotente. O
+  sessionId/member/protocol/capabilities vêm do **contexto do peer
+  autenticado**, nunca do body; o peer precisa declarar a capability da
+  rota senão 400 `pushNotificationsUnsupported`; corpo inválido → 400.
+  Paths exatos: `/v1/push-notifications/registration` +
+  `/registration/remove` (iOS) e
+  `/v1/push-notifications/android-registration` +
+  `/android-registration/remove` (Android).
+- **Router (`teamapi`):** `PeerContext{SessionID, MemberID, Protocol,
+  Capabilities}` + `Request.Peer` + `DispatchPeer` (DispatchMember
+  delega). `WithPushRegistration(svc)` anexa os 4 handlers e anuncia
+  `push-notifications-v1` + `push-notifications-android-v1` (a entrada
+  iOS não existia no manifesto). Handler: peer vazio → 401
+  `unauthenticated`; capability não declarada → 400 `unsupported`;
+  corpo com chaves exatas do codec (todas required) → 400
+  `invalid_request` se faltar/sobrar; `push.Service.Register` valida
+  valores (token, secret, environment, level, sound) e persiste sob o
+  session do peer.
+- **Glue (`remote`):** `peer.go` novo — `Glue.peerContext` monta o
+  contexto de `peerState` (sessionID, membershipID) + capabilities do
+  payload (`RPCPayload.Capabilities`); protocol = 10 (máximo do host —
+  o frame v2 não carrega o protocolo negociado por request). `rpc.go`
+  passa o contexto a `dispatch`/`refConversationPage`, que usam
+  `DispatchPeer`. `remote.Account` ganhou `MachineToken(ctx)` (o
+  `account.Client` já implementava; fakes de `remote_test.go` e
+  `e2e/remote_test.go` atualizados).
+- **Relay (`daemon/push.go` novo):** `newPushWithAccount(userData,
+  logf, acc)` — o `CentralRelay.MachineToken` chama
+  `acc.MachineToken(ctx)` e o `HostID` do relay é `acc.HostID()` (o
+  `newPush` antigo mandava `""`, o que quebraria o path
+  `/v2/remote/hosts/{hostId}/...`); sem conta, mantém o erro honesto
+  atual. **Falta no merge (coordenador):** em `daemon.go:173` trocar
+  `newPush(userData, d.logf)` por
+  `newPushWithAccount(userData, d.logf, cfg.Account)` + `d.router.WithPushRegistration(d.push)`
+  e apagar `newPush` (o comentário do bloco push em `daemon.go` diz que
+  as rotas "stay unserved" — atualizar). `daemon_test.go` já espera o
+  estado mergeado (push anunciado, registro sem peer → 401).
+- **Testes:** `teamapi/push_registration_test.go` (Android/iOS válido,
+  inválidos, sem peer → 401, gate de capability, anúncio) e
+  `daemon/push_test.go` (relay com token fake via `httptest` — o POST
+  chega com `machineToken`; sem conta — nenhum POST + warning
+  "credential is unavailable").
+- **Fora do escopo:** `push-notification-threads-v1`
+  (setThreadReplies) e `push-notification-voice-call-v1` (setVoiceCall)
+  — mesmo mecanismo de peer context, lane seguinte. Wiring
+  glue→push `Disconnected`/`Reconnected` (flush de held quando o peer
+  cai) — exige campo no struct `Glue` (`remote.go`, proibido nesta
+  lane); deixar o formato exato para o coordenador.
+- **Não verificado por build nesta lane (write-only); o coordenador roda
+  `gofmt` + `go vet` + `go test` após o merge.** `gofmt -l` limpo nos
+  pacotes tocados.
+
+**PERGUNTAS ao orquestrador:** (1) O `protocol` do viewer deve ser o
+máximo do host (10, como implementado) ou negociado/armazenado por peer
+a partir do compatibility exchange? O frame v2 não o carrega por
+request; o push só o usa para hidden-agents (hook nil) e para o
+registro armazenado. (2) O `member` vem do ticket verificado
+(membershipID, como implementado) ou do body? (3) O relay usa o machine
+token do host (um só, da sessão — como implementado) ou por sessão?
+(4) `push-notification-threads-v1` e `push-notification-voice-call-v1`
+entram na próxima lane ou junto com o flush de held?
