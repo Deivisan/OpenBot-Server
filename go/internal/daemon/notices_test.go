@@ -258,6 +258,58 @@ func TestNoticeProducerRoutineManualPassesGate(t *testing.T) {
 	}
 }
 
+func TestNoticeProducerTeammateTurnSkipped(t *testing.T) {
+	notify := true
+	store := &fakeNoticeStore{
+		agents:   map[string]json.RawMessage{"a1": agentJSON(t, "Deivi", &notify)},
+		messages: map[string][]teamapi.MessageRow{"th1": {assistantMessageRow("done")}},
+	}
+	prod, sender, svc := newTestNoticeProducer(t, store)
+	ctx := context.Background()
+
+	// A teammate turn (origin "agent", no answersUser) stays quiet
+	// (Bun teammateTurnCompleted): no notice, no send.
+	teammate := turns.Event{Type: "turn-completed", AgentID: "a1", ThreadID: "th1", Status: turns.StatusCompleted, Origin: turns.OriginAgent}
+	if _, ok := prod.buildNotice(ctx, teammate); ok {
+		t.Fatal("buildNotice = true, want no notice for a teammate turn")
+	}
+	prod.OnTurnEvent(ctx, teammate)
+	svc.Wait()
+	if sender.count() != 0 {
+		t.Fatalf("sends = %d, want 0 for a teammate turn", sender.count())
+	}
+
+	// The final turn of a teammate chain answers the user: it
+	// notifies (origin "agent" with answersUser).
+	answer := turns.Event{Type: "turn-completed", AgentID: "a1", ThreadID: "th1", Status: turns.StatusCompleted, Origin: turns.OriginAgent, AnswersUser: true}
+	notice, ok := prod.buildNotice(ctx, answer)
+	if !ok {
+		t.Fatal("buildNotice = false, want a notice for the answering turn")
+	}
+	if notice.Kind != push.KindReply {
+		t.Fatalf("notice = %+v, want a reply notice", notice)
+	}
+	prod.OnTurnEvent(ctx, answer)
+	svc.Wait()
+	if sender.count() != 1 {
+		t.Fatalf("sends = %d, want 1 for the answering turn", sender.count())
+	}
+
+	// A failed teammate turn still notifies: the Bun predicate
+	// requires status completed, and a failed turn is a reply the
+	// user is waiting for.
+	failed := turns.Event{Type: "turn-completed", AgentID: "a1", ThreadID: "th1", Status: turns.StatusFailed, Origin: turns.OriginAgent}
+	notice, ok = prod.buildNotice(ctx, failed)
+	if !ok || notice.Kind != push.KindFailed {
+		t.Fatalf("buildNotice = %v %+v, want a failed notice for a failed teammate turn", ok, notice)
+	}
+	prod.OnTurnEvent(ctx, failed)
+	svc.Wait()
+	if sender.count() != 2 {
+		t.Fatalf("sends = %d, want 2 after the failed teammate turn", sender.count())
+	}
+}
+
 func TestNoticeProducerNotificationsDisabled(t *testing.T) {
 	notify := false
 	store := &fakeNoticeStore{

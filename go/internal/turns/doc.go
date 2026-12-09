@@ -28,7 +28,13 @@
 // daemon logs them until the bridge owns the event stream. No transport
 // is invented here. A quiet run emits only `turn-completed` (with
 // `quiet: true`) — no `turn-started`, no chunks, no `error` frame — so
-// the bridge never notifies for scheduled work.
+// the bridge never notifies for scheduled work. Turn-started and
+// turn-completed carry the turn origin (`origin`: "user", "routine",
+// "agent" or "unknown" — the contract AgentTurnOrigin, the sender kind
+// of the delivery that started the turn); turn-completed also carries
+// `answersUser: true` on the final turn of a teammate chain. Chunks
+// and the error frame carry neither (harness shapes, no contract
+// field).
 //
 // Deviations from the Rust host (rpc_shared.rs send_chat), recorded for
 // the bridge lane:

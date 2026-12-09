@@ -461,6 +461,104 @@ func TestStartTurnRoutineEvent(t *testing.T) {
 	}
 }
 
+// TestStartTurnOriginEvent: every turn carries its origin
+// (AgentTurnOrigin) on turn-started and turn-completed, and
+// answersUser only on the turn-completed of an agent-origin turn
+// that answers the user. The default is "user"; routines run with
+// "routine". The wire map carries `origin` on both event types and
+// `answersUser` only on turn-completed, only when true.
+func TestStartTurnOriginEvent(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+
+	// Default turn: origin "user" on both events, no answersUser.
+	d, log := newTestDriver(t, s, "reply")
+	turnID, err := d.StartTurn(ctx, "a1", "th1", "hello world")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if _, err := d.Wait(ctx, "a1", turnID); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	started := log.ofType("turn-started")
+	if len(started) != 1 || started[0].Origin != OriginUser {
+		t.Fatalf("turn-started = %+v, want one with Origin user", started)
+	}
+	if got := started[0].Map()["origin"]; got != OriginUser {
+		t.Fatalf("turn-started wire origin = %v, want user", got)
+	}
+	completed := log.ofType("turn-completed")
+	if len(completed) != 1 || completed[0].Origin != OriginUser {
+		t.Fatalf("turn-completed = %+v, want one with Origin user", completed)
+	}
+	if got := completed[0].Map()["origin"]; got != OriginUser {
+		t.Fatalf("turn-completed wire origin = %v, want user", got)
+	}
+	if _, ok := completed[0].Map()["answersUser"]; ok {
+		t.Fatal("turn-completed wire has answersUser, want none for a user turn")
+	}
+
+	// Teammate turn: origin "agent", no answersUser.
+	d2, log2 := newTestDriver(t, s, "reply")
+	turnID2, err := d2.StartTurnWithOptions(ctx, "a1", "th1", "hello again", RunOptions{Origin: OriginAgent})
+	if err != nil {
+		t.Fatalf("StartTurnWithOptions: %v", err)
+	}
+	if _, err := d2.Wait(ctx, "a1", turnID2); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	agent := log2.ofType("turn-completed")
+	if len(agent) != 1 || agent[0].Origin != OriginAgent || agent[0].AnswersUser {
+		t.Fatalf("turn-completed = %+v, want one agent turn without answersUser", agent)
+	}
+	if got := agent[0].Map()["origin"]; got != OriginAgent {
+		t.Fatalf("wire origin = %v, want agent", got)
+	}
+	if _, ok := agent[0].Map()["answersUser"]; ok {
+		t.Fatal("wire has answersUser, want none when the turn does not answer the user")
+	}
+
+	// The final turn of a teammate chain: origin "agent" with
+	// answersUser — the wire carries it on turn-completed only.
+	d3, log3 := newTestDriver(t, s, "reply")
+	turnID3, err := d3.StartTurnWithOptions(ctx, "a1", "th1", "final answer", RunOptions{Origin: OriginAgent, AnswersUser: true})
+	if err != nil {
+		t.Fatalf("StartTurnWithOptions: %v", err)
+	}
+	if _, err := d3.Wait(ctx, "a1", turnID3); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	answer := log3.ofType("turn-completed")
+	if len(answer) != 1 || answer[0].Origin != OriginAgent || !answer[0].AnswersUser {
+		t.Fatalf("turn-completed = %+v, want one agent turn with answersUser", answer)
+	}
+	if got := answer[0].Map()["answersUser"]; got != true {
+		t.Fatalf("wire answersUser = %v, want true", got)
+	}
+	if _, ok := log3.ofType("turn-started")[0].Map()["answersUser"]; ok {
+		t.Fatal("turn-started wire has answersUser, want it only on turn-completed")
+	}
+
+	// Routine turn (manual test run, not quiet): origin "routine".
+	d4, log4 := newTestDriver(t, s, "reply")
+	run := routines.RunContext{
+		Routine: routines.Routine{ID: "r1", AgentID: strptr("a1"), Instruction: "routine work"},
+		RunID:   "run-1",
+		Kind:    "manual",
+		Quiet:   false,
+	}
+	if err := d4.Execute(ctx, run); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	routine := log4.ofType("turn-completed")
+	if len(routine) != 1 || routine[0].Origin != OriginRoutine || !routine[0].Routine {
+		t.Fatalf("turn-completed = %+v, want one routine turn with Origin routine", routine)
+	}
+	if got := routine[0].Map()["origin"]; got != OriginRoutine {
+		t.Fatalf("wire origin = %v, want routine", got)
+	}
+}
+
 func TestStartTurnBusyAndInterrupt(t *testing.T) {
 	s := testStore(t)
 	d, log := newTestDriver(t, s, "hang")

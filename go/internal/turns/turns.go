@@ -47,6 +47,23 @@ const (
 	StatusFailed      = "failed"
 )
 
+// Turn origins (the contract AgentTurnOrigin,
+// packages/contracts/src/ipc-agent-events.ts): the sender kind of the
+// delivery that started the turn. A turn started by a user message is
+// "user"; a routine instruction is "routine"; a turn started by
+// another agent's message is "agent"; "unknown" when no delivery
+// started it. The Bun host sets this on every turn-started and
+// turn-completed (turn-lifecycle.ts emits
+// `origin: deliveries[0]?.delivery.sender.kind ?? "unknown"`); the
+// Rust host has no equivalent — its turn-completed carries no origin,
+// only quiet-turn-completed carries "routine".
+const (
+	OriginUser    = "user"
+	OriginRoutine = "routine"
+	OriginAgent   = "agent"
+	OriginUnknown = "unknown"
+)
+
 // Driver errors. The mappable ones are aliases of the teamapi error
 // values, so handlers pass them straight through (Dispatch renders a
 // *teamapi.Error as-is) and the driver never invents HTTP statuses.
@@ -93,19 +110,31 @@ var (
 // which bypasses the thread gate. Routine is NOT carried on the wire:
 // Bun's turn-completed has no routine field (it lives on the
 // thread-turn-completed wrapper), so Map leaves it out.
+// Origin is the turn origin (AgentTurnOrigin): "user", "routine",
+// "agent" or "unknown" — the sender kind of the delivery that started
+// the turn. AnswersUser marks the final turn of a teammate chain: an
+// agent-origin turn whose reply answers the user's request (Bun
+// #answersUser: completed, first delivery from an agent, no teammate
+// awaited, the reply chain leads back to a user request). Map carries
+// `origin` on turn-started and turn-completed (the two contract event
+// types that have the field) and `answersUser: true` on turn-completed
+// only when set; chunks and the error frame are harness shapes with no
+// contract field, so they carry neither.
 type Event struct {
-	Type       string
-	AgentID    string
-	ThreadID   string
-	TurnID     string
-	Text       string
-	Status     string
-	StopReason string
-	Error      string
-	Code       string
-	Retry      map[string]any
-	Quiet      bool
-	Routine    bool
+	Type        string
+	AgentID     string
+	ThreadID    string
+	TurnID      string
+	Text        string
+	Status      string
+	StopReason  string
+	Error       string
+	Code        string
+	Retry       map[string]any
+	Quiet       bool
+	Routine     bool
+	Origin      string
+	AnswersUser bool
 }
 
 // Map renders the event in its wire shape.
@@ -142,6 +171,17 @@ func (e Event) Map() map[string]any {
 	if e.Quiet {
 		out["quiet"] = true
 	}
+	// Origin rides the two contract event types that carry it
+	// (turn-started, turn-completed); answersUser only turn-completed,
+	// and only when true (the contract type is `answersUser?: true`).
+	if e.Type == "turn-started" || e.Type == "turn-completed" {
+		if e.Origin != "" {
+			out["origin"] = e.Origin
+		}
+	}
+	if e.Type == "turn-completed" && e.AnswersUser {
+		out["answersUser"] = true
+	}
 	return out
 }
 
@@ -159,14 +199,27 @@ type TurnResult struct {
 }
 
 // RunOptions tunes one turn. Zero values mean the defaults: not quiet,
-// not a routine, DefaultPromptTimeout.
+// not a routine, DefaultPromptTimeout, origin "user".
 type RunOptions struct {
 	Quiet bool
 	// Routine marks a turn run for a routine (scheduled or manual
 	// test). It rides the turn-completed event so the push producer
 	// can mark the notice routine; it is not carried on the wire.
 	Routine bool
-	Timeout time.Duration
+	// Origin is the turn origin (AgentTurnOrigin). Empty defaults to
+	// "user": every path that leaves it unset is user-initiated
+	// (messages, tasks, queued user messages). Routines pass
+	// "routine"; a future teammate path passes "agent".
+	Origin string
+	// AnswersUser marks the final turn of a teammate chain: an
+	// agent-origin turn whose reply answers the user's request. It is
+	// only meaningful with Origin "agent" (Bun never sets it on
+	// user-origin turns); no Go path sets it today — the teammate
+	// machinery that would compute it does not exist in this host
+	// yet. It rides the turn-completed event so the push producer can
+	// apply the Bun teammate filter.
+	AnswersUser bool
+	Timeout     time.Duration
 	// Attachments are resolved drafts for the turn: they are persisted
 	// on the user message and ride the prompt as local file paths
 	// (images inline as base64 blocks when they fit the media budget).
@@ -252,6 +305,8 @@ type turnRecord struct {
 	deliveryID  string
 	quiet       bool
 	routine     bool
+	origin      string
+	answersUser bool
 	attachments []Attachment
 	cancel      context.CancelFunc
 	client      *acp.Client
@@ -436,6 +491,12 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 	turnCtx, cancel := context.WithCancel(ctx)
 	client := d.newClient()
 	client.Stderr = io.Discard
+	origin := opts.Origin
+	if origin == "" {
+		// Every path that leaves Origin unset is user-initiated
+		// (messages, tasks, queued user messages).
+		origin = OriginUser
+	}
 	rec := &turnRecord{
 		id:          turnID,
 		agentID:     agentID,
@@ -443,6 +504,8 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 		deliveryID:  newUUID(),
 		quiet:       opts.Quiet,
 		routine:     opts.Routine,
+		origin:      origin,
+		answersUser: opts.AnswersUser,
 		attachments: opts.Attachments,
 		cancel:      cancel,
 		client:      client,
@@ -497,7 +560,7 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 	}()
 	_ = d.store.SetActiveTurn(context.Background(), rec.threadID, &rec.id)
 	if !rec.quiet {
-		d.emitEvent(Event{Type: "turn-started", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id})
+		d.emitEvent(Event{Type: "turn-started", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Origin: rec.origin})
 	}
 	client := rec.client
 	client.SetChunkSink(func(chunk string) {
@@ -562,7 +625,7 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,
 		TurnID: rec.id, Status: result.Status, StopReason: result.StopReason, Quiet: rec.quiet,
-		Routine: rec.routine,
+		Routine: rec.routine, Origin: rec.origin, AnswersUser: rec.answersUser,
 	}
 	if result.Status == StatusFailed && result.Err != nil {
 		ev.Error = result.Err.Error()
@@ -1233,6 +1296,6 @@ func (d *Driver) Execute(ctx context.Context, run routines.RunContext) error {
 	if instruction == "" {
 		return errors.New("turns: routine has no instruction")
 	}
-	_, err := d.RunOnceAgent(ctx, agentID, instruction, RunOptions{Quiet: run.Quiet, Routine: true})
+	_, err := d.RunOnceAgent(ctx, agentID, instruction, RunOptions{Quiet: run.Quiet, Routine: true, Origin: OriginRoutine})
 	return err
 }
