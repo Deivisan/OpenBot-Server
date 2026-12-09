@@ -468,13 +468,13 @@ func TestRegistryConnectFlow(t *testing.T) {
 	if got := r.Overview(PlatformSlack); len(got) != 0 {
 		t.Fatalf("overview = %v, want empty", got)
 	}
-	if _, err := r.Connect(PlatformSlack, "group"); err == nil {
+	if _, err := r.Connect(context.Background(), PlatformSlack, "group"); err == nil {
 		t.Fatal("expected error connecting without a relay")
 	} else if te, ok := err.(*teamapi.Error); !ok || te.Code != "unsupported" {
 		t.Fatalf("error = %v, want unsupported", err)
 	}
 	r.RelayBaseURL = "https://relay.example.invalid"
-	page, err := r.Connect(PlatformSlack, "group")
+	page, err := r.Connect(context.Background(), PlatformSlack, "group")
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

@@ -23,10 +23,17 @@
 // that state (GitHub disconnected/available, empty messaging
 // overview, idle WhatsApp link), so the service object itself is the
 // producer. Credentials only change the answers, never the
-// announcement. Two follow-ups stay open: messaging connect pages
-// ride CentralAuth authorize + route issuance (no relay base URL
-// exists in Bun — see Registry.RelayBaseURL), and WhatsApp linking
-// needs a Baileys runtime this host does not have yet.
+// announcement. One follow-up stays open: WhatsApp linking needs a
+// Baileys runtime this host does not have yet. Messaging connect pages
+// ride CentralAuth since the authorize lane: Slack/Discord authorize
+// (/v2/slack/authorize, /v2/discord/authorize) with a fresh P-256
+// grant keypair, Telegram link creation, and complete opens the
+// sealed grant and creates the connection. Still open: the Signal
+// ingress drivers that would consume the linked-route tickets
+// (IssueSlackRoute/IssueDiscordRoute/IssueTelegramRoute in the account
+// client), telegram ingress readiness before issuing the link, and a
+// sealed credential store for the Slack bot token (in memory only
+// for now).
 //   - The GitHub verification URI is returned to the app so the user can
 //     open it; the host never opens a browser and never logs the device
 //     code (only the user code and the verification URI are loggable).

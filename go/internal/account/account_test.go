@@ -144,12 +144,14 @@ func readSessionTokens(t *testing.T, dir string) map[string]string {
 // fakeAuth is a CentralAuth stand-in: it records requests and answers
 // from scripted handlers.
 type fakeAuth struct {
-	mu       sync.Mutex
-	requests []fakeRequest
-	access   func(w http.ResponseWriter, r *http.Request)
-	register func(w http.ResponseWriter, r *http.Request)
-	ticket   func(w http.ResponseWriter, r *http.Request)
-	jwks     func(w http.ResponseWriter, r *http.Request)
+	mu        sync.Mutex
+	requests  []fakeRequest
+	access    func(w http.ResponseWriter, r *http.Request)
+	register  func(w http.ResponseWriter, r *http.Request)
+	ticket    func(w http.ResponseWriter, r *http.Request)
+	jwks      func(w http.ResponseWriter, r *http.Request)
+	authorize func(w http.ResponseWriter, r *http.Request)
+	hostRoute func(w http.ResponseWriter, r *http.Request)
 }
 
 type fakeRequest struct {
@@ -174,6 +176,12 @@ func (f *fakeAuth) handler() http.Handler {
 			f.access(w, r)
 		case r.URL.Path == "/v2/remote/hosts/register" && f.register != nil:
 			f.register(w, r)
+		case r.URL.Path == "/v2/slack/authorize" && f.authorize != nil:
+			f.authorize(w, r)
+		case r.URL.Path == "/v2/discord/authorize" && f.authorize != nil:
+			f.authorize(w, r)
+		case strings.HasPrefix(r.URL.Path, "/v2/remote/hosts/") && (strings.HasSuffix(r.URL.Path, "/telegram-link") || strings.HasSuffix(r.URL.Path, "-route")) && f.hostRoute != nil:
+			f.hostRoute(w, r)
 		case strings.HasPrefix(r.URL.Path, "/v2/remote/hosts/") && strings.HasSuffix(r.URL.Path, "/ticket") && f.ticket != nil:
 			f.ticket(w, r)
 		case r.URL.Path == "/.well-known/jwks.json" && f.jwks != nil:

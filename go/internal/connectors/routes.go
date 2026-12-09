@@ -243,7 +243,7 @@ func messagingConnect(svc *Service) teamapi.Handler {
 		if err != nil {
 			return teamapi.Result{}, err
 		}
-		page, err := svc.Messaging.Connect(Platform(platform), place)
+		page, err := svc.Messaging.Connect(ctx, Platform(platform), place)
 		if err != nil {
 			return teamapi.Result{}, err
 		}
@@ -319,7 +319,7 @@ func messagingReconnect(svc *Service) teamapi.Handler {
 		if err != nil {
 			return teamapi.Result{}, err
 		}
-		page, err := svc.Messaging.Reconnect(platform, workspaceID)
+		page, err := svc.Messaging.Reconnect(ctx, platform, workspaceID)
 		if err != nil {
 			return teamapi.Result{}, err
 		}

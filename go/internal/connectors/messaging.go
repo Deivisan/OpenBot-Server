@@ -2,15 +2,21 @@ package connectors
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/account"
 )
 
 // Platform is a messaging platform the connectors-v1 contract speaks.
@@ -192,6 +198,41 @@ func (d *WebhookDriver) Send(ctx context.Context, msg OutgoingMessage) (string, 
 	return "msg-" + hex.EncodeToString(id), nil
 }
 
+// pendingGrant is an issued CentralAuth connect page waiting for
+// completion: the grant nonce, the P-256 private key that opens the
+// sealed grant, and the expiry (15 minutes, Bun parity). The private
+// key never leaves memory.
+type pendingGrant struct {
+	platform   Platform
+	nonce      string
+	privateKey *ecdh.PrivateKey
+	expiresAt  time.Time
+}
+
+// Authorizer is the CentralAuth side of messaging connect: the
+// authorize calls that mint Slack/Discord connect-page URLs and the
+// Telegram link creation. The *account.Client implements it; the
+// coordinator wires it when the daemon has an account client. A nil
+// Authorizer means the host has no account: Connect answers the
+// honest 400 below.
+type Authorizer interface {
+	AuthorizeSlack(ctx context.Context, hostNonce, hostPublicKey string) (string, error)
+	AuthorizeDiscord(ctx context.Context, hostNonce, hostPublicKey string) (string, error)
+	CreateTelegramLink(ctx context.Context) (botUsername, code string, err error)
+}
+
+// relayUnavailableText is the Bun user-facing text for a connect
+// attempt with no signed-in account (error.messaging.*RelayUnavailable
+// in the i18n catalog, English source text byte-for-byte). The Bun
+// answers these as a 500 from the route; this host answers the honest
+// 400 below instead — the account is a precondition, not a host
+// failure.
+var relayUnavailableText = map[Platform]string{
+	PlatformSlack:    "OpenBot cannot receive Slack events on this computer. Sign in, give this computer a name, and try again.",
+	PlatformDiscord:  "OpenBot cannot receive Discord events on this computer. Sign in, give this computer a name, and try again.",
+	PlatformTelegram: "OpenBot cannot reach Telegram on this computer. Sign in, give this computer a name, and try again.",
+}
+
 // pendingPage is an issued connect page waiting for completion.
 type pendingPage struct {
 	platform  Platform
@@ -201,50 +242,67 @@ type pendingPage struct {
 
 // Registry owns the messaging connections and drivers: overview,
 // connect (page URL + nonce), complete (grant), disconnect, reconnect,
-// enabled, and the orchestrator assignment. Connect pages are issued
-// against the central relay (RelayBaseURL); with no relay configured,
-// Connect answers an honest 400 — the host cannot mint an
-// authorization URL by itself. Grants are kept in memory only and
-// expire with the page: the token exchange happens when the relay is
-// configured, and a restart drops the pending grant. No connection is
-// created from a grant until that exchange runs.
+// enabled, and the orchestrator assignment.
+//
+// Connect pages ride CentralAuth when Authorizer is set (the
+// production path): Slack/Discord authorize
+// (/v2/slack/authorize, /v2/discord/authorize) with a fresh P-256
+// grant keypair and nonce, Telegram link creation
+// (POST /v2/remote/hosts/{id}/telegram-link) with the t.me URL built
+// from the answer. With no Authorizer the relay fallback below
+// applies; with neither, Connect answers an honest 400 — the host
+// cannot mint an authorization URL by itself. Grants are kept in
+// memory only and expire with the page (15 minutes, Bun parity); a
+// restart drops the pending grant. Complete opens the sealed grant
+// with the pending private key and creates the connection; the Slack
+// bot token is kept in memory with it (no sealed credential store
+// yet — the next lane after the GitHub FileTokenStore pattern).
 //
 // NOTE on the relay: there is NO relay base URL in the Bun host.
-// Connect pages there ride CentralAuth: the Slack/Discord authorize
-// endpoints (/v2/slack/authorize, /v2/discord/authorize) plus
-// SignalIngress route issuance (issueSlackRoute / issueDiscordRoute /
-// issueTelegramRoute), all requiring a signed-in account and a host
-// credential (packages/server-headless/src/main.ts:792-860, fork pin
-// e65d5921e7). This host's RelayBaseURL is a placeholder with no Bun
-// counterpart: it stays empty in production (the daemon never sets
-// it), so Connect keeps answering an honest 400 until a lane adds the
-// CentralAuth authorize + route-issuance calls to the account client.
-// Announcing connectors-v1 does not promise working connect — the Bun
-// announces the capability with no signed-in account too, and its
-// authorize fails with relayUnavailable in that state.
+// RelayBaseURL is a placeholder with no Bun counterpart: it stays
+// empty in production (the daemon never sets it) and only exists so
+// tests and local drivers can mint pages without an account. The
+// CentralAuth authorize + route-issuance calls live in the account
+// client (AuthorizeSlack/AuthorizeDiscord/CreateTelegramLink,
+// IssueSlackRoute/IssueDiscordRoute/IssueTelegramRoute); the route
+// tickets have no Go consumer yet — the Signal ingress drivers that
+// would use them are a follow-up. Announcing connectors-v1 does not
+// promise working connect — the Bun announces the capability with no
+// signed-in account too, and its authorize fails with
+// relayUnavailable in that state.
 type Registry struct {
+	// Authorizer is the CentralAuth side of connect. Nil means the
+	// host has no account client: Connect falls back to RelayBaseURL
+	// or the honest 400.
+	Authorizer Authorizer
 	// RelayBaseURL is the central relay base for connect pages, e.g.
 	// https://relay.example/connect. Empty means unconfigured. See
-	// the NOTE above: no such URL exists in Bun; the field stays
-	// empty until the CentralAuth authorize lane lands.
+	// the NOTE above: no such URL exists in Bun.
 	RelayBaseURL string
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 
-	mu          sync.Mutex
-	connections map[Platform]map[string]*MessagingConnection
-	drivers     map[Platform]map[string]Driver
-	pages       map[string]pendingPage
-	grants      map[string]string
+	mu            sync.Mutex
+	connections   map[Platform]map[string]*MessagingConnection
+	drivers       map[Platform]map[string]Driver
+	pages         map[string]pendingPage
+	grants        map[string]string
+	pendingGrants map[string]pendingGrant
+	// tokens holds the Slack bot tokens opened from grants, by
+	// platform and workspace id. In memory only, like the
+	// connections themselves; no driver reads them yet.
+	tokens map[Platform]map[string]string
 }
 
 // NewRegistry builds an empty registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		connections: map[Platform]map[string]*MessagingConnection{},
-		drivers:     map[Platform]map[string]Driver{},
-		pages:       map[string]pendingPage{},
-		grants:      map[string]string{},
+		connections:   map[Platform]map[string]*MessagingConnection{},
+		drivers:       map[Platform]map[string]Driver{},
+		pages:         map[string]pendingPage{},
+		grants:        map[string]string{},
+		pendingGrants: map[string]pendingGrant{},
+		tokens:        map[Platform]map[string]string{},
 	}
 }
 
@@ -286,14 +344,28 @@ func (r *Registry) Overview(platform Platform) []MessagingConnection {
 
 // Connect issues a connect page for a platform: the URL the app opens
 // for the user to authorize, plus the nonce the completion must
-// present. The host never opens the URL. Without a relay configured,
-// it answers an honest error.
-func (r *Registry) Connect(platform Platform, place string) (MessagingPage, error) {
+// present. The host never opens the URL.
+//
+// With an Authorizer (the production path) the page rides CentralAuth:
+// Slack/Discord mint a fresh P-256 grant keypair and nonce and ask
+// /v2/<platform>/authorize for the URL; Telegram asks CentralAuth for
+// a link and gets a t.me URL with a null nonce (Telegram has no
+// complete step — the chat links through the /start code). Without an
+// Authorizer the relay fallback below applies; with neither, it
+// answers an honest 400.
+//
+// Errors: a signed-out account is the honest 400 with the Bun
+// relayUnavailable text; a CentralAuth failure while signed in is a
+// 500 host_error (the upstream call failed, not the request).
+func (r *Registry) Connect(ctx context.Context, platform Platform, place string) (MessagingPage, error) {
 	if !ValidPlatform(string(platform)) {
 		return MessagingPage{}, errInvalid("unknown messaging platform")
 	}
 	if place != "" && place != "group" && place != "direct" {
 		return MessagingPage{}, errInvalid("place must be group or direct")
+	}
+	if r.Authorizer != nil {
+		return r.connectCentralAuth(ctx, platform, place)
 	}
 	if strings.TrimSpace(r.RelayBaseURL) == "" {
 		return MessagingPage{}, errUnsupported("messaging connect is not configured on this host (no central relay)")
@@ -313,18 +385,119 @@ func (r *Registry) Connect(platform Platform, place string) (MessagingPage, erro
 	return MessagingPage{URL: &pageURL, Nonce: &nonce}, nil
 }
 
+// newConnectNonce mints a grant nonce: 24 random bytes, base64url —
+// the Bun SlackConnect/DiscordConnect nonce shape.
+func newConnectNonce() (string, error) {
+	nonceBytes := make([]byte, 24)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(nonceBytes), nil
+}
+
+// connectCentralAuth issues a connect page through CentralAuth.
+func (r *Registry) connectCentralAuth(ctx context.Context, platform Platform, place string) (MessagingPage, error) {
+	switch platform {
+	case PlatformSlack, PlatformDiscord:
+		priv, pub, err := newGrantKeyPair()
+		if err != nil {
+			return MessagingPage{}, errHost("messaging connect failed: " + err.Error())
+		}
+		nonce, err := newConnectNonce()
+		if err != nil {
+			return MessagingPage{}, errHost("messaging connect failed: " + err.Error())
+		}
+		var pageURL string
+		if platform == PlatformSlack {
+			pageURL, err = r.Authorizer.AuthorizeSlack(ctx, nonce, pub)
+		} else {
+			pageURL, err = r.Authorizer.AuthorizeDiscord(ctx, nonce, pub)
+		}
+		if err != nil {
+			return MessagingPage{}, r.mapAuthorizeError(platform, err)
+		}
+		r.mu.Lock()
+		r.pruneGrantsLocked()
+		r.pendingGrants[nonce] = pendingGrant{platform: platform, nonce: nonce, privateKey: priv, expiresAt: r.now().Add(15 * time.Minute)}
+		r.mu.Unlock()
+		return MessagingPage{URL: &pageURL, Nonce: &nonce}, nil
+	case PlatformTelegram:
+		// No authorize endpoint and no nonce: the link carries the
+		// code, and the chat links through it. Bun waits for the
+		// telegram ingress to be ready before issuing the link; this
+		// host has no telegram ingress yet, so the link is issued
+		// without that wait (see the Progresso entry).
+		username, code, err := r.Authorizer.CreateTelegramLink(ctx)
+		if err != nil {
+			return MessagingPage{}, r.mapAuthorizeError(platform, err)
+		}
+		param := "start"
+		if place != "direct" {
+			// Bun default: anything but "direct" is a group link.
+			param = "startgroup"
+		}
+		pageURL := (&url.URL{
+			Scheme:   "https",
+			Host:     "t.me",
+			Path:     "/" + username,
+			RawQuery: url.Values{param: {code}}.Encode(),
+		}).String()
+		return MessagingPage{URL: &pageURL, Nonce: nil}, nil
+	default:
+		return MessagingPage{}, errInvalid("unknown messaging platform")
+	}
+}
+
+// mapAuthorizeError maps an Authorizer failure to the route error:
+// signed out is the honest 400 with the Bun text, anything else is a
+// 500 host_error.
+func (r *Registry) mapAuthorizeError(platform Platform, err error) error {
+	if errors.Is(err, account.ErrSignedOut) {
+		return errUnsupported(relayUnavailableText[platform])
+	}
+	return errHost(err.Error())
+}
+
+// pruneGrantsLocked drops expired pending grants; call with r.mu held.
+func (r *Registry) pruneGrantsLocked() {
+	now := r.now()
+	for nonce, pending := range r.pendingGrants {
+		if !now.Before(pending.expiresAt) {
+			delete(r.pendingGrants, nonce)
+		}
+	}
+}
+
 // Complete accepts a connect grant: the nonce must match an issued,
 // unexpired page for the same platform, and the grant must be
-// non-empty. The grant is recorded by nonce, pending exchange; no
-// connection is created until the relay exchanges it for tokens (the
-// workspace identity only comes from the exchange). It returns
-// accepted=true when the grant was recorded.
+// non-empty. A CentralAuth grant is opened with the pending private
+// key and creates the connection (Slack keeps its bot token in
+// memory); a relay grant is recorded by nonce, pending exchange —
+// no connection is created until the relay exchanges it for tokens
+// (the workspace identity only comes from the exchange). It returns
+// accepted=true when the grant was accepted. A grant that does not
+// open is a 400: the app supplied a grant that does not match the
+// pending key.
 func (r *Registry) Complete(platform Platform, nonce, grant string) (bool, error) {
 	if !ValidPlatform(string(platform)) {
 		return false, errInvalid("unknown messaging platform")
 	}
 	if strings.TrimSpace(grant) == "" {
 		return false, errInvalid("grant must not be empty")
+	}
+	r.mu.Lock()
+	r.pruneGrantsLocked()
+	pending, ok := r.pendingGrants[nonce]
+	if ok {
+		if pending.platform != platform {
+			r.mu.Unlock()
+			return false, errInvalid("unknown or expired connect nonce")
+		}
+		delete(r.pendingGrants, nonce)
+	}
+	r.mu.Unlock()
+	if ok {
+		return r.completeGrant(platform, pending, grant)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -334,6 +507,62 @@ func (r *Registry) Complete(platform Platform, nonce, grant string) (bool, error
 	}
 	delete(r.pages, nonce)
 	r.grants[nonce] = grant
+	return true, nil
+}
+
+// completeGrant opens a sealed CentralAuth grant and creates the
+// connection from it, enabled and connected. The Slack bot token is
+// kept in memory with the connection (no sealed store yet).
+func (r *Registry) completeGrant(platform Platform, pending pendingGrant, grant string) (bool, error) {
+	var conn MessagingConnection
+	var token string
+	switch platform {
+	case PlatformSlack:
+		opened, err := openSlackGrant(pending.privateKey, pending.nonce, grant)
+		if err != nil {
+			return false, errInvalid("invalid connect grant")
+		}
+		botUserID := opened.BotUserID
+		conn = MessagingConnection{
+			WorkspaceID:   opened.WorkspaceID,
+			Platform:      platform,
+			Enabled:       true,
+			State:         "connected",
+			WorkspaceName: opened.WorkspaceName,
+			BotUserID:     &botUserID,
+			MissingScopes: []string{},
+			Credentials:   "bot",
+		}
+		token = opened.BotToken
+	case PlatformDiscord:
+		opened, err := openDiscordGrant(pending.privateKey, pending.nonce, grant)
+		if err != nil {
+			return false, errInvalid("invalid connect grant")
+		}
+		conn = MessagingConnection{
+			WorkspaceID:   opened.GuildID,
+			Platform:      platform,
+			Enabled:       true,
+			State:         "connected",
+			WorkspaceName: opened.GuildName,
+			MissingScopes: []string{},
+			Credentials:   "grant",
+		}
+	default:
+		return false, errInvalid("unknown messaging platform")
+	}
+	r.mu.Lock()
+	if r.connections[platform] == nil {
+		r.connections[platform] = map[string]*MessagingConnection{}
+	}
+	r.connections[platform][conn.WorkspaceID] = &conn
+	if token != "" {
+		if r.tokens[platform] == nil {
+			r.tokens[platform] = map[string]string{}
+		}
+		r.tokens[platform][conn.WorkspaceID] = token
+	}
+	r.mu.Unlock()
 	return true, nil
 }
 
@@ -350,14 +579,14 @@ func (r *Registry) Disconnect(platform Platform, workspaceID string) error {
 }
 
 // Reconnect issues a fresh connect page for an existing workspace.
-func (r *Registry) Reconnect(platform Platform, workspaceID string) (MessagingPage, error) {
+func (r *Registry) Reconnect(ctx context.Context, platform Platform, workspaceID string) (MessagingPage, error) {
 	r.mu.Lock()
 	_, ok := r.connections[platform][workspaceID]
 	r.mu.Unlock()
 	if !ok {
 		return MessagingPage{}, errNotFound("messaging workspace not found")
 	}
-	return r.Connect(platform, "")
+	return r.Connect(ctx, platform, "")
 }
 
 // SetEnabled flips a workspace connection's enabled flag.
