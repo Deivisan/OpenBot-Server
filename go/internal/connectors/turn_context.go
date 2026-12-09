@@ -1,6 +1,7 @@
 package connectors
 
 import (
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -54,12 +55,19 @@ func turnContextTime(sec int64) string {
 	return time.Unix(sec, 0).UTC().Format("2006-01-02T15:04:05.000Z07:00")
 }
 
-// turnContextTimeFloat formats one fractional unix second (a Slack
-// ts) the same way.
-func turnContextTimeFloat(sec float64) string {
-	whole := int64(sec)
-	frac := int64((sec - float64(whole)) * 1e9)
-	return time.Unix(whole, frac).UTC().Format("2006-01-02T15:04:05.000Z07:00")
+// turnContextTimeSlackTS formats one Slack ts ("seconds.fraction")
+// the same way. It parses the string with integer math: a float64
+// cannot hold a Slack ts at millisecond precision
+// (1700000001.100 formats as .099 after float64 subtraction).
+func turnContextTimeSlackTS(ts string) string {
+	sec, frac, _ := strings.Cut(ts, ".")
+	whole, _ := strconv.ParseInt(sec, 10, 64)
+	// Pad or truncate the fraction to nanoseconds.
+	for len(frac) < 9 {
+		frac += "0"
+	}
+	nanos, _ := strconv.ParseInt(frac[:9], 10, 64)
+	return time.Unix(whole, nanos).UTC().Format("2006-01-02T15:04:05.000Z07:00")
 }
 
 // turnContextText renders the Bun context sections around the turn

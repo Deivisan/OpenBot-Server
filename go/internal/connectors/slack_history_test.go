@@ -66,7 +66,9 @@ func TestSlackDriverHistory(t *testing.T) {
 		messages, _ := json.Marshal(map[string]any{"ok": true, "messages": replies})
 		writeSlackJSON(w, http.StatusOK, string(messages))
 	})
-	driver := NewSlackDriver(testSlackTeamID, "Acme", testSlackBotUserID, "", testSlackAppID, f.api.Call, nil)
+	driver := NewSlackDriver(testSlackTeamID, "Acme", testSlackBotUserID, "", testSlackAppID, func(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
+		return f.api.Call(ctx, "xoxb-test", method, params)
+	}, nil)
 	entries, err := driver.History(context.Background(), testSlackChannelID, "1700000000.000100", "", "1700000002.000")
 	if err != nil {
 		t.Fatalf("History: %v", err)
@@ -74,7 +76,7 @@ func TestSlackDriverHistory(t *testing.T) {
 	// The bot's own posts, bot_id posts and anything at or after
 	// the before id are dropped; the rest come back oldest first.
 	want := []turnContextMessage{
-		{id: "1700000001.100", authorName: "U5", text: "with file (Attached files: a.pdf)", sentAt: "2023-11-14T22:13:21.100Z"},
+		{id: "1700000001.100", authorName: "U5", text: "with file\n(Attached files: a.pdf)", sentAt: "2023-11-14T22:13:21.100Z"},
 		{id: "1700000001.250", authorName: "U3", text: "older", sentAt: "2023-11-14T22:13:21.250Z"},
 		{id: "1700000001.500", authorName: "U2", text: "earlier", sentAt: "2023-11-14T22:13:21.500Z"},
 	}
@@ -103,7 +105,9 @@ func TestSlackDriverHistoryFailure(t *testing.T) {
 	f := newSlackAPIFixture(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
 		writeSlackJSON(w, http.StatusOK, `{"ok":false,"error":"ratelimited"}`)
 	})
-	driver := NewSlackDriver(testSlackTeamID, "Acme", testSlackBotUserID, "", testSlackAppID, f.api.Call, nil)
+	driver := NewSlackDriver(testSlackTeamID, "Acme", testSlackBotUserID, "", testSlackAppID, func(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
+		return f.api.Call(ctx, "xoxb-test", method, params)
+	}, nil)
 	if _, err := driver.History(context.Background(), testSlackChannelID, "1700000000.000100", "", ""); err == nil {
 		t.Fatalf("History error = nil, want the Slack error")
 	}

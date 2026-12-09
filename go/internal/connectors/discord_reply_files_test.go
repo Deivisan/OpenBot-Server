@@ -326,8 +326,8 @@ func TestDiscordEarlierFilesNotGivenTwice(t *testing.T) {
 	if len(threadRunner.calls[1].draftIDs) != 0 {
 		t.Fatalf("second turn drafts = %d, want 0: the earlier file was already given", len(threadRunner.calls[1].draftIDs))
 	}
-	if strings.Contains(threadRunner.calls[1].text, "earlier.pdf") {
-		t.Fatalf("second turn text = %q, want no earlier file", threadRunner.calls[1].text)
+	if strings.Contains(threadRunner.calls[1].text, "(Files of earlier messages, given with this one:") {
+		t.Fatalf("second turn text = %q, want no given note for the earlier file", threadRunner.calls[1].text)
 	}
 }
 

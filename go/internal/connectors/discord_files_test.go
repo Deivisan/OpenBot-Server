@@ -94,7 +94,9 @@ func newFileDiscordRegistry(t *testing.T, fileBody []byte, fileErr bool) (*Regis
 // discordFileMessage is a Discord message carrying one attached file.
 func discordFileMessage(url, name, mime string, size float64, text string) map[string]any {
 	return map[string]any{
-		"id": "m1", "channelId": testDiscordChannelID, "authorId": "u1",
+		// A real Discord message id is a snowflake: the transport
+		// feeds it to History, whose strict decode rejects "m1".
+		"id": discordTestSnowflake(discordTestBaseMS), "channelId": testDiscordChannelID, "authorId": "u1",
 		"authorName": "Deivi", "content": text, "sentAt": "2026-12-09T00:00:00Z",
 		"attachments": []any{map[string]any{
 			"id": "a1", "filename": name, "contentType": mime,

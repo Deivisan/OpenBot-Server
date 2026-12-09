@@ -100,7 +100,7 @@ func TestTurnContextTime(t *testing.T) {
 	if got := turnContextTime(1700000000); got != "2023-11-14T22:13:20.000Z" {
 		t.Fatalf("turnContextTime = %q, want 2023-11-14T22:13:20.000Z", got)
 	}
-	if got := turnContextTimeFloat(1700000000.5); got != "2023-11-14T22:13:20.500Z" {
-		t.Fatalf("turnContextTimeFloat = %q, want 2023-11-14T22:13:20.500Z", got)
+	if got := turnContextTimeSlackTS("1700000001.100"); got != "2023-11-14T22:13:21.100Z" {
+		t.Fatalf("turnContextTimeSlackTS = %q, want 2023-11-14T22:13:21.100Z", got)
 	}
 }

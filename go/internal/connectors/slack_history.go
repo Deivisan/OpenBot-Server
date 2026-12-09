@@ -90,7 +90,7 @@ func (d *SlackDriver) History(ctx context.Context, channelID, threadKey, afterID
 		}
 		entries = append(entries, turnContextMessage{
 			id: ts, authorName: user,
-			text: strings.Join(parts, "\n"), sentAt: turnContextTimeFloat(tsNum),
+			text: strings.Join(parts, "\n"), sentAt: turnContextTimeSlackTS(ts),
 		})
 	}
 	sort.Slice(entries, func(i, j int) bool {

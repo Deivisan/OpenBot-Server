@@ -146,8 +146,10 @@ func TestTelegramReplyFilesQuotedMessage(t *testing.T) {
 	if len(call.draftIDs) != 1 {
 		t.Fatalf("drafts = %v, want 1 (the quoted photo)", call.draftIDs)
 	}
-	if !strings.Contains(call.text, "> Deivi: photo.jpg") {
-		t.Fatalf("turn text = %q, want the quote prefix", call.text)
+	// The quote rides the Bun reply block now (the old "> author:
+	// text" prefix was removed by the turn-context lane).
+	if !strings.Contains(call.text, "--- the message this one replies to (context) ---") || !strings.Contains(call.text, "Deivi: photo.jpg") {
+		t.Fatalf("turn text = %q, want the Bun reply block with the quoted photo", call.text)
 	}
 	if !strings.Contains(call.text, "(Files of earlier messages, given with this one: Deivi: photo.jpg)") {
 		t.Fatalf("turn text = %q, want the Bun given note", call.text)
