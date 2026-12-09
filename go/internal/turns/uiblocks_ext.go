@@ -182,7 +182,7 @@ func (d *Driver) uiBlockToolCallSink(rec *turnRecord) func(acp.ToolCallUpdate) {
 		if d == nil || rec == nil {
 			return
 		}
-		d.foldToolCall(rec, upd)
+		d.ObserveAgentEventsToolCall(rec, upd)
 		if p := d.uiBlocksExt().producerNow(); p != nil {
 			p.ACPSink(rec.agentID, rec.threadID, rec.id)(upd)
 		}

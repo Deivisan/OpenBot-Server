@@ -201,6 +201,30 @@ func (d *Daemon) emitHostTurnLimitsChanged() {
 	d.logf("daemon: host turn limits changed")
 }
 
+func (d *Daemon) emitCrmChanged() {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{"type": "crm-changed"})
+		return
+	}
+	d.logf("daemon: crm changed")
+}
+
+func (d *Daemon) emitEmailChanged() {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{"type": "email-changed"})
+		return
+	}
+	d.logf("daemon: email changed")
+}
+
+func (d *Daemon) emitEmailTemplatesChanged() {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{"type": "email-templates-changed"})
+		return
+	}
+	d.logf("daemon: email templates changed")
+}
+
 // emitWorkflowsChanged broadcasts one `workflows-changed` event
 // (`workflows-v1`: `{type, workflowId}`) after a workflow mutation.
 func (d *Daemon) emitWorkflowsChanged(workflowID string) {
@@ -280,6 +304,17 @@ func (d *Daemon) emitChannelRoutinesChanged(channelID string) {
 	d.logf("daemon: channel routines changed channel=%s", channelID)
 }
 
+// emitRoutineFlowsChanged broadcasts `routine-flows-changed` per
+// owning agent after a flow mutation. No bridge: log-only.
+func (d *Daemon) emitRoutineFlowsChanged(agentIDs []string) {
+	teamapi.RoutinesWireEmitRoutineFlowsChangedFromResolver(func() teamapi.RoutinesWireEmitter {
+		if d.remoteGlue == nil {
+			return nil
+		}
+		return d.remoteGlue
+	}, agentIDs, d.logf)
+}
+
 // emitHostAppearance broadcasts `host-appearance`
 // {type, serverId, appearance} after an appearance update.
 func (d *Daemon) emitHostAppearance(appearance *teamapi.ServerAppearance) {
@@ -300,6 +335,25 @@ func (d *Daemon) emitHostAppearance(appearance *teamapi.ServerAppearance) {
 		return
 	}
 	d.logf("daemon: host-appearance (no bridge): serverId=%s", serverID)
+}
+
+// emitRemoteChatContent broadcasts `remote-chat-content` when the
+// preference flips (browser_tail). No bridge: log-only.
+func (d *Daemon) emitRemoteChatContent(enabled bool) {
+	serverID := ""
+	if d.cfg.Account != nil {
+		serverID = d.cfg.Account.HostID()
+	}
+	event, err := teamapi.BrowserTailRemoteChatContentEvent(serverID, enabled)
+	if err != nil {
+		d.logf("daemon: remote-chat-content event invalid: %v", err)
+		return
+	}
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(event)
+		return
+	}
+	d.logf("daemon: remote-chat-content changed: enabled=%v", enabled)
 }
 
 // emitChannelsChanged broadcasts one `channels-changed` event

@@ -62,7 +62,7 @@ func (d *Daemon) AttachAdmin() error {
 		}
 		return extras.TemplateAgent{ID: parsed.ID, Name: parsed.Name}, true
 	}
-	attached := d.router.AddAdminRoutes(teamapi.AdminDeps{
+	adminDeps := teamapi.AdminDeps{
 		Store:   d.sqlStore,
 		WorkDir: d.cfg.WorkDir,
 		Skills: teamapi.SkillsDeps{
@@ -77,7 +77,10 @@ func (d *Daemon) AttachAdmin() error {
 		OnSkillsChanged: func(agentID string) {
 			d.emitSkillsChanged(agentID)
 		},
-	})
+	}
+	feedbackWiring := teamapi.NewFeedbackWiring(adminDeps, true)
+	skillsWiring := teamapi.NewSkillsTailWiring(adminDeps)
+	attached := d.router.AddAdminRoutes(feedbackWiring.Admin)
 	d.logf("daemon: admin attached: %v", attached)
 	// Queue extras (lane queue2): the agent queue snapshot (window),
 	// the queue/edit window wrap, and the pin sidebar-layout routes
@@ -285,6 +288,30 @@ func (d *Daemon) AttachAdmin() error {
 		OnAgentAccessChanged: d.emitAgentAccessChanged,
 	})
 	d.logf("daemon: agent access/defaults attached: %v", attachedAccessDefaults)
+	attachedAgentTail := d.router.WithAgentTailCapabilities(teamapi.AgentTailDeps{
+		Store:          d.sqlStore,
+		Extras:         svc,
+		ImportSpoolDir: filepath.Join(d.userData, "agent-import-v2-spool"),
+	})
+	d.logf("daemon: agent tail attached: %v", attachedAgentTail)
+	attachedAudit := d.router.WithAnnounceAuditCapabilities(teamapi.AnnounceAuditDeps{
+		Store:                   d.sqlStore,
+		Extras:                  svc,
+		HostIdentity:            hostIdentity,
+		HostAppearance:          hostAppearance,
+		OnHostAppearanceChanged: d.emitHostAppearance,
+	})
+	d.logf("daemon: announce audit attached: %v", attachedAudit)
+	attachedMiscAdmin := d.router.WithMiscAdminCapabilities(teamapi.MiscAdminDeps{
+		Dir: d.userData,
+	})
+	d.logf("daemon: misc admin attached: %v", attachedMiscAdmin)
+	if attached := skillsWiring.Attach(d.router); len(attached) > 0 {
+		d.logf("daemon: skills tail attached: %v", attached)
+	}
+	if attached := feedbackWiring.Attach(d.router); len(attached) > 0 {
+		d.logf("daemon: feedback/memories attached: %v", attached)
+	}
 	if d.remoteGlue != nil {
 		// The sidebar-folders REF serves the real extras layout;
 		// without it the glue falls back to the empty snapshot.

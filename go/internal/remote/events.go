@@ -24,7 +24,7 @@ func (g *Glue) EmitTurnEvent(ev turns.Event) {
 	if ev.Quiet {
 		return
 	}
-	g.EmitMap(ev.Map())
+	g.EmitMapForPeers(ev.Map(), FeedbackWireProjectTurnEventForPeer)
 }
 
 // EmitMap broadcasts one event payload (already a wire map, e.g. a

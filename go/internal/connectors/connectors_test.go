@@ -637,8 +637,8 @@ func TestRoutesTable(t *testing.T) {
 	}
 	defer svc.GitHub.Shutdown()
 	routes := Routes(svc)
-	if len(routes) != 33 {
-		t.Fatalf("routes = %d, want 33", len(routes))
+	if len(routes) != 36 {
+		t.Fatalf("routes = %d, want 36", len(routes))
 	}
 	seen := map[string]int{}
 	for _, r := range routes {
@@ -651,8 +651,8 @@ func TestRoutesTable(t *testing.T) {
 		seen[r.Capability]++
 	}
 	if seen[CapabilityConnectors] != 12 || seen[CapabilityWhatsApp] != 13 || seen[CapabilityWhatsAppReadOnly] != 2 || seen[CapabilityWhatsAppEveryMessage] != 2 ||
-		seen[CapabilityWhatsAppStatusReactions] != 2 || seen[CapabilityWhatsAppWorkingMessage] != 2 {
-		t.Fatalf("capabilities = %v, want 12 connectors-v1 + 13 whatsapp-connector-v1 + 2 read-only + 2 every-message + 2 status-reactions + 2 working-message", seen)
+		seen[CapabilityWhatsAppStatusReactions] != 2 || seen[CapabilityWhatsAppWorkingMessage] != 2 || seen[CapabilityWhatsAppAgent] != 3 {
+		t.Fatalf("capabilities = %v, want 12 connectors-v1 + 13 whatsapp-connector-v1 + 2 read-only + 2 every-message + 2 status-reactions + 2 working-message + 3 whatsapp-agent", seen)
 	}
 }
 

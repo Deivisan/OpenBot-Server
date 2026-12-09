@@ -17,6 +17,8 @@ type Service struct {
 	Messaging *Registry
 	WhatsApp  *WhatsAppEngineAdapter
 	Channels  *ChannelRouter
+	// WhatsAppAgent is the Cloud API Agent connector (nil until wired).
+	WhatsAppAgent *WhatsAppAgentService
 }
 
 // Capability names, from the pinned contracts.
@@ -58,7 +60,7 @@ func Routes(svc *Service) []teamapi.Route {
 		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/senders/remove", Capability: CapabilityWhatsApp, Handler: whatsappWiringSenderRemove(svc.WhatsApp)},
 		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/requests/answer", Capability: CapabilityWhatsApp, Handler: whatsappWiringRequestAnswer(svc.WhatsApp)},
 		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/own-number", Capability: CapabilityWhatsApp, Handler: whatsappWiringOwnNumber(svc.WhatsApp)},
-	}, append(whatsappCapsExtraRoutes(svc.WhatsApp), WhatsAppStatusRoutes(svc.WhatsApp)...)...)
+	}, append(append(whatsappCapsExtraRoutes(svc.WhatsApp), WhatsAppAgentRoutes(svc.WhatsAppAgent)...), WhatsAppStatusRoutes(svc.WhatsApp)...)...)
 }
 
 // decodeObject parses a request body as a JSON object. An empty body
