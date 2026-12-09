@@ -686,7 +686,7 @@ func agentMessages(d TurnDriver) Handler {
 		}
 		raw, err := decodeTurnBody(req.Body,
 			[]string{"text"},
-			[]string{"clientMessageId", "replyToMessageId", "timeout_s", "timeout", "timeoutSec", "attachmentDraftIds"})
+			[]string{"clientMessageId", "replyToMessageId", "timeout_s", "timeout", "timeoutSec", "attachmentDraftIds", "timezone"})
 		if err != nil {
 			return Result{}, err
 		}

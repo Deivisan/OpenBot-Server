@@ -236,7 +236,7 @@ func TestServiceHiddenLayoutAndPins(t *testing.T) {
 	if len(pinsBody.Items) != 2 || pinsBody.Items[1].ID != "c1" {
 		t.Fatalf("pins set body %+v, want [agent-1 c1]", pinsBody.Items)
 	}
-	res = svc.DispatchMember(ctx, "GET", "/v1/sidebar-pins", "member-1", nil)
+	res = svc.DispatchMember(ctx, "POST", "/v1/sidebar-pins", "member-1", nil)
 	if res.Status != 200 {
 		t.Fatalf("pins read: %d %+v", res.Status, res.Body)
 	}

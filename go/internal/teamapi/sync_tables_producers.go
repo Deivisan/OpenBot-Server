@@ -320,23 +320,26 @@ func (*conversationReadsSyncCollection) SyncCollectionName() string {
 }
 func (*conversationReadsSyncCollection) SyncCollectionScoped() bool { return false }
 
-// entry builds one ConversationReadEntry ({agentId} + read state) for
-// an agent's current thread, or ok=false when the agent has no
-// current thread/task to read state from.
-func (c *conversationReadsSyncCollection) entry(ctx context.Context, agentID string) (any, bool, error) {
-	threadID, err := c.store.RequireAgent(ctx, agentID)
+// agentReadState resolves one agent's current-thread ReadState, or
+// ok=false when the agent has no current thread/task to read state
+// from. Shared by the sync collection entry below and the HTTP
+// GET /v1/agents/conversation-reads handler (Bun route-agents.ts
+// visibleConversationReads): the HTTP form is a plain map keyed by
+// agent id, so callers project the fields they need from ReadState.
+func agentReadState(ctx context.Context, store Store, agentID string) (ReadState, bool, error) {
+	threadID, err := store.RequireAgent(ctx, agentID)
 	if err != nil {
 		if errors.Is(err, ErrAgentNotFound) {
-			return nil, false, nil
+			return ReadState{}, false, nil
 		}
-		return nil, false, err
+		return ReadState{}, false, err
 	}
 	if threadID == "" {
-		return nil, false, nil
+		return ReadState{}, false, nil
 	}
-	tasks, err := c.store.ListTasks(ctx, agentID)
+	tasks, err := store.ListTasks(ctx, agentID)
 	if err != nil {
-		return nil, false, err
+		return ReadState{}, false, err
 	}
 	taskID := ""
 	for _, task := range tasks {
@@ -346,11 +349,22 @@ func (c *conversationReadsSyncCollection) entry(ctx context.Context, agentID str
 		}
 	}
 	if taskID == "" {
-		return nil, false, nil
+		return ReadState{}, false, nil
 	}
-	state, err := c.store.ReadState(ctx, taskID, threadID)
+	state, err := store.ReadState(ctx, taskID, threadID)
 	if err != nil {
-		return nil, false, err
+		return ReadState{}, false, err
+	}
+	return state, true, nil
+}
+
+// entry builds one ConversationReadEntry ({agentId} + read state) for
+// an agent's current thread, or ok=false when the agent has no
+// current thread/task to read state from.
+func (c *conversationReadsSyncCollection) entry(ctx context.Context, agentID string) (any, bool, error) {
+	state, ok, err := agentReadState(ctx, c.store, agentID)
+	if err != nil || !ok {
+		return nil, ok, err
 	}
 	encoded, err := json.Marshal(state)
 	if err != nil {

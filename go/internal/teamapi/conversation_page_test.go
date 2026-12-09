@@ -207,9 +207,9 @@ func TestConversationPageReferences(t *testing.T) {
 	sqlStore, db := sqlStoreFixture(t)
 	ctx := context.Background()
 	if _, err := db.Exec(ctx, `INSERT INTO projection_thread_messages
-		(message_id, thread_id, turn_id, author, status, created_at, ordinal, message_json, item_type)
+		(message_id, thread_id, turn_id, author, status, created_at, ordinal, message_json, item_type, last_event_sequence)
 		VALUES ('m4', 'th1', NULL, 'assistant', 'completed', '2026-12-08T00:03:00Z', 4,
-		'{"text":"replying","replyToMessageId":"m1"}', NULL)`); err != nil {
+		'{"text":"replying","replyToMessageId":"m1"}', NULL, 1)`); err != nil {
 		t.Fatalf("insert m4: %v", err)
 	}
 	router := NewRouter(sqlStore, "test")

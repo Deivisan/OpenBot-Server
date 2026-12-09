@@ -264,17 +264,16 @@ func (s *SQLStore) WriteMemoryChangesMessage(ctx context.Context, threadID, turn
 	if err != nil {
 		return fmt.Errorf("teamapi: write memory changes stamp: %w", err)
 	}
+	seq := s.nextThreadEventSequence(ctx, threadID)
 	if _, err := s.db.Exec(ctx,
 		`INSERT INTO projection_thread_messages
-		 (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, group_start, group_first, group_id, turn_rank)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, group_start, group_first, group_id, turn_rank, last_event_sequence)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		threadID, messageID, turnID, "system", "completed", FeedbackFinalMemoryChangesItemType, now, ordinal, string(msgJSON),
-		now, 1, "turn:"+turnID, 0); err != nil {
+		now, 1, "turn:"+turnID, 0, seq); err != nil {
 		return fmt.Errorf("teamapi: write memory changes stamp: %w", err)
 	}
-	_, _ = s.db.Exec(ctx,
-		`UPDATE projection_threads SET last_event_sequence = last_event_sequence + 1 WHERE thread_id = ?`,
-		threadID)
+	s.stampThreadEventSequence(ctx, threadID, seq)
 	return nil
 }
 

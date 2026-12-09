@@ -54,7 +54,7 @@ CREATE TABLE projection_thread_messages (
 	message_id TEXT, thread_id TEXT, turn_id TEXT, author TEXT,
 	status TEXT, created_at TEXT, ordinal INTEGER, group_start TEXT,
 	group_first INTEGER, group_id TEXT, turn_rank INTEGER,
-	message_json TEXT, item_type TEXT,
+	message_json TEXT, item_type TEXT, last_event_sequence INTEGER,
 	PRIMARY KEY (thread_id, message_id)
 );
 CREATE TABLE projection_thread_reads (

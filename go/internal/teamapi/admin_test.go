@@ -495,11 +495,11 @@ func TestAdminExtras(t *testing.T) {
 	if set.Status != 200 {
 		t.Fatalf("pins set status = %d body %v, want 200", set.Status, set.Body)
 	}
-	gotM1 := router.DispatchMember(ctx, "GET", "/v1/sidebar-pins", "m1", nil)
+	gotM1 := router.DispatchMember(ctx, "POST", "/v1/sidebar-pins", "m1", nil)
 	if gotM1.Status != 200 || len(decodeBody(t, gotM1.Body)["items"].([]any)) != 1 {
 		t.Fatalf("pins m1 = %d %v, want 1 pin", gotM1.Status, gotM1.Body)
 	}
-	gotM2 := router.DispatchMember(ctx, "GET", "/v1/sidebar-pins", "m2", nil)
+	gotM2 := router.DispatchMember(ctx, "POST", "/v1/sidebar-pins", "m2", nil)
 	if gotM2.Status != 200 || len(decodeBody(t, gotM2.Body)["items"].([]any)) != 0 {
 		t.Fatalf("pins m2 = %d %v, want 0 pins", gotM2.Status, gotM2.Body)
 	}

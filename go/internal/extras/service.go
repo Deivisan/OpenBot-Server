@@ -105,7 +105,7 @@ func (s *Service) Routes() []Route {
 	return []Route{
 		{Method: "GET", Path: "/v1/dashboard", Capability: "dashboard-v1", Handler: s.handleDashboardRead},
 		{Method: "POST", Path: "/v1/dashboard/actions", Capability: "dashboard-v1", Handler: s.handleDashboardActions},
-		{Method: "GET", Path: "/v1/sidebar-pins", Capability: "sidebar-pins-v1", Handler: s.handlePinsRead},
+		{Method: "POST", Path: "/v1/sidebar-pins", Capability: "sidebar-pins-v1", Handler: s.handlePinsRead},
 		{Method: "POST", Path: "/v1/sidebar-pins/set", Capability: "sidebar-pins-v1", Handler: s.handlePinsSet},
 		{Method: "POST", Path: "/v1/sidebar-pins/seed", Capability: "sidebar-pins-v1", Handler: s.handlePinsSet},
 		{Method: "GET", Path: "/v1/sidebar-folders", Capability: "sidebar-folders-v1", Handler: s.handleLayoutRead},

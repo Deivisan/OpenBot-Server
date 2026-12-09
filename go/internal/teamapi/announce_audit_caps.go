@@ -179,7 +179,7 @@ func announceAuditRefs() map[string][]RouteRef {
 			{Method: "POST", Path: "/v1/usage-credits/list"},
 		},
 		AnnounceAuditSidebarPinsCapability: {
-			{Method: "GET", Path: "/v1/sidebar-pins"},
+			{Method: "POST", Path: "/v1/sidebar-pins"},
 			{Method: "POST", Path: "/v1/sidebar-pins/set"},
 			{Method: "POST", Path: "/v1/sidebar-pins/seed"},
 		},

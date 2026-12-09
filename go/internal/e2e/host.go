@@ -346,10 +346,11 @@ func (h *Host) handleAuthInit(peerID string, frame map[string]any) {
 	h.mu.Unlock()
 
 	_ = h.sendJSON(peerID, webrtc.ChannelRPC, map[string]any{
-		"version":   2,
-		"type":      "auth-ready",
-		"hostNonce": hostNonce,
-		"signature": hostSig,
+		"version":     2,
+		"type":        "auth-ready",
+		"clientNonce": clientNonce,
+		"hostNonce":   hostNonce,
+		"signature":   hostSig,
 	})
 }
 
@@ -371,14 +372,13 @@ func (h *Host) handleAuthComplete(peerID string, frame map[string]any) {
 	h.mu.Unlock()
 
 	_ = h.sendJSON(peerID, webrtc.ChannelRPC, map[string]any{
-		"version": 2,
-		"type":    "auth-confirmed",
+		"version":     2,
+		"type":        "auth-confirmed",
+		"clientNonce": clientNonce,
+		"hostNonce":   hostNonce,
 	})
-	// event-reset before the first event of this peer (AGENTS.md).
-	h.sendEvent(peerID, map[string]any{
-		"type":         "event-reset",
-		"nextSequence": 1,
-	})
+	// Standalone event-reset before the first event of this peer.
+	h.sendEventReset(peerID)
 }
 
 // verifyTicket verifies an ES256 ticket against the fake Signal JWKS and
@@ -467,7 +467,7 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 	h.mu.Unlock()
 	if !authed {
 		// Events and rpc are only delivered post-auth (AGENTS.md).
-		raw, _ := webrtc.MarshalRPCError(requestID, "unauthenticated", "peer is not authenticated")
+		raw, _ := webrtc.MarshalRPCError(requestID, "unauthenticated", "peer is not authenticated", 401)
 		_ = h.bridge.Send(peerID, webrtc.ChannelRPC, string(raw))
 		return
 	}
@@ -487,7 +487,7 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 	if res.body != nil {
 		bodyRaw, err := json.Marshal(res.body)
 		if err != nil {
-			raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error())
+			raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error(), 500)
 			_ = h.bridge.Send(peerID, webrtc.ChannelRPC, string(raw))
 			return
 		}
@@ -495,7 +495,7 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 	}
 	raw, err := json.Marshal(resp)
 	if err != nil {
-		raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error())
+		raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error(), 500)
 		_ = h.bridge.Send(peerID, webrtc.ChannelRPC, string(raw))
 		return
 	}
@@ -802,7 +802,8 @@ func (h *Host) refAttachmentDownload(peerID, id string) dispatchResult {
 }
 
 // sendEvent sends one event frame on the events channel (post-auth only).
-// The payload gets a sequence number (1 after event-reset).
+// The sequence rides at the top level of the wire frame, as the
+// contract decoder requires.
 func (h *Host) sendEvent(peerID string, payload map[string]any) {
 	h.mu.Lock()
 	peer, ok := h.peers[peerID]
@@ -813,8 +814,26 @@ func (h *Host) sendEvent(peerID string, payload map[string]any) {
 	seq := peer.nextSeq
 	peer.nextSeq++
 	h.mu.Unlock()
-	payload["sequence"] = seq
-	raw, err := webrtc.MarshalEvent(payload)
+	raw, err := webrtc.MarshalEvent(payload, seq)
+	if err != nil {
+		return
+	}
+	_ = h.bridge.Send(peerID, webrtc.ChannelEvents, string(raw))
+}
+
+// sendEventReset sends the standalone event-reset frame before the
+// first event of a peer (see remote.Glue.sendEventReset).
+func (h *Host) sendEventReset(peerID string) {
+	h.mu.Lock()
+	peer, ok := h.peers[peerID]
+	if !ok || !peer.authenticated {
+		h.mu.Unlock()
+		return
+	}
+	peer.nextSeq++
+	next := peer.nextSeq
+	h.mu.Unlock()
+	raw, err := webrtc.MarshalEventReset(next)
 	if err != nil {
 		return
 	}
@@ -850,12 +869,24 @@ func (h *Host) insertMessage(threadID, messageID, turnID, author, status, itemTy
 	} else {
 		itemTypeVal = itemType
 	}
+	var seq int64 = 1
+	if srows, serr := h.db.Query(ctx, "SELECT COALESCE(last_event_sequence,0) AS s FROM projection_threads WHERE thread_id = ?", threadID); serr == nil && len(srows) > 0 {
+		switch v := srows[0]["s"].(type) {
+		case int64:
+			seq = v + 1
+		case float64:
+			seq = int64(v) + 1
+		}
+	}
 	_, err = h.db.Exec(ctx,
 		`INSERT INTO projection_thread_messages
-		 (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, group_start, group_first, group_id, turn_rank)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, group_start, group_first, group_id, turn_rank, last_event_sequence)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		threadID, messageID, turnID, author, status, itemTypeVal, now, ordinal, string(msgJSON),
-		now, 1, "turn:"+turnID, turnRank(author))
+		now, 1, "turn:"+turnID, turnRank(author), seq)
+	if err == nil {
+		_, _ = h.db.Exec(ctx, "UPDATE projection_threads SET last_event_sequence = ? WHERE thread_id = ?", seq, threadID)
+	}
 	return err
 }
 

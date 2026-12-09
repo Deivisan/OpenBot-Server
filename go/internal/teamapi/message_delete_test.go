@@ -38,8 +38,8 @@ func insertConvMessage(t *testing.T, db *store.DB, id, author, status, turnID, m
 	}
 	if _, err := db.Exec(ctx,
 		`INSERT INTO projection_thread_messages
-			(message_id, thread_id, turn_id, author, status, created_at, ordinal, message_json, item_type)
-		 VALUES (?, 'th1', ?, ?, ?, ?, ?, ?, NULL)`,
+			(message_id, thread_id, turn_id, author, status, created_at, ordinal, message_json, item_type, last_event_sequence)
+		 VALUES (?, 'th1', ?, ?, ?, ?, ?, ?, NULL, 0)`,
 		id, turn, author, status, createdAt, ordinal, messageJSON); err != nil {
 		t.Fatalf("insert message %s: %v", id, err)
 	}

@@ -259,27 +259,50 @@ func TestCompatibilityAnnouncesServedCapabilities(t *testing.T) {
 		"thread-message-search-v1",
 		"message-pins-v1",
 	}
-	if len(caps) != len(want) {
-		t.Fatalf("compatibility capabilities: %v, want %v", caps, want)
+	// V10 encoding: baseline capabilities are implied by omission, so
+	// `capabilities` holds only the non-baseline served entries plus
+	// long-capability-lists-v1. Expanding (baseline − absent) ∪
+	// capabilities must reconstruct exactly the served set — that is
+	// what the phone does, under hard 256-entry limits per list.
+	absent, ok := compat["absent"].([]string)
+	if !ok {
+		t.Fatalf("compatibility absent: %T, want []string", compat["absent"])
 	}
-	for i, name := range want {
-		if caps[i] != name {
-			t.Fatalf("compatibility capabilities[%d]: %q, want %q", i, caps[i], name)
+	if len(caps) > 256 || len(absent) > 256 {
+		t.Fatalf("encoded lists exceed phone limits: caps=%d absent=%d", len(caps), len(absent))
+	}
+	absentSet := map[string]bool{}
+	for _, name := range absent {
+		absentSet[name] = true
+	}
+	expanded := map[string]bool{}
+	for _, name := range protocolV10BaselineCapabilities {
+		if !absentSet[name] {
+			expanded[name] = true
 		}
 	}
-	// agent-tasks-v1 stays unannounced: start/send/stop need the ACP client.
 	for _, name := range caps {
-		if name == "agent-tasks-v1" {
-			t.Fatal("agent-tasks-v1 must not be announced while start/send/stop lack a producer")
+		expanded[name] = true
+	}
+	for _, name := range want {
+		if !expanded[name] {
+			t.Fatalf("expanded compatibility missing served %q (caps=%v)", name, caps)
 		}
+	}
+	if len(expanded) != len(want) {
+		t.Fatalf("expanded compatibility = %d entries, want the %d served", len(expanded), len(want))
+	}
+	// agent-tasks-v1 stays unannounced and, being baseline, lands in absent.
+	if expanded["agent-tasks-v1"] {
+		t.Fatal("agent-tasks-v1 must not be announced while start/send/stop lack a producer")
 	}
 	protocol, ok := compat["protocol"].(map[string]any)
 	if !ok || protocol["minimum"] != 9 || protocol["maximum"] != 10 {
 		t.Fatalf("compatibility protocol: %v, want {minimum:9, maximum:10}", compat["protocol"])
 	}
-	absent, ok := compat["absent"].([]string)
-	if !ok || len(absent) != 2 || absent[0] != "mac-apps-limit-v1" || absent[1] != "workspace-only-process-limit-v1" {
-		t.Fatalf("compatibility absent: %v, want the two known-never-servable markers", compat["absent"])
+	// The two permanently-unservable baseline markers are absent.
+	if !absentSet["mac-apps-limit-v1"] || !absentSet["workspace-only-process-limit-v1"] {
+		t.Fatalf("compatibility absent must contain mac-apps-limit-v1 and workspace-only-process-limit-v1")
 	}
 }
 

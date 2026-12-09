@@ -155,6 +155,7 @@ func decodeAgentID(body json.RawMessage) (string, error) {
 func routes(store Store) []Route {
 	return []Route{
 		{Method: "GET", Pattern: "/v1/agents", Handler: listAgents(store)},
+		{Method: "GET", Pattern: "/v1/agents/conversation-reads", Handler: conversationReads(store)},
 		{Method: "GET", Pattern: "/v1/agents/{id}", Handler: readAgent(store)},
 		{Method: "GET", Pattern: "/v1/agents/{id}/conversation-page", Capability: "agent-thread-pages-v1", Handler: conversationPage(store)},
 		{Method: "POST", Pattern: "/v1/agents/{id}/messages"},

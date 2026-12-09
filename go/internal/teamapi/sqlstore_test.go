@@ -36,7 +36,7 @@ CREATE TABLE projection_thread_messages (
 	message_id TEXT, thread_id TEXT, turn_id TEXT, author TEXT,
 	status TEXT, created_at TEXT, ordinal INTEGER, group_start TEXT,
 	group_first INTEGER, group_id TEXT, turn_rank INTEGER,
-	message_json TEXT, item_type TEXT,
+	message_json TEXT, item_type TEXT, last_event_sequence INTEGER NOT NULL,
 	PRIMARY KEY (thread_id, message_id)
 );
 CREATE TABLE projection_thread_reads (
@@ -86,8 +86,8 @@ func sqlStoreFixture(t *testing.T) (*SQLStore, *store.DB) {
 		t.Helper()
 		msg, _ := json.Marshal(map[string]any{"text": text})
 		exec(`INSERT INTO projection_thread_messages
-			(message_id, thread_id, turn_id, author, status, created_at, ordinal, message_json, item_type)
-			VALUES (?, 'th1', NULL, ?, 'completed', ?, ?, ?, NULL)`,
+			(message_id, thread_id, turn_id, author, status, created_at, ordinal, message_json, item_type, last_event_sequence)
+			VALUES (?, 'th1', NULL, ?, 'completed', ?, ?, ?, NULL, 0)`,
 			id, author, createdAt, ordinal, string(msg))
 	}
 	insertMessage("m1", "user", "hello", "2026-12-08T00:00:00Z", 1)

@@ -339,8 +339,8 @@ func TestWelcomeNamingStoreVerbs(t *testing.T) {
 	}
 	if _, err := db.Exec(ctx,
 		`INSERT INTO projection_thread_messages
-		 (message_id, thread_id, turn_id, author, status, item_type, created_at, ordinal, message_json)
-		 VALUES ('mw', 'th1', 'tw', 'user', 'completed', 'agent_welcome', '2026-12-08T00:03:00Z', 9, '{"text":"setup"}')`); err != nil {
+		 (message_id, thread_id, turn_id, author, status, item_type, created_at, ordinal, message_json, last_event_sequence)
+		 VALUES ('mw', 'th1', 'tw', 'user', 'completed', 'agent_welcome', '2026-12-08T00:03:00Z', 9, '{"text":"setup"}', 0)`); err != nil {
 		t.Fatalf("seed welcome message: %v", err)
 	}
 	has, err = sqlStore.HasWelcomeMessage(ctx, "th1")

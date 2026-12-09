@@ -93,8 +93,8 @@ func convExtFixture(t *testing.T) (*SQLStore, *store.DB) {
 		}
 		encoded, _ := json.Marshal(body)
 		exec(`INSERT INTO projection_thread_messages
-			(message_id, thread_id, turn_id, author, status, created_at, ordinal, message_json, item_type)
-			VALUES (?, ?, NULL, ?, 'completed', ?, ?, ?, NULL)`,
+			(message_id, thread_id, turn_id, author, status, created_at, ordinal, message_json, item_type, last_event_sequence)
+			VALUES (?, ?, NULL, ?, 'completed', ?, ?, ?, NULL, 0)`,
 			id, threadID, author, createdAt, ordinal, string(encoded))
 	}
 	insertMsg("thM", "mM1", "assistant", "see attached", "2026-12-08T00:01:00Z", 1, "")

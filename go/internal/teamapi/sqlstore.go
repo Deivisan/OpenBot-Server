@@ -433,6 +433,29 @@ func (s *SQLStore) InsertMessage(ctx context.Context, threadID, messageID, turnI
 	return s.InsertMessageWithAttachments(ctx, threadID, messageID, turnID, author, status, itemType, text, nil)
 }
 
+// nextThreadEventSequence returns the thread's next last_event_sequence
+// (current + 1, or 1 when no thread row exists yet). The real
+// projection_thread_messages.last_event_sequence is NOT NULL, so every
+// insert must stamp it; hermetic test schemas that omit the column on
+// projection_threads still resolve through the COALESCE fallback path
+// in stampThreadEventSequence below (UPDATE of a missing column is a
+// no-op error we ignore, matching the previous fire-and-forget bump).
+func (s *SQLStore) nextThreadEventSequence(ctx context.Context, threadID string) int64 {
+	rows, err := s.db.Query(ctx,
+		"SELECT COALESCE(last_event_sequence,0) AS s FROM projection_threads WHERE thread_id = ?", threadID)
+	if err != nil || len(rows) == 0 {
+		return 1
+	}
+	return rowInt(rows[0], "s") + 1
+}
+
+// stampThreadEventSequence sets the thread revision stamped on the
+// just-inserted message.
+func (s *SQLStore) stampThreadEventSequence(ctx context.Context, threadID string, seq int64) {
+	_, _ = s.db.Exec(ctx,
+		"UPDATE projection_threads SET last_event_sequence = ? WHERE thread_id = ?", seq, threadID)
+}
+
 // InsertMessageWithAttachments is InsertMessage with the message's
 // attachments carried in the persisted message JSON (the Bun
 // conversation message shape). The attachments key is omitted when
@@ -468,17 +491,16 @@ func (s *SQLStore) InsertMessageWithAttachments(ctx context.Context, threadID, m
 	if author == "assistant" {
 		turnRank = 3
 	}
+	seq := s.nextThreadEventSequence(ctx, threadID)
 	if _, err := s.db.Exec(ctx,
 		`INSERT INTO projection_thread_messages
-		 (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, group_start, group_first, group_id, turn_rank)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, group_start, group_first, group_id, turn_rank, last_event_sequence)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		threadID, messageID, turnID, author, status, itemTypeVal, now, ordinal, string(msgJSON),
-		now, 1, "turn:"+turnID, turnRank); err != nil {
+		now, 1, "turn:"+turnID, turnRank, seq); err != nil {
 		return err
 	}
-	_, _ = s.db.Exec(ctx,
-		`UPDATE projection_threads SET last_event_sequence = last_event_sequence + 1 WHERE thread_id = ?`,
-		threadID)
+	s.stampThreadEventSequence(ctx, threadID, seq)
 	return nil
 }
 

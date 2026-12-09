@@ -180,8 +180,8 @@ func TestThreadBranchRoundTrip(t *testing.T) {
 		msgJSON, _ := json.Marshal(merged)
 		exec(`INSERT INTO projection_thread_messages
 			(message_id, thread_id, turn_id, author, status, item_type, created_at, ordinal,
-			 message_json, group_start, group_first, group_id, turn_rank)
-			VALUES (?, 'thB', 'turn-b', ?, 'completed', NULL, ?, ?, ?, ?, 1, ?, ?)`,
+			 message_json, group_start, group_first, group_id, turn_rank, last_event_sequence)
+			VALUES (?, 'thB', 'turn-b', ?, 'completed', NULL, ?, ?, ?, ?, 1, ?, ?, 0)`,
 			id, author, createdAt, ordinal, string(msgJSON), groupStart, groupID, rank)
 	}
 	insert("mb1", "user", "question one", "2026-12-08T00:04:01Z", 1, "2026-12-08T00:04:00Z", "turn:tb1", 0, "")

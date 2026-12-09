@@ -998,7 +998,7 @@ func TestServiceDispatch(t *testing.T) {
 		t.Errorf("remove unknown card: %d, want 400", res.Status)
 	}
 	// Pins read for a member: empty.
-	res = svc.DispatchMember(ctx, "GET", "/v1/sidebar-pins", "member-1", nil)
+	res = svc.DispatchMember(ctx, "POST", "/v1/sidebar-pins", "member-1", nil)
 	if res.Status != 200 {
 		t.Fatalf("pins read: %d", res.Status)
 	}

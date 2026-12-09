@@ -53,3 +53,50 @@ func readAgent(store Store) Handler {
 		return Result{Status: http.StatusOK, Body: bot}, nil
 	}
 }
+
+// conversationReadWire is the HTTP projection of one agent's read
+// state. Both contract codecs project ConversationReadState to
+// exactly these three keys (v1.ts / provider-aware-codec.ts
+// project*ConversationReadState); taskId and the sync-only agentId
+// ride only the sync entry, never this map.
+type conversationReadWire struct {
+	UnreadCount          int     `json:"unreadCount"`
+	FirstUnreadMessageID *string `json:"firstUnreadMessageId"`
+	ThroughMessageID     *string `json:"throughMessageId"`
+}
+
+// conversationReads serves GET /v1/agents/conversation-reads (Bun
+// route-agents.ts visibleConversationReads): a map of agent id to
+// read state for every visible agent that has a current thread.
+// Hidden agents are dropped, agents without a current thread are
+// absent, and an empty host answers `{}` — never null, and never via
+// the /v1/agents/{id} route (the exact static pattern wins in
+// lookupLocked, so "conversation-reads" is never read as an agent id).
+func conversationReads(store Store) Handler {
+	return func(ctx context.Context, req Request) (Result, error) {
+		agents, err := store.ListAgents(ctx)
+		if err != nil {
+			return Result{}, err
+		}
+		reads := make(map[string]conversationReadWire, len(agents))
+		for _, raw := range agents {
+			id := agentIDOf(raw)
+			if id == "" || req.HiddenAgents[id] {
+				continue
+			}
+			state, ok, err := agentReadState(ctx, store, id)
+			if err != nil {
+				return Result{}, err
+			}
+			if !ok {
+				continue
+			}
+			reads[id] = conversationReadWire{
+				UnreadCount:          state.UnreadCount,
+				FirstUnreadMessageID: state.FirstUnreadMessageID,
+				ThroughMessageID:     state.ThroughMessageID,
+			}
+		}
+		return Result{Status: http.StatusOK, Body: reads}, nil
+	}
+}

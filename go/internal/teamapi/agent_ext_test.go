@@ -490,7 +490,7 @@ func TestAgentExtSidebarFolderPinsGate(t *testing.T) {
 	}
 	readPins := func(peer PeerContext) Result {
 		t.Helper()
-		return router.DispatchPeer(context.Background(), "GET", "/v1/sidebar-pins", peer, nil)
+		return router.DispatchPeer(context.Background(), "POST", "/v1/sidebar-pins", peer, nil)
 	}
 	res = readPins(claiming)
 	if res.Status != 200 || !strings.Contains(agentExtBodyJSON(t, res), `"folderItems"`) {

@@ -647,10 +647,10 @@ func (s *SQLStore) insertBranchThread(ctx context.Context, agentID, threadID, ti
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO projection_thread_messages
 			   (thread_id, message_id, turn_id, author, status, item_type, created_at,
-			    ordinal, message_json, group_start, group_first, group_id, turn_rank)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			    ordinal, message_json, group_start, group_first, group_id, turn_rank, last_event_sequence)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			threadID, row.MessageID, turnID, row.Author, row.Status, itemType, row.CreatedAt,
-			row.Ordinal, entry.messageJSON, groupStart, groupFirst, groupID, turnRank); err != nil {
+			row.Ordinal, entry.messageJSON, groupStart, groupFirst, groupID, turnRank, sequence); err != nil {
 			return err
 		}
 	}

@@ -144,7 +144,7 @@ func Capabilities() []Capability {
 		},
 		{
 			Name:      "sidebar-pins-v1",
-			Routes:    []RouteRef{{Method: "GET", Path: "/v1/sidebar-pins"}, {Method: "POST", Path: "/v1/sidebar-pins/set"}, {Method: "POST", Path: "/v1/sidebar-pins/seed"}},
+			Routes:    []RouteRef{{Method: "POST", Path: "/v1/sidebar-pins"}, {Method: "POST", Path: "/v1/sidebar-pins/set"}, {Method: "POST", Path: "/v1/sidebar-pins/seed"}},
 			Announced: true,
 		},
 		{

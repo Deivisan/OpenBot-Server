@@ -407,28 +407,64 @@ func (r *Router) Capabilities() []string {
 	return announced
 }
 
-// Absent lists baseline capabilities this host never serves (V10
-// `absent`, mirroring the Rust host and the Bun
-// `team-api-server.ts:3669-3670`): macOS-only and process-confinement
-// limits, both permanently true on a Linux chroot on Android. Deferred
-// or blocked capabilities are NOT absent: they are pending decisions,
-// not confirmed never-servable.
+// Absent lists the V10 baseline capabilities this host does not serve
+// (baseline minus announced), mirroring Bun's encodeTeamCapabilitiesV10
+// absent computation. The two permanently-absent entries on the Linux
+// chroot (mac-apps-limit-v1, workspace-only-process-limit-v1) fall out
+// of the subtraction naturally along with every other unserved baseline
+// capability.
 func (r *Router) Absent() []string {
-	return []string{"mac-apps-limit-v1", "workspace-only-process-limit-v1"}
+	_, absent := EncodeCapabilitiesV10(r.Capabilities())
+	return absent
+}
+
+// EncodeCapabilitiesV10 splits a served-capability list the way the Bun
+// host does for protocol >= 10 (encodeTeamCapabilitiesV10): baseline
+// capabilities (since <= 9, protocolV10BaselineCapabilities) are implied
+// by omission from `capabilities` — except long-capability-lists-v1,
+// which always stays — and the baseline capabilities NOT served are
+// named in `absent`. The phone expands (baseline − absent) ∪
+// capabilities back to the served set, and both lists stay under the
+// decoder's hard 256-entry limits; sending the raw 265/266-entry signed-
+// in list makes the phone reject the whole compatibility answer.
+func EncodeCapabilitiesV10(served []string) (capabilities, absent []string) {
+	servedSet := make(map[string]bool, len(served))
+	for _, c := range served {
+		servedSet[c] = true
+	}
+	for _, c := range served {
+		if !protocolV10BaselineSet[c] || c == "long-capability-lists-v1" {
+			capabilities = append(capabilities, c)
+		}
+	}
+	for _, c := range protocolV10BaselineCapabilities {
+		if !servedSet[c] {
+			absent = append(absent, c)
+		}
+	}
+	if capabilities == nil {
+		capabilities = []string{}
+	}
+	if absent == nil {
+		absent = []string{}
+	}
+	return capabilities, absent
 }
 
 // Compatibility builds the GET /v1/compatibility answer: the protocol
 // floor (minimum 9, maximum 10, same as the Rust host), the announced
-// capabilities generated from the route table, and the absent list.
+// capabilities V10-encoded against the baseline set, and the absent
+// list (baseline capabilities not served).
 func (r *Router) Compatibility() map[string]any {
+	capabilities, absent := EncodeCapabilitiesV10(r.Capabilities())
 	return map[string]any{
 		"appVersion": r.version,
 		"protocol": map[string]any{
 			"minimum": 9,
 			"maximum": 10,
 		},
-		"capabilities": r.Capabilities(),
-		"absent":       r.Absent(),
+		"capabilities": capabilities,
+		"absent":       absent,
 	}
 }
 
@@ -824,7 +860,7 @@ func capabilityDefs() []CapabilityDef {
 		{
 			Name: "sidebar-pins-v1",
 			Routes: []RouteRef{
-				{Method: "GET", Path: "/v1/sidebar-pins"},
+				{Method: "POST", Path: "/v1/sidebar-pins"},
 				{Method: "POST", Path: "/v1/sidebar-pins/set"},
 				{Method: "POST", Path: "/v1/sidebar-pins/seed"},
 			},

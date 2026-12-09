@@ -10,7 +10,7 @@ import (
 func TestCheckPinsEmpty(t *testing.T) {
 	// A fresh service: no pins for any member, never null.
 	svc := newTestService(t)
-	snap := asBody[extras.SidebarPinsSnapshot](t, svc.DispatchMember(ctx(), "GET", "/v1/sidebar-pins", "member-1", nil))
+	snap := asBody[extras.SidebarPinsSnapshot](t, svc.DispatchMember(ctx(), "POST", "/v1/sidebar-pins", "member-1", nil))
 	if snap.Items == nil || len(snap.Items) != 0 {
 		t.Errorf("pins items = %#v, want an empty list", snap.Items)
 	}
@@ -39,11 +39,11 @@ func TestCheckPinsSetReadRoundTrip(t *testing.T) {
 	if set.UpdatedAt == nil || *set.UpdatedAt == "" {
 		t.Errorf("set updatedAt = %v, want a timestamp", set.UpdatedAt)
 	}
-	read := asBody[extras.SidebarPinsSnapshot](t, svc.DispatchMember(ctx(), "GET", "/v1/sidebar-pins", "member-1", nil))
+	read := asBody[extras.SidebarPinsSnapshot](t, svc.DispatchMember(ctx(), "POST", "/v1/sidebar-pins", "member-1", nil))
 	if !extras.SamePins(read.Items, set.Items) || !extras.SamePins(read.FolderItems, set.FolderItems) {
 		t.Errorf("read = %+v, want the pins just set", read)
 	}
-	other := asBody[extras.SidebarPinsSnapshot](t, svc.DispatchMember(ctx(), "GET", "/v1/sidebar-pins", "member-2", nil))
+	other := asBody[extras.SidebarPinsSnapshot](t, svc.DispatchMember(ctx(), "POST", "/v1/sidebar-pins", "member-2", nil))
 	if len(other.Items) != 0 {
 		t.Errorf("member-2 pins = %+v, want empty (per-member)", other)
 	}

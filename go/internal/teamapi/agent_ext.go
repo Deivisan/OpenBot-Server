@@ -284,7 +284,7 @@ func (r *Router) WithAgentExt(store Store, deps AgentExtDeps) []string {
 	// The def exists even without the extras routes, so the deferral is
 	// explicit; it announces only once the pins routes are present.
 	r.ensureCapabilityDefLocked(SidebarFolderPinsCapability, []RouteRef{
-		{Method: "GET", Path: "/v1/sidebar-pins"},
+		{Method: "POST", Path: "/v1/sidebar-pins"},
 		{Method: "POST", Path: "/v1/sidebar-pins/set"},
 		{Method: "POST", Path: "/v1/sidebar-pins/seed"},
 	})

@@ -22,9 +22,9 @@ func feedbackProjectionInsertCard(t *testing.T, db *store.DB, messageID string) 
 	if _, err := db.Exec(ctx,
 		`INSERT INTO projection_thread_messages
 		 (message_id, thread_id, turn_id, author, status, created_at, ordinal,
-		  message_json, item_type, group_start, group_first, group_id, turn_rank)
+		  message_json, item_type, group_start, group_first, group_id, turn_rank, last_event_sequence)
 		 VALUES (?, 'th1', 'turn-9', 'system', 'completed', '2026-12-09T10:00:00Z', 99,
-		  ?, 'feedback-sent:42', '2026-12-09T10:00:00Z', 1, 'turn:turn-9', 0)`,
+		  ?, 'feedback-sent:42', '2026-12-09T10:00:00Z', 1, 'turn:turn-9', 0, 0)`,
 		messageID, raw); err != nil {
 		t.Fatalf("seed card: %v", err)
 	}
