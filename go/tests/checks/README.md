@@ -8,8 +8,9 @@ connectors/voice/extras) never collide on merge:
 - `connectors/` — package `connectorscheck`
 - `voice/` — package `voicecheck`
 - `extras/` — package `extrascheck`
-
-(A also owns `skills/`, `push/`, `vault/` under this same parent.)
+- `skills/` — package `skillscheck`
+- `push/` — package `pushcheck`
+- `vault/` — package `vaultcheck`
 
 ## Style
 
@@ -55,6 +56,34 @@ in-process, the way `voice-check.ts` does for the voice services:
   through a fake creator), Hermes import (empty home answers an
   honest empty preview, apply through a fake creator), capability
   manifest + `Validate` guard, and store persistence across reloads.
+- **skills**: the real library (workspace/home/local list/get/delete,
+  bundle file inventory, frontmatter parse/validate/slugify) and
+  marketplace (install of workspace/home/local skills, conflict +
+  replace, enable/disable as a lock flag, uninstall, chat-tags
+  problem filtering), managed-skill sync (both folders, markers,
+  idempotence, collision preservation), the learner (create/revise
+  with revision conflicts), the learning preference + suggestion
+  stores, the skills-changed event, and the GitHub reader through a
+  fake API (tree/blob reads, 404, malformed links, best-effort
+  commit info).
+- **push**: the real seal (round-trip, tamper/wrong-server/unknown
+  kind refusals, key validation, fitted seal under the relay limit),
+  the badge count (positive seals, zero omitted, negative clamped,
+  old payloads decode with zero), the real Service with a fake relay
+  sender and a fake clock (notify to an away phone, held events +
+  flush on disconnect, drop on reconnect, flush timer, resolve
+  request, retry/gone, mute, voice-call quiet, held TTL/limit,
+  duplicate-token eviction, thread replies, iOS tokenless skip), the
+  file store (round-trip with away forced on reload, 500 cap,
+  corrupt/wrong-version/invalid entries), and the central relay
+  (Android/iOS routes, merged machine-token body, 410 gone, errors).
+- **vault**: the real Vault on scratch userData (login/card/contact/
+  apiKey CRUD over obk1, summaries without secrets, reveal
+  round-trips, update keeps/clears secrets, kind-mismatch and
+  unknown-id refusals, validation limits, card brand/last4,
+  persistence across reload, TOTP RFC 6238 vector through Codes,
+  unreadable store + Reset recovery) and the three external password
+  managers reporting honest disconnected.
 
 ## What is NOT checked here (belongs to the wiring step)
 
@@ -84,6 +113,22 @@ in-process, the way `voice-check.ts` does for the voice services:
 - The Scribe open/idle/finish timers (15s/15s/10s/1.5s): the timeout
   fields are unexported, so the hermetic checks drive the session with
   a fake socket and do not wait out the real timers.
+- The skills/push/vault routes are not wired into the Go daemon yet,
+  so the checks prove the service layer in-process (like the voice
+  checks do for transcription): route-level capability refusals,
+  login and the control socket belong to the wiring step. The push
+  registration routes need peer/session context from the bridge,
+  which does not exist in Go yet; the service-level register/notify
+  is covered here instead. The vault store file name (`vault.json`)
+  is assumed, not confirmed against the Bun host (see the vault
+  package doc.go): the check proves the Go store's own round-trip,
+  not byte compatibility with a Bun-written file.
+- Skills `modified` is not detected by the host (no bundle-hash
+  verification) and enable/disable is a lock flag, not a folder move
+  (see the skills package doc.go); the checks prove the wire shape
+  is the same either way. The push service never computes the badge
+  count itself — the daemon supplies the snapshot from teamapi read
+  states; the checks prove the sealed transport of that snapshot.
 
 ## Assumed interfaces
 
