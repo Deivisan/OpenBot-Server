@@ -2,6 +2,7 @@ package webrtc
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -230,5 +231,23 @@ func TestTerminalSignalCodes(t *testing.T) {
 	}
 	if TerminalCloseCodes[1006] {
 		t.Error("close code 1006 should NOT be terminal")
+	}
+}
+
+func TestSignalMessageShapeRedacted(t *testing.T) {
+	shape := signalMessageShape([]byte(`{"type":"offer","version":1,"connectionId":"c1","sdp":"v=0\r\nSECRET","offer":{"sdp":"nested"}}`))
+	if !strings.Contains(shape, "type=offer") || !strings.Contains(shape, "version=1") {
+		t.Fatalf("shape = %q, want type and version", shape)
+	}
+	if strings.Contains(shape, "SECRET") || strings.Contains(shape, "nested") {
+		t.Fatalf("shape leaks payload content: %q", shape)
+	}
+	for _, key := range []string{"type", "version", "connectionId", "sdp", "offer"} {
+		if !strings.Contains(shape, key) {
+			t.Fatalf("shape = %q, want key %q", shape, key)
+		}
+	}
+	if got := signalMessageShape([]byte(`not json`)); got != "unparseable" {
+		t.Fatalf("unparseable shape = %q, want unparseable", got)
 	}
 }

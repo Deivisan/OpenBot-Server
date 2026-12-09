@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -50,6 +53,33 @@ type serverMessage struct {
 
 // errInvalidSignal is returned when a server message fails validation.
 var errInvalidSignal = errors.New("Signal returned an invalid message")
+
+// signalMessageShape renders the redacted shape of a raw Signal server
+// message for diagnostics: the top-level key names (sorted) plus the
+// `type` and `version` values, which are protocol metadata. No field
+// value is ever included — in particular no SDP, offer, answer, token
+// or session content — so a rejected message can be logged safely and
+// the next protocol-shape failure points at the culprit in the log
+// instead of needing a full investigation.
+func signalMessageShape(data []byte) string {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return "unparseable"
+	}
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	shape := "keys=[" + strings.Join(keys, " ") + "]"
+	if t, ok := stringField(raw, "type"); ok {
+		shape += " type=" + t
+	}
+	if v, ok := numberField(raw, "version"); ok {
+		shape += " version=" + strconv.FormatInt(v, 10)
+	}
+	return shape
+}
 
 // decodeServerMessage parses and validates one Signal server message,
 // mirroring decodeSignalServerMessage in the fork. It returns (nil, nil)

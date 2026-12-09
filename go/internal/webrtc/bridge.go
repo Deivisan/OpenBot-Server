@@ -420,8 +420,12 @@ func (b *Bridge) readLoop(host *hostState, conn *websocket.Conn) {
 		msg, err := decodeServerMessage(data)
 		if err != nil {
 			// Unreadable message: fail the whole signal (Bun parity).
-			// The socket close below drives the reconnect via
-			// onSocketClosed, so the loop continues to read it.
+			// Log the redacted shape (keys + type/version only, never
+			// payload content) so a protocol-shape failure names the
+			// culprit in the log. The socket close below drives the
+			// reconnect via onSocketClosed, so the loop continues to
+			// read it.
+			b.debugf("signal: unreadable message shape=%s", signalMessageShape(data))
 			b.failSignal(host, "protocol_error", "The Signal server sent an unreadable message.")
 			continue
 		}
