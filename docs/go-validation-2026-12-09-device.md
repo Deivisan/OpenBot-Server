@@ -131,6 +131,52 @@ full tree) and stays well under the 80 MB target on the device.
    `signalHome: true` (plus `failedSignalUrl` on a move). After the fix the server placed
    DeiviCel on `signal-br.openbot.run`, and a client probe with the owner's session got
    `ready` + `connectionId` there with the host registering the peer.
+6. **Handshake frame shapes (found by probing with the app's own support log).** The phone
+   reached `authenticated`/`online` only after three shape fixes, each exposed by the app's
+   next rejection (`Invalid Team protocol v2 auth frame` → `… event frame` →
+   `Invalid Team protocol v1 HTTP error response`):
+   - `auth-ready`/`auth-confirmed` must echo both nonces (contract decoder rejects their
+     absence); the Go host omitted `clientNonce` (ready) and both (confirmed). Nonces are
+     now 32 bytes like Bun's. Auth rejections are logged with the reason.
+   - Events ride as `{version:2,type:"event",sequence,payload}` with the sequence at the top
+     level, and `event-reset` is a standalone frame
+     `{version:2,type:"event-reset",nextSequence}` — the Go host previously buried the
+     sequence in the payload and wrapped the reset as an event.
+   - `GET /v1/compatibility` is V10-encoded (baseline capabilities implied by omission,
+     unserved baseline named in `absent`): the raw signed-in list (265) exceeds the phone
+     decoder's hard 256-entry limit. Encoded probe answer: `caps=84, absent=74`.
+   - HTTP errors (status ≥ 400) ride as RPC error frames
+     `{code,message,retryable,status}` (Bun conversion), never as result bodies with an
+     `error` object — the v1 decoder requires `error` to be a string and dropped the peer.
+   - Message sends accept the app's `timezone` body key (Bun parity; previously a 400
+     `unexpected key timezone` on every phone message), and the sidebar-pins read route is
+     POST like every Bun sidebar-pins route (was GET → 405).
+   With these, the app logs `host OpenBot 0.0.1-go-headless, protocol 9-10`, `attempt
+   loaded`, `recovery online`, and serves agents/channels/reads/usage with 200s. Known
+   remaining gaps found by the same audit, not yet fixed: file-transfer framing
+   (download `file-open`/`transferId`, 64 KiB chunks over the 64 KiB frame cap, upload
+   final ack, `file-cancel` without `transferId`) and push registration (needs the peer
+   context the Router does not carry yet).
+7. **Reconnect loop root causes (fixed same day, verified on device).** After item 6 the
+   app still flickered online → reconnecting every few seconds. Two further shape bugs,
+   each exposed only after the previous one healed:
+   - Every message insert failed on the real database with `NOT NULL constraint failed:
+     projection_thread_messages.last_event_sequence` — the Go inserts never stamped the
+     sequence column (hermetic test schemas omitted it, so tests stayed green). All four
+     production insert sites now stamp `nextThreadEventSequence` and bump the thread row;
+     the two main hermetic schemas declare the column `NOT NULL` like the real thing.
+   - `GET /v1/agents/conversation-reads` had no exact route, so `/v1/agents/{id}` captured
+     it as an agent id and answered 404 `agent_not_found`; the app's load failed at the
+     "reads" stage and looped into recovery. The exact static route now answers the Bun
+     map (agentId → `{unreadCount, firstUnreadMessageId, throughMessageId}`, hidden
+     agents dropped, `{}` when empty), reusing the sync collection's read-state logic.
+   - Turn-failure `error` events carried the human text under the harness key `text`;
+     the contract requires `message`, so the client rejected the frame as malformed and
+     dropped the peer ~1 s after every failed turn (the queued-message retry made this
+     fire on every reconnect). `Event.Map()` now emits `message` for `error` events.
+   Verified after the fixes: support log shows `attempt loaded` + `recovery online` with
+   no further churn, `conversation-reads` 200, `conversation-page` 200, and a failed turn
+   (free-model quota) surfaces inline as an RPC error while the peer stays online.
 
 ## 9. Not covered by this validation
 
