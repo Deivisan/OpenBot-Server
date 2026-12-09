@@ -112,7 +112,7 @@ func (sch *Scheduler) Tick(ctx context.Context, now time.Time) error {
 			return err
 		}
 		for _, routine := range onceDue {
-			sch.fireDueOnce(ctx, routine, now)
+			sch.fireDueOnce(ctx, routine)
 		}
 	}
 	return nil
@@ -129,7 +129,7 @@ func (sch *Scheduler) fireDue(ctx context.Context, routine Routine, now time.Tim
 	if err := sch.store.AdvanceTrigger(ctx, routine.ID, next); err != nil {
 		return
 	}
-	sch.fireScheduled(ctx, routine, now)
+	sch.fireScheduled(ctx, routine)
 }
 
 // fireDueOnce fires one due one-shot routine: the trigger is completed
@@ -138,15 +138,15 @@ func (sch *Scheduler) fireDue(ctx context.Context, routine Routine, now time.Tim
 // any other scheduled run. A `once` schedule has no next occurrence, so
 // the recurring path (advance, or retire without running) would never
 // execute it.
-func (sch *Scheduler) fireDueOnce(ctx context.Context, routine Routine, now time.Time) {
+func (sch *Scheduler) fireDueOnce(ctx context.Context, routine Routine) {
 	_ = sch.store.RetireOnce(ctx, routine.ID)
-	sch.fireScheduled(ctx, routine, now)
+	sch.fireScheduled(ctx, routine)
 }
 
 // fireScheduled is the shared tail of a due fire: the "skip" drop and
 // the scheduled execution. The caller has already advanced (recurring)
 // or completed (one-shot) the trigger.
-func (sch *Scheduler) fireScheduled(ctx context.Context, routine Routine, now time.Time) {
+func (sch *Scheduler) fireScheduled(ctx context.Context, routine Routine) {
 	scheduledFor := ""
 	if routine.Trigger.NextRunAt != nil {
 		scheduledFor = *routine.Trigger.NextRunAt
