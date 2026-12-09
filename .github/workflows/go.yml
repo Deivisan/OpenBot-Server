@@ -35,17 +35,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Pinned to the go.mod minimum (1.23): the strictest check — code
-      # must build on the oldest toolchain the module declares. The local
-      # toolchain is 1.27.5; if the module ever needs newer stdlib, bump
-      # go.mod and this pin together. No module cache yet: the module has
-      # zero external deps, so there is nothing to cache; add
-      # `cache-dependency-path: go/go.sum` to setup-go once deps land
-      # (pion, modernc sqlite).
+      # Pinned to the go.mod language level (1.26.0): the toolchain
+      # auto-upgrades past it when a newer stdlib is needed, but the
+      # pin must match go.mod — the old 1.23 pin predated the module's
+      # language bump and the cache warning came from setup-go
+      # defaulting to a go.sum at the repo root. The module now has
+      # external deps (pion, modernc sqlite), so the cache is on with
+      # the real go.sum path.
       - name: toolchain
         uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version: "1.26.0"
+          cache: true
+          cache-dependency-path: go/go.sum
 
       - name: gofmt
         run: |
@@ -73,7 +75,9 @@ jobs:
       - name: toolchain
         uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version: "1.26.0"
+          cache: true
+          cache-dependency-path: go/go.sum
 
       - name: build aarch64 (device binary)
         run: |
