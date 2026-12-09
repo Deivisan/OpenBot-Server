@@ -1278,6 +1278,64 @@ func TestQueueUpdate(t *testing.T) {
 	}
 }
 
+// TestQueueUpdateRefusesDraftOfAnotherEdit covers the Bun
+// attachmentInOtherEdit rule on the direct update path: a draft
+// claimed by an open edit session (on any delivery) may not be
+// taken by a direct queue/update, and ending the session frees it.
+func TestQueueUpdateRefusesDraftOfAnotherEdit(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, nil)
+
+	editReq := func(action teamapi.QueueEditAction, deliveryID, editID, text string, keep, drafts []string) teamapi.QueueEditRequest {
+		return teamapi.QueueEditRequest{Action: action, DeliveryID: deliveryID, EditID: editID, Text: text, KeepAttachmentIDs: keep, AttachmentDraftIDs: drafts}
+	}
+
+	sharedID := stageDraft(t, f, "u1", "shared.txt", "text/plain", []byte("shared file"))
+	plainID := stageDraft(t, f, "u2", "plain.txt", "text/plain", []byte("plain file"))
+	rt.Enqueue(ctx, "a1", queue.NewEntry("d-1", "m-1", "original", nil))
+	rt.Enqueue(ctx, "a1", queue.NewEntry("d-2", "m-2", "other", nil))
+
+	// An open edit session on d-2 claims the shared draft. A direct
+	// update of d-1 with it is refused and leaves d-1 intact.
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-2", "e1", "", nil, nil)); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditRetain, "d-2", "e1", "", nil, []string{sharedID})); err != nil {
+		t.Fatalf("retain: %v", err)
+	}
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "x", nil, []string{sharedID}); err == nil {
+		t.Error("update with a draft of another edit: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "invalid_request" || status != 400 {
+		t.Errorf("update with a draft of another edit = %q/%d, want invalid_request/400", code, status)
+	}
+	got, _ := rt.Get(ctx, "a1", "d-1")
+	if got.Text != "original" || len(got.Attachments) != 0 || len(got.AttachmentDraftIDs) != 0 {
+		t.Fatalf("entry changed by a refused update: %+v", got)
+	}
+
+	// A draft with no owner is still accepted.
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "with plain", nil, []string{plainID}); err != nil {
+		t.Fatalf("update with an unowned draft: %v", err)
+	}
+
+	// Ending the session (cancel) frees the draft: the update
+	// accepts it now, keeping the plain attachment.
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditCancel, "d-2", "e1", "", nil, nil)); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if err := d.QueueUpdate(ctx, "a1", "d-1", "with shared", []string{plainID}, []string{sharedID}); err != nil {
+		t.Fatalf("update after the session ended: %v", err)
+	}
+	got, _ = rt.Get(ctx, "a1", "d-1")
+	if len(got.AttachmentDraftIDs) != 2 || got.AttachmentDraftIDs[0] != plainID || got.AttachmentDraftIDs[1] != sharedID {
+		t.Fatalf("draft ids = %v, want [%s %s]", got.AttachmentDraftIDs, plainID, sharedID)
+	}
+}
+
 func TestQueueEdit(t *testing.T) {
 	s := testStore(t)
 	f := files.New(t.TempDir())

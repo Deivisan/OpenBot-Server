@@ -1215,6 +1215,14 @@ func (d *Driver) QueueUpdate(ctx context.Context, agentID, deliveryID, text stri
 	if strings.TrimSpace(text) == "" && len(keep) == 0 && len(drafts) == 0 {
 		return &teamapi.Error{Code: "invalid_request", Message: "text is required when the delivery has no attachments", Status: 400}
 	}
+	// A draft claimed by an open edit session belongs to that
+	// session (Bun attachmentInOtherEdit): a direct update has no
+	// session of its own, so any owner refuses. Checked before
+	// resolving, like the edit save — a refused update never
+	// mutates the entry.
+	if err := checkDraftOwners(rt, "", drafts); err != nil {
+		return err
+	}
 	// Resolve before applying: a failed draft never mutates the entry.
 	// The drafts stay draft ids on the entry (they are not consumed —
 	// the file store serves draft and attachment from the one record,
@@ -1255,6 +1263,23 @@ func (d *Driver) QueueUpdate(ctx context.Context, agentID, deliveryID, text stri
 // the edit session instead of showing a generic error.
 func errEditRejected(reason string) error {
 	return &teamapi.Error{Code: "conflict", Message: "Queue edit rejected: " + reason, Status: 409}
+}
+
+// checkDraftOwners refuses drafts claimed by another edit session
+// (Bun attachmentInOtherEdit, mailbox-store.ts: the direct update and
+// the edit save both refuse a draft whose ownerEditId is set to a
+// different session). ownEditID is the caller's session, or "" for a
+// direct update with no session — then any owner refuses. A draft
+// with no owner is always accepted. The Bun error is a plain Error
+// (not QueueEditRejectedError), so it is a 400, not a 409 — the same
+// invalid_request the retain/save paths already used.
+func checkDraftOwners(rt *queue.Runtime, ownEditID string, draftIDs []string) error {
+	for _, id := range draftIDs {
+		if owner, ok := rt.RetainedBy(id); ok && owner != ownEditID {
+			return &teamapi.Error{Code: "invalid_request", Message: "attachment " + id + " is retained by another edit session", Status: 400}
+		}
+	}
+	return nil
 }
 
 // QueueEdit answers POST /v1/agents/{id}/queue/edit: one session
@@ -1315,10 +1340,8 @@ func (d *Driver) QueueEdit(ctx context.Context, agentID string, req teamapi.Queu
 		if _, err := d.resolveDrafts(req.AttachmentDraftIDs); err != nil {
 			return nil, err
 		}
-		for _, id := range req.AttachmentDraftIDs {
-			if owner, ok := rt.RetainedBy(id); ok && owner != req.EditID {
-				return nil, &teamapi.Error{Code: "invalid_request", Message: "attachment " + id + " is retained by another edit session", Status: 400}
-			}
+		if err := checkDraftOwners(rt, req.EditID, req.AttachmentDraftIDs); err != nil {
+			return nil, err
 		}
 		if !rt.EditRetain(ctx, agentID, req.DeliveryID, req.EditID, req.AttachmentDraftIDs) {
 			return nil, errEditRejected("no open edit session for this edit id")
@@ -1432,10 +1455,8 @@ func (d *Driver) queueEditSave(ctx context.Context, rt *queue.Runtime, agentID s
 	// attachment from the one record, see the turn-files lane).
 	var summaries []json.RawMessage
 	if len(req.AttachmentDraftIDs) > 0 {
-		for _, id := range req.AttachmentDraftIDs {
-			if owner, ok := rt.RetainedBy(id); ok && owner != req.EditID {
-				return nil, &teamapi.Error{Code: "invalid_request", Message: "attachment " + id + " is retained by another edit session", Status: 400}
-			}
+		if err := checkDraftOwners(rt, req.EditID, req.AttachmentDraftIDs); err != nil {
+			return nil, err
 		}
 		attachments, err := d.resolveDrafts(req.AttachmentDraftIDs)
 		if err != nil {
