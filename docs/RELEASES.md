@@ -1,86 +1,67 @@
-# Releases — o que entra, o que prova e o que se testa no aparelho
+# Releases — three hosts, three releases
 
-Três artefatos, três ciclos. Nenhum release sai sem log de gate; "PASS" sem saída
-colada não conta.
+OpenBot-Server ships **one host per release**. The Releases page is kept to exactly
+**three pinned releases** — one per host implementation — each with its binaries and a
+short, honest description. Everything else was consolidated into these three.
 
-| Artefato | Onde vive | Versão | Quem consome |
-|---|---|---|---|
-| **Módulo KSU** (controller bash + painel + watchdog) | este repo, `module/` | `module/module.prop` | Android (KSU) |
-| **Host Rust** | este repo, `rust/openbot-headlessd` | `Cargo.toml` + `OPENBOT_HEADLESS_VERSION` | painel, `openbotctl`, CLI |
-| **Host Bun** (headless, WebRTC/team API) | fork `Deivisan/openbot`, `packages/server-headless` | `OPENBOT_HEADLESS_VERSION` + `appVersion` no `main.ts` | app Android, desktop |
+| Release | Tag | Host | State | Artifacts |
+|---|---|---|---|---|
+| **Bun** | `v0.1.0-bun` | `bun` branch + fork pin | **Shipped, consolidated** (wave2) | KernelSU module `.zip` + controller `.tar.gz` |
+| **Go** | `v0.0.1-go` | `go` branch | **Current candidate / final** | `openbot-go-hostd` aarch64 + x86_64 + `sha256sums.txt` |
+| **Rust** | `v0.0.4-rust` | `rust` branch | **Archived blueprint** — *half Bun surface, Rust implementation* | Archives unchanged (host + controller) |
 
-## 1. Regras de versão
+## Hosts
 
-1. **Uma constante por artefato.** `OPENBOT_HEADLESS_VERSION` não pode divergir do
-   `appVersion` dentro do mesmo host (o app lê `OpenBot-App-Version`).
-2. **O status diz quem respondeu.** `/v1/status` carrega `version` e, no Rust,
-   `host_impl=rust`. O painel mostra a versão; suporte não depende de adivinhar.
-3. **Versão do agente é runtime, não documentação.** `opencode` efetivo entra no status
-   (`agent_version`), porque o host escolhe a build mais nova sozinho.
-4. **Sem tag sem gate.** Tag só depois de todos os gates PC verdes e do relatório do
-   aparelho anexado ao release.
-5. **Nenhum release é de um host só.** `scripts/verify-headless.sh --fork <worktree>`
-   roda os gates dos dois; as versões de ambos sobem juntas, e a troca
-   (`openbot-host-mode rust|bun`) tem que funcionar no aparelho com o mesmo módulo.
+- **Bun** — the shipped headless host (`packages/server-headless` in the pinned fork
+  `Deivisan/openbot`, branch `headless-server-mode-0850`). The release attaches the
+  on-device KernelSU module and the lifecycle controller; the host itself is installed from
+  the fork at the pin. Idle host ≈ **236 MB**.
+- **Go** — the successor host, a single static binary. It speaks the same control socket,
+  Team API, Signal/WebRTC and ACP contracts and serves the real `openbot.db`. Idle
+  **≈ 40 MB RSS / 39.7 MB PSS**, cold start **53 ms** on the PC. Benchmarks:
+  [`benchmarks-pc-2026-12-09.md`](benchmarks-pc-2026-12-09.md).
+- **Rust** — archived intermediate. It reached roughly **half** of the Bun host's surface in
+  Rust (host + controller, local control socket, ACP), then was superseded by Go. Kept
+  **exactly as published** for reference and rollback; not production.
 
-## 2. Gates de PC (obrigatórios, sem LLM, sem rede)
+## Version rules
 
-Um comando roda tudo:
+1. **One version constant per artifact.** `OPENBOT_HEADLESS_VERSION` must match the
+   `appVersion` the host reports inside the same binary.
+2. **The status says who answered.** `/v1/status` carries `version` and, for Go,
+   `host_impl=go`.
+3. **No tag without a green gate.** A release only exists after the PC gate
+   (`scripts/go-gate.sh --full` for Go, `scripts/verify-headless.sh --fork` for Bun) is
+   green and the device report is attached.
+4. **A capability is only advertised when a real producer exists.** Otherwise the host
+   answers honestly (400/404/empty) and the parity inventory records it.
+
+## Building the artifacts
 
 ```sh
-scripts/verify-headless.sh --fork /caminho/do/worktree-0850
+# Go — both targets, static, stripped (see scripts/go-phone-build.sh)
+cd go
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" \
+  -o openbot-go-hostd-0.0.1-aarch64-linux ./cmd/openbot-go-hostd
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+  -o openbot-go-hostd-0.0.1-x86_64-linux ./cmd/openbot-go-hostd
+
+# Bun — module zip (module.prop at the zip root) + controller tarball
+(cd module && zip -r ../OpenBot-Android-Server-0.1.zip . -x '.*')
+# controller tarball: openbot-headless-0.1/{install.sh,bin/openbot-headless,etc/…,VERSION}
 ```
 
-Ele executa a tabela abaixo (shell, painel, controller, Rust e, com `--fork`, os gates
-do host Bun). `--with-agent` é opt-in e usa provider real — não faz parte do gate.
+## Install (Go, phone)
 
-| Gate | Comando | Cobre |
-|---|---|---|
-| Bash | `bash -n bun/openbot-headless module/bin/*` | sintaxe do controller/ctl |
-| Controller | `bash bun/openbot-headless status --json` + cache/stale | contrato do status |
-| Painel | JS parse + contrato de campos | não quebra a UI |
-| Rust smoke | `sh rust/openbot-headlessd/tests/smoke.sh` | socket, pidfile, logs, SIGTERM |
-| Rust ACP | `sh rust/openbot-headlessd/tests/acp.sh` | agente→cliente, filtro de chunk |
-| Bun gates | `bun packages/server-headless/scripts/quality-gates.ts` | 12 gates do host Bun |
-| Build do host Bun | `bun build packages/server-headless/src/main.ts` | imports resolvem após sync com upstream |
+```sh
+# copy openbot-go-hostd-0.0.1-aarch64-linux into the Arch chroot
+cp openbot-go-hostd-0.0.1-aarch64-linux /data/arch/usr/local/bin/openbot-go-hostd
+chmod 755 /data/arch/usr/local/bin/openbot-go-hostd
+openbot-host-mode go          # switch the controller to the Go host
+openbot-headless status --json
+curl --unix-socket /run/openbot-headless/control.sock http://openbot/v1/status
+# rollback: openbot-host-mode bun
+```
 
-Proibido no gate de PC: `e2e-agent.sh` (precisa de provider), qualquer teste que use a
-conta real, qualquer coisa que dependa da rede do aparelho.
-
-## 3. Gates de dispositivo (Android ARM, sem LLM)
-
-Detalhe e comandos: [`test-gates/01-device-inventory.md`](test-gates/01-device-inventory.md).
-O mínimo que fecha um release:
-
-| Gate | Prova |
-|---|---|
-| Boot | após reboot, um host, um watchdog, `start rc=0` |
-| Start/stop/restart | idempotentes, mesmo pid / pid novo, `manual-stop` pegajoso |
-| Watchdog | `SIGKILL` → respawn dentro de 90 s, sem `opencode` órfão |
-| Chroot fora | `status` responde (`chroot=down`), não trava |
-| Carga | `status` responde com host travado e devolve `stale=1` |
-| Recursos | RSS/threads/fds estáveis por 3 min; comparar com `docs/measured.md` |
-| Rede (só host Bun) | Wi-Fi↔dados sem restart; `remote_signal`/`remote_peers` voltam |
-
-Testes destrutivos rodam em **instância de teste** (`OPENBOT_HEADLESS_ENTRY`,
-`OPENBOT_MODULE_STATE`, runtime/userData separados) ou em aparelho reserva. Na produção,
-só leitura.
-
-## 4. Fluxo de um release
-
-1. `git status` limpo; branch `master` (server) e `headless-server-mode-0850` (fork).
-2. Rodar a tabela §2 inteira e colar a saída no PR/commit do release.
-3. Subir a versão nos pontos do §1, rodar `CHANGELOG` com **dados medidos** e a lista
-   **"o que mudou para quem usa"**.
-4. Tag + push. Release notes com: gates verdes, números (RSS, latência, turnos),
-   limitações conhecidas e o roteiro do §3 para quem for testar no aparelho.
-5. Se um gate falhar, o release não existe — corrige ou rebaixa o escopo.
-
-## 5. Estado atual (2026-12-07)
-
-- Host Bun: sincronizado com `upstream/main` (94 commits desde v0.85.0), 12/12 gates.
-- Host Rust: testes de contrato e ACP automáticos; falta o harness de dispositivo.
-- Módulo: painel não regride mais para "Desligado" sem prova; `openbotctl` reconhece o
-  host Rust no fallback sem chroot.
-- Pendente para o primeiro release "bom de verdade": P0 da ponte WebRTC (issue #9),
-  `events.jsonl` + status tipado no `openbotctl` (issue #7) e o harness de dispositivo.
+There is **no auto-update**; deployment is manual. Scope decisions and the device runbook:
+[`go-scope-and-phone-2026-12-09.md`](go-scope-and-phone-2026-12-09.md).

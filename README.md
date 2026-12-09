@@ -21,12 +21,14 @@ control surface**, not the product.
 [![Root](https://img.shields.io/badge/root-optional%20%C2%B7%20any%20manager-a855f7)](docs/access-and-control.md)
 [![Landing](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/OpenBot-Server/)
 
-**[Landing (EN)](https://deivisan.github.io/OpenBot-Server/) · [(PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
+**[Landing (EN)](https://deivisan.github.io/OpenBot-Server/) · [(PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Benchmarks (PC)](docs/benchmarks-pc-2026-12-09.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Releases](docs/RELEASES.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
 
-**Status: ~96% of the brief's P0–P4 scope (2026-12-09, `go@c6d1eb5` + fixes).**
-The breakdown is in [Completion](#completion) — it is updated with every merge. The open
-question is what "100%" means: the brief's scope, or full parity with the 294 v1 codecs of
-the pinned contracts (about 270 still in the long tail).
+**Status: 256 capabilities announced without an account, 265–266 signed in (gate
+`--full` green, 2026-12-09).** The server-mode denominator is **287 codecs** (the 7
+desktop-Electron-only codecs are out of scope and itemised); coverage is `p9` 124/135
+(91.9%) and `p10` 177/194 (91.2%). Idle memory on the PC: **40 MB** (Electron desktop:
+1.1 GB) — see [Benchmarks (PC)](docs/benchmarks-pc-2026-12-09.md). The live progress log
+is in [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md).
 
 ---
 
@@ -95,16 +97,17 @@ files.
 
 ## Completion
 
-Percentages are the share of the brief's P0–P4 scope this host implements today — not the
-share of the app's full surface. The hard numbers behind them: **the host announced 31
-capabilities at the 2026-12-08 23:00 smoke** (the count has grown since — connectors,
-messaging MCP tools — a fresh smoke is pending), the Bun host announces 82, and the pinned
-contracts carry **294 v1 codecs**, of which about 270 are still in the long tail (admin/host,
-memories, folders, limits, instructions, backup models, channels, desktop/browser,
-CRM/email/workflows/credits/mailbox). A capability is only listed when a real producer exists
-behind it. The full brief, the scope audit and the live progress log are in
-[`docs/go-migration-prompt.md`](docs/go-migration-prompt.md); the mission status is in
-`~/workspace/missions/openbot-go-100/STATUS.md` (outside the repo).
+Percentages below are the qualitative share of each area the host implements today. The
+hard numbers: the Go host **announces 256 capabilities without an account and 265–266 when
+signed in** (gate `--full` green, 2026-12-09), against a server-mode denominator of **287
+codecs** (the 7 desktop-Electron-only codecs are excluded and itemised in
+[`docs/go-parity-inventory.md`](docs/go-parity-inventory.md)); the parity ruler is `p9`
+**124/135 (91.9%)** and `p10` **177/194 (91.2%)**. A capability is only advertised when a
+real producer exists behind it — without one, the host answers honestly (400/404/empty) and
+the inventory records it. The scope decisions (browser/takeover, sites, wallet,
+phone-sender and live voice out of scope; media gated behind `OPENBOT_MEDIA_GATEWAY_*`; no
+auto-update) are in
+[`docs/go-scope-and-phone-2026-12-09.md`](docs/go-scope-and-phone-2026-12-09.md).
 
 | Area | Done |
 |---|---|
@@ -118,8 +121,9 @@ behind it. The full brief, the scope audit and the live progress log are in
 | Server config — usage, machine metrics, timezone, storage, cache/compaction, background processes | ~90% (brief) |
 | Messaging — Slack/Discord/Telegram ingress, transport, files, approvals, MCP tools (`messaging_post`, `messaging_list_places`, `messaging_history`, `messaging_remember`, `messaging_forget_memory`) | ~95% (brief; WhatsApp linking still honest 400) |
 | Channels, voice, browser, remote desktop | ~5% |
-| **Overall — brief P0–P4 scope** | **~96%** |
-| **Overall — full 294-codec parity** | **~10% (open scope question)** |
+| **Overall — server-mode dump (no account)** | **256 capabilities** |
+| **Overall — signed in** | **265–266 capabilities** |
+| **Overall — parity ruler** | **p9 124/135 (91.9%) · p10 177/194 (91.2%)** |
 
 What is missing is listed under [What does not work yet](#what-does-not-work-yet); a capability
 is only advertised in `GET /v1/compatibility` when the route behind it exists, so the app hides
@@ -215,7 +219,7 @@ binary (any executable that speaks the same CLI/socket contract can replace it).
 | Cold start → control socket | 6–9 s (warm 1–3 s) |
 | `status` | 0.17 s chroot · 0.19–0.30 s through the WebUI bridge |
 | Rust host RSS (idle) | **~5 MB** (Bun host: 237 MB) — Rust branch, archived blueprint |
-| Go host RSS (idle) | **17.6 MiB settled** (Bun host: ~450 MB settled) — measured 2026-12-08, `scripts/ram-idle-sample.sh` |
+| Go host RSS (idle) | **41.5 MB RSS / 39.7 MB PSS** on the PC against the real 252 MB DB (Bun host: ~236 MB host; Electron desktop: 1,112 MB PSS) — see [Benchmarks (PC)](docs/benchmarks-pc-2026-12-09.md) |
 | Host tree RSS (with the agent) | 686–883 MB, oscillating, no leak (threads 21→13, fds 32–41→32) |
 | Idle CPU | 0.1–0.5 % of 8 cores |
 | Device free RAM | 423 MB → 2.85 GB after freeing caches |
