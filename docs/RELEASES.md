@@ -10,8 +10,8 @@ short, honest description. Everything else was consolidated into these three.
 
 | Release | Tag | Host | State | Artifacts |
 |---|---|---|---|---|
-| **Bun** | `v0.1.0-bun` | `bun` branch + fork pin | **Shipped, consolidated** (wave2) | KernelSU module `.zip` + controller `.tar.gz` |
-| **Go** | `v0.0.1-go` | `go` branch | **Current candidate / final** | `openbot-go-hostd` aarch64 + x86_64 + `sha256sums.txt` |
+| **Bun** | `v0.1.0-bun` | `bun` branch + fork pin | **Reference + rollback** (consolidated wave2) | KernelSU module `.zip` + controller `.tar.gz` |
+| **Go** | `v0.0.1-go` | `go` branch | **Primary host** — the server | `openbot-go-hostd` aarch64 + x86_64 + `sha256sums.txt` |
 | **Rust** | `v0.0.4-rust` | `rust` branch | **Archived blueprint** — *half Bun surface, Rust implementation* | Archives unchanged (host + controller) |
 
 ## Hosts
@@ -22,8 +22,10 @@ short, honest description. Everything else was consolidated into these three.
   the fork at the pin. Idle host ≈ **236 MB**.
 - **Go** — the successor host, a single static binary. It speaks the same control socket,
   Team API, Signal/WebRTC and ACP contracts and serves the real `openbot.db`. Idle
-  **≈ 40 MB RSS / 39.7 MB PSS**, cold start **53 ms** on the PC. Benchmarks:
-  [`benchmarks-pc-2026-12-09.md`](benchmarks-pc-2026-12-09.md).
+  **23–28 MB RSS** on the phone (39.7 MB PSS on the PC), cold start **53 ms** on the PC and
+  **58–62 ms** on the device. Benchmarks:
+  [`benchmarks-pc-2026-12-09.md`](benchmarks-pc-2026-12-09.md); device validation:
+  [`go-validation-2026-12-09-device.md`](go-validation-2026-12-09-device.md).
 - **Rust** — archived intermediate. It reached roughly **half** of the Bun host's surface in
   Rust (host + controller, local control socket, ACP), then was superseded by Go. Kept
   **exactly as published** for reference and rollback; not production.

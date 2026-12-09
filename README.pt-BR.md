@@ -11,10 +11,13 @@ controle a mais**, não o produto.
 > deliberadamente diferente de consumir o servidor hospedado oficial da OpenBot; aqui o
 > servidor fica nas suas mãos, sob o seu comando.
 
-> **Nota da branch (2026-12-09):** esta branch carrega o host Go, candidato a substituir o host
-> em produção. O host Bun está em produção e completo na branch `bun` (release `v0.1.0-bun`); o
-> host Rust está arquivado como blueprint na branch `rust`. O brief da migração Go, as fases e
-> o log vivo de progresso estão em [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md).
+> **Nota da branch (2026-12-09):** o host Go é **o servidor** — release
+> [`v0.0.1-go`](https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.0.1-go), branch
+> `go`. O host Bun fica como referência de protocolo em produção e rollback na branch `bun`
+> (release `v0.1.0-bun`); o host Rust está arquivado como blueprint na branch `rust`. O brief
+> da migração Go, as fases e o log vivo de progresso estão em
+> [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md); a validação no aparelho está em
+> [`docs/go-validation-2026-12-09-device.md`](docs/go-validation-2026-12-09-device.md).
 
 <p align="center">
   <img src="docs/assets/openbot-icon.png" alt="OpenBot" width="96">
@@ -86,7 +89,7 @@ e o rollback (`openbot-host-mode bun`).
 
 | | Este host |
 |---|---|
-| Binário / RSS | **~26 MB arm64 · 17,6 MiB ocioso** (host Bun: ~450 MB estabilizado) |
+| Binário / RSS | **~31 MB arm64 · 23–28 MiB ocioso** (host Bun: ~450 MB estabilizado) |
 | Transporte | websocket Signal → WebRTC answerer → auth Ed25519 → canais `rpc` / `events` / `files` |
 | RPC | a superfície `http.request` do app, despachada pelo router `teamapi` |
 | Controle | unix socket + `openbot-headless start\|stop\|restart\|status --json` |
@@ -94,7 +97,7 @@ e o rollback (`openbot-host-mode bun`).
 | Verificado por | `scripts/verify-go.sh` (gofmt, build, vet, testes herméticos, guarda de capabilities, cross-compile arm64) + CI (`.github/workflows/go.yml`) |
 
 O host Bun do fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot) (branch
-`headless-server-mode-0850`, pin `e65d5921e7`) é **dependência pinada**: é a referência de
+`headless-server-mode-0850`, pin `5221b9a222`) é **dependência pinada**: é a referência de
 protocolo contra a qual este host foi escrito e o caminho de rollback
 (`openbot-host-mode bun`), não um segundo produto. A regra do overlay é checada por
 `scripts/check-host-sync.sh` — ele só pode adicionar arquivos.
@@ -102,14 +105,16 @@ protocolo contra a qual este host foi escrito e o caminho de rollback
 ## Completude
 
 As porcentagens são a fatia do escopo P0–P4 do brief que este host implementa hoje — não a
-fatia da superfície completa do app. Os números duros por trás delas: **o host anunciou 31
-capabilities no smoke de 2026-12-08 às 23:00** (o número cresceu desde então — connectors,
-tools MCP de messaging — um smoke novo está pendente), o host Bun anuncia 82, e os contratos
-pinados carregam **294 codecs v1**, dos quais cerca de 270 ainda estão na cauda longa
-(admin/host, memórias, pastas, limites, instruções, modelos de backup, canais,
-desktop/navegador, CRM/email/workflows/credits/mailbox). Uma capability só é anunciada quando
-existe um produtor real por trás dela. O brief completo, a auditoria de escopo e o log vivo de
-progresso estão em [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md).
+fatia da superfície completa do app. Os números duros por trás delas: **o host anuncia 256
+capabilities sem conta e 265–266 com conta assinada** (gate `--full` verde, 2026-12-09),
+contra um denominador de **287 codecs** de modo servidor (os 7 codecs exclusivos do Electron
+ficam de fora e estão itemizados em
+[`docs/go-parity-inventory.md`](docs/go-parity-inventory.md)); a régua de paridade é `p9`
+**124/135 (91,9%)** e `p10` **177/194 (91,2%)**. Uma capability só é anunciada quando existe
+um produtor real por trás dela; sem produtor, o host responde honestamente (400/404/vazio) e
+o inventário registra. O brief completo e o log vivo de progresso estão em
+[`docs/go-migration-prompt.md`](docs/go-migration-prompt.md); as medições no aparelho estão em
+[`docs/go-validation-2026-12-09-device.md`](docs/go-validation-2026-12-09-device.md).
 
 | Área | Pronto |
 |---|---|
@@ -123,8 +128,9 @@ progresso estão em [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md)
 | Config do servidor — uso, métricas da máquina, fuso, armazenamento, cache/compactação, processos em background | ~90% (brief) |
 | Messaging — ingress Slack/Discord/Telegram, transporte, arquivos, aprovações, tools MCP (`messaging_post`, `messaging_list_places`, `messaging_history`, `messaging_remember`, `messaging_forget_memory`) | ~95% (brief; link do WhatsApp ainda 400 honesto) |
 | Canais, voz, navegador, desktop remoto | ~5% |
-| **Geral — escopo P0–P4 do brief** | **~96%** |
-| **Geral — paridade total dos 294 codecs** | **~10% (pergunta de escopo aberta)** |
+| **Geral — dump de modo servidor (sem conta)** | **256 capabilities** |
+| **Geral — com conta assinada** | **265–266 capabilities** |
+| **Geral — régua de paridade** | **p9 124/135 (91,9%) · p10 177/194 (91,2%)** |
 
 O que falta está em [O que ainda não funciona](#o-que-ainda-não-funciona); uma capability só é
 anunciada em `GET /v1/compatibility` quando a rota por trás existe, então o app esconde o que
@@ -144,8 +150,8 @@ ficar preso:
 | **Modelo** | config de provider do agente | qualquer provider/modelo |
 | **Clientes** | protocolo OpenBot (v9/v10) | app oficial, app desktop, outro celular, CLI |
 
-O host Go é o candidato nesta branch; o Bun fica como referência de protocolo e rollback
-(`openbot-host-mode bun`).
+O host Go é **o servidor** (branch `go`, release `v0.0.1-go`); o Bun fica como referência de
+protocolo e rollback (`openbot-host-mode bun`).
 
 Rodando mais de um bot: dê a cada instância config (`OPENBOT_HEADLESS_CONFIG`), runtime dir e
 userData próprios — eles não compartilham estado.

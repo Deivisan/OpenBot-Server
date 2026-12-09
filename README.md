@@ -11,10 +11,13 @@ control surface**, not the product.
 > different from consuming the official OpenBot hosted-server offering; here the server
 > lives in your hands, under your command.
 
-> **Branch note (2026-12-09):** this branch carries the Go host, the candidate to replace the
-> shipped host. The Bun host is shipped and complete on branch `bun` (release `v0.1.0-bun`);
-> the Rust host is archived as a blueprint on branch `rust`. The Go migration brief, phases
-> and live progress log are in [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md).
+> **Branch note (2026-12-09):** the Go host is **the server** — release
+> [`v0.0.1-go`](https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.0.1-go), branch
+> `go`. The Bun host stays as the shipped protocol reference and rollback on branch `bun`
+> (release `v0.1.0-bun`); the Rust host is archived as a blueprint on branch `rust`. The Go
+> migration brief, phases and live progress log are in
+> [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md); the device validation is in
+> [`docs/go-validation-2026-12-09-device.md`](docs/go-validation-2026-12-09-device.md).
 
 <p align="center">
   <img src="docs/assets/openbot-icon.png" alt="OpenBot" width="96">
@@ -88,7 +91,7 @@ the shipped reference and rollback (`openbot-host-mode bun`).
 
 | | This host |
 |---|---|
-| Binary / RSS | **~26 MB arm64 binary · 17.6 MiB idle** (Bun host: ~450 MB settled) |
+| Binary / RSS | **~31 MB arm64 binary · 23–28 MiB idle** (Bun host: ~450 MB settled) |
 | Transport | Signal websocket → WebRTC answerer → Ed25519 auth → `rpc` / `events` / `files` channels |
 | RPC | the app's `http.request` surface, dispatched by the `teamapi` router |
 | Control | unix socket + `openbot-headless start\|stop\|restart\|status --json` |
@@ -96,7 +99,7 @@ the shipped reference and rollback (`openbot-host-mode bun`).
 | Verified by | `scripts/verify-go.sh` (gofmt, build, vet, hermetic tests, capability guard, arm64 cross-compile) + CI (`.github/workflows/go.yml`) |
 
 The Bun host in the fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot) (branch
-`headless-server-mode-0850`, pin `e65d5921e7`) is a **pinned dependency**: it is the protocol
+`headless-server-mode-0850`, pin `5221b9a222`) is a **pinned dependency**: it is the protocol
 reference this host was written against and the rollback path (`openbot-host-mode bun`), not a
 second product. The overlay rule is checked by `scripts/check-host-sync.sh` — it may only add
 files.
@@ -149,8 +152,8 @@ locked in:
 | **Model** | the agent's provider config | any provider/model |
 | **Clients** | OpenBot protocol (v9/v10) | official mobile app, desktop app, another phone, CLI |
 
-The Go host is the candidate on this branch; Bun stays as the protocol reference and rollback
-(`openbot-host-mode bun`).
+The Go host is **the server** (branch `go`, release `v0.0.1-go`); Bun stays as the protocol
+reference and rollback (`openbot-host-mode bun`).
 
 Running more than one bot: give each instance its own config
 (`OPENBOT_HEADLESS_CONFIG`), runtime dir and userData — they do not share state.
