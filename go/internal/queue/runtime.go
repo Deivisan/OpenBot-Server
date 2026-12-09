@@ -82,9 +82,11 @@ type Runtime struct {
 	hooksByAgent map[string]Hooks
 	// finishedEdits records finished queue/edit sessions per delivery
 	// (Bun finishedEditOutcomes): a retried save/cancel with the same
-	// editId answers from the record instead of 409. Memory-only, like
-	// the edit sessions themselves — a restart drops them with the
-	// delivery they belong to.
+	// editId answers from the record instead of 409. The record is
+	// mirrored to disk with the delivery it belongs to, so a retry
+	// survives a host restart (Bun parity: the outcome lives on the
+	// persisted delivery record); hydration restores it, and the
+	// delivery leaving the line prunes it.
 	finishedEdits map[string]finishedEdit
 	// retainedDrafts claims attachment drafts for an open edit session
 	// (Bun draft.ownerEditId): draft id -> edit id. A save from
@@ -173,6 +175,27 @@ func (rt *Runtime) hydrateLocked(ctx context.Context, agentID string) *agentQueu
 	}
 	if len(fresh) > 0 {
 		q.entries = append(fresh, q.entries...)
+	}
+	// Finished outcomes ride the delivery they belong to (Bun
+	// parity): restore only the outcomes of deliveries still in the
+	// line, so a stale row for a delivery that left while the host
+	// was down never answers a retry.
+	if rt.mirror != nil {
+		outcomes, err := rt.mirror.LoadFinishedEdits(ctx, agentID)
+		if err != nil {
+			log.Printf("queue: finished edits hydration failed for agent %s: %v; keeping memory only", agentID, err)
+			return q
+		}
+		present := make(map[string]bool, len(q.entries))
+		for _, entry := range q.entries {
+			present[entry.ID] = true
+		}
+		for _, outcome := range outcomes {
+			if !present[outcome.DeliveryID] {
+				continue
+			}
+			rt.finishedEdits[finishedEditKey(agentID, outcome.DeliveryID, outcome.EditID)] = finishedEdit{action: outcome.Action, saveHash: outcome.SaveHash}
+		}
 	}
 	return q
 }
@@ -377,19 +400,26 @@ func (rt *Runtime) MarkRunning(ctx context.Context, agentID, deliveryID string) 
 
 // Finish removes a finished entry (idempotent: cancel may have beaten
 // it). The mirrored row goes with it, so a restart does not run the
-// turn again.
+// turn again. The mirrored finished outcomes go too, even when this
+// runtime never hydrated the entry: Finish does not hydrate (the
+// worker already holds the line), so the in-memory prune above may
+// not have run — the mirror delete is the backstop against orphaned
+// outcome rows.
 func (rt *Runtime) Finish(ctx context.Context, agentID, deliveryID string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if q := rt.queues[agentID]; q != nil {
 		if i := findIndex(q.entries, deliveryID); i >= 0 {
-			rt.dropEditStateLocked(agentID, deliveryID, q.entries[i].EditID)
+			rt.dropEditStateLocked(ctx, agentID, deliveryID, q.entries[i].EditID)
 		}
 		q.entries = removeEntry(q.entries, deliveryID)
 	}
 	if rt.mirror != nil {
 		if err := rt.mirror.Delete(ctx, agentID, deliveryID); err != nil {
 			rt.mirrorFailed("delete", agentID, err)
+		}
+		if err := rt.mirror.DeleteFinishedEdits(ctx, agentID, deliveryID); err != nil {
+			rt.mirrorFailed("delete finished edits", agentID, err)
 		}
 	}
 }
@@ -405,7 +435,7 @@ func (rt *Runtime) Cancel(ctx context.Context, agentID, deliveryID string) bool 
 		if !(e.ID == deliveryID && e.Status == StatusQueued) {
 			kept = append(kept, e)
 		} else {
-			rt.dropEditStateLocked(agentID, deliveryID, e.EditID)
+			rt.dropEditStateLocked(ctx, agentID, deliveryID, e.EditID)
 		}
 	}
 	q.entries = kept
@@ -805,10 +835,13 @@ func SaveHash(text string, keep, drafts []string) string {
 
 // FinishedEdit reads a finished queue/edit outcome for one session
 // (Bun finishedEditOutcomes): the action that closed it ("save" or
-// "cancel") and the save hash for a save.
-func (rt *Runtime) FinishedEdit(agentID, deliveryID, editID string) (action, saveHash string, ok bool) {
+// "cancel") and the save hash for a save. It hydrates first, so a
+// retry after a restart reads the mirrored outcome even when the
+// agent's queue was never touched since boot.
+func (rt *Runtime) FinishedEdit(ctx context.Context, agentID, deliveryID, editID string) (action, saveHash string, ok bool) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	rt.hydrateLocked(ctx, agentID)
 	outcome, ok := rt.finishedEdits[finishedEditKey(agentID, deliveryID, editID)]
 	if !ok {
 		return "", "", false
@@ -819,21 +852,35 @@ func (rt *Runtime) FinishedEdit(agentID, deliveryID, editID string) (action, sav
 // RecordFinishedEdit records a finished queue/edit outcome, so a
 // retried request with the same edit id answers from the record. The
 // driver calls it after a successful EditSave ("save", with the save
-// hash) or EditCancel ("cancel").
-func (rt *Runtime) RecordFinishedEdit(agentID, deliveryID, editID, action, saveHash string) {
+// hash) or EditCancel ("cancel"). The outcome is mirrored to disk
+// with the delivery, best-effort: memory stays authoritative and a
+// disk failure only loses the restart replay, never the answer.
+func (rt *Runtime) RecordFinishedEdit(ctx context.Context, agentID, deliveryID, editID, action, saveHash string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	rt.finishedEdits[finishedEditKey(agentID, deliveryID, editID)] = finishedEdit{action: action, saveHash: saveHash}
+	if rt.mirror != nil {
+		if err := rt.mirror.RecordFinishedEdit(ctx, agentID, deliveryID, editID, action, saveHash); err != nil {
+			rt.mirrorFailed("record finished edit", agentID, err)
+		}
+	}
 }
 
 // dropEditStateLocked removes every edit-session trace of one
 // delivery: its finished outcomes and the draft claims of its open
-// session, if any. Callers must hold rt.mu.
-func (rt *Runtime) dropEditStateLocked(agentID, deliveryID string, editID *string) {
+// session, if any. The mirrored outcomes go with the delivery, so a
+// finished outcome never outlives the delivery it belongs to.
+// Callers must hold rt.mu.
+func (rt *Runtime) dropEditStateLocked(ctx context.Context, agentID, deliveryID string, editID *string) {
 	prefix := agentID + "\x00" + deliveryID + "\x00"
 	for key := range rt.finishedEdits {
 		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
 			delete(rt.finishedEdits, key)
+		}
+	}
+	if rt.mirror != nil {
+		if err := rt.mirror.DeleteFinishedEdits(ctx, agentID, deliveryID); err != nil {
+			rt.mirrorFailed("delete finished edits", agentID, err)
 		}
 	}
 	if editID != nil {
@@ -860,7 +907,7 @@ func (rt *Runtime) TakeForPromotion(ctx context.Context, agentID, deliveryID str
 	if entry.Status != StatusQueued {
 		return entry, false, nil
 	}
-	rt.dropEditStateLocked(agentID, deliveryID, entry.EditID)
+	rt.dropEditStateLocked(ctx, agentID, deliveryID, entry.EditID)
 	q.entries = append(q.entries[:i], q.entries[i+1:]...)
 	if rt.mirror != nil {
 		if err := rt.mirror.Delete(ctx, agentID, deliveryID); err != nil {

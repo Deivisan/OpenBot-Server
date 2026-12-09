@@ -1519,6 +1519,84 @@ func TestQueueEdit(t *testing.T) {
 	}
 }
 
+// TestQueueEditReplaySurvivesRestart: a finished edit is mirrored to
+// disk with its delivery (Bun parity: the outcome lives on the
+// persisted delivery record), so after a host restart — a fresh
+// runtime over the same mirror, the daemon's boot shape — a retried
+// save/cancel still replays, a conflicting one is still 409, and a
+// retry after the delivery left the line is 404, not a stale replay.
+func TestQueueEditReplaySurvivesRestart(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open mirror store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	m := queue.NewMirror(db)
+	rt := queue.NewRuntime(m)
+	d.AttachQueue(rt, nil)
+
+	editReq := func(action teamapi.QueueEditAction, deliveryID, editID, text string) teamapi.QueueEditRequest {
+		return teamapi.QueueEditRequest{Action: action, DeliveryID: deliveryID, EditID: editID, Text: text}
+	}
+	replayErr := func(action teamapi.QueueEditAction, deliveryID, editID, text string) error {
+		_, err := d.QueueEdit(ctx, "a1", editReq(action, deliveryID, editID, text))
+		return err
+	}
+	wantConflict := func(t *testing.T, err error, what string) {
+		t.Helper()
+		if err == nil {
+			t.Errorf("%s: want an error", what)
+		} else if code, status := rpcErrCode(t, err); code != "conflict" || status != 409 {
+			t.Errorf("%s = %q/%d, want conflict/409", what, code, status)
+		}
+	}
+
+	rt.Enqueue(ctx, "a1", queue.NewEntry("d-1", "m-1", "original", nil))
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-1", "e1", "")); err != nil {
+		t.Fatalf("begin d-1: %v", err)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditSave, "d-1", "e1", "edited")); err != nil {
+		t.Fatalf("save d-1: %v", err)
+	}
+	rt.Enqueue(ctx, "a1", queue.NewEntry("d-2", "m-2", "second", nil))
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-2", "e2", "")); err != nil {
+		t.Fatalf("begin d-2: %v", err)
+	}
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditCancel, "d-2", "e2", "")); err != nil {
+		t.Fatalf("cancel d-2: %v", err)
+	}
+
+	// Restart: a fresh runtime over the same mirror, like the daemon
+	// builds at boot. The old runtime's memory is gone; only the
+	// mirror answers the retries.
+	d.AttachQueue(queue.NewRuntime(m), nil)
+	if err := replayErr(teamapi.QueueEditSave, "d-1", "e1", "edited"); err != nil {
+		t.Errorf("replayed save after restart: %v", err)
+	}
+	wantConflict(t, replayErr(teamapi.QueueEditSave, "d-1", "e1", "other"), "replayed save with different text after restart")
+	wantConflict(t, replayErr(teamapi.QueueEditCancel, "d-1", "e1", ""), "cancel after save after restart")
+	if err := replayErr(teamapi.QueueEditCancel, "d-2", "e2", ""); err != nil {
+		t.Errorf("replayed cancel after restart: %v", err)
+	}
+	wantConflict(t, replayErr(teamapi.QueueEditSave, "d-2", "e2", "x"), "save after cancel after restart")
+
+	// Once the delivery leaves the line, the outcome is pruned with
+	// it: a retry after another restart is 404, not a stale replay.
+	rt2 := queue.NewRuntime(m)
+	d.AttachQueue(rt2, nil)
+	rt2.Finish(ctx, "a1", "d-1")
+	d.AttachQueue(queue.NewRuntime(m), nil)
+	if err := replayErr(teamapi.QueueEditSave, "d-1", "e1", "edited"); err == nil {
+		t.Error("replayed save after finish: want an error")
+	} else if code, status := rpcErrCode(t, err); code != "not_found" || status != 404 {
+		t.Errorf("replayed save after finish = %q/%d, want not_found/404", code, status)
+	}
+}
+
 // TestQueueEditAfterHoldExpiry: the hold expired and the wake
 // cleared the Editing flag, but the session id is still set — a late
 // save/cancel with the same edit id still validates, a begin under

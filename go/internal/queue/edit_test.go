@@ -170,21 +170,69 @@ func TestFinishedEditRecordAndPrune(t *testing.T) {
 	rt := NewRuntime(nil)
 	ctx := context.Background()
 	rt.Enqueue(ctx, "a1", testEntry("d1"))
-	rt.RecordFinishedEdit("a1", "d1", "e1", "save", "abc")
-	action, hash, ok := rt.FinishedEdit("a1", "d1", "e1")
+	rt.RecordFinishedEdit(ctx, "a1", "d1", "e1", "save", "abc")
+	action, hash, ok := rt.FinishedEdit(ctx, "a1", "d1", "e1")
 	if !ok || action != "save" || hash != "abc" {
 		t.Fatalf("FinishedEdit = %q/%q/%v, want save/abc/true", action, hash, ok)
 	}
-	if _, _, ok := rt.FinishedEdit("a1", "d1", "other"); ok {
+	if _, _, ok := rt.FinishedEdit(ctx, "a1", "d1", "other"); ok {
 		t.Fatal("another edit id must have no outcome")
 	}
-	if _, _, ok := rt.FinishedEdit("a1", "d2", "e1"); ok {
+	if _, _, ok := rt.FinishedEdit(ctx, "a1", "d2", "e1"); ok {
 		t.Fatal("another delivery must have no outcome")
 	}
 	// The delivery finishing prunes the outcome.
 	rt.Finish(ctx, "a1", "d1")
-	if _, _, ok := rt.FinishedEdit("a1", "d1", "e1"); ok {
+	if _, _, ok := rt.FinishedEdit(ctx, "a1", "d1", "e1"); ok {
 		t.Fatal("finish must prune the outcome")
+	}
+}
+
+// TestFinishedEditSurvivesRestart: a finished outcome is mirrored to
+// disk with its delivery, so a host restart (ForgetAgent drops the
+// in-memory map, like a process restart drops the runtime) still
+// answers a retry — and finishing the delivery prunes the mirrored
+// row too, so the outcome never outlives the delivery.
+func TestFinishedEditSurvivesRestart(t *testing.T) {
+	m := testMirror(t)
+	ctx := context.Background()
+	rt := NewRuntime(m)
+	rt.Enqueue(ctx, "a1", testEntry("d1"))
+	rt.Enqueue(ctx, "a1", testEntry("d2"))
+	rt.RecordFinishedEdit(ctx, "a1", "d1", "e1", "save", "abc")
+	rt.RecordFinishedEdit(ctx, "a1", "d2", "e2", "cancel", "")
+
+	// Restart: forget the agent (memory drops, mirror untouched).
+	rt.ForgetAgent("a1")
+	if action, hash, ok := rt.FinishedEdit(ctx, "a1", "d1", "e1"); !ok || action != "save" || hash != "abc" {
+		t.Fatalf("FinishedEdit after restart = %q/%q/%v, want save/abc/true", action, hash, ok)
+	}
+	if action, hash, ok := rt.FinishedEdit(ctx, "a1", "d2", "e2"); !ok || action != "cancel" || hash != "" {
+		t.Fatalf("FinishedEdit after restart = %q/%q/%v, want cancel/\"\"/true", action, hash, ok)
+	}
+
+	// A fresh runtime over the same mirror hydrates the same way.
+	rt2 := NewRuntime(m)
+	if action, _, ok := rt2.FinishedEdit(ctx, "a1", "d1", "e1"); !ok || action != "save" {
+		t.Fatalf("fresh runtime FinishedEdit = %q/%v, want save/true", action, ok)
+	}
+
+	// Finishing the delivery prunes the outcome in memory and on disk.
+	rt2.Finish(ctx, "a1", "d1")
+	if _, _, ok := rt2.FinishedEdit(ctx, "a1", "d1", "e1"); ok {
+		t.Fatal("finish must prune the outcome in memory")
+	}
+	rows, err := m.LoadFinishedEdits(ctx, "a1")
+	if err != nil {
+		t.Fatalf("load finished edits: %v", err)
+	}
+	for _, row := range rows {
+		if row.DeliveryID == "d1" {
+			t.Fatalf("mirrored outcome for finished delivery d1 survived: %+v", row)
+		}
+	}
+	if len(rows) != 1 || rows[0].DeliveryID != "d2" {
+		t.Fatalf("mirrored outcomes = %+v, want only d2", rows)
 	}
 }
 

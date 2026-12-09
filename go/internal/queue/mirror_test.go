@@ -260,3 +260,70 @@ func TestRuntimeFinishRemovesMirroredRow(t *testing.T) {
 		t.Fatalf("want only d2 after restart: %+v", snap.Deliveries)
 	}
 }
+
+func TestMirrorFinishedEditsRoundTrip(t *testing.T) {
+	m := testMirror(t)
+	ctx := context.Background()
+	if err := m.RecordFinishedEdit(ctx, "a1", "d1", "e1", "save", "abc"); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	if err := m.RecordFinishedEdit(ctx, "a1", "d1", "e2", "cancel", ""); err != nil {
+		t.Fatalf("record cancel: %v", err)
+	}
+	if err := m.RecordFinishedEdit(ctx, "a1", "d2", "e1", "save", "def"); err != nil {
+		t.Fatalf("record d2: %v", err)
+	}
+	// Re-recording the same session replaces the row, it never
+	// duplicates it.
+	if err := m.RecordFinishedEdit(ctx, "a1", "d1", "e1", "save", "xyz"); err != nil {
+		t.Fatalf("re-record: %v", err)
+	}
+	rows, err := m.LoadFinishedEdits(ctx, "a1")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("want 3 outcomes, got %+v", rows)
+	}
+	if rows[0].DeliveryID != "d1" || rows[0].EditID != "e1" || rows[0].Action != "save" || rows[0].SaveHash != "xyz" {
+		t.Fatalf("first row = %+v, want d1/e1/save/xyz", rows[0])
+	}
+	if rows[1].EditID != "e2" || rows[1].Action != "cancel" || rows[1].SaveHash != "" {
+		t.Fatalf("second row = %+v, want d1/e2/cancel/empty", rows[1])
+	}
+	// Deleting one delivery's outcomes leaves the others.
+	if err := m.DeleteFinishedEdits(ctx, "a1", "d1"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	rows, err = m.LoadFinishedEdits(ctx, "a1")
+	if err != nil {
+		t.Fatalf("load after delete: %v", err)
+	}
+	if len(rows) != 1 || rows[0].DeliveryID != "d2" {
+		t.Fatalf("want only d2 after delete, got %+v", rows)
+	}
+	// Deleting again is idempotent.
+	if err := m.DeleteFinishedEdits(ctx, "a1", "d1"); err != nil {
+		t.Fatalf("re-delete: %v", err)
+	}
+}
+
+func TestMirrorLoadFinishedEditsWithoutTableIsEmpty(t *testing.T) {
+	m := testMirror(t)
+	ctx := context.Background()
+	rows, err := m.LoadFinishedEdits(ctx, "a1")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("want empty, got %+v", rows)
+	}
+	// A bare read must not create the table.
+	exists, err := m.db.TableExists(ctx, "projection_queue_finished_edits")
+	if err != nil {
+		t.Fatalf("table exists: %v", err)
+	}
+	if exists {
+		t.Fatal("a bare load must not create the finished edits table")
+	}
+}

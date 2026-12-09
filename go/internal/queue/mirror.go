@@ -27,6 +27,23 @@ const queueDeliveriesSchema = `CREATE TABLE IF NOT EXISTS projection_queue_deliv
 	PRIMARY KEY (agent_id, delivery_id)
 );`
 
+// queueFinishedEditsSchema is the durable record of finished queue/edit
+// sessions (Bun StoredFinishedEdit, which lives on the persisted
+// delivery record in the mailbox state, so a retried save/cancel
+// survives a host restart). One row per (agent, delivery, edit id):
+// the action that closed the session ("save" or "cancel") and the save
+// hash for a save ("" for cancel). Rows die with their delivery: the
+// runtime deletes them when the delivery leaves the queue, so a
+// finished outcome never outlives the delivery it belongs to.
+const queueFinishedEditsSchema = `CREATE TABLE IF NOT EXISTS projection_queue_finished_edits (
+	agent_id TEXT NOT NULL,
+	delivery_id TEXT NOT NULL,
+	edit_id TEXT NOT NULL,
+	action TEXT NOT NULL,
+	save_hash TEXT NOT NULL,
+	PRIMARY KEY (agent_id, delivery_id, edit_id)
+);`
+
 // Mirror is the durable mirror of pending deliveries in
 // `projection_queue_deliveries`. It is only a mirror: the in-memory
 // runtime stays authoritative, and every method here is best-effort
@@ -47,12 +64,15 @@ func NewMirror(db *store.DB) *Mirror {
 	return &Mirror{db: db}
 }
 
-// EnsureSchema creates the mirror table when missing. Only the first
+// EnsureSchema creates the mirror tables when missing. Only the first
 // queue operation per process pays for it; callers run it before a
 // write, never before a bare read.
 func (m *Mirror) EnsureSchema(ctx context.Context) error {
 	if _, err := m.db.Exec(ctx, queueDeliveriesSchema); err != nil {
 		return fmt.Errorf("queue: mirror ensure schema: %w", err)
+	}
+	if _, err := m.db.Exec(ctx, queueFinishedEditsSchema); err != nil {
+		return fmt.Errorf("queue: mirror ensure finished edits schema: %w", err)
 	}
 	return nil
 }
@@ -162,6 +182,79 @@ func (m *Mirror) Delete(ctx context.Context, agentID, deliveryID string) error {
 		`DELETE FROM projection_queue_deliveries WHERE agent_id = ? AND delivery_id = ?`,
 		agentID, deliveryID); err != nil {
 		return fmt.Errorf("queue: mirror delete: %w", err)
+	}
+	return nil
+}
+
+// FinishedEditOutcome is one durable finished queue/edit outcome (Bun
+// StoredFinishedEdit): the action that closed the session and, for a
+// save, the hash of the saved content.
+type FinishedEditOutcome struct {
+	AgentID    string
+	DeliveryID string
+	EditID     string
+	Action     string // "save" or "cancel"
+	SaveHash   string // "" for cancel
+}
+
+// RecordFinishedEdit stores one finished queue/edit outcome, replacing
+// any outcome for the same session (a session closes once, so a
+// replace only ever rewrites the identical row).
+func (m *Mirror) RecordFinishedEdit(ctx context.Context, agentID, deliveryID, editID, action, saveHash string) error {
+	if err := m.EnsureSchema(ctx); err != nil {
+		return err
+	}
+	if _, err := m.db.Exec(ctx,
+		`INSERT OR REPLACE INTO projection_queue_finished_edits
+		 (agent_id, delivery_id, edit_id, action, save_hash)
+		 VALUES (?, ?, ?, ?, ?)`,
+		agentID, deliveryID, editID, action, saveHash); err != nil {
+		return fmt.Errorf("queue: mirror record finished edit: %w", err)
+	}
+	return nil
+}
+
+// LoadFinishedEdits returns every finished queue/edit outcome of one
+// agent. A host with no table yet reads as empty instead of creating
+// one just to answer a read.
+func (m *Mirror) LoadFinishedEdits(ctx context.Context, agentID string) ([]FinishedEditOutcome, error) {
+	exists, err := m.db.TableExists(ctx, "projection_queue_finished_edits")
+	if err != nil {
+		return nil, fmt.Errorf("queue: mirror load finished edits: %w", err)
+	}
+	if !exists {
+		return nil, nil
+	}
+	rows, err := m.db.Query(ctx,
+		`SELECT delivery_id, edit_id, action, save_hash
+		 FROM projection_queue_finished_edits WHERE agent_id = ?
+		 ORDER BY delivery_id ASC, edit_id ASC`, agentID)
+	if err != nil {
+		return nil, fmt.Errorf("queue: mirror load finished edits: %w", err)
+	}
+	out := make([]FinishedEditOutcome, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, FinishedEditOutcome{
+			AgentID:    agentID,
+			DeliveryID: rowString(row, "delivery_id"),
+			EditID:     rowString(row, "edit_id"),
+			Action:     rowString(row, "action"),
+			SaveHash:   rowString(row, "save_hash"),
+		})
+	}
+	return out, nil
+}
+
+// DeleteFinishedEdits removes every finished queue/edit outcome of one
+// delivery. It is idempotent: the delivery may already be gone.
+func (m *Mirror) DeleteFinishedEdits(ctx context.Context, agentID, deliveryID string) error {
+	if err := m.EnsureSchema(ctx); err != nil {
+		return err
+	}
+	if _, err := m.db.Exec(ctx,
+		`DELETE FROM projection_queue_finished_edits WHERE agent_id = ? AND delivery_id = ?`,
+		agentID, deliveryID); err != nil {
+		return fmt.Errorf("queue: mirror delete finished edits: %w", err)
 	}
 	return nil
 }

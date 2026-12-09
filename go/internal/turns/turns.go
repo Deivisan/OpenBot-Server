@@ -1323,7 +1323,7 @@ func (d *Driver) QueueEdit(ctx context.Context, agentID string, req teamapi.Queu
 	// Finished-edit replay first: the session is over, so the entry
 	// checks below would 409 a retry the app sends when its first
 	// save/cancel response was lost (pendingSave).
-	if action, hash, ok := rt.FinishedEdit(agentID, req.DeliveryID, req.EditID); ok {
+	if action, hash, ok := rt.FinishedEdit(ctx, agentID, req.DeliveryID, req.EditID); ok {
 		return d.queueEditReplay(ctx, rt, agentID, req, action, hash)
 	}
 	switch req.Action {
@@ -1343,7 +1343,7 @@ func (d *Driver) QueueEdit(ctx context.Context, agentID string, req teamapi.Queu
 		if !rt.EditCancel(ctx, agentID, req.DeliveryID, req.EditID) {
 			return nil, errEditRejected("no open edit session for this edit id")
 		}
-		rt.RecordFinishedEdit(agentID, req.DeliveryID, req.EditID, "cancel", "")
+		rt.RecordFinishedEdit(ctx, agentID, req.DeliveryID, req.EditID, "cancel", "")
 		d.emitQueueChanged(ctx, agentID)
 		d.EnsureQueueWorker(ctx, agentID)
 		return rt.SnapshotWithHold(ctx, agentID), nil
@@ -1495,7 +1495,7 @@ func (d *Driver) queueEditSave(ctx context.Context, rt *queue.Runtime, agentID s
 	if !rt.EditSave(ctx, agentID, req.DeliveryID, req.EditID, req.Text, keepCopy, summaries, req.AttachmentDraftIDs) {
 		return nil, errEditRejected("no open edit session for this edit id")
 	}
-	rt.RecordFinishedEdit(agentID, req.DeliveryID, req.EditID, "save", queue.SaveHash(req.Text, req.KeepAttachmentIDs, req.AttachmentDraftIDs))
+	rt.RecordFinishedEdit(ctx, agentID, req.DeliveryID, req.EditID, "save", queue.SaveHash(req.Text, req.KeepAttachmentIDs, req.AttachmentDraftIDs))
 	d.emitQueueChanged(ctx, agentID)
 	d.EnsureQueueWorker(ctx, agentID)
 	return rt.SnapshotWithHold(ctx, agentID), nil
