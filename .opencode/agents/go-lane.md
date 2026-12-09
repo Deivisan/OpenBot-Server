@@ -59,7 +59,29 @@ e devolve um relatório preciso. Trabalhe no worktree atual
 - Segredos nunca em log, teste ou relatório. Não leia `~/.secrets/api.env`.
 - Não toque em `bun/`, `rust/`, `container/` nem no app Electron.
 
-## Relatório (PT-BR, curto e verificável)
+## Persistência do relatório (obrigatório, mesmo se você for interrompido)
+
+Grave o relatório em **`docs/lanes/<prefixo-da-lane>.md`** (o mesmo prefixo dos
+seus arquivos Go) **antes de começar a codar e atualize a cada marco** — no
+mínimo: início, depois de criar cada arquivo, e ao concluir. Nunca sobrescreva
+o relatório de outra lane. Cabeçalho:
+
+```md
+---
+lane: <prefixo>
+status: in_progress | done | blocked
+model: <modelo em uso>
+session: <sessionID, se conhecido>
+updated: <ISO-8601>
+---
+```
+
+Esse arquivo é a recuperação do orquestrador se o subagente for cancelado, a
+API cair ou o modelo bater cota. Se você estiver rodando no fallback (DeepSeek),
+as mesmas regras valem. Não apague arquivos já escritos; atualize o relatório
+para refletir o estado real.
+
+## Relatório final (PT-BR, curto e verificável)
 
 1. Arquivos criados (caminho + 1 linha do que faz).
 2. O que foi implementado vs. adiado/bloqueado (com evidência do fork).

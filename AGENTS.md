@@ -269,19 +269,30 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 - Endpoints locais sem WebRTC:
   `curl --unix-socket /run/openbot-headless/control.sock http://openbot/v1/{status,metrics,models,logs}`.
 
-## Política de modelos (OpenCode)
+## Política de modelos e orquestração (OpenCode)
 
-- **Modelo principal (orquestrador/auditor):** `opencode-go/deepseek-v4.1-flash`
-  — forte em repo-scale, correção com compilador no loop e recuperação de
-  intenção; é quem compila, revisa e corrige o lote.
+- **Agente principal deste repo:** `go-orchestrator`
+  (`.opencode/agents/go-orchestrator.md`, `default_agent` do projeto) em
+  `opencode-go/deepseek-v4.1-flash` — planeja, distribui lanes, compila,
+  audita, corrige, commita e reporta. `deivicel` segue como agente global do
+  device fora deste repo.
 - **Subagente de lane:** `go-lane` (`.opencode/agents/go-lane.md`) em
-  `opencode-go/muse-ember-1.1-free` — prompt de sistema versionado no repo,
-  write-only (arquivos novos, prefixo único, gofmt; sem compilar/testar/commitar;
-  linhas do coordenador no relatório). `general` fica bloqueado para o `build`;
-  `explore` segue disponível (read-only) no mesmo modelo barato.
-- Fixado em [`opencode.jsonc`](opencode.jsonc) + `.opencode/agents/go-lane.md`
-  (config de projeto, sobrepõe a global). Lanes de subagente são write-only: o
-  orquestrador é quem roda `gofmt`/`go vet`/`go test` e corrige.
+  `opencode-go/muse-ember-1.1-free` — prompt versionado, write-only (arquivos
+  novos/prefixo único, gofmt; sem compilar/testar/commitar), relatório em
+  `docs/lanes/<prefixo>.md` desde o início. `general` fica bloqueado para o
+  `build`; `explore` segue read-only no mesmo modelo barato.
+- **Fallback do lane:** não há fallback automático nativo no V2. Se o Ember
+  bater cota/rate limit ou morrer, o orquestrador respawna o mesmo brief com
+  `model: opencode-go/deepseek-v4.1-flash` (custo coberto) ou retoma o child
+  pelo `sessionID`. O lane em fallback segue as mesmas regras.
+- **Recuperação de contexto:** todo subagent devolve `sessionID`; o relatório
+  em `docs/lanes/` é gravado no início e a cada marco. Transcript nativo:
+  `opencode api get /api/session/<id>/context` (ou
+  `/api/session/<id>/message?limit=200&order=asc`). Nunca descartar arquivos
+  já escritos por lane cancelado.
+- Fixado em [`opencode.jsonc`](opencode.jsonc) + `.opencode/agents/*.md`
+  (config de projeto, sobrepõe a global). Ao criar agente/config com a sessão
+  aberta: `opencode api post /api/location/reload`.
 - Resultado observado: Ember entrega volume e documentação bons, mas erra
   aridade/constantes (não compila) e tem ponto cego em nil tipado; DeepSeek
   audita e corrige. Manter essa divisão.
