@@ -63,7 +63,10 @@ func mcpPost(t *testing.T, url, token, body string) (int, map[string]any) {
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("response is not JSON: %v (%s)", err, raw)
+		// HTTP-level refusals (401/404/405) are plain text, not
+		// JSON-RPC: the callers that check them only assert the
+		// status, so a non-JSON body decodes as no body.
+		return resp.StatusCode, nil
 	}
 	return resp.StatusCode, decoded
 }

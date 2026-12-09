@@ -30,6 +30,7 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/connectors"
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
 	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
+	"github.com/Deivisan/OpenBot-Server/go/internal/mcp"
 	"github.com/Deivisan/OpenBot-Server/go/internal/push"
 	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 	"github.com/Deivisan/OpenBot-Server/go/internal/remote"
@@ -82,6 +83,12 @@ type Daemon struct {
 	// telegramIngress is the Telegram Signal ingress (nil when the
 	// account client does not satisfy the ingress Account surface).
 	telegramIngress *ingress.Ingress
+
+	// mcpBridge is the host MCP bridge (nil when connectors are
+	// unavailable): it serves the host's tools to the agent over
+	// loopback HTTP and is announced in every per-turn ACP
+	// client's session/new mcpServers.
+	mcpBridge *mcp.Server
 
 	// ctx is the daemon lifetime: the queue drain workers and the
 	// routines scheduler loop run under it, and Close cancels it.
@@ -179,6 +186,13 @@ func New(cfg Config) (*Daemon, error) {
 		// sealed store.
 		svc.Messaging.SlackAPI = connectors.NewSlackWebAPI()
 		svc.Messaging.Logf = d.logf
+		// The host MCP bridge serves the host's tools (messaging_post
+		// today) to the agent: it listens on loopback on first use
+		// (Servers calls Listen) and is announced in every
+		// per-turn client's session/new. The messaging tools
+		// resolve answer files against the work dir.
+		svc.Messaging.WorkDir = cfg.WorkDir
+		d.mcpBridge = mcp.New("openbot", cfg.Version, svc.Messaging.MessagingMCPTools(), d.logf)
 		// Opaque connection ids (messaging-<uuid>) are resolved
 		// against the SQL store: the seam must be wired before
 		// Messaging.Load so restored connections adopt their
@@ -297,6 +311,9 @@ func New(cfg Config) (*Daemon, error) {
 		// d.acp.
 		NewClient: func() *acp.Client {
 			c := acp.NewFromEnv(cfg.Version)
+			if d.mcpBridge != nil {
+				c.WithMCPServers(d.mcpBridge.Servers())
+			}
 			if d.connectors != nil {
 				c.OnPending = d.connectors.Messaging.HandlePendingApproval
 			}
@@ -430,6 +447,9 @@ func (d *Daemon) Close() {
 		}
 		if d.telegramIngress != nil {
 			d.telegramIngress.Stop()
+		}
+		if d.mcpBridge != nil {
+			_ = d.mcpBridge.Close()
 		}
 		if d.cancel != nil {
 			d.cancel()
