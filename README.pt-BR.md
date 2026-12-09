@@ -16,6 +16,8 @@ controle a mais**, não o produto.
 [![Root](https://img.shields.io/badge/root-opcional%20%C2%B7%20qualquer%20gerenciador-a855f7)](docs/access-and-control.md)
 [![Landing](https://img.shields.io/badge/landing-live-22d3ee)](https://deivisan.github.io/OpenBot-Server/)
 
+**Release mais recente: [OpenBot headless Bun 0.1](https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.1.0-bun)** (2026-12-08) — wave2 consolidada no host Bun, pin do fork `5221b9a222`.
+
 **[Landing (PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [(EN)](https://deivisan.github.io/OpenBot-Server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
 
 **Estado: 85% do uso diário do app é atendido por este host, 63% de todas as telas.**
