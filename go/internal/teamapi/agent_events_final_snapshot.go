@@ -565,6 +565,33 @@ func AgentEventsFinalProjectSnapshotForPeer(payload map[string]any, peer PeerCon
 	for key, value := range snapshot {
 		trimmed[key] = value
 	}
+	// Wire conversion (Bun encodeTeamProtocolV8BaseCurrentEvent):
+	// the v8 codec requires `bots` and per-row `botId`; the snapshot
+	// builders emit current keys (agents/agentId). Dual-key both so
+	// current-shape consumers keep working while the wire validator
+	// passes. Without this every runtime-snapshot (emitted on each
+	// turn-completed) is malformed and drops the peer.
+	if agents, ok := trimmed["agents"]; ok {
+		trimmed["bots"] = agents
+	}
+	for key, value := range trimmed {
+		rows, ok := value.([]any)
+		if !ok {
+			continue
+		}
+		for _, row := range rows {
+			record, ok := row.(map[string]any)
+			if !ok {
+				continue
+			}
+			if agentID, ok := record["agentId"]; ok {
+				if _, present := record["botId"]; !present {
+					record["botId"] = agentID
+				}
+			}
+		}
+		_ = key
+	}
 	if !agentEventsPeerHas(peer, AgentExtBackgroundWorkCapability) {
 		delete(trimmed, "backgroundWork")
 	}

@@ -101,14 +101,17 @@ type AgentEventsTurnProgress struct {
 }
 
 // Map renders the wire object exactly like Bun: running only when
-// true, activity/error only when non-empty.
+// true, activity/error only when non-empty. Detail/error are cut to
+// the client validator bounds (detail 2000, error 500 UTF-16 units —
+// ipc-agent-events isAgentEvent turn-progress case); an untruncated
+// tool description/output made the frame invalid and dropped the peer.
 func (e AgentEventsTurnProgress) Map() map[string]any {
 	out := map[string]any{
 		"type":     "turn-progress",
 		"agentId":  e.AgentID,
 		"threadId": e.ThreadID,
 		"turnId":   e.TurnID,
-		"detail":   e.Detail,
+		"detail":   uiBlockTruncateUTF16(e.Detail, 2000),
 	}
 	if e.Running {
 		out["running"] = true
@@ -117,7 +120,7 @@ func (e AgentEventsTurnProgress) Map() map[string]any {
 		out["activity"] = e.Activity
 	}
 	if e.Error != "" {
-		out["error"] = e.Error
+		out["error"] = uiBlockTruncateUTF16(e.Error, 500)
 	}
 	return out
 }

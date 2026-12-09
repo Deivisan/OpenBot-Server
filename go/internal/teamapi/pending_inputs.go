@@ -256,6 +256,7 @@ func WirePendingApproval(hold *acp.PendingRequest) map[string]any {
 	return map[string]any{
 		"requestId":   json.RawMessage(hold.ID),
 		"agentId":     hold.AgentID,
+		"botId":       hold.AgentID,
 		"threadId":    hold.ThreadID,
 		"turnId":      hold.TurnID,
 		"kind":        kind,
@@ -302,6 +303,7 @@ func WirePendingPrompt(hold *acp.PendingRequest) map[string]any {
 	return map[string]any{
 		"requestId": json.RawMessage(hold.ID),
 		"agentId":   hold.AgentID,
+		"botId":     hold.AgentID,
 		"threadId":  hold.ThreadID,
 		"turnId":    hold.TurnID,
 		"questions": []map[string]any{question},

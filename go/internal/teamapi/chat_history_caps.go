@@ -281,6 +281,11 @@ func chatHistoryDeltaBase(source map[string]any, delta string, revision int64, e
 		}
 		event[field] = value
 	}
+	// Wire dual-key (v8 codec requires botId; the optional
+	// agent-task-conversation-delta validator reads agentId and
+	// ignores extras): without botId the client rejects the frame
+	// as malformed and drops the peer on the first chunk.
+	event["botId"] = event["agentId"]
 	if _, present := source["itemType"]; present {
 		// Copied (and validated) by the transformers in the
 		// builders; seed it so a sending-drop keeps parity

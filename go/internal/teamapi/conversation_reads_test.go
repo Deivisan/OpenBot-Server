@@ -70,6 +70,47 @@ func TestConversationReadsRoute(t *testing.T) {
 	}
 }
 
+// TestMarkConversationReadRoute pins POST /v1/agents/{id}/conversation/read
+// (Bun route-agent-conversation.ts): moves the current-thread cursor
+// and answers the 3-key state. The phone fires it on every
+// conversation open; a missing route answered 404 route_not_found.
+func TestMarkConversationReadRoute(t *testing.T) {
+	store := newFakeStore()
+	store.addAgent("a1", `{"id":"a1"}`)
+	store.addThread("a1", "t1", "Thread")
+	syncAddTextMessage(store, "t1", "m1", "2026-01-01T00:00:00Z", 1, "hello")
+	syncAddTextMessage(store, "t1", "m2", "2026-01-01T00:01:00Z", 2, "world")
+	router := NewRouter(store, "test")
+
+	res := dispatch(t, router, "POST", "/v1/agents/a1/conversation/read", `{"throughMessageId":"m1"}`)
+	if res.Status != 200 {
+		t.Fatalf("mark read: status %d body %v, want 200", res.Status, res.Body)
+	}
+	raw, _ := json.Marshal(res.Body)
+	var state map[string]any
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatalf("decode state %s: %v", raw, err)
+	}
+	if state["unreadCount"] != float64(1) || state["throughMessageId"] != "m1" || state["firstUnreadMessageId"] != "m2" {
+		t.Fatalf("state = %s, want unread 1 through m1 firstUnread m2", raw)
+	}
+	if _, present := state["taskId"]; present {
+		t.Fatalf("state carries taskId (%s); HTTP projection is the 3 contract keys", raw)
+	}
+
+	// Null boundary: honest no-op state, still 200.
+	res = dispatch(t, router, "POST", "/v1/agents/a1/conversation/read", `{"throughMessageId":null}`)
+	if res.Status != 200 {
+		t.Fatalf("mark read null: status %d body %v, want 200", res.Status, res.Body)
+	}
+
+	// Unknown agent: 404 agent_not_found.
+	res = dispatch(t, router, "POST", "/v1/agents/ghost/conversation/read", `{"throughMessageId":"m1"}`)
+	if res.Status != 404 {
+		t.Fatalf("mark read ghost: status %d body %v, want 404", res.Status, res.Body)
+	}
+}
+
 // TestConversationReadsEmptyHost: no agents answers `{}` — never
 // null (the contract validators require a dynamic record).
 func TestConversationReadsEmptyHost(t *testing.T) {

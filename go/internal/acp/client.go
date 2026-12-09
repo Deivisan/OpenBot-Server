@@ -664,10 +664,16 @@ func (c *Client) storeConfigOptions(created map[string]any) {
 
 // normalizeModels mirrors the Rust host: the ACP agent reports the model
 // list as the `models` field of session/new, or as the `model` config
-// option. Both shapes become {availableModels, currentModelId}.
+// option. Both shapes become {availableModels, currentModelId}. The
+// config option may group options by provider ({name, options:[...]});
+// groups are flattened (settings.go parity) and ids deduplicated. An
+// empty legacy `models` list falls back to the config options (Bun
+// acp-configuration parity) instead of an empty catalog.
 func normalizeModels(created map[string]any) any {
-	if models, ok := created["models"]; ok {
-		return models
+	if models, ok := created["models"].(map[string]any); ok {
+		if available, ok := models["availableModels"].([]any); ok && len(available) > 0 {
+			return dedupeAvailableModels(models, available)
+		}
 	}
 	opts, ok := created["configOptions"].([]any)
 	if !ok {
@@ -679,21 +685,33 @@ func normalizeModels(created map[string]any) any {
 			continue
 		}
 		available := []any{}
+		seen := map[string]bool{}
 		if list, ok := option["options"].([]any); ok {
 			for _, entry := range list {
 				item, ok := entry.(map[string]any)
 				if !ok {
 					continue
 				}
-				value, _ := item["value"].(string)
-				if value == "" {
-					continue
+				leaves := []any{item}
+				if group, hasGroup := item["options"].([]any); hasGroup {
+					leaves = group
 				}
-				name, _ := item["name"].(string)
-				if name == "" {
-					name = value
+				for _, leaf := range leaves {
+					leafMap, ok := leaf.(map[string]any)
+					if !ok {
+						continue
+					}
+					value, _ := leafMap["value"].(string)
+					if value == "" || seen[value] {
+						continue
+					}
+					seen[value] = true
+					name, _ := leafMap["name"].(string)
+					if name == "" {
+						name = value
+					}
+					available = append(available, map[string]any{"modelId": value, "name": name})
 				}
-				available = append(available, map[string]any{"modelId": value, "name": name})
 			}
 		}
 		return map[string]any{
@@ -702,6 +720,30 @@ func normalizeModels(created map[string]any) any {
 		}
 	}
 	return nil
+}
+
+// dedupeAvailableModels drops repeated modelIds from a legacy
+// `models.availableModels` list (first wins), preserving order.
+func dedupeAvailableModels(models map[string]any, available []any) any {
+	seen := map[string]bool{}
+	out := make([]any, 0, len(available))
+	for _, entry := range available {
+		item, ok := entry.(map[string]any)
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		id, _ := item["modelId"].(string)
+		if id != "" {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+		}
+		out = append(out, entry)
+	}
+	models["availableModels"] = out
+	return models
 }
 
 // SetModel applies the `model` session config option.

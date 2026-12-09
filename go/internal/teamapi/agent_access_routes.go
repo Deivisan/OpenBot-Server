@@ -827,6 +827,18 @@ func (s *agentAccessDefaultsService) pendingRuntimeUpdate(ctx context.Context, r
 	runtime := AgentPendingRuntime{}
 	if values.PendingRuntime != nil {
 		runtime = *values.PendingRuntime
+	} else {
+		// First pending swap: seed from the agent's current runtime
+		// (Bun derives provider/effort from the previous agent
+		// state). Without the seed a model-only swap has no provider
+		// and the merged runtime never validates. An unset effort
+		// falls back to medium, the picker's default.
+		runtime.Provider = values.Provider
+		runtime.Model = values.Model
+		runtime.ReasoningEffort = values.ReasoningEffort
+		if !IsAgentReasoningEffort(runtime.ReasoningEffort) {
+			runtime.ReasoningEffort = "medium"
+		}
 	}
 	if _, ok := raw["provider"]; ok {
 		value, err := decodeRawString(raw, "provider")

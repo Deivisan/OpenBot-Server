@@ -526,6 +526,53 @@ func TestAgentPendingRuntimeMergeAndValidation(t *testing.T) {
 	}
 }
 
+// TestAgentPendingRuntimeSeedFromCurrentAndPromote pins the first
+// picker swap path: with no stored pending runtime, a model-only
+// update seeds provider/effort from the agent's current runtime
+// (Bun derives from previous state) instead of 400ing, and
+// PromotePendingRuntime (turns driver) applies it to the model
+// column + agent_json and clears the pending slot.
+func TestAgentPendingRuntimeSeedFromCurrentAndPromote(t *testing.T) {
+	router, sqlStore, _ := accessDefaultsFixture(t)
+	ctx := context.Background()
+	if _, err := sqlStore.db.Exec(ctx,
+		`UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'a1'`,
+		`{"id":"a1","name":"Rodin","threadId":"th1","provider":"opencode","model":"opencode/old-model","reasoningEffort":"low"}`); err != nil {
+		t.Fatalf("seed fixture: %v", err)
+	}
+
+	res := dispatchJSON(t, router, "POST", "/v1/agent-pending-runtime/update",
+		`{"agentId":"a1","model":"opencode-go/muse-ember-1.1-free"}`)
+	if res.Status != 200 {
+		t.Fatalf("seeded pending update status = %d, want 200 (%v)", res.Status, res.Body)
+	}
+	values, _, _ := sqlStore.AgentOwnSettings(ctx, "a1")
+	if values.PendingRuntime == nil ||
+		values.PendingRuntime.Provider != "opencode" ||
+		values.PendingRuntime.Model != "opencode-go/muse-ember-1.1-free" ||
+		values.PendingRuntime.ReasoningEffort != "low" {
+		t.Fatalf("seeded pending = %+v, want provider/effort seeded from current", values.PendingRuntime)
+	}
+
+	model, promoted, err := sqlStore.PromotePendingRuntime(ctx, "a1")
+	if err != nil || !promoted || model != "opencode-go/muse-ember-1.1-free" {
+		t.Fatalf("promote = %q,%v,%v, want the pending model promoted", model, promoted, err)
+	}
+	if got, _ := sqlStore.AgentModel(ctx, "a1"); got != model {
+		t.Fatalf("model column after promote = %q, want %q", got, model)
+	}
+	values, _, _ = sqlStore.AgentOwnSettings(ctx, "a1")
+	if values.PendingRuntime != nil {
+		t.Fatalf("pending after promote = %+v, want cleared", values.PendingRuntime)
+	}
+	if values.Model != model || values.Provider != "opencode" || values.ReasoningEffort != "low" {
+		t.Fatalf("current runtime after promote = %q/%q/%q, want promoted identity", values.Provider, values.Model, values.ReasoningEffort)
+	}
+	if _, promoted, err := sqlStore.PromotePendingRuntime(ctx, "a1"); err != nil || promoted {
+		t.Fatalf("second promote = %v,%v, want no-op", promoted, err)
+	}
+}
+
 // --- agent-access-v1 ------------------------------------------------------------------
 
 type wireAccessSnapshot struct {

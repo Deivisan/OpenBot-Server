@@ -27,12 +27,17 @@ type RPCRequest struct {
 // capabilities the phone claims and, for attachment uploads, the staged
 // transfer id.
 type RPCPayload struct {
-	Method         string          `json:"method"`
-	Path           string          `json:"path"`
-	Body           json.RawMessage `json:"body"`
-	Capabilities   []string        `json:"capabilities,omitempty"`
-	BodyTransferID string          `json:"bodyTransferId,omitempty"`
-	ContentType    string          `json:"contentType,omitempty"`
+	Method       string          `json:"method"`
+	Path         string          `json:"path"`
+	Body         json.RawMessage `json:"body"`
+	Capabilities []string        `json:"capabilities,omitempty"`
+	// Absent is the V10 baseline capabilities this peer does NOT
+	// claim (encodeTeamCapabilitiesV10): nil when the peer sent a
+	// plain pre-V10 list, present (possibly empty) on V10 lists.
+	// The effective claim set is (baseline − absent) ∪ capabilities.
+	Absent         []string `json:"absent,omitempty"`
+	BodyTransferID string   `json:"bodyTransferId,omitempty"`
+	ContentType    string   `json:"contentType,omitempty"`
 }
 
 // RPCResponse is the wire frame the host sends back on the rpc channel.

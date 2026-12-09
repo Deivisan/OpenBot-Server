@@ -34,23 +34,33 @@ func (g *Glue) SetPeerCapabilitiesHook(fn func(caps []string)) {
 // RPC request: session id, member id and team role from the peer
 // announcement + verified ticket, protocol from the host maximum,
 // capabilities from the phone's per-request claimed list
-// (RPCPayload.Capabilities — the phone sends
-// teamCapabilitiesForProtocol on every request).
+// (RPCPayload.Capabilities + Absent — the phone sends
+// teamCapabilitiesForProtocol on every request). Protocol-10 lists
+// are V10-encoded (baseline implied by omission), so the claim set
+// is expanded (baseline − absent) before any gate sees it; a
+// request carrying no lists at all reuses the peer's cached claims
+// instead of presenting an empty set.
 func (g *Glue) peerContext(peerID string, req webrtc.RPCRequest) teamapi.PeerContext {
+	hasClaims := req.Payload.Absent != nil || len(req.Payload.Capabilities) > 0
+	claimed := teamapi.ExpandV10Claims(req.Payload.Capabilities, req.Payload.Absent)
 	g.mu.Lock()
 	p, ok := g.peers[peerID]
-	if ok && len(req.Payload.Capabilities) > 0 {
-		p.caps = append([]string(nil), req.Payload.Capabilities...)
+	if ok && hasClaims {
+		p.caps = claimed
+	}
+	caps := claimed
+	if !hasClaims && ok {
+		caps = append([]string(nil), p.caps...)
 	}
 	g.mu.Unlock()
 	peer := teamapi.PeerContext{
 		Protocol:     peerProtocol,
-		Capabilities: req.Payload.Capabilities,
+		Capabilities: caps,
 	}
-	if len(req.Payload.Capabilities) > 0 && g.onPeerCapabilities != nil {
-		g.onPeerCapabilities(req.Payload.Capabilities)
+	if hasClaims && g.onPeerCapabilities != nil {
+		g.onPeerCapabilities(caps)
 	}
-	g.noteSyncCapabilities(peerID, req.Payload.Capabilities)
+	g.noteSyncCapabilities(peerID, caps)
 	if !ok {
 		return peer
 	}

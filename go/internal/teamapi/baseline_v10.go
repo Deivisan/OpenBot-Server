@@ -85,3 +85,39 @@ var protocolV10BaselineSet = func() map[string]bool {
 	}
 	return m
 }()
+
+// ExpandV10Claims expands a protocol-10 client's claimed lists the
+// way Bun expandTeamCapabilitiesV10 does (request-helpers.ts): the
+// wire `capabilities` carries only non-baseline claims and `absent`
+// names the baseline capabilities the client does NOT claim, so the
+// effective claim set is (baseline − absent) ∪ capabilities, in
+// baseline order followed by the extra claims. Without this the
+// per-peer gates (sync collections, push, analytics) see only the
+// non-baseline remainder and refuse baseline capabilities the peer
+// actually holds (hidden-agents.v1 sync unavailable, push
+// registration 400, analytics 400 on device). A nil absent (pre-V10
+// peer sending a plain full list) claims `capabilities` verbatim.
+func ExpandV10Claims(capabilities, absent []string) []string {
+	if absent == nil {
+		return append([]string(nil), capabilities...)
+	}
+	absentSet := make(map[string]bool, len(absent))
+	for _, c := range absent {
+		absentSet[c] = true
+	}
+	seen := make(map[string]bool, len(protocolV10BaselineCapabilities)+len(capabilities))
+	out := make([]string, 0, len(protocolV10BaselineCapabilities)+len(capabilities))
+	for _, c := range protocolV10BaselineCapabilities {
+		if !absentSet[c] && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	for _, c := range capabilities {
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}

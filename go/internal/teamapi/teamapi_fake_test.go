@@ -90,6 +90,34 @@ func (f *fakeStore) Agent(ctx context.Context, id string) (json.RawMessage, bool
 	return bot, ok, nil
 }
 
+// PatchAgent applies fields to the fake bot JSON (test double for
+// SQLStore.PatchAgent backing PATCH /v1/agents/{id}).
+func (f *fakeStore) PatchAgent(ctx context.Context, id string, fields map[string]any) (json.RawMessage, error) {
+	bot, ok := f.agents[id]
+	if !ok {
+		return nil, ErrAgentNotFound
+	}
+	agent := map[string]json.RawMessage{}
+	if len(bot) > 0 {
+		if err := json.Unmarshal(bot, &agent); err != nil {
+			return nil, err
+		}
+	}
+	for key, value := range fields {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		agent[key] = encoded
+	}
+	out, err := json.Marshal(agent)
+	if err != nil {
+		return nil, err
+	}
+	f.agents[id] = json.RawMessage(out)
+	return json.RawMessage(out), nil
+}
+
 // AgentModel reads the "model" field of the agent's bot JSON ("" when the
 // agent is unknown or the JSON carries no model). Tests that need a model
 // put it in the bot JSON passed to addAgent.

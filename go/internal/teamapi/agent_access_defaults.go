@@ -559,6 +559,15 @@ type AgentOwnSettingsValues struct {
 	Access               *string
 	AutoApprove          *bool
 	PendingRuntime       *AgentPendingRuntime
+	// Provider/Model/ReasoningEffort are the agent's CURRENT runtime
+	// identity from agent_json, read leniently ("" when unset or
+	// malformed). The pending-runtime update seeds its merge from
+	// these when no pending runtime is stored yet (Bun derives the
+	// swap from the previous agent state instead of demanding a
+	// complete runtime on the first change).
+	Provider        string
+	Model           string
+	ReasoningEffort string
 }
 
 // AgentOwnSettingsPatch is one write to an agent's own settings: a
@@ -649,6 +658,15 @@ func decodeOwnSettings(agent map[string]json.RawMessage) AgentOwnSettingsValues 
 			values.PendingRuntime = &runtime
 		}
 	}
+	if provider := decodeStoredOwnString(agent, "provider"); provider != nil {
+		values.Provider = *provider
+	}
+	if model := decodeStoredOwnString(agent, "model"); model != nil {
+		values.Model = *model
+	}
+	if effort := decodeStoredOwnString(agent, "reasoningEffort"); effort != nil {
+		values.ReasoningEffort = *effort
+	}
 	return values
 }
 
@@ -678,6 +696,53 @@ func (s *SQLStore) ListAgentOwnSettings(ctx context.Context) ([]AgentOwnSettings
 // SetAgentOwnSettings applies one patch to an agent's own settings
 // in agent_json. Set wins over clear when both are given (callers
 // never send both).
+// PromotePendingRuntime applies a stored pending runtime to the
+// agent's live identity (provider/model/reasoningEffort in
+// agent_json + the model column) and clears the pending slot,
+// returning the promoted model. Without a valid pending runtime it
+// reports promoted=false and changes nothing. The turns driver
+// calls this at turn start (Bun consumes the queued switch when the
+// next turn drains); the picker's pending-only write previously
+// never reached the model column, so turns kept the old model.
+func (s *SQLStore) PromotePendingRuntime(ctx context.Context, agentID string) (string, bool, error) {
+	agent, found, err := s.agentAppearanceReadOne(ctx, agentID)
+	if err != nil || !found {
+		return "", false, err
+	}
+	values := decodeOwnSettings(agent)
+	if values.PendingRuntime == nil {
+		return "", false, nil
+	}
+	runtime := values.PendingRuntime
+	set := func(key, value string) error {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		agent[key] = encoded
+		return nil
+	}
+	if err := set("provider", runtime.Provider); err != nil {
+		return "", false, err
+	}
+	if err := set("model", runtime.Model); err != nil {
+		return "", false, err
+	}
+	if err := set("reasoningEffort", runtime.ReasoningEffort); err != nil {
+		return "", false, err
+	}
+	delete(agent, "pendingRuntime")
+	if err := s.agentAppearanceWrite(ctx, agentID, agent); err != nil {
+		return "", false, err
+	}
+	if _, err := s.db.Exec(ctx,
+		"UPDATE projection_agents SET model = ? WHERE agent_id = ?",
+		runtime.Model, agentID); err != nil {
+		return "", false, err
+	}
+	return runtime.Model, true, nil
+}
+
 func (s *SQLStore) SetAgentOwnSettings(ctx context.Context, agentID string, patch AgentOwnSettingsPatch) error {
 	if patch.BusyMessageMode != nil && !IsValidAgentBusyMessageMode(*patch.BusyMessageMode) {
 		return errInvalid("busyMessageMode is invalid")

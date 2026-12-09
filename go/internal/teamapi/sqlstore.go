@@ -166,6 +166,63 @@ func (s *SQLStore) AgentModel(ctx context.Context, id string) (string, error) {
 	return rowString(rows[0], "model"), nil
 }
 
+// PatchAgent applies already-validated profile/model fields to one
+// agent's bot JSON (and the model column when `model` is set),
+// returning the updated bot value. Unknown agent answers
+// ErrAgentNotFound. This backs PATCH /v1/agents/{id} (the model
+// picker's save path); the turns driver reads the model column per
+// turn, so a picker selection takes effect on the next message.
+func (s *SQLStore) PatchAgent(ctx context.Context, id string, fields map[string]any) (json.RawMessage, error) {
+	bot, found, err := s.Agent(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrAgentNotFound
+	}
+	agent := map[string]json.RawMessage{}
+	if len(bot) > 0 {
+		if err := json.Unmarshal(bot, &agent); err != nil {
+			return nil, err
+		}
+	}
+	model := ""
+	hasModel := false
+	for key, value := range fields {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		agent[key] = encoded
+		if key == "model" {
+			if text, ok := value.(string); ok {
+				model, hasModel = text, true
+			}
+		}
+	}
+	encoded, err := json.Marshal(agent)
+	if err != nil {
+		return nil, err
+	}
+	now := nowRFC3339Millis()
+	query := "UPDATE projection_agents SET agent_json = ?, updated_at = ? WHERE agent_id = ?"
+	args := []any{string(encoded), now, id}
+	if hasModel {
+		query = "UPDATE projection_agents SET agent_json = ?, model = ?, updated_at = ? WHERE agent_id = ?"
+		args = []any{string(encoded), model, now, id}
+	}
+	res, err := s.db.Exec(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if affected, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if affected == 0 {
+		return nil, ErrAgentNotFound
+	}
+	return json.RawMessage(encoded), nil
+}
+
 func (s *SQLStore) RequireAgent(ctx context.Context, agentID string) (string, error) {
 	rows, err := s.db.Query(ctx,
 		"SELECT thread_id FROM projection_agents WHERE agent_id = ? LIMIT 1", agentID)

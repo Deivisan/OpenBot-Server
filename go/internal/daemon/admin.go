@@ -189,6 +189,11 @@ func (d *Daemon) AttachAdmin() error {
 		},
 	})
 	d.logf("daemon: agent settings 2 attached: %v", attachedSettings2)
+	// Agent model catalog (GET /v1/agents/models): the ACP agent's
+	// own model list, so the phone's model picker opens with the
+	// real choices (including opencode-go/* ids).
+	d.router.WithAgentModels(d.agentModelCatalog)
+	d.logf("daemon: agent models catalog attached")
 	// Notification rules (notification-rules-v1): routes + the
 	// same store instance the push gate reads (announced only
 	// together with the push wiring in daemon.New).

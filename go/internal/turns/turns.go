@@ -712,9 +712,29 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 	// ui-block producer when the daemon attached one.
 	client.SetToolCallSink(d.uiBlockToolCallSink(rec))
 	client.SetTurnContext(acp.TurnContext{AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Cwd: d.workDir})
+	// Promote a queued pending-runtime switch (the model picker's
+	// save path) before resolving the turn model, so the switch the
+	// user picked applies on this turn instead of staying pending
+	// forever. Best-effort: a promotion failure never blocks the turn.
+	model := ""
+	if promoter, ok := d.store.(interface {
+		PromotePendingRuntime(ctx context.Context, agentID string) (string, bool, error)
+	}); ok {
+		if promoted, did, perr := promoter.PromotePendingRuntime(ctx, rec.agentID); perr != nil {
+			d.log("turns: pending runtime promotion for agent %s failed: %v", rec.agentID, perr)
+		} else if did {
+			d.log("turns: pending runtime promoted for agent %s: model %q", rec.agentID, promoted)
+			model = promoted
+		}
+	}
 	// The agent's own model wins over the shared session default;
 	// a switch failure never blocks the turn.
-	if model, err := d.store.AgentModel(ctx, rec.agentID); err == nil && model != "" {
+	if model == "" {
+		if m, err := d.store.AgentModel(ctx, rec.agentID); err == nil {
+			model = m
+		}
+	}
+	if model != "" {
 		if _, err := client.EnsureSession(ctx, d.workDir); err == nil {
 			if _, err := client.SetModel(ctx, model, d.workDir); err != nil {
 				d.log("turns: model %q for agent %s not applied: %v", model, rec.agentID, err)

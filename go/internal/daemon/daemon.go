@@ -904,15 +904,14 @@ func New(cfg Config) (*Daemon, error) {
 		d.logf("daemon: provider markers announced: %v", announced)
 	}
 	d.router.WithMCPAdmin(teamapi.MCPAdminDeps{})
-	if announced, err := d.router.WithMCPSigninOAuth(teamapi.MCPSigninOAuthAttachDeps{
-		UserData: d.userData,
-		Browser:  teamapi.NewMCPSigninAndroidIntentBrowserOpener(),
-		Roles:    teamapi.MCPWireRolesFunc(d.userData),
-	}); err != nil {
-		d.logf("daemon: mcp wire unavailable (gated): %v", err)
-	} else if len(announced) > 0 {
-		d.logf("daemon: mcp wire capabilities announced: %v", announced)
-	}
+	// MCP sign-in OAuth wire stays detached: the CRUD producer would
+	// announce mcp-servers-v1, but with no Launcher and no injection
+	// of saved servers into ACP sessions the settings would save
+	// servers that never reach the agent (a working-looking button
+	// that does nothing). The gated WithMCPAdmin refusal above is
+	// the honest Bun-headless shape until both land. Reattach via
+	// WithMCPSigninOAuth once Launcher + session injection exist.
+	d.logf("daemon: mcp wire unavailable (gated): no launcher/injection yet")
 	d.router.WithPendingInputs(d.turns,
 		func(req *acp.PendingRequest) {
 			if d.connectors != nil {
