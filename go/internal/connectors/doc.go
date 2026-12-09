@@ -34,9 +34,13 @@
 // when the telegram ingress is ready (Registry.TelegramReady);
 // the ingress lives in internal/ingress and the daemon wires its
 // Available() here and its OnDelivery to
-// Registry.NoteTelegramDelivery, which records only a bounded
-// delivery summary (no update body, no link code). Creating the
-// connection from a /start update is still follow-up work. Still
+// Registry.HandleTelegramDelivery, which records only a bounded
+// delivery summary (no update body, no link code) and creates the
+// connection from a /start update (LinkTelegramChat, telegram_link.go:
+// ensure, getMe best-effort, sealed credentials, enabled + connected;
+// the code is never matched against the pending lease — Bun does not
+// match it either). Disconnect asks the bot to leave the chat through
+// the ingress (leaveChat, best-effort). Still
 // open: the Signal ingress drivers that would consume the
 // linked-route tickets (IssueSlackRoute/IssueDiscordRoute in the
 // account client; IssueTelegramRoute is consumed by the ingress).
@@ -47,6 +51,6 @@
 //     against an httptest server and the token store is in-memory or a
 //     temp-dir file. Disconnect revokes the Slack bot token via
 //     auth.revoke (best-effort, before the sealed credentials are
-//     cleared), through Registry.SlackAPI; Discord and Telegram have
-//     no token to revoke on disconnect.
+//     cleared), through Registry.SlackAPI; Discord has no token to
+//     revoke on disconnect.
 package connectors

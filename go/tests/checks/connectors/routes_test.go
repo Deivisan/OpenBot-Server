@@ -238,6 +238,46 @@ func TestCheckRoutesMessagingConnectTelegramGate(t *testing.T) {
 	}
 }
 
+func TestCheckRoutesMessagingTelegramLink(t *testing.T) {
+	svc := testRoutesService(t)
+	svc.Messaging.CredentialStore = &connectors.MemoryMessagingCredentialStore{}
+	svc.Messaging.TelegramCall = func(_ context.Context, _, method string, _ json.RawMessage) (json.RawMessage, error) {
+		if method != "getMe" {
+			t.Errorf("unexpected telegram call %q", method)
+		}
+		return json.RawMessage(`{"username":"testbot"}`), nil
+	}
+	routes := connectors.Routes(svc)
+
+	// The /start delivery links the chat: no new route is needed —
+	// the linked connection shows up in the existing overview.
+	if err := svc.Messaging.LinkTelegramChat(context.Background(), "123456", "-100123", "DeiviTech"); err != nil {
+		t.Fatalf("LinkTelegramChat: %v", err)
+	}
+	res, err := callRoute(t, findRoute(t, routes, "POST", "/v1/admin/connectors/messaging/overview"), `{"platform":"telegram"}`)
+	if err != nil {
+		t.Fatalf("messaging/overview: %v", err)
+	}
+	if res.Status != 200 {
+		t.Fatalf("messaging/overview status = %d, want 200", res.Status)
+	}
+	body, ok := res.Body.(map[string]any)
+	if !ok {
+		t.Fatalf("overview body = %#v, want a map", res.Body)
+	}
+	conns, ok := body["connections"].([]connectors.MessagingConnection)
+	if !ok || len(conns) != 1 {
+		t.Fatalf("connections = %#v, want the one linked chat", body["connections"])
+	}
+	conn := conns[0]
+	if conn.WorkspaceID != "-100123" || conn.WorkspaceName != "DeiviTech" || !conn.Enabled || conn.State != "connected" {
+		t.Errorf("connection = %+v, want the enabled connected chat", conn)
+	}
+	if conn.BotUserID == nil || *conn.BotUserID != "123456" || conn.Credentials != "saved" {
+		t.Errorf("connection = %+v, want bot user + saved credentials", conn)
+	}
+}
+
 func TestCheckRoutesMessagingCompleteGrantOpen(t *testing.T) {
 	svc := testRoutesService(t)
 	svc.Messaging.Authorizer = routeFakeAuthorizer{}

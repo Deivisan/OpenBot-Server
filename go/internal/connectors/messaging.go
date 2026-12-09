@@ -302,6 +302,12 @@ type Registry struct {
 	// Telegram link is never issued (see Connect). The daemon wires
 	// the live ingress check here (internal/ingress).
 	TelegramReady func() bool
+	// TelegramCall performs one Telegram Bot API call through the
+	// ingress relay (Bun: ingress.telegram.call). The daemon wires
+	// it from ingress.Ingress.Call; nil means getMe (on link) and
+	// leaveChat (on disconnect) are skipped — a getMe failure is
+	// swallowed in Bun too, so nil behaves like a failed getMe.
+	TelegramCall func(ctx context.Context, botID, method string, params json.RawMessage) (json.RawMessage, error)
 	// Now returns the current time; nil uses time.Now.
 	Now func() time.Time
 
@@ -319,6 +325,11 @@ type Registry struct {
 	// received on the ingress socket (see NoteTelegramDelivery):
 	// the last 10, newest last. The update bodies are never kept.
 	telegramDeliveries []TelegramDeliveryRecord
+	// telegramLinkLease is the pending Telegram link (code + expiry),
+	// minted by connect and ended by a successful link or by expiry
+	// (see telegram_link.go). A single slot, like Bun's
+	// #telegramLinkLease: a new connect ends any previous lease.
+	telegramLinkLease *telegramLinkLease
 }
 
 // TelegramDeliveryRecord is the registry's record of one telegram
@@ -437,10 +448,9 @@ func (r *Registry) Overview(platform Platform) []MessagingConnection {
 // complete step — the chat links through the /start code), but only
 // when the telegram ingress is ready (Registry.TelegramReady): Bun
 // waits up to 15s for SignalIngress.telegram.available() and fails
-// otherwise, and this host has no telegram ingress yet, so the link
-// is held with a 500 host_error instead of issued. Without an
-// Authorizer the relay fallback below applies; with neither, it
-// answers an honest 400.
+// otherwise, and this host holds the link with a 500 host_error when
+// the ingress is not ready. Without an Authorizer the relay fallback
+// below applies; with neither, it answers an honest 400.
 //
 // Errors: a signed-out account is the honest 400 with the Bun
 // relayUnavailable text; a CentralAuth failure while signed in is a
@@ -520,14 +530,17 @@ func (r *Registry) connectCentralAuth(ctx context.Context, platform Platform, pl
 		// Without the ingress the chat would link on the server
 		// but the host would never receive the /start update, so
 		// the connection would never appear in the app — the link
-		// is held, not issued. This host has no telegram ingress
-		// yet, so TelegramReady is nil and the link is never
-		// issued until the ingress lane wires the live check.
+		// is held, not issued.
 		username, code, err := r.Authorizer.CreateTelegramLink(ctx)
 		if err != nil {
 			return MessagingPage{}, r.mapAuthorizeError(platform, err)
 		}
+		// The minted code becomes the pending link (Bun: the lease
+		// is armed in connectTelegramChat). A readiness failure
+		// ends it again, like Bun's onError lease end.
+		r.mintTelegramLinkLease(code)
 		if !r.telegramReady() {
+			r.endTelegramLinkLease(code)
 			return MessagingPage{}, errHost(telegramServiceUnavailableText)
 		}
 		param := "start"
@@ -572,9 +585,9 @@ func (r *Registry) telegramReady() bool {
 // never the update body or the link code itself.
 //
 // This is the "registered/delivered to the registry" step of the
-// ingress: creating the connection from a /start update (matching
-// the code against the minted lease, ensureConnection, credentials,
-// getMe, start) is follow-up work and is not done here.
+// ingress. Creating the connection from a /start update is
+// HandleTelegramDelivery (telegram_link.go): it records here first
+// and then links when the update carries a valid code.
 func (r *Registry) NoteTelegramDelivery(d ingress.Delivery) {
 	r.mu.Lock()
 	r.telegramDeliveries = append(r.telegramDeliveries, TelegramDeliveryRecord{
@@ -744,12 +757,14 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 // and its sealed credentials. For Slack the bot token is revoked at
 // Slack first (auth.revoke, best-effort like the Bun: a revoke
 // failure only warns and never aborts the disconnect), while the
-// token is still known. The store entry goes next: a store failure
-// aborts the disconnect (like the GitHub disconnect), so a token on
-// disk cannot outlive the connection in memory.
+// token is still known. For Telegram the bot leaves the chat through
+// the ingress first (leaveChat, best-effort like the Bun). The store
+// entry goes next: a store failure aborts the disconnect (like the
+// GitHub disconnect), so a token on disk cannot outlive the
+// connection in memory.
 func (r *Registry) Disconnect(ctx context.Context, platform Platform, workspaceID string) error {
 	r.mu.Lock()
-	_, ok := r.connections[platform][workspaceID]
+	conn, ok := r.connections[platform][workspaceID]
 	token := r.tokens[platform][workspaceID]
 	r.mu.Unlock()
 	if !ok {
@@ -759,6 +774,9 @@ func (r *Registry) Disconnect(ctx context.Context, platform Platform, workspaceI
 		if err := r.SlackAPI.RevokeToken(ctx, token); err != nil && r.Logf != nil {
 			r.Logf("connectors: slack auth.revoke failed: %v", err)
 		}
+	}
+	if platform == PlatformTelegram && conn.BotUserID != nil && *conn.BotUserID != "" {
+		r.leaveTelegramChat(ctx, *conn.BotUserID, workspaceID)
 	}
 	if r.CredentialStore != nil {
 		if err := r.CredentialStore.DeleteCredentials(ctx, messagingConnectionID(platform, workspaceID)); err != nil {

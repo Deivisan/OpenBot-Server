@@ -2,6 +2,7 @@ package connectors
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -209,6 +210,319 @@ func TestConnectCentralAuthTelegramNotReadySignedOut(t *testing.T) {
 	if te.Message != relayUnavailableText[PlatformTelegram] {
 		t.Fatalf("message = %q, want the Telegram relayUnavailable text", te.Message)
 	}
+}
+
+// fakeTelegramCall records Telegram Bot API calls made through the
+// ingress relay and answers getMe with a fixed username.
+type fakeTelegramCall struct {
+	calls        []telegramCallRecord
+	getMe        json.RawMessage
+	getMeErr     error
+	leaveChatErr error
+}
+
+type telegramCallRecord struct {
+	botID  string
+	method string
+	params json.RawMessage
+}
+
+func (f *fakeTelegramCall) call(_ context.Context, botID, method string, params json.RawMessage) (json.RawMessage, error) {
+	f.calls = append(f.calls, telegramCallRecord{botID: botID, method: method, params: params})
+	switch method {
+	case "getMe":
+		if f.getMeErr != nil {
+			return nil, f.getMeErr
+		}
+		if f.getMe != nil {
+			return f.getMe, nil
+		}
+		return json.RawMessage(`{"username":"testbot"}`), nil
+	case "leaveChat":
+		return json.RawMessage(`{"ok":true}`), f.leaveChatErr
+	default:
+		return nil, errors.New("unexpected telegram call method " + method)
+	}
+}
+
+func (f *fakeTelegramCall) methods() []string {
+	out := make([]string, len(f.calls))
+	for i, c := range f.calls {
+		out[i] = c.method
+	}
+	return out
+}
+
+func TestLinkTelegramChat(t *testing.T) {
+	r := NewRegistry()
+	store := &MemoryMessagingCredentialStore{}
+	r.CredentialStore = store
+	calls := &fakeTelegramCall{}
+	r.TelegramCall = calls.call
+	now := time.Now()
+	r.Now = func() time.Time { return now }
+	ctx := context.Background()
+
+	// The link is minted by connect first: the lease is pending.
+	code := strings.Repeat("c", 40)
+	r.mintTelegramLinkLease(code)
+	r.HandleTelegramDelivery(ctx, ingress.Delivery{
+		ChatID: "-100123", BotID: "123456", Linked: true, LinkCode: code, Title: "DeiviTech",
+	})
+
+	conns := r.Overview(PlatformTelegram)
+	if len(conns) != 1 {
+		t.Fatalf("overview = %+v, want 1 telegram connection", conns)
+	}
+	conn := conns[0]
+	if conn.WorkspaceID != "-100123" || conn.WorkspaceName != "DeiviTech" || !conn.Enabled || conn.State != "connected" {
+		t.Fatalf("connection = %+v, want the enabled connected chat", conn)
+	}
+	if conn.BotUserID == nil || *conn.BotUserID != "123456" || conn.Credentials != "saved" {
+		t.Fatalf("connection = %+v, want bot user + saved credentials", conn)
+	}
+	if got := calls.methods(); len(got) != 1 || got[0] != "getMe" {
+		t.Fatalf("telegram calls = %v, want exactly one getMe", got)
+	}
+	if calls.calls[0].botID != "123456" {
+		t.Fatalf("getMe bot = %q, want 123456", calls.calls[0].botID)
+	}
+	// The credential record is sealed with the Bun value keys, and
+	// the link ends the pending lease for its code.
+	stored, err := store.LoadCredentials(ctx)
+	if err != nil {
+		t.Fatalf("LoadCredentials: %v", err)
+	}
+	values, ok := stored["telegram:-100123"]
+	if !ok || values["botId"] != "123456" || values["chatId"] != "-100123" || values["chatTitle"] != "DeiviTech" || values["botUsername"] != "testbot" {
+		t.Fatalf("stored credentials = %+v, want the sealed telegram record", stored)
+	}
+	if _, _, ok := r.TelegramLinkLease(); ok {
+		t.Fatal("lease still pending after the link, want it ended")
+	}
+	// The delivery is recorded too.
+	if got := r.TelegramDeliveries(); len(got) != 1 || !got[0].Linked || !got[0].HasLinkCode {
+		t.Fatalf("deliveries = %+v, want the recorded link delivery", got)
+	}
+	// A re-link of the same chat updates the title and keeps a
+	// single connection.
+	r.HandleTelegramDelivery(ctx, ingress.Delivery{
+		ChatID: "-100123", BotID: "123456", Linked: true, LinkCode: strings.Repeat("d", 40), Title: "DeiviTech 2",
+	})
+	if conns := r.Overview(PlatformTelegram); len(conns) != 1 || conns[0].WorkspaceName != "DeiviTech 2" {
+		t.Fatalf("overview after re-link = %+v, want one connection with the new title", conns)
+	}
+}
+
+func TestLinkTelegramChatGetMeFailed(t *testing.T) {
+	r := NewRegistry()
+	r.CredentialStore = &MemoryMessagingCredentialStore{}
+	calls := &fakeTelegramCall{getMeErr: errors.New("relay down")}
+	r.TelegramCall = calls.call
+
+	// Bun swallows the getMe failure: the link still succeeds, with
+	// no bot username in the credential record.
+	if err := r.LinkTelegramChat(context.Background(), "123456", "-100123", "DeiviTech"); err != nil {
+		t.Fatalf("LinkTelegramChat: %v", err)
+	}
+	stored, _ := r.CredentialStore.LoadCredentials(context.Background())
+	if _, ok := stored["telegram:-100123"]["botUsername"]; ok {
+		t.Fatalf("stored credentials = %+v, want no botUsername after a failed getMe", stored)
+	}
+	if conns := r.Overview(PlatformTelegram); len(conns) != 1 || !conns[0].Enabled {
+		t.Fatalf("overview = %+v, want the linked chat", conns)
+	}
+}
+
+func TestLinkTelegramChatNoCall(t *testing.T) {
+	r := NewRegistry()
+	r.CredentialStore = &MemoryMessagingCredentialStore{}
+	// Nil TelegramCall (no ingress wired) behaves like a failed
+	// getMe: the link proceeds with no bot username.
+	if err := r.LinkTelegramChat(context.Background(), "123456", "-100123", "DeiviTech"); err != nil {
+		t.Fatalf("LinkTelegramChat: %v", err)
+	}
+	stored, _ := r.CredentialStore.LoadCredentials(context.Background())
+	if _, ok := stored["telegram:-100123"]["botUsername"]; ok {
+		t.Fatalf("stored credentials = %+v, want no botUsername without a TelegramCall", stored)
+	}
+}
+
+func TestLinkTelegramChatStoreFailure(t *testing.T) {
+	r := NewRegistry()
+	r.CredentialStore = failingMessagingCredentialStore{err: errors.New("disk full")}
+	// The credentials seal first: a store failure leaves no
+	// half-created connection behind.
+	err := r.LinkTelegramChat(context.Background(), "123456", "-100123", "DeiviTech")
+	te, ok := err.(*teamapi.Error)
+	if !ok || te.Code != "host_error" || te.Status != 500 {
+		t.Fatalf("err = %v, want 500 host_error", err)
+	}
+	if conns := r.Overview(PlatformTelegram); len(conns) != 0 {
+		t.Fatalf("overview = %+v, want no connection after a store failure", conns)
+	}
+}
+
+func TestHandleTelegramDeliveryIgnoresNonLink(t *testing.T) {
+	r := NewRegistry()
+	r.CredentialStore = &MemoryMessagingCredentialStore{}
+	calls := &fakeTelegramCall{}
+	r.TelegramCall = calls.call
+	ctx := context.Background()
+
+	// Not a linked delivery: only recorded, no connection, no call.
+	r.HandleTelegramDelivery(ctx, ingress.Delivery{ChatID: "-100123", BotID: "123456", Linked: false, Title: "DeiviTech"})
+	// Linked but no valid code: same — Bun's telegramLink returned
+	// null and the update falls through to the (absent) transport.
+	r.HandleTelegramDelivery(ctx, ingress.Delivery{ChatID: "-100123", BotID: "123456", Linked: true, Title: "DeiviTech"})
+	if conns := r.Overview(PlatformTelegram); len(conns) != 0 {
+		t.Fatalf("overview = %+v, want no connection from a non-link delivery", conns)
+	}
+	if len(calls.calls) != 0 {
+		t.Fatalf("telegram calls = %v, want none", calls.methods())
+	}
+	if got := r.TelegramDeliveries(); len(got) != 2 {
+		t.Fatalf("deliveries = %d, want both recorded", len(got))
+	}
+}
+
+func TestTelegramLinkLeaseTTL(t *testing.T) {
+	r := NewRegistry()
+	now := time.Now()
+	r.Now = func() time.Time { return now }
+	code := strings.Repeat("c", 40)
+	r.mintTelegramLinkLease(code)
+	if got, expires, ok := r.TelegramLinkLease(); !ok || got != code || !expires.Equal(now.Add(telegramLinkCodeTTL)) {
+		t.Fatalf("lease = (%q, %v, %v), want the code expiring in %v", got, expires, ok, telegramLinkCodeTTL)
+	}
+	// A new connect ends the previous lease first (single slot,
+	// like Bun's #telegramLinkLease).
+	other := strings.Repeat("d", 40)
+	r.mintTelegramLinkLease(other)
+	if got, _, ok := r.TelegramLinkLease(); !ok || got != other {
+		t.Fatalf("lease = (%q, %v), want the second code", got, ok)
+	}
+	// Past the TTL the lease is gone.
+	now = now.Add(telegramLinkCodeTTL + time.Second)
+	if _, _, ok := r.TelegramLinkLease(); ok {
+		t.Fatal("lease still pending past its TTL, want it expired")
+	}
+}
+
+func TestTelegramLinkForeignCodeStillLinks(t *testing.T) {
+	r := NewRegistry()
+	r.CredentialStore = &MemoryMessagingCredentialStore{}
+	r.TelegramCall = (&fakeTelegramCall{}).call
+	// The pending lease is for a code minted by this host; the
+	// delivery carries another valid code (e.g. minted by the Bun
+	// host on the same userData). Bun does not match the code
+	// against the lease, so the chat still links — and the pending
+	// lease for the other code is left alone.
+	r.mintTelegramLinkLease(strings.Repeat("c", 40))
+	r.HandleTelegramDelivery(context.Background(), ingress.Delivery{
+		ChatID: "-100123", BotID: "123456", Linked: true, LinkCode: strings.Repeat("e", 40), Title: "DeiviTech",
+	})
+	if conns := r.Overview(PlatformTelegram); len(conns) != 1 {
+		t.Fatalf("overview = %+v, want the linked chat", conns)
+	}
+	if _, _, ok := r.TelegramLinkLease(); !ok {
+		t.Fatal("pending lease was ended by a foreign code, want it untouched")
+	}
+}
+
+func TestConnectMintsTelegramLinkLease(t *testing.T) {
+	r := NewRegistry()
+	code := strings.Repeat("c", 40)
+	r.Authorizer = &fakeAuthorizer{tgUsername: "openbot_link_bot", tgCode: code}
+	r.TelegramReady = func() bool { return true }
+	now := time.Now()
+	r.Now = func() time.Time { return now }
+	if _, err := r.Connect(context.Background(), PlatformTelegram, ""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if got, expires, ok := r.TelegramLinkLease(); !ok || got != code || !expires.Equal(now.Add(telegramLinkCodeTTL)) {
+		t.Fatalf("lease = (%q, %v, %v), want the minted code expiring in %v", got, expires, ok, telegramLinkCodeTTL)
+	}
+	// A readiness failure ends the lease again (Bun onError end).
+	r.TelegramReady = func() bool { return false }
+	if _, err := r.Connect(context.Background(), PlatformTelegram, ""); err == nil {
+		t.Fatal("Connect with no ingress ready, want the not-ready error")
+	}
+	if _, _, ok := r.TelegramLinkLease(); ok {
+		t.Fatal("lease still pending after a failed connect, want it ended")
+	}
+}
+
+func TestDisconnectTelegramLeavesChat(t *testing.T) {
+	r := NewRegistry()
+	r.CredentialStore = &MemoryMessagingCredentialStore{}
+	calls := &fakeTelegramCall{}
+	r.TelegramCall = calls.call
+	ctx := context.Background()
+	if err := r.LinkTelegramChat(ctx, "123456", "-100123", "DeiviTech"); err != nil {
+		t.Fatalf("LinkTelegramChat: %v", err)
+	}
+	calls.calls = nil
+
+	if err := r.Disconnect(ctx, PlatformTelegram, "-100123"); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if len(calls.calls) != 1 || calls.calls[0].method != "leaveChat" || calls.calls[0].botID != "123456" {
+		t.Fatalf("telegram calls = %+v, want one leaveChat", calls.calls)
+	}
+	var params map[string]any
+	if err := json.Unmarshal(calls.calls[0].params, &params); err != nil || params["chat_id"] != float64(-100123) {
+		t.Fatalf("leaveChat params = %s, want {\"chat_id\":-100123}", calls.calls[0].params)
+	}
+	if conns := r.Overview(PlatformTelegram); len(conns) != 0 {
+		t.Fatalf("overview = %+v, want no connection after disconnect", conns)
+	}
+	stored, _ := r.CredentialStore.LoadCredentials(ctx)
+	if len(stored) != 0 {
+		t.Fatalf("stored credentials = %+v, want none after disconnect", stored)
+	}
+
+	// A leaveChat failure only warns: the disconnect still succeeds.
+	if err := r.LinkTelegramChat(ctx, "123456", "-100123", "DeiviTech"); err != nil {
+		t.Fatalf("re-link: %v", err)
+	}
+	calls.leaveChatErr = errors.New("relay down")
+	var logged []string
+	r.Logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	if err := r.Disconnect(ctx, PlatformTelegram, "-100123"); err != nil {
+		t.Fatalf("Disconnect with a failed leaveChat: %v", err)
+	}
+	if len(logged) == 0 {
+		t.Fatal("no warning logged for the failed leaveChat")
+	}
+}
+
+func TestLinkTelegramChatReusesOrchestrator(t *testing.T) {
+	r := NewRegistry()
+	r.CredentialStore = &MemoryMessagingCredentialStore{}
+	r.TelegramCall = (&fakeTelegramCall{}).call
+	ctx := context.Background()
+	if err := r.LinkTelegramChat(ctx, "111", "-100111", "Chat A"); err != nil {
+		t.Fatalf("first link: %v", err)
+	}
+	if err := r.SetOrchestrator(PlatformTelegram, "-100111", "agent-1"); err != nil {
+		t.Fatalf("SetOrchestrator: %v", err)
+	}
+	// The second chat inherits the platform's shared orchestrator
+	// (Bun #platformOrchestrator).
+	if err := r.LinkTelegramChat(ctx, "222", "-100222", "Chat B"); err != nil {
+		t.Fatalf("second link: %v", err)
+	}
+	conns := r.Overview(PlatformTelegram)
+	for _, conn := range conns {
+		if conn.WorkspaceID == "-100222" {
+			if conn.OrchestratorAgentID == nil || *conn.OrchestratorAgentID != "agent-1" {
+				t.Fatalf("connection = %+v, want the shared orchestrator agent-1", conn)
+			}
+			return
+		}
+	}
+	t.Fatalf("overview = %+v, want the second chat", conns)
 }
 
 func TestConnectSignedOut(t *testing.T) {
