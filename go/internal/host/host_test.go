@@ -138,6 +138,44 @@ func get(t *testing.T, client *http.Client, path string) (int, string, http.Head
 	return resp.StatusCode, string(body), resp.Header
 }
 
+func TestStatusLinesRuntimeOverlay(t *testing.T) {
+	app := New("0.0.1-go-headless", "opencode", "")
+	app.SetRuntime(func() RuntimeStatus {
+		return RuntimeStatus{
+			Account:      "signed_in",
+			AgentState:   "idle",
+			Models:       862,
+			ConfigLoaded: true,
+			RemotePhase:  "online",
+			RemoteSignal: "ready",
+			RemotePeers:  2,
+			HostID:       "host-1",
+		}
+	})
+	lines := map[string]string{}
+	for _, line := range app.statusLines() {
+		lines[line.key] = line.value
+	}
+	want := map[string]string{
+		"account":       "signed_in",
+		"agent_state":   "idle",
+		"models":        "862",
+		"config_loaded": "1",
+		"remote_phase":  "online",
+		"remote_signal": "ready",
+		"remote_peers":  "2",
+		"host_id":       "host-1",
+	}
+	for key, wantValue := range want {
+		if got := lines[key]; got != wantValue {
+			t.Errorf("status %s = %q, want %q", key, got, wantValue)
+		}
+	}
+	if strings.Contains(formatLines(app.statusLines()), "remote_message=") {
+		t.Errorf("empty remote_message should be dropped by formatLines")
+	}
+}
+
 func TestEndpoints(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "host.log")

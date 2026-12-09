@@ -102,13 +102,16 @@ full tree) and stays well under the 80 MB target on the device.
 
 ## 8. Findings (honest gaps)
 
-1. **`/v1/status` is still the P0 stub** (`go/internal/host/host.go`): it hardcodes
-   `account=signed_out`, `agent_state=starting`, `config_loaded=0`, `models=0` and does not
-   report the remote bridge. The daemon is signed in (265 capabilities, bridge enabled), so
-   the panel/`openbot-headless status` show `signed_out` and `models=0` while the remote
-   actually works. `remote` in the controller is an alias of `server` (loopback), not the
-   Signal bridge. Wiring the daemon's `RemoteStatus()`/account state into the control app is
-   the next fix for parity with the Bun panel.
+1. **`/v1/status` was the P0 stub** (`go/internal/host/host.go`): it hardcoded
+   `account=signed_out`, `agent_state=starting`, `config_loaded=0`, `models=0` and did not
+   report the remote bridge. The daemon was signed in (265 capabilities, bridge enabled), so
+   the panel/`openbot-headless status` showed `signed_out` while the remote actually worked.
+   **Fixed in `fix(go): report live account and remote bridge in /v1/status`:** the daemon now
+   overlays `account`, `remote_phase`, `remote_signal`, `remote_peers`, `remote_message` and
+   `host_id`. On the device after the fix: `account=signed_in`, `remote_phase=online`,
+   `remote_signal=ready`, `remote_peers=0` (no phone attached yet) and the log line
+   `remote: online (Signal ready, host 2f99b6a7…)`. `remote` in the controller remains an
+   alias of `server` (loopback) by design of the controller, not of the host.
 2. **Version string:** the binary reports `0.0.1-go-headless`; the release tag is
    `v0.0.1-go` and the controller does not forward `OPENBOT_HEADLESS_VERSION`.
 3. **Device script drift:** the phone's `openbot-host-mode` pointed to a stale

@@ -51,6 +51,7 @@ type Status struct {
 	HostName    string `json:"hostName"`
 	SignalURL   string `json:"signalUrl"`
 	SignalReady bool   `json:"signalReady"`
+	Peers       int    `json:"peers"`
 	Message     string `json:"message,omitempty"`
 }
 
@@ -232,6 +233,7 @@ func (g *Glue) Status() Status {
 		HostName:    g.account.HostName(),
 		SignalURL:   g.signalURL,
 		SignalReady: g.signalReady,
+		Peers:       len(g.peers),
 		Message:     g.message,
 	}
 }
@@ -352,6 +354,7 @@ outer:
 				case webrtc.EventSignalReady:
 					g.setPhase(PhaseOnline, "")
 					g.setSignalReady(true)
+					g.log("remote: online (Signal ready, host %s)", g.account.HostID())
 				case webrtc.EventHostWaiting:
 					// Connected to Signal but not announced yet; the
 					// ready event is what marks us online.

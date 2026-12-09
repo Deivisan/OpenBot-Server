@@ -181,6 +181,30 @@ func run(version string) error {
 		return err
 	}
 	defer d.Close()
+	// Overlay the daemon's live account/remote state on the control
+	// answer: without it the P0 stub reports account=signed_out and no
+	// remote phase while the bridge is actually online.
+	app.SetRuntime(func() host.RuntimeStatus {
+		status := host.RuntimeStatus{
+			Account:      "signed_out",
+			RemotePhase:  "unconfigured",
+			RemoteSignal: "offline",
+		}
+		if acct != nil {
+			status.Account = acct.State()
+			status.HostID = acct.HostID()
+		}
+		remoteStatus := d.RemoteStatus()
+		if remoteStatus.Phase != "" {
+			status.RemotePhase = string(remoteStatus.Phase)
+		}
+		if remoteStatus.SignalReady {
+			status.RemoteSignal = "ready"
+		}
+		status.RemotePeers = remoteStatus.Peers
+		status.RemoteMessage = remoteStatus.Message
+		return status
+	})
 	fmt.Fprintf(os.Stderr, "openbot-go-hostd: daemon userData %s, %d capabilities announced\n", d.UserData(), len(d.Router().Capabilities()))
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {

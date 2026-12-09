@@ -10,18 +10,55 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// App is the state the control endpoints read. P0 has no account session,
-// no team API and no ACP client yet, so the status fields that depend on
-// them carry their honest pre-P1 values: account=signed_out,
-// agent_state=starting, config_loaded=0, models=0.
+// App is the state the control endpoints read. The static answer is the
+// honest pre-P1 one (account=signed_out, agent_state=starting,
+// config_loaded=0, models=0); the daemon overlays the live account and
+// remote-bridge state through SetRuntime once it is assembled.
 type App struct {
 	Version  string
 	AgentBin string // OPENBOT_HEADLESS_ACP_BIN, default "opencode"
 	LogPath  string // OPENBOT_HEADLESS_LOG, "" when unset
 	started  time.Time
+
+	runtimeMu sync.RWMutex
+	runtime   func() RuntimeStatus
+}
+
+// RuntimeStatus is the live state the daemon reports for the control
+// socket. Zero values keep the static defaults (the P0 answer).
+type RuntimeStatus struct {
+	Account       string // "signed_in" / "signed_out"
+	AgentState    string // overrides the static "starting" when set
+	Models        int    // announced ACP models (0 keeps "0")
+	ConfigLoaded  bool
+	RemotePhase   string // remote.Phase value: idle/connecting/online/error
+	RemoteSignal  string // "ready" when the Signal socket answered ready
+	RemotePeers   int
+	RemoteMessage string
+	HostID        string
+}
+
+// SetRuntime installs the live-state source. Called once, before the
+// server starts serving.
+func (a *App) SetRuntime(fn func() RuntimeStatus) {
+	a.runtimeMu.Lock()
+	a.runtime = fn
+	a.runtimeMu.Unlock()
+}
+
+func (a *App) runtimeStatus() *RuntimeStatus {
+	a.runtimeMu.RLock()
+	fn := a.runtime
+	a.runtimeMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	status := fn()
+	return &status
 }
 
 // New returns an App whose uptime counts from now.
@@ -44,10 +81,37 @@ type statusLine struct {
 // model, uptime_s). Empty values are dropped by formatLines, Bun semantics.
 func (a *App) statusLines() []statusLine {
 	total, available := meminfo()
-	return []statusLine{
+	account := "signed_out"
+	agentState := "starting"
+	models := "0"
+	configLoaded := "0"
+	extra := make([]statusLine, 0, 5)
+	rt := a.runtimeStatus()
+	if rt != nil {
+		if rt.Account != "" {
+			account = rt.Account
+		}
+		if rt.AgentState != "" {
+			agentState = rt.AgentState
+		}
+		if rt.Models > 0 {
+			models = strconv.Itoa(rt.Models)
+		}
+		if rt.ConfigLoaded {
+			configLoaded = "1"
+		}
+		extra = append(extra,
+			statusLine{"remote_phase", rt.RemotePhase},
+			statusLine{"remote_signal", rt.RemoteSignal},
+			statusLine{"remote_peers", strconv.Itoa(rt.RemotePeers)},
+			statusLine{"remote_message", rt.RemoteMessage},
+			statusLine{"host_id", rt.HostID},
+		)
+	}
+	lines := []statusLine{
 		{"version", a.Version},
 		{"host_impl", "go"},
-		{"account", "signed_out"},
+		{"account", account},
 		{"server", "online"},
 		{"server_name", hostname()},
 		{"server_message", ""},
@@ -56,12 +120,13 @@ func (a *App) statusLines() []statusLine {
 		{"memory_available", strconv.FormatUint(available, 10)},
 		{"turn_limit", strconv.FormatUint(uint64(turnLimit(total)), 10)},
 		{"agent", a.AgentBin},
-		{"agent_state", "starting"},
-		{"config_loaded", "0"},
-		{"models", "0"},
+		{"agent_state", agentState},
+		{"config_loaded", configLoaded},
+		{"models", models},
 		{"model", ""},
 		{"uptime_s", strconv.FormatUint(a.uptimeS(), 10)},
 	}
+	return append(lines, extra...)
 }
 
 var lineBreaks = regexp.MustCompile(`[\r\n]+`)
