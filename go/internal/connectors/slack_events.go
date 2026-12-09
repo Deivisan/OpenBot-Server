@@ -58,6 +58,7 @@ type slackInboundMessage struct {
 	messageID        string // ts
 	authorID         string
 	authorName       string // "" — Slack events carry no name; the turn uses the id
+	placeName        string // "" — resolved by receiveSlackMessage for channels; the title uses the workspace
 	text             string // plainText: Slack markup stripped
 	mentionedUserIDs []string
 	files            []slackInboundFile

@@ -243,13 +243,19 @@ func (r *Registry) slackThreadFor(ctx context.Context, conn *MessagingConnection
 // slackLinkTitle builds the thread title for a Slack link (Bun
 // MessagingStore link titles, like telegramLinkTitle): the author
 // in a DM, "<place> · <first 80 chars>" in a channel, capped at 256
-// UTF-16 units.
+// UTF-16 units. The place is the conversations.info channel name
+// resolved by receiveSlackMessage ("#general"); when it never ran
+// (no Web API, a failed lookup, or a direct call) the workspace
+// name stands in, as before.
 func (r *Registry) slackLinkTitle(conn *MessagingConnection, msg *slackInboundMessage) string {
 	var title string
 	if msg.isDirect {
 		title = slackAuthorName(msg)
 	} else {
-		place := conn.WorkspaceName
+		place := msg.placeName
+		if place == "" {
+			place = conn.WorkspaceName
+		}
 		snippet := truncateUTF16(strings.TrimSpace(msg.text), 80)
 		if place != "" && snippet != "" {
 			title = place + " · " + snippet
@@ -357,6 +363,21 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	nameCtx, cancel := context.WithTimeout(ctx, slackReceiveNameTimeout)
 	msg.authorName = r.slackUserName(nameCtx, conn.WorkspaceID, msg.authorID)
 	cancel()
+	if !msg.isDirect {
+		// The channel name rides the link title (Bun #receive:
+		// placeName with the same 5s deadline, falling back to
+		// the channel id). A DM never looks it up — its title
+		// is the author name. Only a resolved "#name" is kept:
+		// a failed lookup answers the channel id, and the
+		// title falls back to the workspace name instead, as
+		// before (a deliberate deviation from Bun, whose title
+		// would carry the channel id).
+		placeCtx, cancel := context.WithTimeout(ctx, slackReceiveNameTimeout)
+		if name := r.slackPlaceName(placeCtx, conn.WorkspaceID, msg.channelID); name != msg.channelID {
+			msg.placeName = name
+		}
+		cancel()
+	}
 	if names := r.slackMentionNames(ctx, conn.WorkspaceID, msg.mentionedUserIDs); len(names) > 0 {
 		msg.text = slackWithMentionNames(msg.text, names)
 		text = slackWithMentionNames(text, names)
