@@ -85,6 +85,13 @@ var discordReactions = map[string]string{
 // through.
 type discordAPICall func(ctx context.Context, request json.RawMessage) (json.RawMessage, error)
 
+// discordAPICallWithFile is the relay file-call seam (Bun
+// ingress.discord with its file argument): the request is one JSON
+// DiscordApiRequest, the file rides the multipart `file` part. It
+// is the Registry.DiscordCallWithFile shape so the daemon wires
+// it straight through.
+type discordAPICallWithFile func(ctx context.Context, request json.RawMessage, file ingress.DiscordUploadFile) (json.RawMessage, error)
+
 // discordButton is one button on a Discord message (Bun
 // DiscordButton): the action is the host-side kind, the token is
 // the registry token, the style is the Discord button style.
@@ -115,8 +122,14 @@ type DiscordDriver struct {
 	guildName string
 	appID     string
 	callAPI   discordAPICall
-	logf      func(format string, args ...any)
-	sleep     func(ctx context.Context, d time.Duration) error
+	// callFileAPI carries one Discord API call with a file (Bun
+	// ingress.discord with its file argument); nil means no
+	// Discord file-call path exists and every upload fails
+	// honestly. It is wired by the registry from
+	// Registry.DiscordCallWithFile.
+	callFileAPI discordAPICallWithFile
+	logf        func(format string, args ...any)
+	sleep       func(ctx context.Context, d time.Duration) error
 	// downloadClient performs attachment downloads; nil uses
 	// discordDefaultDownloadClient. downloadBaseURL overrides the
 	// CDN trust check (tests point it at a fake origin); "" means
@@ -167,8 +180,26 @@ func (d *DiscordDriver) Send(ctx context.Context, msg OutgoingMessage) (string, 
 // over 5_000 ms is logged. The error type comes from
 // ingress.DiscordCall, which decodes the relay error body.
 func (d *DiscordDriver) call(ctx context.Context, request map[string]any) (json.RawMessage, error) {
-	if d.callAPI == nil {
-		return nil, fmt.Errorf("discord: no Discord call wired for guild %s", d.guildID)
+	return d.callFile(ctx, request, nil)
+}
+
+// callWithFile sends one DiscordApiRequest carrying a file, with
+// the same rate-limit retry as call (Bun #call retries uploads
+// too — upload and postFileWithText both go through it).
+func (d *DiscordDriver) callWithFile(ctx context.Context, request map[string]any, file ingress.DiscordUploadFile) (json.RawMessage, error) {
+	return d.callFile(ctx, request, &file)
+}
+
+// callFile is call/callWithFile with the file optional: a nil file
+// sends the request JSON, a file sends it as the multipart
+// `request` part with the file as the `file` part.
+func (d *DiscordDriver) callFile(ctx context.Context, request map[string]any, file *ingress.DiscordUploadFile) (json.RawMessage, error) {
+	if file == nil {
+		if d.callAPI == nil {
+			return nil, fmt.Errorf("discord: no Discord call wired for guild %s", d.guildID)
+		}
+	} else if d.callFileAPI == nil {
+		return nil, fmt.Errorf("discord: no Discord file call wired for guild %s", d.guildID)
 	}
 	raw, err := json.Marshal(request)
 	if err != nil {
@@ -176,7 +207,13 @@ func (d *DiscordDriver) call(ctx context.Context, request map[string]any) (json.
 	}
 	var lastErr error
 	for attempt := 0; attempt <= discordRateLimitRetries; attempt++ {
-		res, err := d.callAPI(ctx, raw)
+		var res json.RawMessage
+		var err error
+		if file == nil {
+			res, err = d.callAPI(ctx, raw)
+		} else {
+			res, err = d.callFileAPI(ctx, raw, *file)
+		}
 		if err == nil {
 			return res, nil
 		}

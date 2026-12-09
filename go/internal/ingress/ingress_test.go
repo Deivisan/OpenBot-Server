@@ -134,8 +134,9 @@ type fakeSignal struct {
 }
 
 type discordCallRecord struct {
-	auth string
-	body []byte
+	auth        string
+	contentType string
+	body        []byte
 }
 
 func newFakeSignal(t *testing.T) *fakeSignal {
@@ -152,7 +153,7 @@ func newFakeSignal(t *testing.T) *fakeSignal {
 		if r.URL.Path == discordAPIPath {
 			body, _ := io.ReadAll(r.Body)
 			f.mu.Lock()
-			f.discordCalls = append(f.discordCalls, discordCallRecord{auth: r.Header.Get("Authorization"), body: body})
+			f.discordCalls = append(f.discordCalls, discordCallRecord{auth: r.Header.Get("Authorization"), contentType: r.Header.Get("Content-Type"), body: body})
 			status := f.discordStatus
 			f.mu.Unlock()
 			if status == 0 {

@@ -136,6 +136,7 @@ func (r *Registry) discordDriverFor(conn *MessagingConnection) *DiscordDriver {
 // held (completeGrant registers the driver while holding it).
 func (r *Registry) discordDriverForLocked(conn *MessagingConnection) *DiscordDriver {
 	driver := NewDiscordDriver(conn.WorkspaceID, conn.WorkspaceName, r.discordAppIDs[conn.WorkspaceID], r.DiscordCall, r.Logf)
+	driver.callFileAPI = r.DiscordCallWithFile
 	driver.downloadClient = r.DiscordDownloadClient
 	driver.downloadBaseURL = r.DiscordDownloadBaseURL
 	return driver

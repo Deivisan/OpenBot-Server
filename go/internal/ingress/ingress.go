@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"sync"
 	"time"
 
@@ -1066,16 +1068,40 @@ func (in *Ingress) waitDiscordSession(ctx context.Context) (*discordSession, err
 	}
 }
 
+// DiscordUploadFile is one file carried by a Discord API call
+// (Bun DiscordUploadFile, messaging-types.ts): the raw bytes and
+// their MIME type. The relay sends it as the `file` part of a
+// multipart form; the real filename travels in the request JSON,
+// not the part name.
+type DiscordUploadFile struct {
+	Bytes    []byte
+	MIMEType string
+}
+
 // DiscordCall performs one Discord API call through the relay
 // (Bun SignalIngress.discord): it waits for a discord-session,
 // then POSTs the JSON request to the session URL with the session
 // token as Bearer, up to defaultDiscordCallTimeout. The request
 // is the DiscordApiRequest JSON ({op, ...}); the response is the
 // decoded answer JSON. A non-2xx answer is an error carrying the
-// HTTP status; the body is never logged. File upload (Bun's
-// multipart form) is not supported yet — the Discord transport
-// lane adds it when it needs to send files.
+// HTTP status; the body is never logged. A call carrying a file
+// goes through DiscordCallWithFile instead.
 func (in *Ingress) DiscordCall(ctx context.Context, request json.RawMessage) (json.RawMessage, error) {
+	return in.discordCall(ctx, request, nil)
+}
+
+// DiscordCallWithFile performs one Discord API call carrying a
+// file (Bun SignalIngress.discord with its file argument): the
+// request JSON rides the `request` part and the file rides the
+// `file` part of a multipart form, named "file" like Bun's Blob
+// upload, with the file MIME type as the part content type. The
+// content-type: application/json header is only sent on the JSON
+// path — the multipart writer sets its own boundary header.
+func (in *Ingress) DiscordCallWithFile(ctx context.Context, request json.RawMessage, file DiscordUploadFile) (json.RawMessage, error) {
+	return in.discordCall(ctx, request, &file)
+}
+
+func (in *Ingress) discordCall(ctx context.Context, request json.RawMessage, file *DiscordUploadFile) (json.RawMessage, error) {
 	if !json.Valid(request) {
 		return nil, errors.New("ingress: discord call request is not valid JSON")
 	}
@@ -1088,12 +1114,48 @@ func (in *Ingress) DiscordCall(ctx context.Context, request json.RawMessage) (js
 	}
 	callCtx, cancel := context.WithTimeout(ctx, defaultDiscordCallTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, sess.url, bytes.NewReader(request))
+	var reqBody io.Reader
+	contentType := "application/json"
+	if file != nil {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		requestPart, err := w.CreateFormField("request")
+		if err != nil {
+			return nil, err
+		}
+		if _, err := requestPart.Write(request); err != nil {
+			return nil, err
+		}
+		mimeType := file.MIMEType
+		if mimeType == "" {
+			// A Bun Blob with no type uploads as
+			// application/octet-stream.
+			mimeType = "application/octet-stream"
+		}
+		header := make(textproto.MIMEHeader)
+		header.Set("Content-Disposition", `form-data; name="file"; filename="file"`)
+		header.Set("Content-Type", mimeType)
+		filePart, err := w.CreatePart(header)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := filePart.Write(file.Bytes); err != nil {
+			return nil, err
+		}
+		if err := w.Close(); err != nil {
+			return nil, err
+		}
+		reqBody = &buf
+		contentType = w.FormDataContentType()
+	} else {
+		reqBody = bytes.NewReader(request)
+	}
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, sess.url, reqBody)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+sess.token)
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("ingress: discord call unreachable: %w", err)

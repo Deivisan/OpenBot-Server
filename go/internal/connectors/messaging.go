@@ -363,6 +363,14 @@ type Registry struct {
 	// ingress.Ingress.DiscordCall; nil means no Discord call path
 	// exists and the driver fails every call.
 	DiscordCall func(ctx context.Context, request json.RawMessage) (json.RawMessage, error)
+	// DiscordCallWithFile performs one Discord API call carrying a
+	// file through the relay (Bun: ingress.discord with its file
+	// argument — the request JSON rides the `request` part, the
+	// file the `file` part). The daemon wires it from
+	// ingress.Ingress.DiscordCallWithFile; nil means no Discord
+	// file-call path exists and the driver fails every upload
+	// honestly.
+	DiscordCallWithFile func(ctx context.Context, request json.RawMessage, file ingress.DiscordUploadFile) (json.RawMessage, error)
 	// DiscordDownloadClient performs Discord CDN attachment
 	// downloads (tests point it at a fake origin); nil uses the
 	// driver's default manual-redirect client. DiscordDownloadBaseURL
