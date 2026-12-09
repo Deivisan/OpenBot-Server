@@ -445,6 +445,15 @@ type Registry struct {
 	// through it. Memory-only; a workspace without one parses as
 	// if the bot id were unknown.
 	slackBotIDs map[string]string
+	// slackIdentifyRetries holds one pending identify retry per
+	// workspace (Bun's 30s setTimeout in #startConnection): the
+	// cancel stops the wait. Memory-only; a workspace has at most
+	// one (see slack_identify_retry.go).
+	slackIdentifyRetries map[string]*slackIdentifyRetry
+	// slackIdentifySleep waits out the identify retry delay; nil
+	// means the real ctx-aware wait. Tests set it to drive the
+	// timer without sleeping 30s. The daemon leaves it nil.
+	slackIdentifySleep func(ctx context.Context, d time.Duration) error
 	// slackAppIDs holds the Slack app id of each workspace, opened
 	// from the grant and restored from the credential store (Bun
 	// identity.appId): the transport checks interactivity payloads
@@ -522,26 +531,27 @@ type TelegramDeliveryRecord struct {
 // NewRegistry builds an empty registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		connections:         map[Platform]map[string]*MessagingConnection{},
-		drivers:             map[Platform]map[string]Driver{},
-		pages:               map[string]pendingPage{},
-		grants:              map[string]string{},
-		pendingGrants:       map[string]pendingGrant{},
-		tokens:              map[Platform]map[string]string{},
-		telegramChats:       map[string]*telegramChatState{},
-		telegramApprovals:   map[string]*telegramPendingApproval{},
-		telegramStops:       map[string]*telegramPendingStop{},
-		telegramTurnOrigins: map[string]telegramTurnOrigin{},
-		slackBotIDs:         map[string]string{},
-		slackAppIDs:         map[string]string{},
-		discordAppIDs:       map[string]string{},
-		slackTurnOrigins:    map[string]slackTurnOrigin{},
-		slackStops:          map[string]*slackPendingStop{},
-		slackSeen:           map[string]struct{}{},
-		discordTurnOrigins:  map[string]discordTurnOrigin{},
-		discordStops:        map[string]*discordPendingStop{},
-		discordSeen:         map[string]struct{}{},
-		discordGiven:        map[string]struct{}{},
+		connections:          map[Platform]map[string]*MessagingConnection{},
+		drivers:              map[Platform]map[string]Driver{},
+		pages:                map[string]pendingPage{},
+		grants:               map[string]string{},
+		pendingGrants:        map[string]pendingGrant{},
+		tokens:               map[Platform]map[string]string{},
+		telegramChats:        map[string]*telegramChatState{},
+		telegramApprovals:    map[string]*telegramPendingApproval{},
+		telegramStops:        map[string]*telegramPendingStop{},
+		telegramTurnOrigins:  map[string]telegramTurnOrigin{},
+		slackBotIDs:          map[string]string{},
+		slackIdentifyRetries: map[string]*slackIdentifyRetry{},
+		slackAppIDs:          map[string]string{},
+		discordAppIDs:        map[string]string{},
+		slackTurnOrigins:     map[string]slackTurnOrigin{},
+		slackStops:           map[string]*slackPendingStop{},
+		slackSeen:            map[string]struct{}{},
+		discordTurnOrigins:   map[string]discordTurnOrigin{},
+		discordStops:         map[string]*discordPendingStop{},
+		discordSeen:          map[string]struct{}{},
+		discordGiven:         map[string]struct{}{},
 	}
 }
 
@@ -1027,12 +1037,15 @@ func (r *Registry) completeGrant(ctx context.Context, platform Platform, pending
 	// Learn the bot id and app id from Slack (Bun identify at
 	// connection start): the grant never carries the bot id, and
 	// without it messages addressed to the bot by id never reach
-	// an agent. Best-effort — a failure only logs and the
-	// connection keeps the grant's ids; there is no 30s retry
-	// loop yet (see slack_identify.go).
+	// an agent. A transient failure arms the 30s retry and reports
+	// "reconnecting" (Bun #startConnection); a terminal auth error
+	// reports "invalid_token" with no retry.
 	if platform == PlatformSlack {
-		if _, err := r.IdentifySlack(ctx, conn.WorkspaceID); err != nil && r.Logf != nil {
-			r.Logf("slack identify for workspace=%s failed: %v", conn.WorkspaceID, err)
+		if _, err := r.IdentifySlack(ctx, conn.WorkspaceID); err != nil {
+			if r.Logf != nil {
+				r.Logf("slack identify for workspace=%s failed: %v", conn.WorkspaceID, err)
+			}
+			r.handleSlackIdentifyFailure(conn.WorkspaceID, err)
 		}
 	}
 	return true, nil
@@ -1083,6 +1096,13 @@ func (r *Registry) Disconnect(ctx context.Context, platform Platform, workspaceI
 	delete(r.drivers[platform], workspaceID)
 	delete(r.tokens[platform], workspaceID)
 	delete(r.slackAppIDs, workspaceID)
+	// The bot id was learned from the revoked token: it goes with
+	// the connection, so a later re-connect re-identifies instead
+	// of trusting a stale id. A pending identify retry goes too —
+	// its next wake would find no connection and exit, but
+	// cancelling here stops the wait at once instead of in 30s.
+	delete(r.slackBotIDs, workspaceID)
+	r.cancelSlackIdentifyRetryLocked(workspaceID)
 	return nil
 }
 

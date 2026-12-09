@@ -15,12 +15,13 @@ import (
 // transport checks interactivity and event bodies against.
 //
 // Bun runs identify when a connection starts (#startConnection):
-// on failure it retries after 30s and reports "reconnecting"
-// (IDENTIFY_RETRY_MS), never a degraded link. The Go host has no
-// such retry loop, so IdentifySlack is best-effort at the two
+// on a transient failure it retries after 30s and reports
+// "reconnecting" (IDENTIFY_RETRY_MS); an auth error reports
+// "invalid_token" with no retry. The Go host mirrors that in
+// slack_identify_retry.go: IdentifySlack is best-effort at the two
 // moments a connection starts here — completeGrant and the daemon's
-// post-Load IdentifySlackAll — and a failure only logs, keeping the
-// grant's ids (the documented gap: no 30s retry yet).
+// post-Load IdentifySlackAll — and a failure arms the retry (or the
+// terminal state) instead of only logging.
 
 // SlackIdentity is the Bun ConnectionIdentity: what identify
 // learned about one workspace.
@@ -135,20 +136,34 @@ func (r *Registry) IdentifySlack(ctx context.Context, workspaceID string) (Slack
 		conn.WorkspaceName = identity.WorkspaceName
 		conn.BotUserID = &identity.BotUserID
 		conn.MissingScopes = identity.MissingScopes
+		// A retry that just succeeded restores the live state (Bun
+		// #startConnection reports "connected" after identify).
+		// Only the retry's own "reconnecting" is restored, never
+		// another state like "rate_limited".
+		if conn.State == "reconnecting" {
+			conn.State = "connected"
+		}
 		driver = r.slackDriverForLocked(conn)
 	}
 	r.mu.Unlock()
 	if driver != nil {
 		r.RegisterDriver(driver.workspaceID, driver)
 	}
+	// A fresh identify that succeeds supersedes any pending retry
+	// for the workspace (a new grant, or the retry loop's own
+	// attempt): the waiting goroutine exits on cancellation.
+	r.cancelSlackIdentifyRetry(identity.WorkspaceID)
 	return identity, nil
 }
 
 // IdentifySlackAll identifies every connected Slack workspace,
 // best-effort: one workspace's failure is logged and never aborts
-// the others. The daemon runs it once after Load restores the
-// connections (Bun identifies at connection start; the Go host has
-// no per-connection start hook, so startup is the moment).
+// the others. A transient failure arms the 30s retry for that
+// workspace (Bun #startConnection); a terminal auth error reports
+// "invalid_token" with no retry. The daemon runs it once after Load
+// restores the connections (Bun identifies at connection start; the
+// Go host has no per-connection start hook, so startup is the
+// moment).
 func (r *Registry) IdentifySlackAll(ctx context.Context) {
 	r.mu.Lock()
 	workspaces := make([]string, 0, len(r.connections[PlatformSlack]))
@@ -157,8 +172,11 @@ func (r *Registry) IdentifySlackAll(ctx context.Context) {
 	}
 	r.mu.Unlock()
 	for _, workspaceID := range workspaces {
-		if _, err := r.IdentifySlack(ctx, workspaceID); err != nil && r.Logf != nil {
-			r.Logf("slack identify for workspace=%s failed: %v", workspaceID, err)
+		if _, err := r.IdentifySlack(ctx, workspaceID); err != nil {
+			if r.Logf != nil {
+				r.Logf("slack identify for workspace=%s failed: %v", workspaceID, err)
+			}
+			r.handleSlackIdentifyFailure(workspaceID, err)
 		}
 	}
 }
