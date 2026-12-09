@@ -371,7 +371,8 @@ func TestQueueEditRoute(t *testing.T) {
 	}
 
 	// begin decodes to the driver and answers the snapshot through.
-	if res := dispatch(`{"action":"begin","deliveryId":"d1","editId":"e1"}`); res.Status != 200 {
+	res := dispatch(`{"action":"begin","deliveryId":"d1","editId":"e1"}`)
+	if res.Status != 200 {
 		t.Fatalf("begin status = %d, want 200 (%v)", res.Status, res.Body)
 	}
 	if len(driver.calls) == 0 || driver.calls[len(driver.calls)-1] != "queue-edit" {
