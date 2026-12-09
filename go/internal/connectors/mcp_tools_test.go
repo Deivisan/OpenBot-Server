@@ -43,8 +43,8 @@ func mcpToolByName(t *testing.T, r *Registry, name string) mcp.Tool {
 func TestMessagingMCPToolsCatalog(t *testing.T) {
 	r := NewRegistry()
 	tools := r.MessagingMCPTools()
-	if len(tools) != 2 {
-		t.Fatalf("tools = %d, want 2 (messaging_list_places and messaging_post have producers)", len(tools))
+	if len(tools) != 3 {
+		t.Fatalf("tools = %d, want 3 (messaging_list_places, messaging_history, and messaging_post have producers)", len(tools))
 	}
 	tool := tools[0]
 	if tool.Name != "messaging_list_places" {
@@ -64,6 +64,24 @@ func TestMessagingMCPToolsCatalog(t *testing.T) {
 		t.Fatalf("additionalProperties = %v, want false", schema["additionalProperties"])
 	}
 	tool = tools[1]
+	if tool.Name != "messaging_history" {
+		t.Fatalf("tool = %q, want messaging_history", tool.Name)
+	}
+	if tool.Description == "" || !strings.Contains(tool.Description, "Read the newest messages of this external chat's place") {
+		t.Fatalf("description = %q, want the Bun text", tool.Description)
+	}
+	schema = tool.InputSchema
+	if schema["type"] != "object" {
+		t.Fatalf("schema type = %v, want object", schema["type"])
+	}
+	required, _ := schema["required"].([]any)
+	if len(required) != 2 || required[0] != "connection" || required[1] != "place" {
+		t.Fatalf("required = %v, want [connection place]", required)
+	}
+	if schema["additionalProperties"] != false {
+		t.Fatalf("additionalProperties = %v, want false", schema["additionalProperties"])
+	}
+	tool = tools[2]
 	if tool.Name != "messaging_post" {
 		t.Fatalf("tool = %q, want messaging_post", tool.Name)
 	}
@@ -74,7 +92,7 @@ func TestMessagingMCPToolsCatalog(t *testing.T) {
 	if schema["type"] != "object" {
 		t.Fatalf("schema type = %v, want object", schema["type"])
 	}
-	required, _ := schema["required"].([]any)
+	required, _ = schema["required"].([]any)
 	if len(required) != 2 || required[0] != "connection" || required[1] != "place" {
 		t.Fatalf("required = %v, want [connection place]", required)
 	}

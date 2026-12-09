@@ -277,6 +277,123 @@ func (d *DiscordDriver) ListMessages(ctx context.Context, channelID, after strin
 	return decodeDiscordHistory(raw)
 }
 
+// discordRecentWindows mirrors Bun RECENT_WINDOWS_MS
+// (discord-driver.ts): the channel read tries the last hour, then
+// the last day, then the last week.
+var discordRecentWindows = []time.Duration{time.Hour, 24 * time.Hour, 7 * 24 * time.Hour}
+
+// discordRecentCalls mirrors Bun RECENT_CALLS (discord-driver.ts):
+// at most 6 listMessages calls across all windows.
+const discordRecentCalls = 6
+
+// discordNoRecentMessages is the Bun note for a channel with no
+// messages in the last 7 days (discord-driver.ts).
+const discordNoRecentMessages = "This Discord channel has no messages from the last 7 days. OpenBot reads only the last 7 days of a Discord channel."
+
+// discordLeftOutNote is the Bun note for the messages a channel
+// read could not decode (discord-driver.ts).
+func discordLeftOutNote(leftOut int) string {
+	return fmt.Sprintf("OpenBot could not read %d of this channel's messages.", leftOut)
+}
+
+// Recent returns the newest messages of a channel (Bun
+// DiscordAdapter.recent with a null thread key, discord-driver.ts):
+// windowed listMessages reads (1h, then 24h, then 7d), at most 6
+// calls, keeping the messages with content; bot posts stay, named
+// "<name> (bot)". The note names the empty case (no messages in
+// the last 7 days) or the messages left out. The entries are
+// oldest first, newest `limit` kept. A lookup failure is an error.
+func (d *DiscordDriver) Recent(ctx context.Context, channelID string, limit int) ([]discordHistoryEntry, string, error) {
+	now := time.Now().UnixMilli()
+	var visible []discordHistoryMessage
+	leftOut := 0
+	none := false
+	calls := 0
+	for wi, window := range discordRecentWindows {
+		read := []discordHistoryMessage{}
+		cursor := strconv.FormatInt(discordSnowflakeAt(now-int64(window/time.Millisecond))-1, 10)
+		complete := false
+		for calls < discordRecentCalls && !complete {
+			calls++
+			batch, err := d.ListMessages(ctx, channelID, cursor)
+			if err != nil {
+				return nil, "", err
+			}
+			read = append(read, batch...)
+			complete = len(batch) == 0 || len(batch) < discordListMessagesLimit
+			if len(batch) > 0 {
+				cursor = batch[len(batch)-1].id
+			}
+		}
+		if !complete && visible != nil {
+			break
+		}
+		visible = filterDiscordHistoryVisible(read)
+		leftOut = len(read) - len(visible)
+		none = complete && len(read) == 0 && wi == len(discordRecentWindows)-1
+		if !complete || len(visible) >= limit || calls >= discordRecentCalls {
+			break
+		}
+	}
+	if visible == nil {
+		return []discordHistoryEntry{}, "", nil
+	}
+	sort.Slice(visible, func(i, j int) bool {
+		left, _ := discordSnowflakeNum(visible[i].id)
+		right, _ := discordSnowflakeNum(visible[j].id)
+		return left < right
+	})
+	entries := discordRecentEntries(visible)
+	if len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	switch {
+	case none:
+		return entries, discordNoRecentMessages, nil
+	case leftOut > 0 && len(entries) < limit:
+		return entries, discordLeftOutNote(leftOut), nil
+	default:
+		return entries, "", nil
+	}
+}
+
+// filterDiscordHistoryVisible keeps the messages with content (Bun
+// hasContent in discord-driver.ts).
+func filterDiscordHistoryVisible(messages []discordHistoryMessage) []discordHistoryMessage {
+	visible := make([]discordHistoryMessage, 0, len(messages))
+	for _, msg := range messages {
+		if discordHistoryHasContent(msg) {
+			visible = append(visible, msg)
+		}
+	}
+	return visible
+}
+
+// discordRecentEntries maps relay history messages to tool entries
+// (Bun DiscordAdapter.#entries, discord-driver.ts): messages with
+// content stay, bot posts are named "<name> (bot)", files ride as
+// names (paths only after a download, which the tool never does).
+func discordRecentEntries(messages []discordHistoryMessage) []discordHistoryEntry {
+	out := make([]discordHistoryEntry, 0, len(messages))
+	for _, msg := range messages {
+		if !discordHistoryHasContent(msg) {
+			continue
+		}
+		name := msg.authorName
+		if msg.authorIsBot {
+			name += " (bot)"
+		}
+		out = append(out, discordHistoryEntry{
+			id:         msg.id,
+			authorName: name,
+			files:      msg.attachments,
+			text:       discordContextText(discordPlainText(msg.content), msg.attachments, msg.embeds, msg.forwarded),
+			sentAt:     msg.sentAt,
+		})
+	}
+	return out
+}
+
 // History returns the messages before beforeID that a turn may
 // still give files from (Bun DiscordAdapter.history), in
 // ascending id order: the 15-minute window, last 10, for a
