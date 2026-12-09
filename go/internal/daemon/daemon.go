@@ -169,6 +169,11 @@ func New(cfg Config) (*Daemon, error) {
 		if cfg.Account != nil {
 			svc.Messaging.Authorizer = cfg.Account
 		}
+		// Slack disconnect revokes the bot token via auth.revoke
+		// (best-effort, warned on failure) before clearing the
+		// sealed store.
+		svc.Messaging.SlackAPI = connectors.NewSlackWebAPI()
+		svc.Messaging.Logf = d.logf
 		// Restore a token saved on disk (Bun-written files included);
 		// non-fatal like the Bun load, which catches and warns.
 		if err := svc.GitHub.Load(context.Background()); err != nil {
