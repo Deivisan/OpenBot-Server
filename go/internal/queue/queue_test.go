@@ -435,3 +435,51 @@ func TestIsBusy(t *testing.T) {
 		t.Fatal("drained queue is not busy")
 	}
 }
+
+func TestCancelByThread(t *testing.T) {
+	rt := NewRuntime(nil)
+	ctx := context.Background()
+	a1 := testEntry("d1")
+	a1.ThreadID = "th-a"
+	a2 := testEntry("d2")
+	a2.ThreadID = "th-a"
+	b1 := testEntry("d3")
+	b1.ThreadID = "th-b"
+	legacy := testEntry("d4") // recorded before the link: no thread
+	rt.Enqueue(ctx, "a1", a1)
+	rt.Enqueue(ctx, "a1", a2)
+	rt.Enqueue(ctx, "a1", b1)
+	rt.Enqueue(ctx, "a1", legacy)
+	if !rt.MarkRunning(ctx, "a1", "d1") {
+		t.Fatal("mark running d1")
+	}
+
+	// Only the queued entry of th-a goes: the running head stays (the
+	// caller interrupts it separately) and the other thread plus the
+	// unlinked entry are untouched.
+	if n := rt.CancelByThread(ctx, "a1", "th-a"); n != 1 {
+		t.Fatalf("cancelled = %d, want 1", n)
+	}
+	snap := rt.Snapshot(ctx, "a1")
+	if len(snap.Deliveries) != 3 {
+		t.Fatalf("want 3 deliveries left, got %d", len(snap.Deliveries))
+	}
+	for _, d := range snap.Deliveries {
+		if d.ID == "d2" {
+			t.Fatal("d2 (queued, th-a) must be gone")
+		}
+	}
+	if n := rt.CancelByThread(ctx, "a1", ""); n != 0 {
+		t.Fatalf("empty thread cancelled = %d, want 0", n)
+	}
+	if n := rt.CancelByThread(ctx, "a1", "th-nope"); n != 0 {
+		t.Fatalf("unknown thread cancelled = %d, want 0", n)
+	}
+	if n := rt.CancelByThread(ctx, "a1", "th-b"); n != 1 {
+		t.Fatalf("cancelled = %d, want 1", n)
+	}
+	snap = rt.Snapshot(ctx, "a1")
+	if len(snap.Deliveries) != 2 {
+		t.Fatalf("want 2 deliveries left, got %d", len(snap.Deliveries))
+	}
+}

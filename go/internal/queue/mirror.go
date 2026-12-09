@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 )
@@ -23,6 +24,7 @@ const queueDeliveriesSchema = `CREATE TABLE IF NOT EXISTS projection_queue_deliv
 	reply_to_message_id TEXT,
 	status TEXT NOT NULL,
 	position INTEGER NOT NULL,
+	thread_id TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	PRIMARY KEY (agent_id, delivery_id)
 );`
@@ -74,6 +76,29 @@ func (m *Mirror) EnsureSchema(ctx context.Context) error {
 	if _, err := m.db.Exec(ctx, queueFinishedEditsSchema); err != nil {
 		return fmt.Errorf("queue: mirror ensure finished edits schema: %w", err)
 	}
+	if err := m.ensureThreadColumn(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureThreadColumn adds thread_id to a mirror table created before
+// the column existed (databases from before the entry→task link carry
+// the old schema). A missing table is left alone — a bare read must
+// not create one. The duplicate-column failure is the steady state
+// once the column exists, so it is swallowed like the no-such-table
+// check in teamapi (isNoSuchTable).
+func (m *Mirror) ensureThreadColumn(ctx context.Context) error {
+	exists, err := m.db.TableExists(ctx, "projection_queue_deliveries")
+	if err != nil {
+		return fmt.Errorf("queue: mirror thread column check: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	if _, err := m.db.Exec(ctx, `ALTER TABLE projection_queue_deliveries ADD COLUMN thread_id TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("queue: mirror add thread column: %w", err)
+	}
 	return nil
 }
 
@@ -115,9 +140,16 @@ func (m *Mirror) Load(ctx context.Context, agentID string) ([]Entry, error) {
 	if !exists {
 		return nil, nil
 	}
+	// A table from before the entry→task link has no thread_id
+	// column yet: migrate it here, so the SELECT below does not fail
+	// with "no such column" on the first read of an upgraded host.
+	// This only alters an existing table; it never creates one.
+	if err := m.ensureThreadColumn(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := m.db.Query(ctx,
 		`SELECT delivery_id, message_id, client_message_id, text, attachments_json,
-		        attachment_draft_ids_json, reply_to_message_id, status, position, created_at
+		        attachment_draft_ids_json, reply_to_message_id, status, position, thread_id, created_at
 		 FROM projection_queue_deliveries WHERE agent_id = ?
 		 ORDER BY position ASC, delivery_id ASC`, agentID)
 	if err != nil {
@@ -142,12 +174,12 @@ func (m *Mirror) Insert(ctx context.Context, agentID string, e Entry) error {
 	if _, err := m.db.Exec(ctx,
 		`INSERT OR REPLACE INTO projection_queue_deliveries
 		 (agent_id, delivery_id, message_id, client_message_id, text, attachments_json,
-		  attachment_draft_ids_json, reply_to_message_id, status, position, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
-		  (SELECT COALESCE(MAX(position), 0) + 1 FROM projection_queue_deliveries WHERE agent_id = ?), ?)`,
+		  attachment_draft_ids_json, reply_to_message_id, status, position, thread_id, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		  (SELECT COALESCE(MAX(position), 0) + 1 FROM projection_queue_deliveries WHERE agent_id = ?), ?, ?)`,
 		agentID, e.ID, e.MessageID, nullable(e.ClientMessageID), e.Text,
 		jsonText(atts), jsonText(drafts), nullable(e.ReplyToMessageID), e.Status,
-		agentID, e.CreatedAt); err != nil {
+		e.ThreadID, agentID, e.CreatedAt); err != nil {
 		return fmt.Errorf("queue: mirror insert: %w", err)
 	}
 	return nil
@@ -308,6 +340,7 @@ func entryFromRow(row map[string]any) Entry {
 		ReplyToMessageID:   reply,
 		Status:             StatusQueued,
 		Editing:            false,
+		ThreadID:           rowString(row, "thread_id"),
 		CreatedAt:          rowString(row, "created_at"),
 		Body:               rebuildBody(text, drafts, reply, client),
 	}

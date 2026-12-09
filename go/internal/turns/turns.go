@@ -932,6 +932,9 @@ func (d *Driver) SendTask(ctx context.Context, agentID, taskID, text, clientMess
 // enqueueSend queues one message when the agent is busy: the delivery
 // id and message id are fresh uuids (the client id, when a valid
 // identifier, becomes the message id, Rust build_queued_entry parity).
+// The entry carries the task's thread id (Bun queuedTaskMessages):
+// StopTask cancels the thread's queued entries, and the worker runs
+// the entry on its own thread instead of the agent's current one.
 func (d *Driver) enqueueSend(ctx context.Context, agentID, threadID, text, clientMessageID string) (map[string]any, error) {
 	d.queueMu.Lock()
 	rt := d.queueRT
@@ -945,10 +948,10 @@ func (d *Driver) enqueueSend(ctx context.Context, agentID, threadID, text, clien
 	}
 	body, _ := json.Marshal(map[string]any{"text": text})
 	entry := queue.NewEntry(newUUID(), messageID, text, body)
+	entry.ThreadID = threadID
 	position := rt.Enqueue(ctx, agentID, entry)
 	d.emitQueueChanged(ctx, agentID)
 	d.EnsureQueueWorker(ctx, agentID)
-	_ = threadID // the worker resolves the agent's current thread at run time
 	return map[string]any{
 		"messageId": entry.MessageID,
 		"deliveries": []any{map[string]any{
@@ -958,8 +961,17 @@ func (d *Driver) enqueueSend(ctx context.Context, agentID, threadID, text, clien
 	}, nil
 }
 
-// StopTask cancels the task's active turn, if any (Rust `stop` parity:
-// the stop answers {} whether or not a turn was running).
+// StopTask cancels the task's queued messages and its active turn, if
+// any (Bun #stopTask parity: cancelQueuedMessage for every
+// queuedTaskMessages of the task, then interrupt the turn). The stop
+// answers nil whether or not a turn was running (Rust `stop` parity).
+// The queued cancel runs before the interrupt, so a drain worker that
+// wakes on the freed slot cannot pick up an entry the stop just
+// removed; a running entry is never cancelled, only interrupted. One
+// queue-changed goes out when the cancel removed anything — the
+// interrupt alone already emits the turn-completed frame, so a stop
+// that changed no queue entry emits nothing (driver convention: no
+// event for a no-op).
 func (d *Driver) StopTask(ctx context.Context, agentID, taskID string) error {
 	if _, found, err := d.store.Agent(ctx, agentID); err != nil {
 		return err
@@ -974,8 +986,18 @@ func (d *Driver) StopTask(ctx context.Context, agentID, taskID string) error {
 	if err != nil {
 		return err
 	}
+	d.queueMu.Lock()
+	rt := d.queueRT
+	d.queueMu.Unlock()
+	cancelled := 0
+	if rt != nil {
+		cancelled = rt.CancelByThread(ctx, agentID, threadID)
+	}
 	if activeTurnID != nil {
 		d.Interrupt(agentID)
+	}
+	if cancelled > 0 {
+		d.emitQueueChanged(ctx, agentID)
 	}
 	return nil
 }
@@ -1658,7 +1680,9 @@ func stringOrNil(s *string) string {
 // --- queue.Runner -----------------------------------------------------------
 
 // RunTurn runs one queued entry's turn (queue.Runner). The thread is
-// the agent's current thread (agent id when the agent has none, Rust
+// the entry's own thread (Bun: each queued delivery belongs to its
+// task); entries recorded before the entry→task link fall back to the
+// agent's current thread (agent id when the agent has none, Rust
 // send_chat parity). The outcome mapping is the worker's contract: a
 // failed turn reports its error AND ReportedError (the driver already
 // emitted the error + turn-completed frames, so the worker must not
@@ -1672,9 +1696,13 @@ func (d *Driver) RunTurn(ctx context.Context, agentID string, entry queue.Entry)
 			text, _ = body["text"].(string)
 		}
 	}
-	threadID, err := d.store.RequireAgent(ctx, agentID)
-	if err != nil || threadID == "" {
-		threadID = agentID
+	threadID := entry.ThreadID
+	if threadID == "" {
+		var err error
+		threadID, err = d.store.RequireAgent(ctx, agentID)
+		if err != nil || threadID == "" {
+			threadID = agentID
+		}
 	}
 	timeout := queue.QueuedTurnTimeout(entry.Body) / 2
 	opts := RunOptions{Timeout: timeout}

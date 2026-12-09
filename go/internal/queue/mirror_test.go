@@ -327,3 +327,71 @@ func TestMirrorLoadFinishedEditsWithoutTableIsEmpty(t *testing.T) {
 		t.Fatal("a bare load must not create the finished edits table")
 	}
 }
+
+func TestMirrorThreadIDRoundTrip(t *testing.T) {
+	m := testMirror(t)
+	ctx := context.Background()
+	e := NewEntry("d1", "m-d1", "threaded", nil)
+	e.ThreadID = "th-a"
+	if err := m.Insert(ctx, "a1", e); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	entries, err := m.Load(ctx, "a1")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(entries) != 1 || entries[0].ThreadID != "th-a" {
+		t.Fatalf("loaded = %+v, want one entry with ThreadID th-a", entries)
+	}
+}
+
+func TestMirrorMigratesThreadColumn(t *testing.T) {
+	m := testMirror(t)
+	ctx := context.Background()
+	// A database from before the entry→task link: the old table
+	// without thread_id, with one row already in it.
+	if _, err := m.db.Exec(ctx, `CREATE TABLE projection_queue_deliveries (
+		agent_id TEXT NOT NULL,
+		delivery_id TEXT NOT NULL,
+		message_id TEXT NOT NULL,
+		client_message_id TEXT,
+		text TEXT NOT NULL,
+		attachments_json TEXT NOT NULL,
+		attachment_draft_ids_json TEXT NOT NULL,
+		reply_to_message_id TEXT,
+		status TEXT NOT NULL,
+		position INTEGER NOT NULL,
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (agent_id, delivery_id)
+	)`); err != nil {
+		t.Fatalf("create old schema: %v", err)
+	}
+	if _, err := m.db.Exec(ctx, `INSERT INTO projection_queue_deliveries
+		(agent_id, delivery_id, message_id, text, attachments_json,
+		 attachment_draft_ids_json, status, position, created_at)
+		VALUES ('a1', 'd-old', 'm-old', 'legacy', '[]', '[]', 'queued', 1, '2026-12-09T00:00:00Z')`); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	// A bare read migrates the table instead of failing with
+	// "no such column", and the legacy row loads unlinked.
+	entries, err := m.Load(ctx, "a1")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(entries) != 1 || entries[0].ID != "d-old" || entries[0].ThreadID != "" {
+		t.Fatalf("loaded = %+v, want the legacy row with empty ThreadID", entries)
+	}
+	// A write after the migration stores the link.
+	e := NewEntry("d-new", "m-new", "threaded", nil)
+	e.ThreadID = "th-a"
+	if err := m.Insert(ctx, "a1", e); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	entries, err = m.Load(ctx, "a1")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(entries) != 2 || entries[1].ThreadID != "th-a" {
+		t.Fatalf("loaded = %+v, want the new row with ThreadID th-a", entries)
+	}
+}

@@ -52,6 +52,14 @@ type Entry struct {
 	EditStartedAt time.Time
 	TurnID        *string
 	CreatedAt     string
+	// ThreadID is the task thread the entry was sent to (Bun
+	// queuedTaskMessages: each queued delivery belongs to its task).
+	// Set by the enqueuer (turns.enqueueSend); "" means the entry was
+	// recorded before the link existed and it belongs to no task, so a
+	// per-task cancel never touches it. The worker runs the entry on
+	// this thread, falling back to the agent's current thread when
+	// empty.
+	ThreadID string
 	// Body is the original POST body, replayed by the worker.
 	Body json.RawMessage
 }

@@ -448,6 +448,43 @@ func (rt *Runtime) Cancel(ctx context.Context, agentID, deliveryID string) bool 
 	return removed
 }
 
+// CancelByThread cancels every queued (not running) entry of one
+// thread — the Go half of Bun #stopTask, which cancels the task's
+// queuedTaskMessages via cancelQueuedMessage. A running entry stays
+// put: the caller interrupts the turn separately, like Bun does. An
+// empty thread id cancels nothing (entries recorded before the
+// entry→task link carry "" and belong to no task). Returns how many
+// entries were removed, so the caller knows whether the snapshot
+// changed.
+func (rt *Runtime) CancelByThread(ctx context.Context, agentID, threadID string) int {
+	if threadID == "" {
+		return 0
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	q := rt.hydrateLocked(ctx, agentID)
+	before := len(q.entries)
+	kept := q.entries[:0]
+	removed := make([]string, 0)
+	for _, e := range q.entries {
+		if e.ThreadID == threadID && e.Status == StatusQueued {
+			rt.dropEditStateLocked(ctx, agentID, e.ID, e.EditID)
+			removed = append(removed, e.ID)
+		} else {
+			kept = append(kept, e)
+		}
+	}
+	q.entries = kept
+	if len(removed) > 0 && rt.mirror != nil {
+		for _, id := range removed {
+			if err := rt.mirror.Delete(ctx, agentID, id); err != nil {
+				rt.mirrorFailed("delete", agentID, err)
+			}
+		}
+	}
+	return before - len(q.entries)
+}
+
 // Steer moves one queued entry to the front of the queued line (right
 // after any running head), which is what the app's steer action asks
 // for.

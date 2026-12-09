@@ -1167,6 +1167,121 @@ func TestSendTaskEnqueuesWhenBusy(t *testing.T) {
 	}
 }
 
+func TestStopTaskCancelsQueuedMessages(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "hang")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	var mu sync.Mutex
+	var changed []queue.Snapshot
+	d.AttachQueue(rt, func(agentID string) queue.Hooks {
+		return queue.Hooks{OnQueueChanged: func(_ context.Context, _ string, snap queue.Snapshot) {
+			mu.Lock()
+			changed = append(changed, snap)
+			mu.Unlock()
+		}}
+	})
+
+	taskA, threadA, err := s.CreateTask(ctx, "a1", "task a")
+	if err != nil {
+		t.Fatalf("CreateTask A: %v", err)
+	}
+	taskB, _, err := s.CreateTask(ctx, "a1", "task b")
+	if err != nil {
+		t.Fatalf("CreateTask B: %v", err)
+	}
+	// A hanging turn holds the agent slot on task A's thread.
+	turnID, err := d.StartTurn(ctx, "a1", threadA, "busy work")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	receiptA1, err := d.SendTask(ctx, "a1", taskA, "one behind", "")
+	if err != nil {
+		t.Fatalf("SendTask A1: %v", err)
+	}
+	if _, err := d.SendTask(ctx, "a1", taskA, "two behind", ""); err != nil {
+		t.Fatalf("SendTask A2: %v", err)
+	}
+	receiptB, err := d.SendTask(ctx, "a1", taskB, "other task", "")
+	if err != nil {
+		t.Fatalf("SendTask B: %v", err)
+	}
+	_ = receiptA1
+	if got := len(rt.Snapshot(ctx, "a1").Deliveries); got != 3 {
+		t.Fatalf("want 3 queued deliveries, got %d", got)
+	}
+
+	if err := d.StopTask(ctx, "a1", taskA); err != nil {
+		t.Fatalf("StopTask: %v", err)
+	}
+	result, err := d.Wait(ctx, "a1", turnID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Status != StatusInterrupted {
+		t.Fatalf("status = %q, want interrupted", result.Status)
+	}
+	// Task A's queued messages are gone; task B's is untouched.
+	snap := rt.Snapshot(ctx, "a1")
+	if len(snap.Deliveries) != 1 {
+		t.Fatalf("want 1 delivery left, got %d", len(snap.Deliveries))
+	}
+	if snap.Deliveries[0].MessageID != receiptB["messageId"] {
+		t.Fatalf("remaining delivery = %q, want task B's %q", snap.Deliveries[0].MessageID, receiptB["messageId"])
+	}
+	// The stop emitted exactly one more queue-changed (three came
+	// from the enqueues) with the fresh snapshot.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(changed) != 4 {
+		t.Fatalf("queue-changed emissions = %d, want 4", len(changed))
+	}
+	if len(changed[3].Deliveries) != 1 {
+		t.Fatalf("last snapshot = %d deliveries, want 1", len(changed[3].Deliveries))
+	}
+}
+
+func TestStopTaskWithoutTurnCancelsQueue(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, nil)
+
+	taskA, threadA, err := s.CreateTask(ctx, "a1", "task a")
+	if err != nil {
+		t.Fatalf("CreateTask A: %v", err)
+	}
+	taskB, threadB, err := s.CreateTask(ctx, "a1", "task b")
+	if err != nil {
+		t.Fatalf("CreateTask B: %v", err)
+	}
+	// No turn running: the entries sit queued (no worker attached).
+	for id, thread := range map[string]string{"d-a1": threadA, "d-a2": threadA, "d-b1": threadB} {
+		e := queue.NewEntry(id, "m-"+id, "hi "+id, nil)
+		e.ThreadID = thread
+		rt.Enqueue(ctx, "a1", e)
+	}
+	if got := len(rt.Snapshot(ctx, "a1").Deliveries); got != 3 {
+		t.Fatalf("want 3 queued deliveries, got %d", got)
+	}
+
+	if err := d.StopTask(ctx, "a1", taskA); err != nil {
+		t.Fatalf("StopTask: %v", err)
+	}
+	snap := rt.Snapshot(ctx, "a1")
+	if len(snap.Deliveries) != 1 || snap.Deliveries[0].ID != "d-b1" {
+		t.Fatalf("snapshot = %+v, want only d-b1", snap.Deliveries)
+	}
+	// Stopping the other task now clears the line.
+	if err := d.StopTask(ctx, "a1", taskB); err != nil {
+		t.Fatalf("StopTask B: %v", err)
+	}
+	if got := len(rt.Snapshot(ctx, "a1").Deliveries); got != 0 {
+		t.Fatalf("want an empty queue, got %d", got)
+	}
+}
+
 func TestQueueRunnerAndDrain(t *testing.T) {
 	s := testStore(t)
 	d, _ := newTestDriver(t, s, "reply")
