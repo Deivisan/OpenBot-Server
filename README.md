@@ -1,9 +1,15 @@
-# OpenBot Android Server
+# OpenBot Server
 
 **Turn your phone into the OpenBot server — with a Go host (branch `go`).** The bot runs *on the
 device*, with the access you decide to give it; you talk to it from the official Android app —
 and if you want a desktop, the desktop connects to the phone. The KernelSU panel is **an extra
 control surface**, not the product.
+
+> **Self-hosted, by design.** Despite the repository name, this is **not** a cloud or a
+> hosted service: the OpenBot server runs **on your own hardware** — your phone, your PC, a
+> container. Your device *is* the server and your data stays on it. This is deliberately
+> different from consuming the official OpenBot hosted-server offering; here the server
+> lives in your hands, under your command.
 
 > **Branch note (2026-12-09):** this branch carries the Go host, the candidate to replace the
 > shipped host. The Bun host is shipped and complete on branch `bun` (release `v0.1.0-bun`);
@@ -173,7 +179,7 @@ git clone https://github.com/Deivisan/OpenBot-Server
 cd OpenBot-Server && sh bun/install.sh
 
 # the KernelSU module (build the zip from inside module/, so module.prop is at the zip root)
-(cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
+(cd module && zip -r ../OpenBot-Server.zip . -x '.*')
 # install the zip, reboot, open the panel:
 sh /data/adb/modules/OpenBot/bin/openui.sh
 ```

@@ -1,4 +1,4 @@
-# OpenBot Android Server — host headless em container (Docker ou Podman)
+# OpenBot Server — host headless em container (Docker ou Podman)
 #
 #   docker build -t openbot-server .
 #   podman  build -t openbot-server .

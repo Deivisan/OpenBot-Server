@@ -281,7 +281,7 @@ cmd_autostart() {
 }
 
 cmd_diag() {
-  echo "OpenBot Android Server $VERSION"
+  echo "OpenBot Server $VERSION"
   echo "módulo : $MODDIR"
   echo "estado : $STATE"
   echo "data   : $(date '+%F %T')"
@@ -333,6 +333,6 @@ case "${1:-status}" in
   autostart) shift || true; cmd_autostart "${1:-}" ;;
   selftest) cmd_selftest ;;
   diag) cmd_diag ;;
-  version) echo "OpenBot Android Server $VERSION" ;;
+  version) echo "OpenBot Server $VERSION" ;;
   *) echo "uso: openbotctl status [--json]|on|off|restart|logs [n] [--json]|autostart [on|off]|action|selftest|diag|version" >&2; exit 1 ;;
 esac

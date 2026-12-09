@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# OpenBot Android Server no Termux — sem root, sem chroot, sem container.
+# OpenBot Server no Termux — sem root, sem chroot, sem container.
 #
 #   pkg install bun git
 #   sh termux/install.sh

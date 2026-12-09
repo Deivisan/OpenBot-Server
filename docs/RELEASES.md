@@ -4,6 +4,10 @@ OpenBot-Server ships **one host per release**. The Releases page is kept to exac
 **three pinned releases** — one per host implementation — each with its binaries and a
 short, honest description. Everything else was consolidated into these three.
 
+> **Self-hosted.** Every release here runs the OpenBot server **locally on your own
+> hardware** (phone, PC, container). There is no hosted or cloud service involved; your
+> device is the server and your data stays on it.
+
 | Release | Tag | Host | State | Artifacts |
 |---|---|---|---|---|
 | **Bun** | `v0.1.0-bun` | `bun` branch + fork pin | **Shipped, consolidated** (wave2) | KernelSU module `.zip` + controller `.tar.gz` |
@@ -47,7 +51,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
   -o openbot-go-hostd-0.0.1-x86_64-linux ./cmd/openbot-go-hostd
 
 # Bun — module zip (module.prop at the zip root) + controller tarball
-(cd module && zip -r ../OpenBot-Android-Server-0.1.zip . -x '.*')
+(cd module && zip -r ../OpenBot-Server-0.1.zip . -x '.*')
 # controller tarball: openbot-headless-0.1/{install.sh,bin/openbot-headless,etc/…,VERSION}
 ```
 
