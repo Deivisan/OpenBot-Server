@@ -168,6 +168,16 @@ idle at 965–1088 s uptime with the ACP pair exited — `ram-idle-sample.sh`
 7×20 s, `agent_state` empty in all 7: host = tree **418.3 MB** mean (range
 417–419), threads 18.7 (13–23), cpu 0.1%. Inside the 450/700 budgets: the
 boot-phase marginal FAIL above is GC settling, not growth, so no budget
-recalibration is warranted. Still pending in #25: the long-lock push latency
+recalibration is warranted on that reading alone. A second settled sample
+the same evening (877–1001 s uptime, ACP pair still alive, after the #23
+deploy-and-removal cycle) plateaued higher: host **470.4 MB** mean (range
+467–473 — flat, not climbing), tree 873.6 MB with the pair alive. Same
+code path in idle (live-voice gated off, Codex uninstalled); the +52 MB
+delta vs the 418.3 MB reading tracks heap retention after activity and
+tighter system memory (MemAvailable ≈2.8 GB vs ≈4 GB), not new services.
+At this plateau `memory-check` reads host over the 450 MB budget — kept
+as-is until the formal #25 re-sample (pair exited, long idle) decides
+between budget recalibration with written reason or a GC investigation.
+Still pending in #25: the long-lock push latency
 measurement (owner/device) and the formal re-sample once every front is
 implemented.
