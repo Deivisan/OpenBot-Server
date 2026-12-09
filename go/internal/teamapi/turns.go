@@ -317,7 +317,9 @@ func decodeTurnTextAllowEmpty(raw map[string]json.RawMessage, key string) (strin
 
 // startTask serves POST /v1/agent-tasks/start `{agentId, text,
 // clientMessageId?}` -> the task. The route waits for the first turn
-// (defaultTurnTimeout): a busy agent answers 409 `turn_busy`.
+// (defaultTurnTimeout): a busy agent answers 409 `turn_busy`. The
+// wait timeout only bounds the wait: the turn runs under the driver
+// lifetime and keeps going after the route stops waiting (bug #1 fix).
 func startTask(d TurnDriver) Handler {
 	return func(ctx context.Context, req Request) (Result, error) {
 		raw, err := decodeTurnBody(req.Body, []string{"agentId", "text"}, []string{"clientMessageId"})
@@ -345,7 +347,9 @@ func startTask(d TurnDriver) Handler {
 // sendTask serves POST /v1/agent-tasks/send `{agentId, taskId, text,
 // clientMessageId?}` -> the receipt `{messageId, deliveries}`. The
 // route waits for the turn (defaultTurnTimeout); a busy agent enqueues
-// instead and answers the `queued` receipt.
+// instead and answers the `queued` receipt. The wait timeout only
+// bounds the wait: the turn runs under the driver lifetime and keeps
+// going after the route stops waiting (bug #1 fix).
 func sendTask(d TurnDriver) Handler {
 	return func(ctx context.Context, req Request) (Result, error) {
 		raw, err := decodeTurnBody(req.Body, []string{"agentId", "taskId", "text"}, []string{"clientMessageId"})
@@ -660,7 +664,10 @@ func fromQueuedMessage(d TurnDriver) Handler {
 // `{text, clientMessageId?, replyToMessageId?, timeout_s?/timeout?/
 // timeoutSec?, attachmentDraftIds?}` -> `{id, status, text}` when the
 // turn ends. The thread is the agent's newest live task (harness
-// parity: no live task is 404 `agent_not_found`). Attachment drafts
+// parity: no live task is 404 `agent_not_found`). The route waits at
+// most `timeout` for the turn; the wait timeout only bounds the wait
+// — the turn runs under the driver lifetime and keeps going after the
+// route stops waiting (bug #1 fix). Attachment drafts
 // resolve through the turn driver (unknown draft is 404
 // `attachment_not_found`, a tampered file is 400 `hash_mismatch`);
 // text may be empty when drafts are present (contract parity). A

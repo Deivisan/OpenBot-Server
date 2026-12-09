@@ -37,9 +37,11 @@ func TestMain(m *testing.M) {
 // ---------------------------------------------------------------------------
 // Stub ACP server (mirrors internal/e2e/stub.go, plus a "fail" mode).
 // Modes via GO_TURNS_STUB_MODE: "reply" (echo the prompt text back as
-// agent_message_chunk chunks, then end_turn), "hang" (never reply to
-// session/prompt, for the interrupt test) and "fail" (answer
-// session/prompt with a JSON-RPC error, for the failed-turn test).
+// agent_message_chunk chunks, then end_turn), "slow" (same as reply,
+// but answers the prompt after 300ms — for the detached-turn tests),
+// "hang" (never reply to session/prompt, for the interrupt test) and
+// "fail" (answer session/prompt with a JSON-RPC error, for the
+// failed-turn test).
 // ---------------------------------------------------------------------------
 
 func stubConfigOptions() []any {
@@ -123,6 +125,12 @@ func runStubACP() {
 		case "session/new":
 			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": stubSessionNew()})
 		case "session/prompt":
+			if mode == "slow" {
+				// A turn slower than the waiter's patience: the
+				// reply arrives 300ms in, after a 50ms wait gave
+				// up — the turn must still complete (bug #1).
+				time.Sleep(300 * time.Millisecond)
+			}
 			switch mode {
 			case "hang":
 				continue
@@ -583,6 +591,99 @@ func TestStartTurnBusyAndInterrupt(t *testing.T) {
 	}
 	if d.Interrupt("a1") {
 		t.Error("Interrupt after the turn ended = true, want false")
+	}
+	completed := log.ofType("turn-completed")
+	if len(completed) != 1 || completed[0].Status != StatusInterrupted {
+		t.Fatalf("turn-completed = %+v, want one interrupted", completed)
+	}
+}
+
+// TestWaitTimeoutDoesNotCancelTurn is the bug #1 regression test: a
+// waiter that stops waiting must not kill the turn. The "hang" stub
+// never answers, so the turn would run until its own deadline; the
+// test proves it is still alive after the wait gave up (an explicit
+// Interrupt still cancels it).
+func TestWaitTimeoutDoesNotCancelTurn(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "hang")
+	ctx := context.Background()
+
+	turnID, err := d.StartTurn(ctx, "a1", "th1", "first")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := d.Wait(waitCtx, "a1", turnID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Wait err = %v, want context.DeadlineExceeded", err)
+	}
+	// The turn survived the wait: an explicit interrupt still finds
+	// it running, and the outcome is interrupted.
+	if !d.Interrupt("a1") {
+		t.Fatal("Interrupt after a timed-out wait = false, want true: the wait cancelled the turn")
+	}
+	result, err := d.Wait(ctx, "a1", turnID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Status != StatusInterrupted {
+		t.Fatalf("status = %q, want interrupted", result.Status)
+	}
+}
+
+// TestTurnCompletesAfterWaitGivesUp is the bug #1 end-to-end
+// regression: a turn slower than the waiter's patience still
+// completes with its reply — the waiter leaving does not discard
+// the work. The "slow" stub answers the prompt after 300ms; the
+// first wait gives up at 50ms, the second reads the completed turn.
+func TestTurnCompletesAfterWaitGivesUp(t *testing.T) {
+	s := testStore(t)
+	d, log := newTestDriver(t, s, "slow")
+	ctx := context.Background()
+
+	turnID, err := d.StartTurn(ctx, "a1", "th1", "hello slow")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := d.Wait(waitCtx, "a1", turnID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Wait err = %v, want context.DeadlineExceeded", err)
+	}
+	result, err := d.Wait(ctx, "a1", turnID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Status != StatusCompleted {
+		t.Fatalf("status = %q, want completed (err %v)", result.Status, result.Err)
+	}
+	if result.Text != "hello slow" {
+		t.Fatalf("reply = %q, want %q", result.Text, "hello slow")
+	}
+	completed := log.ofType("turn-completed")
+	if len(completed) != 1 || completed[0].Status != StatusCompleted {
+		t.Fatalf("turn-completed = %+v, want one completed", completed)
+	}
+}
+
+// TestCloseCancelsTurn: driver shutdown still ends an in-flight turn —
+// the detached turn context must not make turns immortal.
+func TestCloseCancelsTurn(t *testing.T) {
+	s := testStore(t)
+	d, log := newTestDriver(t, s, "hang")
+	ctx := context.Background()
+
+	turnID, err := d.StartTurn(ctx, "a1", "th1", "first")
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	d.Close()
+	result, err := d.Wait(ctx, "a1", turnID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Status != StatusInterrupted {
+		t.Fatalf("status = %q, want interrupted", result.Status)
 	}
 	completed := log.ofType("turn-completed")
 	if len(completed) != 1 || completed[0].Status != StatusInterrupted {

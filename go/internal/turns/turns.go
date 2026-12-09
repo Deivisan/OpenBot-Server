@@ -285,6 +285,14 @@ type Driver struct {
 	logf      func(format string, args ...any)
 	newClient func() *acp.Client
 
+	// ctx is the driver lifetime: every turn context derives from it,
+	// so a turn outlives the route that started it and ends only on
+	// its own deadline, an explicit Interrupt, or Close. A route that
+	// stops waiting (its own timeout, a disconnected client) never
+	// cancels a turn through this context.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	mu      sync.Mutex
 	locks   map[string]*sync.Mutex // per-agent turn slot
 	turns   map[string]*turnRecord // by turnID; a finished record stays until the agent's next turn replaces it
@@ -325,6 +333,7 @@ func New(opts Options) *Driver {
 	if opts.WorkDir == "" {
 		opts.WorkDir = "/opt/openbot"
 	}
+	dctx, cancel := context.WithCancel(context.Background())
 	d := &Driver{
 		version: opts.Version,
 		workDir: opts.WorkDir,
@@ -335,6 +344,8 @@ func New(opts Options) *Driver {
 		locks:   make(map[string]*sync.Mutex),
 		turns:   make(map[string]*turnRecord),
 		byAgent: make(map[string]string),
+		ctx:     dctx,
+		cancel:  cancel,
 	}
 	if opts.NewClient != nil {
 		d.newClient = opts.NewClient
@@ -452,7 +463,9 @@ func promptTimeout(opts RunOptions) time.Duration {
 // message is persisted first (message id == turn id, Rust parity),
 // then the turn runs in a goroutine. It returns the turn id at once;
 // Wait reads the outcome. A turn already in flight answers
-// ErrTurnBusy.
+// ErrTurnBusy. The turn outlives the caller's context: it runs under
+// the driver lifetime with its own deadline, so a caller that stops
+// waiting never cancels it (see beginTurn).
 func (d *Driver) StartTurn(ctx context.Context, agentID, threadID, text string) (string, error) {
 	return d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{})
 }
@@ -484,11 +497,17 @@ func (d *Driver) StartTurnWithOptions(ctx context.Context, agentID, threadID, te
 
 // beginTurn starts the turn goroutine with the agent slot already
 // held; the goroutine releases it when the turn ends. The turn context
-// derives from the caller's (deadline and cancellation included), so a
-// route that stops waiting also stops the turn.
+// derives from the driver lifetime with the turn's own deadline (the
+// prompt timeout: default 240s, cap 600s), never from the caller's:
+// a route that stops waiting at its own 240s timeout, or a client
+// that disconnects, must not kill a legitimate turn that runs up to
+// the 600s cap. Only an explicit Interrupt or driver Close cancels
+// the turn early; the deadline is the prompt timeout, so the ACP
+// prompt (which applies the same timeout on top) and the turn
+// context end together.
 func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, opts RunOptions, mu sync.Locker) (string, error) {
 	turnID := newUUID()
-	turnCtx, cancel := context.WithCancel(ctx)
+	turnCtx, cancel := context.WithTimeout(d.ctx, promptTimeout(opts))
 	client := d.newClient()
 	client.Stderr = io.Discard
 	origin := opts.Origin
@@ -551,6 +570,7 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 // slot when done.
 func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts RunOptions, mu sync.Locker) {
 	defer func() {
+		rec.cancel() // release the turn deadline timer promptly
 		rec.client.CancelAllPending()
 		rec.client.ClearTurnContext()
 		rec.client.Shutdown()
@@ -649,11 +669,11 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 }
 
 // Wait blocks until the turn ends and returns its outcome. When the
-// caller's context ends first, the turn is interrupted (like the
-// harness interrupt) and the outcome is still returned. The interrupt
-// targets this turn record, never whatever turn the agent started
-// next: a turn that finished in the same instant the context ended is
-// returned as-is.
+// caller's context ends first, Wait returns the caller's error and
+// the turn keeps running: the wait is only a wait, never a cancel.
+// The turn lives under the driver lifetime and ends on its own
+// deadline, an explicit Interrupt, or driver Close. A turn that
+// finished in the same instant the context ended is returned as-is.
 func (d *Driver) Wait(ctx context.Context, agentID, turnID string) (TurnResult, error) {
 	d.mu.Lock()
 	rec, ok := d.turns[turnID]
@@ -671,19 +691,7 @@ func (d *Driver) Wait(ctx context.Context, agentID, turnID string) (TurnResult, 
 		return rec.result, nil
 	default:
 	}
-	d.interruptRecord(rec)
-	select {
-	case <-rec.done:
-		return rec.result, nil
-	case <-time.After(InterruptWait):
-		return TurnResult{Status: StatusInterrupted, Text: rec.partialText()}, ctx.Err()
-	}
-}
-
-func (rec *turnRecord) partialText() string {
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	return rec.partial
+	return TurnResult{}, ctx.Err()
 }
 
 // RunOnceAgent runs one turn on the agent's current thread (agent id
@@ -700,7 +708,10 @@ func (d *Driver) RunOnceAgent(ctx context.Context, agentID, text string, opts Ru
 
 // RunOnce runs one turn synchronously and returns the reply and final
 // status. An interrupted turn returns ("", interrupted, ErrInterrupted);
-// a failed turn returns ("", failed, err).
+// a failed turn returns ("", failed, err). When the caller's context
+// ends first, RunOnce returns its error and the turn keeps running
+// under the driver lifetime (see Wait): the caller stopped waiting,
+// it did not cancel the turn.
 func (d *Driver) RunOnce(ctx context.Context, agentID, threadID, text string, opts RunOptions) (reply, status string, err error) {
 	turnID, err := d.StartTurnWithOptions(ctx, agentID, threadID, text, opts)
 	if err != nil {
@@ -766,8 +777,12 @@ func (d *Driver) currentTurn(agentID string) *turnRecord {
 // Close interrupts every in-flight turn. The daemon calls it on
 // shutdown; the ACP children are reaped by the turn goroutines. Every
 // turn is cancelled first, then all are awaited together (one shared
-// InterruptWait), so a slow agent cannot stall the rest.
+// InterruptWait), so a slow agent cannot stall the rest. Cancelling
+// the driver lifetime context ends every turn context at once; the
+// per-record cancels below are the same cancellation, kept so each
+// record unwinds through the interrupt path.
 func (d *Driver) Close() {
+	d.cancel()
 	d.mu.Lock()
 	recs := make([]*turnRecord, 0, len(d.byAgent))
 	for _, turnID := range d.byAgent {
