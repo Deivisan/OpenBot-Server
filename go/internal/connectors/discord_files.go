@@ -22,41 +22,54 @@ const (
 	discordAttachmentMaxFiles   = 10
 )
 
-// discordDownloadFiles downloads the message's own files (Bun
-// MessagingService.#download, simplified: only the message's own
-// files — quoted files and files of earlier messages in the thread
-// stay names in the text) into attachment drafts and returns their
-// ids in message order plus the files that did not arrive with
-// their Bun skip reasons. A failure never fails the turn: the file
-// stays a name in the text, as today. Without a file store the
-// download is skipped entirely (degraded mode: names only, as
+// discordDownloadBudget is the running #download budget of one
+// receive (Bun MessagingService.#download runs one loop over the
+// combined list): the caps — 10 files, 100 MiB per file, 250 MiB
+// total — are enforced across the own + earlier groups together,
+// not per group. A nil budget means a fresh one.
+type discordDownloadBudget struct {
+	total float64
+	count int
+}
+
+// discordDownloadFiles downloads the given files (Bun
+// MessagingService.#download) into attachment drafts and returns
+// their ids in message order plus the files that did not arrive
+// with their Bun skip reasons. A failure never fails the turn: the
+// file stays a name in the text, as today. Without a file store
+// the download is skipped entirely (degraded mode: names only, as
 // before this lane). No token is needed: the attachment URL is
 // signed, so the download carries no Authorization header.
-func (r *Registry) discordDownloadFiles(ctx context.Context, conn *MessagingConnection, inbound []discordInboundFile) (draftIDs []string, skipped []missingFile) {
+// Callers pass the receive's budget so the caps are shared across
+// the own and earlier groups.
+func (r *Registry) discordDownloadFiles(ctx context.Context, conn *MessagingConnection, inbound []discordInboundFile, budget *discordDownloadBudget) (draftIDs []string, skipped []missingFile) {
 	if len(inbound) == 0 || r.Files == nil {
 		return nil, nil
 	}
+	if budget == nil {
+		budget = &discordDownloadBudget{}
+	}
 	driver := r.discordDriverFor(conn)
-	var total float64
-	for _, file := range inbound {
-		if len(draftIDs) >= discordAttachmentMaxFiles {
-			skipped = append(skipped, missingFile{name: file.name, reason: fmt.Sprintf("more than %d files", discordAttachmentMaxFiles)})
+	for i, file := range inbound {
+		if budget.count >= discordAttachmentMaxFiles {
+			skipped = append(skipped, missingFile{name: file.name, reason: fmt.Sprintf("more than %d files", discordAttachmentMaxFiles), index: i})
 			continue
 		}
 		// The caps use the declared size, like Bun: a file whose
 		// event carries no size (0) passes and the download
 		// enforces the cap while streaming.
-		if file.size > discordAttachmentFileBytes || total+file.size > discordAttachmentTotalBytes {
-			skipped = append(skipped, missingFile{name: file.name, reason: "too large"})
+		if file.size > discordAttachmentFileBytes || budget.total+file.size > discordAttachmentTotalBytes {
+			skipped = append(skipped, missingFile{name: file.name, reason: "too large", index: i})
 			continue
 		}
-		id, reason := r.discordDownloadOneFile(ctx, driver, file, total)
+		id, reason := r.discordDownloadOneFile(ctx, driver, file, budget.total)
 		if reason != "" {
-			skipped = append(skipped, missingFile{name: file.name, reason: reason})
+			skipped = append(skipped, missingFile{name: file.name, reason: reason, index: i})
 			continue
 		}
 		draftIDs = append(draftIDs, id)
-		total += file.size
+		budget.count++
+		budget.total += file.size
 	}
 	return draftIDs, skipped
 }

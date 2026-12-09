@@ -27,10 +27,11 @@ import (
 // done, failed, or stopped.
 //
 // Go differences from Bun, all documented where they bite:
-//   - The turn text carries no quote/history context: Bun's
-//     adapter.history lookup has no Go producer yet (same gap as
-//     Telegram/Slack), and the reply quote is parsed only for the
-//     thread key.
+//   - The turn text carries no quote/history text: Bun puts the
+//     quote in the turn origin (origin.replyTo) and the history
+//     in the prompt context, not in the message text, so there is
+//     nothing to prefix here either. The files do ride the turn
+//     (see below).
 //   - The stop interrupts the running turn only; a queued delivery
 //     is not cancelled (Bun threads.stop cancels it too — the same
 //     open question as Telegram/Slack).
@@ -163,6 +164,51 @@ func (r *Registry) discordRememberEvent(guildID, eventID string) bool {
 	return false
 }
 
+// discordGivenKey is one entry of the given set: the guild, the
+// channel, and the message id, like Bun's
+// `messaging:<connectionId>:<channelId>:<messageId>` received
+// marker in MessagingThreads.
+func discordGivenKey(guildID, channelID, messageID string) string {
+	return guildID + "\x00" + channelID + "\x00" + messageID
+}
+
+// discordIsGiven reports whether a message's files already rode a
+// turn (Bun threads.received). Callers hold no lock.
+func (r *Registry) discordIsGiven(guildID, channelID, messageID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.discordGiven[discordGivenKey(guildID, channelID, messageID)]
+	return ok
+}
+
+// discordMarkGiven records that the given messages are covered by
+// a turn that started (Bun advances the link historyCursor to the
+// message): their files are not given again by a later turn.
+// Entries history() never returned stay ungiven, so a file that
+// was skipped for the cap can still ride the next turn — Bun
+// never retries those, a deliberate deviation shared with the
+// Telegram lane. Callers hold no lock.
+func (r *Registry) discordMarkGiven(guildID, channelID string, ids ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.discordGiven == nil {
+		r.discordGiven = map[string]struct{}{}
+	}
+	for _, id := range ids {
+		key := discordGivenKey(guildID, channelID, id)
+		if _, ok := r.discordGiven[key]; ok {
+			continue
+		}
+		r.discordGiven[key] = struct{}{}
+		r.discordGivenOrder = append(r.discordGivenOrder, key)
+		if len(r.discordGivenOrder) > discordRecentEvents {
+			oldest := r.discordGivenOrder[0]
+			r.discordGivenOrder = r.discordGivenOrder[1:]
+			delete(r.discordGiven, oldest)
+		}
+	}
+}
+
 // discordThreadFor resolves the link thread of a Discord channel
 // (Bun MessagingThreads.receive → ensureLink): the first link of an
 // agent adopts its first live task thread, later links get fresh
@@ -250,14 +296,87 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	// thread: the link lookup is local SQLite, but the reaction
 	// should not wait on it.
 	react("received", true)
-	// Download the message's own files before the turn: the turn
-	// carries their drafts (Bun #download before
-	// threads.receive). A file that does not arrive stays a name
-	// in the text, with the Bun note saying why, and the turn
-	// still runs.
-	draftIDs, skipped := r.discordDownloadFiles(ctx, conn, msg.files)
-	if note := missingFilesNote(skipped); note != "" {
-		text = text + "\n\n" + note
+	// Download the three groups of files (Bun #download before
+	// threads.receive): the message's own files — the quote's
+	// attachments already merged into them by the parser — and,
+	// when the message itself has none, the files of earlier
+	// messages in the channel that have not been given yet (Bun
+	// hasOwnFiles suppresses the earlier group; the quoted group
+	// of #receive is dead for Discord, like for Telegram, because
+	// InboundMessage.replyTo carries no messageId/files). The
+	// earlier group comes from the live channel history through
+	// the relay's listMessages op (Bun adapter.history), not
+	// from remembered deliveries. The caps — 10 files, 100 MiB
+	// per file, 250 MiB total — are enforced across the groups
+	// together by one shared budget, and the three Bun notes ride
+	// in order: given, not given, did not arrive.
+	type discordEarlierFile struct {
+		file  discordInboundFile
+		label string // "author: name" for the Bun given/not-given notes
+	}
+	var earlier []discordEarlierFile
+	var historyIDs []string
+	budget := &discordDownloadBudget{}
+	var draftIDs []string
+	var notes []string
+	if len(msg.files) > 0 {
+		ownDrafts, ownSkipped := r.discordDownloadFiles(ctx, conn, msg.files, budget)
+		draftIDs = append(draftIDs, ownDrafts...)
+		if note := missingFilesNote(ownSkipped); note != "" {
+			notes = append(notes, note)
+		}
+	} else if !msg.isDirect {
+		histCtx, cancel := context.WithTimeout(ctx, discordReceiveHistoryTimeout)
+		entries, err := driver.History(histCtx, msg.channelID, msg.threadKey, "", msg.messageID)
+		cancel()
+		if err != nil {
+			if r.Logf != nil {
+				r.Logf("connectors: discord history for guild=%s failed: %v", conn.WorkspaceID, err)
+			}
+		} else {
+			for _, entry := range entries {
+				historyIDs = append(historyIDs, entry.id)
+			}
+			// Newest first (Bun toReversed on the history entries).
+			for i := len(entries) - 1; i >= 0; i-- {
+				entry := entries[i]
+				if r.discordIsGiven(conn.WorkspaceID, msg.channelID, entry.id) {
+					continue
+				}
+				for _, f := range entry.files {
+					earlier = append(earlier, discordEarlierFile{file: f, label: entry.authorName + ": " + f.name})
+				}
+			}
+		}
+		if len(earlier) > 0 {
+			earlierFiles := make([]discordInboundFile, 0, len(earlier))
+			for _, e := range earlier {
+				earlierFiles = append(earlierFiles, e.file)
+			}
+			earlierDrafts, earlierSkipped := r.discordDownloadFiles(ctx, conn, earlierFiles, budget)
+			draftIDs = append(draftIDs, earlierDrafts...)
+			skippedEarlier := make(map[int]struct{}, len(earlierSkipped))
+			for _, s := range earlierSkipped {
+				skippedEarlier[s.index] = struct{}{}
+			}
+			var given, notGiven []string
+			for i, e := range earlier {
+				if _, ok := skippedEarlier[i]; ok {
+					notGiven = append(notGiven, e.label)
+				} else {
+					given = append(given, e.label)
+				}
+			}
+			if len(given) > 0 {
+				notes = append(notes, "(Files of earlier messages, given with this one: "+strings.Join(given, ", ")+")")
+			}
+			if len(notGiven) > 0 {
+				notes = append(notes, "(Files of earlier messages that were not given: "+strings.Join(notGiven, ", ")+")")
+			}
+		}
+	}
+	if len(notes) > 0 {
+		text = text + "\n\n" + strings.Join(notes, "\n")
 	}
 	threadID := r.discordThreadFor(ctx, conn, agentID, msg)
 	// Remember where this turn started, so a permission request it
@@ -290,6 +409,18 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	// message; the turn still runs.
 	workingID, stopToken := r.postDiscordWorking(ctx, driver, conn, agentID, threadID, msg.channelID, msg.threadKey, msg.authorID)
 	reply, err := run(ctx)
+	if !errTelegramTurnBusy(err) {
+		// The turn started (anything but busy): the earlier
+		// messages are covered from here on, like Bun
+		// advancing the link historyCursor to this message —
+		// their files are not given again. A busy turn never
+		// started, so its files stay available for a later
+		// turn. Deviation, shared with the Telegram lane: an
+		// earlier file history() never returned stays ungiven
+		// and can ride the next turn, where Bun never retries
+		// it (its cursor already passed it).
+		r.discordMarkGiven(conn.WorkspaceID, msg.channelID, append(historyIDs, msg.messageID)...)
+	}
 	if err != nil {
 		if errTelegramTurnBusy(err) {
 			// The turn never started: drop the status post and

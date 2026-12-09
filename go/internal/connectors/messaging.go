@@ -488,6 +488,15 @@ type Registry struct {
 	// first in discordSeenOrder. Memory-only.
 	discordSeen      map[string]struct{}
 	discordSeenOrder []string
+	// discordGiven is the set of Discord message ids whose files
+	// already rode a turn (Bun advances the link historyCursor
+	// past the message when its turn starts; Go never writes
+	// HistoryCursor, so this set does the cursor's job, like the
+	// Telegram lane's given flag). Keys are guild + "\x00" +
+	// channel + "\x00" + message id, oldest first in
+	// discordGivenOrder, capped like discordSeen. Memory-only.
+	discordGiven      map[string]struct{}
+	discordGivenOrder []string
 }
 
 // TelegramDeliveryRecord is the registry's record of one telegram
@@ -524,6 +533,7 @@ func NewRegistry() *Registry {
 		discordTurnOrigins:  map[string]discordTurnOrigin{},
 		discordStops:        map[string]*discordPendingStop{},
 		discordSeen:         map[string]struct{}{},
+		discordGiven:        map[string]struct{}{},
 	}
 }
 

@@ -61,11 +61,14 @@
 // approval and stop taps resolve against the shared pending
 // registries, and `removed` marks the connection invalid_token.
 // What the Discord transport still needs: the reply/history
-// context for turns (Bun adapter.history has no Go producer yet).
+// context text for turns (Bun adapter.history feeds the prompt
+// context; the Go history lookup only feeds files so far).
 // Inbound Discord files are downloaded first — a plain GET of the
 // signed CDN URL (Bun DiscordAdapter.download, NOT through the
 // Signal relay, with no Authorization header) into attachment
-// drafts.
+// drafts — including the files of earlier messages in the channel
+// (Bun #receive: own files, then earlier files from the live
+// channel history when the message has none of its own).
 // HandleSlackDelivery parses the Events API / interactivity body
 // (slack-events.ts), checks the app id, dedups by event_id, runs
 // the turn in a goroutine off the read loop and answers through

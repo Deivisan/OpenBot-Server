@@ -357,7 +357,7 @@ func TestDiscordFilesCapAtTen(t *testing.T) {
 			url: f.url(fmt.Sprintf("/attachments/%02d/f%02d.bin", i, i)),
 		})
 	}
-	draftIDs, skipped := r.discordDownloadFiles(context.Background(), &MessagingConnection{WorkspaceID: testDiscordGuildID}, inbound)
+	draftIDs, skipped := r.discordDownloadFiles(context.Background(), &MessagingConnection{WorkspaceID: testDiscordGuildID}, inbound, nil)
 	if len(draftIDs) != 10 {
 		t.Fatalf("drafts = %d, want 10", len(draftIDs))
 	}

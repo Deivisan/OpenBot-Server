@@ -20,15 +20,19 @@ import (
 // invalid.
 //
 // Go differences, all documented where they bite:
-//   - The turn text carries no quote metadata: the reply chain
-//     (replyTo.quote) is parsed only for the thread key, like the
-//     Telegram transport's structured replyTo origin, which the Go
-//     turn also drops. The Bun history/context lookup (adapter
-//     .history, #receive context) has no Go producer yet.
+//   - The turn text carries no quote text: Bun puts the quote in
+//     the turn origin (origin.replyTo), not in the message text,
+//     so there is nothing to prefix here either. The quote's
+//     attachments do ride the turn: Bun merges them into
+//     message.files (discord-events.ts), and so does the parser
+//     below. Bun's quoted group in #receive is dead for Discord
+//     too — InboundMessage.replyTo carries no messageId/files,
+//     like Telegram — so the reply's files arrive as own files,
+//     never as a separate quoted group.
 //   - Attachments travel as file names in the text when there is
-//     no text (Bun's fileNames fallback); downloading them needs
-//     the adapter download (follow-up — the relay has no Discord
-//     file download; Bun fetches the CDN URL directly).
+//     no text (Bun's fileNames fallback in discordContextText);
+//     the files themselves are downloaded by the transport, so
+//     the agent gets them as drafts.
 
 // discordCustomIDPrefix is the prefix of every button the host
 // mints (Bun DISCORD_CUSTOM_ID_PREFIX).
@@ -114,6 +118,18 @@ func parseDiscordInboundMessage(delivery map[string]any) *discordInboundMessage 
 		mentionedUserIDs: discordMentionIDs(content),
 		files:            discordInboundFiles(message["attachments"]),
 		threadKey:        id,
+	}
+	// A reply's quoted message rides with it: Bun merges the
+	// quote's attachments into the message's own files
+	// (discord-events.ts: `[...message.attachments,
+	// ...(quote?.attachments ?? [])]`), so the reply's files are
+	// downloaded as own files. The quote itself carries no
+	// messageId/files in InboundMessage, so there is no separate
+	// quoted group to keep — see the doc comment above.
+	if reply, ok := dynMap(message["replyTo"]); ok {
+		if quote, ok := dynMap(reply["quote"]); ok {
+			msg.files = append(msg.files, discordInboundFiles(quote["attachments"])...)
+		}
 	}
 	if roles, ok := message["authorRoleIds"].([]any); ok {
 		for _, role := range roles {
