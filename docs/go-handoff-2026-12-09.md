@@ -13,10 +13,10 @@ Ponto de retomada para continuar do PC. Tudo abaixo está commitado e pushado.
 
 | Métrica | Valor |
 |---|---|
-| Capabilities anunciadas (sem conta / com ponte) | **166 / 167** |
-| Régua do dono, protocolo 9 (celular) | **80/135 (59,3%)**, faltam 55 |
-| Régua do dono, protocolo 10 | **119/194 (61,3%)**, faltam 75 |
-| Inventário 287 codecs | **DONE 134 · PARTIAL 49 · MISSING 104** |
+| Capabilities anunciadas (sem conta / com ponte) | **170 / 171** (após onda 3) |
+| Régua do dono, protocolo 9 (celular) | **84/135 (62,2%)**, faltam 51 |
+| Régua do dono, protocolo 10 | **123/194 (63,4%)**, faltam 71 |
+| Inventário 287 codecs | **DONE 134 · PARTIAL 49 · MISSING 104** (onda 3 em `docs/lanes/wave-2026-12-09d.md`) |
 | Gate | `gofmt` limpo, `go vet ./...` limpo, `go test ./...` 30 pacotes ok |
 | Host idle (auditoria anterior) | ~30 MB RSS, ~0,1 s startup |
 

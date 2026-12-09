@@ -75,8 +75,13 @@ type Daemon struct {
 	// whatsAppEngine is the WhatsApp engine (nil until
 	// wireWhatsAppEngine); shut down in Close.
 	whatsAppEngine *connectors.WhatsAppEngine
-	push           *push.Service
-	notices        *NoticeProducer
+
+	// onePassword / bitwarden are the vault connectors built in the
+	// connectors block; bitwarden is shut down in Close.
+	onePassword *connectors.OnePasswordConnectorService
+	bitwarden   *connectors.BitwardenService
+	push        *push.Service
+	notices     *NoticeProducer
 	// feedbackProducer posts feedback cards (no bridge event in
 	// the Bun headless; log-only sink until projection lands).
 	feedbackProducer *turns.FeedbackCardProducer
@@ -304,6 +309,37 @@ func New(cfg Config) (*Daemon, error) {
 		// (the delivery handlers in this block do the same).
 		go svc.Messaging.IdentifySlackAll(context.Background())
 		d.router.WithConnectors(connectors.Routes(svc))
+
+		// 1Password / Bitwarden connectors: obk1-sealed token stores
+		// in userData, exec drivers with honest per-status CLI
+		// errors. Announce each capability only after the service is
+		// built (Bun announces the connectors object).
+		if cipher, cerr := store.EnsureCipher(store.KeyPath(userData)); cerr != nil {
+			d.logf("daemon: vault connectors unavailable: %v", cerr)
+		} else {
+			op := connectors.NewOnePasswordConnectorService(connectors.OnePasswordOptions{
+				Store: connectors.NewFileOnePasswordStore(cipher, userData),
+			})
+			if err := op.Load(context.Background()); err != nil {
+				d.logf("daemon: onepassword did not load: %v", err)
+			}
+			d.onePassword = op
+			connectors.WithOnePassword(d.router, op)
+			if announced := d.router.WithOnePasswordCapability(true); len(announced) > 0 {
+				d.logf("daemon: onepassword connector announced: %v", announced)
+			}
+
+			bw := connectors.NewBitwardenService(nil, connectors.NewFileBitwardenStore(cipher, userData),
+				filepath.Join(userData, "provider-state", "bitwarden-host"))
+			if err := bw.Load(context.Background()); err != nil {
+				d.logf("daemon: bitwarden did not load: %v", err)
+			}
+			d.bitwarden = bw
+			connectors.WithBitwarden(d.router, bw)
+			if announced := d.router.WithBitwardenCapability(true); len(announced) > 0 {
+				d.logf("daemon: bitwarden connector announced: %v", announced)
+			}
+		}
 	}
 
 	// Push: registrations persist in userData; sends go through the
@@ -822,6 +858,9 @@ func (d *Daemon) Close() {
 			_ = d.agentTables.Close()
 		}
 		d.shutdownWhatsAppEngine()
+		if d.bitwarden != nil {
+			d.bitwarden.Shutdown()
+		}
 		if d.cancel != nil {
 			d.cancel()
 		}

@@ -2494,3 +2494,24 @@ No celular segue write-only, 4 lanes, `GOMAXPROCS=2 taskset -c 0-3` e gate
 térmico. Novo comando único: `scripts/go-gate.sh [--fast|--full]`, que detecta
 a máquina e, no `--full`, roda build do hostd + dump + cobertura. O
 orquestrador continua dono da fiação, do gate completo e do commit.
+
+### 2026-12-09 — onda 3 (10 lanes no PC)
+
+Dez lanes em paralelo com o contrato novo, todas com teste focado verde na
+package. Resultado medido: **170 anunciadas** (+1 bridge-only), p9 **84/135
+(62,2%)**, p10 **123/194 (63,4%)**; inventário da onda em
+[`docs/lanes/wave-2026-12-09d.md`](lanes/wave-2026-12-09d.md).
+
+Fechadas com produtor real e anúncio: `password-managers-v1` (registry +
+Proton Pass driver, `teamapi/password_managers.go`, daemon/admin com obk1),
+`onepassword-connector-v1` e `bitwarden-connector-v1` (stores obk1 + drivers
+exec, `teamapi/vault_connectors_caps.go`), `whatsapp-status-reactions-v1`
+(rotas + gate de reação no ingress; working-message ainda sem status-post
+producer, não anunciada).
+
+Fechadas como código+teste, sem anúncio (falta produtor/transporte): Discord
+access (enforcement no ingress), WhatsApp Agent (transport Cloud API), as
+cinco facets de ui-block (transporte do hold no MCP bridge), `context-usage` +
+`openbot-credits-events` (só o `usage-changed` do reader foi ligado), e
+queue-hold/welcome/member-leave (lifecycle/caller ausentes). Gate
+`scripts/go-gate.sh --full` verde no commit da onda.
