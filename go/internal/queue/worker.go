@@ -77,7 +77,8 @@ type Hooks struct {
 	// Tests shorten it; production leaves it at 0.
 	CancelGrace time.Duration
 	// OnQueueChanged fires after each finished entry with the fresh
-	// snapshot (with hold applied).
+	// snapshot (with hold applied), and after an edit hold expires
+	// with the snapshot whose stale `editing` flags were cleared.
 	OnQueueChanged func(ctx context.Context, agentID string, snap Snapshot)
 	// OnTurnFailure fires when a turn failed or timed out without
 	// reporting its own error, so the app still sees the failure.

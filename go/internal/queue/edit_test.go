@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -184,6 +185,113 @@ func TestFinishedEditRecordAndPrune(t *testing.T) {
 	rt.Finish(ctx, "a1", "d1")
 	if _, _, ok := rt.FinishedEdit("a1", "d1", "e1"); ok {
 		t.Fatal("finish must prune the outcome")
+	}
+}
+
+// TestWakeAfterEditHoldClearsEditingAndEmits: when the hold expires,
+// the wake clears the stale Editing flag (the session id stays set)
+// and emits one queue-changed with the fresh snapshot — then resumes
+// the line, so the entry runs.
+func TestWakeAfterEditHoldClearsEditingAndEmits(t *testing.T) {
+	rt := NewRuntime(nil)
+	ctx := context.Background()
+	var mu sync.Mutex
+	var calls []Snapshot
+	runner := &fakeRunner{}
+	hooks := Hooks{
+		Runner: runner,
+		OnQueueChanged: func(_ context.Context, _ string, snap Snapshot) {
+			mu.Lock()
+			calls = append(calls, snap)
+			mu.Unlock()
+		},
+	}
+	rt.Enqueue(ctx, "a1", testEntry("d1"))
+	if !rt.EditBegin(ctx, "a1", "d1", "e1") {
+		t.Fatal("edit begin")
+	}
+	// Retain the hooks without running anything: the held head is not
+	// runnable, so EnsureWorker stores the hooks and claims nothing.
+	rt.EnsureWorker(ctx, "a1", hooks)
+	// Expire the hold by moving its start 11 minutes back.
+	rt.mu.Lock()
+	rt.queues["a1"].entries[0].EditStartedAt = time.Now().Add(-11 * time.Minute)
+	rt.mu.Unlock()
+
+	rt.wakeAfterEditHold("a1")
+
+	// The first emission is the expiry one and it is synchronous: the
+	// delivery is still queued, with the flag cleared. (The drain
+	// emits again when the entry finishes, with an empty snapshot.)
+	mu.Lock()
+	if len(calls) == 0 {
+		mu.Unlock()
+		t.Fatal("expiry must emit queue-changed")
+	}
+	first := calls[0]
+	mu.Unlock()
+	if len(first.Deliveries) != 1 || first.Deliveries[0].ID != "d1" || first.Deliveries[0].Editing {
+		t.Fatalf("expiry snapshot = %+v, want d1 queued without editing", first.Deliveries)
+	}
+	// The wake also resumed the line: the entry runs.
+	waitFor(t, 5*time.Second, "d1 to run after wake", func() bool {
+		return len(runner.ranIDs()) == 1
+	})
+}
+
+// TestWakeAfterEditHoldWithoutExpiryEmitsNothing: a wake that fires
+// while a (refreshed) hold is still live changes nothing and emits
+// nothing — the flag stays and the entry stays held.
+func TestWakeAfterEditHoldWithoutExpiryEmitsNothing(t *testing.T) {
+	rt := NewRuntime(nil)
+	ctx := context.Background()
+	var mu sync.Mutex
+	calls := 0
+	hooks := Hooks{
+		Runner: &fakeRunner{},
+		OnQueueChanged: func(context.Context, string, Snapshot) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+		},
+	}
+	rt.Enqueue(ctx, "a1", testEntry("d1"))
+	if !rt.EditBegin(ctx, "a1", "d1", "e1") {
+		t.Fatal("edit begin")
+	}
+	rt.EnsureWorker(ctx, "a1", hooks)
+	rt.wakeAfterEditHold("a1")
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("live hold must not emit, got %d calls", calls)
+	}
+	got, _ := rt.Get(ctx, "a1", "d1")
+	if !got.Editing {
+		t.Fatal("live hold must keep the editing flag")
+	}
+}
+
+// TestWakeAfterEditHoldWithoutHooksClearsFlag: even with no retained
+// hooks (nothing to wake or emit to), the expired flag is cleared —
+// the session id stays set for a late save/cancel.
+func TestWakeAfterEditHoldWithoutHooksClearsFlag(t *testing.T) {
+	rt := NewRuntime(nil)
+	ctx := context.Background()
+	rt.Enqueue(ctx, "a1", testEntry("d1"))
+	if !rt.EditBegin(ctx, "a1", "d1", "e1") {
+		t.Fatal("edit begin")
+	}
+	rt.mu.Lock()
+	rt.queues["a1"].entries[0].EditStartedAt = time.Now().Add(-11 * time.Minute)
+	rt.mu.Unlock()
+	rt.wakeAfterEditHold("a1")
+	got, _ := rt.Get(ctx, "a1", "d1")
+	if got.Editing {
+		t.Fatal("expired hold must clear the editing flag even without hooks")
+	}
+	if got.EditID == nil || *got.EditID != "e1" {
+		t.Fatalf("expired hold must keep the session id, got %v", got.EditID)
 	}
 }
 

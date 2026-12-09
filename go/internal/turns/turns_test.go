@@ -1519,6 +1519,75 @@ func TestQueueEdit(t *testing.T) {
 	}
 }
 
+// TestQueueEditAfterHoldExpiry: the hold expired and the wake
+// cleared the Editing flag, but the session id is still set — a late
+// save/cancel with the same edit id still validates, a begin under
+// another id is still refused, and a direct update is still a
+// conflict. The entries below model the post-wake state (flag
+// cleared, edit id set, start 11 minutes back).
+func TestQueueEditAfterHoldExpiry(t *testing.T) {
+	s := testStore(t)
+	f := files.New(t.TempDir())
+	d, _ := newTestDriverFiles(t, s, f, "reply")
+	ctx := context.Background()
+	rt := queue.NewRuntime(queue.NewMirror(nil))
+	d.AttachQueue(rt, nil)
+
+	expired := func(id string) queue.Entry {
+		entry := queue.NewEntry(id, "m-"+id, "original "+id, nil)
+		editID := "e1"
+		entry.EditID = &editID
+		entry.EditStartedAt = time.Now().Add(-11 * time.Minute)
+		return entry
+	}
+	editReq := func(action teamapi.QueueEditAction, deliveryID, editID, text string) teamapi.QueueEditRequest {
+		return teamapi.QueueEditRequest{Action: action, DeliveryID: deliveryID, EditID: editID, Text: text}
+	}
+
+	// A late save with the session's edit id still validates.
+	rt.Enqueue(ctx, "a1", expired("d-1"))
+	out, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditSave, "d-1", "e1", "late save"))
+	if err != nil {
+		t.Fatalf("late save: %v", err)
+	}
+	snap, ok := out.(queue.Snapshot)
+	if !ok || len(snap.Deliveries) != 1 || snap.Deliveries[0].Text != "late save" || snap.Deliveries[0].Editing {
+		t.Fatalf("snapshot after late save = %+v, want d-1 saved without editing", snap.Deliveries)
+	}
+
+	// A late cancel with the session's edit id still validates.
+	rt.Enqueue(ctx, "a1", expired("d-2"))
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditCancel, "d-2", "e1", "")); err != nil {
+		t.Fatalf("late cancel: %v", err)
+	}
+
+	// A begin under another edit id is still refused: the session is
+	// open even though the hold expired and the flag is gone.
+	rt.Enqueue(ctx, "a1", expired("d-3"))
+	if _, err := d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-3", "e2", "")); err == nil {
+		t.Fatal("begin under another edit id after expiry must fail")
+	}
+
+	// A re-begin with the same edit id re-opens the hold.
+	rt.Enqueue(ctx, "a1", expired("d-4"))
+	out, err = d.QueueEdit(ctx, "a1", editReq(teamapi.QueueEditBegin, "d-4", "e1", ""))
+	if err != nil {
+		t.Fatalf("re-begin with the same edit id: %v", err)
+	}
+	snap, ok = out.(queue.Snapshot)
+	if !ok || len(snap.Deliveries) != 1 || !snap.Deliveries[0].Editing {
+		t.Fatalf("snapshot after re-begin = %+v, want d-4 editing", snap.Deliveries)
+	}
+
+	// A direct update under the open session is still a conflict.
+	rt.Enqueue(ctx, "a1", expired("d-5"))
+	if err := d.QueueUpdate(ctx, "a1", "d-5", "x", nil, nil); err == nil {
+		t.Fatal("direct update under an open session must fail")
+	} else if code, _ := rpcErrCode(t, err); code != "conflict" {
+		t.Errorf("direct update code = %q, want conflict", code)
+	}
+}
+
 func TestRunTurnWithAttachments(t *testing.T) {
 	s := testStore(t)
 	f := files.New(t.TempDir())

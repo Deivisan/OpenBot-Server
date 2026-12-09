@@ -1192,7 +1192,14 @@ func (d *Driver) QueueUpdate(ctx context.Context, agentID, deliveryID, text stri
 	if !ok || entry.Status != queue.StatusQueued {
 		return ErrDeliveryNotFound
 	}
-	if entry.Editing {
+	// The session is open while the edit id is set — the Editing flag
+	// only mirrors the live hold for the snapshot, and the hold
+	// expiry clears it while the session stays open (a late save
+	// still validates). A direct update under an open session is a
+	// conflict either way (Bun editedOnOtherDevice: updateQueuedMessage
+	// requires delivery.editId === editId, and the direct update
+	// passes none).
+	if entry.EditID != nil {
 		return &teamapi.Error{Code: "conflict", Message: "delivery is being edited", Status: 409}
 	}
 	known := make(map[string]bool, len(entry.Attachments)+len(entry.AttachmentDraftIDs))
@@ -1384,13 +1391,15 @@ func (d *Driver) queueEditReplay(ctx context.Context, rt *queue.Runtime, agentID
 
 // editEntry loads the entry for an edit action: unknown or
 // no-longer-queued is 404 delivery_not_found; held by another edit
-// session is 409 conflict (Bun editedOnOtherDevice).
+// session is 409 conflict (Bun editedOnOtherDevice). The session is
+// open while the edit id is set, even after the hold expired and the
+// Editing flag was cleared — only the flag mirrors the live hold.
 func (d *Driver) editEntry(ctx context.Context, rt *queue.Runtime, agentID, deliveryID, editID string) (queue.Entry, error) {
 	entry, ok := rt.Get(ctx, agentID, deliveryID)
 	if !ok || entry.Status != queue.StatusQueued {
 		return queue.Entry{}, ErrDeliveryNotFound
 	}
-	if entry.Editing && entry.EditID != nil && *entry.EditID != editID {
+	if entry.EditID != nil && *entry.EditID != editID {
 		return queue.Entry{}, errEditRejected("delivery is being edited on another device")
 	}
 	return entry, nil
@@ -1398,13 +1407,15 @@ func (d *Driver) editEntry(ctx context.Context, rt *queue.Runtime, agentID, deli
 
 // editSessionEntry loads the entry for an action that needs the open
 // session: unknown or no-longer-queued is 404 delivery_not_found; not
-// held by this edit id is 409 conflict (Bun editUnavailable).
+// held by this edit id is 409 conflict (Bun editUnavailable). The
+// check keys on the edit id, not on the Editing flag, so a late
+// save/cancel/retain still validates after the hold expired.
 func (d *Driver) editSessionEntry(ctx context.Context, rt *queue.Runtime, agentID, deliveryID, editID string) (queue.Entry, error) {
 	entry, err := d.editEntry(ctx, rt, agentID, deliveryID, editID)
 	if err != nil {
 		return queue.Entry{}, err
 	}
-	if !entry.Editing || entry.EditID == nil || *entry.EditID != editID {
+	if entry.EditID == nil || *entry.EditID != editID {
 		return queue.Entry{}, errEditRejected("no open edit session for this edit id")
 	}
 	return entry, nil

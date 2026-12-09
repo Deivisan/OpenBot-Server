@@ -614,7 +614,10 @@ func bodyMap(body json.RawMessage) map[string]any {
 // delivery from starting (Bun QUEUE_EDIT_HOLD_MS, mailbox-store.ts):
 // 10 minutes after begin the hold expires and the line resumes — the
 // session id stays set so a late save still validates, and a wake is
-// scheduled for hold + 1s (wakeAfterEditHold, Bun parity).
+// scheduled for hold + 1s (wakeAfterEditHold, Bun parity). The wake
+// also clears the Editing flag of the expired entries and emits one
+// queue-changed with the fresh snapshot (Go-side: the Bun only wakes
+// the drain and leaves `editing` set until the delivery starts).
 const QueueEditHold = 10 * time.Minute
 
 // EditBegin marks an entry as being edited under editID (queue/edit
@@ -643,15 +646,45 @@ func (rt *Runtime) EditBegin(ctx context.Context, agentID, deliveryID, editID st
 
 // wakeAfterEditHold resumes the drain for an agent whose edit hold
 // expired. It runs with the last retained hooks; without any (the
-// worker never ran for this agent) there is nothing to wake.
+// worker never ran for this agent) there is nothing to wake, but the
+// stale flag is still cleared. Expiry clears the Editing flag of
+// every entry whose hold lapsed — the session id stays set, so a late
+// save/cancel still validates — and emits one queue-changed with the
+// fresh snapshot when anything changed, so the app stops showing the
+// delivery as "being edited" once the hold is over. A wake that fires
+// after the session ended (save/cancel) or while a refreshed hold is
+// still live changes nothing and emits nothing.
 func (rt *Runtime) wakeAfterEditHold(agentID string) {
+	ctx := context.Background()
 	rt.mu.Lock()
 	hooks, ok := rt.hooksByAgent[agentID]
+	changed := rt.clearExpiredEditFlagsLocked(ctx, agentID)
 	rt.mu.Unlock()
+	if changed && ok && hooks.OnQueueChanged != nil {
+		hooks.OnQueueChanged(ctx, agentID, rt.SnapshotWithHold(ctx, agentID))
+	}
 	if !ok {
 		return
 	}
-	rt.EnsureWorker(context.Background(), agentID, hooks)
+	rt.EnsureWorker(ctx, agentID, hooks)
+}
+
+// clearExpiredEditFlagsLocked clears the Editing flag of entries
+// whose edit hold expired. The session id and its start stay set, so
+// a late save/cancel still validates against the edit id; only the
+// flag — what the snapshot shows the app — goes away. Callers must
+// hold rt.mu.
+func (rt *Runtime) clearExpiredEditFlagsLocked(ctx context.Context, agentID string) bool {
+	q := rt.hydrateLocked(ctx, agentID)
+	changed := false
+	for i := range q.entries {
+		e := &q.entries[i]
+		if e.Editing && !heldByEdit(e) {
+			e.Editing = false
+			changed = true
+		}
+	}
+	return changed
 }
 
 // EditCancel clears the edit mark when editID matches (queue/edit

@@ -31,7 +31,8 @@ import (
 //     The turn driver already feeds the same hook after every queue
 //     mutation (enqueue, reorder, update, edit begin/save/cancel,
 //     promote) and the drain worker after each finished entry, so the
-//     one closure covers all producers.
+//     one closure covers all producers — including the edit-hold
+//     expiry, which the runtime emits through the retained hooks.
 //   - admin.go AttachAdmin: capture the hidden store, set
 //     `store.OnChanged = d.emitHiddenAgentsChanged`, then
 //     `d.router.WithHiddenAgents(store)`. The hook fires from
