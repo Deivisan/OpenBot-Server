@@ -13,9 +13,10 @@ import (
 // fakeMessagingThreads is a hermetic threads store: one stable link
 // per key, with an error mode to exercise the fallback.
 type fakeMessagingThreads struct {
-	links map[string]teamapi.MessagingLink
-	calls []teamapi.MessagingLinkInput
-	err   error
+	links        map[string]teamapi.MessagingLink
+	calls        []teamapi.MessagingLinkInput
+	err          error
+	turnMessages map[string][]teamapi.MessageRow
 }
 
 func (f *fakeMessagingThreads) EnsureMessagingLink(_ context.Context, in teamapi.MessagingLinkInput) (teamapi.MessagingLink, error) {
@@ -56,6 +57,15 @@ func (f *fakeMessagingThreads) TouchMessagingLink(_ context.Context, linkID, his
 	return nil
 }
 
+// TurnMessages returns the scripted messages of a turn, if any
+// were registered under threadID+"|"+turnID.
+func (f *fakeMessagingThreads) TurnMessages(_ context.Context, threadID, turnID string) ([]teamapi.MessageRow, error) {
+	if f.turnMessages == nil {
+		return nil, nil
+	}
+	return f.turnMessages[threadID+"|"+turnID], nil
+}
+
 // fakeThreadRunner records per-thread turn calls and answers with a
 // scripted reply/status/error. It stands in for the turn driver
 // (Registry.TurnRunnerToThread), which the daemon wires to
@@ -64,6 +74,7 @@ type fakeThreadRunner struct {
 	calls  []threadCall
 	reply  string
 	status string
+	turnID string
 	err    error
 }
 
@@ -74,9 +85,9 @@ type threadCall struct {
 	draftIDs []string
 }
 
-func (f *fakeThreadRunner) run(_ context.Context, agentID, threadID, text string, draftIDs []string) (string, string, error) {
+func (f *fakeThreadRunner) run(_ context.Context, agentID, threadID, text string, draftIDs []string) (string, string, string, error) {
 	f.calls = append(f.calls, threadCall{agentID: agentID, threadID: threadID, text: text, draftIDs: draftIDs})
-	return f.reply, f.status, f.err
+	return f.turnID, f.reply, f.status, f.err
 }
 
 // newThreadedTelegramRegistry builds a registry with a linked

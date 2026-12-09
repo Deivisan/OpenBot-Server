@@ -235,6 +235,29 @@ func (s *SQLStore) TouchMessagingLink(ctx context.Context, linkID, historyCursor
 	return err
 }
 
+// TurnMessages returns the messages of one turn on a thread,
+// oldest first (Bun MessagingThreads.#turnMessages: the
+// conversation messages filtered by turnId). A missing table reads
+// as no messages, like ListMessages.
+func (s *SQLStore) TurnMessages(ctx context.Context, threadID, turnID string) ([]MessageRow, error) {
+	rows, err := s.db.Query(ctx,
+		`SELECT `+pageColumns+` FROM projection_thread_messages
+		  WHERE thread_id = ? AND turn_id = ?
+		  ORDER BY ordinal ASC`,
+		threadID, turnID)
+	if err != nil {
+		if isNoSuchTable(err) {
+			return []MessageRow{}, nil
+		}
+		return nil, err
+	}
+	out := make([]MessageRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, parseMessageRow(row))
+	}
+	return out, nil
+}
+
 // MessagingLinkByKey returns the link for the key, or (nil, nil)
 // when no link exists yet (Bun MessagingStore.linkByKey).
 func (s *SQLStore) MessagingLinkByKey(ctx context.Context, connectionID, platformChannelID, threadKey string) (*MessagingLink, error) {

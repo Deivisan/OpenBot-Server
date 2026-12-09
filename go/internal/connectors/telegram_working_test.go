@@ -35,10 +35,10 @@ type blockingTurnRunner struct {
 	reply   string
 }
 
-func (f *blockingTurnRunner) run(_ context.Context, agentID, text string, draftIDs []string) (string, string, error) {
+func (f *blockingTurnRunner) run(_ context.Context, agentID, text string, draftIDs []string) (string, string, string, error) {
 	close(f.started)
 	<-f.release
-	return f.reply, "completed", nil
+	return "turn-1", f.reply, "completed", nil
 }
 
 // workingStopToken reads the Stop token off a working status post

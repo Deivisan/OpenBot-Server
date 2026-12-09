@@ -422,16 +422,14 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	// raises can find its approval card target and allowed user
 	// (Bun MessagingThreads.runningOrigin).
 	r.recordDiscordTurnOrigin(agentID, threadID, conn.WorkspaceID, msg.channelID, msg.threadKey, msg.authorID)
-	var run func(ctx context.Context) (string, error)
+	var run func(ctx context.Context) (turnID, reply string, err error)
 	if threadID != "" {
-		run = func(ctx context.Context) (string, error) {
-			reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
-			return reply, err
+		run = func(ctx context.Context) (string, string, error) {
+			return r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
 		}
 	} else if r.TurnRunner != nil {
-		run = func(ctx context.Context) (string, error) {
-			reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
-			return reply, err
+		run = func(ctx context.Context) (string, string, error) {
+			return r.TurnRunner(ctx, agentID, text, draftIDs)
 		}
 	} else {
 		// The link lookup failed and there is no legacy runner
@@ -447,7 +445,7 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	// (Bun "started" activity). A failed post leaves no status
 	// message; the turn still runs.
 	workingID, stopToken := r.postDiscordWorking(ctx, driver, conn, agentID, threadID, msg.channelID, msg.threadKey, msg.authorID)
-	reply, err := run(ctx)
+	turnID, reply, err := run(ctx)
 	if !errTelegramTurnBusy(err) {
 		// The turn started (anything but busy): the earlier
 		// messages are covered from here on, like Bun
@@ -484,19 +482,39 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 		react("failed", true)
 		return
 	}
-	if strings.TrimSpace(reply) == "" {
+	// The turn completed: collect its answer files (Bun #finished)
+	// from the turn's persisted assistant messages. Only the
+	// per-thread runner has a thread to read them from; the legacy
+	// runner has none, so its answers stay text-only.
+	var answerFiles []discordUploadFile
+	if threadID != "" {
+		answerFiles = r.discordAnswerFiles(ctx, threadID, turnID)
+	}
+	if strings.TrimSpace(reply) == "" && len(answerFiles) == 0 {
 		// An empty reply deletes the status post and posts
 		// nothing, as before.
 		r.removeDiscordWorking(ctx, driver, msg.channelID, workingID, stopToken)
 		return
 	}
-	// The reply rides the working status message: it is edited into
-	// the answer, or posted as a new message with the status post
-	// deleted when the edit fails (Bun postAnswer).
-	if err := r.settleDiscordWorking(ctx, driver, workingID, stopToken, msg.channelID, msg.threadKey, reply); err != nil {
+	if strings.TrimSpace(reply) == "" {
+		// No answer text, but files: Bun finalPost sends no
+		// noAnswer text when files exist (sendsFiles) — the
+		// working post is removed and the files still ride.
+		r.removeDiscordWorking(ctx, driver, msg.channelID, workingID, stopToken)
+	} else if err := r.settleDiscordWorking(ctx, driver, workingID, stopToken, msg.channelID, msg.threadKey, reply); err != nil {
+		// The reply rides the working status message: it is edited into
+		// the answer, or posted as a new message with the status post
+		// deleted when the edit fails (Bun postAnswer). When the
+		// text post fails the files are dropped with it: a channel
+		// the answer could not reach would not take the files
+		// either (Bun retries the final post instead — no retry
+		// here, the failure is terminal for this turn).
 		react("failed", true)
 		return
 	}
+	// The files ride after the text (Bun #activity, after
+	// #deliverFinal), as their own messages.
+	r.uploadDiscordAnswerFiles(ctx, driver, msg.channelID, msg.threadKey, answerFiles)
 	react("done", true)
 }
 

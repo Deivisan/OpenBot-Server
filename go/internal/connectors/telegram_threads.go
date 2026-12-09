@@ -25,6 +25,11 @@ type MessagingThreads interface {
 	// MessagingStore.touch(linkId, historyCursor)): the turn
 	// that started covers every message up to the cursor.
 	TouchMessagingLink(ctx context.Context, linkID, historyCursor string) error
+	// TurnMessages returns the messages of one turn on a thread,
+	// oldest first (Bun MessagingThreads.#turnMessages: the
+	// conversation messages filtered by turnId). The caller takes
+	// the assistant rows and resolves their attachments.
+	TurnMessages(ctx context.Context, threadID, turnID string) ([]teamapi.MessageRow, error)
 }
 
 // telegramLinkTitle computes the thread title for a fresh link

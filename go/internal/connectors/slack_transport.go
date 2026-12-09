@@ -373,12 +373,12 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	var run func(ctx context.Context) (string, error)
 	if threadID != "" {
 		run = func(ctx context.Context) (string, error) {
-			reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
+			_, reply, _, err := r.TurnRunnerToThread(ctx, agentID, threadID, text, draftIDs)
 			return reply, err
 		}
 	} else if r.TurnRunner != nil {
 		run = func(ctx context.Context) (string, error) {
-			reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
+			_, reply, _, err := r.TurnRunner(ctx, agentID, text, draftIDs)
 			return reply, err
 		}
 	} else {
