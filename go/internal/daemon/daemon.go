@@ -190,6 +190,7 @@ func New(cfg Config) (*Daemon, error) {
 			// TelegramCall before Acquire: a delivery can arrive
 			// as soon as the run loop starts.
 			svc.Messaging.TelegramCall = ing.Call
+			svc.Messaging.TelegramFileDownload = ing.DownloadTelegramFile
 			// Never synchronous in the read loop:
 			// HandleTelegramDelivery calls ing.Call, which waits
 			// for the telegram-call-result only the read loop
@@ -272,15 +273,19 @@ func New(cfg Config) (*Daemon, error) {
 	// turn through the driver. Connectors are wired before the
 	// turns exist in New, so this assignment lives here.
 	if d.connectors != nil {
-		d.connectors.Messaging.TurnRunner = func(ctx context.Context, agentID, text string) (string, string, error) {
-			_, status, reply, err := d.turns.SendMessage(ctx, agentID, text, 0)
+		// Inbound Telegram files land in the file store as
+		// drafts and ride the turn; nil seams keep the old
+		// names-only degraded mode.
+		d.connectors.Messaging.Files = d.files
+		d.connectors.Messaging.TurnRunner = func(ctx context.Context, agentID, text string, draftIDs []string) (string, string, error) {
+			_, status, reply, err := d.turns.SendMessageWithFiles(ctx, agentID, text, draftIDs, 0)
 			return reply, status, err
 		}
 		// Per-chat threads: the transport resolves (agent, key)
 		// to a thread in the link store and runs the turn on it.
 		d.connectors.Messaging.MessagingThreads = d.sqlStore
-		d.connectors.Messaging.TurnRunnerToThread = func(ctx context.Context, agentID, threadID, text string) (string, string, error) {
-			_, status, reply, err := d.turns.SendMessageToThread(ctx, agentID, threadID, text, 0)
+		d.connectors.Messaging.TurnRunnerToThread = func(ctx context.Context, agentID, threadID, text string, draftIDs []string) (string, string, error) {
+			_, status, reply, err := d.turns.SendMessageToThreadWithFiles(ctx, agentID, threadID, text, draftIDs, 0)
 			return reply, status, err
 		}
 	}
