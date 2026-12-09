@@ -59,6 +59,36 @@ type Scheduler struct {
 	// DefaultTickInterval; tests may shorten them.
 	Align    time.Duration
 	Interval time.Duration
+
+	// OnChanged, when set, fires once per agent per tick whose routines
+	// changed (a trigger advanced, a routine retired, a one-shot
+	// completed) — the `routines-changed` event. The daemon sets it to
+	// the bridge emitter; without it the scheduler still fires, it
+	// just notifies nobody. Fires are deduped per agent per tick (the
+	// Bun scheduler's `changedAgents` set) and emitted after the tick
+	// lock is released, because the hook sends on the bridge and may
+	// block on data-channel backpressure.
+	OnChanged func(agentID string)
+}
+
+// changed fires the routines-changed hook for one agent, if set.
+// It is a no-op without a hook or with an empty agent id.
+func (sch *Scheduler) changed(agentID string) {
+	if sch.OnChanged != nil && agentID != "" {
+		sch.OnChanged(agentID)
+	}
+}
+
+// routineAgentID returns the agent id of a due routine (AgentID first,
+// BotID as fallback — RoutineFromRow fills both with the same id).
+func routineAgentID(r Routine) string {
+	if r.AgentID != nil && *r.AgentID != "" {
+		return *r.AgentID
+	}
+	if r.BotID != nil {
+		return *r.BotID
+	}
+	return ""
 }
 
 // NewScheduler builds a Scheduler over a Store and an Executor.
@@ -95,41 +125,61 @@ func NewScheduler(store *Store, exec Executor) *Scheduler {
 //
 // A tick never fails the loop: per-routine errors are skipped (the next
 // tick retries), and Tick returns nil unless a due query itself fails.
+//
+// A fire changes stored routine state (trigger advanced, routine
+// retired, one-shot completed), so each fired agent is reported once
+// through OnChanged after the tick lock is released.
 func (sch *Scheduler) Tick(ctx context.Context, now time.Time) error {
 	sch.mu.Lock()
-	defer sch.mu.Unlock()
-
 	due, err := sch.store.DueRoutines(ctx, now)
 	if err != nil {
+		sch.mu.Unlock()
 		return err
 	}
+	changed := map[string]bool{}
 	for _, routine := range due {
-		sch.fireDue(ctx, routine, now)
+		if sch.fireDue(ctx, routine, now) {
+			if id := routineAgentID(routine); id != "" {
+				changed[id] = true
+			}
+		}
 	}
 	if remaining := MaxDuePerTick - len(due); remaining > 0 {
 		onceDue, err := sch.store.DueOnce(ctx, now, remaining)
 		if err != nil {
+			sch.mu.Unlock()
 			return err
 		}
 		for _, routine := range onceDue {
-			sch.fireDueOnce(ctx, routine)
+			if sch.fireDueOnce(ctx, routine) {
+				if id := routineAgentID(routine); id != "" {
+					changed[id] = true
+				}
+			}
 		}
+	}
+	sch.mu.Unlock()
+	for agentID := range changed {
+		sch.changed(agentID)
 	}
 	return nil
 }
 
-func (sch *Scheduler) fireDue(ctx context.Context, routine Routine, now time.Time) {
+func (sch *Scheduler) fireDue(ctx context.Context, routine Routine, now time.Time) bool {
 	// Advance the trigger first.
 	next, err := NextOccurrence(routine.Trigger.Schedule, routine.Timezone, now)
 	if err != nil {
 		// A schedule that has passed: retire the routine.
-		_ = sch.store.RetireRoutine(ctx, routine.ID)
-		return
+		if err := sch.store.RetireRoutine(ctx, routine.ID); err != nil {
+			return false
+		}
+		return true
 	}
 	if err := sch.store.AdvanceTrigger(ctx, routine.ID, next); err != nil {
-		return
+		return false
 	}
 	sch.fireScheduled(ctx, routine)
+	return true
 }
 
 // fireDueOnce fires one due one-shot routine: the trigger is completed
@@ -137,10 +187,12 @@ func (sch *Scheduler) fireDue(ctx context.Context, routine Routine, now time.Tim
 // failing run can never make it fire again, then the run executes like
 // any other scheduled run. A `once` schedule has no next occurrence, so
 // the recurring path (advance, or retire without running) would never
-// execute it.
-func (sch *Scheduler) fireDueOnce(ctx context.Context, routine Routine) {
+// execute it. It reports whether the stored state changed: a failed
+// retire still counts, because the run that follows inserts a run row.
+func (sch *Scheduler) fireDueOnce(ctx context.Context, routine Routine) bool {
 	_ = sch.store.RetireOnce(ctx, routine.ID)
 	sch.fireScheduled(ctx, routine)
+	return true
 }
 
 // fireScheduled is the shared tail of a due fire: the "skip" drop and
@@ -197,7 +249,9 @@ func (sch *Scheduler) execute(ctx context.Context, routine Routine, kind string,
 // RunNow runs a routine immediately as a manual test (the `test`
 // endpoint): it inserts a "manual" run with source "test", executes it
 // (not quiet), and returns the finished run's wire value. Mirrors the
-// Rust host's `run_routine_now`.
+// Rust host's `run_routine_now`. A run row exists even when the turn
+// failed, so the agent's routines changed and OnChanged fires (the Bun
+// scheduler emits `routines-changed` after a manual test too).
 func (sch *Scheduler) RunNow(ctx context.Context, agentID, routineID string) (RoutineRun, error) {
 	routine, err := sch.store.LoadRoutine(ctx, agentID, routineID)
 	if err != nil {
@@ -205,6 +259,9 @@ func (sch *Scheduler) RunNow(ctx context.Context, agentID, routineID string) (Ro
 	}
 	source := "test"
 	runID, err := sch.execute(ctx, routine, "manual", &source, nowRFC3339Millis(), false)
+	if runID != "" {
+		sch.changed(agentID)
+	}
 	if err != nil {
 		// The run row exists even when the turn failed; return it.
 		if run, loadErr := sch.store.LoadRun(ctx, runID); loadErr == nil {

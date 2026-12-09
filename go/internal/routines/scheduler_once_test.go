@@ -174,3 +174,69 @@ func TestSchedulerTickFailsOnceExecutionWithoutRefire(t *testing.T) {
 		t.Fatalf("executor calls = %d after second tick, want still 1", len(exec.calls))
 	}
 }
+
+// TestSchedulerTickEmitsRoutinesChanged proves a tick reports each
+// changed agent exactly once through OnChanged — one recurring fire
+// and two one-shots for agent-1 plus one one-shot for agent-2 yield
+// two hook calls, not four — and a later tick with nothing due fires
+// nothing.
+func TestSchedulerTickEmitsRoutinesChanged(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	saveDueRoutine(t, s, "agent-1", nil)
+	saveDueOnceRoutine(t, s, "agent-1", nil)
+	saveDueOnceRoutine(t, s, "agent-1", nil)
+	saveDueOnceRoutine(t, s, "agent-2", nil)
+	exec := &fakeExecutor{}
+	sch := NewScheduler(s, exec)
+	sch.Align = 0
+	sch.Interval = time.Hour
+	var changed []string
+	sch.OnChanged = func(agentID string) { changed = append(changed, agentID) }
+
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T00:30:00Z")); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if len(exec.calls) != 4 {
+		t.Fatalf("executor calls = %d, want 4", len(exec.calls))
+	}
+	if len(changed) != 2 {
+		t.Fatalf("changed = %v, want 2 (one per agent)", changed)
+	}
+	seen := map[string]bool{}
+	for _, id := range changed {
+		seen[id] = true
+	}
+	if !seen["agent-1"] || !seen["agent-2"] {
+		t.Fatalf("changed = %v, want agent-1 and agent-2", changed)
+	}
+
+	// Nothing due on the next tick (the recurring trigger advanced to
+	// 01:00, the one-shots retired): no further events.
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T00:45:00Z")); err != nil {
+		t.Fatalf("second Tick: %v", err)
+	}
+	if len(changed) != 2 {
+		t.Fatalf("changed = %v, want no further events", changed)
+	}
+}
+
+// TestSchedulerRunNowEmitsRoutinesChanged proves a manual test run
+// (RunNow) reports the agent through OnChanged, because a run row now
+// exists for the routine.
+func TestSchedulerRunNowEmitsRoutinesChanged(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	created := saveDueRoutine(t, s, "agent-1", nil)
+	exec := &fakeExecutor{}
+	sch := NewScheduler(s, exec)
+	var changed []string
+	sch.OnChanged = func(agentID string) { changed = append(changed, agentID) }
+
+	if _, err := sch.RunNow(ctx, "agent-1", created.ID); err != nil {
+		t.Fatalf("RunNow: %v", err)
+	}
+	if len(changed) != 1 || changed[0] != "agent-1" {
+		t.Fatalf("changed = %v, want [agent-1]", changed)
+	}
+}
