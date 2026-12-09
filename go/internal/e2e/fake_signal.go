@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 	"github.com/gorilla/websocket"
 )
 
@@ -109,7 +110,7 @@ func NewFakeSignal(hostID string) (*FakeSignal, error) {
 		role:         "owner",
 		sessionExp:   nowSecs() + 3600,
 		clientSeed:   seed,
-		clientPubPEM: spkiPEM(signing.Public().(ed25519.PublicKey)),
+		clientPubPEM: webrtc.SPKIPEM(signing.Public().(ed25519.PublicKey)),
 		ticketKey:    key,
 	}
 	return f, nil
