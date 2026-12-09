@@ -215,6 +215,7 @@ func (sch *Scheduler) fireScheduled(ctx context.Context, routine Routine) {
 			}
 			msg := "the previous run was still going"
 			_ = sch.store.FinishRun(ctx, runID, "cancelled", &msg)
+			sch.MarkersWireStampRun(ctx, routine, runID, "cancelled")
 			return
 		}
 	}
@@ -232,6 +233,7 @@ func (sch *Scheduler) execute(ctx context.Context, routine Routine, kind string,
 	if err := sch.store.FinishRun(ctx, runID, "running", nil); err != nil {
 		return runID, err
 	}
+	sch.MarkersWireStampRun(ctx, routine, runID, "running")
 	err = sch.exec.Execute(ctx, RunContext{
 		Routine: routine,
 		RunID:   runID,
@@ -242,9 +244,11 @@ func (sch *Scheduler) execute(ctx context.Context, routine Routine, kind string,
 	if err != nil {
 		msg := err.Error()
 		_ = sch.store.FinishRun(ctx, runID, "failed", &msg)
+		sch.MarkersWireStampRun(ctx, routine, runID, "failed")
 		return runID, err
 	}
 	_ = sch.store.FinishRun(ctx, runID, "succeeded", nil)
+	sch.MarkersWireStampRun(ctx, routine, runID, "succeeded")
 	return runID, nil
 }
 

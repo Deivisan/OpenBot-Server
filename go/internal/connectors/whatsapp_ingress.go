@@ -374,6 +374,8 @@ func (e *WhatsAppEngine) receiveWhatsAppMessage(workspaceID string, msg WhatsApp
 		return
 	}
 
+	working := e.StartWhatsAppWorkingIngress(ctx, workspaceID, msg)
+	defer working.Clear(ctx)
 	turnID, reply, err := run(ctx)
 	if !errTelegramTurnBusy(err) && link != nil {
 		// The turn started (anything but busy): the cursor advances
@@ -384,6 +386,7 @@ func (e *WhatsAppEngine) receiveWhatsAppMessage(workspaceID string, msg WhatsApp
 		if errTelegramTurnBusy(err) {
 			_, _ = session.SendText(ctx, msg.ChatJID, telegramBusyText, WhatsAppSendOptions{})
 		} else if errTelegramTurnInterrupted(err) {
+			working.FinishStopped(ctx)
 			react("stopped", true)
 			return
 		} else {

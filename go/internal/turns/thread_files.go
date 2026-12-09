@@ -339,7 +339,7 @@ func (d *Driver) beginThreadFilesReplyTurn(ctx context.Context, agentID, threadI
 	if caps := d.clientCapsSnapshot(); len(caps) > 0 {
 		client.NoteClientCapabilities(caps)
 	}
-	if revoke := d.applyMCPIdentity(client, agentID); revoke != nil {
+	if revoke := d.ApplyUiBlockFinalIdentity(client, agentID, threadID, turnID); revoke != nil {
 		turnCancel := cancel
 		cancel = func() { turnCancel(); revoke() }
 	}

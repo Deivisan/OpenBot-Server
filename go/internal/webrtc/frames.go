@@ -61,10 +61,11 @@ type RPCError struct {
 
 // FileMeta is the attachment metadata of a download result.
 type FileMeta struct {
-	Size     int64  `json:"size"`
-	Name     string `json:"name,omitempty"`
-	MimeType string `json:"mimeType,omitempty"`
-	Inline   string `json:"inline,omitempty"`
+	Size      int64  `json:"size"`
+	Name      string `json:"name,omitempty"`
+	MimeType  string `json:"mimeType,omitempty"`
+	Inline    string `json:"inline,omitempty"`
+	RequestID string `json:"requestId,omitempty"`
 }
 
 // EventFrame is one event on the events channel: a typed payload the app

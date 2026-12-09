@@ -1,8 +1,13 @@
-# Handoff — branch `go` após a onda 2 (2026-12-09)
+# Handoff — branch `go` após as ondas 5–7 (2026-12-09)
 
-Ponto de retomada para continuar do PC. Tudo abaixo está commitado e pushado.
+Ponto de retomada para continuar do PC. As ondas 6/7 estão na árvore e o
+gate `--full` fechou **verde** com dump real: **249 capabilities** anunciadas
+(+`sync-v1` com bridge = 250), p9 **120/135 (88,9%)**, p10 **170/194
+(87,6%)**. Os snapshots 228/243 abaixo ficam como histórico das auditorias
+intermediárias; o estado atual é o gate verde.
 
-- Branch: `go` @ `3aee882` (= `origin/go`)
+- Branch: `go` (worktree PC); wave 5 commitada em `943ae44`, waves 6/7 no
+  commit da frente
 - Worktree: `~/Projetos/.wt/server-go` no celular; no PC
   `~/Projetos/OpenBot-Server-worktrees/go` (árvore Go em `go/`)
 - Base shipped (rollback): branch `bun` @ `2db64f5`
@@ -13,17 +18,31 @@ Ponto de retomada para continuar do PC. Tudo abaixo está commitado e pushado.
 
 | Métrica | Valor |
 |---|---|
-| Capabilities anunciadas (sem conta / com ponte) | **170 / 171** (após onda 3) |
-| Régua do dono, protocolo 9 (celular) | **84/135 (62,2%)**, faltam 51 |
-| Régua do dono, protocolo 10 | **123/194 (63,4%)**, faltam 71 |
-| Inventário 287 codecs | **DONE 134 · PARTIAL 49 · MISSING 104** (onda 3 em `docs/lanes/wave-2026-12-09d.md`) |
-| Gate | `gofmt` limpo, `go vet ./...` limpo, `go test ./...` 30 pacotes ok |
+| **Atual (waves 6/7, gate verde)** | **249** anunciadas sem conta (+1 só-bridge = 250); p9 **120/135 (88,9%)**, missing 15; p10 **170/194 (87,6%)**, missing 24 |
+| Base commitada (`943ae44`, wave 5) | **211** anunciadas; p9 95/135; p10 138/194; gate verde naquela árvore |
+| Snapshot audit_wave6 (histórico) | **228**; p9 109/135; p10 155/194 |
+| Snapshot audit_wave7 (histórico) | **243**; p9 117/135; p10 166/194 |
+| Inventário 287 codecs | wave-4: 155/58/74 → wave-6: **175/50/62** → wave-7: **184/47/56** (+7 ELECTRON-ONLY); zero regressões de anúncio |
+| Gate (árvore atual) | **VERDE** — `./scripts/go-gate.sh --full`, dump real de 249 |
 | Host idle (auditoria anterior) | ~30 MB RSS, ~0,1 s startup |
 
 `-race` não roda no aparelho: ThreadSanitizer aborta com `unsupported VMA
 range` (kernel/proot ARM64). É limitação de ambiente; os testes normais cobrem
 a concorrência exercitada. No PC (linux/amd64) `-race` é possível, mas o gate
 oficial continua sem ele.
+
+### Gate atual — verde
+
+`./scripts/go-gate.sh --full` fechou **verde** (gofmt limpo, vet limpo,
+todos os pacotes ok, dump real de **249**). Os snapshots 228/243 foram
+medições intermediárias de árvore móvel e ficam como histórico nas
+auditorias `docs/lanes/audit_wave6.md` e `audit_wave7.md`.
+
+Próximos alvos para 100%: produtores que faltam (media generator,
+workflow media ×11, host destrutivo com decisão do dono, providers reais
+sob o lock opencode-only, live-activity nativa, queue-hold sign-in,
+memory/delta writers sem fonte) e smoke on-device dos overrides de
+conector/browser.
 
 ## Checkpoint PC (2026-12-09)
 
@@ -44,19 +63,33 @@ O PC foi validado para a frente Go e passou a ser o ambiente de paralelismo:
 reposição de fila; a lane pode `gofmt`, `go vet` e `go test` focados na própria
 package (`GOMAXPROCS=4`) e corrigir o que quebrou. No celular, 4 lanes no
 máximo, write-only, `GOMAXPROCS=2 taskset -c 0-3` e gate térmico. O
-orquestrador roda o gate completo e a régua nas duas máquinas.
+orquestrador roda o gate completo e a régua nas duas máquinas. Lanes só
+criam arquivos novos com prefixo único; arquivos compartilhados
+(`daemon.go`, `turns.go`, `teamapi.go`, `routes.go`, `go.mod`) são do
+orquestrador — a lane devolve as “linhas do coordenador” exatas em vez de
+editar esses arquivos.
 
-Gate em um comando (detecta PC/celular): `scripts/go-gate.sh` (rápido) ou
-`scripts/go-gate.sh --full` (inclui build do hostd, dump e cobertura).
+Gate em um comando (detecta PC/celular: `/sys/class/thermal` + `nproc ≤ 8`
+⇒ phone `GOMAXPROCS=2` com `taskset -c 0-3`; senão PC `GOMAXPROCS=8`):
+`scripts/go-gate.sh` (= `--fast`: `gofmt -l ./cmd ./internal` deve ser
+vazio, `go mod verify`, `go vet ./...`, `go test ./... -count=1`) ou
+`scripts/go-gate.sh --full` (acrescenta build do hostd com `-trimpath`,
+`--dump-capabilities` com userData/workdir temporários e a régua
+`scripts/go-capability-coverage.py`). O exit é não-zero no primeiro step
+que falha — por isso, com gate vermelho, o dump do `--full` não existe e
+qualquer medição é dump manual equivalente, rotulada como snapshot.
 
 ## Comandos para retomar (PC)
 
 ```sh
 # PC
 cd ~/Projetos/OpenBot-Server-worktrees/go
-git fetch origin && git status -sb        # deve estar limpo em go/origin
+git fetch origin && git status -sb        # ATENÇÃO: hoje NÃO está limpo —
+                                          # ondas 6/7 WIP não commitadas sobre
+                                          # 943ae44 (wave 5). Não dar reset/checkout.
 
-./scripts/go-gate.sh --full               # gofmt + vet + test + régua
+./scripts/go-gate.sh --full               # gofmt + vet + test + build + dump + régua
+                                          # (esperado vermelho até zerar § Gate pendente)
 
 # equivalente manual (celular: GOMAXPROCS=2 taskset -c 0-3)
 cd go
@@ -78,37 +111,45 @@ tem, então eles entram como missing — é o gate honesto, não regressão).
 ## O que está fechado
 
 Ver `docs/go-migration-prompt.md` (entradas 2026-12-09) e os relatórios em
-`docs/lanes/`. Resumo das duas ondas: 39 capabilities novas com produtor real
-e teste hermético (baseline de conversa/anexos, canais+queue window, usage
-com reader OpenCode Go, ui-blocks a partir do tool call ACP, rotinas
-quiet/thread-turn, model-switch, library-folders events, server-recap,
-sidebar-layout, agent waits/voices/voice-model, analytics com schema Bun).
+`docs/lanes/`. Por camada:
 
-## Próxima onda (candidatos, ordem sugerida)
+- **Commitado (wave 5, `943ae44`):** 211 anunciadas com gate verde naquela
+  árvore; detalhe em `docs/lanes/wave-2026-12-09e.md` (baseline 170 em
+  `221cf93` → 211).
+- **WIP ondas 6/7 (anunciado nos snapshots 228/243, ainda não commitado):**
+  onda 6 (`docs/lanes/wave-2026-12-09f.md`, 20 lanes listadas) + fila onda 7;
+  +15 caps novas entre wave-6 e wave-7 (`browser-control`, `email-files-v1`,
+  `email-suggest-v1`, `feedback-withdraw-v1`, `mcp-access-v1`,
+  `mcp-servers-v1`, `media-approval-choice-v1`, `routine-event-markers`,
+  `routine-run-event-markers`, facets ui-block ×5, `whatsapp-working-message-v1`)
+  — pelos relatórios das lanes, com produtor/attach real, mas **sem** o
+  gate verde nem o commit que transformam isso em estado promovido.
+  Verificação de qualidade honesto-vazia vs produtor real, linha a linha,
+  não foi feita pelas auditorias e segue pendente antes do commit.
 
-1. **password-managers-v1 / onepassword-connector-v1 / bitwarden-connector-v1**
-   (3) — Bun tem serviço real (Proton Pass CLI, 1Password, Bitwarden); no Go
-   o vault só responde manager desconectado. Exige driver + store cifrado.
-2. **discord-access-v1 + whatsapp-agent-connector-v1 + whatsapp-status-reactions-v1
-   + whatsapp-working-message-v1** (4) — o engine WhatsApp já persiste as duas
-   preferências seladas, mas falta o consumidor (status post/reação); Discord
-   access precisa de `DiscordCall` + store de roles.
-3. **ui-block facets** (5: vault/health/location/auto-answer/preview-edit) —
-   a projeção por claim existe; falta o consumidor de resposta
-   (`respond-and-save`, timers, aplicação de edit) e as ui-tools no MCP bridge.
-4. **context-usage-v1 + openbot-credits-events-v1** — falta emissor de
-   `runtime-snapshot`/`usage-changed`; o reader de usage já existe.
-5. **prompts/chat-history**: `prompt-detail`/`prompt-multi-select` e
-   `context-compact/reset` dependem do ACP carregar detail e compactação (o
-   opencode é handoff: compactar = rotacionar sessão de provider). `chat-history`
-   depende do seam de contexto.
-6. **markers sem produtor** (`opencode`, `local-providers*`, `open-providers`,
-   `routine-event-markers`, `hosted-site-event-markers`, `near-payment`,
-   `reasoning-efforts`, `workflows-media-*`) — só anunciar quando houver fonte;
-   hoje ficam como extras honestos.
-7. **queue-hold / agent-welcome / member-leave** — dependem de lifecycle
-   (restart/sign-in de provider) e do caller de criação de agente (não existe
-   `INSERT projection_agents` no Go).
+## Próxima onda (ordem das auditorias wave-6/7)
+
+1. **Zerar o vermelho e committar a wave** — fonte única de stamp dos
+   markers de rotina; seam Publisher para `agent-publish-v1` signed-in;
+   gate `--full` verde com dump; dedup de attaches sobrepostos
+   (`chat-history-v1`, `media-approval-choice-v1`, welcome/queue-welcome,
+   `installed-skills`, `agent-usage-limit-v1` duplo) e scrub de
+   comentários stale no `daemon.go` (ui-block, whatsapp, markers).
+2. **Fiar producers prontos mas não chamados no daemon** — `channel-picture-v1`/
+   `file-request-id-v1` (REF), live-activity (`live=false` no dump),
+   workflow-presence hook, `routine-flow-stop` (Stopper).
+3. **Produtores que não existem** (não é fiação; não anunciar sem fonte) —
+   media generator/registry de workflows (11 MISSING), `context-usage-v1`
+   (ACP não reporta), conversation-delta writer, `memory-changes-v1` writer,
+   CentralAuth sites, NEAR wallet/payment, sender de `phone-feedback-v1`,
+   produtor de `queue-hold*`, folders agent/channel.
+4. **Decisão do dono** — host destrutivo/lifecycle (9 MISSING em admin/host:
+   restart/update/release/owner-transfer/safe-mode/audit/member-update +
+   hosted-sites) e providers/MCP reais vs lock gated opencode-only
+   (28 PARTIAL/MISSING).
+5. **Smoke on-device** para sair dos overrides PARTIAL do inventário:
+   connectors/WhatsApp transport + working-message, browser-view stream,
+   chat/context com sessão ACP longa viva.
 
 ## Regras que continuam valendo
 
@@ -117,5 +158,9 @@ sidebar-layout, agent waits/voices/voice-model, analytics com schema Bun).
 - Não reiniciar o host Bun de produção nem tocar `~/.secrets/api.env`.
 - Build/gate com `GOMAXPROCS=2 taskset -c 0-3` no aparelho; compilar na nuvem
   para o artefato do aparelho.
-- Relatórios de lane em `docs/lanes/<prefixo>.md`; onda atual em
-  `docs/lanes/wave-2026-12-09c.md`.
+- Relatórios de lane em `docs/lanes/<prefixo>.md`; ondas em
+  `docs/lanes/wave-2026-12-09e.md` (wave 5) / `wave-2026-12-09f.md`
+  (onda 6 + fila onda 7); medições em `docs/lanes/audit_wave6.md` e
+  `audit_wave7.md` (snapshot posterior, mesma árvore WIP).
+- Número anunciado em dump com gate vermelho é snapshot, não promoção:
+  só vira estado depois de gate `--full` verde + commit da wave.

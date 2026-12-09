@@ -259,14 +259,18 @@ func (r MessageRow) OrderKey() OrderKey {
 // messages without text and authors outside user/assistant/agent are
 // never projected.
 type ConversationMessage struct {
-	ID        string                 `json:"id"`
-	Text      string                 `json:"text"`
-	CreatedAt string                 `json:"createdAt"`
-	Author    string                 `json:"author"`
-	Status    string                 `json:"status"`
-	TurnID    *string                `json:"turnId,omitempty"`
-	ItemType  string                 `json:"itemType,omitempty"`
-	Subagents []ConversationSubagent `json:"subagents,omitempty"`
+	ID        string  `json:"id"`
+	Text      string  `json:"text"`
+	CreatedAt string  `json:"createdAt"`
+	Author    string  `json:"author"`
+	Status    string  `json:"status"`
+	TurnID    *string `json:"turnId,omitempty"`
+	ItemType  string  `json:"itemType,omitempty"`
+	// MemoryChanges rides only the memory-changes stamp row
+	// (itemType "memory-changes", memory-changes-v1): the validated
+	// per-turn memory outcomes the stamp was written with.
+	MemoryChanges []RoutExtConversationMemoryChange `json:"memoryChanges,omitempty"`
+	Subagents     []ConversationSubagent            `json:"subagents,omitempty"`
 }
 
 // ReadState is one thread's read state (`ConversationReadState`).

@@ -359,7 +359,7 @@ func (s *pendingInputsService) listPrompts(ctx context.Context, req Request) (Re
 		if hold == nil || !hold.IsQuestion() || req.HiddenAgents[hold.AgentID] {
 			continue
 		}
-		prompts = append(prompts, WirePendingPrompt(hold))
+		prompts = append(prompts, PromptsFinalWirePendingPromptForPeer(hold, req.Peer))
 		if len(prompts) >= pendingPromptsListLimit {
 			break
 		}
@@ -435,6 +435,13 @@ func (s *pendingInputsService) respondPrompt(ctx context.Context, req Request) (
 	answers, err := decodePromptAnswers(raw["answers"])
 	if err != nil {
 		return Result{}, err
+	}
+	if handled, result, berr := UiBlockFinalRespondPrompt(ctx, s.src, req, requestID, answers); handled {
+		if berr != nil {
+			return Result{}, berr
+		}
+		s.resolved("prompt", requestID, agentID)
+		return result, nil
 	}
 	if err := s.src.RespondToPrompt(requestID, answers); err != nil {
 		if errors.Is(err, acp.ErrUnknownHeld) {

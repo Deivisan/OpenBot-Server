@@ -24,9 +24,11 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/account"
 	"github.com/Deivisan/OpenBot-Server/go/internal/extras"
 	"github.com/Deivisan/OpenBot-Server/go/internal/hidden"
+	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 	"github.com/Deivisan/OpenBot-Server/go/internal/skills"
 	storecrypto "github.com/Deivisan/OpenBot-Server/go/internal/store"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+	"github.com/Deivisan/OpenBot-Server/go/internal/turns"
 	"github.com/Deivisan/OpenBot-Server/go/internal/vault"
 )
 
@@ -48,20 +50,7 @@ func (d *Daemon) AttachAdmin() error {
 	}
 	svc.KnownAgentIDs = d.knownAgentIDs()
 	svc.OnAgentsChanged = d.emitAgentsChanged
-	svc.AgentSource = func(agentID string) (extras.TemplateAgent, bool) {
-		raw, found, err := d.sqlStore.Agent(context.Background(), agentID)
-		if err != nil || !found {
-			return extras.TemplateAgent{}, false
-		}
-		var parsed struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		}
-		if err := json.Unmarshal(raw, &parsed); err != nil || parsed.ID == "" {
-			return extras.TemplateAgent{}, false
-		}
-		return extras.TemplateAgent{ID: parsed.ID, Name: parsed.Name}, true
-	}
+	svc.AgentSource = teamapi.NewMarketplaceAccountAgentSource(d.sqlStore)
 	adminDeps := teamapi.AdminDeps{
 		Store:   d.sqlStore,
 		WorkDir: d.cfg.WorkDir,
@@ -303,8 +292,20 @@ func (d *Daemon) AttachAdmin() error {
 		OnAgentsChanged: d.emitAgentsChanged,
 		UserData:        d.userData,
 	})
-	if attachedCreate := createWiring.Attach(d.router); len(attachedCreate) > 0 {
+	attachedCreate := createWiring.Attach(d.router)
+	if len(attachedCreate) > 0 {
 		d.logf("daemon: agent create attached: %v", attachedCreate)
+	}
+	queueFinal := queue.NewLifecycleFinal(queue.LifecycleFinalDeps{
+		Runtime:         d.queue,
+		WelcomePending:  d.turns,
+		WelcomeDelivery: d.turns,
+		MemberLeave:     teamapi.NewQueueLifecycleFinalMemberStore(d.userData),
+		Emit:            d.emitQueueChanged,
+		CreationWired:   len(attachedCreate) > 0,
+	})
+	if announced := d.router.WithQueueLifecycleFinal(queueFinal); len(announced) > 0 {
+		d.logf("daemon: queue lifecycle final attached: %v", announced)
 	}
 	attachedAudit := d.router.WithAnnounceAuditCapabilities(teamapi.AnnounceAuditDeps{
 		Store:                   d.sqlStore,
@@ -314,17 +315,39 @@ func (d *Daemon) AttachAdmin() error {
 		OnHostAppearanceChanged: d.emitHostAppearance,
 	})
 	d.logf("daemon: announce audit attached: %v", attachedAudit)
-	marketplaceWiring := teamapi.NewAgentMarketplaceWiring(teamapi.AgentMarketplaceDeps{
-		Store:           d.sqlStore,
-		TailStore:       d.sqlStore,
-		Channels:        d.channelStore,
-		AgentsRoot:      filepath.Join(d.userData, "agents"),
-		HermesLinksPath: filepath.Join(d.userData, "openbot-hermes-imports-v1.json"),
-		ImportSpoolDir:  filepath.Join(d.userData, "agent-import-v2-spool"),
+	var accountToken teamapi.MarketplaceRemoteTokenSource
+	if c, ok := d.cfg.Account.(*account.Client); ok && c != nil {
+		accountToken = c
+	}
+	marketplaceWiring := teamapi.NewMarketplaceAccountWiring(teamapi.MarketplaceAccountDepsInput{
+		Account: accountToken,
+		Local: teamapi.AgentMarketplaceDeps{
+			Store:           d.sqlStore,
+			TailStore:       d.sqlStore,
+			Channels:        d.channelStore,
+			AgentsRoot:      filepath.Join(d.userData, "agents"),
+			HermesLinksPath: filepath.Join(d.userData, "openbot-hermes-imports-v1.json"),
+			ImportSpoolDir:  filepath.Join(d.userData, "agent-import-v2-spool"),
+		},
+		Routines: d.routines,
 	})
 	if attachedMarket := marketplaceWiring.Attach(d.router, svc); len(attachedMarket) > 0 {
 		d.logf("daemon: agent marketplace attached: %v", attachedMarket)
 	}
+	attachedAdminFinal := d.router.WithAgentAdminFinalCapabilities(teamapi.AgentAdminFinalDeps{
+		Store:      d.sqlStore,
+		Extras:     svc,
+		AgentsRoot: filepath.Join(d.userData, "agents"),
+		OnCreated:  func(ctx context.Context, a string) { d.emitAgentsChanged() },
+		RetryStartTurn: func(ctx context.Context, a, t, s string) error {
+			_, e := d.turns.StartTurn(ctx, a, t, s)
+			return e
+		},
+		ProfileModel: func(ctx context.Context, sys, p string) (string, error) {
+			return d.turns.PromptToolless(ctx, turns.ToollessRequest{System: sys, Prompt: p})
+		},
+	})
+	d.logf("daemon: agent admin final attached: %v", attachedAdminFinal)
 	attachedMiscAdmin := d.router.WithMiscAdminCapabilities(teamapi.MiscAdminDeps{
 		Dir: d.userData,
 	})

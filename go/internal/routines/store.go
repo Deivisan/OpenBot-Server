@@ -414,7 +414,11 @@ func (s *Store) SaveRoutine(ctx context.Context, agentID, routineID string, inpu
 	if err := tx.Commit(); err != nil {
 		return rollback(fmt.Errorf("routines: commit: %w", err))
 	}
-	return s.LoadRoutine(ctx, agentID, routineID)
+	loaded, loadErr := s.LoadRoutine(ctx, agentID, routineID)
+	if loadErr == nil {
+		s.MarkersWireStampSave(ctx, agentID, isCreate, loaded)
+	}
+	return loaded, loadErr
 }
 
 // DeleteRoutine deletes a routine and its trigger. SQLite foreign keys
@@ -424,6 +428,7 @@ func (s *Store) DeleteRoutine(ctx context.Context, agentID, routineID string) er
 	if err := s.EnsureSchema(ctx); err != nil {
 		return err
 	}
+	deletedName, deletedFound := s.MarkersWireBeforeDelete(ctx, agentID, routineID)
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("routines: begin: %w", err)
@@ -447,6 +452,9 @@ func (s *Store) DeleteRoutine(ctx context.Context, agentID, routineID string) er
 	if err := tx.Commit(); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("routines: commit: %w", err)
+	}
+	if deletedFound {
+		s.MarkersWireStampDelete(ctx, agentID, routineID, deletedName)
 	}
 	return nil
 }

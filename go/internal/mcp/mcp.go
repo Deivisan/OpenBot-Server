@@ -96,7 +96,7 @@ func (s *Server) Listen() error {
 	}
 	s.listener = ln
 	go func() {
-		_ = http.Serve(ln, s.identityHandler())
+		_ = http.Serve(ln, s.UiBlockFinalHandler())
 	}()
 	return nil
 }

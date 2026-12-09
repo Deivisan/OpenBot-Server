@@ -57,10 +57,17 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 	switch author {
 	case "user", "assistant", "agent":
 	case "system":
-		// Feedback cards (feedback-sent/withdrawn) are the only
-		// system rows projected to the chat; anything else stays
-		// hidden.
-		return projectFeedbackCardRow(row)
+		// Memory-changes stamps, feedback cards and routine markers
+		// are the system rows projected to the chat; anything else
+		// stays hidden.
+		if message, changes := projectFeedbackFinalMemoryChangesRow(row); message != nil {
+			message.MemoryChanges = changes
+			return message
+		}
+		if message := projectFeedbackCardRow(row); message != nil {
+			return message
+		}
+		return MarkersWireProjectRow(row)
 	default:
 		return nil
 	}

@@ -280,17 +280,26 @@ type Options struct {
 	// means turns with attachments answer ErrAttachmentsUnavailable.
 	// The daemon wires the file-transfer store here.
 	Files *files.Store
+	// ContextWiring keeps one live ACP session per (agent, thread)
+	// across turns so context compact/reset can rotate it. Nil keeps
+	// the ephemeral per-turn client.
+	ContextWiring *ContextSessionWiring
+	// MemoryChangesWriter persists the per-turn memory-changes
+	// stamp at finishTurn (memory_changes_apply.go); nil drops the
+	// collected outcomes. The daemon wires the SQL store.
+	MemoryChangesWriter teamapi.FeedbackFinalMemoryChangesWriter
 }
 
 // Driver runs ACP turns, one per agent.
 type Driver struct {
-	version   string
-	workDir   string
-	store     TurnStore
-	files     *files.Store
-	emit      func(Event)
-	logf      func(format string, args ...any)
-	newClient func() *acp.Client
+	version       string
+	workDir       string
+	store         TurnStore
+	files         *files.Store
+	emit          func(Event)
+	logf          func(format string, args ...any)
+	newClient     func() *acp.Client
+	contextWiring *ContextSessionWiring
 
 	// ctx is the driver lifetime: every turn context derives from it,
 	// so a turn outlives the route that started it and ends only on
@@ -334,6 +343,11 @@ type Driver struct {
 	mcpIdentityMu   sync.Mutex
 	mcpIdentityHook MCPIdentityHook
 
+	// memoryChangesWriter, when attached, receives the per-turn
+	// memory-changes stamp at finishTurn (memory_changes_apply.go).
+	memoryChangesMu     sync.Mutex
+	memoryChangesWriter teamapi.FeedbackFinalMemoryChangesWriter
+
 	// turnsExtMu guards the turns_ext hooks (turns_ext.go).
 	turnsExtMu            sync.Mutex
 	modelSwitchErrorHook  func(agentID, model, reason string)
@@ -355,10 +369,14 @@ type turnRecord struct {
 	attachments []Attachment
 	cancel      context.CancelFunc
 	client      *acp.Client
+	contextTurn *ContextSessionTurn
 	done        chan struct{}
 	result      TurnResult
 	mu          sync.Mutex // guards partial
 	partial     string
+	// memoryChanges accumulates this turn's memory outcomes for
+	// the stamp flushed at finishTurn (memory_changes_apply.go).
+	memoryChanges *teamapi.FeedbackFinalMemoryChangesCollector
 }
 
 // New builds a Driver. Store is required; Version defaults to
@@ -372,17 +390,19 @@ func New(opts Options) *Driver {
 	}
 	dctx, cancel := context.WithCancel(context.Background())
 	d := &Driver{
-		version: opts.Version,
-		workDir: opts.WorkDir,
-		store:   opts.Store,
-		files:   opts.Files,
-		emit:    opts.Emit,
-		logf:    opts.Logf,
-		locks:   make(map[string]*sync.Mutex),
-		turns:   make(map[string]*turnRecord),
-		byAgent: make(map[string]string),
-		ctx:     dctx,
-		cancel:  cancel,
+		version:             opts.Version,
+		workDir:             opts.WorkDir,
+		store:               opts.Store,
+		files:               opts.Files,
+		emit:                opts.Emit,
+		logf:                opts.Logf,
+		contextWiring:       opts.ContextWiring,
+		memoryChangesWriter: opts.MemoryChangesWriter,
+		locks:               make(map[string]*sync.Mutex),
+		turns:               make(map[string]*turnRecord),
+		byAgent:             make(map[string]string),
+		ctx:                 dctx,
+		cancel:              cancel,
 	}
 	if opts.NewClient != nil {
 		d.newClient = opts.NewClient
@@ -545,12 +565,22 @@ func (d *Driver) StartTurnWithOptions(ctx context.Context, agentID, threadID, te
 func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, opts RunOptions, mu sync.Locker) (string, error) {
 	turnID := newUUID()
 	turnCtx, cancel := context.WithTimeout(d.ctx, promptTimeout(opts))
-	client := d.newClient()
+	var contextTurn *ContextSessionTurn
+	var client *acp.Client
+	if d.contextWiring != nil && d.contextWiring.Ready() {
+		contextTurn, _ = d.contextWiring.AcquireTurn(turnCtx, agentID, threadID, d.newClient)
+		if contextTurn != nil {
+			client = contextTurn.Client
+		}
+	}
+	if client == nil {
+		client = d.newClient()
+	}
 	client.Stderr = io.Discard
 	if caps := d.clientCapsSnapshot(); len(caps) > 0 {
 		client.NoteClientCapabilities(caps)
 	}
-	if revoke := d.applyMCPIdentity(client, agentID); revoke != nil {
+	if revoke := d.ApplyUiBlockFinalIdentity(client, agentID, threadID, turnID); revoke != nil {
 		turnCancel := cancel
 		cancel = func() { turnCancel(); revoke() }
 	}
@@ -561,18 +591,20 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 		origin = OriginUser
 	}
 	rec := &turnRecord{
-		id:          turnID,
-		agentID:     agentID,
-		threadID:    threadID,
-		deliveryID:  newUUID(),
-		quiet:       opts.Quiet,
-		routine:     opts.Routine,
-		origin:      origin,
-		answersUser: opts.AnswersUser,
-		attachments: opts.Attachments,
-		cancel:      cancel,
-		client:      client,
-		done:        make(chan struct{}),
+		id:            turnID,
+		agentID:       agentID,
+		threadID:      threadID,
+		deliveryID:    newUUID(),
+		quiet:         opts.Quiet,
+		routine:       opts.Routine,
+		origin:        origin,
+		answersUser:   opts.AnswersUser,
+		attachments:   opts.Attachments,
+		cancel:        cancel,
+		client:        client,
+		contextTurn:   contextTurn,
+		done:          make(chan struct{}),
+		memoryChanges: &teamapi.FeedbackFinalMemoryChangesCollector{},
 	}
 	d.mu.Lock()
 	// Prune the agent's previous finished record, so the map holds at
@@ -623,7 +655,11 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		rec.cancel() // release the turn deadline timer promptly
 		rec.client.CancelAllPending()
 		rec.client.ClearTurnContext()
-		rec.client.Shutdown()
+		if rec.contextTurn != nil {
+			rec.contextTurn.Release()
+		} else {
+			rec.client.Shutdown()
+		}
 		_ = d.store.SetActiveTurn(context.Background(), rec.threadID, nil)
 		close(rec.done)
 		mu.Unlock()
@@ -709,6 +745,7 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	d.finishSubagents(rec)
 	rec.result = result
+	d.flushMemoryChanges(rec, result)
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,
 		TurnID: rec.id, Status: result.Status, StopReason: result.StopReason, Quiet: rec.quiet,
@@ -1927,6 +1964,9 @@ func (d *Driver) RespondToApproval(id json.RawMessage, decision string) error {
 
 // RespondToPrompt resolves a held prompt the same way.
 func (d *Driver) RespondToPrompt(id json.RawMessage, answers map[string][]string) error {
+	if handled, err := d.RespondUiBlockFinalPrompt(id, answers); handled {
+		return err
+	}
 	for _, c := range d.liveClients() {
 		err := c.RespondToPrompt(id, answers)
 		if err == nil {

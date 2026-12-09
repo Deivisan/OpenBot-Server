@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/hidden"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
 
 // agents-changed emitter (issue #29, agent-surface audit batch 2).
@@ -90,10 +91,10 @@ func (d *Daemon) emitAgentsChanged() {
 	}
 	d.syncChanged("agents.v1", nil)
 	if d.remoteGlue != nil {
-		d.remoteGlue.EmitMap(map[string]any{
+		d.remoteGlue.EmitMapForPeers(map[string]any{
 			"type":   "agents-changed",
 			"agents": agents,
-		})
+		}, teamapi.NewReasoningApply(true).ProjectEventMap)
 		return
 	}
 	d.logf("daemon: agents changed agents=%d", len(agents))

@@ -1,6 +1,6 @@
 # Go host parity inventory — codec by codec
 
-Date: 2026-12-09 (original read-only audit; per-row statuses and counts re-audited 2026-12-09 from commit `d79126b`, then re-measured 2026-12-09 over the wave-4 working tree on top of `221cf93` — 193-capability dump, see §4 and the §6 re-audit note). Contract pin: fork `Deivisan/openbot` clone `~/Projetos/openbot-0850` @ `5221b9a222`. Go worktree: `~/Projetos/OpenBot-Server-worktrees/go` (`go/` tree, branch `go`). Measurement: capability dump + `scripts/go-capability-coverage.py` ruler; full-gate status recorded in §4.
+Date: 2026-12-09 (original read-only audit; per-row statuses and counts re-audited 2026-12-09 from commit `d79126b`, then re-measured over the wave-4 working tree on top of `221cf93` (193-capability dump), and finally re-measured 2026-12-09 15:56 -03:00 over the uncommitted waves 6/7 working tree — gate `--full` green, 249-capability dump (`/tmp/opencode/caps.txt`), see §4 and the §6 re-audit notes). Contract pin: fork `Deivisan/openbot` clone `~/Projetos/openbot-0850` @ `5221b9a222`. Go worktree: `~/Projetos/OpenBot-Server-worktrees/go` (`go/` tree, branch `go`). Measurement: capability dump + `scripts/go-capability-coverage.py` ruler; full-gate status recorded in §4.
 
 Scope decisions applied (both recorded at the tail of `docs/go-migration-prompt.md`, server-go worktree):
 
@@ -15,7 +15,7 @@ Scope decisions applied (both recorded at the tail of `docs/go-migration-prompt.
 | **(a) Contract universe** | **294 codecs** | `*-v1.ts` modules in `packages/contracts/src/team-protocol/` exporting a `*_CAPABILITY` constant at the pin (counting method in §2). |
 | **(b) Server-mode parity denominator** | **287 codecs** | (a) minus the 7 `ELECTRON-ONLY` modules itemized in §7. Go status below is measured **only** against (b). |
 
-**Go status against the denominator (287): DONE 155 · PARTIAL 58 · MISSING 74** (=287; re-audited 2026-12-09 over the wave-4 working tree from the 193-capability dump measured 15:13 -03:00, superseding a 190 snapshot from 15:11 as attaches landed — HEAD baseline `221cf93` measured 170 — replacing the `d79126b` audit at 134/49/104 and the original read-only audit at `c3e91e3`, which measured 29/11/247). DONE = handler served **and** capability announced in the measured dump (or announced absent-marker / event producer). PARTIAL = handler served but capability not announced, or announced with a missing producer behind part of the surface, or declared honest-400 at parity with the Bun headless default. MISSING = no reachable route in the daemon as wired (404, declared nil-handler honest 400, or producer-ready code whose attach the daemon does not call yet), capability not announced. `attachment-preview-v1` counts DONE because its handler rides the remote REF dispatch (`remote/bridge_binary.go:172`), outside the Router table.
+**Go status against the denominator (287): DONE 189 · PARTIAL 51 · MISSING 47** (=287; final re-measure 2026-12-09 15:56 -03:00 over the uncommitted waves 6/7 working tree, `./scripts/go-gate.sh --full` EXIT 0, 249-capability gate dump — superseding the wave-4 audit at 155/58/74 over the 193 dump and the intermediate mechanical snapshots at 228 (175/50/62) and 243 (184/47/56); the mechanical snapshots did not apply the §3 served-but-unannounced definition to the six modules whose attaches landed in waves 6/7 (routines ×3, push ×3), which this pass classifies PARTIAL with file:line evidence — DONE is identical under both rulers). DONE = handler served **and** capability announced in the measured dump (or announced absent-marker / event producer). PARTIAL = handler served but capability not announced, or announced with a missing producer behind part of the surface, or declared honest-400 at parity with the Bun headless default. MISSING = no reachable route in the daemon as wired (404, declared nil-handler honest 400, or producer-ready code whose attach the daemon does not call yet), capability not announced. `attachment-preview-v1` counts DONE because its handler rides the remote REF dispatch (`remote/bridge_binary.go:172`), outside the Router table.
 
 Outside the 294 (addenda, §8–§9, not in either total): 14 versioned (`-v2`…`-v8`) codec modules — of which the Go host already serves `vault-v2/v3/v4` (DONE) — plus the baseline (uncapabilitied) route surface of `v1.ts` / `channels-v1.ts` / `mcp-v1.ts` / `storage-v1.ts` and `TEAM_API_ROUTES`.
 
@@ -28,11 +28,11 @@ Measured at the pin (`5221b9a222`); full per-capability table and method in `doc
 | Metric | Protocol 9 | Protocol 10 |
 |---|---|---|
 | Bun headless proposes | **135** | **194** |
-| Go announces (dump, no account) | **193** | **193** |
-| Covered by Go (announced + bridge `sync-v1` + absent markers) | **88 (65.2%)** | **130 (67.0%)** |
-| Covered if served-but-unannounced (PARTIAL rows) also counts | 99 (73.3%) | 143 (73.7%) |
-| Missing (Bun proposes, Go neither announces nor marks absent) | **47** | **64** |
-| Go extras (Bun gates off) | 107 | 66 |
+| Go announces (dump, no account) | **249** | **249** |
+| Covered by Go (announced + bridge `sync-v1` + absent markers) | **120 (88.9%)** | **170 (87.6%)** |
+| Covered if served-but-unannounced (PARTIAL rows) also counts | 122 (90.4%) | 172 (88.7%) |
+| Missing (Bun proposes, Go neither announces nor marks absent) | **15** | **24** |
+| Go extras (Bun gates off) | 129 | 82 |
 
 The 98–99% figure used before this decision was route/surface coverage under a different ruler; it is **not** capability coverage of the Bun-proposed set. The phone WebRTC client ceiling is protocol 9; protocol 10 is kept because the code path is explicit and several wave2 capabilities are V10.
 
@@ -74,9 +74,11 @@ Sources joined per module: contract file(s) in the fork clone (capability string
 
 ## 4. Announced-capability counts from code
 
-**Go measured: 193 announced without an account, 194 with the remote bridge** — dump taken 2026-12-09 15:13 -03:00 over the wave-4 working tree (`221cf93` + uncommitted wave-4 attaches; snapshot `/tmp/opencode/caps_inv_snapshot193.txt`, ruler `scripts/go-capability-coverage.py`). An initial snapshot two minutes earlier measured 190; three feedback/skills attaches landed in between and superseded it — the tree was still moving at measurement time (see the §12 caveat). The bridge flips `sync-v1` (`daemon/admin.go:110-113`), so a signed-in host announces 194. Progression: 127 at `d79126b` → 151 after wave b → 166 after wave c → 170 at HEAD `221cf93` (gate green per `docs/lanes/wave-2026-12-09e.md`) → 193 working tree. The +23 over HEAD are the wave-4 announcements wired in the daemon: `agent-activity`, `cache-expiry-compaction-v1`, `context-compaction-sizes-v1`, `discord-access-v1`, `email-order-v1`, `email-signature-cards-v1`, `email-templates-v1`, `prompt-cache-ttl-pi-v1`, `prompt-cache-ttl-v1`, `remote-chat-content-v1`, `user-answer-turn-v1`, `webhook-domain-v1`, `webhook-sender-secret-v1`, `webhook-tests-v1`, `whatsapp-agent-connector-v1`, `workflows-agent-files-v1`, `workflows-answers-v1`, `workflows-channels-v1`, `workflows-media-v1`, `workflows-step-settings-v1`, plus the three that landed minutes later: `installed-skills`, `quiet-turn-v1`, `vault-member-save-v1`. Against the Bun-proposed ruler: **p9 88/135 = 65.2% (missing 47), p10 130/194 = 67.0% (missing 64), extras 66** (HEAD was 84/135 and 123/194). Gate at measurement time: `./scripts/go-gate.sh --full` fails only on 2 `email_wire` tests (`TestEmailWireIMAPOverPipe`, `TestEmailWireMailboxUTF7` in `internal/teamapi`); gofmt/vet are clean and every other package is green — the dump comes from a tree that compiles, but the full gate stays red until the IMAP-client lane fixes those tests. `Router.Validate()` still enforces announced ⇒ declared routes carry handlers; wave-4 attaches declare honest handlers behind seams instead of nil.
+**Go measured: 249 announced without an account, 250 with the remote bridge** — gate-generated dump taken 2026-12-09 15:56 -03:00 over the uncommitted waves 6/7 working tree (`./scripts/go-gate.sh --full` EXIT 0: gofmt clean, vet clean, every package `ok` under `go test ./... -count=1`, hostd build ok; the dump step wrote `/tmp/opencode/caps.txt`, 249 lines, ruler `scripts/go-capability-coverage.py`). The bridge flips `sync-v1`, so a signed-in host announces 250. Progression: 127 at `d79126b` → 151 after wave b → 166 after wave c → 170 at HEAD `221cf93` → 193 wave-4 working tree → 211 at committed wave-5 HEAD `943ae44` → 228/243 intermediate manual snapshots (waves 6/7 in flight, gate red on sister-lane WIP at the time) → **249 at the waves 6/7 close, gate green end-to-end**. Against the Bun-proposed ruler: **p9 120/135 = 88.9% (missing 15), p10 170/194 = 87.6% (missing 24), extras 82**. The exact 24 p10-missing strings (gate ruler output): `agent-analytics`, `agent-background-work-v1`, `agent-error-link-v1`, `agent-plan-steps-v1`, `agent-publish-v1`, `agent-runtime-snapshots`, `browser-secret-vault-v1`, `browser-vault-skip-v1`, `context-usage-v1`, `conversation-delta-item-type-v1`, `host-analytics`, `hosted-site-event-markers`, `near-payment-v1`, `openbot-credits-events-v1`, `phone-feedback-v1`, `queue-hold-sign-in-v1`, `queue-hold-v1`, `remote-desktop`, `setting-link-markers-v1`, `video-generation-v1`, `workflows-media-account-v1`, `workflows-media-clips-v1`, `workflows-media-size-v1`, `workflows-media-transparent-v1`. `remote-desktop` is ELECTRON-ONLY per §7, so the server-mode missing count against the p10 proposed set is 23 strings.
 
-**Conditional announcements (in the dump only when their producer condition holds):** `sync-v1` (signed-in bridge only; never in the no-account dump); `whatsapp-agent-connector-v1` (Cloud-API polling transport live, `daemon/daemon.go:816`); `whatsapp-status-reactions-v1` (WhatsApp engine built, daemon.go:830); `discord-access-v1` (access gate attached to the Discord ingress in the same batch, daemon.go:365); misc-admin settings (userData Dir wired; `model-visibility-v1`/`model-steering-v1` additionally need Models/SteeringModels seams that are off); `agent-analytics`/`host-analytics` (v15 schema present — not met under dump conditions, so both stay out). **Served but not announced (PARTIAL in §6):** CRM/email base (`crm-v1`, `email-v1` core strings, `email-drafts-v1` — only order/templates/signature-cards announced), chat-history family (`chat-history-v1`, `message-client-id-v1`, `context-compact-v1`, `context-reset-v1`), `media-approval-choice-v1`, `webhook-agent-secret-v1`, `feedback-withdraw-v1`, MCP-tail and provider gated surfaces, and the agent import/publish/install/update/retry/usage-limit cluster (Creator/Installer/Publisher/TurnRetryDriver/switcher seams absent).
+Wave 6/7 announcement delta vs the wave-4 193 dump: **+56 capability strings, zero removals** — 34 §6 modules flipped to DONE (see the §6 re-audit note for the per-module list), the `email-v1` module reached 8/9 strings announced (core `email-v1` still withheld, §6 crm/email), and baseline/registry markers arrived (`agent-create-model`, `agent-duplication`, `agent-profile-generation`, `browser-control`, `direct-messages`, `file-request-id-v1`, `local-providers`/`-v2`/`-v3`, `mcp-servers-v1`, `member-leave-v1`, `opencode`, `open-providers-v1`, `routine-event-markers`, `routine-run-event-markers`). Router `Validate()` still enforces announced ⇒ declared routes carry handlers; three wave-6/7 attaches announce event/marker capabilities whose producers are wired but not device-smoked (§10 item 12).
+
+**Conditional announcements (in the dump only when their producer condition holds):** `sync-v1` (signed-in bridge only; never in the no-account dump); `whatsapp-agent-connector-v1` (Cloud-API polling transport live); `whatsapp-status-reactions-v1` (WhatsApp engine built); `whatsapp-working-message-v1` (announces only when the whatsmeow status-post producer is Live, `connectors/whatsapp_working_apply.go:161`); `discord-access-v1` (access gate attached to the Discord ingress); misc-admin settings (userData Dir wired; `model-visibility-v1`/`model-steering-v1` additionally need Models/SteeringModels seams that are still off, so both stay out); `agent-analytics`/`host-analytics` (v15 schema not met under dump conditions, both stay out); `push-notification-workflows-v1` (announces only with a Ready workflow-finished hook behind a configured push service — out of this dump, §6 push). **Served but not announced (PARTIAL in §6):** CRM/email core strings (`crm-v1`, `email-v1`, `email-drafts-v1` — the other 8 email strings announce), provider gated surfaces (opencode-only lock), `agent-publish-v1` (Publisher seam absent), `routine-flow-stop-v1`/`routine-run-command-v1`/`routine-results-whatsapp-v1` (routes attached, announcement gates unmet), the live-activity pair (served, never announced by policy — native producer absent), `browser-secret-vault-v1`, `webhook-agent-secret-v1`, and the host gated partials (appearance/signal-home/key-rotation/status shapes).
 
 **Bun headless: ≈193–194 announced by the same code method** (protocol ≥ 7): 56 capability strings pass the switch with the headless options, 137 registry capabilities have no switch case and default to announced, plus `skill-library-v1` (admin.skills present). **Discrepancy flagged:** the brief/decision cites "Bun 82 announced on device". 82 is the **Rust** host's manifest count (`AGENTS.md` in OpenBot-Server: "82 capabilities anunciadas … array em `src/rpc.rs`"), not a number the Bun switch produces today. This inventory uses the code-derived ≈193–194 for the Bun column and records the 82 figure as unverified for Bun (see §12). No device measurement was taken (read-only lane).
 
@@ -84,33 +86,33 @@ Sources joined per module: contract file(s) in the fork clone (capability string
 
 | Area | DONE | PARTIAL | MISSING | ELECTRON-ONLY | Total |
 |---|---|---|---|---|---|
-| agents | 15 | 6 | 5 | 0 | 26 |
-| memories | 5 | 1 | 1 | 0 | 7 |
+| agents | 19 | 4 | 3 | 0 | 26 |
+| memories | 6 | 1 | 0 | 0 | 7 |
 | instructions | 1 | 0 | 0 | 0 | 1 |
 | folders & library | 3 | 0 | 2 | 0 | 5 |
 | sidebar & dashboard | 2 | 0 | 0 | 0 | 2 |
 | pins & sidebar | 1 | 0 | 0 | 0 | 1 |
-| conversations & messages | 5 | 2 | 1 | 0 | 8 |
-| channels | 8 | 0 | 1 | 0 | 9 |
+| conversations & messages | 7 | 0 | 1 | 0 | 8 |
+| channels | 9 | 0 | 0 | 0 | 9 |
 | threads | 9 | 0 | 1 | 0 | 10 |
-| tasks & queue | 8 | 0 | 2 | 0 | 10 |
-| routines | 6 | 0 | 6 | 0 | 12 |
+| tasks & queue | 9 | 0 | 1 | 0 | 10 |
+| routines | 9 | 3 | 0 | 0 | 12 |
 | admin/host | 10 | 5 | 9 | 0 | 24 |
 | storage | 3 | 0 | 1 | 0 | 4 |
 | files & attachments | 5 | 3 | 0 | 0 | 8 |
 | vault | 3 | 0 | 0 | 0 | 3 |
 | providers | 2 | 22 | 6 | 0 | 30 |
-| mcp | 1 | 3 | 0 | 0 | 4 |
+| mcp | 4 | 0 | 0 | 0 | 4 |
 | skills | 6 | 0 | 0 | 0 | 6 |
-| connectors | 8 | 2 | 1 | 0 | 11 |
-| workflows | 8 | 0 | 14 | 0 | 22 |
+| connectors | 9 | 2 | 0 | 0 | 11 |
+| workflows | 11 | 0 | 11 | 0 | 22 |
 | crm/email | 0 | 3 | 0 | 0 | 3 |
-| usage/credits | 6 | 1 | 2 | 0 | 9 |
-| push | 5 | 0 | 3 | 0 | 8 |
+| usage/credits | 7 | 0 | 2 | 0 | 9 |
+| push | 5 | 3 | 0 | 0 | 8 |
 | voice | 3 | 2 | 0 | 0 | 5 |
 | browser | 9 | 2 | 1 | 4 | 16 |
 | remote-screen | 1 | 0 | 0 | 0 | 1 |
-| misc (turns/context/webhooks) | 22 | 6 | 18 | 3 | 49 |
+| misc (turns/context/webhooks) | 36 | 1 | 9 | 3 | 49 |
 
 ## 6. Codec-by-codec table (the 294)
 
@@ -120,7 +122,7 @@ Re-audit note (2026-12-09, commit `d79126b`): the Go column below was re-derived
 
 Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability dump at 15:13 -03:00): DONE below requires the capability in that dump (route + producer + test); wave-4 rows served but unannounced or behind an off seam are PARTIAL, and producer-ready rows whose attach the daemon does not call yet stay MISSING with the seam file as evidence. Overrides carried forward: `connectors-v1` / `whatsapp-connector-v1` stay PARTIAL (announced and routes served; on-device transport/link smoke still pending), `browser-view-v1` stays PARTIAL (all 9 strings announced; stream producer answers unavailable), live-voice pair PARTIAL (owner-declined honest-400), `quiet-turn-v1` is DONE (announced in the 193 dump; projector wired via `feedbackWiring` in `daemon/admin.go:308`).
 
-### agents — 26 modules (DONE 15 · PARTIAL 6 · MISSING 5 · ELECTRON-ONLY 0)
+### agents — 26 modules (DONE 19 · PARTIAL 4 · MISSING 3 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
@@ -129,13 +131,13 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `agent-background-work-v1.ts` (`agent-background-work-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/agent_events.go`, `turns/agent_events.go` (tracker fiado; exige SnapshotSink+BackgroundFeed) | L1 |
 | `agent-backup-models-v1.ts` (`agent-backup-models-v1`, `agent-backup-model-effort-v1`) | `/v1/admin/agents/backup-models`, `/v1/admin/agents/backup-models/update` | **DONE** | gated-off | — | L1 |
 | `agent-colors-v1.ts` (`agent-colors-v1`) | `/v1/agent-colors`, `/v1/agent-colors/set` | **DONE** | announced | — | L1 |
-| `agent-create-operation-v1.ts` (`agent-create-operation-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L1 |
+| `agent-create-operation-v1.ts` (`agent-create-operation-v1`) | — (no own HTTP routes) | **DONE** | announced | `daemon/admin.go:286` NewAgentCreateWiring (create producer wired; dump 249) | — |
 | `agent-defaults-v1.ts` (`agent-defaults-v1`) | `/v1/admin/agents/defaults`, `/v1/admin/agents/defaults/update`, `/v1/admin/agents/defaults/choice` | **DONE** | gated-off | — | L1 |
 | `agent-error-link-v1.ts` (`agent-error-link-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L1 |
 | `agent-fast-mode-v1.ts` (`agent-fast-mode-v1`) | `/v1/agent-fast-mode/models`, `/v1/agent-fast-mode`, `/v1/agent-fast-mode/update` | **DONE** | gated-off | — | L1 |
 | `agent-hidden-v1.ts` (`agent-hidden-v1`) | `/v1/hidden-agents`, `/v1/hidden-agents/set` | **DONE** | gated-off | `teamapi/hidden.go:60` | — |
 | `agent-host-settings-v1.ts` (`agent-host-settings-v1`) | `/v1/admin/agents/host-settings`, `/v1/admin/agents/host-settings/update` | **DONE** | gated-off | — | L1 |
-| `agent-import-v1.ts` (`agent-import-v1`) | `/v1/agent-import/stage`, `/v1/agent-import/apply`, `/v1/agent-import/discard` | **PARTIAL** | announced | `extras/service.go:114`, … | L1 (finish) |
+| `agent-import-v1.ts` (`agent-import-v1`) | `/v1/agent-import/stage`, `/v1/agent-import/apply`, `/v1/agent-import/discard` | **DONE** | announced | `teamapi/agent_tail_caps.go:761-768`, `extras/service.go` (dump 249) | — |
 | `agent-install-v1.ts` (`agent-install-v1`) | `/v1/admin/agents/install-marketplace`, `/v1/admin/agents/install-template` | **PARTIAL** | gated-off | `extras/service.go:112`, … | L1 (finish) |
 | `agent-model-inputs-v1.ts` (`agent-model-inputs-v1`) | `/v1/agent-model-inputs/list` | **PARTIAL** | gated-off | — | L1 |
 | `agent-new-chat-v1.ts` (`agent-new-chat-v1`) | `/v1/admin/agents/new-chat`, `/v1/admin/agents/new-chat/update` | **DONE** | gated-off | — | L1 |
@@ -146,12 +148,12 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `agent-publish-v1.ts` (`agent-publish-v1`) | `/v1/admin/agents/template-preview`, `/v1/admin/agents/template-publish`, `/v1/admin/agents/template-unpublish` | **PARTIAL** | announced | `extras/service.go:109`, … | L1 (finish) |
 | `agent-session-settings-v1.ts` (`agent-session-settings-v1`) | `/v1/admin/agents/session-settings`, `/v1/admin/agents/session-settings/set`, `/v1/admin/agents/session-settings/reset` | **DONE** | gated-off | `teamapi/settings.go:404`, … | — |
 | `agent-speed-v1.ts` (`agent-speed-v1`) | `/v1/agent-speed/models`, `/v1/agent-speed`, `/v1/agent-speed/update` | **DONE** | gated-off | — | L1 |
-| `agent-turn-retry-v1.ts` (`agent-turn-retry-v1`) | `/v1/agents/{}/retry-turn`, `/v1/agents/{}/retry-turn/model` | **PARTIAL** | announced | — | L1 (finish) |
+| `agent-turn-retry-v1.ts` (`agent-turn-retry-v1`) | `/v1/agents/{}/retry-turn`, `/v1/agents/{}/retry-turn/model` | **DONE** | announced | `teamapi/turn_retry.go` (daemon.go:576 WithTurnRetry; dump 249) | — |
 | `agent-update-v1.ts` (`agent-update-v1`) | `/v1/admin/agents/update-marketplace` | **PARTIAL** | gated-off | — | L1 |
 | `agent-waits-v1.ts` (`agent-waits-v1`) | `/v1/agent-waits/list`, `/v1/agent-waits/cancel` | **DONE** | announced | — | L1 |
-| `agent-welcome-v1.ts` (`agent-welcome-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/agent_events.go` (produtor existe; sem caller de criação de agente) | L1 |
+| `agent-welcome-v1.ts` (`agent-welcome-v1`) | — (no own HTTP routes) | **DONE** | announced | `turns/welcome_naming.go` (daemon/admin.go:286 create wiring; dump 249) | — |
 
-### memories — 7 modules (DONE 5 · PARTIAL 1 · MISSING 1 · ELECTRON-ONLY 0)
+### memories — 7 modules (DONE 6 · PARTIAL 1 · MISSING 0 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
@@ -160,7 +162,7 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `agent-memory-limit-v1.ts` (`agent-memory-limit-v1`) | `/v1/admin/host/agent-memory-limit`, `/v1/admin/host/agent-memory-limit/update` | **DONE** | gated-off | — | L1 |
 | `agent-memory-source-v1.ts` (`agent-memory-source-v1`) | `/v1/admin/agents/memory-source`, `/v1/admin/agents/memory-source/update` | **PARTIAL** | gated-off | — | L1 |
 | `browsing-memory-v1.ts` (`browsing-memory-v1`) | `/v1/admin/host/browsing-memory`, `/v1/admin/host/browsing-memory/update` | **DONE** | gated-off | — | L1 |
-| `memory-changes-v1.ts` (`memory-changes-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L1 |
+| `memory-changes-v1.ts` (`memory-changes-v1`) | — (no own HTTP routes) | **DONE** | announced | `turns/memory_changes_apply.go` (daemon.go:875 MemoryChangesWriter + ProjectionWired, WithFeedbackFinalCapabilities; dump 249) | — |
 | `memory-review-v1.ts` (`memory-review-v1`) | `/v1/admin/host/memory-review`, `/v1/admin/host/memory-review/update` | **DONE** | gated-off | — | L1 |
 
 ### instructions — 1 modules (DONE 1 · PARTIAL 0 · MISSING 0 · ELECTRON-ONLY 0)
@@ -192,20 +194,20 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 |---|---|---|---|---|---|
 | `message-pins-v1.ts` (`message-pins-v1`) | `/v1/message-pins/list`, `/v1/message-pins/set`, `/v1/message-pins/read-thread` | **DONE** | announced | `teamapi/tasks.go:180`, … | — |
 
-### conversations & messages — 8 modules (DONE 5 · PARTIAL 2 · MISSING 1 · ELECTRON-ONLY 0)
+### conversations & messages — 8 modules (DONE 7 · PARTIAL 0 · MISSING 1 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
 | `chat-colors-v1.ts` (`chat-colors-v1`) | `/v1/chat-colors`, `/v1/chat-colors/set` | **DONE** | announced | — | L2 |
-| `chat-history-v1.ts` (`chat-history-v1`) | `/v1/agent-history/delete`, `/v1/channels/context/clear`, `/v1/channels/context/compact`, `/v1/channels/history/delete` | **PARTIAL** | announced | `teamapi/conv_ext.go:222`, `teamapi/chat_history_caps.go` (daemon.go:484; aguarda porta ACP de contexto) | L2 |
-| `conversation-delta-item-type-v1.ts` (`conversation-delta-item-type-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/chat_history_caps.go` (builder puro; sem writer no snapshot) | L2 |
+| `chat-history-v1.ts` (`chat-history-v1`) | `/v1/agent-history/delete`, `/v1/channels/context/clear`, `/v1/channels/context/compact`, `/v1/channels/history/delete` | **DONE** | announced | `turns/context_final_wiring.go:248` ApplyToChatHistoryDeps (daemon.go:545; ContextSessionWiring; dump 249) | — |
+| `conversation-delta-item-type-v1.ts` (`conversation-delta-item-type-v1`) | — (no own HTTP routes) | **MISSING** | announced | `remote/chat_wire_*` emitter ready (chat_final lane); activation = Lote C turns streaming source — unannounced by design | L2 |
 | `conversation-file-search-v1.ts` (`conversation-file-search-v1`) | `/v1/conversation-files/search` | **DONE** | announced | — | L2 |
 | `conversation-unread-from-v1.ts` (`conversation-unread-from-v1`) | `/v1/conversations/unread-from` | **DONE** | announced | — | L2 |
-| `message-client-id-v1.ts` (`message-client-id-v1`) | — (no own HTTP routes) | **PARTIAL** | announced | `teamapi/chat_history_caps.go` (daemon.go:484; wrapper servido, cap fora do dump) | L2 |
+| `message-client-id-v1.ts` (`message-client-id-v1`) | — (no own HTTP routes) | **DONE** | announced | `teamapi/chat_history_caps.go` + chat-final wrapper (daemon.go WithChatFinalMessageClientID; dump 249) | — |
 | `message-delete-v1.ts` (`message-delete-v1`) | `/v1/messages/delete`, `/v1/messages/delete-task`, `/v1/channels/messages/delete` | **DONE** | announced | — | L2 |
 | `thread-message-search-v1.ts` (`thread-message-search-v1`) | `/v1/messages/search-threads` | **DONE** | announced | `teamapi/tasks.go:179` | — |
 
-### channels — 9 modules (DONE 8 · PARTIAL 0 · MISSING 1 · ELECTRON-ONLY 0)
+### channels — 9 modules (DONE 9 · PARTIAL 0 · MISSING 0 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
@@ -214,7 +216,7 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `channel-compact-availability-v1.ts` (`channel-compact-availability-v1`) | `/v1/channels/context/compact-availability` | **DONE** | announced | — | L2 |
 | `channel-isolation-v1.ts` (`channel-isolation-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
 | `channel-page-tasks-v1.ts` (`channel-page-tasks-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
-| `channel-picture-v1.ts` (`channel-picture-v1`) | `/v1/channels/image` | **MISSING** | announced | `teamapi/chat_history_picture.go` (produtor pronto; REF dispatch não fiado) | L2 |
+| `channel-picture-v1.ts` (`channel-picture-v1`) | `/v1/channels/image` | **DONE** | announced | `remote/channel_image_apply_dispatch.go:85` (daemon.go:1120 ChannelImageApplyWirePicture; attach `teamapi/channel_image_apply_attach.go`; dump 249) | — |
 | `channel-seen-subtasks-v1.ts` (`channel-seen-subtasks-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
 | `channel-task-starts-v1.ts` (`channel-task-starts-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
 | `channel-task-waits-v1.ts` (`channel-task-waits-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
@@ -234,7 +236,7 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `agent-thread-requests-v1.ts` (`agent-thread-requests-v1`) | `/v1/agent-thread-requests/list` | **MISSING** | gated-off | — | L2 |
 | `agent-threads-v1.ts` (`agent-threads-v1`) | `/v1/agent-threads/rename`, `/v1/agent-threads/delete` | **DONE** | gated-off | `teamapi/tasks.go:174`, … | — |
 
-### tasks & queue — 10 modules (DONE 8 · PARTIAL 0 · MISSING 2 · ELECTRON-ONLY 0)
+### tasks & queue — 10 modules (DONE 9 · PARTIAL 0 · MISSING 1 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
@@ -247,21 +249,21 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `attention-queue-v1.ts` (`attention-queue-v1`) | `/v1/attention-queue/list` | **DONE** | announced | — | L2 |
 | `queue-edit-v1.ts` (`queue-edit-v1`) | `/v1/agents/{}/queue/edit` | **DONE** | announced | `teamapi/turns.go:118` | — |
 | `queue-hold-v1.ts` (`queue-hold-v1`, `queue-hold-sign-in-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
-| `queue-welcome-v1.ts` (`queue-welcome-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L2 |
+| `queue-welcome-v1.ts` (`queue-welcome-v1`) | — (no own HTTP routes) | **DONE** | announced | `queue/lifecycle.go:87` (daemon/admin.go:307 WithQueueLifecycleFinal; dump 249) | — |
 
-### routines — 12 modules (DONE 6 · PARTIAL 0 · MISSING 6 · ELECTRON-ONLY 0)
+### routines — 12 modules (DONE 9 · PARTIAL 3 · MISSING 0 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
 | `routine-check-scripts-v1.ts` (`routine-check-scripts-v1`) | `/v1/routine-check-scripts`, `/v1/routine-check-scripts/remove` | **DONE** | announced | — | L2 |
-| `routine-flow-stop-v1.ts` (`routine-flow-stop-v1`) | `/v1/routine-flows/runs/stop` | **MISSING** | gated-off | `teamapi/routines_rest_caps.go` (exige seam Stopper; attach não chamado) | L2 |
-| `routine-flows-v1.ts` (`routine-flows-v1`) | `/v1/routine-flows/canvas`, `/v1/routine-flows/positions/save`, `/v1/routine-flows/positions/remove`, `/v1/routine-flows/links/connect`, … (+2) | **MISSING** | gated-off | `internal/routines/routines_rest_store.go`, `teamapi/routines_rest_caps.go` (attach não chamado no daemon) | L2 |
+| `routine-flow-stop-v1.ts` (`routine-flow-stop-v1`) | `/v1/routine-flows/runs/stop` | **PARTIAL** | gated-off | `teamapi/routines_rest_caps.go:155` route wired via RoutinesRestWiring (daemon.go:1029); announcement gates on the Stopper seam (not wired) — served, unannounced | L2 |
+| `routine-flows-v1.ts` (`routine-flows-v1`) | `/v1/routine-flows/canvas`, `/v1/routine-flows/positions/save`, `/v1/routine-flows/positions/remove`, `/v1/routine-flows/links/connect`, … (+2) | **DONE** | gated-off | `teamapi/routines_rest_caps.go` (daemon.go:1029 RoutinesRestWiring.Attach; dump 249) | — |
 | `routine-pause-reasons-v1.ts` (`routine-pause-reasons-v1`) | `/v1/routine-pause-reasons` | **DONE** | announced | — | L2 |
 | `routine-quiet-answers-v1.ts` (`routine-quiet-answers-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
-| `routine-recovery-v1.ts` (`routine-recovery-v1`) | `/v1/admin/routine-recovery/routines/list`, `/v1/admin/routine-recovery/routines/save`, `/v1/admin/routine-recovery/runs` | **MISSING** | gated-off | `teamapi/routines_rest_caps.go` (attach não chamado no daemon) | L2 |
-| `routine-results-v1.ts` (`routine-results-v1`) | `/v1/admin/routine-results/options`, `/v1/admin/routine-results/destination`, `/v1/admin/routine-results/destination/update` | **MISSING** | gated-off | `teamapi/workflow_producers_routines.go` (produtor pronto; attach não chamado) | L2 |
-| `routine-results-whatsapp-v1.ts` (`routine-results-whatsapp-v1`) | — (no own HTTP routes) | **MISSING** | gated-off | — | L2 |
-| `routine-run-command-v1.ts` (`routine-run-command-v1`) | `/v1/admin/routines/run-command` | **MISSING** | gated-off | `teamapi/routines_rest_caps.go` (attach não chamado no daemon) | L2 |
+| `routine-recovery-v1.ts` (`routine-recovery-v1`) | `/v1/admin/routine-recovery/routines/list`, `/v1/admin/routine-recovery/routines/save`, `/v1/admin/routine-recovery/runs` | **DONE** | gated-off | `teamapi/routines_rest_caps.go` (daemon.go:1029 RoutinesRestWiring.Attach; dump 249) | — |
+| `routine-results-v1.ts` (`routine-results-v1`) | `/v1/admin/routine-results/options`, `/v1/admin/routine-results/destination`, `/v1/admin/routine-results/destination/update` | **DONE** | gated-off | `teamapi/workflow_producers_routines.go` via RoutinesRestWiring (daemon.go:1029; dump 249) | — |
+| `routine-results-whatsapp-v1.ts` (`routine-results-whatsapp-v1`) | — (no own HTTP routes) | **PARTIAL** | gated-off | `teamapi/routines_rest_caps.go:189` declared, never announced by this attach; projection rides the routine-results routes (DONE) | L2 |
+| `routine-run-command-v1.ts` (`routine-run-command-v1`) | `/v1/admin/routines/run-command` | **PARTIAL** | gated-off | `teamapi/routines_rest_caps.go:163` route wired; announcement gates on AutomationRoot+AutomationServer (not wired) — served, unannounced | L2 |
 | `routine-run-place-v1.ts` (`routine-run-place-v1`) | `/v1/routine-run-places`, `/v1/routine-run-places/set` | **DONE** | announced | — | L2 |
 | `routine-thread-turn-v1.ts` (`routine-thread-turn-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L2 |
 | `routines-once-v1.ts` (`routines-once-v1`) | `/v1/routines-once/list`, `/v1/routines-once/create`, `/v1/routines-once/update` | **DONE** | announced | `teamapi/routines_once.go:39`, … | — |
@@ -360,14 +362,14 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `sign-in-relay-deep-link-v1.ts` (`sign-in-relay-deep-link-v1`) | `/v1/admin/sign-in-relay/mcp/start-deep-link` | **PARTIAL** | gated-off | — | L4 |
 | `sign-in-relay-v1.ts` (`sign-in-relay-v1`) | `/v1/admin/sign-in-relay/mcp/start`, `/v1/admin/sign-in-relay/provider/start`, `/v1/admin/sign-in-relay/link/start`, `/v1/admin/sign-in-relay/status`, … (+2) | **PARTIAL** | gated-off | — | L4 |
 
-### mcp — 4 modules (DONE 1 · PARTIAL 3 · MISSING 0 · ELECTRON-ONLY 0)
+### mcp — 4 modules (DONE 4 · PARTIAL 0 · MISSING 0 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
-| `mcp-access-v1.ts` (`mcp-access-v1`) | `/v1/mcp-access`, `/v1/mcp-access/set` | **PARTIAL** | gated-off | `teamapi/mcp_tail_caps.go` (daemon.go:717; gated 400 sem store/spawner) | L4 |
+| `mcp-access-v1.ts` (`mcp-access-v1`) | `/v1/mcp-access`, `/v1/mcp-access/set` | **DONE** | gated-off | `teamapi/mcp_wire.go:152` WithMCPWire + `teamapi/mcp_producers_impl.go` AccessProducer (daemon.go:848; dump 249) | — |
 | `mcp-many-servers-v1.ts` (`mcp-many-servers-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L4 |
-| `mcp-sign-in-app-v1.ts` (`mcp-sign-in-app-v1`) | `/v1/admin/mcp-servers/sign-in-app`, `/v1/admin/mcp-servers/sign-in-app/save`, `/v1/admin/mcp-servers/sign-in-app/remove` | **PARTIAL** | gated-off | `teamapi/mcp_tail_caps.go` (daemon.go:717; gated 400 sem store/spawner) | L4 |
-| `mcp-sign-in-v1.ts` (`mcp-sign-in-v1`) | `/v1/admin/mcp-servers/sign-in/start`, `/v1/admin/mcp-servers/sign-in/status`, `/v1/admin/mcp-servers/sign-in/cancel`, `/v1/admin/mcp-servers/sign-out`, … (+1) | **PARTIAL** | gated-off | `teamapi/mcp_tail_caps.go` (daemon.go:717; gated 400 sem store/spawner) | L4 |
+| `mcp-sign-in-app-v1.ts` (`mcp-sign-in-app-v1`) | `/v1/admin/mcp-servers/sign-in-app`, `/v1/admin/mcp-servers/sign-in-app/save`, `/v1/admin/mcp-servers/sign-in-app/remove` | **DONE** | gated-off | `teamapi/mcp_producers_impl.go` sign-in-app (sealed obk1 secret) + OAuth attach (daemon.go:848; dump 249) | — |
+| `mcp-sign-in-v1.ts` (`mcp-sign-in-v1`) | `/v1/admin/mcp-servers/sign-in/start`, `/v1/admin/mcp-servers/sign-in/status`, `/v1/admin/mcp-servers/sign-in/cancel`, `/v1/admin/mcp-servers/sign-out`, … (+1) | **DONE** | gated-off | `teamapi/mcp_producers_impl.go` SignInsProducer + OAuth attach (daemon.go:848 WithMCPSigninOAuth; dump 249) | — |
 
 ### skills — 6 modules (DONE 6 · PARTIAL 0 · MISSING 0 · ELECTRON-ONLY 0)
 
@@ -380,7 +382,7 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `skills-admin-v1.ts` (`skills-admin-v1`) | `/v1/admin/skills/list`, `/v1/admin/skills/install`, `/v1/admin/skills/uninstall`, `/v1/admin/skills/set-enabled` | **DONE** | announced | `teamapi/admin.go:295` | — |
 | `skills-events-v1.ts` (`skills-events-v1`) | — (no own HTTP routes) | **DONE** | announced | — | — |
 
-### connectors — 11 modules (DONE 8 · PARTIAL 2 · MISSING 1 · ELECTRON-ONLY 0)
+### connectors — 11 modules (DONE 9 · PARTIAL 2 · MISSING 0 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
@@ -394,9 +396,9 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `whatsapp-every-message-v1.ts` (`whatsapp-every-message-v1`) | `/v1/admin/connectors/whatsapp/every-message`, `/v1/admin/connectors/whatsapp/every-message/update` | **DONE** | announced | — | L6 |
 | `whatsapp-read-only-v1.ts` (`whatsapp-read-only-v1`) | `/v1/admin/connectors/whatsapp/read-only`, `/v1/admin/connectors/whatsapp/read-only/update` | **DONE** | announced | — | L6 |
 | `whatsapp-status-reactions-v1.ts` (`whatsapp-status-reactions-v1`) | `/v1/admin/connectors/whatsapp/status-reactions`, `/v1/admin/connectors/whatsapp/status-reactions/update` | **DONE** | announced | `connectors/whatsapp_status_routes.go` (daemon.go:830) | L6 |
-| `whatsapp-working-message-v1.ts` (`whatsapp-working-message-v1`) | `/v1/admin/connectors/whatsapp/working-message`, `/v1/admin/connectors/whatsapp/working-message/update` | **MISSING** | announced | `connectors/whatsapp_status_prefs.go:54` (sem produtor de status-post; daemon.go:830) | L6 |
+| `whatsapp-working-message-v1.ts` (`whatsapp-working-message-v1`) | `/v1/admin/connectors/whatsapp/working-message`, `/v1/admin/connectors/whatsapp/working-message/update` | **DONE** | announced | `connectors/whatsapp_working_apply.go:161` WithWhatsAppWorkingApply (daemon.go:976; WhatsAppWorkingProducer; dump 249) | — |
 
-### workflows — 22 modules (DONE 8 · PARTIAL 0 · MISSING 14 · ELECTRON-ONLY 0)
+### workflows — 22 modules (DONE 11 · PARTIAL 0 · MISSING 11 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
@@ -405,10 +407,10 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `workflows-agent-files-v1.ts` (`workflows-agent-files-v1`) | — (no own HTTP routes) | **DONE** | gated-off | `teamapi/wf_misc_caps.go` (daemon.go:543) | L5 |
 | `workflows-answers-v1.ts` (`workflows-answers-v1`) | — (no own HTTP routes) | **DONE** | gated-off | `teamapi/wf_misc_caps.go` (daemon.go:543) | L5 |
 | `workflows-channels-v1.ts` (`workflows-channels-v1`) | — (no own HTTP routes) | **DONE** | gated-off | `teamapi/wf_misc_caps.go` (daemon.go:543) | L5 |
-| `workflows-chats-v1.ts` (`workflows-chats-v1`) | — (no own HTTP routes) | **MISSING** | gated-off | `teamapi/wf_misc_caps.go` (gate workflows+routineResults; não fiado) | L5 |
+| `workflows-chats-v1.ts` (`workflows-chats-v1`) | — (no own HTTP routes) | **DONE** | gated-off | `teamapi/wf_misc_caps.go` producers wired (daemon.go:721 WithWorkflowRuns; dump 249) | — |
 | `workflows-credit-media-unavailable-v1.ts` (`workflows-credit-media-unavailable-v1`) | `/v1/workflows/media/credit/unavailable` | **MISSING** | gated-off | — | L5 |
 | `workflows-credit-media-v1.ts` (`workflows-credit-media-v1`) | `/v1/workflows/media/credit/catalog`, `/v1/workflows/media/credit/credits` | **MISSING** | gated-off | — | L5 |
-| `workflows-github-v1.ts` (`workflows-github-v1`) | `/v1/workflows/github/catalog`, `/v1/workflows/github/options`, `/v1/workflows/github/history`, `/v1/workflows/github/run-last-event` | **MISSING** | gated-off | `teamapi/workflow_producers_caps.go`, `teamapi/workflow_wire_adapters.go` (sem token source; attach não chamado) | L5 |
+| `workflows-github-v1.ts` (`workflows-github-v1`) | `/v1/workflows/github/catalog`, `/v1/workflows/github/options`, `/v1/workflows/github/history`, `/v1/workflows/github/run-last-event` | **DONE** | gated-off | `teamapi/workflow_producers_caps.go` (daemon.go:721; GitHub token source daemon.go:749; dump 249) | — |
 | `workflows-higgsfield-v1.ts` (`workflows-higgsfield-v1`) | `/v1/workflows/media/higgsfield/providers`, `/v1/workflows/media/higgsfield/credits` | **MISSING** | gated-off | — | L5 |
 | `workflows-media-account-v1.ts` (`workflows-media-account-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/media_tail_caps.go` (sem generator fiado) | L5 |
 | `workflows-media-catalog-v1.ts` (`workflows-media-catalog-v1`) | `/v1/workflows/media/catalog`, `/v1/workflows/media/price` | **MISSING** | gated-off | `teamapi/wf_media_caps.go` (seams nil; só media-v1 anuncia) | L5 |
@@ -418,7 +420,7 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `workflows-media-transparent-v1.ts` (`workflows-media-transparent-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/media_tail_caps.go` (sem generator fiado) | L5 |
 | `workflows-media-v1.ts` (`workflows-media-v1`) | `/v1/workflows/media/keep-picture` | **DONE** | gated-off | `teamapi/wf_media_routes.go` (daemon.go:538) | L5 |
 | `workflows-pause-v1.ts` (`workflows-pause-v1`) | `/v1/workflows/pause` | **DONE** | gated-off | — | L5 |
-| `workflows-portable-v1.ts` (`workflows-portable-v1`) | `/v1/workflows/export` | **MISSING** | gated-off | `teamapi/workflow_producers_caps.go`, `teamapi/workflow_wire_adapters.go` (seam pronto, attach não chamado) | L5 |
+| `workflows-portable-v1.ts` (`workflows-portable-v1`) | `/v1/workflows/export` | **DONE** | gated-off | `teamapi/workflow_producers_caps.go` (daemon.go:721; dump 249) | — |
 | `workflows-step-settings-v1.ts` (`workflows-step-settings-v1`) | `/v1/workflows/step-settings` | **DONE** | gated-off | `teamapi/wf_misc_caps.go` (daemon.go:543) | L5 |
 | `workflows-sunra-v1.ts` (`workflows-sunra-v1`) | `/v1/workflows/media/providers`, `/v1/workflows/media/credits` | **MISSING** | gated-off | — | L5 |
 | `workflows-v1.ts` (`workflows-v1`) | `/v1/workflows/list`, `/v1/workflows/get`, `/v1/workflows/create`, `/v1/workflows/rename`, … (+14) | **DONE** | gated-off | — | L5 |
@@ -429,13 +431,13 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 |---|---|---|---|---|---|
 | `crm-v1.ts` (`crm-v1`) | `/v1/crm/overview`, `/v1/crm/customers`, `/v1/crm/payments`, `/v1/crm/activity`, … (+6) | **PARTIAL** | gated-off | `teamapi/crm_email_routes.go` (daemon.go:202; `crm-v1` não anunciada) | L5 |
 | `email-drafts-v1.ts` (`email-drafts-v1`) | `/v1/email/save-draft`, `/v1/email/delete-draft` | **PARTIAL** | gated-off | `teamapi/crm_email.go:215` (daemon.go:202; não anunciada) | L5 |
-| `email-v1.ts` (`email-v1`, `email-order-v1`, `email-suggest-v1`, `email-files-v1`, `email-sync-v1`, `email-templates-v1`, `email-signature-cards-v1`, `email-domain-rules-v1`, `email-multi-account-v1`) | `/v1/email/settings`, `/v1/email/set-settings`, `/v1/email/overview`, `/v1/email/detect`, … (+20) | **PARTIAL** | gated-off | `teamapi/crm_email_routes.go` (daemon.go:202,209; dump só traz order/templates/signature-cards) | L5 |
+| `email-v1.ts` (`email-v1`, `email-order-v1`, `email-suggest-v1`, `email-files-v1`, `email-sync-v1`, `email-templates-v1`, `email-signature-cards-v1`, `email-domain-rules-v1`, `email-multi-account-v1`) | `/v1/email/settings`, `/v1/email/set-settings`, `/v1/email/overview`, `/v1/email/detect`, … (+20) | **PARTIAL** | gated-off | `teamapi/crm_email_routes.go` (daemon.go:213; dump 249 announces 8/9 strings — only core `email-v1` withheld) | L5 |
 
-### usage/credits — 9 modules (DONE 6 · PARTIAL 1 · MISSING 2 · ELECTRON-ONLY 0)
+### usage/credits — 9 modules (DONE 7 · PARTIAL 0 · MISSING 2 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
-| `agent-usage-limit-v1.ts` (`agent-usage-limit-v1`) | `/v1/agent-usage-limit/list`, `/v1/agent-usage-limit/switch` | **PARTIAL** | announced | — | L5 |
+| `agent-usage-limit-v1.ts` (`agent-usage-limit-v1`) | `/v1/agent-usage-limit/list`, `/v1/agent-usage-limit/switch` | **DONE** | announced | `teamapi/agent_admin_final_producers.go:1522` switcher producer (dump 249) | — |
 | `context-usage-v1.ts` (`context-usage-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/usage_ext.go:44` (projeção pura; ACP não reporta usage) | L5 |
 | `media-approval-credits-v1.ts` (`media-approval-credits-v1`) | `/v1/admin/host/media-approval-credits`, `/v1/admin/host/media-approval-credits/update` | **DONE** | gated-off | — | L5 |
 | `openbot-credits-events-v1.ts` (`openbot-credits-events-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L5 |
@@ -445,16 +447,16 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `usage-read-failed-v1.ts` (`usage-read-failed-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 |
 | `usage-tertiary-v1.ts` (`usage-tertiary-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 |
 
-### push — 8 modules (DONE 5 · PARTIAL 0 · MISSING 3 · ELECTRON-ONLY 0)
+### push — 8 modules (DONE 5 · PARTIAL 3 · MISSING 0 · ELECTRON-ONLY 0)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
-| `live-activity-push-android-v1.ts` (`live-activity-push-android-v1`) | `/v1/live-activity/android-registration`, `/v1/live-activity/android-registration/remove` | **MISSING** | gated-off | `internal/push/live_activity_store.go`, `teamapi/live_activity_routes.go` (attach não chamado) | L6 |
-| `live-activity-push-v1.ts` (`live-activity-push-v1`) | `/v1/live-activity/registration`, `/v1/live-activity/registration/remove` | **MISSING** | gated-off | `internal/push/live_activity_store.go`, `teamapi/live_activity_routes.go` (attach não chamado) | L6 |
+| `live-activity-push-android-v1.ts` (`live-activity-push-android-v1`) | `/v1/live-activity/android-registration`, `/v1/live-activity/android-registration/remove` | **PARTIAL** | gated-off | `teamapi/live_activity_routes.go:68` routes wired via FinishedWiring (daemon.go:741); never announced by policy — no native producer (`teamapi/push_wire_attach.go:14`) | L6 |
+| `live-activity-push-v1.ts` (`live-activity-push-v1`) | `/v1/live-activity/registration`, `/v1/live-activity/registration/remove` | **PARTIAL** | gated-off | `teamapi/live_activity_routes.go:68` routes wired via FinishedWiring (daemon.go:741); never announced by policy — no native producer (`teamapi/push_wire_attach.go:14`) | L6 |
 | `notification-rules-v1.ts` (`notification-rules-v1`) | `/v1/notification-rules`, `/v1/notification-rules/defaults`, `/v1/notification-rules/exception`, `/v1/notification-rules/exception/remove` | **DONE** | gated-off | — | L6 |
 | `push-notification-threads-v1.ts` (`push-notification-threads-v1`) | `/v1/push-notifications/threads` | **DONE** | announced | `teamapi/push_threads.go:41` | — |
 | `push-notification-voice-call-v1.ts` (`push-notification-voice-call-v1`) | `/v1/push-notifications/voice-call` | **DONE** | announced | `teamapi/push_threads.go:43` | — |
-| `push-notification-workflows-v1.ts` (`push-notification-workflows-v1`) | — (no own HTTP routes) | **MISSING** | gated-off | `internal/push/live_activity_workflow.go` (produtor pronto; fiação pendente) | L6 |
+| `push-notification-workflows-v1.ts` (`push-notification-workflows-v1`) | — (no own HTTP routes) | **PARTIAL** | gated-off | hook wired in `teamapi/finished_attach_wiring.go` (daemon.go:741, OnWorkflowFinished); capability only with a Ready hook behind a configured push service — out of the 249 dump | L6 |
 | `push-notifications-android-v1.ts` (`push-notifications-android-v1`) | `/v1/push-notifications/android-registration`, `/v1/push-notifications/android-registration/remove` | **DONE** | announced | `teamapi/push_registration.go:49`, … | — |
 | `push-notifications-v1.ts` (`push-notifications-v1`) | `/v1/push-notifications/registration`, `/v1/push-notifications/registration/remove` | **DONE** | announced | `teamapi/push_registration.go:45`, … | — |
 
@@ -486,7 +488,7 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `browser-sign-in-v1.ts` (`browser-sign-in`) | `/v1/browser/sign-in` | **DONE** | announced | — | L6 |
 | `browser-teach-v1.ts` (`browser-teach-v1`) | `/v1/browser/teach/start`, `/v1/browser/teach/stop` | **DONE** | announced | — | L6 |
 | `browser-user-control-v1.ts` (`browser-user-control`) | `/v1/browser/user-control`, `/v1/browser/user-control/take`, `/v1/browser/user-control/release` | **DONE** | announced | — | L6 |
-| `browser-vault-skip-v1.ts` (`browser-vault-skip-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L6 |
+| `browser-vault-skip-v1.ts` (`browser-vault-skip-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/vault_skip_browsing.go:167` declared unannounced; no takeover producer (activation note in file:65-74) | L6 |
 | `browser-view-v1.ts` (`browser-view`, `browser-view-frame-point`, `browser-view-clipboard`, `browser-view-cursor`, `browser-view-viewport`, `browser-view-frame-size`, `browser-view-context-menu`, `browser-view-page-copy-v1`, `browser-view-dialog-v1`) | `/v1/browser`, `/v1/browser/view/sessions`, `/v1/browser/view/sessions/{}/stream` | **PARTIAL** | announced | — | L6 |
 
 ### remote-screen — 1 modules (DONE 1 · PARTIAL 0 · MISSING 0 · ELECTRON-ONLY 0)
@@ -495,24 +497,24 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 |---|---|---|---|---|---|
 | `remote-chat-content-v1.ts` (`remote-chat-content-v1`) | `/v1/host/remote-chat-content`, `/v1/admin/host/remote-chat-content/update` | **DONE** | gated-off | `teamapi/browser_tail_caps.go` (daemon.go:759) | L6 |
 
-### misc (turns/context/webhooks) — 49 modules (DONE 22 · PARTIAL 6 · MISSING 18 · ELECTRON-ONLY 3)
+### misc (turns/context/webhooks) — 49 modules (DONE 36 · PARTIAL 1 · MISSING 9 · ELECTRON-ONLY 3)
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) | Lane |
 |---|---|---|---|---|---|
-| `acp-registry-v1.ts` (`acp-registry-v1`) | `/v1/admin/acp-registry/search`, `/v1/admin/acp-registry/installed`, `/v1/admin/acp-registry/status`, `/v1/admin/acp-registry/install`, … (+2) | **MISSING** | gated-off | `teamapi/acp_registry.go` (serviço+rotas prontos; attach não chamado) | L5 |
+| `acp-registry-v1.ts` (`acp-registry-v1`) | `/v1/admin/acp-registry/search`, `/v1/admin/acp-registry/installed`, `/v1/admin/acp-registry/status`, `/v1/admin/acp-registry/install`, … (+2) | **DONE** | gated-off | `teamapi/acp_registry.go` (daemon/admin.go:355 ACPRegistryWiring; dump 249) | — |
 | `cache-expiry-compaction-v1.ts` (`cache-expiry-compaction-v1`) | `/v1/admin/host/cache-expiry-compaction`, `/v1/admin/host/cache-expiry-compaction/update` | **DONE** | gated-off | `teamapi/misc_admin_caps.go` (daemon/admin.go:302) | L5 |
 | `client-browser-v1.ts` (`client-browser-v1`) | `/v1/client-browser/presence`, `/v1/client-browser/result` | **ELECTRON-ONLY** | gated-off | — | excluded |
-| `context-compact-v1.ts` (`context-compact-v1`) | `/v1/agent-context/compact`, `/v1/agent-context/compact-task` | **PARTIAL** | announced | `teamapi/conv_ext.go:224-257` (honest 409 sem sessão ACP viva; não anunciada) | L5 |
+| `context-compact-v1.ts` (`context-compact-v1`) | `/v1/agent-context/compact`, `/v1/agent-context/compact-task` | **DONE** | announced | `turns/context_final_wiring.go` ApplyToConvExtDeps (daemon.go:539; ContextSessionWiring; dump 249) | — |
 | `context-compaction-sizes-v1.ts` (`context-compaction-sizes-v1`) | `/v1/admin/host/context-compaction-sizes`, `/v1/admin/host/context-compaction-sizes/update` | **DONE** | gated-off | `teamapi/misc_admin_caps.go` (daemon/admin.go:302) | L5 |
-| `context-reset-v1.ts` (`context-reset-v1`) | `/v1/agent-context/clear` | **PARTIAL** | announced | `teamapi/conv_ext.go:224-257` (mesmo gate do compact; não anunciada) | L5 |
+| `context-reset-v1.ts` (`context-reset-v1`) | `/v1/agent-context/clear` | **DONE** | announced | `turns/context_final_wiring.go` ApplyToConvExtDeps (daemon.go:539; ContextSessionWiring; dump 249) | — |
 | `custom-agents-v1.ts` (`custom-agents-v1`) | `/v1/admin/custom-agents/list`, `/v1/admin/custom-agents/save`, `/v1/admin/custom-agents/delete` | **MISSING** | gated-off | `teamapi/misc_admin_caps.go` (gated 400 `customAgentsUnavailable`) | L5 |
 | `events-v1.ts` (`events-v1`) | `/v1/admin/events/status`, `/v1/admin/events/routines/list`, `/v1/admin/events/routines/save`, `/v1/admin/events/routines/delete`, … (+3) | **DONE** | gated-off | — | L5 (finish) |
-| `feedback-withdraw-v1.ts` (`feedback-withdraw-v1`) | `/v1/feedback/withdraw` | **PARTIAL** | announced | `teamapi/feedback_memories_caps.go` (daemon/admin.go:308; não anunciada no dump) | L5 |
-| `hermes-import-v1.ts` (`hermes-import-v1`) | `/v1/hermes-import/read`, `/v1/hermes-import/apply`, `/v1/hermes-import/discard` | **PARTIAL** | announced | `extras/service.go:117`, … | L5 (finish) |
+| `feedback-withdraw-v1.ts` (`feedback-withdraw-v1`) | `/v1/feedback/withdraw` | **DONE** | announced | feedback-final attach (daemon.go:872 WithFeedbackFinalCapabilities; dump 249) | — |
+| `hermes-import-v1.ts` (`hermes-import-v1`) | `/v1/hermes-import/read`, `/v1/hermes-import/apply`, `/v1/hermes-import/discard` | **DONE** | announced | `extras/service.go:117` (dump 249) | — |
 | `history-extent-v1.ts` (`history-extent-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 (finish) |
 | `large-agent-lists-v1.ts` (`large-agent-lists-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 |
 | `mac-apps-limit-v1.ts` (`mac-apps-limit-v1`) | — (no own HTTP routes) | **DONE** | announced | — | — |
-| `media-approval-choice-v1.ts` (`media-approval-choice-v1`) | `/v1/agent-approvals/media/read`, `/v1/agent-approvals/media/respond`, `/v1/agent-approvals/media/hold`, `/v1/agent-approvals/media/muted`, … (+1) | **PARTIAL** | announced | `teamapi/rout_ext.go:203` (gate `teamapi/webhooks_misc_caps.go`; não anunciada) | L5 |
+| `media-approval-choice-v1.ts` (`media-approval-choice-v1`) | `/v1/agent-approvals/media/read`, `/v1/agent-approvals/media/respond`, `/v1/agent-approvals/media/hold`, `/v1/agent-approvals/media/muted`, … (+1) | **DONE** | announced | feedback-final media registry (daemon.go:859-872; dump 249) | — |
 | `model-steering-v1.ts` (`model-steering-v1`) | `/v1/model-steering/list` | **MISSING** | gated-off | `teamapi/misc_admin_caps.go` (gated 400; seam SteeringModels ausente) | L5 |
 | `model-switch-error-v1.ts` (`model-switch-error-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 |
 | `model-visibility-kept-v1.ts` (`model-visibility-kept-v1`) | `/v1/model-visibility/kept` | **MISSING** | gated-off | — | L5 |
@@ -524,20 +526,20 @@ Wave-4 re-audit note (2026-12-09, working tree over `221cf93`, 193-capability du
 | `phone-feedback-v1.ts` (`phone-feedback-v1`) | `/v1/agent-approvals/send-phone-feedback` | **MISSING** | announced | — | L5 |
 | `plugin-catalog-v1.ts` (`plugin-catalog-v1`) | — (no own HTTP routes) | **ELECTRON-ONLY** | gated-off | — | excluded |
 | `prompt-cache-ttl-v1.ts` (`prompt-cache-ttl-v1`, `prompt-cache-ttl-pi-v1`) | `/v1/admin/host/prompt-cache-ttl`, `/v1/admin/host/prompt-cache-ttl/update` | **DONE** | gated-off | `teamapi/misc_admin_caps.go` (daemon/admin.go:302) | L5 |
-| `prompt-detail-v1.ts` (`prompt-detail-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/context_prompts_caps.go` (ACP PendingRequest não parseia detail) | L5 |
-| `prompt-multi-select-v1.ts` (`prompt-multi-select-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/context_prompts_caps.go` (ACP PendingRequest não parseia multiSelect) | L5 |
+| `prompt-detail-v1.ts` (`prompt-detail-v1`) | — (no own HTTP routes) | **DONE** | announced | `acp/prompts_final_pending.go` (daemon.go:815 WithPromptsFinalCapabilities, DetailProjector; dump 249) | — |
+| `prompt-multi-select-v1.ts` (`prompt-multi-select-v1`) | — (no own HTTP routes) | **DONE** | announced | `acp/prompts_final_pending.go` (daemon.go:815 WithPromptsFinalCapabilities, MultiSelectProjector; dump 249) | — |
 | `quiet-turn-v1.ts` (`quiet-turn-v1`) | — (no own HTTP routes) | **DONE** | announced | `remote/feedback_wire_quiet.go`, `teamapi/feedback_memories_quiet.go` (daemon/admin.go:308) | L5 (finish) |
-| `reasoning-efforts-v1.ts` (`reasoning-efforts-v1`) | — (no own HTTP routes) | **MISSING** | announced | `teamapi/context_prompts_caps.go` (projeção pronta; flag `LegacyReasoningProjector: false`, daemon.go:705) | L5 |
+| `reasoning-efforts-v1.ts` (`reasoning-efforts-v1`) | — (no own HTTP routes) | **DONE** | announced | `teamapi/context_prompts_caps.go` (daemon.go:810 LegacyReasoningProjector:true + WithReasoningApply:813; dump 249) | — |
 | `setting-link-markers-v1.ts` (`setting-link-markers-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L5 |
 | `shared-tables-v1.ts` (`shared-tables-v1`) | `/v1/admin/shared-tables/list`, `/v1/admin/shared-tables/delete` | **DONE** | gated-off | — | L5 |
 | `side-question-v1.ts` (`side-question-v1`, `side-question-threads-v1`) | `/v1/side-questions/ask` | **DONE** | announced | — | L5 |
 | `subagents-v1.ts` (`subagents-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 |
 | `sync-v1.ts` (`sync-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 |
-| `ui-block-auto-answer-v1.ts` (`ui-block-auto-answer-v1`) | — (no own HTTP routes) | **MISSING** | announced | `turns/uiblock_a_facets.go`, `mcp/uiblock_transport.go` (transporte pronto; binding C3b + ponte B pendentes) | L5 |
-| `ui-block-health-v1.ts` (`ui-block-health-v1`) | — (no own HTTP routes) | **MISSING** | announced | `turns/uiblock_a_facets.go`, `mcp/uiblock_transport.go` (idem) | L5 |
-| `ui-block-location-v1.ts` (`ui-block-location-v1`) | — (no own HTTP routes) | **MISSING** | announced | `turns/uiblock_a_facets.go`, `mcp/uiblock_transport.go` (idem) | L5 |
-| `ui-block-preview-edit-v1.ts` (`ui-block-preview-edit-v1`) | — (no own HTTP routes) | **MISSING** | announced | `turns/uiblock_b_facets.go`, `mcp/uiblock_transport.go` (idem) | L5 |
-| `ui-block-vault-v1.ts` (`ui-block-vault-v1`) | — (no own HTTP routes) | **MISSING** | announced | `turns/uiblock_a_facets.go`, `mcp/uiblock_transport.go` (idem) | L5 |
+| `ui-block-auto-answer-v1.ts` (`ui-block-auto-answer-v1`) | — (no own HTTP routes) | **DONE** | announced | UiBlockFinalWiring.Attach (daemon.go:698-701; `mcp/uiblock_final_token.go`; dump 249) | — |
+| `ui-block-health-v1.ts` (`ui-block-health-v1`) | — (no own HTTP routes) | **DONE** | announced | UiBlockFinalWiring.Attach (daemon.go:698-701; `mcp/uiblock_final_token.go`; dump 249) | — |
+| `ui-block-location-v1.ts` (`ui-block-location-v1`) | — (no own HTTP routes) | **DONE** | announced | UiBlockFinalWiring.Attach (daemon.go:698-701; `mcp/uiblock_final_token.go`; dump 249) | — |
+| `ui-block-preview-edit-v1.ts` (`ui-block-preview-edit-v1`) | — (no own HTTP routes) | **DONE** | announced | UiBlockFinalWiring.Attach (daemon.go:698-701; `mcp/uiblock_final_token.go`; dump 249) | — |
+| `ui-block-vault-v1.ts` (`ui-block-vault-v1`) | — (no own HTTP routes) | **DONE** | announced | UiBlockFinalWiring.Attach (daemon.go:698-701; `mcp/uiblock_final_token.go`; dump 249) | — |
 | `ui-blocks-v1.ts` (`ui-blocks-v1`) | — (no own HTTP routes) | **DONE** | announced | — | L5 |
 | `user-answer-turn-v1.ts` (`user-answer-turn-v1`) | — (no own HTTP routes) | **DONE** | announced | `teamapi/context_prompts_caps.go` (daemon.go:606) | L5 |
 | `video-generation-v1.ts` (`video-generation-v1`) | — (no own HTTP routes) | **MISSING** | announced | — | L5 |
@@ -573,10 +575,10 @@ These `-v2`…`-v8` modules export capabilities the 294 ruler does not count. Th
 
 | Codec module (capability) | Routes | Go | Bun headless | Evidence (Go) |
 |---|---|---|---|---|
-| `agent-import-v2.ts` (`agent-import-v2`) | `/v1/agent-import/v2/open`, `/v1/agent-import/v2/chunk`, `/v1/agent-import/v2/stage` | **PARTIAL** | announced | `teamapi/agent_tail_caps.go` (spool v2; apply aguarda Creator) |
+| `agent-import-v2.ts` (`agent-import-v2`) | `/v1/agent-import/v2/open`, `/v1/agent-import/v2/chunk`, `/v1/agent-import/v2/stage` | **DONE** | announced | `teamapi/agent_tail_caps.go` spool v2 + extras apply (announced in the 249 dump) |
 | `channel-task-waits-v2.ts` (`channel-task-waits-v2`) | — | **DONE** | announced | `teamapi/chan_ext.go` |
 | `provider-account-relay-v2.ts` (`provider-account-relay-v2`) | `/v1/admin/sign-in-relay/provider-account/v2/start` | **MISSING** | gated-off | — |
-| `provider-many-accounts-v2.ts` (`provider-many-accounts-v2`) | — | **MISSING** | announced | — |
+| `provider-many-accounts-v2.ts` (`provider-many-accounts-v2`) | — | **DONE** | announced | marker announced in the 249 dump (`teamapi` provider markers, daemon.go:845 WithProviderMarkers) |
 | `provider-sign-in-relay-v2.ts` (`provider-sign-in-relay-v2`) | `/v1/admin/sign-in-relay/provider/v2/start` | **MISSING** | gated-off | — |
 | `providers-v2.ts` (`providers-v2`) | `/v1/admin/providers/v2/runtimes/status`, `/v1/admin/providers/v2/runtimes/download`, `/v1/admin/providers/v2/runtimes/cancel`, `/v1/admin/providers/v2/runtimes/check-updates` | **MISSING** | gated-off | — |
 | `providers-v3.ts` (`providers-v3`) | `/v1/admin/providers/v3/code-login/start`, `/v1/admin/providers/v3/code-login/submit`, `/v1/admin/providers/v3/code-login/cancel` | **MISSING** | mixed | — |

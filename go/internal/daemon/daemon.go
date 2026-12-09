@@ -79,6 +79,10 @@ type Daemon struct {
 	whatsAppAgentTransport *connectors.WhatsAppAgentTransportManager
 	// emailSyncWatcher polls IMAP folder statuses.
 	emailSyncWatcher *teamapi.EmailSyncWatcher
+	// browserSecretBridge feeds browser-secret-vault entries.
+	browserSecretBridge *teamapi.BrowserSecretFinalProducerBridge
+	// contextWiring owns live ACP sessions per (agent, thread).
+	contextWiring *turns.ContextSessionWiring
 
 	// onePassword / bitwarden are the vault connectors built in the
 	// connectors block; bitwarden is shut down in Close.
@@ -112,6 +116,10 @@ type Daemon struct {
 	// loopback HTTP and is announced in every per-turn ACP
 	// client's session/new mcpServers.
 	mcpBridge *mcp.Server
+
+	// uiBlockWiring is the final ui-block bridge (hold +
+	// binding registry + consumers A/B + facet producer).
+	uiBlockWiring *turns.UiBlockFinalWiring
 
 	// channelProducer pumps channel send commands (nil when the
 	// channels send surface is not wired); memoryReview runs the
@@ -196,6 +204,7 @@ func New(cfg Config) (*Daemon, error) {
 	// Bun host. WithCrmEmail announces templates/signature-cards;
 	// the caps attach adds the side projections with a real producer
 	// (order) and declares the rest unannounced.
+	var emailFilesSvc teamapi.EmailFilesService
 	if crmStore, cerr := teamapi.NewCrmStore(db, userData); cerr != nil {
 		d.logf("daemon: crm unavailable: %v", cerr)
 	} else if emailStore, eerr := teamapi.LoadEmailStore(userData); eerr != nil {
@@ -214,13 +223,15 @@ func New(cfg Config) (*Daemon, error) {
 		emailDial := teamapi.NewEmailWireIMAPDialer(teamapi.EmailWireOptions{})
 		emailAccess := teamapi.EmailWireAccessResolver{Store: emailStore}
 		emailWatcher, announced := d.router.WithEmailSyncCapabilities(teamapi.EmailSyncDeps{
-			Email:          emailStore,
-			Dial:           emailDial,
-			SMTP:           teamapi.NewEmailWireSMTPVerifier(teamapi.EmailWireOptions{}),
-			Access:         emailAccess,
-			Folders:        &teamapi.EmailWireFolderCache{Dial: emailDial, Access: emailAccess},
-			OnSyncChanged:  d.emitEmailSyncChanged,
-			OnEmailChanged: d.emitEmailChanged,
+			Email:            emailStore,
+			Dial:             emailDial,
+			SMTP:             teamapi.NewEmailWireSMTPVerifier(teamapi.EmailWireOptions{}),
+			Access:           emailAccess,
+			Model:            turns.NewEmailSuggestModel(func() *turns.Driver { return d.turns }),
+			Folders:          &teamapi.EmailWireFolderCache{Dial: emailDial, Access: emailAccess},
+			OnSyncChanged:    d.emitEmailSyncChanged,
+			OnEmailChanged:   d.emitEmailChanged,
+			FilesBridgeWired: true,
 		})
 		if emailWatcher != nil {
 			d.emailSyncWatcher = emailWatcher
@@ -228,6 +239,11 @@ func New(cfg Config) (*Daemon, error) {
 		if len(announced) > 0 {
 			d.logf("daemon: email IMAP capabilities announced: %v", announced)
 		}
+		emailFilesSvc = teamapi.EmailFilesServiceForDeps(teamapi.EmailIMAPDeps{
+			Email:  emailStore,
+			Dial:   emailDial,
+			Access: emailAccess,
+		})
 	}
 
 	// ACP client (shared, long-lived): the session-settings producer
@@ -446,6 +462,8 @@ func New(cfg Config) (*Daemon, error) {
 		_, found, err := d.sqlStore.Agent(ctx, id)
 		return found, err
 	})
+	markersWire := teamapi.NewMarkersWireForSQLStore(d.sqlStore)
+	markersWire.AttachStore(d.routines)
 	d.router.WithRoutinesOnce(d.routines, d.emitRoutinesChanged)
 	d.router.WithRoutinesRecurring(d.routines, d.emitRoutinesChanged)
 	// Routine extras (lane routines2): run places, pause reasons, check
@@ -469,6 +487,17 @@ func New(cfg Config) (*Daemon, error) {
 		Store:     channelStore,
 		OnChanged: d.emitChannelsChanged,
 	})
+	channelPicture := teamapi.NewChatHistoryChannelPicture(
+		channelStore,
+		teamapi.NewChanExtChannelImages(filepath.Join(userData, "avatars", "channels")),
+		d.emitChannelsChanged,
+	)
+	if announced := d.router.WithChannelImageApply(teamapi.ChannelImageApplyDeps{
+		Picture:                 channelPicture,
+		FileRequestIDStampWired: true,
+	}); len(announced) > 0 {
+		d.logf("daemon: channel image apply attached: %v", announced)
+	}
 	// Channel extensions (lane channels2): attention/seen/starts/waits
 	// projections over the shared SQLite tables plus the picture store.
 	attachedChanExt := d.router.WithChanExt(d.sqlStore, teamapi.ChanExtDeps{
@@ -490,21 +519,46 @@ func New(cfg Config) (*Daemon, error) {
 	// Conversation extensions (lane conv2): file search, history extent
 	// and the chat-history delete/clear routes. Context compact/reset
 	// stay unannounced until an ACP context-op seam is wired.
-	attachedConvExt := d.router.WithConvExt(d.sqlStore, teamapi.ConvExtDeps{
+	acpTurnClientFactory := func() *acp.Client {
+		c := acp.NewFromEnv(cfg.Version)
+		c.Env = append(c.Env, teamapi.AgentProcessVariable+"=1")
+		if d.mcpBridge != nil {
+			c.WithMCPServers(d.mcpBridge.Servers())
+		}
+		c.OnPending = func(req *acp.PendingRequest) {
+			if d.connectors != nil {
+				d.connectors.Messaging.HandlePendingApproval(req)
+			}
+			d.emitPendingInput(req)
+		}
+		return c
+	}
+	contextWiring := turns.NewContextSessionWiring(turns.ContextSessionWiringOptions{
+		ClientFactory: acpTurnClientFactory,
+		Version:       cfg.Version,
+		Cwd:           cfg.WorkDir,
+	})
+	if contextWiring.Ready() {
+		d.contextWiring = contextWiring
+	}
+	convDeps := teamapi.ConvExtDeps{
 		Channels: channelStore,
 		OnChannelChanged: func(id string, rev int64) {
 			d.emitChannelsChanged(id, rev)
 		},
-	})
+	}
+	convDeps = contextWiring.ApplyToConvExtDeps(convDeps)
+	attachedConvExt := d.router.WithConvExt(d.sqlStore, convDeps)
 	d.logf("daemon: conv ext attached: %v", attachedConvExt)
 	// Chat history tail: message-client-id announces with the
 	// idempotent send wrapper; chat-history waits on a real ACP
 	// context port, delta/picture/file-request stay gated.
-	if announced := d.router.WithChatHistoryCapabilities(teamapi.ChatHistoryDeps{
+	chatHistoryDeps := contextWiring.ApplyToChatHistoryDeps(teamapi.ChatHistoryDeps{
 		Store:         d.sqlStore,
 		Channels:      channelStore,
 		ClientIDClock: time.Now,
-	}); len(announced) > 0 {
+	})
+	if announced := d.router.WithChatHistoryCapabilities(chatHistoryDeps); len(announced) > 0 {
 		d.logf("daemon: chat history attached: %v", announced)
 	}
 	if attached := teamapi.NewChannelTailDirectWiring(teamapi.DirectWireDeps{
@@ -600,27 +654,12 @@ func New(cfg Config) (*Daemon, error) {
 		WorkDir: cfg.WorkDir,
 		Store:   d.sqlStore,
 		Files:   d.files,
-		// Every turn runs on its own ACP client: install the
-		// pending-approval hook on each one, so a Telegram card
-		// is posted when a turn waits on the user. The daemon's
-		// long-lived d.acp never runs turns, so hooking it alone
-		// would never fire — and answering must go through the
-		// request's own client (PendingRequest.Respond), never
-		// d.acp.
-		NewClient: func() *acp.Client {
-			c := acp.NewFromEnv(cfg.Version)
-			c.Env = append(c.Env, teamapi.AgentProcessVariable+"=1")
-			if d.mcpBridge != nil {
-				c.WithMCPServers(d.mcpBridge.Servers())
-			}
-			c.OnPending = func(req *acp.PendingRequest) {
-				if d.connectors != nil {
-					d.connectors.Messaging.HandlePendingApproval(req)
-				}
-				d.emitPendingInput(req)
-			}
-			return c
-		},
+		// Every turn runs on its own ACP client (or a live session
+		// from ContextWiring): install the pending-approval hook on
+		// each one, so a Telegram card is posted when a turn waits on
+		// the user.
+		NewClient:     acpTurnClientFactory,
+		ContextWiring: d.contextWiring,
 		Emit: func(ev turns.Event) {
 			if d.notices != nil {
 				d.notices.OnTurnEvent(d.ctx, ev)
@@ -652,17 +691,31 @@ func New(cfg Config) (*Daemon, error) {
 	// quiet/thread capabilities announce in one batch.
 	d.turns.AttachModelSwitchErrorHook(d.emitTurnsExtModelSwitchError)
 	d.turns.AttachRoutineThreadTurnHook(d.emitTurnsExtRoutineThreadTurn)
+	d.turns.AttachMemoryChangesWriter(d.sqlStore)
 	d.router.WithTurnsExtEvents()
 	// UI blocks (lane uiblocks2): the producer persists agent_ask_user
 	// tool calls as question_prompt messages and the read side projects
 	// them onto agent-tasks/read. ui-blocks-v1 and agent-task-ui-blocks-v1
 	// announce; the answer-consumer facets (vault/health/location/
-	// auto-answer/preview-edit) stay unannounced.
-	d.turns.NewPersistentUiBlockProducer(d.sqlStore, turns.UiBlockProducerOptions{}, turns.UiBlockPersistOptions{Logf: d.logf})
+	// auto-answer/preview-edit) announce via the final wiring's
+	// Attach below when its gate passes (lane uiblock_apply).
+	d.uiBlockWiring = turns.NewUiBlockFinalWiring(turns.UiBlockFinalWiringDeps{
+		Driver: d.turns,
+		Store:  d.sqlStore,
+		// K8: d.vault is assigned late (below); the provider
+		// resolves the vault at answer time.
+		VaultProvider: func() *vault.Vault { return d.vault },
+		Logf:          d.logf,
+	})
 	d.logf("daemon: ui-blocks attached: %v",
 		d.router.WithUiBlocksExt(d.sqlStore, teamapi.UiBlocksExtDeps{Logf: d.logf}))
+	d.logf("daemon: ui-block final attached: %v",
+		d.uiBlockWiring.Attach(d.router, d.mcpBridge))
 	d.router.WithWelcomeNaming(d.turns)
 	d.router.WithSideQuestions(d.turns, d.sqlStore)
+	if announced := d.router.WithChatFinalMessageClientID(nil); len(announced) > 0 {
+		d.logf("daemon: message client id attached: %v", announced)
+	}
 	// Workflow runner: the toolless text driver only exists after the
 	// turns driver, so the run routes are attached here (llm and
 	// condition-rule steps use Text; image/output stay on their
@@ -767,7 +820,15 @@ func New(cfg Config) (*Daemon, error) {
 	// per-peer projector is applied at every encode point; until then
 	// it stays unannounced (false).
 	d.logf("daemon: context prompts attached: %v",
-		d.router.WithContextPromptCapabilities(teamapi.ContextPromptsDeps{LegacyReasoningProjector: false}))
+		d.router.WithContextPromptCapabilities(teamapi.ContextPromptsDeps{LegacyReasoningProjector: true}))
+	if announced := d.router.WithReasoningApply(teamapi.NewReasoningApply(true)); len(announced) > 0 {
+		d.logf("daemon: reasoning apply attached: %v", announced)
+	}
+	if announced := d.router.WithPromptsFinalCapabilities(teamapi.PromptsFinalDeps{
+		DetailProjector: true, MultiSelectProjector: true,
+	}); len(announced) > 0 {
+		d.logf("daemon: prompts final attached: %v", announced)
+	}
 	d.router.WithUsageExt(d.sqlStore, teamapi.UsageExtDeps{
 		Dir:      d.userData,
 		Snapshot: opencodeUsageSnapshot,
@@ -781,9 +842,18 @@ func New(cfg Config) (*Daemon, error) {
 	if announced := d.router.WithProvidersPartialCapabilities(); len(announced) > 0 {
 		d.logf("daemon: providers partial capabilities announced: %v", announced)
 	}
+	if announced := d.router.WithProviderMarkers(teamapi.ProviderMarkersDeps{}); len(announced) > 0 {
+		d.logf("daemon: provider markers announced: %v", announced)
+	}
 	d.router.WithMCPAdmin(teamapi.MCPAdminDeps{})
-	if announced := d.router.WithMCPTailCapabilities(teamapi.MCPTailDeps{}); len(announced) > 0 {
-		d.logf("daemon: mcp tail capabilities announced: %v", announced)
+	if announced, err := d.router.WithMCPSigninOAuth(teamapi.MCPSigninOAuthAttachDeps{
+		UserData: d.userData,
+		Browser:  teamapi.NewMCPSigninAndroidIntentBrowserOpener(),
+		Roles:    teamapi.MCPWireRolesFunc(d.userData),
+	}); err != nil {
+		d.logf("daemon: mcp wire unavailable (gated): %v", err)
+	} else if len(announced) > 0 {
+		d.logf("daemon: mcp wire capabilities announced: %v", announced)
 	}
 	d.router.WithPendingInputs(d.turns,
 		func(req *acp.PendingRequest) {
@@ -795,6 +865,18 @@ func New(cfg Config) (*Daemon, error) {
 		func(kind string, id json.RawMessage, agentID string) {
 			d.emitAgentInputResolved(kind, id, agentID)
 		})
+	mediaMuted := &teamapi.WebhookMiscCreditAsksMutedStore{
+		Path: filepath.Join(d.userData, teamapi.WebhookMiscCreditAsksMutedFile),
+	}
+	mediaRegistry := teamapi.NewFeedbackFinalMediaRegistry(d.turns, &teamapi.WebhookMiscMediaMuted{Muted: mediaMuted})
+	if announced := d.router.WithFeedbackFinalCapabilities(teamapi.FeedbackFinalDeps{
+		Store:                        d.sqlStore,
+		MediaApproval:                mediaRegistry,
+		MemoryChangesWriter:          d.sqlStore,
+		MemoryChangesProjectionWired: true,
+	}); len(announced) > 0 {
+		d.logf("daemon: feedback final attached: %v", announced)
+	}
 	// Attention queue (misc L5): waits from the same pending holds +
 	// finished-unread threads from the store.
 	d.router.WithAttentionQueue(teamapi.AttentionQueueDeps{Store: d.sqlStore, Pending: d.turns})
@@ -818,6 +900,9 @@ func New(cfg Config) (*Daemon, error) {
 	// Browser honest-empty (L6): queries serve empty shapes, actions
 	// refuse with the headless host's exact texts (Bun parity).
 	d.router.WithBrowserEmpty()
+	if announced := d.router.WithBrowserControlCapabilities(teamapi.BrowserControlOptions{}); len(announced) > 0 {
+		d.logf("daemon: browser control capability announced: %v", announced)
+	}
 	// Browser tail: remote-chat-content announces with its preference
 	// store; the secret-vault seam and vault-skip producer stay off
 	// until the pending-secret/takeover registry lands.
@@ -825,9 +910,6 @@ func New(cfg Config) (*Daemon, error) {
 		filepath.Join(d.userData, "openbot-remote-chat-content-v1.json"))
 	browserTailStore.OnChange(d.emitRemoteChatContent)
 	browserTailOpts := teamapi.BrowserTailOptions{RemoteChatContent: browserTailStore}
-	if d.vault != nil {
-		browserTailOpts.SecretVault = teamapi.NewBrowserSecretRegistryWithVault(d.vault, teamapi.BrowserSecretRegistryOptions{})
-	}
 	if announced := d.router.WithBrowserTailCapabilities(browserTailOpts); len(announced) > 0 {
 		d.logf("daemon: browser tail capabilities announced: %v", announced)
 	}
@@ -841,13 +923,19 @@ func New(cfg Config) (*Daemon, error) {
 	// Routine/provider markers: defs only; no producer is wired, so
 	// none is announced.
 	d.router.WithRoutineMarkerCapabilities()
+	if announced := d.router.WithMarkersWire(teamapi.MarkersWireDeps{Wire: markersWire}); len(announced) > 0 {
+		d.logf("daemon: routine markers attached: %v", announced)
+	}
+	if announced := d.router.WithHostTailFinalCapabilities(); len(announced) > 0 {
+		d.logf("daemon: host tail capabilities announced: %v", announced)
+	}
 	// Analytics (lane analytics2): agent/host usage reports over the
 	// Bun-written agent_usage_* tables. Announces only when the
 	// schema (migration v15) is present in the shared DB.
 	if announced := agentEventsWiring.Attach(d.router, d.sqlStore); len(announced) > 0 {
 		d.logf("daemon: agent events attached: %v", announced)
 	}
-	if announced := d.router.WithAnalyticsExt(d.sqlStore); len(announced) > 0 {
+	if announced := d.router.WithHostAnalytics(d.sqlStore); len(announced) > 0 {
 		d.logf("daemon: analytics capabilities announced: %v", announced)
 	}
 	// Telegram transport: inbound messages run one orchestrator
@@ -900,6 +988,9 @@ func New(cfg Config) (*Daemon, error) {
 		if announced := d.router.WithWhatsAppStatusCapabilities(d.whatsAppEngine != nil, false); len(announced) > 0 {
 			d.logf("daemon: whatsapp status capabilities announced: %v", announced)
 		}
+		if announced := connectors.WithWhatsAppWorkingApply(d.router, d.whatsAppEngine.WhatsAppWorkingProducer()); len(announced) > 0 {
+			d.logf("daemon: whatsapp working-message capability announced: %v", announced)
+		}
 	}
 	d.turns.AttachQueue(d.queue, func(agentID string) queue.Hooks {
 		return queue.Hooks{
@@ -939,6 +1030,7 @@ func New(cfg Config) (*Daemon, error) {
 	// Routines scheduler (tick 30s, the Rust cadence): due routines run
 	// their instruction as a normal agent turn through the driver.
 	d.scheduler = routines.NewScheduler(d.routines, d.turns)
+	markersWire.AttachScheduler(d.scheduler)
 	d.scheduler.OnChanged = d.emitRoutinesChanged
 	d.router.WithRoutinesTest(d.scheduler)
 	if cipher, cerr := store.EnsureCipher(store.KeyPath(userData)); cerr != nil {
@@ -981,7 +1073,12 @@ func New(cfg Config) (*Daemon, error) {
 		ReviewStore:       teamapi.MemoryReviewIntervalStore(userData),
 		Limit:             func() int { return memoryLimitStore.Load() },
 		OnMemoriesChanged: d.emitMemoriesChanged,
-		Logf:              d.logf,
+		OnMemoryChanges: func(ctx context.Context, threadID, turnID string, changes []teamapi.RoutExtConversationMemoryChange) {
+			if err := d.sqlStore.WriteMemoryChangesMessage(ctx, threadID, turnID, changes); err != nil {
+				d.logf("daemon: memory changes message: %v", err)
+			}
+		},
+		Logf: d.logf,
 	})
 	if err := d.memoryReview.Start(d.ctx); err != nil {
 		d.logf("daemon: memory review job: %v", err)
@@ -995,6 +1092,14 @@ func New(cfg Config) (*Daemon, error) {
 	} else {
 		d.vault = v
 		d.vault.OnChanged(d.emitVaultChanged)
+		// Browser secret bridge needs the vault, which is built
+		// after the browser routes; the headless producer never
+		// announces (no Electron browser here).
+		d.browserSecretBridge = teamapi.NewBrowserSecretFinalBridgeWithVault(v,
+			teamapi.BrowserSecretFinalHeadlessProducer{}, teamapi.BrowserSecretRegistryOptions{})
+		if announced := d.router.WithBrowserSecretVaultFinal(d.browserSecretBridge); len(announced) > 0 {
+			d.logf("daemon: browser secret vault announced: %v", announced)
+		}
 	}
 
 	// Remote bridge: built when an account client is injected. Without
@@ -1012,6 +1117,10 @@ func New(cfg Config) (*Daemon, error) {
 		if d.remoteGlue != nil {
 			d.remoteGlue.SetPeerCapabilitiesHook(d.turns.NoteClientCapabilities)
 			d.remoteGlue.SetInstanceBinary(d.router.InstanceTransferSvc())
+			d.remoteGlue.ChannelImageApplyWirePicture(channelPicture, d.router)
+			if emailFilesSvc != nil {
+				d.remoteGlue.SetEmailFilesService(emailFilesSvc)
+			}
 			d.remoteGlue.Start()
 
 			// Usage events: the reader is a real producer for the
@@ -1064,6 +1173,9 @@ func (d *Daemon) Close() {
 		if d.telegramIngress != nil {
 			d.telegramIngress.Stop()
 		}
+		if d.uiBlockWiring != nil {
+			d.uiBlockWiring.Close()
+		}
 		if d.mcpBridge != nil {
 			d.mcpBridge.RevokeAllTurnTokens()
 			_ = d.mcpBridge.Close()
@@ -1083,6 +1195,9 @@ func (d *Daemon) Close() {
 		}
 		if d.bitwarden != nil {
 			d.bitwarden.Shutdown()
+		}
+		if d.contextWiring != nil {
+			d.contextWiring.CloseAll()
 		}
 		if d.cancel != nil {
 			d.cancel()

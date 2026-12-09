@@ -123,7 +123,7 @@ func (d *Daemon) emitPendingInput(req *acp.PendingRequest) {
 		ev := teamapi.WirePendingPrompt(req)
 		ev["type"] = "prompt"
 		if d.remoteGlue != nil {
-			d.remoteGlue.EmitMap(ev)
+			d.remoteGlue.EmitMapForPeers(ev, teamapi.PromptsFinalProjectPendingPromptEventForPeer(req))
 			return
 		}
 		d.logf("daemon: pending prompt agent=%s", req.AgentID)

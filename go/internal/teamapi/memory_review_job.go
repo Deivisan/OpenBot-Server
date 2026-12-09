@@ -89,6 +89,14 @@ type MemoryReviewJobDeps struct {
 	// memories (the same hook the routes fire; the coordinator
 	// wires the memories-changed broadcast).
 	OnMemoriesChanged func(agentID string)
+	// OnMemoryChanges fires once per pass that produced stamped
+	// memory changes (the Bun memoryChangesMessage for the review
+	// turn): threadID is the agent's current thread, turnID a
+	// synthetic review turn id ("memory-review-<uuid>", the Bun
+	// REVIEW_TURN_PREFIX shape). The coordinator wires it to
+	// (*SQLStore).WriteMemoryChangesMessage (with its own error
+	// log); nil stamps nothing and the pass still applies.
+	OnMemoryChanges func(ctx context.Context, threadID, turnID string, changes []RoutExtConversationMemoryChange)
 	// Logf receives pass failures (runner, parse, per-operation
 	// store errors). Failures are logged, never fatal to the loop.
 	Logf func(format string, args ...any)
@@ -418,7 +426,7 @@ func (j *MemoryReviewJob) reviewAgent(ctx context.Context, agentID string) {
 	cursor := state.cursor
 	j.mu.Unlock()
 
-	excerpt, windowLastID, ok := j.loadExcerpt(ctx, agentID, cursor)
+	excerpt, windowLastID, threadID, ok := j.loadExcerpt(ctx, agentID, cursor)
 	if !ok {
 		return
 	}
@@ -459,7 +467,18 @@ func (j *MemoryReviewJob) reviewAgent(ctx context.Context, agentID string) {
 	if len(operations) == 0 {
 		return
 	}
-	if j.applyReview(ctx, agentID, entries, operations, limit) && j.deps.OnMemoriesChanged != nil {
+	changed, changes := j.applyReview(ctx, agentID, entries, operations, limit)
+	// Stamp the pass (Bun appends memoryChangesMessage for the
+	// synthetic review turn right after applyReview): the hook
+	// persists the system row the snapshot projection rides on.
+	// A pass with no recorded changes stamps nothing.
+	if len(changes) > 0 && j.deps.OnMemoryChanges != nil {
+		if threadID == "" {
+			threadID = agentID
+		}
+		j.deps.OnMemoryChanges(ctx, threadID, "memory-review-"+newUUID(), changes)
+	}
+	if changed && j.deps.OnMemoriesChanged != nil {
 		j.deps.OnMemoriesChanged(agentID)
 	}
 }
@@ -476,17 +495,18 @@ func hasUserMessage(excerpt []ConversationMessage) bool {
 // loadExcerpt returns the oldest-first visible messages after the
 // agent's cursor, from the newest MemoryReviewMessages window on
 // its current thread, plus the window's last message id (the new
-// cursor). ok is false when the excerpt could not be read (logged);
-// the cursor is then not advanced. A nil Store yields an empty
-// excerpt and ok.
-func (j *MemoryReviewJob) loadExcerpt(ctx context.Context, agentID, cursor string) ([]ConversationMessage, string, bool) {
+// cursor) and the resolved thread id (the memory-changes stamp
+// target; "" when there is no Store). ok is false when the excerpt
+// could not be read (logged); the cursor is then not advanced. A
+// nil Store yields an empty excerpt and ok.
+func (j *MemoryReviewJob) loadExcerpt(ctx context.Context, agentID, cursor string) ([]ConversationMessage, string, string, bool) {
 	if j.deps.Store == nil {
-		return nil, "", true
+		return nil, "", "", true
 	}
 	threadID, err := j.deps.Store.RequireAgent(ctx, agentID)
 	if err != nil {
 		j.log("memory-review: agent %s thread: %v", agentID, err)
-		return nil, "", false
+		return nil, "", "", false
 	}
 	if threadID == "" {
 		threadID = agentID
@@ -494,7 +514,7 @@ func (j *MemoryReviewJob) loadExcerpt(ctx context.Context, agentID, cursor strin
 	rows, err := j.deps.Store.ListMessages(ctx, threadID, nil, MemoryReviewMessages)
 	if err != nil {
 		j.log("memory-review: agent %s chat: %v", agentID, err)
-		return nil, "", false
+		return nil, "", "", false
 	}
 	// ListMessages is newest first; project, remember the newest id
 	// as the window end, then flip to oldest first.
@@ -514,11 +534,11 @@ func (j *MemoryReviewJob) loadExcerpt(ctx context.Context, agentID, cursor strin
 	if cursor != "" {
 		for i, message := range messages {
 			if message.ID == cursor {
-				return messages[i+1:], windowLastID, true
+				return messages[i+1:], windowLastID, threadID, true
 			}
 		}
 	}
-	return messages, windowLastID, true
+	return messages, windowLastID, threadID, true
 }
 
 // reviewBase snapshots the agent's memories with their selections
@@ -568,7 +588,19 @@ func (j *MemoryReviewJob) loadSelections(ctx context.Context, agentID string) (m
 
 // applyReview applies answered operations in Bun's order (forget,
 // update, add) through the existing store methods and reports
-// whether any memory actually changed. Guards mirror applyReview:
+// whether any memory actually changed plus the stamp changes the
+// pass produced (the Bun applyReview return, collected per op):
+// a deleted memory records forgotten (previous text), a rewritten
+// one updated (new text + previousText), a created one saved. Ops
+// the guard refuses record nothing (Bun's applyReview returns
+// before staging those, so they never reach finishTurn), a merge
+// onto another memory's text records nothing (Bun's committed
+// changes for a vanished previous id are empty), and a duplicate
+// add records nothing. The one refused shape that records is a
+// store error after the guard passed — this host's analogue of
+// Bun's refused commit — recorded as notChanged with the previous
+// text (an add has no durable id to stamp, so its errors only
+// log). Guards mirror applyReview:
 // the target must exist in the base snapshot unchanged since (same
 // updatedAt), not be user-controlled, and not be manual-origin; an
 // add whose text a surviving memory already says is dropped before
@@ -584,7 +616,7 @@ func (j *MemoryReviewJob) loadSelections(ctx context.Context, agentID string) (m
 // which marks the selection user-controlled here (Bun's staged
 // selection is automatic). Operation sites cannot persist through
 // these methods and are dropped, the text is kept.
-func (j *MemoryReviewJob) applyReview(ctx context.Context, agentID string, base []MemoryReviewBaseEntry, operations []MemoryReviewOperation, limit int) bool {
+func (j *MemoryReviewJob) applyReview(ctx context.Context, agentID string, base []MemoryReviewBaseEntry, operations []MemoryReviewOperation, limit int) (bool, []RoutExtConversationMemoryChange) {
 	baseByID := make(map[string]MemoryReviewBaseEntry, len(base))
 	for _, entry := range base {
 		baseByID[entry.Memory.ID] = entry
@@ -592,7 +624,7 @@ func (j *MemoryReviewJob) applyReview(ctx context.Context, agentID string, base 
 	current, err := j.deps.Memories.ListAgentMemories(ctx, agentID)
 	if err != nil {
 		j.log("memory-review: agent %s apply read: %v", agentID, err)
-		return false
+		return false, nil
 	}
 	currentByID := make(map[string]AgentMemory, len(current))
 	for _, memory := range current {
@@ -622,6 +654,7 @@ func (j *MemoryReviewJob) applyReview(ctx context.Context, agentID string, base 
 	}
 
 	changed := false
+	collector := &FeedbackFinalMemoryChangesCollector{}
 	for _, pass := range []string{"forget", "update", "add"} {
 		for _, op := range operations {
 			if op.Type != pass {
@@ -632,27 +665,51 @@ func (j *MemoryReviewJob) applyReview(ctx context.Context, agentID string, base 
 				if !guarded(op.MemoryID) {
 					continue
 				}
+				previousText := currentByID[op.MemoryID].Text
 				deleted, err := j.deps.Memories.DeleteAgentMemory(ctx, agentID, op.MemoryID)
 				if err != nil {
 					j.log("memory-review: agent %s forget %s: %v", agentID, op.MemoryID, err)
+					collector.Record(RoutExtConversationMemoryChange{
+						MemoryID: op.MemoryID, Action: "notChanged", Text: previousText,
+					})
 					continue
 				}
 				if deleted {
 					changed = true
+					collector.Record(RoutExtConversationMemoryChange{
+						MemoryID: op.MemoryID, Action: "forgotten", Text: previousText,
+					})
 					delete(currentByID, op.MemoryID)
 				}
 			case "update":
 				if !guarded(op.MemoryID) {
 					continue
 				}
+				previousText := currentByID[op.MemoryID].Text
 				savedMemory, err := j.deps.Memories.UpdateAgentMemory(ctx, agentID, op.MemoryID, op.Text)
 				if err != nil {
 					j.log("memory-review: agent %s update %s: %v", agentID, op.MemoryID, err)
+					notChangedText := previousText
+					if notChangedText == "" {
+						notChangedText = op.Text
+					}
+					collector.Record(RoutExtConversationMemoryChange{
+						MemoryID: op.MemoryID, Action: "notChanged", Text: notChangedText,
+					})
 					continue
 				}
 				// An update onto another memory's text merges into
-				// it (the store deletes this id) — still a change.
+				// it (the store deletes this id) — still a change,
+				// but Bun records no stamp entry for it (the
+				// previous id is gone at commit time).
 				changed = true
+				if savedMemory.ID == op.MemoryID && savedMemory.Text != previousText {
+					previous := previousText
+					collector.Record(RoutExtConversationMemoryChange{
+						MemoryID: savedMemory.ID, Action: "updated",
+						Text: savedMemory.Text, PreviousText: &previous,
+					})
+				}
 				delete(currentByID, op.MemoryID)
 				currentByID[savedMemory.ID] = savedMemory
 			case "add":
@@ -667,6 +724,9 @@ func (j *MemoryReviewJob) applyReview(ctx context.Context, agentID string, base 
 				}
 				if !preexisting {
 					changed = true
+					collector.Record(RoutExtConversationMemoryChange{
+						MemoryID: created.ID, Action: "saved", Text: created.Text,
+					})
 				}
 				currentByID[created.ID] = created
 				saved[op.Text] = true
@@ -676,7 +736,7 @@ func (j *MemoryReviewJob) applyReview(ctx context.Context, agentID string, base 
 			}
 		}
 	}
-	return changed
+	return changed, collector.Changes()
 }
 
 func findMemoryByText(byID map[string]AgentMemory, text string) string {

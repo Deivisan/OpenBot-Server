@@ -354,6 +354,7 @@ func (r *Router) DispatchQuery(ctx context.Context, method, path string, peer Pe
 		return errorResult(&Error{Code: "host_error", Message: "internal error", Status: 500})
 	}
 	result = r.applyAttachmentFactsEnrichment(result)
+	result = applyReasoningApplyResult(result, peer)
 	return result
 }
 

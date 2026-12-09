@@ -79,6 +79,7 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 	}
 	body := req.Payload.Body
 	bodyTransferID := req.Payload.BodyTransferID
+	contentType := req.Payload.ContentType
 	if bodyTransferID == "" {
 		var parsed struct {
 			BodyTransferID string `json:"bodyTransferId"`
@@ -87,7 +88,13 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 		bodyTransferID = parsed.BodyTransferID
 	}
 
-	status, bodyOut, file, after := g.dispatch(peerID, g.peerContext(peerID, req), req.Payload.Method, path, query, body, bodyTransferID)
+	peerCtx := g.peerContext(peerID, req)
+	status, bodyOut, file, after := g.dispatch(peerID, peerCtx, req.Payload.Method, path, query, body, bodyTransferID, contentType)
+	if file != nil {
+		if id := ChannelImageApplyStampFileRequestID(file, requestID, peerCtx); id != "" {
+			file.RequestID = id
+		}
+	}
 	resp := webrtc.RPCResponse{
 		Version:   2,
 		Type:      "response",
@@ -127,7 +134,7 @@ type dispatchResult struct {
 // the routes the Router does not serve, then the Router. messages and
 // interrupt are Router routes (turn driver) — they are NOT recreated
 // here.
-func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path string, query url.Values, body json.RawMessage, bodyTransferID string) (int, any, *webrtc.FileMeta, func()) {
+func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path string, query url.Values, body json.RawMessage, bodyTransferID string, contentType string) (int, any, *webrtc.FileMeta, func()) {
 	// REF: compatibility (the Router has only the Compatibility()
 	// method, no route).
 	if method == "GET" && path == "/v1/compatibility" {
@@ -147,6 +154,10 @@ func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path st
 		}
 		return g.refAttachmentDownload(peerID, id)
 	}
+	// REF: channel image bytes (the Router model is JSON).
+	if status, body, file, after, handled := g.ChannelImageApplyDispatchChannelImage(peerID, peer, method, path, query, contentType, bodyTransferID); handled {
+		return status, body, file, after
+	}
 	// REF: instance-transfer binary routes (export/stage/upload-chunk/
 	// export-chunk): the Router serves only their JSON siblings; the
 	// binary bodies ride the files channel (stage/upload-chunk) and
@@ -164,6 +175,11 @@ func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path st
 			return g.refInstanceTransferExportChunk(peerID, peer, body)
 		}
 	}
+	// REF: email attachment raw body (the Router model is JSON).
+	if EmailFilesIsDispatch(method, path) {
+		return g.refEmailAttachment(peerID, peer, body)
+	}
+
 	// REF: sidebar-folders (the Router only serves the GET read; the
 	// app reads with POST, as in the Bun route module).
 	if method == "POST" && path == "/v1/sidebar-folders" {

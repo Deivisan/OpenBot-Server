@@ -261,7 +261,11 @@ func (s *Store) CreateOnce(ctx context.Context, owner Owner, input OnceInput) (R
 	if err != nil {
 		return Routine{}, fmt.Errorf("routines: create once routine: %w", err)
 	}
-	return s.LoadOnce(ctx, owner, routineID)
+	loaded, err := s.LoadOnce(ctx, owner, routineID)
+	if err == nil {
+		s.MarkersWireStampOnce(ctx, owner, MarkerActionCreated, loaded)
+	}
+	return loaded, err
 }
 
 // onceFields is the validated field set of a once create/update.
@@ -470,5 +474,9 @@ func (s *Store) UpdateOnce(ctx context.Context, owner Owner, routineID string, i
 	if err != nil {
 		return Routine{}, fmt.Errorf("routines: update once routine: %w", err)
 	}
-	return s.LoadOnce(ctx, owner, routineID)
+	loaded, err := s.LoadOnce(ctx, owner, routineID)
+	if err == nil {
+		s.MarkersWireStampOnce(ctx, owner, MarkerActionUpdated, loaded)
+	}
+	return loaded, err
 }
