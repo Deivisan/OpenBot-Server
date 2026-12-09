@@ -64,9 +64,6 @@ func TestDispatchKnownUnservedRouteIs400(t *testing.T) {
 		"/v1/admin/agents/session-settings",
 		"/v1/admin/agents/session-settings/set",
 		"/v1/admin/agents/session-settings/reset",
-		"/v1/routines-once/list",
-		"/v1/routines-once/create",
-		"/v1/routines-once/update",
 	} {
 		result := router.Dispatch(context.Background(), "POST", path, json.RawMessage(`{"agentId":"a1"}`))
 		if result.Status != 400 || errorCode(t, result) != "unsupported" {

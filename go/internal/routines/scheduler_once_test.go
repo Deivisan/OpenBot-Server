@@ -1,0 +1,176 @@
+package routines
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+)
+
+// saveDueOnceRoutine creates a one-shot routine for agentID and forces
+// its next run into the past, so the next tick finds it due.
+func saveDueOnceRoutine(t *testing.T, s *Store, agentID string, limitPolicy *string) Routine {
+	t.Helper()
+	ctx := context.Background()
+	created, err := s.CreateOnce(ctx, Owner{Kind: "agent", ID: agentID}, OnceInput{
+		Name:        strptr("Once"),
+		Instruction: strptr("fire once"),
+		Active:      boolptr(true),
+		Timezone:    strptr("UTC"),
+		Schedule:    json.RawMessage(`{"kind":"once","date":"2099-12-24","time":"18:00"}`),
+		LimitPolicy: limitPolicy,
+	})
+	if err != nil {
+		t.Fatalf("CreateOnce: %v", err)
+	}
+	if _, err := s.db.Exec(ctx,
+		"UPDATE projection_routine_once SET next_run_at = ? WHERE routine_id = ?",
+		"2026-01-02T00:00:00.000Z", created.ID); err != nil {
+		t.Fatalf("force due: %v", err)
+	}
+	return created
+}
+
+func TestSchedulerTickFiresOnceRoutine(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	created := saveDueOnceRoutine(t, s, "agent-1", nil)
+	exec := &fakeExecutor{}
+	sch := NewScheduler(s, exec)
+	sch.Align = 0
+	sch.Interval = time.Hour // never reached in this test
+
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T00:30:00Z")); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if len(exec.calls) != 1 {
+		t.Fatalf("executor calls = %d, want 1", len(exec.calls))
+	}
+	if !exec.calls[0].Quiet {
+		t.Fatalf("scheduled run must be quiet")
+	}
+	if exec.calls[0].Kind != "scheduled" {
+		t.Fatalf("run kind = %q, want scheduled", exec.calls[0].Kind)
+	}
+	if exec.calls[0].Routine.AgentID == nil || *exec.calls[0].Routine.AgentID != "agent-1" {
+		t.Fatalf("run agent = %v, want agent-1", exec.calls[0].Routine.AgentID)
+	}
+	runs, err := s.ListRuns(ctx, "agent-1", created.ID, 10)
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 1 || runs[0].Status == nil || *runs[0].Status != "succeeded" {
+		t.Fatalf("runs = %+v, want 1 succeeded run", runs)
+	}
+	// The trigger is completed: the row is retired, so it never fires
+	// again — but it stays listed (a fired one-shot is history, not a
+	// deletion).
+	loaded, err := s.LoadOnce(ctx, Owner{Kind: "agent", ID: "agent-1"}, created.ID)
+	if err != nil {
+		t.Fatalf("LoadOnce: %v", err)
+	}
+	if loaded.Active {
+		t.Fatalf("once routine should be retired (active=false) after firing")
+	}
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T01:30:00Z")); err != nil {
+		t.Fatalf("second Tick: %v", err)
+	}
+	if len(exec.calls) != 1 {
+		t.Fatalf("executor calls = %d after second tick, want still 1", len(exec.calls))
+	}
+}
+
+func TestSchedulerTickOnceSkipWhenBusy(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	created := saveDueOnceRoutine(t, s, "agent-1", strptr("skip"))
+	// A run is still going: the occurrence must be dropped, not stacked.
+	// The executor needs the agent on the routine, like the tick does.
+	fired := created
+	fired.AgentID = strptr("agent-1")
+	fired.BotID = strptr("agent-1")
+	if _, err := s.InsertRun(ctx, fired, "scheduled", nil, "2026-01-02T00:00:00.000Z"); err != nil {
+		t.Fatalf("InsertRun: %v", err)
+	}
+	exec := &fakeExecutor{}
+	sch := NewScheduler(s, exec)
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T00:30:00Z")); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if len(exec.calls) != 0 {
+		t.Fatalf("executor calls = %d, want 0 (skip policy, run busy)", len(exec.calls))
+	}
+	runs, err := s.ListRuns(ctx, "agent-1", created.ID, 10)
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("runs = %d, want 2 (busy + cancelled)", len(runs))
+	}
+	if runs[0].Status == nil || *runs[0].Status != "cancelled" {
+		t.Fatalf("newest run status = %v, want cancelled", runs[0].Status)
+	}
+	if runs[0].Error == nil || *runs[0].Error != "the previous run was still going" {
+		t.Fatalf("cancelled run error = %v, want the previous run was still going", runs[0].Error)
+	}
+}
+
+func TestSchedulerTickCapsOnceWithinBudget(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	for range 8 {
+		saveDueRoutine(t, s, "agent-1", nil)
+	}
+	saveDueOnceRoutine(t, s, "agent-1", nil)
+	exec := &fakeExecutor{}
+	sch := NewScheduler(s, exec)
+	sch.Align = 0
+	sch.Interval = time.Hour
+
+	// The tick budget is 8 in total: the 8 recurring routines take it
+	// all, so the one-shot waits for the next tick.
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T00:30:00Z")); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if len(exec.calls) != 8 {
+		t.Fatalf("executor calls = %d, want 8", len(exec.calls))
+	}
+	// The recurring triggers re-armed at 01:00 (hourly past 00:30), so
+	// the second tick runs at 00:45: the recurring routines are not due
+	// again yet, and the one-shot takes the budget.
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T00:45:00Z")); err != nil {
+		t.Fatalf("second Tick: %v", err)
+	}
+	if len(exec.calls) != 9 {
+		t.Fatalf("executor calls = %d after second tick, want 9 (the one-shot)", len(exec.calls))
+	}
+}
+
+func TestSchedulerTickFailsOnceExecutionWithoutRefire(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	created := saveDueOnceRoutine(t, s, "agent-1", nil)
+	exec := &fakeExecutor{err: errors.New("executor failed")}
+	sch := NewScheduler(s, exec)
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T00:30:00Z")); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if len(exec.calls) != 1 {
+		t.Fatalf("executor calls = %d, want 1", len(exec.calls))
+	}
+	runs, err := s.ListRuns(ctx, "agent-1", created.ID, 10)
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 1 || runs[0].Status == nil || *runs[0].Status != "failed" {
+		t.Fatalf("runs = %+v, want 1 failed run", runs)
+	}
+	// Retired before executing, so the next tick must not retry it.
+	if err := sch.Tick(ctx, mustTime(t, "2026-01-02T01:30:00Z")); err != nil {
+		t.Fatalf("second Tick: %v", err)
+	}
+	if len(exec.calls) != 1 {
+		t.Fatalf("executor calls = %d after second tick, want still 1", len(exec.calls))
+	}
+}

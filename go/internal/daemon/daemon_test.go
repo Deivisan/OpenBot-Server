@@ -38,6 +38,9 @@ func TestNewWiresProducers(t *testing.T) {
 			t.Errorf("capabilities %v: %s not announced", router.Capabilities(), cap)
 		}
 	}
+	if !announced["routines-once-v1"] {
+		t.Errorf("capabilities %v: routines-once-v1 not announced", router.Capabilities())
+	}
 	for _, cap := range []string{"connectors-v1", "whatsapp-connector-v1", "push-notifications-android-v1"} {
 		if announced[cap] {
 			t.Errorf("capability %q announced, want unannounced", cap)
@@ -56,6 +59,12 @@ func TestNewWiresProducers(t *testing.T) {
 	res = router.Dispatch(ctx, "POST", "/v1/voice/speak", json.RawMessage(`{"text":"hi","language":"en"}`))
 	if res.Status == 404 || res.Status == 400 {
 		t.Errorf("voice speak status = %d, want a served producer answer", res.Status)
+	}
+	// Routines-once is served: the list answers from the store (an
+	// unknown agent is 404, not 400-unsupported) in a fresh daemon.
+	res = router.Dispatch(ctx, "POST", "/v1/routines-once/list", json.RawMessage(`{"owner":{"kind":"agent","id":"nobody"}}`))
+	if res.Status != 404 {
+		t.Errorf("routines-once list status = %d, want 404", res.Status)
 	}
 	// Push registration is declared but unserved: honest 400.
 	res = router.Dispatch(ctx, "POST", "/v1/push-notifications/android-registration", json.RawMessage(`{}`))
