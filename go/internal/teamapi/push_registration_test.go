@@ -277,7 +277,7 @@ func TestPushRegistrationCapabilityGate(t *testing.T) {
 }
 
 func TestPushRegistrationAnnouncesCapabilities(t *testing.T) {
-	svc, store := testPushService(t)
+	svc, _ := testPushService(t)
 	router := NewRouter(newFakeStore(), "test")
 	for _, name := range []string{PushCapabilityIOS, PushCapabilityAndroid} {
 		if announced(router, name) {

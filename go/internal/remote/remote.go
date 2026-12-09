@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
+	"github.com/Deivisan/OpenBot-Server/go/internal/push"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
@@ -88,12 +89,16 @@ type peerState struct {
 
 // Config builds a Glue. Account, Router and Files are required; Logf is
 // optional. Bridge is the test seam: nil creates the real webrtc.Bridge.
-// ReconnectDelay and TerminalRetryDelay tune the lifecycle sleeps
-// (zero = the Rust-parity defaults of 5s and 10s); tests set them short.
+// Push is optional (nil = no held-event flush on peer disconnect);
+// when set, the glue notifies it on auth (Reconnected) and on peer
+// drop (Disconnected). ReconnectDelay and TerminalRetryDelay tune the
+// lifecycle sleeps (zero = the Rust-parity defaults of 5s and 10s);
+// tests set them short.
 type Config struct {
 	Account            Account
 	Router             *teamapi.Router
 	Files              *files.Store
+	Push               *push.Service
 	Logf               func(format string, args ...any)
 	Bridge             bridge
 	ReconnectDelay     time.Duration
@@ -108,6 +113,7 @@ type Glue struct {
 	account Account
 	router  *teamapi.Router
 	files   *files.Store
+	push    *push.Service
 	logf    func(format string, args ...any)
 
 	b bridge
@@ -145,6 +151,7 @@ func NewGlue(cfg Config) *Glue {
 		account:  cfg.Account,
 		router:   cfg.Router,
 		files:    cfg.Files,
+		push:     cfg.Push,
 		logf:     cfg.Logf,
 		peers:    make(map[string]*peerState),
 		phase:    PhaseUnconfigured,
@@ -520,10 +527,17 @@ func (g *Glue) onConnected(ev webrtc.Event) {
 
 func (g *Glue) onDisconnected(ev webrtc.Event) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	p, ok := g.peers[ev.PeerID]
 	// Purge the peer state when the connection drops; pending RPC
 	// responses to a dead peer are dropped by Send failing silently.
 	delete(g.peers, ev.PeerID)
+	g.mu.Unlock()
+
+	// The session's path is lost: held events flush to a push.
+	// Nil push or unauthenticated peer (no session) = no-op.
+	if ok && g.push != nil && p.sessionID != "" {
+		g.push.Disconnected(p.sessionID)
+	}
 }
 
 // peer returns the peer state or nil (caller must not hold Glue.mu

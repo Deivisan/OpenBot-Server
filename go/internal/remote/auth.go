@@ -109,7 +109,14 @@ func (g *Glue) handleAuthComplete(peerID string, frame map[string]any) {
 	}
 	p.authenticated = true
 	p.nextSeq = 1
+	sessionID := p.sessionID
 	g.mu.Unlock()
+
+	// The session's path is back: a connected, not-away phone drops
+	// held events (it saw them in the app). Nil push = no-op.
+	if g.push != nil && sessionID != "" {
+		g.push.Reconnected(sessionID)
+	}
 
 	g.sendJSON(peerID, webrtc.ChannelRPC, map[string]any{
 		"version": 2,

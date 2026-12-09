@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"sync"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
@@ -168,12 +167,14 @@ func New(cfg Config) (*Daemon, error) {
 	// central relay. BaseURL comes from OPENBOT_CENTRAL_RELAY_URL;
 	// empty means sends fail honestly (the Bun "credential is
 	// unavailable" shape) until the account client supplies the
-	// machine token. The registration routes stay unserved until the
-	// bridge passes peer context.
-	if svc, err := newPush(userData, d.logf); err != nil {
+	// machine token. The registration routes are served via
+	// WithPushRegistration; session/member come from the authenticated
+	// peer, never from the request body.
+	if svc, err := newPushWithAccount(userData, d.logf, cfg.Account); err != nil {
 		d.logf("daemon: push unavailable: %v", err)
 	} else {
 		d.push = svc
+		d.router.WithPushRegistration(svc)
 	}
 
 	// Queue runtime (SQLite mirror) and routines store.
@@ -269,6 +270,7 @@ func New(cfg Config) (*Daemon, error) {
 			Account: cfg.Account,
 			Router:  d.router,
 			Files:   d.files,
+			Push:    d.push,
 			Logf:    d.logf,
 		})
 		if d.remoteGlue != nil {
@@ -336,31 +338,6 @@ func newConnectors(userData string) (*connectors.Service, error) {
 		WhatsApp:  whatsapp,
 		Channels:  connectors.NewChannelRouter(registry, whatsapp),
 	}, nil
-}
-
-// newPush builds the push service: the flat registration file plus the
-// central relay sender. The machine token comes from the account
-// client, which does not exist yet, so sends fail honestly until then.
-func newPush(userData string, logf func(string, ...any)) (*push.Service, error) {
-	relay := &push.CentralRelay{
-		BaseURL: os.Getenv("OPENBOT_CENTRAL_RELAY_URL"),
-		MachineToken: func(ctx context.Context, hostID string) (string, error) {
-			return "", errors.New("push: machine token unavailable (no account client yet)")
-		},
-	}
-	svc, err := push.New(push.Options{
-		Store: push.NewFileStore(filepath.Join(userData, push.PushFileName)),
-		Send:  relay,
-		HostID: func() string {
-			return ""
-		},
-		Logger: pushLogger{logf: logf},
-	})
-	if err != nil {
-		return nil, err
-	}
-	svc.Start()
-	return svc, nil
 }
 
 // pushLogger adapts the daemon log function to push.Logger.
