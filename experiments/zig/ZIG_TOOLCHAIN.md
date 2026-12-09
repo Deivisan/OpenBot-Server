@@ -288,3 +288,39 @@ compiles; all compiles were single tiny files with `-j1`, run sequentially.
 Readings declined during the session (3,537,720 kB → 2,065,896 kB) due to
 other parallel work on the device; no parallel or heavy Zig jobs were run.
 No `zig build` project, cache-warming or benchmark was attempted by F1.
+
+## Addendum 2026-12-09 — Zig 0.18.0-dev (master) + glibc 2.43 (Arch chroot)
+
+Installed side-by-side with 0.17.1: `0.18.0-dev.1452+1261d08ff`
+(2026-12-04 master snapshot, latest dev at install time; there is no
+0.18 stable and no beta channel — stable remains 0.17.1). Tarball
+sha256 verified against index.json (`53b39060…c7498ce`), installed to
+`~/.local/zig-0.18.0-dev.1452+1261d08ff`, `~/.local/bin/zig` repointed;
+0.17.1 remains at `~/.local/zig-0.17.1/zig`.
+
+Owner directive: glibc deployment target, not musl. Empirical results
+on this device (chroot glibc 2.43, `ldd (GNU libc) 2.43`):
+
+| Build | Result |
+|---|---|
+| 0.18 native default (`-OReleaseSmall -fstrip`) | static (Zig bundled glibc), 134,112 B, runs |
+| 0.17.1 native gnu small | static, 134,464 B |
+| 0.18 `-target aarch64-linux-gnu.2.43` (static) | accepted, static, runs |
+| 0.18 `-dynamic -lc` (system glibc) | **dynamic vs `/usr/lib/libc.so.6`**, max symbol GLIBC_2.36, 119,352 B, runs |
+| 0.18 `-target aarch64-linux-gnu.2.43 -dynamic -lc` | dynamic, max symbol still GLIBC_2.36 (floor is what zig references, ≤ host 2.43), runs |
+| `-dynamic` alone | rejected: "dynamic linking with lld requires at least one shared library" — needs `-lc` |
+
+So under glibc deployment the binary dynamically links the Arch
+2.43 libc at ~119 KB ReleaseSmall for hello. The 2.43 triple suffix
+does not raise the required-symbol floor (2.36) — compatibility is
+windowed by referenced symbols, both ≤ host.
+
+Prototype (`zig build test`) under 0.18.0-dev: **inconclusive** —
+the run was stopped by the orchestrator at the owner's thermal alarm
+(CPU junction reported ~90 °C under full-core compile; cores read
+66–68 °C seconds after kill). No compile errors were captured before
+the stop. Compat verdict for the layer-1 prototype on 0.18 remains
+open; recommended re-run pinned to little cores (`taskset -c 0-3`)
+after cooldown. 0.18 changelog-level changes were not separately
+researched beyond version/channel verification — the empirical
+deltas above are the measured subset.
