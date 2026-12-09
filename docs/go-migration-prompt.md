@@ -474,6 +474,127 @@ precisam de runtimes (ver PERGUNTA).
 5. Fixture escrita pelo Bun para a prova obk1/SQLite (pendente desde P1) —
    ainda aguardando o orquestrador.
 
+### 2026-12-08 — P2: turn driver — tasks start/send/stop + messages + interrupt + queue Runner + routines Executor (Deivinho)
+
+**Implementado** (lane `deivinho/go-p2-turn-driver`, base `go@95c5cc0`;
+**não verificado por build nesta lane (write-only); o coordenador roda
+`go vet` + `go test` após o merge**):
+- Driver de turno (`go/internal/turns/`, pacote novo — justificativa: o
+  driver é um runtime distinto, usado pelas rotas, pelo `queue.Runner`,
+  pelo `routines.Executor` e pelo relay de live voice; em `teamapi`
+  arrastaria ACP/queue/routines para o dispatcher; em `daemon` ficaria
+  intestável sem o daemon): `StartTurn` assíncrono + `Wait`, `RunOnce`,
+  `Interrupt` (ACP `Cancel` + cancel do contexto, até 10 s), `StartTask`/
+  `SendTask`/`StopTask`, `SendMessage`, `QueueList`/`QueueReorder`/
+  `ActiveQueues`/`PromoteQueued`, `TurnLock`, `RunTurn`/`CancelTurn`/
+  `ShutdownAgent` (`queue.Runner`), `Execute` (`routines.Executor`),
+  `RunOnceAgent` (relay). 1 turno por agente (slot por mutex com
+  `TryLock`); novo start com turno em voo responde 409 `turn_busy`, não
+  enfileira; `send` com turno em voo **enfileira** (paridade Rust).
+- Ciclo do turno (port do harness + `send_chat` do Rust): modelo do
+  agente (`SetModel`, best-effort), `SetTurnContext` antes do `Prompt` e
+  `ClearTurnContext` + `CancelAllPending` ao fim; mensagem do usuário
+  persistida antes do prompt (id = turn id) e resposta do assistente só
+  se `completed` e reply não vazio (id `<turnID>:assistant`,
+  `final_answer`); `active_turn_id` setado no início e limpo no fim;
+  timeout padrão 240 s (harness + `acpRelay`; Rust usa 180 s — desvio
+  registrado), teto 600 s; status final pela regra do Rust
+  (`cancelled` → `interrupted`; reply vazio + `stopReason != end_turn`
+  → `failed`).
+- Eventos (`turns.Event`, sink `Options.Emit`): `turn-started` (shape
+  de produção do Rust) + `agent_message_chunk` + `turn-completed` (shapes
+  do harness) + `error` verbatim de `queue.FailureEvents` (PT-BR +
+  retry card) em falha não-quiet; corrida quiet só emite
+  `turn-completed` com `quiet: true`. Frames com `agentId` e `botId`
+  com o mesmo valor (`error` é `botId` só, verbatim).
+- Store (`go/internal/teamapi/sqlstore.go`): `FirstTaskThread`,
+  `CreateTask` (thread `openbot-thread-<uuid>` + registry com
+  `legacy_task_id` = uuid da task, origin/title_source `user`,
+  repoint do agente), `SetActiveTurn`, `InsertMessage` (port do
+  `insertMessage` do harness), `RepointAgentThread` (wrapper do privado).
+  Erros exportados novos em `store.go` (`ErrTurnBusy` 409,
+  `ErrDeliveryNotFound`, `ErrQueueUnavailable`, `ErrInvalidText`) — o
+  driver os retorna como aliases, então os handlers passam direto
+  (`Dispatch` renderiza `*Error`).
+- Seam (`go/internal/teamapi/turns.go`): interface `TurnDriver` +
+  `Router.WithTurnDriver(...)` anexando start/send/stop, as 3 rotas de
+  fila, from-queued-message e as 2 rotas novas `POST
+  /v1/agents/{id}/messages` e `/interrupt` (adicionadas à tabela em
+  `tasks.go`, sem capability — REF do harness, como `/v1/voice/speak`),
+  e virando `agent-tasks-v1`, `agent-thread-queue-v1`,
+  `agent-active-queues-v1`, `agent-queue-task-v1` para `Announced=true`
+  (só com todas as rotas servidas; `Validate()` é o guard).
+  Decodificação exata (UTF-16 nos limites; `clientMessageId` malformado
+  descartado em silêncio; `deliveryIds` ≤ 100, `agentIds` ≤ 1000;
+  timeout do body `timeout_s`/`timeout`/`timeoutSec`, inteiro, teto
+  600 s). `/messages` responde `{id, status, text}` em
+  completed/interrupted e 500 em falha (paridade harness);
+  `attachmentDraftIds` não vazio → 400 `unsupported`;
+  `/interrupt` responde `{cancelled: bool}` sem checar o agente.
+- Fila (`go/internal/queue/mirror.go`, `runtime.go`):
+  `Mirror.AgentIDs` (SELECT DISTINCT) + `Runtime.MirrorAgentIDs`
+  (best-effort, vazio sem mirror ou em falha) para o drain no boot.
+- Wiring (`go/internal/daemon/daemon.go`): driver construído em `New`
+  (eventos no log), `WithTurnDriver`, `AttachQueue` + hooks da fila
+  (`Runner`, `TurnLock`, `OnQueueChanged`/`OnTurnFailure` logando,
+  `ResolveThread` via `RequireAgent`), drain no boot para agentes com
+  entregas espelhadas, scheduler de rotinas (`Loop`, tick 30 s) com ctx
+  do daemon, `Close()` cancelando o ctx e interrompendo os turnos, e
+  `acpRelay` refatorado para delegar ao driver (`RunOnceAgent`).
+  **Mudança de comportamento do relay:** o ask de live voice agora
+  ocupa o slot do agente (busy → `turn_busy`), exige o agente no store
+  e persiste a troca na thread atual — antes rodava um turno solto, sem
+  persistência nem eventos.
+- Testes herméticos (`go/internal/turns/turns_test.go`: stub ACP por
+  re-exec do binário de teste, modos reply/hang/fail; start→chunks→
+  completed, busy + interrupt, failed + retry frame, start/send/stop,
+  send enfileirando com busy, Runner + drain, promote, Executor
+  quiet; `go/internal/teamapi/turns_test.go`: seam com driver falso,
+  shapes, 400 antes do wiring, mapeamento de erros;
+  `go/internal/teamapi/sqlstore_test.go`: `TestSQLStoreTurnWrites` +
+  fixture estendido com as colunas reais do registry —
+  `last_event_sequence`, `branch_source_*`, `routine_id` — que os
+  fixtures Go não tinham e o `CreateTask` (igual ao `start` do Rust)
+  exige). `daemon_test.go` atualizado (`TestACPRelayEmptyRequest` com o
+  relay novo; `TestNewWiresProducers` com as 4 capabilities anunciadas).
+
+**Desvios registrados:**
+- `turn-started` emitido além dos shapes do harness (shape de produção
+  do Rust); o protocolo de eventos de produção ainda precisa ser
+  assentado (ver PERGUNTA).
+- Timeout padrão 240 s (harness), não 180 s (Rust `send_chat`).
+- `clientMessageId`/`replyToMessageId` aceitos nas rotas mas sem uso:
+  o id da mensagem é o turn id (paridade Rust); o `clientMessageId`
+  válido vira o message id só no receipt de `send` enfileirado.
+- `RunTurn` com falha ao *iniciar* o turno reporta `ReportedError:
+  false` (o worker emite o frame; sem turno não há frame do driver);
+  com turno iniciado, `ReportedError: true` (o driver já emitiu).
+- `Wait` interrompe o registro do turno, nunca "o turno atual do
+  agente" (um turno novo não é cancelado se o contexto expirar no mesmo
+  instante em que o antigo termina).
+
+**O que falta:** `go vet` + `go test` no merge (coordenador); prova
+viva no aparelho (turno real, fila drenada após restart, rotina
+disparando); o bridge precisa assentar o protocolo de eventos e
+rotear o sink do driver + o `OnTurnFailure` do worker.
+
+**PERGUNTA ao orquestrador:**
+1. Timeout da resposta de `/messages`: bloquear até 240 s (padrão
+   atual, como o harness) ou 202 + eventos? O teto de 600 s está ok?
+2. 1 turno por agente vs fila por agente: o `start` com turno em voo
+   dá 409 (ordem da tarefa, divergente do Rust, que enfileira o start
+   também). Manter o 409?
+3. `from-queued-message` promove e apaga a entrega (como o Rust; se o
+   start falhar, restaura no fim da fila). Manter?
+4. O que o `RunContext` de rotina executa quando a rotina não tem
+   texto? O store exige `instruction`, então sempre há texto —
+   confirmar que não existe rotina sem instrução.
+5. Protocolo de eventos de produção: `conversation-delta` +
+   `turn-started` do Rust, ou `agent_message_chunk` do harness? E
+   `agentId` vs `botId` nos frames?
+6. Em falha de turno no `send`, devolver receipt `failed` ou erro 500
+   (o Rust devolve erro; hoje o driver devolve o erro do turno)?
+
 
 ### 2026-12-08 — P3: Speech/TTS — serviço + rota (adendo wave2 item 3, Server #22) (Deivinho)
 
