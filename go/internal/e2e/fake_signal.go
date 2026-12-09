@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 	"github.com/gorilla/websocket"
 )
 
@@ -109,7 +110,7 @@ func NewFakeSignal(hostID string) (*FakeSignal, error) {
 		role:         "owner",
 		sessionExp:   nowSecs() + 3600,
 		clientSeed:   seed,
-		clientPubPEM: spkiPEM(signing.Public().(ed25519.PublicKey)),
+		clientPubPEM: webrtc.SPKIPEM(signing.Public().(ed25519.PublicKey)),
 		ticketKey:    key,
 	}
 	return f, nil
@@ -142,6 +143,19 @@ func (f *FakeSignal) Close() {
 	}
 	if f.server != nil {
 		f.server.Close()
+	}
+}
+
+// DropHost closes the host Signal socket server-side, simulating a
+// dropped gateway connection. The host must reconnect with a fresh
+// ticket; the phone re-pairs after that.
+func (f *FakeSignal) DropHost() {
+	f.mu.Lock()
+	conn := f.hostConn
+	f.hostConn = nil
+	f.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
 	}
 }
 
@@ -339,6 +353,10 @@ func (f *FakeSignal) serveConn(conn *websocket.Conn) {
 	f.mu.Lock()
 	if hello.Peer == "host" {
 		f.hostConn = conn
+		// A (re)connecting host gets the live sessions re-announced,
+		// like the real gateway: the next client message triggers a
+		// fresh peer-ready.
+		f.peerReadySent = false
 	} else {
 		f.clientConn = conn
 	}

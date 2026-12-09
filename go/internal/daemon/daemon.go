@@ -11,12 +11,11 @@
 // routines scheduler running). Live voice was removed from scope on
 // 2026-12-08 (owner decision, commit 84d22ff): the ChatGPT Go account
 // gets 404 on the Codex realtime endpoint, so no Codex relay exists
-// here; the Signal bridge does not exist yet, so the router is not
-// reachable from a phone — the daemon serves the control socket only
-// until the bridge lane lands. The push registration routes are
-// declared but unserved for the same reason: the handler needs the
-// peer/session context the bridge carries, which the Router does not
-// have yet.
+// here. The Signal bridge (internal/remote) is built when an account
+// client is injected via Config.Account — without one the host stays
+// control-socket-only and logs the reason. The push registration routes
+// are declared but unserved: the handler needs the peer/session context
+// the bridge carries, which the Router does not have yet.
 package daemon
 
 import (
@@ -33,6 +32,7 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
 	"github.com/Deivisan/OpenBot-Server/go/internal/push"
 	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
+	"github.com/Deivisan/OpenBot-Server/go/internal/remote"
 	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
@@ -44,11 +44,15 @@ import (
 // Config is the daemon's startup configuration. UserData "" means
 // store.UserDataDir() (OPENBOT_HEADLESS_USER_DATA, else
 // ~/.config/openbot-headless-test); WorkDir "" means /opt/openbot.
+// Account is the account client the remote bridge consumes; nil means
+// the bridge stays disabled and the host serves the control socket
+// only. main wires the real client (the account lane owns it).
 type Config struct {
 	Version  string
 	WorkDir  string
 	UserData string
 	Logf     func(format string, args ...any)
+	Account  remote.Account
 }
 
 // Daemon is the assembled host. New opens the store and attaches every
@@ -71,6 +75,9 @@ type Daemon struct {
 	turns      *turns.Driver
 	scheduler  *routines.Scheduler
 
+	// remoteGlue is the Signal bridge (nil when Config.Account is nil).
+	remoteGlue *remote.Glue
+
 	// ctx is the daemon lifetime: the queue drain workers and the
 	// routines scheduler loop run under it, and Close cancels it.
 	ctx       context.Context
@@ -89,6 +96,15 @@ func (d *Daemon) logf(format string, args ...any) {
 // Router is the Team API dispatcher (for the bridge, once it lands, and
 // for tests).
 func (d *Daemon) Router() *teamapi.Router { return d.router }
+
+// RemoteStatus reports the bridge status, or the unconfigured phase
+// when the bridge is disabled (no account client).
+func (d *Daemon) RemoteStatus() remote.Status {
+	if d.remoteGlue == nil {
+		return remote.Status{Phase: remote.PhaseUnconfigured}
+	}
+	return d.remoteGlue.Status()
+}
 
 // UserData is the userData directory the daemon opened.
 func (d *Daemon) UserData() string { return d.userData }
@@ -171,14 +187,19 @@ func New(cfg Config) (*Daemon, error) {
 	// messages routes, the queue drain worker (Runner) and the routines
 	// scheduler (Executor). The daemon never blocks boot on a turn:
 	// the driver starts turns in goroutines and the drain/scheduler run
-	// in the background. Driver events go to the log until the bridge
-	// owns the event stream.
+	// in the background. Driver events go to the remote bridge when it
+	// exists (built below, once the files store is ready); until then
+	// they go to the log.
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.turns = turns.New(turns.Options{
 		Version: cfg.Version,
 		WorkDir: cfg.WorkDir,
 		Store:   d.sqlStore,
 		Emit: func(ev turns.Event) {
+			if d.remoteGlue != nil {
+				d.remoteGlue.EmitTurnEvent(ev)
+				return
+			}
 			d.logf("daemon: turn event: %+v", ev.Map())
 		},
 		Logf: d.logf,
@@ -194,10 +215,14 @@ func New(cfg Config) (*Daemon, error) {
 			// The worker only calls this when the turn did NOT report
 			// its own failure (a timed-out turn): the driver already
 			// emitted `turn-completed`, so only the `error` retry
-			// frame is missing — log it here until the bridge owns
-			// the event stream.
+			// frame is missing — the bridge sends it when it exists,
+			// else it is logged.
 			OnTurnFailure: func(ctx context.Context, agentID string, entry queue.Entry, turnID, threadID string) {
 				errEv, _ := queue.FailureEvents(agentID, entry, turnID, threadID)
+				if d.remoteGlue != nil {
+					d.remoteGlue.EmitMap(errEv)
+					return
+				}
 				d.logf("daemon: turn failed agent=%s turn=%s: %+v", agentID, turnID, errEv)
 			},
 			ResolveThread: func(ctx context.Context, agentID string) string {
@@ -230,14 +255,38 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	d.files = files.New(userData)
 
+	// Remote bridge: built when an account client is injected. Without
+	// one the host stays control-socket-only (the driver Emit above
+	// keeps logging). Start never blocks boot: the Signal run loop
+	// takes its ticket and connects in its own goroutine.
+	if cfg.Account != nil {
+		d.remoteGlue = remote.NewGlue(remote.Config{
+			Account:     cfg.Account,
+			Router:      d.router,
+			Files:       d.files,
+			UserDataDir: userData,
+			Logf:        d.logf,
+		})
+		if d.remoteGlue != nil {
+			d.remoteGlue.Start()
+		}
+	} else {
+		d.logf("daemon: remote bridge disabled: no account client")
+	}
+
 	return d, nil
 }
 
-// Close releases the store and the ACP client.
-// The daemon context goes first (the scheduler loop and the drain
+// Close releases the store and the ACP client. The remote bridge stops
+// first (Signal socket and peers drop cleanly), then the daemon context
+// goes (the scheduler loop and the drain workers stop), then the driver
+// interrupts any turn in flight.
 // workers stop), then the driver interrupts any turn in flight.
 func (d *Daemon) Close() {
 	d.closeOnce.Do(func() {
+		if d.remoteGlue != nil {
+			d.remoteGlue.Stop()
+		}
 		if d.cancel != nil {
 			d.cancel()
 		}

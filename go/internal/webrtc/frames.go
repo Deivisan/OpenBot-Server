@@ -1,4 +1,10 @@
-package e2e
+// Team v2 wire frames: the RPC and event frames the phone and the host
+// exchange on the data channels, plus the file-transfer chunk codec.
+// Moved here from the e2e harness so the production remote glue and the
+// harness share one implementation. The shapes mirror the Rust app_sim
+// (branch `rust`): http.request frames (version 2), event frames and the
+// binary chunk layout [0x02, id_len, id, offset (8 bytes BE), payload].
+package webrtc
 
 import (
 	"encoding/binary"
@@ -71,7 +77,7 @@ type EventFrame struct {
 func MarshalRPCRequest(requestID, method, path string, body any) ([]byte, error) {
 	bodyRaw, err := json.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("e2e: rpc body: %w", err)
+		return nil, fmt.Errorf("webrtc: rpc body: %w", err)
 	}
 	frame := RPCRequest{
 		Version:   2,
@@ -92,7 +98,7 @@ func MarshalRPCRequest(requestID, method, path string, body any) ([]byte, error)
 func MarshalRPCResponse(requestID string, status int, body any) ([]byte, error) {
 	bodyRaw, err := json.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("e2e: rpc response body: %w", err)
+		return nil, fmt.Errorf("webrtc: rpc response body: %w", err)
 	}
 	frame := RPCResponse{
 		Version:   2,
@@ -119,9 +125,9 @@ func MarshalEvent(payload map[string]any) ([]byte, error) {
 	return json.Marshal(EventFrame{Version: 2, Type: "event", Payload: payload})
 }
 
-// encodeFileChunk encodes one file-transfer chunk (app_sim
+// EncodeFileChunk encodes one file-transfer chunk (app_sim
 // encode_file_chunk): [0x02, id_len, id, offset (8 bytes BE), payload].
-func encodeFileChunk(transferID string, offset uint64, data []byte) []byte {
+func EncodeFileChunk(transferID string, offset uint64, data []byte) []byte {
 	id := []byte(transferID)
 	out := make([]byte, 0, 10+len(id)+len(data))
 	out = append(out, 2)
@@ -134,15 +140,15 @@ func encodeFileChunk(transferID string, offset uint64, data []byte) []byte {
 	return out
 }
 
-// decodeFileChunk parses one file-transfer chunk, mirroring
+// DecodeFileChunk parses one file-transfer chunk, mirroring
 // assemble_file_chunks in app_sim.rs.
-func decodeFileChunk(frame []byte) (transferID string, offset uint64, payload []byte, err error) {
+func DecodeFileChunk(frame []byte) (transferID string, offset uint64, payload []byte, err error) {
 	if len(frame) < 12 || frame[0] != 2 {
-		return "", 0, nil, fmt.Errorf("e2e: bad file chunk (len %d, first byte %d)", len(frame), frame[0])
+		return "", 0, nil, fmt.Errorf("webrtc: bad file chunk (len %d, first byte %d)", len(frame), frame[0])
 	}
 	idLen := int(frame[1])
 	if idLen == 0 || len(frame) < 10+idLen {
-		return "", 0, nil, fmt.Errorf("e2e: bad file chunk id length %d", idLen)
+		return "", 0, nil, fmt.Errorf("webrtc: bad file chunk id length %d", idLen)
 	}
 	transferID = string(frame[2 : 2+idLen])
 	offset = binary.BigEndian.Uint64(frame[2+idLen : 10+idLen])

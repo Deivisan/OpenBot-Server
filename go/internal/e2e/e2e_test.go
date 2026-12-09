@@ -15,6 +15,7 @@ import (
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
+	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
 
 // TestMain gates the stub ACP server: when the test binary is re-executed
@@ -374,13 +375,13 @@ func TestES256Ticket(t *testing.T) {
 func TestAuthTranscript(t *testing.T) {
 	seed := randBytes(32)
 	privKey := ed25519.NewKeyFromSeed(seed)
-	pubPEM := spkiPEM(privKey.Public().(ed25519.PublicKey))
-	transcript := authTranscript("host-1", "sess-1", "ticket-1", pubPEM, "nonce-c", "nonce-h", "fp-c", "fp-h")
-	sig := signTranscript(privKey, transcript)
-	if !verifyTranscript(pubPEM, transcript, sig) {
+	pubPEM := webrtc.SPKIPEM(privKey.Public().(ed25519.PublicKey))
+	transcript := webrtc.AuthTranscript("host-1", "sess-1", "ticket-1", pubPEM, "nonce-c", "nonce-h", "fp-c", "fp-h")
+	sig := webrtc.SignTranscript(privKey, transcript)
+	if !webrtc.VerifyTranscript(pubPEM, transcript, sig) {
 		t.Fatalf("signature did not verify")
 	}
-	if verifyTranscript(pubPEM, transcript+"x", sig) {
+	if webrtc.VerifyTranscript(pubPEM, transcript+"x", sig) {
 		t.Fatalf("tampered transcript verified")
 	}
 	// The transcript is exact JSON with no spaces (serde_json::to_string).
@@ -394,10 +395,10 @@ func TestAuthTranscript(t *testing.T) {
 // whitespace instead).
 func TestSDPFingerprint(t *testing.T) {
 	sdp := "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AA:BB:CC:DD:EE:FF\r\n"
-	if got := sdpFingerprint(sdp); got != "AA:BB:CC:DD:EE:FF" {
+	if got := webrtc.SDPFingerprint(sdp); got != "AA:BB:CC:DD:EE:FF" {
 		t.Fatalf("fingerprint: got %q", got)
 	}
-	if got := sdpFingerprint("v=0\r\n"); got != "" {
+	if got := webrtc.SDPFingerprint("v=0\r\n"); got != "" {
 		t.Fatalf("fingerprint without SDP: got %q", got)
 	}
 }
@@ -405,15 +406,15 @@ func TestSDPFingerprint(t *testing.T) {
 // TestFileChunkCodec covers the file-chunk codec round-trip.
 func TestFileChunkCodec(t *testing.T) {
 	data := []byte("hello chunk world")
-	chunk := encodeFileChunk("t-1", 42, data)
-	id, off, payload, err := decodeFileChunk(chunk)
+	chunk := webrtc.EncodeFileChunk("t-1", 42, data)
+	id, off, payload, err := webrtc.DecodeFileChunk(chunk)
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	if id != "t-1" || off != 42 || string(payload) != string(data) {
 		t.Fatalf("round-trip: id=%q off=%d payload=%q", id, off, payload)
 	}
-	if _, _, _, err := decodeFileChunk([]byte{0x01, 0x02}); err == nil {
+	if _, _, _, err := webrtc.DecodeFileChunk([]byte{0x01, 0x02}); err == nil {
 		t.Fatalf("bad first byte accepted")
 	}
 }

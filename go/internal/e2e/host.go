@@ -140,7 +140,7 @@ func NewHost(cfg HostConfig) (*Host, error) {
 		sqlStore:   sqlStore,
 		router:     teamapi.NewRouter(sqlStore, cfg.Version),
 		hostPriv:   priv,
-		hostPubPEM: spkiPEM(priv.Public().(ed25519.PublicKey)),
+		hostPubPEM: webrtc.SPKIPEM(priv.Public().(ed25519.PublicKey)),
 		peers:      make(map[string]*peerState),
 		files:      make(map[string]*stagedFile),
 		turns:      make(map[string]*turnState),
@@ -318,8 +318,8 @@ func (h *Host) handleAuthInit(peerID string, frame map[string]any) {
 		return
 	}
 	// Verify the Ed25519 signature over the transcript (hostNonce slot "").
-	transcript := authTranscript(h.cfg.HostID, peer.sessionID, ticket, clientPubPEM, clientNonce, "", peer.clientFP, peer.hostFP)
-	if !verifyTranscript(clientPubPEM, transcript, signature) {
+	transcript := webrtc.AuthTranscript(h.cfg.HostID, peer.sessionID, ticket, clientPubPEM, clientNonce, "", peer.clientFP, peer.hostFP)
+	if !webrtc.VerifyTranscript(clientPubPEM, transcript, signature) {
 		h.logf("e2e: auth signature did not verify")
 		fail()
 		return
@@ -327,8 +327,8 @@ func (h *Host) handleAuthInit(peerID string, frame map[string]any) {
 	// Issue the host nonce and sign the transcript with it.
 	nonce := randBytes(16)
 	hostNonce := base64.RawURLEncoding.EncodeToString(nonce)
-	hostTranscript := authTranscript(h.cfg.HostID, peer.sessionID, ticket, clientPubPEM, clientNonce, hostNonce, peer.clientFP, peer.hostFP)
-	hostSig := signTranscript(h.hostPriv, hostTranscript)
+	hostTranscript := webrtc.AuthTranscript(h.cfg.HostID, peer.sessionID, ticket, clientPubPEM, clientNonce, hostNonce, peer.clientFP, peer.hostFP)
+	hostSig := webrtc.SignTranscript(h.hostPriv, hostTranscript)
 
 	h.mu.Lock()
 	peer.clientNonce = clientNonce
@@ -436,6 +436,12 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 	payload, _ := frame["payload"].(map[string]any)
 	method, _ := payload["method"].(string)
 	path, _ := payload["path"].(string)
+	// Strip the query string before routing (the app posts attachments
+	// as POST /v1/attachments?name=...); the production glue does the
+	// same (Rust rpc.rs parity: raw_path.split('?')).
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
 	bodyRaw, _ := json.Marshal(payload["body"])
 	bodyTransferID, _ := payload["bodyTransferId"].(string)
 
@@ -445,7 +451,7 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 	h.mu.Unlock()
 	if !authed {
 		// Events and rpc are only delivered post-auth (AGENTS.md).
-		raw, _ := MarshalRPCError(requestID, "unauthenticated", "peer is not authenticated")
+		raw, _ := webrtc.MarshalRPCError(requestID, "unauthenticated", "peer is not authenticated")
 		_ = h.bridge.Send(peerID, webrtc.ChannelRPC, string(raw))
 		return
 	}
@@ -456,16 +462,16 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 		return
 	}
 	// Build the response frame (result.file carries download metadata).
-	resp := RPCResponse{
+	resp := webrtc.RPCResponse{
 		Version:   2,
 		Type:      "response",
 		RequestID: requestID,
-		Result:    &RPCResult{Status: res.status, File: res.file},
+		Result:    &webrtc.RPCResult{Status: res.status, File: res.file},
 	}
 	if res.body != nil {
 		bodyRaw, err := json.Marshal(res.body)
 		if err != nil {
-			raw, _ := MarshalRPCError(requestID, "internal", err.Error())
+			raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error())
 			_ = h.bridge.Send(peerID, webrtc.ChannelRPC, string(raw))
 			return
 		}
@@ -473,7 +479,7 @@ func (h *Host) handleRequest(peerID string, frame map[string]any) {
 	}
 	raw, err := json.Marshal(resp)
 	if err != nil {
-		raw, _ := MarshalRPCError(requestID, "internal", err.Error())
+		raw, _ := webrtc.MarshalRPCError(requestID, "internal", err.Error())
 		_ = h.bridge.Send(peerID, webrtc.ChannelRPC, string(raw))
 		return
 	}
@@ -625,7 +631,7 @@ func (h *Host) startTurn(peerID, agentID, threadID, turnID, text, requestID stri
 					"type": "turn-completed", "status": "interrupted",
 					"agentId": agentID, "turnId": turnID,
 				})
-				raw, _ := MarshalRPCResponse(requestID, 200, map[string]any{"cancelled": true, "status": "interrupted"})
+				raw, _ := webrtc.MarshalRPCResponse(requestID, 200, map[string]any{"cancelled": true, "status": "interrupted"})
 				_ = h.bridge.Send(peerID, webrtc.ChannelRPC, string(raw))
 				return
 			}
@@ -633,7 +639,7 @@ func (h *Host) startTurn(peerID, agentID, threadID, turnID, text, requestID stri
 				"type": "turn-completed", "status": "failed",
 				"agentId": agentID, "turnId": turnID, "error": err.Error(),
 			})
-			raw, _ := MarshalRPCResponse(requestID, 500, map[string]any{"error": err.Error()})
+			raw, _ := webrtc.MarshalRPCResponse(requestID, 500, map[string]any{"error": err.Error()})
 			_ = h.bridge.Send(peerID, webrtc.ChannelRPC, string(raw))
 			return
 		}
@@ -644,7 +650,7 @@ func (h *Host) startTurn(peerID, agentID, threadID, turnID, text, requestID stri
 			"type": "turn-completed", "status": "completed",
 			"agentId": agentID, "turnId": turnID, "stopReason": stopReason,
 		})
-		raw, _ := MarshalRPCResponse(requestID, 200, map[string]any{"id": turnID, "status": "completed", "text": reply})
+		raw, _ := webrtc.MarshalRPCResponse(requestID, 200, map[string]any{"id": turnID, "status": "completed", "text": reply})
 		_ = h.bridge.Send(peerID, webrtc.ChannelRPC, string(raw))
 	}()
 }
@@ -706,7 +712,7 @@ func (h *Host) onFileText(peerID, text string) {
 // onFileChunk stores one binary file chunk (decoded by the bridge's
 // PayloadDecoder into the raw chunk bytes).
 func (h *Host) onFileChunk(peerID string, data []byte) {
-	transferID, offset, payload, err := decodeFileChunk(data)
+	transferID, offset, payload, err := webrtc.DecodeFileChunk(data)
 	if err != nil {
 		return
 	}
@@ -782,7 +788,7 @@ func (h *Host) refAttachmentDownload(peerID, id string) dispatchResult {
 	transferID := "dl-" + randHex(6)
 	return dispatchResult{
 		status: 200,
-		file:   &FileMeta{Size: int64(len(data)), Name: staged.name},
+		file:   &webrtc.FileMeta{Size: int64(len(data)), Name: staged.name},
 		after: func() {
 			// Stream the file over the files channel (chunks + file-complete).
 			const chunkSize = 64 * 1024
@@ -791,7 +797,7 @@ func (h *Host) refAttachmentDownload(peerID, id string) dispatchResult {
 				if end > len(data) {
 					end = len(data)
 				}
-				chunk := encodeFileChunk(transferID, uint64(off), data[off:end])
+				chunk := webrtc.EncodeFileChunk(transferID, uint64(off), data[off:end])
 				_ = h.bridge.Send(peerID, webrtc.ChannelFiles, chunk)
 			}
 			_ = h.sendJSON(peerID, webrtc.ChannelFiles, map[string]any{
@@ -814,7 +820,7 @@ func (h *Host) sendEvent(peerID string, payload map[string]any) {
 	peer.nextSeq++
 	h.mu.Unlock()
 	payload["sequence"] = seq
-	raw, err := MarshalEvent(payload)
+	raw, err := webrtc.MarshalEvent(payload)
 	if err != nil {
 		return
 	}

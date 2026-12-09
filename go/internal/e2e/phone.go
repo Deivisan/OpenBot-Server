@@ -127,7 +127,7 @@ func NewPhone(t *testing.T, cfg PhoneConfig) *Phone {
 		received:   make(chan phonePayload, 64),
 		opened:     make(chan obwebrtc.ChannelKind, len(obwebrtc.ChannelKinds)),
 	}
-	p.pubPEM = spkiPEM(p.privKey.Public().(ed25519.PublicKey))
+	p.pubPEM = obwebrtc.SPKIPEM(p.privKey.Public().(ed25519.PublicKey))
 	nonce := randBytes(16)
 	p.clientNonce = base64.RawURLEncoding.EncodeToString(nonce)
 
@@ -413,13 +413,13 @@ func (p *Phone) sendOn(kind obwebrtc.ChannelKind, v any) error {
 // clientNonce, hostNonce, clientFp, hostFp]; the hostNonce slot is "" in
 // auth-init and the host's nonce in auth-ready.
 func (p *Phone) Auth() error {
-	p.clientFP = sdpFingerprint(p.localSDP)
-	p.hostFP = sdpFingerprint(p.answerSDP)
+	p.clientFP = obwebrtc.SDPFingerprint(p.localSDP)
+	p.hostFP = obwebrtc.SDPFingerprint(p.answerSDP)
 	if p.clientFP == "" || p.hostFP == "" {
 		return fmt.Errorf("e2e: phone: missing DTLS fingerprint (client %q host %q)", p.clientFP, p.hostFP)
 	}
-	transcript := authTranscript(p.hostID, p.sessionID, p.ticket, p.pubPEM, p.clientNonce, "", p.clientFP, p.hostFP)
-	sig := signTranscript(p.privKey, transcript)
+	transcript := obwebrtc.AuthTranscript(p.hostID, p.sessionID, p.ticket, p.pubPEM, p.clientNonce, "", p.clientFP, p.hostFP)
+	sig := obwebrtc.SignTranscript(p.privKey, transcript)
 	if err := p.sendOn(obwebrtc.ChannelRPC, map[string]any{
 		"version":         2,
 		"type":            "auth-init",
@@ -436,8 +436,8 @@ func (p *Phone) Auth() error {
 	}
 	hostNonce, _ := ready["hostNonce"].(string)
 	hostSig, _ := ready["signature"].(string)
-	hostTranscript := authTranscript(p.hostID, p.sessionID, p.ticket, p.pubPEM, p.clientNonce, hostNonce, p.clientFP, p.hostFP)
-	if p.hostPubPEM == "" || !verifyTranscript(p.hostPubPEM, hostTranscript, hostSig) {
+	hostTranscript := obwebrtc.AuthTranscript(p.hostID, p.sessionID, p.ticket, p.pubPEM, p.clientNonce, hostNonce, p.clientFP, p.hostFP)
+	if p.hostPubPEM == "" || !obwebrtc.VerifyTranscript(p.hostPubPEM, hostTranscript, hostSig) {
 		return fmt.Errorf("e2e: phone: host auth signature did not verify")
 	}
 	if err := p.sendOn(obwebrtc.ChannelRPC, map[string]any{
@@ -457,8 +457,8 @@ func (p *Phone) Auth() error {
 
 // RPC sends one http.request frame and waits for the matching response
 // (60s deadline, keyed by requestId).
-func (p *Phone) RPC(requestID, method, path string, body any) (*RPCResponse, error) {
-	raw, err := MarshalRPCRequest(requestID, method, path, body)
+func (p *Phone) RPC(requestID, method, path string, body any) (*obwebrtc.RPCResponse, error) {
+	raw, err := obwebrtc.MarshalRPCRequest(requestID, method, path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -475,7 +475,7 @@ func (p *Phone) RPC(requestID, method, path string, body any) (*RPCResponse, err
 	if err != nil {
 		return nil, fmt.Errorf("e2e: phone rpc re-marshal: %w", err)
 	}
-	var resp RPCResponse
+	var resp obwebrtc.RPCResponse
 	if err := json.Unmarshal(rawFrame, &resp); err != nil {
 		return nil, fmt.Errorf("e2e: phone rpc response decode: %w", err)
 	}
@@ -551,7 +551,7 @@ func (p *Phone) RPCBody(requestID, method, path string, body any) (json.RawMessa
 // where the turn hangs and the reply only arrives after the interrupt).
 func (p *Phone) SendMessageAsync(agentID, text string) (string, error) {
 	requestID := "sim-msg-" + randHex(6)
-	raw, err := MarshalRPCRequest(requestID, "POST", "/v1/agents/"+agentID+"/messages", map[string]any{
+	raw, err := obwebrtc.MarshalRPCRequest(requestID, "POST", "/v1/agents/"+agentID+"/messages", map[string]any{
 		"text": text,
 	})
 	if err != nil {
@@ -569,7 +569,7 @@ func (p *Phone) SendMessageAsync(agentID, text string) (string, error) {
 // marker may arrive on either path; deadline 240s).
 func (p *Phone) SendMessage(agentID, text, marker string) (string, error) {
 	requestID := "sim-msg-" + randHex(6)
-	raw, err := MarshalRPCRequest(requestID, "POST", "/v1/agents/"+agentID+"/messages", map[string]any{
+	raw, err := obwebrtc.MarshalRPCRequest(requestID, "POST", "/v1/agents/"+agentID+"/messages", map[string]any{
 		"text": text,
 	})
 	if err != nil {
@@ -705,7 +705,7 @@ func (p *Phone) UploadAttachment(name, mimeType string, data []byte) (string, er
 		if end > len(data) {
 			end = len(data)
 		}
-		chunk := encodeFileChunk(transferID, uint64(off), data[off:end])
+		chunk := obwebrtc.EncodeFileChunk(transferID, uint64(off), data[off:end])
 		if err := p.sendBinaryOn(obwebrtc.ChannelFiles, chunk); err != nil {
 			return "", fmt.Errorf("e2e: phone file chunk: %w", err)
 		}
@@ -829,7 +829,7 @@ func (p *Phone) DownloadAttachment(id string) ([]byte, error) {
 		}
 		switch data := pay.data.(type) {
 		case []byte:
-			_, off, payload, err := decodeFileChunk(data)
+			_, off, payload, err := obwebrtc.DecodeFileChunk(data)
 			if err != nil {
 				stash = append(stash, pay)
 				continue
