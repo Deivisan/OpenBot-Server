@@ -2247,3 +2247,45 @@ injetada (pendente) cruzada com o inventário por código. Ordem de lanes L1–L
 §11 do inventário (L1 corretude+memórias/settings de agente; L2 chat core;
 L3 host/admin+storage; L4 providers/MCP gated; L5 long tail; L6 browser/voice/
 push completion). Primeira lane de código do orquestrador: cluster de memórias (L1).
+
+### 2026-12-09 — Onda de lanes server-mode: lote compila, vet limpo e suíte verde
+
+Onda grande de lanes write-only (Muse Ember 1.1 como subagente; orquestração
+DeepSeek V4.1 Flash) + fiações do coordenador, agora **verificada**:
+`gofmt` limpo, `go vet ./...` limpo e `go test ./...` verde em todos os
+pacotes, incluindo `internal/e2e` e `tests/checks`.
+
+Entregue e fiado nesta onda (resumo; detalhes nos headers dos arquivos):
+- **Turns/chat:** welcome + naming (`agent-thread-naming-v1` anunciado;
+  welcome não anunciado até existir rota de criação), folding de subagents
+  (ACP/opencode/Claude/Codex, persistido na row do assistant), identidade MCP
+  por turno (tokens host-minted, agent-tables execute/delete com posse real),
+  driver toolless (workflow llm/condition-rule + side questions), reads events,
+  hooks de sync de mensagens/leituras, receipt do send idle com delivery real,
+  StopTask pela janela viva do driver, reorder estrito 409.
+- **Sync v1:** transporte no glue (event-control, claim por frame, viewer por
+  peer, fatal por peer), hub com produtores, hooks de mutação e anúncio só com
+  o bridge anexado.
+- **Connectors:** engine WhatsApp + adapter whatsmeow (store SQLite selado,
+  HKDF/AES-GCM, QR/code, mídia, grupos, `RegisteredNumbers`) + wiring de rotas
+  e daemon (engine nil = honesto legado); `WhatsAppMessageSender` no
+  ChannelRouter; rotas read-only/every-message registradas sem def.
+- **Workflows:** runner de satélites (condition-check funcional; llm/condition-
+  rule e image atrás de seams), `WorkflowStoreAnswerSource` (stepAnswer
+  spec-filtrado) e ledger `workflow_output_deliveries`.
+- **Admin/host:** identity writer + `host-appearance-v1` (team store, logo
+  atômico), metades seguras de key-rotation (execução aguarda o dono),
+  notification-rules × push (gate no envio/held), feedback cards (produtor
+  honesto; Bun headless não tem sender), agent-data.db writer + tools MCP,
+  instance-transfer safe halves + REF binário (apply recusado), vault-skip e
+  browsing store prontos com produtor bloqueado.
+- **Correções de integração:** `ListMessages` cru + visibilidade na projeção
+  (welcome/empty-text/system), nils tipados em corpos de resposta, readState
+  armazenado na page, FK de channel-contexts, portas do grafo (prompt in text),
+  labels de `choice`, modelo de mídia por id, gate de capability em peer
+  remoto, `TriggerWire` sem ponteiros.
+
+Ainda **não anunciado por decisão/condição** (honesto): instance-transfer
+(apply), host-key-rotation (execução), browser vault-skip/browsing (produtor),
+whatsapp-connector (smoke real), subagents-v1 (gate por peer), agent-welcome
+(sem caller), side-question-threads, live voice (fora de escopo).

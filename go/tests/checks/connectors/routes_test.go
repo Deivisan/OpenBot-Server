@@ -21,7 +21,7 @@ func testRoutesService(t *testing.T) *connectors.Service {
 	return &connectors.Service{
 		GitHub:    testGitHubService(s),
 		Messaging: reg,
-		WhatsApp:  wa,
+		WhatsApp:  connectors.NewWhatsAppEngineAdapter(nil),
 		Channels:  connectors.NewChannelRouter(reg, wa),
 	}
 }
@@ -56,12 +56,13 @@ func checkRouteError(t *testing.T, err error, code string, status int) {
 }
 
 func TestCheckRoutesTable(t *testing.T) {
-	// The route table: 25 POST routes, 12 connectors-v1 + 13
-	// whatsapp-connector-v1, every route with a handler, no duplicate.
+	// The route table: 29 POST routes, 12 connectors-v1 + 13
+	// whatsapp-connector-v1 + 2 read-only + 2 every-message, every
+	// route with a handler, no duplicate.
 	svc := testRoutesService(t)
 	routes := connectors.Routes(svc)
-	if len(routes) != 25 {
-		t.Fatalf("len(Routes) = %d, want 25", len(routes))
+	if len(routes) != 29 {
+		t.Fatalf("len(Routes) = %d, want 29", len(routes))
 	}
 	seen := map[string]bool{}
 	counts := map[string]int{}
@@ -87,6 +88,12 @@ func TestCheckRoutesTable(t *testing.T) {
 	}
 	if counts[connectors.CapabilityWhatsApp] != 13 {
 		t.Errorf("whatsapp-connector-v1 routes = %d, want 13", counts[connectors.CapabilityWhatsApp])
+	}
+	if counts[connectors.CapabilityWhatsAppReadOnly] != 2 {
+		t.Errorf("whatsapp-read-only-v1 routes = %d, want 2", counts[connectors.CapabilityWhatsAppReadOnly])
+	}
+	if counts[connectors.CapabilityWhatsAppEveryMessage] != 2 {
+		t.Errorf("whatsapp-every-message-v1 routes = %d, want 2", counts[connectors.CapabilityWhatsAppEveryMessage])
 	}
 }
 

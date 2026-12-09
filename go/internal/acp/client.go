@@ -87,19 +87,20 @@ type Client struct {
 	// app UI. Set before the client runs.
 	OnPending func(*PendingRequest)
 
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	dead     bool
-	writeMu  sync.Mutex // serialises stdin writes (read loop answers agent requests from a goroutine)
-	pending  map[int64]chan rpcResult
-	nextID   atomic.Int64
-	session  string
-	chunks   []string
-	models   any
-	configOp any
-	lastErr  *string
-	sink     func(string)
+	mu           sync.Mutex
+	cmd          *exec.Cmd
+	stdin        io.WriteCloser
+	dead         bool
+	writeMu      sync.Mutex // serialises stdin writes (read loop answers agent requests from a goroutine)
+	pending      map[int64]chan rpcResult
+	nextID       atomic.Int64
+	session      string
+	chunks       []string
+	models       any
+	configOp     any
+	lastErr      *string
+	sink         func(string)
+	toolCallSink func(ToolCallUpdate)
 
 	// mcpServers are the host's own MCP servers, registered at
 	// session/new (see WithMCPServers). Empty means the host
@@ -454,6 +455,12 @@ func (c *Client) dispatch(msg wireMessage) {
 		return
 	}
 	if msg.Method != "" {
+		if strings.TrimPrefix(msg.Method, "_") == ChildSessionUpdateKind {
+			if upd, ok := ParseChildSessionUpdate(msg.Params); ok {
+				c.forwardToolCallUpdate(upd)
+			}
+			return
+		}
 		if msg.Method == "session/update" {
 			c.handleSessionUpdate(msg.Params)
 		}
@@ -501,6 +508,9 @@ func (c *Client) handleSessionUpdate(params json.RawMessage) {
 		return
 	}
 	kind := update.Update.SessionUpdate
+	if upd, ok := ParseToolCallUpdate(params); ok {
+		c.forwardToolCallUpdate(upd)
+	}
 	if kind != "" && kind != "agent_message_chunk" {
 		return
 	}
@@ -578,9 +588,11 @@ func (c *Client) Request(ctx context.Context, method string, params any) (json.R
 // methods that answer -32601 (method not found).
 func initializeParams(version string) map[string]any {
 	return map[string]any{
-		"protocolVersion":    1,
-		"clientCapabilities": map[string]any{},
-		"clientInfo":         map[string]any{"name": "openbot-go-hostd", "version": version},
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"_meta": map[string]any{ChildSessionUpdatesCapabilityMeta: true},
+		},
+		"clientInfo": map[string]any{"name": "openbot-go-hostd", "version": version},
 	}
 }
 

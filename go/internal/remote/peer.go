@@ -18,6 +18,18 @@ import (
 // the constant is safe until that negotiation exists.
 const peerProtocol = 10
 
+// SetPeerCapabilitiesHook wires the per-frame capability observer
+// (daemon → turns.Driver.NoteClientCapabilities). Nil-safe; until set,
+// no client ever arms a permission hold.
+func (g *Glue) SetPeerCapabilitiesHook(fn func(caps []string)) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.onPeerCapabilities = fn
+	g.mu.Unlock()
+}
+
 // peerContext builds the authenticated peer's teamapi context for one
 // RPC request: session id, member id and team role from the peer
 // announcement + verified ticket, protocol from the host maximum,
@@ -27,11 +39,18 @@ const peerProtocol = 10
 func (g *Glue) peerContext(peerID string, req webrtc.RPCRequest) teamapi.PeerContext {
 	g.mu.Lock()
 	p, ok := g.peers[peerID]
+	if ok && len(req.Payload.Capabilities) > 0 {
+		p.caps = append([]string(nil), req.Payload.Capabilities...)
+	}
 	g.mu.Unlock()
 	peer := teamapi.PeerContext{
 		Protocol:     peerProtocol,
 		Capabilities: req.Payload.Capabilities,
 	}
+	if len(req.Payload.Capabilities) > 0 && g.onPeerCapabilities != nil {
+		g.onPeerCapabilities(req.Payload.Capabilities)
+	}
+	g.noteSyncCapabilities(peerID, req.Payload.Capabilities)
 	if !ok {
 		return peer
 	}

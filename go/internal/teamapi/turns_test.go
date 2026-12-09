@@ -15,6 +15,7 @@ type fakeTurnDriver struct {
 	startTaskFn            func(ctx context.Context, agentID, text, clientMessageID string) (Task, error)
 	sendTaskFn             func(ctx context.Context, agentID, taskID, text, clientMessageID string) (map[string]any, error)
 	stopTaskFn             func(ctx context.Context, agentID, taskID string) error
+	closeTaskFn            func(ctx context.Context, agentID, taskID string) error
 	sendMessageFn          func(ctx context.Context, agentID, text string, timeout time.Duration) (string, string, string, error)
 	sendMessageWithFilesFn func(ctx context.Context, agentID, text string, draftIDs []string, timeout time.Duration) (string, string, string, error)
 	interruptFn            func(agentID string) bool
@@ -56,6 +57,14 @@ func (f *fakeTurnDriver) StopTask(ctx context.Context, agentID, taskID string) e
 	f.record("stop")
 	if f.stopTaskFn != nil {
 		return f.stopTaskFn(ctx, agentID, taskID)
+	}
+	return nil
+}
+
+func (f *fakeTurnDriver) CloseTask(ctx context.Context, agentID, taskID string) error {
+	f.record("close")
+	if f.closeTaskFn != nil {
+		return f.closeTaskFn(ctx, agentID, taskID)
 	}
 	return nil
 }

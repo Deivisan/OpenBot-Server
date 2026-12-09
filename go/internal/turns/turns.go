@@ -131,6 +131,7 @@ type Event struct {
 	Error       string
 	Code        string
 	Retry       map[string]any
+	Subagents   []teamapi.ConversationSubagent
 	Quiet       bool
 	Routine     bool
 	Origin      string
@@ -167,6 +168,9 @@ func (e Event) Map() map[string]any {
 	}
 	if e.Retry != nil {
 		out["retry"] = e.Retry
+	}
+	if len(e.Subagents) > 0 {
+		out["subagents"] = e.Subagents
 	}
 	if e.Quiet {
 		out["quiet"] = true
@@ -224,6 +228,9 @@ type RunOptions struct {
 	// on the user message and ride the prompt as local file paths
 	// (images inline as base64 blocks when they fit the media budget).
 	Attachments []Attachment
+	// ReplyToMessageID, when non-empty, is persisted as
+	// replyToMessageId on the user message (agent-thread-replies-v1).
+	ReplyToMessageID string
 }
 
 // Attachment is one resolved draft for a turn prompt: the staged file
@@ -301,6 +308,31 @@ type Driver struct {
 	queueMu    sync.Mutex
 	queueRT    *queue.Runtime
 	queueHooks func(agentID string) queue.Hooks
+
+	// capsMu guards clientCaps: the most recent team-protocol
+	// capabilities a peer claimed (see NoteClientCapabilities). New
+	// turn clients get them at beginTurn so permission holds arm.
+	capsMu     sync.Mutex
+	clientCaps []string
+
+	// personality, when attached, prefixes every turn prompt with
+	// the host personality opening (host-personality-v1 consumer);
+	// nil = no-op.
+	personality PersonalityProvider
+
+	// subagents folds provider subagent activity per turn
+	// (subagents_producer.go); zero value usable.
+	subagents subagentState
+
+	// readsMu guards readsChangedHook (reads_events.go): the
+	// thread-reads transition observer the daemon attaches.
+	readsMu          sync.Mutex
+	readsChangedHook func(agentID string)
+
+	// mcpIdentityHook, when attached, mints a per-turn MCP agent
+	// identity token on each turn client (mcp_identity_turns.go).
+	mcpIdentityMu   sync.Mutex
+	mcpIdentityHook MCPIdentityHook
 }
 
 // turnRecord is one turn, running or just finished. Finished records
@@ -510,6 +542,13 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 	turnCtx, cancel := context.WithTimeout(d.ctx, promptTimeout(opts))
 	client := d.newClient()
 	client.Stderr = io.Discard
+	if caps := d.clientCapsSnapshot(); len(caps) > 0 {
+		client.NoteClientCapabilities(caps)
+	}
+	if revoke := d.applyMCPIdentity(client, agentID); revoke != nil {
+		turnCancel := cancel
+		cancel = func() { turnCancel(); revoke() }
+	}
 	origin := opts.Origin
 	if origin == "" {
 		// Every path that leaves Origin unset is user-initiated
@@ -550,16 +589,22 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 	// The persisted text is the user's own text; the attachments ride
 	// the message JSON, and the prompt-only header lines are built in
 	// runTurn.
-	if len(opts.Attachments) > 0 {
+	if opts.ReplyToMessageID != "" {
+		d.persistThreadReplyCoreUserMessage(ctx, agentID, threadID, turnID, text, opts.Attachments, opts.ReplyToMessageID)
+	} else if len(opts.Attachments) > 0 {
 		summaries := make([]map[string]any, 0, len(opts.Attachments))
 		for _, a := range opts.Attachments {
 			summaries = append(summaries, a.Summary)
 		}
 		if err := d.store.InsertMessageWithAttachments(ctx, threadID, turnID, turnID, "user", "completed", "", text, summaries); err != nil {
 			d.log("turns: insert user message agent=%s turn=%s: %v", agentID, turnID, err)
+		} else {
+			d.notifySyncMessageAppended(agentID)
 		}
 	} else if err := d.store.InsertMessage(ctx, threadID, turnID, turnID, "user", "completed", "", text); err != nil {
 		d.log("turns: insert user message agent=%s turn=%s: %v", agentID, turnID, err)
+	} else {
+		d.notifySyncMessageAppended(agentID)
 	}
 	go d.runTurn(turnCtx, rec, text, opts, mu)
 	return turnID, nil
@@ -593,6 +638,9 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		if !rec.quiet {
 			d.emitEvent(Event{Type: "agent_message_chunk", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Text: chunk})
 		}
+	})
+	client.SetToolCallSink(func(upd acp.ToolCallUpdate) {
+		d.foldToolCall(rec, upd)
 	})
 	client.SetTurnContext(acp.TurnContext{AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Cwd: d.workDir})
 	// The agent's own model wins over the shared session default;
@@ -633,9 +681,13 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		if summaries := d.attachAnswerFiles(ctx, rec, reply); len(summaries) > 0 {
 			if err := d.store.InsertMessageWithAttachments(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", "final_answer", reply, summaries); err != nil {
 				d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
+			} else {
+				d.notifySyncMessageAppended(rec.agentID)
 			}
 		} else if err := d.store.InsertMessage(ctx, rec.threadID, rec.id+":assistant", rec.id, "assistant", "completed", "final_answer", reply); err != nil {
 			d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
+		} else {
+			d.notifySyncMessageAppended(rec.agentID)
 		}
 	}
 	result := TurnResult{Status: status, Text: reply, StopReason: stopReason}
@@ -649,6 +701,7 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 // always (quiet runs carry quiet:true and nothing else), plus the
 // `error` retry frame on a non-quiet failure (Rust send_chat parity).
 func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
+	d.finishSubagents(rec)
 	rec.result = result
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,
@@ -745,6 +798,19 @@ func (d *Driver) Interrupt(agentID string) bool {
 	return d.interruptRecord(rec)
 }
 
+// InterruptTurn interrupts one specific turn by id when it belongs to
+// the named agent (channel producer seam; Interrupt(agentID) alone
+// cannot address a turn that is no longer the agent's current one).
+func (d *Driver) InterruptTurn(agentID, turnID string) bool {
+	d.mu.Lock()
+	rec := d.turns[turnID]
+	d.mu.Unlock()
+	if rec == nil || rec.agentID != agentID {
+		return false
+	}
+	return d.interruptRecord(rec)
+}
+
 // interruptRecord cancels one turn record (ACP session/cancel +
 // context cancel) and waits up to InterruptWait for it to unwind. It
 // returns true when the turn was running.
@@ -828,7 +894,7 @@ func (d *Driver) StartTask(ctx context.Context, agentID, text, clientMessageID s
 // keeps its attachments, because moveToTask re-parents the message
 // row itself instead of creating a new one).
 func (d *Driver) StartTaskWithOptions(ctx context.Context, agentID, text, clientMessageID string, opts RunOptions) (teamapi.Task, error) {
-	text, err := validateText(text)
+	text, err := validateTaskText(text, opts.Attachments)
 	if err != nil {
 		return teamapi.Task{}, err
 	}
@@ -903,30 +969,14 @@ func (d *Driver) SendTask(ctx context.Context, agentID, taskID, text, clientMess
 		mu.Unlock()
 		return nil, err
 	}
+	deliveryID := d.turnDeliveryID(turnID)
+	position, registered := d.registerIdleDelivery(ctx, agentID, threadID, turnID, deliveryID, text)
 	result, err := d.Wait(ctx, agentID, turnID)
+	d.finishIdleDelivery(ctx, agentID, deliveryID, registered)
 	if err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
-	rec := d.turns[turnID]
-	d.mu.Unlock()
-	deliveryID := ""
-	if rec != nil {
-		deliveryID = rec.deliveryID
-	}
-	status := StatusCompleted
-	if result.Status == StatusInterrupted {
-		status = StatusInterrupted
-	} else if result.Status == StatusFailed {
-		status = StatusFailed
-	}
-	return map[string]any{
-		"messageId": turnID,
-		"deliveries": []any{map[string]any{
-			"id": deliveryID, "recipientAgentId": agentID,
-			"status": status, "position": 1,
-		}},
-	}, nil
+	return idleSendReceipt(agentID, turnID, deliveryID, result.Status, position), nil
 }
 
 // enqueueSend queues one message when the agent is busy: the delivery
@@ -993,10 +1043,8 @@ func (d *Driver) StopTask(ctx context.Context, agentID, taskID string) error {
 	if rt != nil {
 		cancelled = rt.CancelByThread(ctx, agentID, threadID)
 	}
-	if activeTurnID != nil {
-		d.Interrupt(agentID)
-	}
-	if cancelled > 0 {
+	stopped := d.stopTaskTurn(agentID, threadID, activeTurnID)
+	if cancelled > 0 || stopped {
 		d.emitQueueChanged(ctx, agentID)
 	}
 	return nil
@@ -1041,6 +1089,7 @@ func (d *Driver) SendMessageToThread(ctx context.Context, agentID, threadID, tex
 // turn bookkeeping, so a messaging link thread (a plain
 // projection_threads row, no task registry row) works here.
 func (d *Driver) sendMessageOnThread(ctx context.Context, agentID, threadID, text string, timeout time.Duration) (turnID, status, reply string, err error) {
+	d.SkipWelcome(agentID)
 	turnID, err = d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{Timeout: timeout})
 	if err != nil {
 		return "", "", "", err
@@ -1096,6 +1145,7 @@ func (d *Driver) SendMessageToThreadWithFiles(ctx context.Context, agentID, thre
 // sendMessageOnThreadWithFiles starts one turn with attachments on
 // the given thread and waits for it.
 func (d *Driver) sendMessageOnThreadWithFiles(ctx context.Context, agentID, threadID, text string, attachments []Attachment, timeout time.Duration) (turnID, status, reply string, err error) {
+	d.SkipWelcome(agentID)
 	turnID, err = d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{Timeout: timeout, Attachments: attachments})
 	if err != nil {
 		return "", "", "", err
@@ -1150,6 +1200,7 @@ func (d *Driver) resolveDrafts(draftIDs []string) ([]Attachment, error) {
 // parity — the text carries the attached-files list, images ride as
 // image blocks, everything else as a local-file text reference).
 func (d *Driver) promptTurn(ctx context.Context, rec *turnRecord, text string, opts RunOptions) (string, string, error) {
+	text = d.personalityPromptText(ctx, rec.agentID, text)
 	if len(rec.attachments) == 0 {
 		return rec.client.Prompt(ctx, text, d.workDir, promptTimeout(opts))
 	}
@@ -1214,20 +1265,7 @@ func (d *Driver) QueueList(ctx context.Context, agentID string) (any, error) {
 	} else if !found {
 		return nil, ErrAgentNotFound
 	}
-	d.queueMu.Lock()
-	rt := d.queueRT
-	d.queueMu.Unlock()
-	if rt == nil {
-		return nil, ErrQueueUnavailable
-	}
-	taskID, err := d.store.FirstTaskThread(ctx, agentID)
-	if err != nil {
-		return nil, err
-	}
-	if taskID == "" {
-		taskID = agentID
-	}
-	return rt.ListThreadQueue(ctx, agentID, taskID), nil
+	return d.queueListByThread(ctx, agentID)
 }
 
 // QueueReorder answers agent-thread-queue/reorder for the agent.
@@ -1240,15 +1278,7 @@ func (d *Driver) QueueReorder(ctx context.Context, agentID, taskID string, deliv
 	if _, err := d.store.ResolveTaskThread(ctx, agentID, taskID); err != nil {
 		return ErrTaskNotFound
 	}
-	d.queueMu.Lock()
-	rt := d.queueRT
-	d.queueMu.Unlock()
-	if rt == nil {
-		return ErrQueueUnavailable
-	}
-	rt.ReorderThreadQueue(ctx, agentID, deliveryIDs)
-	d.emitQueueChanged(ctx, agentID)
-	return nil
+	return d.queueReorderByThread(ctx, agentID, taskID, deliveryIDs)
 }
 
 // QueueUpdate answers POST /v1/agents/{id}/queue/update: it rewrites
@@ -1706,6 +1736,41 @@ func (d *Driver) RunTurn(ctx context.Context, agentID string, entry queue.Entry)
 	}
 	timeout := queue.QueuedTurnTimeout(entry.Body) / 2
 	opts := RunOptions{Timeout: timeout}
+	opts.ReplyToMessageID = d.threadReplyCoreEntryReplyTo(entry)
+	if d.welcomeEntryWelcome(entry) {
+		// Welcome replay (queue-welcome-v1): a queued welcome runs as
+		// a welcome turn so its user message persists with item_type
+		// agent_welcome (Bun drain parity); the pending ref lets a
+		// real user message skip or interrupt it mid-flight.
+		mu := d.TurnLock(agentID)
+		if !mu.TryLock() {
+			return queue.TurnResult{TurnID: "", ReportedError: false, Err: errors.New("turns: welcome replay slot busy")}
+		}
+		welcomeTurnID, err := d.beginWelcomeTurn(ctx, agentID, threadID, text, mu)
+		if err != nil {
+			mu.Unlock()
+			return queue.TurnResult{TurnID: "", ReportedError: false, Err: err}
+		}
+		st := d.welcomeNaming()
+		st.mu.Lock()
+		st.welcomePending[agentID] = welcomePendingRef{turnID: welcomeTurnID}
+		st.mu.Unlock()
+		result, err := d.Wait(ctx, agentID, welcomeTurnID)
+		if err != nil {
+			return queue.TurnResult{TurnID: welcomeTurnID, ReportedError: true, Err: err}
+		}
+		switch result.Status {
+		case StatusCompleted:
+			return queue.TurnResult{TurnID: welcomeTurnID, ReportedError: false, Err: nil}
+		case StatusInterrupted:
+			return queue.TurnResult{TurnID: welcomeTurnID, ReportedError: true, Err: nil}
+		default:
+			if result.Err == nil {
+				result.Err = errors.New("turns: turn failed")
+			}
+			return queue.TurnResult{TurnID: welcomeTurnID, ReportedError: true, Err: result.Err}
+		}
+	}
 	if len(entry.AttachmentDraftIDs) > 0 {
 		// A queued delivery replays with its drafts (Rust send_chat
 		// parity: it reads body attachmentDraftIds at run time).
@@ -1790,4 +1855,79 @@ func (d *Driver) Execute(ctx context.Context, run routines.RunContext) error {
 	}
 	_, err := d.RunOnceAgent(ctx, agentID, instruction, RunOptions{Quiet: run.Quiet, Routine: true, Origin: OriginRoutine})
 	return err
+}
+
+// NoteClientCapabilities records the capabilities a peer claimed on
+// its latest frame and applies them to every live turn client (and,
+// via the stored snapshot, to clients created later in beginTurn).
+// Without this no ACP permission hold ever arms in production: the
+// acp client only pends a request while a serving client was seen
+// recently (pending-approval-v1 / pending-prompts-v1).
+func (d *Driver) NoteClientCapabilities(caps []string) {
+	if len(caps) == 0 {
+		return
+	}
+	d.capsMu.Lock()
+	d.clientCaps = append([]string(nil), caps...)
+	d.capsMu.Unlock()
+	for _, c := range d.liveClients() {
+		c.NoteClientCapabilities(caps)
+	}
+}
+
+func (d *Driver) clientCapsSnapshot() []string {
+	d.capsMu.Lock()
+	defer d.capsMu.Unlock()
+	return append([]string(nil), d.clientCaps...)
+}
+
+func (d *Driver) liveClients() []*acp.Client {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	clients := make([]*acp.Client, 0, len(d.turns))
+	for _, rec := range d.turns {
+		if rec != nil && rec.client != nil {
+			clients = append(clients, rec.client)
+		}
+	}
+	return clients
+}
+
+// PendingRequests aggregates the held permission/prompt requests of
+// every live turn client (teamapi.PendingInputSource).
+func (d *Driver) PendingRequests() []*acp.PendingRequest {
+	var out []*acp.PendingRequest
+	for _, c := range d.liveClients() {
+		out = append(out, c.PendingRequests()...)
+	}
+	return out
+}
+
+// RespondToApproval resolves a held approval on whichever live turn
+// client owns it; ErrUnknownHeld only when no client owns the id.
+func (d *Driver) RespondToApproval(id json.RawMessage, decision string) error {
+	for _, c := range d.liveClients() {
+		err := c.RespondToApproval(id, decision)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, acp.ErrUnknownHeld) {
+			return err
+		}
+	}
+	return acp.ErrUnknownHeld
+}
+
+// RespondToPrompt resolves a held prompt the same way.
+func (d *Driver) RespondToPrompt(id json.RawMessage, answers map[string][]string) error {
+	for _, c := range d.liveClients() {
+		err := c.RespondToPrompt(id, answers)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, acp.ErrUnknownHeld) {
+			return err
+		}
+	}
+	return acp.ErrUnknownHeld
 }

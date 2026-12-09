@@ -89,6 +89,7 @@ func bodyAgentIDChecked(pattern string) bool {
 		"/v1/agent-tasks/",
 		"/v1/agent-threads/",
 		"/v1/agent-active-queues/",
+		"/v1/agent-memories/",
 		"/v1/agents/",
 		"/v1/routines-once/",
 		"/v1/admin/skills/",

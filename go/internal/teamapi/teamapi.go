@@ -173,6 +173,12 @@ type Router struct {
 	// hidden is the user-hidden agents source (nil = nothing hidden).
 	// Set by WithHiddenAgents; read under RLock per request.
 	hidden HiddenAgentStore
+	// attachmentFacts is the dims/thumbhash side-projection source.
+	// Set by WithAttachmentFacts; read under RLock per request.
+	attachmentFacts *AttachmentFacts
+	// instanceTransferSvc is the ONE instance-transfer service
+	// shared by the Router routes and the bridge binary REF seam.
+	instanceTransferSvc *InstanceTransferService
 }
 
 // NewRouter builds the dispatcher for a store. Version is the
@@ -334,6 +340,7 @@ func (r *Router) DispatchQuery(ctx context.Context, method, path string, peer Pe
 		}
 		return errorResult(&Error{Code: "host_error", Message: "internal error", Status: 500})
 	}
+	result = r.applyAttachmentFactsEnrichment(result)
 	return result
 }
 
@@ -437,6 +444,20 @@ func capabilityDefs() []CapabilityDef {
 				{Method: "POST", Path: "/v1/agent-tasks/stop"},
 				{Method: "POST", Path: "/v1/agent-tasks/close"},
 				{Method: "POST", Path: "/v1/agent-tasks/reopen"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "pending-approval-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-approvals/read"},
+			},
+			Announced: false,
+		},
+		{
+			Name: "pending-prompts-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-prompts/list"},
 			},
 			Announced: false,
 		},
@@ -850,6 +871,96 @@ func capabilityDefs() []CapabilityDef {
 				{Method: "POST", Path: "/v1/hermes-import/apply"},
 				{Method: "POST", Path: "/v1/hermes-import/discard"},
 			},
+			Announced: false,
+		},
+		{
+			// Agent memories (agent-memories-v1.ts): page,
+			// selection and inclusion over projection_agent_memories
+			// + agent_memory_selections. Routes are appended by
+			// Router.WithAgentMemories, which flips this entry to
+			// announced. The baseline CRUD
+			// (/v1/agents/{id}/memories[...]) rides along unannounced
+			// (no capability of its own).
+			Name: "agent-memories-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-memories/selection"},
+				{Method: "POST", Path: "/v1/agent-memories/inclusion"},
+				{Method: "POST", Path: "/v1/agent-memories/page"},
+			},
+			Announced: false,
+		},
+		{
+			// Host agent-memory limit (agent-memory-limit-v1.ts):
+			// the per-agent memory count cap preference. Announced
+			// by WithAgentMemories.
+			Name: "agent-memory-limit-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/host/agent-memory-limit"},
+				{Method: "POST", Path: "/v1/admin/host/agent-memory-limit/update"},
+			},
+			Announced: false,
+		},
+		{
+			// Per-agent memory source (agent-memory-source-v1.ts).
+			// PARTIAL: reads and openbot/off updates are served, but
+			// the external app choices (hindsight/mem0) have no MCP
+			// account producer here, so the capability stays
+			// unannounced while the routes answer honestly (400 on
+			// app choices).
+			Name: "agent-memory-source-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/agents/memory-source"},
+				{Method: "POST", Path: "/v1/admin/agents/memory-source/update"},
+			},
+			Announced: false,
+		},
+		{
+			// Per-agent builtin memory toggle
+			// (agent-builtin-memory-v1.ts): the agent's `memory`
+			// flag in agent_json. Announced by WithAgentMemories.
+			Name: "agent-builtin-memory-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/agents/builtin-memory"},
+				{Method: "POST", Path: "/v1/admin/agents/builtin-memory/update"},
+			},
+			Announced: false,
+		},
+		{
+			// Browsing memory preference (browsing-memory-v1.ts):
+			// the {enabled} host setting. Announced by
+			// WithAgentMemories; recording browsing steps needs the
+			// browser host (follow-up).
+			Name: "browsing-memory-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/host/browsing-memory"},
+				{Method: "POST", Path: "/v1/admin/host/browsing-memory/update"},
+			},
+			Announced: false,
+		},
+		{
+			// Memory review interval (memory-review-v1.ts). The
+			// settings routes are served by WithAgentMemories, but
+			// the review job (an LLM pass over the memories) has no
+			// producer in this host, so the capability stays
+			// unannounced: announcing it would advertise a review
+			// that never runs.
+			Name: "memory-review-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/admin/host/memory-review"},
+				{Method: "POST", Path: "/v1/admin/host/memory-review/update"},
+			},
+			Announced: false,
+		},
+		{
+			// Conversation memory changes (memory-changes-v1.ts):
+			// a side-projection attaching memoryChanges to
+			// conversation messages, produced by the turn pipeline.
+			// No HTTP routes and no producer yet (the turn driver
+			// does not report staged memory outcomes), so the
+			// capability stays unannounced. Mutations emit
+			// memories-changed via the WithAgentMemories hook.
+			Name:      "memory-changes-v1",
+			Routes:    []RouteRef{},
 			Announced: false,
 		},
 	}

@@ -15,7 +15,7 @@ import (
 type Service struct {
 	GitHub    *GitHubService
 	Messaging *Registry
-	WhatsApp  *WhatsAppService
+	WhatsApp  *WhatsAppEngineAdapter
 	Channels  *ChannelRouter
 }
 
@@ -32,7 +32,7 @@ const (
 // adds both capabilities (Announced=false) at merge time. Neither
 // capability is announced by this package: see doc.go.
 func Routes(svc *Service) []teamapi.Route {
-	return []teamapi.Route{
+	return append([]teamapi.Route{
 		{Method: "POST", Pattern: "/v1/admin/connectors/github/status", Capability: CapabilityConnectors, Handler: githubStatus(svc)},
 		{Method: "POST", Pattern: "/v1/admin/connectors/github/connect", Capability: CapabilityConnectors, Handler: githubConnect(svc)},
 		{Method: "POST", Pattern: "/v1/admin/connectors/github/cancel", Capability: CapabilityConnectors, Handler: githubCancel(svc)},
@@ -45,20 +45,20 @@ func Routes(svc *Service) []teamapi.Route {
 		{Method: "POST", Pattern: "/v1/admin/connectors/messaging/reconnect", Capability: CapabilityConnectors, Handler: messagingReconnect(svc)},
 		{Method: "POST", Pattern: "/v1/admin/connectors/messaging/enabled", Capability: CapabilityConnectors, Handler: messagingEnabled(svc)},
 		{Method: "POST", Pattern: "/v1/admin/connectors/messaging/orchestrator", Capability: CapabilityConnectors, Handler: messagingOrchestrator(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/overview", Capability: CapabilityWhatsApp, Handler: whatsappOverview(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/link/start", Capability: CapabilityWhatsApp, Handler: whatsappLinkStart(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/link/state", Capability: CapabilityWhatsApp, Handler: whatsappLinkState(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/link/cancel", Capability: CapabilityWhatsApp, Handler: whatsappLinkCancel(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/disconnect", Capability: CapabilityWhatsApp, Handler: whatsappDisconnect(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/reconnect", Capability: CapabilityWhatsApp, Handler: whatsappReconnect(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/enabled", Capability: CapabilityWhatsApp, Handler: whatsappEnabled(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/orchestrator", Capability: CapabilityWhatsApp, Handler: whatsappOrchestrator(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/groups", Capability: CapabilityWhatsApp, Handler: whatsappGroups(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/senders/add", Capability: CapabilityWhatsApp, Handler: whatsappSenderAdd(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/senders/remove", Capability: CapabilityWhatsApp, Handler: whatsappSenderRemove(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/requests/answer", Capability: CapabilityWhatsApp, Handler: whatsappRequestAnswer(svc)},
-		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/own-number", Capability: CapabilityWhatsApp, Handler: whatsappOwnNumber(svc)},
-	}
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/overview", Capability: CapabilityWhatsApp, Handler: whatsappWiringOverview(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/link/start", Capability: CapabilityWhatsApp, Handler: whatsappWiringLinkStart(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/link/state", Capability: CapabilityWhatsApp, Handler: whatsappWiringLinkState(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/link/cancel", Capability: CapabilityWhatsApp, Handler: whatsappWiringLinkCancel(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/disconnect", Capability: CapabilityWhatsApp, Handler: whatsappWiringDisconnect(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/reconnect", Capability: CapabilityWhatsApp, Handler: whatsappWiringReconnect(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/enabled", Capability: CapabilityWhatsApp, Handler: whatsappWiringEnabled(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/orchestrator", Capability: CapabilityWhatsApp, Handler: whatsappWiringOrchestrator(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/groups", Capability: CapabilityWhatsApp, Handler: whatsappWiringGroups(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/senders/add", Capability: CapabilityWhatsApp, Handler: whatsappWiringSenderAdd(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/senders/remove", Capability: CapabilityWhatsApp, Handler: whatsappWiringSenderRemove(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/requests/answer", Capability: CapabilityWhatsApp, Handler: whatsappWiringRequestAnswer(svc.WhatsApp)},
+		{Method: "POST", Pattern: "/v1/admin/connectors/whatsapp/own-number", Capability: CapabilityWhatsApp, Handler: whatsappWiringOwnNumber(svc.WhatsApp)},
+	}, whatsappWiringExtraRoutes(svc.WhatsApp)...)
 }
 
 // decodeObject parses a request body as a JSON object. An empty body
@@ -367,244 +367,5 @@ func messagingOrchestrator(svc *Service) teamapi.Handler {
 			return teamapi.Result{}, err
 		}
 		return ok(map[string]any{"agentId": agentID, "sectionId": sectionID})
-	}
-}
-
-func whatsappOverview(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		if err := emptyBody(req.Body); err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(svc.WhatsApp.Overview())
-	}
-}
-
-func whatsappLinkStart(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		raw, err := decodeObject(req.Body)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		method, err := stringField(raw, "method", 64)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		phoneNumber, err := optionalStringField(raw, "phoneNumber", 32)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		ownNumber, err := boolField(raw, "ownNumber")
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		state, err := svc.WhatsApp.LinkStart(method, phoneNumber, ownNumber)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(state)
-	}
-}
-
-func whatsappLinkState(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		if err := emptyBody(req.Body); err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(svc.WhatsApp.LinkState())
-	}
-}
-
-func whatsappLinkCancel(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		if err := emptyBody(req.Body); err != nil {
-			return teamapi.Result{}, err
-		}
-		svc.WhatsApp.LinkCancel()
-		return ok(map[string]any{})
-	}
-}
-
-func whatsappWorkspaceID(raw map[string]json.RawMessage) (string, error) {
-	return stringField(raw, "workspaceId", 128)
-}
-
-func whatsappDisconnect(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		raw, err := decodeObject(req.Body)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		workspaceID, err := whatsappWorkspaceID(raw)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		if err := svc.WhatsApp.Disconnect(workspaceID); err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(map[string]any{})
-	}
-}
-
-func whatsappReconnect(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		raw, err := decodeObject(req.Body)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		workspaceID, err := whatsappWorkspaceID(raw)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		if err := svc.WhatsApp.Reconnect(workspaceID); err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(map[string]any{})
-	}
-}
-
-func whatsappEnabled(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		raw, err := decodeObject(req.Body)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		workspaceID, err := whatsappWorkspaceID(raw)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		enabled, err := boolField(raw, "enabled")
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		if err := svc.WhatsApp.SetEnabled(workspaceID, enabled); err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(map[string]any{})
-	}
-}
-
-func whatsappOrchestrator(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		if err := emptyBody(req.Body); err != nil {
-			return teamapi.Result{}, err
-		}
-		agentID, sectionID, err := svc.WhatsApp.Orchestrator()
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(map[string]any{"agentId": agentID, "sectionId": sectionID})
-	}
-}
-
-func whatsappGroups(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		raw, err := decodeObject(req.Body)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		workspaceID, err := whatsappWorkspaceID(raw)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		groups, err := svc.WhatsApp.Groups(workspaceID)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(map[string]any{"groups": groups})
-	}
-}
-
-func whatsappSenderAdd(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		raw, err := decodeObject(req.Body)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		workspaceID, err := whatsappWorkspaceID(raw)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		var sender WhatsAppSender
-		if encoded, ok := raw["sender"]; ok {
-			if err := json.Unmarshal(encoded, &sender); err != nil {
-				return teamapi.Result{}, errInvalid("sender must be an object")
-			}
-		} else {
-			return teamapi.Result{}, errInvalid("request body must carry sender")
-		}
-		if utf16Len(sender.ID) > 128 || utf16Len(sender.Name) > 256 {
-			return teamapi.Result{}, errInvalid("sender field is too long")
-		}
-		if err := svc.WhatsApp.AddSender(workspaceID, sender); err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(map[string]any{})
-	}
-}
-
-func whatsappSenderRemove(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		raw, err := decodeObject(req.Body)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		workspaceID, err := whatsappWorkspaceID(raw)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		senderID, err := stringField(raw, "senderId", 128)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		if err := svc.WhatsApp.RemoveSender(workspaceID, senderID); err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(map[string]any{})
-	}
-}
-
-func whatsappRequestAnswer(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		raw, err := decodeObject(req.Body)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		workspaceID, err := whatsappWorkspaceID(raw)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		code, err := stringField(raw, "code", 16)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		approve, err := boolField(raw, "approve")
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		if err := svc.WhatsApp.AnswerRequest(workspaceID, code, approve); err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(map[string]any{})
-	}
-}
-
-func whatsappOwnNumber(svc *Service) teamapi.Handler {
-	return func(ctx context.Context, req teamapi.Request) (teamapi.Result, error) {
-		raw, err := decodeObject(req.Body)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		workspaceID, err := whatsappWorkspaceID(raw)
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		ownNumber, err := boolField(raw, "ownNumber")
-		if err != nil {
-			return teamapi.Result{}, err
-		}
-		if err := svc.WhatsApp.SetOwnNumber(workspaceID, ownNumber); err != nil {
-			return teamapi.Result{}, err
-		}
-		return ok(map[string]any{})
 	}
 }

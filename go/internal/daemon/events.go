@@ -1,10 +1,15 @@
 package daemon
 
 import (
+	"context"
+	"encoding/json"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
 	"github.com/Deivisan/OpenBot-Server/go/internal/hidden"
 	"github.com/Deivisan/OpenBot-Server/go/internal/queue"
 	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
 	"github.com/Deivisan/OpenBot-Server/go/internal/skills"
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
 
 // Changed-event emitters for the remote bridge.
@@ -64,6 +69,7 @@ func (d *Daemon) emitSkillsChanged(agentID string) {
 // scheduler fire. An invalid agent id is logged and dropped, never
 // sent.
 func (d *Daemon) emitRoutinesChanged(agentID string) {
+	d.syncChanged("routines.v1:"+agentID, nil)
 	ev, err := routines.NewChangedEvent(agentID)
 	if err != nil {
 		d.logf("daemon: routines changed: invalid agent id: %v", err)
@@ -74,6 +80,263 @@ func (d *Daemon) emitRoutinesChanged(agentID string) {
 		return
 	}
 	d.logf("daemon: routines changed agent=%s", agentID)
+}
+
+// emitMemoriesChanged broadcasts one `memories-changed` event
+// (`{type, agentId, botId}`) after an agent-memory mutation (the
+// memories surface hook, mirroring emitSkillsChanged). An invalid
+// agent id (empty or over 128 UTF-16 units, the skills-events bound)
+// is logged and dropped, never sent. Without a bridge the event goes
+// to the log.
+func (d *Daemon) emitMemoriesChanged(agentID string) {
+	units := 0
+	for _, r := range agentID {
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	if agentID == "" || units > 128 {
+		d.logf("daemon: memories changed: invalid agent id")
+		return
+	}
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{
+			"type": "memories-changed", "agentId": agentID, "botId": agentID,
+		})
+		return
+	}
+	d.logf("daemon: memories changed agent=%s", agentID)
+}
+
+// emitPendingInput broadcasts an `approval` or `prompt` event when an
+// ACP permission hold appears (pending-approval-v1 / pending-prompts-v1
+// producers in the Bun attention registry). Question holds emit the
+// prompt map flattened with the type; approval holds nest under
+// `approval`, both mirroring the Bun wire shapes.
+func (d *Daemon) emitPendingInput(req *acp.PendingRequest) {
+	if req == nil {
+		return
+	}
+	if req.IsQuestion() {
+		ev := teamapi.WirePendingPrompt(req)
+		ev["type"] = "prompt"
+		if d.remoteGlue != nil {
+			d.remoteGlue.EmitMap(ev)
+			return
+		}
+		d.logf("daemon: pending prompt agent=%s", req.AgentID)
+		return
+	}
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{
+			"type":     "approval",
+			"approval": teamapi.WirePendingApproval(req),
+		})
+		return
+	}
+	d.logf("daemon: pending approval agent=%s", req.AgentID)
+}
+
+// emitAgentInputResolved broadcasts `agent-input-resolved` after a
+// prompt/approval answer resolves its hold. The request id rides the
+// wire verbatim (number stays number, string stays string); the v1
+// projection carries both agentId and botId.
+func (d *Daemon) emitAgentInputResolved(kind string, id json.RawMessage, agentID string) {
+	if agentID == "" {
+		d.logf("daemon: agent input resolved: invalid agent id")
+		return
+	}
+	var rawVal any
+	if err := json.Unmarshal(id, &rawVal); err != nil {
+		d.logf("daemon: agent input resolved: invalid request id: %v", err)
+		return
+	}
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{
+			"type":      "agent-input-resolved",
+			"kind":      kind,
+			"requestId": rawVal,
+			"agentId":   agentID,
+			"botId":     agentID,
+		})
+		return
+	}
+	d.logf("daemon: agent input resolved kind=%s agent=%s", kind, agentID)
+}
+
+// emitAgentNotificationLevelsChanged broadcasts one
+// `agent-notification-levels-changed` event after a member changes
+// notification levels. Without a bridge the event goes to the log.
+func (d *Daemon) emitAgentNotificationLevelsChanged(snapshot teamapi.AgentNotificationLevelsSnapshot) {
+	d.syncChanged("notification-levels.v1", nil)
+	agents := make([]map[string]any, 0, len(snapshot.Agents))
+	for _, e := range snapshot.Agents {
+		agents = append(agents, map[string]any{"agentId": e.AgentID, "level": e.Level})
+	}
+	var server any
+	if snapshot.Server != nil {
+		server = *snapshot.Server
+	}
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{
+			"type":   "agent-notification-levels-changed",
+			"server": server,
+			"agents": agents,
+		})
+		return
+	}
+	d.logf("daemon: agent notification levels changed")
+}
+
+// emitHostTurnLimitsChanged broadcasts `host-turn-limits-changed`
+// after a successful turn-limits update (no payload beyond the type,
+// mirroring Bun PreferenceStore.onChange). Log-only without a bridge.
+func (d *Daemon) emitHostTurnLimitsChanged() {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{"type": "host-turn-limits-changed"})
+		return
+	}
+	d.logf("daemon: host turn limits changed")
+}
+
+// emitWorkflowsChanged broadcasts one `workflows-changed` event
+// (`workflows-v1`: `{type, workflowId}`) after a workflow mutation.
+func (d *Daemon) emitWorkflowsChanged(workflowID string) {
+	d.syncChanged("workflows.v1", nil)
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{
+			"type":       "workflows-changed",
+			"workflowId": workflowID,
+		})
+		return
+	}
+	d.logf("daemon: workflows changed workflow=%s", workflowID)
+}
+
+// emitWorkflowFoldersChanged broadcasts `workflow-folders-changed`.
+func (d *Daemon) emitWorkflowFoldersChanged() {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{"type": "workflow-folders-changed"})
+		return
+	}
+	d.logf("daemon: workflow folders changed")
+}
+
+// emitAgentColorsChanged broadcasts `agent-colors-changed` with the
+// fresh hidden-filtered snapshot (memories-changed pattern).
+func (d *Daemon) emitAgentColorsChanged(snapshot teamapi.AgentColorsSnapshot) {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{
+			"type":   "agent-colors-changed",
+			"agents": snapshot.Agents,
+		})
+		return
+	}
+	d.logf("daemon: agent colors changed")
+}
+
+// emitChatColorsChanged broadcasts `chat-colors-changed` likewise.
+func (d *Daemon) emitChatColorsChanged(snapshot teamapi.ChatColorsSnapshot) {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{
+			"type":    "chat-colors-changed",
+			"agents":  snapshot.Agents,
+			"members": snapshot.Members,
+		})
+		return
+	}
+	d.logf("daemon: chat colors changed")
+}
+
+// emitAgentAccessChanged broadcasts `agent-access-changed {revision}`.
+func (d *Daemon) emitAgentAccessChanged(revision int) {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{
+			"type":     "agent-access-changed",
+			"revision": revision,
+		})
+		return
+	}
+	d.logf("daemon: agent access changed revision=%d", revision)
+}
+
+// emitChannelMemoriesChanged broadcasts `channel-memories-changed`.
+func (d *Daemon) emitChannelMemoriesChanged(channelID string) {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{"type": "channel-memories-changed", "channelId": channelID})
+		return
+	}
+	d.logf("daemon: channel memories changed channel=%s", channelID)
+}
+
+// emitChannelRoutinesChanged broadcasts `channel-routines-changed`.
+func (d *Daemon) emitChannelRoutinesChanged(channelID string) {
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{"type": "channel-routines-changed", "channelId": channelID})
+		return
+	}
+	d.logf("daemon: channel routines changed channel=%s", channelID)
+}
+
+// emitHostAppearance broadcasts `host-appearance`
+// {type, serverId, appearance} after an appearance update.
+func (d *Daemon) emitHostAppearance(appearance *teamapi.ServerAppearance) {
+	var wire any
+	if appearance != nil {
+		var color any
+		if appearance.Color != nil {
+			color = *appearance.Color
+		}
+		wire = map[string]any{"shape": appearance.Shape, "color": color}
+	}
+	serverID := ""
+	if d.cfg.Account != nil {
+		serverID = d.cfg.Account.HostID()
+	}
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{"type": "host-appearance", "serverId": serverID, "appearance": wire})
+		return
+	}
+	d.logf("daemon: host-appearance (no bridge): serverId=%s", serverID)
+}
+
+// emitChannelsChanged broadcasts one `channels-changed` event
+// (`{type, channelId, revision}`) after a channel mutation. Without
+// a bridge the event goes to the log (same pattern as skills).
+func (d *Daemon) emitChannelsChanged(channelID string, revision int64) {
+	d.syncChanged("channels.v1", nil)
+	d.syncChanged("channel-meta.v1:"+channelID, nil)
+	if d.remoteGlue != nil {
+		d.remoteGlue.EmitMap(map[string]any{
+			"type":      "channels-changed",
+			"channelId": channelID,
+			"revision":  revision,
+		})
+		return
+	}
+	d.logf("daemon: channels changed channel=%s revision=%d", channelID, revision)
+}
+
+// syncChanged flushes one sync-v1 collection through the hub to
+// subscribed peers (no-op without hub/bridge).
+func (d *Daemon) syncChanged(name string, keys []string) {
+	if d.syncHub == nil || d.remoteGlue == nil {
+		return
+	}
+	if frames := d.syncHub.Changed(context.Background(), name, keys); len(frames) > 0 {
+		d.remoteGlue.EmitSyncMap(frames)
+	}
+}
+
+func (d *Daemon) syncChangedLog(name string) {
+	if d.syncHub == nil || d.remoteGlue == nil {
+		return
+	}
+	if frames := d.syncHub.ChangedLog(context.Background(), name); len(frames) > 0 {
+		d.remoteGlue.EmitSyncMap(frames)
+	}
 }
 
 // emitQueueChanged broadcasts one `queue-changed` event
@@ -90,7 +353,15 @@ func (d *Daemon) emitQueueChanged(agentID string, snap queue.Snapshot) {
 		return
 	}
 	if d.remoteGlue != nil {
-		d.remoteGlue.EmitMap(ev.Map())
+		welcomePending := d.turns != nil && d.turns.IsWelcomePending(agentID)
+		d.remoteGlue.EmitMapForPeers(ev.Map(), func(fresh map[string]any, peer teamapi.PeerContext) map[string]any {
+			wired := teamapi.WireQueueChangedForPeer(fresh, peer)
+			wired = teamapi.WireQueueEventWelcomeForPeer(wired, welcomePending, peer)
+			if m, ok := wired.(map[string]any); ok {
+				return m
+			}
+			return fresh
+		})
 		return
 	}
 	d.logf("daemon: queue changed agent=%s deliveries=%d", agentID, len(snap.Deliveries))
@@ -104,6 +375,7 @@ func (d *Daemon) emitQueueChanged(agentID string, snap queue.Snapshot) {
 // the log. The hook fires from Store.Set only when the membership
 // actually changed, so a no-op set emits nothing (Bun parity).
 func (d *Daemon) emitHiddenAgentsChanged(snapshot []hidden.Entry) {
+	d.syncChanged("hidden-agents.v1", nil)
 	ev, err := hidden.NewChangedEvent(snapshot)
 	if err != nil {
 		d.logf("daemon: hidden agents changed: invalid snapshot: %v", err)

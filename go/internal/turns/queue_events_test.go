@@ -55,7 +55,9 @@ func TestDriverEmitsQueueChangedOnMutations(t *testing.T) {
 
 	// Direct runtime enqueues are not driver mutations: no event.
 	e1 := queue.NewEntry("d-1", "m-1", "first", nil)
+	e1.ThreadID = "th1"
 	e2 := queue.NewEntry("d-2", "m-2", "second", nil)
+	e2.ThreadID = "th1"
 	rt.Enqueue(ctx, "a1", e1)
 	rt.Enqueue(ctx, "a1", e2)
 	if rec.count() != 0 {

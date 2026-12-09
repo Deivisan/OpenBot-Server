@@ -80,8 +80,10 @@ func TestInitializeAndSessionNewParams(t *testing.T) {
 	if init["protocolVersion"] != 1 {
 		t.Fatalf("protocolVersion = %v", init["protocolVersion"])
 	}
-	if caps, ok := init["clientCapabilities"].(map[string]any); !ok || len(caps) != 0 {
+	if caps, ok := init["clientCapabilities"].(map[string]any); !ok || len(caps) != 1 {
 		t.Fatalf("clientCapabilities = %v", init["clientCapabilities"])
+	} else if meta, ok := caps["_meta"].(map[string]any); !ok || meta[ChildSessionUpdatesCapabilityMeta] != true {
+		t.Fatalf("clientCapabilities._meta = %v, want child-session-updates advertise only (no fs/terminal)", caps["_meta"])
 	}
 	info, _ := init["clientInfo"].(map[string]any)
 	if info["name"] != "openbot-go-hostd" || info["version"] != "test" {

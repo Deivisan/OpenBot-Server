@@ -14,9 +14,9 @@ import (
 // pageColumns is the message row projection of the Rust host.
 const pageColumns = "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json"
 
-// pageVisibleFilter is the visibility filter of the chat pages: only
-// user/assistant/agent authors, no thought rows, no empty text.
-const pageVisibleFilter = "author IN ('user', 'assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> ''"
+// Chat-page visibility (user/assistant/agent authors, no thought
+// rows, no empty text, no welcome markers) is enforced by
+// projectMessageRow; the store listers stay raw.
 
 // readVisibleFilter is the unread filter: like the page filter but only
 // assistant/agent authors and no commentary rows.
@@ -60,10 +60,16 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		return nil
 	}
 	var parsed struct {
-		Text string `json:"text"`
+		Text     string `json:"text"`
+		ItemType string `json:"itemType"`
 	}
 	if row.MessageJSON != "" {
 		_ = json.Unmarshal([]byte(row.MessageJSON), &parsed)
+	}
+	if parsed.ItemType == AgentWelcomeItemType {
+		// The welcome setup message is a hidden user row (Bun
+		// never projects it as a chat bubble).
+		return nil
 	}
 	text := truncateChars(parsed.Text, 50000)
 	if text == "" {
@@ -92,6 +98,7 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		turnID := row.TurnID
 		message.TurnID = &turnID
 	}
+	message.Subagents = SubagentsFromMessageJSON(row.MessageJSON)
 	return message
 }
 

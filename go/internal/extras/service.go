@@ -46,6 +46,12 @@ type Service struct {
 	// consulted on every read, so hide/unhide reflects on the next
 	// snapshot without rewiring. The daemon wires it in AttachAdmin.
 	HiddenAgents func(agentID string) bool
+	// OnAgentsChanged, when set, fires after an install (marketplace
+	// or template) or an import apply (agent import or Hermes)
+	// creates an agent — the `agents-changed` broadcast (issue #29;
+	// Bun emits it on every agent create). It never fires on a failed
+	// install/import. Nil means no broadcast.
+	OnAgentsChanged func()
 	// KnownAgentIDs is the roster order (used by move-agent).
 	KnownAgentIDs []string
 	// FileAgent reports the owner of a file id for library placement.
@@ -342,7 +348,12 @@ func (s *Service) handleInstallMarketplace(ctx context.Context, req Request) (an
 	if err := decodeBody(req.Body, &input); err != nil {
 		return nil, err
 	}
-	return InstallFromMarketplace(s.Gate, s.Installer, input)
+	result, err := InstallFromMarketplace(s.Gate, s.Installer, input)
+	if err != nil {
+		return nil, err
+	}
+	s.notifyAgentsChanged()
+	return result, nil
 }
 
 func (s *Service) handleInstallTemplate(ctx context.Context, req Request) (any, error) {
@@ -350,7 +361,12 @@ func (s *Service) handleInstallTemplate(ctx context.Context, req Request) (any, 
 	if err := decodeBody(req.Body, &input); err != nil {
 		return nil, err
 	}
-	return InstallFromTemplate(s.Gate, s.Installer, input)
+	result, err := InstallFromTemplate(s.Gate, s.Installer, input)
+	if err != nil {
+		return nil, err
+	}
+	s.notifyAgentsChanged()
+	return result, nil
 }
 
 func (s *Service) handleImportStage(ctx context.Context, req Request) (any, error) {
@@ -393,6 +409,7 @@ func (s *Service) handleImportApply(ctx context.Context, req Request) (any, erro
 		return nil, err
 	}
 	_ = s.Staged.Delete(body.Token)
+	s.notifyAgentsChanged()
 	return result, nil
 }
 
@@ -452,6 +469,7 @@ func (s *Service) handleHermesApply(ctx context.Context, req Request) (any, erro
 		return nil, err
 	}
 	_ = s.Staged.Delete(input.Token)
+	s.notifyAgentsChanged()
 	return result, nil
 }
 

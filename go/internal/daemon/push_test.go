@@ -145,7 +145,7 @@ func TestPushRelayWithAccountToken(t *testing.T) {
 		logMu.Unlock()
 	}
 
-	svc, err := newPushWithAccount(t.TempDir(), logf, &fakePushAccount{hostID: "host-1", token: "machine-token-1"})
+	svc, err := newPushWithAccount(t.TempDir(), logf, &fakePushAccount{hostID: "host-1", token: "machine-token-1"}, nil, nil)
 	if err != nil {
 		t.Fatalf("newPushWithAccount: %v", err)
 	}
@@ -189,7 +189,7 @@ func TestPushRelayWithoutAccount(t *testing.T) {
 
 	// No account: the service keeps the honest error — no host id, no
 	// token, no relay call, and a "credential is unavailable" warning.
-	svc, err := newPushWithAccount(t.TempDir(), logf, nil)
+	svc, err := newPushWithAccount(t.TempDir(), logf, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("newPushWithAccount: %v", err)
 	}

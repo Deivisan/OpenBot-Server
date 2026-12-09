@@ -170,8 +170,8 @@ func TestTasksListShape(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if decoded.AgentID != "a1" || decoded.Limit != 1 || len(decoded.Tasks) != 1 {
-		t.Fatalf("tasks list: decoded %+v, want 1 task, limit 1", decoded)
+	if decoded.AgentID != "a1" || decoded.Limit != DefaultHostAgentTaskLimit || len(decoded.Tasks) != 1 {
+		t.Fatalf("tasks list: decoded %+v, want 1 task, limit %d", decoded, DefaultHostAgentTaskLimit)
 	}
 	if decoded.Tasks[0].ID != "t1" || decoded.Tasks[0].Title != title || decoded.Tasks[0].State != "closed" {
 		t.Fatalf("tasks list: task %+v, want id t1 title %q state closed", decoded.Tasks[0], title)

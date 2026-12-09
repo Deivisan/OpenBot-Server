@@ -20,10 +20,12 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
@@ -68,14 +70,20 @@ type Daemon struct {
 
 	speech     *voice.SpeechService
 	connectors *connectors.Service
-	push       *push.Service
-	notices    *NoticeProducer
-	queue      *queue.Runtime
-	routines   *routines.Store
-	vault      *vault.Vault
-	files      *files.Store
-	turns      *turns.Driver
-	scheduler  *routines.Scheduler
+	// whatsAppEngine is the WhatsApp engine (nil until
+	// wireWhatsAppEngine); shut down in Close.
+	whatsAppEngine *connectors.WhatsAppEngine
+	push           *push.Service
+	notices        *NoticeProducer
+	// feedbackProducer posts feedback cards (no bridge event in
+	// the Bun headless; log-only sink until projection lands).
+	feedbackProducer *turns.FeedbackCardProducer
+	queue            *queue.Runtime
+	routines         *routines.Store
+	vault            *vault.Vault
+	files            *files.Store
+	turns            *turns.Driver
+	scheduler        *routines.Scheduler
 
 	// remoteGlue is the Signal bridge (nil when Config.Account is nil).
 	remoteGlue *remote.Glue
@@ -89,6 +97,21 @@ type Daemon struct {
 	// loopback HTTP and is announced in every per-turn ACP
 	// client's session/new mcpServers.
 	mcpBridge *mcp.Server
+
+	// channelProducer pumps channel send commands (nil when the
+	// channels send surface is not wired); memoryReview runs the
+	// memory-review passes on the persisted interval (nil = off).
+	channelProducer  *teamapi.ChannelProducer
+	memoryReview     *teamapi.MemoryReviewJob
+	workflowProducer *teamapi.WorkflowRunProducer
+
+	// syncHub serves the sync-v1 tables transport (nil until
+	// AttachAdmin wires it); workflowStore/channelStore keep the
+	// New()-local stores reachable for the hub producers.
+	syncHub       *teamapi.SyncHub
+	workflowStore *teamapi.WorkflowStore
+	channelStore  *teamapi.ChannelStore
+	agentTables   *teamapi.AgentDataTables
 
 	// ctx is the daemon lifetime: the queue drain workers and the
 	// routines scheduler loop run under it, and Close cancels it.
@@ -147,11 +170,18 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	d.sqlStore = teamapi.NewSQLStore(db)
 	d.router = teamapi.NewRouter(d.sqlStore, cfg.Version)
+	// Manifest entries that stay unannounced until their producers
+	// activate (subagents folding wired in turns/acp; vault-skip
+	// projection waits on takeover holds). Declaring registers the
+	// def without announcing anything.
+	d.router.DeclareSubagentsCapability()
+	d.router.DeclareBrowserVaultSkipCapability()
 
 	// ACP client (shared, long-lived): the session-settings producer
 	// reads its configOptions snapshot and applies overrides through
 	// it. It spawns nothing until first use.
 	d.acp = acp.NewFromEnv(cfg.Version)
+	d.acp.Env = append(d.acp.Env, teamapi.AgentProcessVariable+"=1")
 	d.router.WithSessionSettings(&teamapi.SessionSettings{
 		ACP:   d.acp,
 		Store: d.sqlStore,
@@ -192,7 +222,22 @@ func New(cfg Config) (*Daemon, error) {
 		// per-turn client's session/new. The messaging tools
 		// resolve answer files against the work dir.
 		svc.Messaging.WorkDir = cfg.WorkDir
-		d.mcpBridge = mcp.New("openbot", cfg.Version, svc.Messaging.MessagingMCPTools(), d.logf)
+		// Shared agent tables (agent-data.db): one instance serves
+		// the admin shared-tables routes and the agent MCP tools.
+		// Per-turn agent identity is threaded by the MCP identity
+		// hook (mcp_identity); calls on the shared token carry no
+		// identity and execute/delete refuse honestly.
+		mcpTools := svc.Messaging.MessagingMCPTools()
+		if tables, terr := teamapi.OpenAgentDataTables(filepath.Join(userData, "Shared")); terr != nil {
+			d.logf("daemon: shared tables unavailable: %v", terr)
+		} else {
+			d.agentTables = tables
+			attachedShared := d.router.WithSharedTables(teamapi.SharedTablesDeps{Tables: tables})
+			d.logf("daemon: shared tables attached: %v", attachedShared)
+			mcpTools = append(mcpTools, tables.AgentTablesMCPTools(mcp.AgentIdentityResolver)...)
+		}
+		d.mcpBridge = mcp.New("openbot", cfg.Version, mcpTools, d.logf)
+		d.mcpBridge.EnableAgentIdentity()
 		// Opaque connection ids (messaging-<uuid>) are resolved
 		// against the SQL store: the seam must be wired before
 		// Messaging.Load so restored connections adopt their
@@ -229,16 +274,8 @@ func New(cfg Config) (*Daemon, error) {
 			// The Slack handler is synchronous in the read loop
 			// (lookup + record only, fast); Discord goes in a
 			// goroutine like Telegram.
-			svc.Messaging.SlackReady = ing.SlackAvailable
-			svc.Messaging.DiscordReady = ing.DiscordAvailable
-			svc.Messaging.DiscordCall = ing.DiscordCall
-			svc.Messaging.DiscordCallWithFile = ing.DiscordCallWithFile
-			ing.OnSlackDelivery = func(d ingress.SlackDelivery) ingress.SlackAnswer {
-				return svc.Messaging.HandleSlackDelivery(context.Background(), d)
-			}
-			ing.OnDiscordDelivery = func(d ingress.DiscordDelivery) {
-				go svc.Messaging.HandleDiscordDelivery(context.Background(), d)
-			}
+			svc.Messaging.AttachSlackIngress(ing)
+			svc.Messaging.AttachDiscordIngress(ing)
 			d.telegramIngress = ing
 			ing.Acquire() // hold for the host lifetime; Close stops it
 		}
@@ -270,12 +307,19 @@ func New(cfg Config) (*Daemon, error) {
 	// machine token. The registration routes are served via
 	// WithPushRegistration; session/member come from the authenticated
 	// peer, never from the request body.
-	if svc, err := newPushWithAccount(userData, d.logf, cfg.Account); err != nil {
+	activityTracker := teamapi.NewComputerActivityTracker(0, nil)
+	rulesStore := &teamapi.NotificationRulesStore{Path: filepath.Join(userData, teamapi.NotificationRulesFile), Levels: &teamapi.AgentNotificationLevelsStore{Path: filepath.Join(userData, teamapi.AgentNotificationLevelsFile)}}
+	if svc, err := newPushWithAccount(userData, d.logf, cfg.Account, activityTracker.LastUseElsewhere, newPushNotificationRulesGate(rulesStore, cfg.Account)); err != nil {
 		d.logf("daemon: push unavailable: %v", err)
 	} else {
 		d.push = svc
 		d.router.WithPushRegistration(svc)
 		d.router.WithPushThreads(svc)
+		d.router.WithComputerActivity(teamapi.ComputerActivityDeps{
+			Tracker: activityTracker,
+			Phones:  svc.HasRegistrationForMember,
+		})
+		d.router.WithFocusUse(teamapi.FocusUseDeps{}) // nil tracker = headless-parity 404, never announced
 	}
 
 	// Queue runtime (SQLite mirror) and routines store.
@@ -285,10 +329,95 @@ func New(cfg Config) (*Daemon, error) {
 		return found, err
 	})
 	d.router.WithRoutinesOnce(d.routines, d.emitRoutinesChanged)
-
+	d.router.WithRoutinesRecurring(d.routines, d.emitRoutinesChanged)
+	// Channels base (L2): SQLite store mirroring Bun migration 0018,
+	// membership existence checked against the agents table.
+	channelStore := teamapi.NewChannelStore(db, func(ctx context.Context, id string) (bool, error) {
+		_, found, err := d.sqlStore.Agent(ctx, id)
+		return found, err
+	})
+	d.channelStore = channelStore
+	d.router.WithChannels(teamapi.ChannelsDeps{
+		Store:     channelStore,
+		OnChanged: d.emitChannelsChanged,
+	})
+	// Conversation extensions: message delete (agent/task/channel),
+	// unread-from cursor, turn-retry routes on a nil driver seam
+	// (honest 400 until the turns lane produces requeue).
+	d.router.WithMessageDelete(teamapi.MessageDeleteDeps{
+		Store:    d.sqlStore,
+		Channels: channelStore,
+		OnChannelChanged: func(id string, rev int64) {
+			d.emitChannelsChanged(id, rev)
+		},
+	})
+	d.router.WithConversationUnreadFrom(d.sqlStore)
+	d.router.WithThreadExtensions(d.sqlStore)
+	d.router.WithThreadFiles(d.turns)
+	d.router.WithThreadReplies(d.turns)
+	// Instance transfer (safe halves only): summary/manifest/stage/
+	// discard serve; apply refuses honestly (owner decision pending).
+	d.router.WithInstanceTransfer(teamapi.InstanceTransferDeps{
+		Store:      d.sqlStore,
+		UserData:   userData,
+		AppVersion: cfg.Version,
+		TempDir:    os.TempDir(),
+	})
+	d.router.WithTurnRetry(d.sqlStore, nil)
 	// File-transfer store, before the turn driver: the driver resolves
 	// attachment drafts for turns with files.
 	d.files = files.New(userData)
+
+	// Storage extras (L3): disk/user-files/channel-files announce now;
+	// preview/dims/thumbhash/ranges/inline producers ride the bridge
+	// binary seam (coordinator follow-up, announced only then).
+	d.router.WithStorageExtras(teamapi.StorageExtrasDeps{
+		DataRoot: userData,
+		Home:     os.Getenv("HOME"),
+		Channels: channelStore,
+		Files:    d.files,
+	})
+
+	// Workflows core (L5): SQLite store mirroring Bun migration 0046
+	// + paused; folders over the versioned JSON file. workflows-v1
+	// stays unannounced until the runner lands (pause + folders on).
+	workflowStore := teamapi.NewWorkflowStore(db)
+	d.workflowStore = workflowStore
+	d.router.WithWorkflows(teamapi.WorkflowsDeps{
+		Store:     workflowStore,
+		OnChanged: d.emitWorkflowsChanged,
+	})
+	workflowFolders, ferr := teamapi.LoadWorkflowFolders(userData)
+	if ferr != nil {
+		d.logf("daemon: workflow folders: %v (serving empty)", ferr)
+	}
+	d.router.WithWorkflowFolders(teamapi.WorkflowFoldersDeps{
+		Store:     workflowFolders,
+		Workflows: workflowStore,
+		OnChanged: d.emitWorkflowFoldersChanged,
+	})
+	if workflowCipher, cerr := store.EnsureCipher(store.KeyPath(userData)); cerr != nil {
+		d.logf("daemon: workflow runner unavailable: %v", cerr)
+	} else {
+		d.workflowProducer = d.router.WithWorkflowRuns(teamapi.WorkflowRunsDeps{
+			Store: workflowStore,
+			Runner: teamapi.NewWorkflowSatelliteRunner(teamapi.WorkflowSatelliteDeps{
+				Agent:   workflowTurnAdapter{driver: d.turns},
+				Answers: teamapi.NewWorkflowStoreAnswerSource(workflowStore),
+				Outputs: teamapi.NewWorkflowStoreOutputPoster(teamapi.WorkflowStoreOutputPosterDeps{Store: workflowStore}),
+				TitleOf: func(workflowID string) string {
+					detail, found, err := workflowStore.Detail(context.Background(), workflowID)
+					if err != nil || !found {
+						return ""
+					}
+					return detail.Summary.Title
+				},
+			}),
+			Cipher:    workflowCipher,
+			OnChanged: d.emitWorkflowsChanged,
+			Logf:      d.logf,
+		})
+	}
 
 	// Turn driver: one ACP turn per agent, serving the task, queue and
 	// messages routes, the queue drain worker (Runner) and the routines
@@ -316,17 +445,24 @@ func New(cfg Config) (*Daemon, error) {
 		// d.acp.
 		NewClient: func() *acp.Client {
 			c := acp.NewFromEnv(cfg.Version)
+			c.Env = append(c.Env, teamapi.AgentProcessVariable+"=1")
 			if d.mcpBridge != nil {
 				c.WithMCPServers(d.mcpBridge.Servers())
 			}
-			if d.connectors != nil {
-				c.OnPending = d.connectors.Messaging.HandlePendingApproval
+			c.OnPending = func(req *acp.PendingRequest) {
+				if d.connectors != nil {
+					d.connectors.Messaging.HandlePendingApproval(req)
+				}
+				d.emitPendingInput(req)
 			}
 			return c
 		},
 		Emit: func(ev turns.Event) {
 			if d.notices != nil {
 				d.notices.OnTurnEvent(d.ctx, ev)
+			}
+			if d.memoryReview != nil && ev.Type == "turn-completed" && ev.Status == turns.StatusCompleted && !ev.Quiet {
+				d.memoryReview.NoteTurnEnded(ev.AgentID, true, false)
 			}
 			if d.remoteGlue != nil {
 				d.remoteGlue.EmitTurnEvent(ev)
@@ -337,6 +473,78 @@ func New(cfg Config) (*Daemon, error) {
 		Logf: d.logf,
 	})
 	d.router.WithTurnDriver(d.turns)
+	d.router.WithWelcomeNaming(d.turns)
+	d.turns.AttachThreadReadsChangedHook(d.emitThreadReadsChanged)
+	d.turns.AttachSyncMessageAppendedHook(d.emitSyncMessageAppended)
+	d.router.WithThreadReadsEvents(d.sqlStore, teamapi.CombineThreadReadsObservers(
+		d.turns,
+		teamapi.NewSyncConversationReadsObserver(d.syncChanged),
+	))
+	d.feedbackProducer = turns.NewFeedbackCardProducer(d.sqlStore)
+	d.feedbackProducer.AttachFeedbackCardHook(d.emitFeedbackCard)
+	if d.mcpBridge != nil {
+		d.turns.AttachMCPIdentityHook(d.mcpBridge.TurnMCPIdentityHook())
+	}
+	d.router.WithQueueHoldGate()
+	// Channels send producer: pumps channel commands through the
+	// turns driver on the channel-thread seam; announces
+	// channel-chats-v1 only with the runner plugged (here).
+	d.router.WithChannelSettings(teamapi.ChannelSettingsDeps{
+		Store:             channelStore,
+		OnMemoriesChanged: d.emitChannelMemoriesChanged,
+		OnRoutinesChanged: d.emitChannelRoutinesChanged,
+	})
+	d.channelProducer = d.router.WithChannelsSend(teamapi.ChannelsSendDeps{
+		Store:     channelStore,
+		Runner:    channelTurnRunner{driver: d.turns},
+		OnChanged: d.emitChannelsChanged,
+		Logf:      d.logf,
+	})
+	// Pending inputs (pending-approval-v1 / pending-prompts-v1): the
+	// turns driver aggregates the per-turn ACP holds; appearances emit
+	// approval/prompt events (same chain as the client OnPending) and
+	// answers emit agent-input-resolved.
+	// Usage/credits (L5 lane): media-approval-credits preference file
+	// announces; usage-credits list stays unannounced until the
+	// providers lane wires a usage snapshot producer.
+	d.router.WithUsageCredits(teamapi.UsageCreditsDeps{Dir: d.userData})
+	// Providers/MCP gated (L4): parity with Bun headless — 400 named
+	// refusals under the opencode-only lock; model-sources announced.
+	d.router.WithProvidersGated(teamapi.ProvidersGatedDeps{})
+	d.router.WithMCPAdmin(teamapi.MCPAdminDeps{})
+	d.router.WithPendingInputs(d.turns,
+		func(req *acp.PendingRequest) {
+			if d.connectors != nil {
+				d.connectors.Messaging.HandlePendingApproval(req)
+			}
+			d.emitPendingInput(req)
+		},
+		func(kind string, id json.RawMessage, agentID string) {
+			d.emitAgentInputResolved(kind, id, agentID)
+		})
+	// Attention queue (misc L5): waits from the same pending holds +
+	// finished-unread threads from the store.
+	d.router.WithAttentionQueue(teamapi.AttentionQueueDeps{Store: d.sqlStore, Pending: d.turns})
+	// Voice transcription (voice-transcription-v1): the service reads
+	// cloud keys from userData; model/language come from env until a
+	// voice-preference loader exists (Bun defaults mirrored). Without
+	// keys the service still constructs and answers named 409s.
+	voiceModel := os.Getenv("OPENBOT_VOICE_MODEL_ID")
+	if voiceModel == "" {
+		voiceModel = "parakeet-tdt-0.6b-v3"
+	}
+	voiceLang := os.Getenv("OPENBOT_VOICE_LANGUAGE")
+	if voiceLang == "" {
+		voiceLang = "automatic"
+	}
+	if vsvc, err := voice.NewService(voice.ServiceConfig{UserData: d.userData, ModelID: voiceModel, Language: voiceLang}, nil); err != nil {
+		d.logf("daemon: voice transcription unavailable: %v", err)
+	} else {
+		d.router.WithVoiceTranscription(vsvc)
+	}
+	// Browser honest-empty (L6): queries serve empty shapes, actions
+	// refuse with the headless host's exact texts (Bun parity).
+	d.router.WithBrowserEmpty()
 	// Telegram transport: inbound messages run one orchestrator
 	// turn through the driver. Connectors are wired before the
 	// turns exist in New, so this assignment lives here.
@@ -361,6 +569,10 @@ func New(cfg Config) (*Daemon, error) {
 		d.connectors.Messaging.TurnInterrupt = func(ctx context.Context, agentID string) bool {
 			return d.turns.Interrupt(agentID)
 		}
+		// WhatsApp engine: same seams as the messaging registry
+		// above, built here because the turn driver did not exist
+		// when newConnectors ran. Load restores linked sessions.
+		d.wireWhatsAppEngine(d.connectors, d.connectors.WhatsApp)
 	}
 	d.turns.AttachQueue(d.queue, func(agentID string) queue.Hooks {
 		return queue.Hooks{
@@ -402,7 +614,34 @@ func New(cfg Config) (*Daemon, error) {
 	d.scheduler = routines.NewScheduler(d.routines, d.turns)
 	d.scheduler.OnChanged = d.emitRoutinesChanged
 	d.router.WithRoutinesTest(d.scheduler)
+	if cipher, cerr := store.EnsureCipher(store.KeyPath(userData)); cerr != nil {
+		d.logf("daemon: routines webhook events unavailable: %v", cerr)
+	} else {
+		webhookStore := routines.NewWebhookStore(d.routines, cipher, nil, d.turns, d.emitRoutinesChanged)
+		tester := teamapi.NewRoutinesEventTester(d.scheduler, webhookStore)
+		d.router.WithEventsRoutines(teamapi.EventsRoutinesDeps{
+			Webhooks: webhookStore, Schedules: d.routines, Tester: tester,
+		})
+	}
 	go d.scheduler.Loop(d.ctx)
+
+	// Memory-review job: interval-counted background review passes
+	// over agent memories (runner = quiet one-shot turns).
+	memoryLimitStore := teamapi.MemoryLimitStoreInDir(userData)
+	d.memoryReview = teamapi.NewMemoryReviewJob(teamapi.MemoryReviewJobDeps{
+		Runner: teamapi.MemoryReviewRunnerFunc(func(ctx context.Context, agentID, prompt string) (string, error) {
+			return d.turns.RunOnceAgent(ctx, agentID, prompt, turns.RunOptions{Quiet: true})
+		}),
+		Memories:          d.sqlStore,
+		Store:             d.sqlStore,
+		ReviewStore:       teamapi.MemoryReviewIntervalStore(userData),
+		Limit:             func() int { return memoryLimitStore.Load() },
+		OnMemoriesChanged: d.emitMemoriesChanged,
+		Logf:              d.logf,
+	})
+	if err := d.memoryReview.Start(d.ctx); err != nil {
+		d.logf("daemon: memory review job: %v", err)
+	}
 
 	// Vault (obk1 local store). Its admin routes do not exist in the
 	// Router yet; the admin dispatcher lane serves them. The
@@ -411,6 +650,7 @@ func New(cfg Config) (*Daemon, error) {
 		d.logf("daemon: vault unavailable: %v", err)
 	} else {
 		d.vault = v
+		d.vault.OnChanged(d.emitVaultChanged)
 	}
 
 	// Remote bridge: built when an account client is injected. Without
@@ -426,6 +666,8 @@ func New(cfg Config) (*Daemon, error) {
 			Logf:    d.logf,
 		})
 		if d.remoteGlue != nil {
+			d.remoteGlue.SetPeerCapabilitiesHook(d.turns.NoteClientCapabilities)
+			d.remoteGlue.SetInstanceBinary(d.router.InstanceTransferSvc())
 			d.remoteGlue.Start()
 		}
 	} else {
@@ -454,8 +696,19 @@ func (d *Daemon) Close() {
 			d.telegramIngress.Stop()
 		}
 		if d.mcpBridge != nil {
+			d.mcpBridge.RevokeAllTurnTokens()
 			_ = d.mcpBridge.Close()
 		}
+		if d.channelProducer != nil {
+			d.channelProducer.Close()
+		}
+		if d.memoryReview != nil {
+			d.memoryReview.Stop()
+		}
+		if d.agentTables != nil {
+			_ = d.agentTables.Close()
+		}
+		d.shutdownWhatsAppEngine()
 		if d.cancel != nil {
 			d.cancel()
 		}
@@ -490,7 +743,7 @@ func newConnectors(userData string) (*connectors.Service, error) {
 	)
 	registry := connectors.NewRegistry()
 	registry.CredentialStore = connectors.NewFileMessagingCredentialStore(cipher, userData)
-	whatsapp := connectors.NewWhatsAppService()
+	whatsapp := connectors.NewWhatsAppEngineAdapter(nil)
 	return &connectors.Service{
 		GitHub:    github,
 		Messaging: registry,

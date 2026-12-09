@@ -35,6 +35,10 @@ func conversationPage(store Store) Handler {
 		if err != nil {
 			return Result{}, err
 		}
+		readState, err := pageReadStateMap(ctx, store, threadID)
+		if err != nil {
+			return Result{}, err
+		}
 		emptyPage := func() map[string]any {
 			thread := any(nil)
 			if threadID != "" {
@@ -48,11 +52,7 @@ func conversationPage(store Store) Handler {
 				"messages":     []ConversationMessage{},
 				"references":   map[string]any{},
 				"pageInfo":     map[string]any{"hasOlder": false, "olderCursor": nil},
-				"readState": map[string]any{
-					"unreadCount":          0,
-					"firstUnreadMessageId": nil,
-					"throughMessageId":     nil,
-				},
+				"readState":    readState,
 			}
 		}
 		if threadID == "" {
@@ -228,9 +228,9 @@ func pageResult(ctx context.Context, store Store, agentID, threadID string, revi
 			olderCursor = items[0].message.ID
 		}
 	}
-	var through any
-	if len(messages) > 0 {
-		through = messages[len(messages)-1].ID
+	readState, err := pageReadStateMap(ctx, store, threadID)
+	if err != nil {
+		return Result{}, err
 	}
 	return Result{Status: http.StatusOK, Body: map[string]any{
 		"botId":        agentID,
@@ -240,11 +240,7 @@ func pageResult(ctx context.Context, store Store, agentID, threadID string, revi
 		"messages":     messages,
 		"references":   references,
 		"pageInfo":     map[string]any{"hasOlder": hasOlder, "olderCursor": olderCursor},
-		"readState": map[string]any{
-			"unreadCount":          0,
-			"firstUnreadMessageId": nil,
-			"throughMessageId":     through,
-		},
+		"readState":    readState,
 	}}, nil
 }
 

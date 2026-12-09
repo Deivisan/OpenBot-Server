@@ -7,7 +7,9 @@ import (
 )
 
 // listTasks serves POST /v1/agent-tasks/list `{agentId}` ->
-// `{agentId, tasks, limit}` with `limit` = 1. Only live (unarchived)
+// `{agentId, tasks, limit}` with `limit` resolved per agent
+// (agentTaskListLimit: the agent's taskLimit, else the default 4;
+// 1 for a provider without concurrent turns). Only live (unarchived)
 // tasks, newest first, capped at 50 by the store. Unknown agent answers
 // 404 `agent_not_found`; a database that predates the registry table
 // lists as empty. The body must carry exactly `agentId`, mirroring the
@@ -28,10 +30,14 @@ func listTasks(store Store) Handler {
 		if tasks == nil {
 			tasks = []Task{}
 		}
+		limit, err := agentTaskListLimit(ctx, store, agentID)
+		if err != nil {
+			return Result{}, err
+		}
 		return Result{Status: http.StatusOK, Body: map[string]any{
 			"agentId": agentID,
 			"tasks":   tasks,
-			"limit":   1,
+			"limit":   limit,
 		}}, nil
 	}
 }

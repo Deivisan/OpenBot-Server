@@ -20,7 +20,7 @@ import (
 // lane): replace the `newPush(userData, d.logf)` call with
 // `newPushWithAccount(userData, d.logf, cfg.Account)` and delete newPush.
 // cfg.Account is remote.Account, which carries MachineToken.
-func newPushWithAccount(userData string, logf func(string, ...any), acc remote.Account) (*push.Service, error) {
+func newPushWithAccount(userData string, logf func(string, ...any), acc remote.Account, lastUseElsewhere func(memberID, sessionID string) (int64, bool), rulesGate push.RulesGate) (*push.Service, error) {
 	relay := &push.CentralRelay{
 		BaseURL: os.Getenv("OPENBOT_CENTRAL_RELAY_URL"),
 		MachineToken: func(ctx context.Context, hostID string) (string, error) {
@@ -42,7 +42,9 @@ func newPushWithAccount(userData string, logf func(string, ...any), acc remote.A
 			}
 			return acc.HostID()
 		},
-		Logger: pushLogger{logf: logf},
+		LastUseElsewhere: lastUseElsewhere,
+		Logger:           pushLogger{logf: logf},
+		Rules:            rulesGate,
 	})
 	if err != nil {
 		return nil, err

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/Deivisan/OpenBot-Server/go/internal/account"
 	"github.com/Deivisan/OpenBot-Server/go/internal/extras"
 	"github.com/Deivisan/OpenBot-Server/go/internal/hidden"
 	"github.com/Deivisan/OpenBot-Server/go/internal/skills"
@@ -44,6 +45,7 @@ func (d *Daemon) AttachAdmin() error {
 		return err == nil && found
 	}
 	svc.KnownAgentIDs = d.knownAgentIDs()
+	svc.OnAgentsChanged = d.emitAgentsChanged
 	svc.AgentSource = func(agentID string) (extras.TemplateAgent, bool) {
 		raw, found, err := d.sqlStore.Agent(context.Background(), agentID)
 		if err != nil || !found {
@@ -79,12 +81,166 @@ func (d *Daemon) AttachAdmin() error {
 	// router's per-request hidden filter. The router owns the store
 	// reference, so no daemon field is needed; AttachAdmin runs once.
 	store := hidden.Load(d.userData)
-	store.OnChanged = d.emitHiddenAgentsChanged
+	store.OnChanged = d.emitHiddenAgentsChangedAgents
 	// The extras service filters hidden agents out of the sidebar
 	// layout and pins snapshots; the predicate is live, so a hide or
 	// unhide reflects on the next read.
 	svc.HiddenAgents = store.IsHidden
 	d.router.WithHiddenAgents(store)
+	// Attachment binary REF seam (preview/range/inline) + facts
+	// enrichment (dims/thumbhash): announced only with the wiring.
+	attachedBinaryREF := d.router.WithAttachmentBinaryREF()
+	d.logf("daemon: attachment binary REF attached: %v", attachedBinaryREF)
+	attachedFacts := d.router.WithAttachmentFacts(teamapi.NewAttachmentFacts(d.files))
+	d.logf("daemon: attachment facts attached: %v", attachedFacts)
+	// Host key rotation safe halves (status/prepare/validate);
+	// execution awaits owner decision, capability never announced.
+	d.router.WithHostKeyRotation(teamapi.HostKeyRotationDeps{Dir: d.userData})
+	// sync-v1 hub + transport: producers over the stores above;
+	// announced only with the bridge attached to serve it.
+	d.syncHub = d.router.WithSync(teamapi.SyncHubDeps{
+		Store:              d.sqlStore,
+		Hidden:             store,
+		Extras:             svc,
+		NotificationLevels: &teamapi.AgentNotificationLevelsStore{Path: filepath.Join(d.userData, teamapi.AgentNotificationLevelsFile)},
+		Workflows:          d.workflowStore,
+		Routines:           d.routines,
+		Channels:           d.channelStore,
+	})
+	if d.remoteGlue != nil {
+		d.remoteGlue.SetSyncTransport(d.syncHub, func(string) map[string]bool { return store.HiddenSet() })
+		d.router.AnnounceSync()
+		d.logf("daemon: sync-v1 attached")
+	}
+	// Agent memories (agent-memories-v1 cluster, lane L1): CRUD +
+	// selection/inclusion over the SQL store, preference files in
+	// userData; mutations broadcast memories-changed.
+	attachedMemories := d.router.WithAgentMemories(teamapi.AgentMemoriesDeps{
+		Store:    d.sqlStore,
+		Memories: d.sqlStore,
+		Dir:      d.userData,
+		OnMemoriesChanged: func(id string) {
+			d.emitMemoriesChanged(id)
+		},
+	})
+	d.logf("daemon: agent memories attached: %v", attachedMemories)
+	if d.memoryReview != nil && d.router.WithMemoryReviewJob(d.memoryReview) {
+		d.logf("daemon: memory review attached: %v", []string{teamapi.MemoryReviewCapability})
+	}
+	attachedVaultImport := d.router.WithVaultImport(d.vault)
+	d.logf("daemon: vault import attached: %v", attachedVaultImport)
+	// Agent instructions + task-limit (agent-instructions-v1 /
+	// agent-task-limit-v1) and usage-limit routes on seams (no
+	// producer yet: honest empty list / 400 switch, unannounced).
+	attachedInstructions := d.router.WithAgentInstructions(teamapi.AgentInstructionsDeps{
+		Store:   d.sqlStore,
+		WorkDir: d.cfg.WorkDir,
+	})
+	d.logf("daemon: agent instructions attached: %v", attachedInstructions)
+	attachedTaskLimit := d.router.WithAgentTaskLimit(teamapi.AgentTaskLimitDeps{Store: d.sqlStore})
+	d.logf("daemon: agent task-limit attached: %v", attachedTaskLimit)
+	attachedUsageLimit := d.router.WithAgentUsageLimit(teamapi.AgentUsageLimitDeps{Store: d.sqlStore})
+	d.logf("daemon: agent usage-limit attached: %v", attachedUsageLimit)
+	// Agent settings part 2 (backup models, speed/fast-mode,
+	// notification levels): store-backed settings; notification
+	// levels broadcast on change.
+	attachedSettings2 := d.router.WithAgentSettings2(teamapi.AgentSettings2Deps{
+		Agents: d.sqlStore,
+		Model:  d.sqlStore,
+		Dir:    d.userData,
+		OnNotificationLevelsChanged: func(snapshot teamapi.AgentNotificationLevelsSnapshot) {
+			d.emitAgentNotificationLevelsChanged(snapshot)
+		},
+	})
+	d.logf("daemon: agent settings 2 attached: %v", attachedSettings2)
+	// Notification rules (notification-rules-v1): routes + the
+	// same store instance the push gate reads (announced only
+	// together with the push wiring in daemon.New).
+	notifRulesStore := d.router.WithNotificationRules(teamapi.NotificationRulesDeps{
+		Store:  d.sqlStore,
+		Dir:    d.userData,
+		Levels: &teamapi.AgentNotificationLevelsStore{Path: filepath.Join(d.userData, teamapi.AgentNotificationLevelsFile)},
+	})
+	d.logf("daemon: notification rules attached: %v", notifRulesStore != nil)
+	// Host admin core (L3): timezone / turn-limits / agent-limit
+	// settings in userData preference files. Identity updater plumbed
+	// from the account client when present (typed-nil guard: only a
+	// real client becomes the updater, announcing host-admin-v1).
+	var hostIdentity teamapi.HostIdentityUpdater
+	var hostAppearance teamapi.HostAppearanceUpdater
+	if c, ok := d.cfg.Account.(*account.Client); ok && c != nil {
+		identityWriter := account.NewIdentityWriter(c)
+		hostIdentity = identityWriter
+		hostAppearance = identityWriter
+	}
+	attachedHostAdmin := d.router.WithHostAdmin(teamapi.HostAdminDeps{
+		Dir:                     d.userData,
+		Store:                   d.sqlStore,
+		Identity:                hostIdentity,
+		OnHostTurnLimitsChanged: d.emitHostTurnLimitsChanged,
+	})
+	d.logf("daemon: host admin attached: %v", attachedHostAdmin)
+	attachedHostAppearance := d.router.WithHostAppearance(teamapi.HostAppearanceDeps{
+		Updater:                 hostAppearance,
+		OnHostAppearanceChanged: d.emitHostAppearance,
+	})
+	d.logf("daemon: host appearance attached: %v", attachedHostAppearance)
+	// Machine resources + background processes (L3): real /proc
+	// sampling and left-process discovery over the roster.
+	attachedHostResources := d.router.WithHostResources(teamapi.MachineResourcesDeps{
+		Dir: d.userData,
+	})
+	d.logf("daemon: machine resources attached: %v", attachedHostResources)
+	attachedBackgroundProcesses := d.router.WithBackgroundProcesses(teamapi.BackgroundProcessesDeps{
+		ListAgents: func(ctx context.Context) ([]teamapi.BackgroundAgent, error) {
+			raws, err := d.sqlStore.ListAgents(ctx)
+			if err != nil {
+				return nil, err
+			}
+			agents := make([]teamapi.BackgroundAgent, 0, len(raws))
+			for _, raw := range raws {
+				var row struct {
+					ID            string `json:"id"`
+					WorkspacePath string `json:"workspacePath"`
+				}
+				if err := json.Unmarshal(raw, &row); err != nil || row.ID == "" {
+					continue
+				}
+				agents = append(agents, teamapi.BackgroundAgent{ID: row.ID, WorkspacePath: row.WorkspacePath})
+			}
+			return agents, nil
+		},
+	})
+	d.logf("daemon: background processes attached: %v", attachedBackgroundProcesses)
+	// Local servers: registry read + create/delete writers over the
+	// Bun registry file (announces only with cipher + all routes).
+	attachedLocalServers := d.router.WithLocalServersWrite(teamapi.LocalServersWriteDeps{Dir: d.userData})
+	d.logf("daemon: local servers attached: %v", attachedLocalServers)
+	// Host personality (settings + prompt consumer share one store).
+	personalityStore := &teamapi.HostPersonalityStore{Path: filepath.Join(d.userData, teamapi.HostPersonalityPreferenceFile)}
+	attachedPersonality := d.router.WithHostPersonality(teamapi.HostPersonalityDeps{Store: personalityStore})
+	d.turns.AttachPersonality(personalityStore)
+	d.logf("daemon: host personality attached: %v", attachedPersonality)
+	// Host signal home (L3): no list/current/setter producer exists in
+	// account/remote yet, so deps stay nil: routes answer honest 400
+	// unsupported and the capability stays off (see signal_home.go).
+	attachedSignalHome := d.router.WithHostSignalHome(teamapi.HostSignalHomeDeps{})
+	d.logf("daemon: host signal home attached: %v", attachedSignalHome)
+	// Agent appearance/access/defaults (settings part 3): colors,
+	// new-chat flag, host settings, plan-card, admin flags, pending
+	// runtime, access levels + defaults files. Change events bridge.
+	attachedAppearance := d.router.WithAgentAppearance(teamapi.AgentAppearanceDeps{
+		Store:                d.sqlStore,
+		OnAgentColorsChanged: d.emitAgentColorsChanged,
+		OnChatColorsChanged:  d.emitChatColorsChanged,
+	})
+	d.logf("daemon: agent appearance attached: %v", attachedAppearance)
+	attachedAccessDefaults := d.router.WithAgentAccessDefaults(teamapi.AgentAccessDefaultsDeps{
+		Settings:             d.sqlStore,
+		Dir:                  d.userData,
+		OnAgentAccessChanged: d.emitAgentAccessChanged,
+	})
+	d.logf("daemon: agent access/defaults attached: %v", attachedAccessDefaults)
 	if d.remoteGlue != nil {
 		// The sidebar-folders REF serves the real extras layout;
 		// without it the glue falls back to the empty snapshot.

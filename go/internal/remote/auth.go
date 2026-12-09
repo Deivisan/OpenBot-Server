@@ -126,6 +126,7 @@ func (g *Glue) handleAuthComplete(peerID string, frame map[string]any) {
 	p.nextSeq = 1
 	sessionID := p.sessionID
 	g.mu.Unlock()
+	g.syncPeerAuthenticated(peerID)
 
 	// The session's path is back: a connected, not-away phone drops
 	// held events (it saw them in the app). Nil push = no-op.

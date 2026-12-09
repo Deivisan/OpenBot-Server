@@ -33,6 +33,7 @@ type TurnDriver interface {
 	StartTask(ctx context.Context, agentID, text, clientMessageID string) (Task, error)
 	SendTask(ctx context.Context, agentID, taskID, text, clientMessageID string) (map[string]any, error)
 	StopTask(ctx context.Context, agentID, taskID string) error
+	CloseTask(ctx context.Context, agentID, taskID string) error
 	SendMessage(ctx context.Context, agentID, text string, timeout time.Duration) (turnID, status, reply string, err error)
 	// SendMessageWithFiles is SendMessage with attachment drafts: the
 	// driver resolves them (404 attachment_not_found, 400
@@ -109,6 +110,8 @@ func (r *Router) WithTurnDriver(d TurnDriver) {
 			r.routes[i].Handler = sendTask(d)
 		case "/v1/agent-tasks/stop":
 			r.routes[i].Handler = stopTask(d)
+		case "/v1/agent-tasks/close":
+			r.routes[i].Handler = closeTaskDriver(d)
 		case "/v1/agent-thread-queue/list":
 			r.routes[i].Handler = listThreadQueue(d)
 		case "/v1/agent-thread-queue/reorder":

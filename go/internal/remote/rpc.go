@@ -138,8 +138,31 @@ func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path st
 		return g.refAttachmentUpload(query, body, bodyTransferID)
 	}
 	if method == "GET" && strings.HasPrefix(path, "/v1/attachments/") {
+		if id, ok := bridgeBinaryPreviewID(path); ok {
+			return g.refAttachmentPreview(peerID, peer, id)
+		}
 		id := strings.TrimPrefix(path, "/v1/attachments/")
+		if id != "" && !strings.Contains(id, "/") && bridgeBinaryRangeQueryPresent(query) {
+			return g.refAttachmentRange(peerID, peer, id, query)
+		}
 		return g.refAttachmentDownload(peerID, id)
+	}
+	// REF: instance-transfer binary routes (export/stage/upload-chunk/
+	// export-chunk): the Router serves only their JSON siblings; the
+	// binary bodies ride the files channel (stage/upload-chunk) and
+	// result.file (export/export-chunk). Capabilities stay
+	// unannounced until the owner decides apply.
+	if method == "POST" {
+		switch path {
+		case teamapi.InstanceTransferExportRoute:
+			return g.refInstanceTransferExport(peerID, peer, body)
+		case teamapi.InstanceTransferStageRoute:
+			return g.refInstanceTransferStage(peerID, peer, bodyTransferID)
+		case teamapi.InstanceTransferUploadChunkRoute:
+			return g.refInstanceTransferUploadChunk(peerID, peer, query, bodyTransferID)
+		case teamapi.InstanceTransferExportChunkRoute:
+			return g.refInstanceTransferExportChunk(peerID, peer, body)
+		}
 	}
 	// REF: sidebar-folders (the Router only serves the GET read; the
 	// app reads with POST, as in the Bun route module).

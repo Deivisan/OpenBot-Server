@@ -267,6 +267,9 @@ type Options struct {
 	Random func(n int) ([]byte, error)
 	// Logger receives every failure warning; nil uses the standard logger.
 	Logger Logger
+	// Rules, when set, gates delivery by the member's saved
+	// notification rules (notif_rules_push.go); nil = legacy path.
+	Rules RulesGate
 }
 
 // RegistrationStore persists registrations (the Bun store's list/replace).
@@ -309,6 +312,19 @@ type Service struct {
 	registrations map[string]*registration
 	voiceCalls    map[string]voiceCall
 	wg            sync.WaitGroup
+}
+
+// HasRegistrationForMember reports whether any stored registration
+// belongs to the member (computer-activity phones producer).
+func (s *Service) HasRegistrationForMember(memberID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, reg := range s.registrations {
+		if reg.stored.MemberID == memberID {
+			return true
+		}
+	}
+	return false
 }
 
 // New validates opts and returns a Service. Store and Send are required.
@@ -616,7 +632,7 @@ func (s *Service) reachesLocked(reg *registration, n Notice, now int64) bool {
 		if !reg.capabilities[ThreadsCapability] {
 			return false
 		}
-		if stored.ThreadReplies != nil && !*stored.ThreadReplies {
+		if stored.ThreadReplies != nil && !*stored.ThreadReplies && !RulesThreadExempt(s.opts.Rules, reg.capabilities, stored.MemberID, n, now) {
 			return false
 		}
 	}
@@ -649,7 +665,12 @@ func (s *Service) reachesLocked(reg *registration, n Notice, now int64) bool {
 		}
 	}
 	awayAfter := s.opts.AwayAfterMs
-	if awayAfter == 0 {
+	if rulesMS, gated, present := RulesAwayAfter(s.opts.Rules, stored.MemberID, n, now, false); present {
+		if !gated {
+			return true
+		}
+		awayAfter = rulesMS
+	} else if awayAfter == 0 {
 		awayAfter = DefaultAwayAfter.Milliseconds()
 	}
 	var used int64 = -1
@@ -670,6 +691,9 @@ func (s *Service) reachesLocked(reg *registration, n Notice, now int64) bool {
 // retrying on failure and logging the failure when retries run out.
 // A "gone" result removes the registration.
 func (s *Service) sendWithRetry(ctx context.Context, reg *registration, n Notice) {
+	if !s.rulesAllowForSend(s.opts.Rules, reg, n, s.now()) {
+		return
+	}
 	hostID := ""
 	if s.opts.HostID != nil {
 		hostID = s.opts.HostID()

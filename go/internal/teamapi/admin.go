@@ -627,9 +627,7 @@ func vaultCapability(version vaultVersion) string {
 }
 
 func vaultAdminRoutes(v *vault.Vault) []Route {
-	routes := []Route{
-		{Method: "POST", Pattern: "/v1/admin/vault/import", Capability: "vault-import-v1"},
-	}
+	routes := []Route{}
 	for _, version := range []vaultVersion{vaultV1, vaultV2, vaultV3, vaultV4} {
 		prefix := "/v1/admin/vault"
 		if version > 1 {
@@ -725,6 +723,7 @@ func vaultSave(v *vault.Vault, version vaultVersion) Handler {
 		if err != nil {
 			return Result{}, mapVaultErr(err)
 		}
+		notifyVaultChanged(v)
 		return Result{Status: http.StatusOK, Body: wireVaultState(state, version)}, nil
 	}
 }
@@ -752,6 +751,7 @@ func vaultDelete(v *vault.Vault, version vaultVersion) Handler {
 		if err != nil {
 			return Result{}, mapVaultErr(err)
 		}
+		notifyVaultChanged(v)
 		return Result{Status: http.StatusOK, Body: wireVaultState(state, version)}, nil
 	}
 }
@@ -809,6 +809,7 @@ func vaultReset(v *vault.Vault, version vaultVersion) Handler {
 		if err != nil {
 			return Result{}, mapVaultErr(err)
 		}
+		notifyVaultChanged(v)
 		return Result{Status: http.StatusOK, Body: wireVaultState(state, version)}, nil
 	}
 }

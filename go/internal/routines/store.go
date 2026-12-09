@@ -234,7 +234,23 @@ func (s *Store) SaveRoutine(ctx context.Context, agentID, routineID string, inpu
 	if !isCreate {
 		routine, err := s.LoadRoutine(ctx, agentID, routineID)
 		if err != nil {
-			return Routine{}, err
+			if !IsNotFound(err) {
+				return Routine{}, err
+			}
+			// Webhook-owned routine converting to schedule: load
+			// its stored fields bare (routines_events_finish.go)
+			// so the conversion carries them (Bun parity).
+			loaded, found, bareErr := s.loadRoutineBare(ctx, agentID, routineID)
+			if bareErr != nil {
+				return Routine{}, bareErr
+			}
+			// Only a webhook-owned routine converts (no schedule
+			// stored); anything else (a once routine, for example)
+			// keeps the original not-found answer.
+			if !found || loaded.Trigger.Schedule == nil || loaded.Trigger.Schedule["kind"] != "webhook" {
+				return Routine{}, err
+			}
+			routine = loaded
 		}
 		existing = &routine
 		existingSchedule = routine.Trigger.Schedule
@@ -387,6 +403,14 @@ func (s *Store) SaveRoutine(ctx context.Context, agentID, routineID string, inpu
 	if err != nil {
 		return rollback(fmt.Errorf("routines: save trigger: %w", err))
 	}
+	// A webhook-owned routine converting to a schedule revokes its
+	// webhook route (Bun revokeRoutineWebhooks on the conversion
+	// only; saving a webhook routine keeps its route).
+	if existing != nil && existing.Trigger.Schedule != nil && existing.Trigger.Schedule["kind"] == "webhook" && scheduleJSON != nil {
+		if err := revokeRoutineWebhooksTx(ctx, tx, "agent", []string{routineID}, false); err != nil {
+			return rollback(fmt.Errorf("routines: revoke webhook on save: %w", err))
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return rollback(fmt.Errorf("routines: commit: %w", err))
 	}
@@ -415,6 +439,10 @@ func (s *Store) DeleteRoutine(ctx context.Context, agentID, routineID string) er
 	if err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("routines: delete routine: %w", err)
+	}
+	if err := revokeRoutineWebhooksTx(ctx, tx, "agent", []string{routineID}, true); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("routines: revoke webhook on delete: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		_ = tx.Rollback()

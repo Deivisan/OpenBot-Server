@@ -76,6 +76,7 @@ func adminFixture(t *testing.T) (*Router, string, string) {
 		Vault:  v,
 		Extras: svc,
 	})
+	router.WithVaultImport(v)
 	if len(attached) == 0 {
 		t.Fatal("AddAdminRoutes attached nothing")
 	}
@@ -147,7 +148,7 @@ func TestAdminValidateAndCapabilities(t *testing.T) {
 		}
 	}
 	for _, cap := range []string{
-		"vault-import-v1", "agent-publish-v1", "agent-install-v1",
+		"agent-publish-v1", "agent-install-v1",
 		"agent-import-v1", "hermes-import-v1",
 	} {
 		if announced[cap] {

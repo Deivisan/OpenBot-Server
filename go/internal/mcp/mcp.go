@@ -43,6 +43,9 @@ type Server struct {
 	listener net.Listener
 	token    string
 	closed   bool
+	// identity, when enabled, resolves per-turn tokens to agent
+	// identities (mcp_identity.go); nil = shared-token-only mode.
+	identity *IdentityRegistry
 }
 
 // New builds a bridge for one namespace. version is the serverInfo
@@ -93,7 +96,7 @@ func (s *Server) Listen() error {
 	}
 	s.listener = ln
 	go func() {
-		_ = http.Serve(ln, s)
+		_ = http.Serve(ln, s.identityHandler())
 	}()
 	return nil
 }

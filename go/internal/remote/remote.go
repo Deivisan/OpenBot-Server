@@ -80,6 +80,7 @@ type peerState struct {
 	role         string
 
 	authenticated bool
+	caps          []string
 	clientNonce   string
 	hostNonce     string
 	clientPubPEM  string
@@ -117,6 +118,19 @@ type Glue struct {
 	push    *push.Service
 	extras  *extras.Service
 	logf    func(format string, args ...any)
+
+	// onPeerCapabilities, when set, fires with the capability list a
+	// peer claimed on a frame (peerContext). The daemon wires it to
+	// the turn driver so per-turn ACP clients arm permission holds.
+	onPeerCapabilities func(caps []string)
+
+	// syncTransport, when set, consumes sync-v1 event-control frames
+	// on the events channel (sync_transport.go).
+	syncTransport *SyncTransport
+
+	// instanceTransfer, when set, serves the instance-transfer binary
+	// REF routes (instance_binary.go).
+	instanceTransfer InstanceTransferBinaryService
 
 	b bridge
 
@@ -489,6 +503,8 @@ func (g *Glue) OnEvent(ev webrtc.Event) {
 			case []byte:
 				g.handleFileChunk(ev.PeerID, data)
 			}
+		case webrtc.ChannelEvents:
+			g.handleSyncEventsFrame(ev.PeerID, ev.Data)
 		}
 	case webrtc.EventAccountProfileChanged, webrtc.EventAccountServersChanged:
 		// The account client owns re-registration; the glue only logs.
@@ -534,6 +550,7 @@ func (g *Glue) onDisconnected(ev webrtc.Event) {
 	// responses to a dead peer are dropped by Send failing silently.
 	delete(g.peers, ev.PeerID)
 	g.mu.Unlock()
+	g.syncPeerDisconnected(ev.PeerID)
 
 	// The session's path is lost: held events flush to a push.
 	// Nil push or unauthenticated peer (no session) = no-op.

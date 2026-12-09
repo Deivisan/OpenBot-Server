@@ -33,13 +33,14 @@ func TestAttachAdmin(t *testing.T) {
 		"skill-problems-v1", "skills-events-v1", "github-skills-v1",
 		"vault-v1", "vault-v2", "vault-v3", "vault-v4",
 		"dashboard-v1", "sidebar-pins-v1", "sidebar-folders-v1", "library-folders-v1",
+		"vault-import-v1",
 	} {
 		if !announced[cap] {
 			t.Errorf("capability %q not announced: %v", cap, router.Capabilities())
 		}
 	}
 	for _, cap := range []string{
-		"vault-import-v1", "agent-publish-v1", "agent-install-v1",
+		"agent-publish-v1", "agent-install-v1",
 		"agent-import-v1", "hermes-import-v1",
 	} {
 		if announced[cap] {

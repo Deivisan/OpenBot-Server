@@ -79,8 +79,8 @@ func TestConversationPageLatest(t *testing.T) {
 	if body.PageInfo.HasOlder || body.PageInfo.OlderCursor != nil {
 		t.Fatalf("latest: pageInfo %+v, want hasOlder false", body.PageInfo)
 	}
-	if body.ReadState.UnreadCount != 0 || body.ReadState.ThroughMessageID == nil || *body.ReadState.ThroughMessageID != "m3" {
-		t.Fatalf("latest: readState %+v, want unread 0 through m3", body.ReadState)
+	if body.ReadState.UnreadCount != 2 || body.ReadState.ThroughMessageID != nil {
+		t.Fatalf("latest: readState %+v, want unread 2 through nil (stored state)", body.ReadState)
 	}
 	if len(body.References) != 0 {
 		t.Fatalf("latest: references %v, want empty", body.References)

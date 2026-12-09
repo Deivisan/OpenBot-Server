@@ -281,7 +281,7 @@ func strptr(s string) *string { return &s }
 
 // newTestDriverFiles is newTestDriver with the file store wired, so
 // turns can resolve attachment drafts.
-func newTestDriverFiles(t *testing.T, s *teamapi.SQLStore, f *files.Store, mode string) (*Driver, *eventLog) {
+func newTestDriverFiles(t *testing.T, s TurnStore, f *files.Store, mode string) (*Driver, *eventLog) {
 	t.Helper()
 	log := &eventLog{}
 	d := New(Options{

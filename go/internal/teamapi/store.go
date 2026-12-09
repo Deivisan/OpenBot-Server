@@ -259,12 +259,13 @@ func (r MessageRow) OrderKey() OrderKey {
 // messages without text and authors outside user/assistant/agent are
 // never projected.
 type ConversationMessage struct {
-	ID        string  `json:"id"`
-	Text      string  `json:"text"`
-	CreatedAt string  `json:"createdAt"`
-	Author    string  `json:"author"`
-	Status    string  `json:"status"`
-	TurnID    *string `json:"turnId,omitempty"`
+	ID        string                 `json:"id"`
+	Text      string                 `json:"text"`
+	CreatedAt string                 `json:"createdAt"`
+	Author    string                 `json:"author"`
+	Status    string                 `json:"status"`
+	TurnID    *string                `json:"turnId,omitempty"`
+	Subagents []ConversationSubagent `json:"subagents,omitempty"`
 }
 
 // ReadState is one thread's read state (`ConversationReadState`).

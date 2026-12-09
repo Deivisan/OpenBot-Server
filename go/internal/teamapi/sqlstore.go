@@ -255,19 +255,21 @@ func (s *SQLStore) ListTasks(ctx context.Context, agentID string) ([]Task, error
 	if err != nil {
 		return nil, err
 	}
+	queuedByThread, err := s.queuedMessagesByThread(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
 	tasks := make([]Task, 0, len(rows))
 	for _, row := range rows {
 		threadID := rowString(row, "thread_id")
 		if threadID == "" {
 			continue
 		}
-		// Pending deliveries come from the in-memory queue runtime, which
-		// the Go host does not have yet; pending is always false here.
 		_, activeTurnID, err := s.ThreadMeta(ctx, agentID, threadID)
 		if err != nil {
 			return nil, err
 		}
-		tasks = append(tasks, taskFromRow(row, activeTurnID, false))
+		tasks = append(tasks, applyQueuedMessages(taskFromRow(row, activeTurnID, false), queuedByThread[threadID]))
 	}
 	return tasks, nil
 }
@@ -295,11 +297,16 @@ func (s *SQLStore) TaskRow(ctx context.Context, agentID, taskID string) (Task, e
 	if rowString(row, "thread_id") == "" {
 		return Task{}, ErrTaskNotFound
 	}
-	_, activeTurnID, err := s.ThreadMeta(ctx, agentID, rowString(row, "thread_id"))
+	threadID := rowString(row, "thread_id")
+	_, activeTurnID, err := s.ThreadMeta(ctx, agentID, threadID)
 	if err != nil {
 		return Task{}, err
 	}
-	return taskFromRow(row, activeTurnID, false), nil
+	queued, err := s.queuedMessagesForThread(ctx, agentID, threadID)
+	if err != nil {
+		return Task{}, err
+	}
+	return applyQueuedMessages(taskFromRow(row, activeTurnID, false), queued), nil
 }
 
 func (s *SQLStore) CloseTask(ctx context.Context, agentID, threadID string) error {
@@ -585,8 +592,16 @@ func (s *SQLStore) MessageRow(ctx context.Context, threadID, messageID string) (
 	return &row, nil
 }
 
+// threadRowsFilter is the raw row filter of the store listers:
+// thought rows are internal and never listed. Chat visibility
+// (author, empty text, welcome markers) is enforced by the
+// projections (projectMessageRow), so internal consumers (tests,
+// attachment resolution, sync logs, feedback cards) see every
+// persisted row.
+const threadRowsFilter = "message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought'"
+
 func (s *SQLStore) ListMessages(ctx context.Context, threadID string, before *OrderKey, limit int) ([]MessageRow, error) {
-	query := "SELECT " + pageColumns + " FROM projection_thread_messages WHERE thread_id = ? AND " + pageVisibleFilter
+	query := "SELECT " + pageColumns + " FROM projection_thread_messages WHERE thread_id = ? AND " + threadRowsFilter
 	args := []any{threadID}
 	if before != nil {
 		query += " AND (COALESCE(group_start, created_at), COALESCE(group_first, ordinal), COALESCE(group_id, ''), COALESCE(turn_rank, 0), created_at, ordinal, message_id) < (?, ?, ?, ?, ?, ?, ?)"
@@ -612,7 +627,7 @@ func (s *SQLStore) ListMessages(ctx context.Context, threadID string, before *Or
 // order key (nil = from the bottom), mirroring ListMessages with the
 // comparison and the order flipped.
 func (s *SQLStore) ListMessagesFrom(ctx context.Context, threadID string, from *OrderKey, limit int) ([]MessageRow, error) {
-	query := "SELECT " + pageColumns + " FROM projection_thread_messages WHERE thread_id = ? AND " + pageVisibleFilter
+	query := "SELECT " + pageColumns + " FROM projection_thread_messages WHERE thread_id = ? AND " + threadRowsFilter
 	args := []any{threadID}
 	if from != nil {
 		query += " AND (COALESCE(group_start, created_at), COALESCE(group_first, ordinal), COALESCE(group_id, ''), COALESCE(turn_rank, 0), created_at, ordinal, message_id) >= (?, ?, ?, ?, ?, ?, ?)"

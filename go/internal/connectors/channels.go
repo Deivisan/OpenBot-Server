@@ -33,7 +33,7 @@ type Channel struct {
 // delivery to an agent.
 type ChannelRouter struct {
 	registry *Registry
-	whatsapp *WhatsAppService
+	whatsapp WhatsAppMessageSender
 
 	mu       sync.Mutex
 	channels map[string]*Channel
@@ -42,7 +42,7 @@ type ChannelRouter struct {
 // NewChannelRouter builds a router over a messaging registry and the
 // WhatsApp service. Either may be nil when that surface is unused;
 // routing to it then answers an honest error.
-func NewChannelRouter(registry *Registry, whatsapp *WhatsAppService) *ChannelRouter {
+func NewChannelRouter(registry *Registry, whatsapp WhatsAppMessageSender) *ChannelRouter {
 	return &ChannelRouter{
 		registry: registry,
 		whatsapp: whatsapp,
