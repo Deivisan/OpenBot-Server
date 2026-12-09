@@ -69,10 +69,10 @@ func newHistoryDiscordRegistry(t *testing.T, answer func(request map[string]any)
 	return r, id
 }
 
-// discordHistoryFixtureMessage builds one relay listMessages message
+// messagingHistoryDiscordFixtureMessage builds one relay listMessages message
 // (strict decode: snowflake ids, authorIsBot bool, sentAt string,
 // forwarded bool).
-func discordHistoryFixtureMessage(id, authorID, authorName string, bot bool, content, sentAt string) map[string]any {
+func messagingHistoryDiscordFixtureMessage(id, authorID, authorName string, bot bool, content, sentAt string) map[string]any {
 	return map[string]any{
 		"id": id, "authorId": authorID, "authorName": authorName, "authorIsBot": bot,
 		"content": content, "sentAt": sentAt, "forwarded": false,
@@ -179,10 +179,10 @@ func TestMessagingHistorySlack(t *testing.T) {
 func TestMessagingHistoryDiscord(t *testing.T) {
 	channelID := discordTestSnowflake(discordTestBaseMS)
 	messages := []map[string]any{
-		discordHistoryFixtureMessage(
+		messagingHistoryDiscordFixtureMessage(
 			discordTestSnowflake(discordTestBaseMS+2000), discordTestSnowflake(discordTestBaseMS+100), "Deivi", false,
 			"newest", "2026-11-18T00:00:02Z"),
-		discordHistoryFixtureMessage(
+		messagingHistoryDiscordFixtureMessage(
 			discordTestSnowflake(discordTestBaseMS+1000), discordTestSnowflake(discordTestBaseMS+101), "Helper", true,
 			"bot post", "2026-11-18T00:00:01Z"),
 	}
@@ -250,7 +250,7 @@ func TestMessagingHistoryDiscordEmpty(t *testing.T) {
 func TestMessagingHistoryDiscordLeftOut(t *testing.T) {
 	channelID := discordTestSnowflake(discordTestBaseMS)
 	// One message with no content at all: the read leaves it out.
-	blank := discordHistoryFixtureMessage(
+	blank := messagingHistoryDiscordFixtureMessage(
 		discordTestSnowflake(discordTestBaseMS+1000), discordTestSnowflake(discordTestBaseMS+100), "Deivi", false,
 		"   ", "2026-11-18T00:00:01Z")
 	r, id := newHistoryDiscordRegistry(t, func(request map[string]any) (json.RawMessage, error) {
