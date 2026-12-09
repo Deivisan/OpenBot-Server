@@ -274,10 +274,13 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 - **Modelo principal (orquestrador/auditor):** `opencode-go/deepseek-v4.1-flash`
   — forte em repo-scale, correção com compilador no loop e recuperação de
   intenção; é quem compila, revisa e corrige o lote.
-- **Subagentes (`general`/`explore`):** `opencode-go/muse-ember-1.1-free` —
-  tier gratuito, desenhado para volume de subtarefas (worker), custo ~$0.
-- Fixado em [`opencode.jsonc`](opencode.jsonc) na raiz do repo (config de
-  projeto, sobrepõe a global). Lanes de subagente são write-only: o
+- **Subagente de lane:** `go-lane` (`.opencode/agents/go-lane.md`) em
+  `opencode-go/muse-ember-1.1-free` — prompt de sistema versionado no repo,
+  write-only (arquivos novos, prefixo único, gofmt; sem compilar/testar/commitar;
+  linhas do coordenador no relatório). `general` fica bloqueado para o `build`;
+  `explore` segue disponível (read-only) no mesmo modelo barato.
+- Fixado em [`opencode.jsonc`](opencode.jsonc) + `.opencode/agents/go-lane.md`
+  (config de projeto, sobrepõe a global). Lanes de subagente são write-only: o
   orquestrador é quem roda `gofmt`/`go vet`/`go test` e corrige.
 - Resultado observado: Ember entrega volume e documentação bons, mas erra
   aridade/constantes (não compila) e tem ponto cego em nil tipado; DeepSeek
