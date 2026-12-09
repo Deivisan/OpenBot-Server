@@ -4,10 +4,10 @@ Ponto de retomada para continuar do PC. As ondas 6/7 foram commitadas
 (`57e9dcc`/`de68bd6`) e pushadas em `a794947` (`HEAD == origin/go`); a onda 8
 (`docs/lanes/wave-2026-12-09g.md`, 10 lanes sobre `a794947`) está em curso
 sobre essa base. O gate `--full` fechou **verde** na medição da lane
-`gate_verify` (2026-12-09T16:00:24-03:00) com dump real: **253 capabilities**
+`gate_verify` (2026-12-09T16:00:24-03:00) com dump real: **256 capabilities**
 anunciadas (+1 bridge-only, +2 absent markers no log do gate), p9
-**121/135 (89,6%)**, missing 14; p10 **174/194 (89,7%)**, missing 20; extras
-82. Os snapshots 228/243/249/250 abaixo ficam como histórico das auditorias
+**124/135 (91,9%)**, missing 11; p10 **177/194 (91,2%)**, missing 17; extras
+82. Com conta signed-in são **266** (`account_caps_proof`). Os snapshots 228/243/249/250 abaixo ficam como histórico das auditorias
 intermediárias. Ressalva: o HEAD commitado dizia "249 capabilities green"
 (`a794947`) e o dump de 250 (gate-wave7c, 15:58 -03:00) já era pós-close; os
 253 do `gate_verify` foram medidos sobre a árvore **com WIP de lanes irmãs da
