@@ -440,7 +440,13 @@ func (r *Registry) receiveSlackMessage(ctx context.Context, conn *MessagingConne
 	// (Bun "started" activity). A failed post leaves no status
 	// message; the turn still runs.
 	workingID, stopToken := r.postSlackWorking(ctx, driver, conn, agentID, threadID, msg.channelID, msg.replyThreadID, msg.authorID)
+	// The turn's link rides the ambient memory-turn slot while it
+	// runs, so messaging_remember / messaging_forget_memory save
+	// to this workspace's connection (Bun MessagingThreads.tool
+	// receives the link; the Go bridge has no turn identity).
+	r.beginMessagingMemoryTurnFor(ctx, PlatformSlack, conn, agentID, threadID, link, msg.isDirect)
 	turnID, reply, err := run(ctx)
+	r.endMessagingMemoryTurn(agentID, threadID)
 	if !errTelegramTurnBusy(err) {
 		// The turn started (anything but busy): cover the
 		// messages up to this one, like Bun advancing the link

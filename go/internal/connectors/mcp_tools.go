@@ -20,7 +20,7 @@ import (
 // is never advertised, so the agent cannot call it and get a
 // failure it could have avoided.
 //
-// Today those are three tools:
+// Today those are five tools:
 //
 //   - messaging_post — the explicit post (Registry.OutboundPost,
 //     reached through the MCP tool of the same name in Bun).
@@ -30,10 +30,13 @@ import (
 //   - messaging_history — the place read
 //     (Registry.messagingHistoryTool): the newest messages of a
 //     named place, oldest first.
-//     The other messaging tools of the Bun catalog have no Go
-//     producer yet: messaging_remember / messaging_forget_memory
-//     have no agent memories producer. They stay out of the catalog
-//     until a lane builds them.
+//   - messaging_remember — save one short fact about the
+//     workspace, server or chat the turn answers
+//     (Registry.messagingRememberTool): the fact lands in
+//     projection_messaging_memories and every conversation of
+//     the connection sees it.
+//   - messaging_forget_memory — delete one saved fact by id
+//     (Registry.messagingForgetMemoryTool).
 //
 // The Bun description and input schema are copied verbatim (only
 // the Go field names differ): the agent reads the same tool text
@@ -62,9 +65,10 @@ func messagingPostInputSchema() map[string]any {
 // MessagingMCPTools returns the host tools for the local MCP bridge
 // (see internal/mcp). The bridge serves them under the `openbot`
 // namespace, so the agent calls them as openbot.messaging_post,
-// openbot.messaging_list_places, and openbot.messaging_history.
+// openbot.messaging_list_places, openbot.messaging_history,
+// openbot.messaging_remember, and openbot.messaging_forget_memory.
 func (r *Registry) MessagingMCPTools() []mcp.Tool {
-	return []mcp.Tool{
+	tools := []mcp.Tool{
 		{
 			Name:        "messaging_list_places",
 			Description: messagingListPlacesToolDescription,
@@ -90,6 +94,7 @@ func (r *Registry) MessagingMCPTools() []mcp.Tool {
 			},
 		},
 	}
+	return append(tools, r.messagingMemoryTools()...)
 }
 
 // messagingPostTool runs one messaging_post tool call (Bun

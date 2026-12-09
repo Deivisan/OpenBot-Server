@@ -447,7 +447,13 @@ func (r *Registry) receiveDiscordMessage(ctx context.Context, conn *MessagingCon
 	// (Bun "started" activity). A failed post leaves no status
 	// message; the turn still runs.
 	workingID, stopToken := r.postDiscordWorking(ctx, driver, conn, agentID, threadID, msg.channelID, msg.threadKey, msg.authorID)
+	// The turn's link rides the ambient memory-turn slot while it
+	// runs, so messaging_remember / messaging_forget_memory save
+	// to this guild's connection (Bun MessagingThreads.tool
+	// receives the link; the Go bridge has no turn identity).
+	r.beginMessagingMemoryTurnFor(ctx, PlatformDiscord, conn, agentID, threadID, link, msg.isDirect)
 	turnID, reply, err := run(ctx)
+	r.endMessagingMemoryTurn(agentID, threadID)
 	if !errTelegramTurnBusy(err) {
 		// The turn started (anything but busy): the earlier
 		// messages are covered from here on, like Bun

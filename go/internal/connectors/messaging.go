@@ -406,6 +406,19 @@ type Registry struct {
 	// connections adopt their stored rows at boot; nil means the
 	// mapping is process-local only.
 	MessagingConnections MessagingConnectionStore
+	// MessagingMemories is the durable facts table the
+	// messaging_remember / messaging_forget_memory MCP tools save
+	// to (Bun MessagingMemoryStore over
+	// projection_messaging_memories — see messaging_memory.go).
+	// The daemon wires it to the teamapi SQLStore; nil means the
+	// tools fail honestly instead of saving anywhere.
+	MessagingMemories MessagingMemories
+	// memoryTurn is the ambient link of the messaging turn running
+	// now (see messaging_memory.go): the connection its facts
+	// belong to and whether the chat is direct. One slot for the
+	// whole registry — a second turn takes it, and an end only
+	// clears the slot its own turn set.
+	memoryTurn *messagingMemoryTurn
 	// connectionIDs is the in-memory connection-id mapping:
 	// (platform + NUL + workspace) → opaque `messaging-<uuid>`
 	// id, and back. The durable table is the source of truth;
