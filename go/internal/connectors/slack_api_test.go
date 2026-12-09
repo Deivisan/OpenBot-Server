@@ -228,8 +228,18 @@ func connectTestSlackWorkspace(t *testing.T, r *Registry) string {
 
 func TestRegistryDisconnectRevokesSlackToken(t *testing.T) {
 	ctx := context.Background()
+	// Identify runs best-effort on Complete: auth.test and
+	// bots.info answer a valid bot, so it succeeds silently and
+	// the only request under test is the revoke.
 	f := newSlackAPIFixture(t, func(w http.ResponseWriter, r *http.Request, call int) {
-		writeSlackJSON(w, http.StatusOK, `{"ok":true}`)
+		switch r.URL.Path {
+		case "/api/auth.test":
+			writeSlackJSON(w, http.StatusOK, `{"ok":true,"team_id":"T9","user_id":"U9","bot_id":"B9","team":"Acme"}`)
+		case "/api/bots.info":
+			writeSlackJSON(w, http.StatusOK, `{"ok":true,"bot":{"id":"B9","app_id":"A9"}}`)
+		default:
+			writeSlackJSON(w, http.StatusOK, `{"ok":true}`)
+		}
 	})
 	store := &MemoryMessagingCredentialStore{}
 	reg := NewRegistry()
@@ -244,8 +254,14 @@ func TestRegistryDisconnectRevokesSlackToken(t *testing.T) {
 		t.Fatalf("Disconnect: %v", err)
 	}
 	reqs := f.recordedRequests()
-	if len(reqs) != 1 || reqs[0].auth != "Bearer xoxb-9" || reqs[0].path != "/api/auth.revoke" {
-		t.Fatalf("revoke requests = %+v, want one POST /api/auth.revoke with the bot token", reqs)
+	var revokes []slackAPIRequest
+	for _, req := range reqs {
+		if req.path == "/api/auth.revoke" {
+			revokes = append(revokes, req)
+		}
+	}
+	if len(revokes) != 1 || revokes[0].auth != "Bearer xoxb-9" {
+		t.Fatalf("revoke requests = %+v, want one POST /api/auth.revoke with the bot token", revokes)
 	}
 	if got := reg.Overview(PlatformSlack); len(got) != 0 {
 		t.Errorf("after Disconnect Overview = %d, want 0", len(got))
@@ -260,8 +276,16 @@ func TestRegistryDisconnectRevokesSlackToken(t *testing.T) {
 
 func TestRegistryDisconnectRevokeFailureIsBestEffort(t *testing.T) {
 	ctx := context.Background()
+	// Identify answers a valid bot, so only the revoke fails.
 	f := newSlackAPIFixture(t, func(w http.ResponseWriter, r *http.Request, call int) {
-		writeSlackJSON(w, http.StatusOK, `{"ok":false,"error":"invalid_auth"}`)
+		switch r.URL.Path {
+		case "/api/auth.test":
+			writeSlackJSON(w, http.StatusOK, `{"ok":true,"team_id":"T9","user_id":"U9","bot_id":"B9","team":"Acme"}`)
+		case "/api/bots.info":
+			writeSlackJSON(w, http.StatusOK, `{"ok":true,"bot":{"id":"B9","app_id":"A9"}}`)
+		default:
+			writeSlackJSON(w, http.StatusOK, `{"ok":false,"error":"invalid_auth"}`)
+		}
 	})
 	store := &MemoryMessagingCredentialStore{}
 	reg := NewRegistry()
@@ -292,9 +316,17 @@ func TestRegistryDisconnectRevokeFailureIsBestEffort(t *testing.T) {
 
 func TestRegistryDisconnectRevokeTimeoutIsBestEffort(t *testing.T) {
 	ctx := context.Background()
+	// Identify answers fast; only the revoke hangs.
 	f := newSlackAPIFixture(t, func(w http.ResponseWriter, r *http.Request, call int) {
-		time.Sleep(200 * time.Millisecond)
-		writeSlackJSON(w, http.StatusOK, `{"ok":true}`)
+		switch r.URL.Path {
+		case "/api/auth.test":
+			writeSlackJSON(w, http.StatusOK, `{"ok":true,"team_id":"T9","user_id":"U9","bot_id":"B9","team":"Acme"}`)
+		case "/api/bots.info":
+			writeSlackJSON(w, http.StatusOK, `{"ok":true,"bot":{"id":"B9","app_id":"A9"}}`)
+		default:
+			time.Sleep(200 * time.Millisecond)
+			writeSlackJSON(w, http.StatusOK, `{"ok":true}`)
+		}
 	})
 	f.api.httpClient.Timeout = 50 * time.Millisecond
 	reg := NewRegistry()

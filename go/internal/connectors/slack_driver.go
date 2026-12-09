@@ -55,6 +55,7 @@ type SlackDriver struct {
 	botUserID     string
 	botID         string
 	appID         string
+	missingScopes []string // learned by identify; Connection reports them
 	call          slackAPICall
 	logf          func(format string, args ...any)
 }
@@ -69,7 +70,14 @@ func NewSlackDriver(workspaceID, workspaceName, botUserID, botID, appID string, 
 func (d *SlackDriver) Platform() Platform { return PlatformSlack }
 
 // Connection returns the driver's connection shape for the overview.
+// The missing scopes ride with the driver: RegisterDriver replaces
+// the registry connection with this shape, so a driver built without
+// them would silently drop what identify learned.
 func (d *SlackDriver) Connection() MessagingConnection {
+	missing := d.missingScopes
+	if missing == nil {
+		missing = []string{}
+	}
 	return MessagingConnection{
 		WorkspaceID:   d.workspaceID,
 		Platform:      PlatformSlack,
@@ -77,7 +85,7 @@ func (d *SlackDriver) Connection() MessagingConnection {
 		State:         "connected",
 		WorkspaceName: d.workspaceName,
 		BotUserID:     &d.botUserID,
-		MissingScopes: []string{},
+		MissingScopes: missing,
 		Credentials:   "bot",
 	}
 }

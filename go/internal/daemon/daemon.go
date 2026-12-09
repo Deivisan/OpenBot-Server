@@ -224,6 +224,16 @@ func New(cfg Config) (*Daemon, error) {
 		if err := svc.Messaging.Load(context.Background()); err != nil {
 			d.logf("daemon: messaging credentials did not load: %v", err)
 		}
+		// Re-learn the Slack bot id / app id after a restart: the
+		// bot id lives only in memory (Bun does not persist it in
+		// the connection record either — it re-identifies on every
+		// connection start), so without this the ids stay unknown
+		// until the next grant completes. Best-effort, in a
+		// goroutine. context.Background, not d.ctx: the daemon
+		// lifetime context is only created below, with the turn
+		// driver, and the one-shot identify needs no cancellation
+		// (the delivery handlers in this block do the same).
+		go svc.Messaging.IdentifySlackAll(context.Background())
 		d.router.WithConnectors(connectors.Routes(svc))
 	}
 

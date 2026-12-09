@@ -183,7 +183,13 @@ func (r *Registry) slackDriverForLocked(conn *MessagingConnection) *SlackDriver 
 			return api.Call(ctx, token, method, params)
 		}
 	}
-	return NewSlackDriver(conn.WorkspaceID, conn.WorkspaceName, slackBotUserID(conn), r.slackBotIDs[conn.WorkspaceID], r.slackAppIDs[conn.WorkspaceID], call, r.Logf)
+	driver := NewSlackDriver(conn.WorkspaceID, conn.WorkspaceName, slackBotUserID(conn), r.slackBotIDs[conn.WorkspaceID], r.slackAppIDs[conn.WorkspaceID], call, r.Logf)
+	// The driver carries the connection's missing scopes, or
+	// RegisterDriver's Connection rebuild drops what identify
+	// learned (the identify test caught this: the connection came
+	// back with MissingScopes [] after re-registration).
+	driver.missingScopes = conn.MissingScopes
+	return driver
 }
 
 func slackBotUserID(conn *MessagingConnection) string {
