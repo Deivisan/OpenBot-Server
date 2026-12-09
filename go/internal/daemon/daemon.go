@@ -273,6 +273,7 @@ func New(cfg Config) (*Daemon, error) {
 	// their instruction as a normal agent turn through the driver.
 	d.scheduler = routines.NewScheduler(d.routines, d.turns)
 	d.scheduler.OnChanged = d.emitRoutinesChanged
+	d.router.WithRoutinesTest(d.scheduler)
 	go d.scheduler.Loop(d.ctx)
 
 	// Vault (obk1 local store). Its admin routes do not exist in the
