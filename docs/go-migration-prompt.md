@@ -2317,3 +2317,22 @@ Fechado nesta onda:
 Verificado: `gofmt` limpo, `go vet ./...` limpo, `go test ./...` verde.
 **+5 capabilities anunciadas** (`side-question-v1`, `side-question-threads-v1`,
 `subagents-v1`, `whatsapp-read-only-v1`, `whatsapp-every-message-v1`).
+
+### 2026-12-09 — Re-auditoria do inventário pós-onda (287): 107 DONE · 51 PARTIAL · 129 MISSING
+
+Medição refeita a partir do wiring de produção, não de citações manuais: dump do
+daemon real com userData descartável e sem conta (build temporário com build tag
+`invdump`) → **127 capabilities anunciadas e 422 rotas (418 com handler)**; com a
+ponte remota (conta assinada) `sync-v1` também anuncia → **128**. As 4 rotas sem
+handler são o par live-voice honest-400 (decisão do dono).
+
+Denominador 287 (294 − 7 ELECTRON-ONLY): **DONE 107 · PARTIAL 51 · MISSING 129**
+(antes 29/11/247 no commit `c3e91e3`). `docs/go-parity-inventory.md` atualizado em
+§1, §4, §5, cabeçalhos/linhas do §6, §10 (novos top gaps) e notas do §11/§12.
+Overrides manuais documentados: `connectors-v1` e `whatsapp-connector-v1` seguem
+PARTIAL (transporte/smoke), o par live-voice segue PARTIAL (honest-400),
+`quiet-turn-v1` segue PARTIAL (produtor de evento existe, capability não anunciada)
+e `attachment-preview-v1` conta DONE porque o handler vive no dispatch REF remoto
+(`remote/bridge_binary.go:172`), fora da tabela do Router.
+
+Nenhuma mudança de código nesta entrada; só documentação/medição.
