@@ -42,19 +42,19 @@ func (r *Registry) slackDownloadFiles(ctx context.Context, conn *MessagingConnec
 	var total float64
 	for _, file := range inbound {
 		if len(draftIDs) >= slackAttachmentMaxFiles {
-			skipped = append(skipped, missingFile{file.name, fmt.Sprintf("more than %d files", slackAttachmentMaxFiles)})
+			skipped = append(skipped, missingFile{name: file.name, reason: fmt.Sprintf("more than %d files", slackAttachmentMaxFiles)})
 			continue
 		}
 		// The caps use the declared size, like Bun: a file whose
 		// event carries no size (0) passes and the download
 		// enforces the cap while streaming.
 		if file.size > slackAttachmentFileBytes || total+file.size > slackAttachmentTotalBytes {
-			skipped = append(skipped, missingFile{file.name, "too large"})
+			skipped = append(skipped, missingFile{name: file.name, reason: "too large"})
 			continue
 		}
 		id, reason := r.slackDownloadOneFile(ctx, token, file, total)
 		if reason != "" {
-			skipped = append(skipped, missingFile{file.name, reason})
+			skipped = append(skipped, missingFile{name: file.name, reason: reason})
 			continue
 		}
 		draftIDs = append(draftIDs, id)
