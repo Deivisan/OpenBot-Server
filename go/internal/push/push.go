@@ -32,6 +32,11 @@ import (
 	"time"
 )
 
+// ThreadsCapability is the capability a registration must announce for
+// thread notices to reach it (push-notification-threads-v1.ts). The
+// app declares it when it supports thread replies.
+const ThreadsCapability = "push-notification-threads-v1"
+
 // Kind is a push notification kind (push-notification-seal.ts).
 type Kind string
 
@@ -165,8 +170,18 @@ type Viewer struct {
 // called; the daemon re-notifies instead of reusing a stale held count
 // when freshness matters.
 type Notice struct {
-	AgentID          string
-	ThreadID         string // "" means no thread
+	AgentID  string
+	ThreadID string // "" means no thread
+	// Thread marks a notice reporting a turn completed in a thread
+	// (Bun `thread-turn-completed`): only thread notices are subject
+	// to the thread gate in reachesLocked. Notices without a thread
+	// (sign-in, workflow, thread-less errors) are never gated.
+	Thread bool
+	// Routine marks a notice reporting a turn completed by a routine
+	// run (Bun `thread-turn-completed.routine`). Routine notices bypass
+	// the thread gate: the routine was asked to run, so its answer is
+	// wanted even when thread replies are off.
+	Routine          bool
 	Kind             Kind
 	Title            string
 	Body             string
@@ -588,6 +603,23 @@ func (s *Service) reachingLocked(n Notice, now int64) []*registration {
 func (s *Service) reachesLocked(reg *registration, n Notice, now int64) bool {
 	stored := reg.stored
 	value := reg.value
+	// Thread gate (push-notifications.ts target filter): a non-routine
+	// thread notice reaches a registration only when it announced the
+	// threads capability and has not opted out with threadReplies set
+	// to false. It runs first so a gated-out notice is dropped, never
+	// held: the Bun filter runs before #reaches, so a suppressed notice
+	// never becomes a held event to flush later. The Bun
+	// notification-rules exception (rules capability + member rules)
+	// has no producer in this host — there is no rules engine — so it
+	// never applies here.
+	if n.Thread && !n.Routine {
+		if !reg.capabilities[ThreadsCapability] {
+			return false
+		}
+		if stored.ThreadReplies != nil && !*stored.ThreadReplies {
+			return false
+		}
+	}
 	if call, ok := s.voiceCalls[stored.SessionID]; ok {
 		if call.until <= now {
 			delete(s.voiceCalls, stored.SessionID)
