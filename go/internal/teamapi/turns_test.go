@@ -333,7 +333,7 @@ func TestQueueUpdateRoute(t *testing.T) {
 	}
 	// A bad agent id in the path is 400; empty text rides through to
 	// the driver (it decides the empty-text rule, since keep counts).
-	if res := dispatchJSON(t, router, "POST", "/v1/agents/a!b/queue/update",
+	if res := dispatchJSON(t, router, "POST", "/v1/agents/a b/queue/update",
 		`{"deliveryId":"d1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":[]}`); res.Status != 400 {
 		t.Errorf("bad agentId status = %d, want 400", res.Status)
 	}

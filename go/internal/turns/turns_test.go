@@ -1183,10 +1183,12 @@ func TestQueueUpdate(t *testing.T) {
 	intact(t)
 
 	// A tampered draft file fails the hash check and changes nothing.
+	// stageDraft already saved the upload as an attachment, so the
+	// staged upload is gone — tamper through the saved attachment.
 	badID := stageDraft(t, f, "u3", "bad.txt", "text/plain", []byte("good file"))
-	staged, ok := f.Staged(badID)
+	staged, ok := f.Attachment(badID)
 	if !ok {
-		t.Fatal("staged draft missing")
+		t.Fatal("saved draft missing")
 	}
 	if err := os.WriteFile(staged.Path, []byte("tampered"), 0644); err != nil {
 		t.Fatalf("tamper file: %v", err)
