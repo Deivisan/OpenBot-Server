@@ -73,6 +73,14 @@ arquivos e próximo passo.
      otimista (id do cliente vs id do servidor = turnId).
 
 ### B2 — Linha de "pensando" não fecha (Muse) (ALTA)
+- **PROVADO client-side (2026-12-10, turno `7bb4b844…`)**: após
+  `turn-completed` (seq 50) o host serve `activeTurns: []`
+  (`/v1/debug/turns` → `active:[]`, `lastStatus:completed`), DB
+  `active_turn_id` NULL e nenhum snapshot posterior — e mesmo assim o app
+  manteve "pensando" + botão parar ativo. Fix do host aplicado (flag
+  `finished` antes do emit) está verificado no dump; o que falta é no app
+  (`agent-activity.ts`/`turn-thinking.ts`). Workaround: refresh/reabrir o
+  chat limpa o estado preso.
 - **Sintoma**: com **Muse** (sem raciocínio), a linha de "pensando" **não
   fecha** mesmo após a resposta; o turno responde e encerra no host.
 - **Evidência**: `turn-completed` é emitido (seq 101/182). Muse não emite
@@ -89,6 +97,14 @@ arquivos e próximo passo.
   vazio). Se estiver vazio, o problema é 100% client-side.
 
 ### B3 — Texto de raciocínio ao vivo (DeepSeek) inconsistente (MÉDIA)
+- **RESOLVIDO o mistério (2026-12-10, gateway `/v1/debug/peer`)**: o APK
+  (protocolo 10) reivindica **74 claims crus → 329 expandidas e NÃO contém
+  `conversation-delta-item-type-v1`**. Confirmado: o delta ao vivo de
+  pensamento chega sem `itemType` → o app o trata como resposta; o
+  pensamento correto só aparece na página após o refresh (que já serve
+  commentary — K2). Não é bug do host: é capability não reivindicada pelo
+  APK. Opções: (a) aceitar (refresh mostra tudo — comportamento atual,
+  honesto); (b) atualizar o app. Nada a mudar no host.
 - **Sintoma**: o pensamento aparece "só no começo" / some durante o turno;
   às vezes só depois do refresh. A DB tem o commentary correto.
 - **Evidência**: o delta ao vivo de pensamento só leva `itemType:"commentary"`
