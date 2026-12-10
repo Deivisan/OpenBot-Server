@@ -399,8 +399,17 @@ type turnRecord struct {
 	contextTurn *ContextSessionTurn
 	done        chan struct{}
 	result      TurnResult
-	mu          sync.Mutex // guards partial
+	mu          sync.Mutex // guards partial and thought
 	partial     string
+	// thought accumulates the open commentary segment (the agent's
+	// visible reasoning) until a boundary (first answer chunk, a tool
+	// call, or turn end), when it is persisted as one item_type=
+	// commentary row (Bun acp-client #appendThought/#completeThought
+	// parity). thoughtSeg numbers the ids: the first segment is
+	// `${turnId}:thought`, later ones `${turnId}:thought:N`.
+	thought     strings.Builder
+	thoughtSeg  int
+	thoughtOpen bool
 	// memoryChanges accumulates this turn's memory outcomes for
 	// the stamp flushed at finishTurn (memory_changes_apply.go).
 	memoryChanges *teamapi.FeedbackFinalMemoryChangesCollector
@@ -702,6 +711,9 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		if chunk == "" {
 			return
 		}
+		// The first answer chunk closes the open commentary segment
+		// (Bun #completeThought before agent_message_chunk).
+		d.flushThought(rec)
 		rec.mu.Lock()
 		rec.partial += chunk
 		rec.mu.Unlock()
@@ -715,27 +727,42 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 			}
 		}
 	})
-	// Thought chunks (when the provider exposes reasoning text —
-	// Muse models keep theirs private and emit none) stream as a
-	// dedicated thinking delta item, mirroring the Bun buffer's
-	// `${turnId}:thought` item. They never enter the reply text.
+	// Thought chunks (when the provider exposes reasoning text — Muse
+	// models keep theirs private and emit none) accumulate into a
+	// commentary segment and stream as a live thinking delta tagged
+	// itemType=commentary, so the app classifies it as "thinking" and
+	// not as an answer. The segment is persisted at the next boundary
+	// as an item_type=commentary row. They never enter the reply text.
 	client.SetThoughtSink(func(text string) {
-		if text == "" || rec.quiet || d.conversationDelta == nil {
+		if text == "" || rec.quiet {
 			return
 		}
-		source := ConversationDeltaSource{
-			AgentID:   rec.agentID,
-			ThreadID:  rec.threadID,
-			TurnID:    rec.id,
-			MessageID: rec.id + ":thought",
-		}
-		if err := d.conversationDelta.Observe(ctx, source, text); err != nil {
-			d.log("turns: conversation thought chunk dropped: %v", err)
+		rec.mu.Lock()
+		rec.thought.WriteString(text)
+		rec.thoughtOpen = true
+		seg := rec.thoughtSeg
+		rec.mu.Unlock()
+		if d.conversationDelta != nil {
+			source := ConversationDeltaSource{
+				AgentID:   rec.agentID,
+				ThreadID:  rec.threadID,
+				TurnID:    rec.id,
+				MessageID: thoughtMessageID(rec.id, seg),
+				ItemType:  "commentary",
+			}
+			if err := d.conversationDelta.Observe(ctx, source, text); err != nil {
+				d.log("turns: conversation thought chunk dropped: %v", err)
+			}
 		}
 	})
-	// One multiplexed sink: subagent folding (unchanged) plus the
-	// ui-block producer when the daemon attached one.
-	client.SetToolCallSink(d.uiBlockToolCallSink(rec))
+	// One multiplexed sink: close the open commentary segment before a
+	// tool call (Bun #completeThought before tool_call), then the
+	// subagent fold plus the ui-block producer.
+	toolSink := d.uiBlockToolCallSink(rec)
+	client.SetToolCallSink(func(upd acp.ToolCallUpdate) {
+		d.flushThought(rec)
+		toolSink(upd)
+	})
 	client.SetTurnContext(acp.TurnContext{AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Cwd: d.workDir})
 	// Promote a queued pending-runtime switch (the model picker's
 	// save path) before resolving the turn model, so the switch the
@@ -792,6 +819,9 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		status = StatusFailed
 	}
 	if status == StatusCompleted && reply != "" {
+		// Close any open commentary segment before the answer is
+		// persisted, so the thinking rows precede the reply.
+		d.flushThought(rec)
 		// Persist the assistant answer after the turn (best effort,
 		// Rust parity: only when the thread exists and the reply is
 		// non-empty). The files the answer text mentions ride the
@@ -824,6 +854,9 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 // always (quiet runs carry quiet:true and nothing else), plus the
 // `error` retry frame on a non-quiet failure (Rust send_chat parity).
 func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
+	// Flush a commentary segment still open at turn end (Bun
+	// #completeThought at turn completion), on every outcome path.
+	d.flushThought(rec)
 	d.finishSubagents(rec)
 	rec.result = result
 	d.NoteAgentEventsFinalTurnFinished(rec, result.Status)
@@ -855,6 +888,48 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 		text, _ := errEv["message"].(string)
 		d.emitEvent(Event{Type: "error", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Text: text, Code: code, Retry: retry})
 	}
+}
+
+// thoughtMessageID is the commentary row id for one segment: the first
+// segment is `${turnId}:thought`, later ones `${turnId}:thought:N`
+// (Bun acp-client ids, matching the shared DB shape).
+func thoughtMessageID(turnID string, seg int) string {
+	if seg <= 0 {
+		return turnID + ":thought"
+	}
+	return fmt.Sprintf("%s:thought:%d", turnID, seg)
+}
+
+// flushThought persists the open commentary segment as a completed
+// item_type=commentary row and advances to the next segment. It is the
+// Bun #completeThought boundary (before the first answer chunk, on
+// every tool call, and at turn end) and a no-op when nothing is open.
+// Commentary is never invented: it exists only when the provider
+// emitted agent_thought_chunk.
+func (d *Driver) flushThought(rec *turnRecord) {
+	if d == nil || d.store == nil || rec == nil {
+		return
+	}
+	rec.mu.Lock()
+	open := rec.thoughtOpen
+	seg := rec.thoughtSeg
+	text := rec.thought.String()
+	if open {
+		rec.thought.Reset()
+		rec.thoughtOpen = false
+		rec.thoughtSeg++
+	}
+	rec.mu.Unlock()
+	if !open || strings.TrimSpace(text) == "" {
+		return
+	}
+	ctx := context.Background()
+	id := thoughtMessageID(rec.id, seg)
+	if err := d.store.InsertMessage(ctx, rec.threadID, id, rec.id, "assistant", "completed", "commentary", text); err != nil {
+		d.log("turns: insert commentary agent=%s turn=%s: %v", rec.agentID, rec.id, err)
+		return
+	}
+	d.notifySyncMessageAppended(rec.agentID)
 }
 
 // Wait blocks until the turn ends and returns its outcome. When the

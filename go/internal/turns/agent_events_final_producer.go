@@ -281,6 +281,11 @@ func (d *Driver) ObserveAgentEventsFinalToolCall(rec *turnRecord, upd acp.ToolCa
 			hook()
 		}
 	}
+	// Persist the task list as a conversation message too (the chat
+	// plan card), not just the runtime-snapshot planSteps count.
+	if steps, ok := AgentEventsFinalPlanFromToolUpdate(upd); ok {
+		d.persistPlanMessage(rec, steps)
+	}
 }
 
 // NoteAgentEventsFinalTurnFinished applies the Bun failedTurns rule

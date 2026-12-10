@@ -126,7 +126,7 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 	// itemType (final_answer and the other item types stay hidden,
 	// as today). Commentary must carry it: the app keys the
 	// thinking block on itemType "commentary".
-	if parsed.ItemType == RoutExtRoutineQuietAnswerItemType || parsed.ItemType == "commentary" {
+	if parsed.ItemType == RoutExtRoutineQuietAnswerItemType || parsed.ItemType == "commentary" || parsed.ItemType == ConversationPlanItemType {
 		message.ItemType = parsed.ItemType
 	}
 	message.Subagents = SubagentsFromMessageJSON(row.MessageJSON)
