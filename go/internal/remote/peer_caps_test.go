@@ -35,10 +35,10 @@ func TestPeerContextExpandsV10Claims(t *testing.T) {
 	priv, pub := pairPeerWithRole(t, g, "peer-1", "session-1", "owner")
 	authPeer(t, g, br, account, "peer-1", priv, pub)
 
-	// V10 list: absent present (empty) -> baseline claims expand in.
+	// V10 list (baseline marker present, absent omitted on the wire
+	// meaning "claims every baseline"): expansion adds the baseline.
 	req := webrtc.RPCRequest{Payload: webrtc.RPCPayload{
-		Capabilities: []string{"sync-v1"},
-		Absent:       []string{},
+		Capabilities: []string{"sync-v1", "capability-baseline-v1"},
 	}}
 	peer := g.peerContext("peer-1", req)
 	for _, want := range []string{"sync-v1", "agent-hidden-v1", "push-notifications-v1", "host-analytics"} {

@@ -1,6 +1,8 @@
 package remote
 
 import (
+	"slices"
+
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
@@ -42,7 +44,19 @@ func (g *Glue) SetPeerCapabilitiesHook(fn func(caps []string)) {
 // instead of presenting an empty set.
 func (g *Glue) peerContext(peerID string, req webrtc.RPCRequest) teamapi.PeerContext {
 	hasClaims := req.Payload.Absent != nil || len(req.Payload.Capabilities) > 0
-	claimed := teamapi.ExpandV10Claims(req.Payload.Capabilities, req.Payload.Absent)
+	// Bun discrimination (team-webrtc-host-peer.ts): the peer sends
+	// V10 lists only when its capability list carries the
+	// capability-baseline-v1 marker; then absent may be omitted
+	// (meaning "claims every baseline capability"). Without the
+	// marker the list is a plain pre-V10 claim set, taken verbatim.
+	claimed := req.Payload.Capabilities
+	if slices.Contains(claimed, "capability-baseline-v1") {
+		absent := req.Payload.Absent
+		if absent == nil {
+			absent = []string{}
+		}
+		claimed = teamapi.ExpandV10Claims(claimed, absent)
+	}
 	g.mu.Lock()
 	p, ok := g.peers[peerID]
 	if ok && hasClaims {
