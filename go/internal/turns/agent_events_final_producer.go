@@ -206,11 +206,14 @@ func (t *AgentEventsTracker) finalPlanStepOf(agentID, turnID string) (int, int, 
 // --- Driver final state (sync.Map slot, the agent_events precedent) --
 
 type agentEventsFinalState struct {
-	mu           sync.Mutex
-	snapshotHook func()
-	planLive     bool
-	recorder     teamapi.AgentEventsFinalUsageRecorder
-	failedTurns  map[string]string // agentID -> latest failed turnID
+	mu               sync.Mutex
+	snapshotHook     func()
+	snapshotThrottle *SnapshotThrottler
+	planLive         bool
+	recorder         teamapi.AgentEventsFinalUsageRecorder
+	failedTurns      map[string]string // agentID -> latest failed turnID
+	lastStatus       string            // last finished non-quiet turn status
+	lastTurnID       string            // last finished non-quiet turn id
 }
 
 var agentEventsFinalStates sync.Map // *Driver -> *agentEventsFinalState
@@ -245,6 +248,41 @@ func (d *Driver) AttachAgentEventsFinalSnapshotHook(hook func()) {
 	if hook != nil {
 		st.planLive = true
 	}
+}
+
+// AttachAgentEventsFinalSnapshotThrottle registers the
+// runtime-snapshot throttler consulted by
+// ObserveAgentEventsFinalToolCall. Nil detaches (fail-open:
+// ShouldEmit on a nil throttler returns true, today's behavior).
+func (d *Driver) AttachAgentEventsFinalSnapshotThrottle(t *SnapshotThrottler) {
+	if d == nil {
+		return
+	}
+	st := d.agentEventsFinalState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.snapshotThrottle = t
+}
+
+func (d *Driver) snapshotThrottle() *SnapshotThrottler {
+	if d == nil {
+		return nil
+	}
+	st := d.agentEventsFinalState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.snapshotThrottle
+}
+
+// FlushAgentEventsFinalSnapshotThrottle marks any
+// throttler-suppressed plan-step change as emitted (true when one
+// was pending), so throttler state agrees with the
+// turn-completed snapshot the daemon emits unconditionally.
+func (d *Driver) FlushAgentEventsFinalSnapshotThrottle() bool {
+	if d == nil {
+		return false
+	}
+	return d.snapshotThrottle().Flush()
 }
 
 func (d *Driver) agentEventsFinalSnapshotHook() func() {
@@ -306,7 +344,10 @@ func (d *Driver) ObserveAgentEventsFinalToolCall(rec *turnRecord, upd acp.ToolCa
 	}
 	if tracker.ObserveFinalPlanTool(rec.agentID, rec.threadID, rec.id, upd) && !rec.quiet {
 		if hook := d.agentEventsFinalSnapshotHook(); hook != nil {
-			hook()
+			cur, tot, _ := tracker.finalPlanStepOf(rec.agentID, rec.id)
+			if d.snapshotThrottle().ShouldEmit(cur, tot) {
+				hook()
+			}
 		}
 	}
 	// Persist the task list as a conversation message too (the chat
@@ -343,6 +384,21 @@ func (d *Driver) NoteAgentEventsFinalTurnFinished(rec *turnRecord, status string
 	} else {
 		delete(st.failedTurns, rec.agentID)
 	}
+	st.lastStatus = string(status)
+	st.lastTurnID = rec.id
+}
+
+// LastAgentEventsFinalTurn reports the last finished non-quiet turn
+// (status, turn id; "" when none finished yet). It feeds the
+// /v1/debug/turns dump.
+func (d *Driver) LastAgentEventsFinalTurn() (string, string) {
+	if d == nil {
+		return "", ""
+	}
+	st := d.agentEventsFinalState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.lastStatus, st.lastTurnID
 }
 
 // --- snapshot source readers (driver state) ---------------------------
@@ -400,6 +456,12 @@ func (d *Driver) AgentEventsFinalActiveTurns() []teamapi.AgentEventsFinalActiveT
 	d.mu.Unlock()
 	out := []teamapi.AgentEventsFinalActiveTurnRow{}
 	for _, rec := range recs {
+		rec.mu.Lock()
+		finished := rec.finished
+		rec.mu.Unlock()
+		if finished {
+			continue
+		}
 		select {
 		case <-rec.done:
 			continue

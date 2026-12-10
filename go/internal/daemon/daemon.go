@@ -33,6 +33,7 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/acp"
 	"github.com/Deivisan/OpenBot-Server/go/internal/connectors"
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
+	"github.com/Deivisan/OpenBot-Server/go/internal/host"
 	"github.com/Deivisan/OpenBot-Server/go/internal/ingress"
 	"github.com/Deivisan/OpenBot-Server/go/internal/mcp"
 	"github.com/Deivisan/OpenBot-Server/go/internal/push"
@@ -166,6 +167,19 @@ func (d *Daemon) RemoteStatus() remote.Status {
 		return remote.Status{Phase: remote.PhaseUnconfigured}
 	}
 	return d.remoteGlue.Status()
+}
+
+// DebugProbe returns the bridge debug probe, or nil when the bridge
+// is disabled. Its methods are nil-safe, so callers may use the
+// result directly.
+func (d *Daemon) DebugProbe() *remote.DebugProbe {
+	return d.remoteGlue.DebugProbe()
+}
+
+// DebugProvider builds the control-socket debug gateway surface
+// (host.DebugProvider) from the live router, bridge and turn driver.
+func (d *Daemon) DebugProvider() host.DebugProvider {
+	return &debugProvider{d: d}
 }
 
 // UserData is the userData directory the daemon opened.
@@ -712,6 +726,7 @@ func New(cfg Config) (*Daemon, error) {
 				d.memoryReview.NoteTurnEnded(ev.AgentID, true, false)
 			}
 			if ev.Type == "turn-completed" && agentEventsApplyWiring != nil {
+				d.turns.FlushAgentEventsFinalSnapshotThrottle()
 				agentEventsApplyWiring.EmitSnapshot(d.ctx)
 			}
 			if d.remoteGlue != nil {
@@ -726,6 +741,7 @@ func New(cfg Config) (*Daemon, error) {
 	agentEventsApplyWiring = remote.NewAgentEventsApplyWiring(d.turns)
 	agentEventsApplyWiring.ResolveGlue = func() *remote.Glue { return d.remoteGlue }
 	agentEventsApplyWiring.Logf = d.logf
+	d.turns.AttachAgentEventsFinalSnapshotThrottle(turns.NewSnapshotThrottler(time.Second, time.Now))
 	if attachment := d.router.WithPromptsExt(teamapi.PromptsExtDeps{UserAnswerTurnProjector: true}); len(attachment.Announced) > 0 {
 		d.logf("daemon: prompts ext attached: %v", attachment.Announced)
 	}

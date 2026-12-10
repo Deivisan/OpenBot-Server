@@ -133,6 +133,10 @@ type Glue struct {
 	// REF routes (instance_binary.go).
 	instanceTransfer InstanceTransferBinaryService
 
+	// debugProbe records sent events and the last peer's claims for
+	// the Camada 1 debug gateway (debug_probe.go).
+	debugProbe *DebugProbe
+
 	b bridge
 
 	reconnectDelay     time.Duration
@@ -165,17 +169,18 @@ func NewGlue(cfg Config) *Glue {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	g := &Glue{
-		account:  cfg.Account,
-		router:   cfg.Router,
-		files:    cfg.Files,
-		push:     cfg.Push,
-		logf:     cfg.Logf,
-		peers:    make(map[string]*peerState),
-		phase:    PhaseUnconfigured,
-		ctx:      ctx,
-		cancel:   cancel,
-		stopCh:   make(chan struct{}),
-		signalCh: make(chan webrtc.Event, 16),
+		account:    cfg.Account,
+		router:     cfg.Router,
+		files:      cfg.Files,
+		push:       cfg.Push,
+		logf:       cfg.Logf,
+		peers:      make(map[string]*peerState),
+		debugProbe: NewDebugProbe(0),
+		phase:      PhaseUnconfigured,
+		ctx:        ctx,
+		cancel:     cancel,
+		stopCh:     make(chan struct{}),
+		signalCh:   make(chan webrtc.Event, 16),
 	}
 	g.reconnectDelay = cfg.ReconnectDelay
 	if g.reconnectDelay <= 0 {
@@ -236,6 +241,14 @@ func (g *Glue) Status() Status {
 		Peers:       len(g.peers),
 		Message:     g.message,
 	}
+}
+
+// DebugProbe returns the bridge debug probe (nil-receiver safe).
+func (g *Glue) DebugProbe() *DebugProbe {
+	if g == nil {
+		return nil
+	}
+	return g.debugProbe
 }
 
 func (g *Glue) log(format string, args ...any) {

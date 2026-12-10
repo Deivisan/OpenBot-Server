@@ -205,6 +205,7 @@ func run(version string) error {
 		status.RemoteMessage = remoteStatus.Message
 		return status
 	})
+	app.SetDebugProvider(d.DebugProvider())
 	fmt.Fprintf(os.Stderr, "openbot-go-hostd: daemon userData %s, %d capabilities announced\n", d.UserData(), len(d.Router().Capabilities()))
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {

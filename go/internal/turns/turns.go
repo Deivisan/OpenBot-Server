@@ -399,7 +399,8 @@ type turnRecord struct {
 	contextTurn *ContextSessionTurn
 	done        chan struct{}
 	result      TurnResult
-	mu          sync.Mutex // guards partial and thought
+	mu          sync.Mutex // guards partial, thought and finished
+	finished    bool       // set in finishTurn before turn-completed emits (B2)
 	partial     string
 	// thought accumulates the open commentary segment (the agent's
 	// visible reasoning) until a boundary (first answer chunk, a tool
@@ -859,6 +860,9 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	d.flushThought(rec)
 	d.finishSubagents(rec)
 	rec.result = result
+	rec.mu.Lock()
+	rec.finished = true
+	rec.mu.Unlock()
 	d.NoteAgentEventsFinalTurnFinished(rec, result.Status)
 	d.flushMemoryChanges(rec, result)
 	// Clear the active-turn projection BEFORE emitting

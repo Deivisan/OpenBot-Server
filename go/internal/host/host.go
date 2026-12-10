@@ -26,6 +26,9 @@ type App struct {
 
 	runtimeMu sync.RWMutex
 	runtime   func() RuntimeStatus
+
+	debugMu       sync.RWMutex
+	debugProvider DebugProvider
 }
 
 // RuntimeStatus is the live state the daemon reports for the control
@@ -59,6 +62,21 @@ func (a *App) runtimeStatus() *RuntimeStatus {
 	}
 	status := fn()
 	return &status
+}
+
+// SetDebugProvider installs the debug-gateway live-state source
+// (nil = debug routes answer 503). Called once, before serving.
+func (a *App) SetDebugProvider(p DebugProvider) {
+	a.debugMu.Lock()
+	a.debugProvider = p
+	a.debugMu.Unlock()
+}
+
+func (a *App) debugProviderNow() DebugProvider {
+	a.debugMu.RLock()
+	p := a.debugProvider
+	a.debugMu.RUnlock()
+	return p
 }
 
 // New returns an App whose uptime counts from now.
@@ -295,6 +313,9 @@ func (a *App) Handler() http.Handler {
 		"/v1/metrics": a.handleMetrics,
 		"/v1/models":  a.handleModels,
 		"/v1/logs":    a.handleLogs,
+	}
+	for path, handler := range DebugRoutes(a.debugProviderNow()) {
+		routes[path] = handler
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler, ok := routes[r.URL.Path]

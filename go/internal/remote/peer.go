@@ -2,6 +2,7 @@ package remote
 
 import (
 	"slices"
+	"strconv"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
@@ -81,5 +82,8 @@ func (g *Glue) peerContext(peerID string, req webrtc.RPCRequest) teamapi.PeerCon
 	peer.SessionID = p.sessionID
 	peer.MemberID = p.membershipID
 	peer.Role = p.role
+	if hasClaims {
+		g.debugProbe.SetPeer(peerID, peer.SessionID, strconv.Itoa(peerProtocol), req.Payload.Capabilities, claimed)
+	}
 	return peer
 }

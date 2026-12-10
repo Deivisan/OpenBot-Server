@@ -115,6 +115,9 @@ func (g *Glue) sendEvent(peerID string, payload map[string]any) {
 			g.log("evt seq=%d type=%s bytes=%d", seq, typ, len(raw))
 		}
 	}
+	itemType, _ := payload["itemType"].(string)
+	evtType, _ := payload["type"].(string)
+	g.debugProbe.Record(seq, evtType, len(raw), itemType)
 	_ = g.b.Send(peerID, webrtc.ChannelEvents, string(raw))
 }
 

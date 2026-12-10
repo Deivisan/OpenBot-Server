@@ -9,6 +9,7 @@ package teamapi
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 )
@@ -149,10 +150,12 @@ func TestAnalyticsFinalRecordUsageDeltasAndDedupe(t *testing.T) {
 	}
 
 	// Read-back through the analytics reader: same-day totals.
-	// The range includes today (2026-12-09) because startTurn stamps
-	// the activity row with now; the records carry 2026-12-08.
+	// The range end is today UTC because startTurn stamps the
+	// activity row with now; a fixed end date flakes past midnight
+	// (B5: after 21:00 -03 now is the next UTC day, outside a fixed
+	// range, and Turns drops to 0).
 	report, err := sqlStore.AnalyticsExtReport(ctx, AnalyticsExtInput{
-		StartDate: "2026-12-08", EndDate: "2026-12-09", TimeZone: "UTC",
+		StartDate: "2026-12-08", EndDate: time.Now().UTC().Format("2006-01-02"), TimeZone: "UTC",
 	})
 	if err != nil {
 		t.Fatalf("report: %v", err)
