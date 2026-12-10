@@ -107,6 +107,14 @@ func (g *Glue) sendEvent(peerID string, payload map[string]any) {
 	if err != nil {
 		return
 	}
+	// DEBUG (temporary): compact lifecycle log to trace scroll/flicker
+	// and turn closure without dumping payloads.
+	if typ, _ := payload["type"].(string); typ != "" {
+		switch typ {
+		case "turn-started", "turn-completed", "runtime-snapshot", "conversation", "sync-changes":
+			g.log("evt seq=%d type=%s bytes=%d", seq, typ, len(raw))
+		}
+	}
 	_ = g.b.Send(peerID, webrtc.ChannelEvents, string(raw))
 }
 

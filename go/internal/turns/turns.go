@@ -929,7 +929,11 @@ func (d *Driver) flushThought(rec *turnRecord) {
 		d.log("turns: insert commentary agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		return
 	}
-	d.notifySyncMessageAppended(rec.agentID)
+	// Deliberately no notifySyncMessageAppended: commentary segments
+	// flush on every thought→answer/tool boundary, and the sync
+	// contract allows at most two flushes per turn (user + answer).
+	// Notifying per segment floods peers and jumps the chat. The row
+	// is served on the next conversation refresh.
 }
 
 // Wait blocks until the turn ends and returns its outcome. When the

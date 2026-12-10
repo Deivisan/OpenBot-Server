@@ -50,5 +50,9 @@ func (d *Driver) persistPlanMessage(rec *turnRecord, steps []AgentEventsPlanStep
 		d.log("turns: upsert plan agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		return
 	}
-	d.notifySyncMessageAppended(rec.agentID)
+	// No notifySyncMessageAppended here: the sync contract is at most
+	// two flushes per turn (user message + answer), and todowrite can
+	// update mid-turn many times — notifying per update floods peers
+	// with conversation-meta/log flushes and makes the chat reload and
+	// jump. The row is served on the next page refresh (turn-completed).
 }

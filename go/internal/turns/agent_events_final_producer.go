@@ -78,18 +78,27 @@ const agentEventsFinalProvider = "opencode"
 // clears, which can never change the derived step, so reporting
 // "no plan" is observationally identical here.
 func AgentEventsFinalPlanFromToolUpdate(upd acp.ToolCallUpdate) ([]AgentEventsPlanStep, bool) {
-	if upd.Status != "completed" {
-		return nil, false
-	}
 	name := strings.ToLower(strings.TrimSpace(firstNonEmpty(upd.Name, upd.Title)))
 	if name != "todowrite" {
 		return nil, false
 	}
-	metadata := subagentRecordField(subagentRecordValue(upd.RawOutput), "metadata")
-	if metadata == nil {
-		return nil, false
+	// Bun's result shape is rawOutput.metadata.todos (completed update).
+	// The OpenCode ACP this host runs passes the list as the call
+	// argument (rawInput.todos) and only sends pending/in_progress
+	// updates with rawOutput nil, so waiting for a completed rawOutput
+	// never yields a plan. Accept both shapes, on any status.
+	// Bun parses the completed result (rawOutput.metadata.todos); the
+	// OpenCode ACP carries the list in the call argument
+	// (rawInput.todos) on pending/in_progress updates, so fall back to
+	// rawInput for any status when the result shape is absent.
+	var todos []any
+	var ok bool
+	if upd.Status == "completed" {
+		todos, ok = agentEventsPlanTodos(upd.RawOutput)
 	}
-	todos, ok := metadata["todos"].([]any)
+	if !ok {
+		todos, ok = agentEventsPlanTodos(upd.RawInput)
+	}
 	if !ok {
 		return nil, false
 	}
@@ -116,6 +125,25 @@ func AgentEventsFinalPlanFromToolUpdate(upd acp.ToolCallUpdate) ([]AgentEventsPl
 		return nil, false
 	}
 	return steps, true
+}
+
+// agentEventsPlanTodos extracts the todowrite todos array from a tool
+// call value: the Bun result shape rawOutput.metadata.todos, or the
+// OpenCode ACP argument shape rawInput.todos.
+func agentEventsPlanTodos(value any) ([]any, bool) {
+	record, ok := value.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	if metadata, ok := record["metadata"].(map[string]any); ok {
+		if todos, ok := metadata["todos"].([]any); ok {
+			return todos, true
+		}
+	}
+	if todos, ok := record["todos"].([]any); ok {
+		return todos, true
+	}
+	return nil, false
 }
 
 // agentEventsFinalPlanStatus mirrors planStepStatus
@@ -283,8 +311,15 @@ func (d *Driver) ObserveAgentEventsFinalToolCall(rec *turnRecord, upd acp.ToolCa
 	}
 	// Persist the task list as a conversation message too (the chat
 	// plan card), not just the runtime-snapshot planSteps count.
-	if steps, ok := AgentEventsFinalPlanFromToolUpdate(upd); ok {
+	steps, isPlan := AgentEventsFinalPlanFromToolUpdate(upd)
+	if isPlan {
 		d.persistPlanMessage(rec, steps)
+	}
+	// DEBUG (temporary): prove whether a todo tool update reaches the
+	// host and whether the plan parser matched its rawOutput shape.
+	if strings.Contains(strings.ToLower(upd.Name), "todo") || strings.Contains(strings.ToLower(upd.Title), "todo") {
+		d.log("turns: todo-update agent=%s turn=%s name=%q status=%q isPlan=%v rawInput=%.200v rawOutput=%.200v",
+			rec.agentID, rec.id, upd.Name, upd.Status, isPlan, upd.RawInput, upd.RawOutput)
 	}
 }
 
