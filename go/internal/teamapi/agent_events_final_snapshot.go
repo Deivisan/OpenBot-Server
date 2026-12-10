@@ -557,6 +557,21 @@ func AgentEventsFinalProjectSnapshotForPeer(payload map[string]any, peer PeerCon
 	if !agentEventsPeerHas(peer, AgentRuntimeSnapshotsCapability) {
 		return nil
 	}
+	// Normalize to the wire shape regardless of how the caller built the
+	// payload. EmitMapForPeers (broadcast) already JSON round-trips before
+	// calling us, but the runtime-snapshot-request unicast path
+	// (HandleRequest -> EmitMapToPeer) hands over the typed snapshot
+	// ([]AgentEventsFinalLatestMessage, ...). The per-row botId injection
+	// below only understands []any/map[string]any, so without this
+	// normalization the connect snapshot ships agentId-only rows, fails the
+	// client's v1 runtime validator (isV1RuntimeMessage requires botId) as a
+	// malformed event, and drops the peer right after auth.
+	if raw, err := json.Marshal(payload); err == nil {
+		var normalized map[string]any
+		if json.Unmarshal(raw, &normalized) == nil {
+			payload = normalized
+		}
+	}
 	snapshot, _ := payload["snapshot"].(map[string]any)
 	if snapshot == nil {
 		return payload

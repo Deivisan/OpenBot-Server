@@ -202,6 +202,48 @@ func TestAgentEventsFinalProjectorGates(t *testing.T) {
 	}
 }
 
+// TestAgentEventsFinalProjectorInjectsWireBotID pins the unicast
+// (runtime-snapshot-request) path: the projector receives the typed
+// snapshot directly, without the EmitMapForPeers JSON round-trip, and
+// must still emit per-row botId. Without it the client's v1 runtime
+// validator (isV1RuntimeMessage requires botId) rejects the connect
+// snapshot as malformed and drops the peer.
+func TestAgentEventsFinalProjectorInjectsWireBotID(t *testing.T) {
+	sources := agentEventsFinalTestSources()
+	sources.LatestMessages = func(ctx context.Context, agents []AgentEventsFinalRosterEntry) ([]AgentEventsFinalLatestMessage, error) {
+		return []AgentEventsFinalLatestMessage{{AgentID: "a1", ID: "m1", Text: "hi", CreatedAt: "t"}}, nil
+	}
+	event, err := AgentEventsFinalBuildSnapshot(context.Background(), sources)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	got := AgentEventsFinalProjectSnapshotForPeer(event, PeerContext{
+		Capabilities: []string{AgentRuntimeSnapshotsCapability, AgentExtBackgroundWorkCapability, AgentExtPlanStepsCapability},
+	})
+	snap, _ := got["snapshot"].(map[string]any)
+	if snap == nil {
+		t.Fatalf("snapshot missing: %v", got)
+	}
+	cases := []struct {
+		key string
+	}{
+		{"latestMessages"}, {"activeTurns"}, {"work"}, {"failedTurns"}, {"subagentTurns"},
+	}
+	for _, tc := range cases {
+		rows, ok := snap[tc.key].([]any)
+		if !ok || len(rows) == 0 {
+			t.Fatalf("%s rows missing/typed: %T %v", tc.key, snap[tc.key], snap[tc.key])
+		}
+		row, ok := rows[0].(map[string]any)
+		if !ok {
+			t.Fatalf("%s row not a map: %T", tc.key, rows[0])
+		}
+		if row["botId"] == nil || row["botId"] == "" {
+			t.Fatalf("%s row missing botId on the unicast path: %+v", tc.key, row)
+		}
+	}
+}
+
 func TestAgentEventsFinalEmitterAndRequest(t *testing.T) {
 	claimant := PeerContext{Capabilities: []string{
 		AgentRuntimeSnapshotsCapability, AgentExtBackgroundWorkCapability, AgentExtPlanStepsCapability,
