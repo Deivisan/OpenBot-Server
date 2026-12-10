@@ -1,0 +1,137 @@
+# Bugs atuais do host Go / app OpenBot — tracker para a próxima sessão
+
+Estado em **2026-12-09 ~23:40 -03**, após a rodada de correções + captura.
+Corrigir **um a um, ponta a ponta**. Cada bug tem sintoma, evidência, hipótese,
+arquivos e próximo passo.
+
+## Ambiente
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `858f7513…`**
+  (contém logs de debug temporários — ver §Debug), branch `go`.
+- Conf do módulo: `/etc/openbot-headless.conf → openbot-headless-go.conf`
+  (`HOST_BIN=/usr/local/bin/openbot-go-hostd`). KSU em `/data/adb/modules/OpenBot`.
+- Aparelho: POCO X7 Pro (DeiviCel), Android 16, root (KernelSU).
+- Modelos testados: `opencode-go/deepseek-v4.1-flash` (expõe raciocínio) e
+  `opencode/muse-ember-1.1-free` (NÃO expõe raciocínio).
+
+## O que já está CORRIGIDO (não regredir)
+- **K1 — peer cai após auth**: snapshot de conexão saía com `agentId` e o app
+  exige `botId` → `malformed` → queda. Corrigido (normalização na projeção).
+  Evidência: 0 `malformed`, `remote_peers=1` estável.
+- **K2 — leitura de commentary**: a página filtrava `:thought`, escondendo o
+  pensamento que o Bun grava. Corrigido (serve `item_type='commentary'`,
+  projeta `itemType`). Commit `0debe58`.
+- **K2 — escrita de commentary**: o stream de `agent_thought_chunk` agora
+  acumula em segmentos e persiste `<turnId>:thought[:N]` (commit `4619527`).
+  DB confirma linhas `assistant|commentary|completed`.
+- **K3 — lista de tarefas (todowrite)**: o opencode entrega a lista em
+  **`rawInput.todos`** (não `rawOutput.metadata.todos`), em status
+  `pending/in_progress`. Parser agora aceita `rawInput` (commit `e017bca`).
+  DB confirma linhas `assistant|plan|completed` com checklist. **O usuário viu
+  o cartão correto.** (Falta só estabilidade visual — ver B1.)
+- **KSU — rótulo**: `openbotctl status` reportava `host_impl=bun` mesmo em Go;
+  agora `host_impl=go` e `HOST_MATCH` reconhece `openbot-go-hostd` (arquivo
+  `module/bin/openbotctl`, instalado no módulo ativo).
+
+---
+
+## BUGS ABERTOS
+
+### B1 — Scroll para o topo + flicker ao enviar / a cada interação (ALTA)
+- **Sintoma**: ao enviar, o chat "sobe pra cima totalmente" e fica piscando;
+  a mensagem enviada some por um instante; ao descer reaparece; a cada passo
+  do agente a tela volta ao topo. Depois responde e o cartão de tarefas
+  aparece certo.
+- **Evidência (captura `cap3-233703`)**:
+  - Host **não** emite `conversation`/`conversation-invalidated` (0 no log).
+  - Emite **1 runtime-snapshot (~10 KB) por mudança de passo do plano**
+    (seq 35, 41, 47, 53 num turno de 4 passos) + `sync-changes` (~500 B) em
+    seq 96/103/106; `turn-started` seq 20, `turn-completed` seq 101.
+  - Dumps de tela: o texto "Crie uma lista…" aparece em **7 de 11** frames,
+    "Check git branch" (passo do plano) em **1**, "Pensando" em **1** →
+    **render intermitente** (flicker), não ausência total.
+- **Hipótese**: o app re-renderiza/reposiciona a lista a cada
+  `runtime-snapshot`/`sync-changes`; o `maintainVisibleContentPosition` do
+  `chat-message-list.tsx` pode resetar quando o conteúdo é reordenado e a
+  mensagem otimista é reconciliada com a linha do servidor. `runtime-snapshot`
+  a cada passo do plano é o maior suspeito de "cada interação sobe".
+- **Arquivos**: `apps/mobile/src/features/chat/components/chat-message-list.tsx`
+  (`maintainVisibleContentPosition={KEEP_VISIBLE_POSITION}`);
+  `apps/mobile/src/features/workspace/context/mobile-workspace-context.tsx`
+  (handlers de `conversation`/`turn-completed`/sync → `loadConversation`);
+  `packages/team-client/src/sync-client.ts:565` (roteia `sync-changes`);
+  host: `go/internal/turns/agent_events_final_producer.go` (snapshot hook a
+  cada mudança de plano).
+- **Próximo passo**:
+  1. Medir no app: quantos `loadConversation`/re-renders por turno; adicionar
+     um contador/log no cliente (ou usar o debug APK).
+  2. Testar reduzir/limitar o **runtime-snapshot por passo** (o runtime-snapshot
+     é para o dynamic island, não para o chat; talvez o app não devesse
+     re-renderizar a lista por ele).
+  3. Confirmar se `notifySyncMessageAppended` (2/turno: user+resposta) já basta
+     e se os `sync-changes` extras (seq 96/103/106) vêm de outro site.
+  4. Verificar `maintainVisibleContentPosition` + reconciliação da mensagem
+     otimista (id do cliente vs id do servidor = turnId).
+
+### B2 — Linha de "pensando" não fecha (Muse) (ALTA)
+- **Sintoma**: com **Muse** (sem raciocínio), a linha de "pensando" **não
+  fecha** mesmo após a resposta; o turno responde e encerra no host.
+- **Evidência**: `turn-completed` é emitido (seq 101/182). Muse não emite
+  `agent_thought_chunk` (logo não há commentary — esperado). O app deveria
+  fechar a atividade no `turn-completed` + refresh com `activeTurnId=null`.
+- **Hipótese**: o app mantém a atividade porque o `conversation-meta` /
+  `runtime-snapshot` pós-turno ainda lista `activeTurns`, ou o refresh não
+  chega. Conferir o `activeTurnId` que o host serve após `turn-completed`.
+- **Arquivos**: host `go/internal/turns/turns.go` (finishTurn limpa active-turn
+  antes do `turn-completed`); app `agent-activity.ts` (turn-completed apaga se
+  `turnId` bate), `turn-thinking.ts`.
+- **Próximo passo**: capturar, num turno Muse, o `conversation-meta`/
+  `runtime-snapshot` logo após o `turn-completed` (activeTurns deve estar
+  vazio). Se estiver vazio, o problema é 100% client-side.
+
+### B3 — Texto de raciocínio ao vivo (DeepSeek) inconsistente (MÉDIA)
+- **Sintoma**: o pensamento aparece "só no começo" / some durante o turno;
+  às vezes só depois do refresh. A DB tem o commentary correto.
+- **Evidência**: o delta ao vivo de pensamento só leva `itemType:"commentary"`
+  até o peer se ele **reivindicar** `conversation-delta-item-type-v1` (gate de
+  envio por peer). O host anuncia a capability (log: "conversation delta
+  attached"). Falta confirmar se o APK instalado a reivindica.
+- **Hipótese**: o APK não reivindica a capability → o delta chega sem
+  `itemType` → o app trata como resposta; o pensamento só aparece na página
+  após o refresh (que agora serve commentary).
+- **Próximo passo**: **gateway de debug no control socket** para dump dos claims
+  do peer (é o item da "Camada 1" que ficou pendente). Com ele, confirmar em 1
+  request. Se não reivindica, decidir: (a) persistir/abrir antes do refresh, ou
+  (b) atualizar o app.
+
+### B4 — Flood de runtime-snapshot por passo do plano (MÉDIA, ligado a B1)
+- **Sintoma**: ~10 KB × 4-5 por turno só para atualizar a contagem de passos.
+- **Próximo passo**: avaliar throttle/derivação (emitir só quando `(current,
+  total)` muda, como o Bun já gateia) e se o app precisa do snapshot por passo.
+
+### B5 — Teste flaky por fuso (BAIXA, não-runtime)
+- `TestAnalyticsFinalRecordUsageDeltasAndDedupe` falha após 21:00 -03 (stampa
+  `now` UTC = dia seguinte; range fixo termina no dia anterior). Bug do teste.
+
+### Pendente de teste
+- **Reboot**: o usuário ainda **não reiniciou o aparelho** para validar boot
+  (KSU → Go auto-start). Testar: reiniciar → host Go sobe sozinho, online.
+
+---
+
+## Debug/instrumentação (TEMPORÁRIO — remover depois)
+O binário deployado (`858f7513…`) contém logs temporários:
+- `go/internal/turns/agent_events_final_producer.go`: `turns: todo-update …`
+  (nome/status/isPlan/rawInput/rawOutput do todowrite).
+- `go/internal/remote/events.go`: `evt seq=… type=…` para
+  turn-started/turn-completed/runtime-snapshot/conversation/sync-changes.
+Remover os dois blocos quando B1–B3 fecharem.
+
+## Como reproduzir/capturar (celular)
+- Probe: `bash ~/.cache/openbot-debug/capture.sh <outdir>` (tails do log do
+  host, dump de tela a cada 6s). Saída em `~/.cache/openbot-debug/cap*`.
+- Eventos: `grep 'evt seq=' /var/lib/openbot/openbot-headless.log`.
+- DB: `sqlite3 /var/lib/openbot/.config/OpenBot/openbot.db "SELECT turn_id,
+  author, item_type, status FROM projection_thread_messages ORDER BY
+  created_at DESC LIMIT 20;"`.
+- Reiniciar app do zero: `adb shell am force-stop run.openbot.mobile &&
+  adb shell monkey -p run.openbot.mobile -c android.intent.category.LAUNCHER 1`.

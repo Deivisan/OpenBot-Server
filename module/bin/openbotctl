@@ -41,8 +41,21 @@ manual_stopped() { [ -e "$STATE/manual-stop" ]; }
 
 # Both hosts: "bun ... server-headless/src/main.ts" and the Rust
 # openbot-headlessd (comm is truncated to 15 chars: "openbot-headles").
-HOST_MATCH=${OPENBOT_HEADLESS_HOST_MATCH:-server-headless/src/main.ts|openbot-headlessd}
+HOST_MATCH=${OPENBOT_HEADLESS_HOST_MATCH:-server-headless/src/main.ts|openbot-headlessd|openbot-go-hostd}
 RUNDIR=${OPENBOT_CTL_RUNTIME:-$ARCH/run/openbot-headless}
+
+# host_impl_name reports which binary the live conf selects (go/bun/rust),
+# so the panel label matches what `openbot-headless` actually starts.
+host_impl_name() {
+  local link
+  link=$(readlink "$ARCH/etc/openbot-headless.conf" 2>/dev/null)
+  case "$link" in
+    *-go.conf|*openbot-go*) echo go ;;
+    *-rust.conf|*openbot-headlessd*) echo rust ;;
+    *-bun.conf|*server-headless*) echo bun ;;
+    *) echo bun ;;
+  esac
+}
 
 looks_like_host() { # pid -> 0 when the pid is alive and is a headless host
   local pid=$1 comm line
@@ -51,6 +64,8 @@ looks_like_host() { # pid -> 0 when the pid is alive and is a headless host
   case "$comm" in
     # The Rust daemon: the truncated comm is definitive, no other process uses it.
     openbot-headles|openbot-headless) return 0 ;;
+    # The Go host: comm truncates to "openbot-go-host".
+    openbot-go-host*) return 0 ;;
     # Bun is generic: only a matching cmdline (the Bun host) counts. An MCP that
     # happens to run under Bun must never be adopted as the host.
     bun) ;;
@@ -171,7 +186,7 @@ cmd_status_pairs() {
     echo "account=unknown"
     echo "server=OpenBot"
     echo "version=?"
-    echo "host_impl=$(readlink "$ARCH/etc/openbot-headless.conf" 2>/dev/null | grep -q rust && echo rust || echo bun)"
+    echo "host_impl=$(host_impl_name)"
     echo "model=" 
   else
     echo "running=0"
@@ -180,7 +195,7 @@ cmd_status_pairs() {
     echo "account="
     echo "server="
     echo "version="
-    echo "host_impl=$(readlink "$ARCH/etc/openbot-headless.conf" 2>/dev/null | grep -q rust && echo rust || echo bun)"
+    echo "host_impl=$(host_impl_name)"
     echo "model=" 
   fi
 }
