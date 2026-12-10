@@ -93,13 +93,18 @@ para perder trabalho:
 - Gate completo (PC): `gofmt -l ./cmd ./internal`, `GOMAXPROCS=8 go vet ./...`,
   `GOMAXPROCS=8 go test ./... -count=1`, e a medição da régua:
   ```sh
-  GOMAXPROCS=8 go build -trimpath -o /tmp/opencode/go-hostd ./cmd/openbot-go-hostd
+  OUT=$HOME/.cache/openbot-debug; mkdir -p "$OUT"   # disco (f2fs), nunca /tmp
+  GOMAXPROCS=8 go build -trimpath -o "$OUT/go-hostd" ./cmd/openbot-go-hostd
   D=$(mktemp -d); W=$(mktemp -d)
   OPENBOT_HEADLESS_USER_DATA=$D OPENBOT_HEADLESS_WORKDIR=$W \
-    /tmp/opencode/go-hostd --dump-capabilities > /tmp/opencode/caps.txt
-  cd .. && python3 scripts/go-capability-coverage.py /tmp/opencode/caps.txt
+    "$OUT/go-hostd" --dump-capabilities > "$OUT/caps.txt"
+  cd .. && python3 scripts/go-capability-coverage.py "$OUT/caps.txt"
   ```
   No celular, troque por `GOMAXPROCS=2 taskset -c 0-3`.
+- **Temp/artefatos NUNCA em `/tmp` no POCO:** `/tmp` é tmpfs (RAM) e vai pro
+  zram. Use `$HOME/.cache/openbot-debug` (e `$HOME/.cache/tmp` para
+  `TMPDIR`/`GOTMPDIR`, já setados em `~/.zshenv`). `/tmp` só para coisas
+  minúsculas e efêmeras.
 - Dependências: `go mod verify` deve dizer `all modules verified`; o cache de
   módulos já está quente no PC. Lane não adiciona dependência; se precisar,
   você decide e roda `go mod tidy`.
