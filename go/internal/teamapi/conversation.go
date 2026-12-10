@@ -14,9 +14,9 @@ import (
 // pageColumns is the message row projection of the Rust host.
 const pageColumns = "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json"
 
-// Chat-page visibility (user/assistant/agent authors, no thought
-// rows, no empty text, no welcome markers) is enforced by
-// projectMessageRow; the store listers stay raw.
+// Chat-page visibility (user/assistant/agent authors, no
+// non-commentary thought rows, no empty text, no welcome markers)
+// is enforced by projectMessageRow; the store listers stay raw.
 
 // readVisibleFilter is the unread filter: like the page filter but only
 // assistant/agent authors and no commentary rows.
@@ -47,10 +47,26 @@ func truncateChars(s string, max int) string {
 
 // projectMessageRow projects one raw message row to the wire
 // `ConversationMessage`, or nil when the row is not a visible message
-// (empty id, thought row, unknown author, empty text). Text is truncated
-// at 50_000 chars; status defaults to completed.
+// (empty id, non-commentary thought row, unknown author, empty
+// text). Commentary thought rows (`<turnId>:thought:<n>` with
+// itemType "commentary", the Bun reasoning rows) DO project — with
+// their itemType propagated — so the app renders the thinking
+// block (its isTurnThought is author assistant + itemType
+// commentary + non-empty text). The unread filter
+// (readVisibleFilter) still excludes them: thought is not unread.
+// Text is truncated at 50_000 chars; status defaults to completed.
 func projectMessageRow(row MessageRow) *ConversationMessage {
-	if row.MessageID == "" || strings.Contains(row.MessageID, ":thought") {
+	if row.MessageID == "" {
+		return nil
+	}
+	var parsed struct {
+		Text     string `json:"text"`
+		ItemType string `json:"itemType"`
+	}
+	if row.MessageJSON != "" {
+		_ = json.Unmarshal([]byte(row.MessageJSON), &parsed)
+	}
+	if strings.Contains(row.MessageID, ":thought") && parsed.ItemType != "commentary" {
 		return nil
 	}
 	author := row.Author
@@ -73,13 +89,6 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		return MarkersWireProjectRow(row)
 	default:
 		return nil
-	}
-	var parsed struct {
-		Text     string `json:"text"`
-		ItemType string `json:"itemType"`
-	}
-	if row.MessageJSON != "" {
-		_ = json.Unmarshal([]byte(row.MessageJSON), &parsed)
 	}
 	if parsed.ItemType == AgentWelcomeItemType {
 		// The welcome setup message is a hidden user row (Bun
@@ -113,9 +122,11 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		turnID := row.TurnID
 		message.TurnID = &turnID
 	}
-	// Only the routine-quiet marker projects (final_answer and the
-	// other item types stay hidden, as today).
-	if parsed.ItemType == RoutExtRoutineQuietAnswerItemType {
+	// Only the routine-quiet marker and commentary project their
+	// itemType (final_answer and the other item types stay hidden,
+	// as today). Commentary must carry it: the app keys the
+	// thinking block on itemType "commentary".
+	if parsed.ItemType == RoutExtRoutineQuietAnswerItemType || parsed.ItemType == "commentary" {
 		message.ItemType = parsed.ItemType
 	}
 	message.Subagents = SubagentsFromMessageJSON(row.MessageJSON)

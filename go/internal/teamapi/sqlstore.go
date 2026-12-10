@@ -677,12 +677,17 @@ func (s *SQLStore) MessageRow(ctx context.Context, threadID, messageID string) (
 }
 
 // threadRowsFilter is the raw row filter of the store listers:
-// thought rows are internal and never listed. Chat visibility
+// non-commentary thought rows are internal and never listed, but
+// commentary thought rows (`<turnId>:thought:<n>` with item_type
+// 'commentary', the Bun reasoning rows the app renders as the
+// thinking block) ARE listed. Commentary is read from the item_type
+// column or, when that is NULL, from the message JSON's itemType
+// (the Bun writer stamps both with the same value). Chat visibility
 // (author, empty text, welcome markers) is enforced by the
 // projections (projectMessageRow), so internal consumers (tests,
 // attachment resolution, sync logs, feedback cards) see every
 // persisted row.
-const threadRowsFilter = "message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought'"
+const threadRowsFilter = "(message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' OR COALESCE(item_type, '') = 'commentary' OR COALESCE(json_extract(message_json, '$.itemType'), '') = 'commentary')"
 
 func (s *SQLStore) ListMessages(ctx context.Context, threadID string, before *OrderKey, limit int) ([]MessageRow, error) {
 	query := "SELECT " + pageColumns + " FROM projection_thread_messages WHERE thread_id = ? AND " + threadRowsFilter
