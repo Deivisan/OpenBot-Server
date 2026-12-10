@@ -715,6 +715,24 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 			}
 		}
 	})
+	// Thought chunks (when the provider exposes reasoning text —
+	// Muse models keep theirs private and emit none) stream as a
+	// dedicated thinking delta item, mirroring the Bun buffer's
+	// `${turnId}:thought` item. They never enter the reply text.
+	client.SetThoughtSink(func(text string) {
+		if text == "" || rec.quiet || d.conversationDelta == nil {
+			return
+		}
+		source := ConversationDeltaSource{
+			AgentID:   rec.agentID,
+			ThreadID:  rec.threadID,
+			TurnID:    rec.id,
+			MessageID: rec.id + ":thought",
+		}
+		if err := d.conversationDelta.Observe(ctx, source, text); err != nil {
+			d.log("turns: conversation thought chunk dropped: %v", err)
+		}
+	})
 	// One multiplexed sink: subagent folding (unchanged) plus the
 	// ui-block producer when the daemon attached one.
 	client.SetToolCallSink(d.uiBlockToolCallSink(rec))
@@ -810,6 +828,13 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	rec.result = result
 	d.NoteAgentEventsFinalTurnFinished(rec, result.Status)
 	d.flushMemoryChanges(rec, result)
+	// Clear the active-turn projection BEFORE emitting
+	// turn-completed: the daemon emits a runtime-snapshot from this
+	// event, and a snapshot built while the turn still reads active
+	// keeps the app's thinking sheet alive after the final answer.
+	if d.store != nil {
+		_ = d.store.SetActiveTurn(context.Background(), rec.threadID, nil)
+	}
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,
 		TurnID: rec.id, Status: result.Status, StopReason: result.StopReason, Quiet: rec.quiet,

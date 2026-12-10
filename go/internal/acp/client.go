@@ -100,6 +100,7 @@ type Client struct {
 	configOp     any
 	lastErr      *string
 	sink         func(string)
+	thoughtSink  func(string)
 	toolCallSink func(ToolCallUpdate)
 	// lastPromptUsage is the decoded session/prompt answer map of
 	// the last prompt (usage/cost/stopReason), cleared at the start
@@ -177,6 +178,17 @@ func (c *Client) SetChunkSink(sink func(string)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sink = sink
+}
+
+// SetThoughtSink installs (or clears, with nil) the thought-chunk sink:
+// agent_thought_chunk text (the agent's visible reasoning stream, when
+// the provider exposes one — Muse models keep theirs private and
+// emit none). Thought text never enters the reply transcript; the
+// driver forwards it as a separate thinking delta item.
+func (c *Client) SetThoughtSink(sink func(string)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.thoughtSink = sink
 }
 
 // SetError records the last agent error (nil clears it).
@@ -514,6 +526,18 @@ func (c *Client) handleSessionUpdate(params json.RawMessage) {
 	kind := update.Update.SessionUpdate
 	if upd, ok := ParseToolCallUpdate(params); ok {
 		c.forwardToolCallUpdate(upd)
+	}
+	if kind == "agent_thought_chunk" {
+		text := update.Update.Content.Text
+		if text != "" {
+			c.mu.Lock()
+			thoughtSink := c.thoughtSink
+			c.mu.Unlock()
+			if thoughtSink != nil {
+				thoughtSink(text)
+			}
+		}
+		return
 	}
 	if kind != "" && kind != "agent_message_chunk" {
 		return

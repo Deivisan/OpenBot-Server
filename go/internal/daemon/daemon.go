@@ -1006,6 +1006,10 @@ func New(cfg Config) (*Daemon, error) {
 	if attached := agentEventsApplyWiring.Attach(d.router, nil, d.sqlStore); len(attached.Announced) > 0 {
 		d.logf("daemon: agent events apply attached: %v", attached.Announced)
 	}
+	// Arm the todowrite plan-change snapshot: without the hook the
+	// plan feed folds state silently and the app never sees
+	// mid-turn plan updates (only the turn-completed snapshot).
+	d.turns.AttachAgentEventsFinalSnapshotHook(agentEventsApplyWiring.SnapshotHook())
 	if announced := d.router.WithAnalyticsSchema(d.sqlStore); len(announced) > 0 {
 		d.logf("daemon: analytics capabilities announced: %v", announced)
 	}
