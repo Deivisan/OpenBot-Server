@@ -2,11 +2,19 @@ package remote
 
 import (
 	"encoding/json"
+	"os"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 	"github.com/Deivisan/OpenBot-Server/go/internal/turns"
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
+
+// debugFramesLog gates the compact lifecycle log in sendEvent
+// (env OPENBOT_HEADLESS_DEBUG_FRAMES=1, the Bun frame-debug switch
+// name). Off by default: the shipped binary must not log every
+// lifecycle event. The debug probe ring (/v1/debug/events) always
+// records — bounded, in-memory, no log volume.
+var debugFramesLog = os.Getenv("OPENBOT_HEADLESS_DEBUG_FRAMES") == "1"
 
 // Events broadcast turn and system events to authenticated peers on
 // the events channel. Each peer gets its own sequence (1 after the
@@ -107,12 +115,14 @@ func (g *Glue) sendEvent(peerID string, payload map[string]any) {
 	if err != nil {
 		return
 	}
-	// DEBUG (temporary): compact lifecycle log to trace scroll/flicker
-	// and turn closure without dumping payloads.
-	if typ, _ := payload["type"].(string); typ != "" {
-		switch typ {
-		case "turn-started", "turn-completed", "runtime-snapshot", "conversation", "sync-changes":
-			g.log("evt seq=%d type=%s bytes=%d", seq, typ, len(raw))
+	// Compact lifecycle log (scroll/flicker + turn closure
+	// tracing), env-gated: see debugFramesLog.
+	if debugFramesLog {
+		if typ, _ := payload["type"].(string); typ != "" {
+			switch typ {
+			case "turn-started", "turn-completed", "runtime-snapshot", "conversation", "conversation-invalidated", "sync-changes":
+				g.log("evt seq=%d type=%s bytes=%d", seq, typ, len(raw))
+			}
 		}
 	}
 	itemType, _ := payload["itemType"].(string)

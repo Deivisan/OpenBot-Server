@@ -796,6 +796,9 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		}
 	}
 	reply, stopReason, err := d.promptTurn(ctx, rec, text, opts)
+	// Agent-status probe (E4): latch whether this turn's client
+	// ever established an ACP session, plus its model catalog.
+	d.noteAgentProbeFrom(rec.client.SessionID(), rec.client.Models())
 	d.RecordAgentEventsFinalTurnStarted(ctx, rec)
 	usageResp := rec.client.LastPromptUsage()
 	d.RecordAgentEventsFinalPromptUsage(ctx, rec, usageResp, "")

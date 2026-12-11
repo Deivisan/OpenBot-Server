@@ -194,6 +194,11 @@ func run(version string) error {
 			status.Account = acct.State()
 			status.HostID = acct.HostID()
 		}
+		agentState, models, configLoaded, model := d.AgentStatus()
+		status.AgentState = agentState
+		status.Models = models
+		status.ConfigLoaded = configLoaded
+		status.Model = model
 		remoteStatus := d.RemoteStatus()
 		if remoteStatus.Phase != "" {
 			status.RemotePhase = string(remoteStatus.Phase)

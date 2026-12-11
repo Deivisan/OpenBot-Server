@@ -37,6 +37,7 @@ type RuntimeStatus struct {
 	Account       string // "signed_in" / "signed_out"
 	AgentState    string // overrides the static "starting" when set
 	Models        int    // announced ACP models (0 keeps "0")
+	Model         string // current ACP model id ("" keeps the empty line)
 	ConfigLoaded  bool
 	RemotePhase   string // remote.Phase value: idle/connecting/online/error
 	RemoteSignal  string // "ready" when the Signal socket answered ready
@@ -102,6 +103,7 @@ func (a *App) statusLines() []statusLine {
 	account := "signed_out"
 	agentState := "starting"
 	models := "0"
+	model := ""
 	configLoaded := "0"
 	extra := make([]statusLine, 0, 5)
 	rt := a.runtimeStatus()
@@ -115,6 +117,7 @@ func (a *App) statusLines() []statusLine {
 		if rt.Models > 0 {
 			models = strconv.Itoa(rt.Models)
 		}
+		model = rt.Model
 		if rt.ConfigLoaded {
 			configLoaded = "1"
 		}
@@ -141,7 +144,7 @@ func (a *App) statusLines() []statusLine {
 		{"agent_state", agentState},
 		{"config_loaded", configLoaded},
 		{"models", models},
-		{"model", ""},
+		{"model", model},
 		{"uptime_s", strconv.FormatUint(a.uptimeS(), 10)},
 	}
 	return append(lines, extra...)

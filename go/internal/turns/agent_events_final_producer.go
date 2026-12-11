@@ -214,6 +214,14 @@ type agentEventsFinalState struct {
 	failedTurns      map[string]string // agentID -> latest failed turnID
 	lastStatus       string            // last finished non-quiet turn status
 	lastTurnID       string            // last finished non-quiet turn id
+	// Agent probe latch for /v1/status (Rust semantics:
+	// session_ready / last_error): ready sticks once any turn
+	// client establishes a session; failed only latches while
+	// never ready. See agent_status.go.
+	agentReady  bool
+	agentFailed bool
+	agentModels int
+	agentModel  string
 }
 
 var agentEventsFinalStates sync.Map // *Driver -> *agentEventsFinalState
@@ -355,12 +363,6 @@ func (d *Driver) ObserveAgentEventsFinalToolCall(rec *turnRecord, upd acp.ToolCa
 	steps, isPlan := AgentEventsFinalPlanFromToolUpdate(upd)
 	if isPlan {
 		d.persistPlanMessage(rec, steps)
-	}
-	// DEBUG (temporary): prove whether a todo tool update reaches the
-	// host and whether the plan parser matched its rawOutput shape.
-	if strings.Contains(strings.ToLower(upd.Name), "todo") || strings.Contains(strings.ToLower(upd.Title), "todo") {
-		d.log("turns: todo-update agent=%s turn=%s name=%q status=%q isPlan=%v rawInput=%.200v rawOutput=%.200v",
-			rec.agentID, rec.id, upd.Name, upd.Status, isPlan, upd.RawInput, upd.RawOutput)
 	}
 }
 
