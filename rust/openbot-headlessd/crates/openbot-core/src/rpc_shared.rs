@@ -315,6 +315,20 @@ pub async fn send_chat(
     let cwd = ctx.workdir.to_string_lossy().to_string();
     let _turn = ctx.turn.lock().await;
 
+    // A pending compaction handoff prefixes this turn (the Bun
+    // `inputForThread` shape: packet + current-message separator +
+    // text). Peeked under the turn lock so a concurrent compact —
+    // which holds the same lock across render + session reset — either
+    // finished before this turn (packet seen, fresh session) or waits
+    // for it. The packet is consumed below only when the prompt
+    // succeeds; a transport failure keeps it for the retry, mirroring
+    // `deletePendingHandoff` / `unsentHandoff`.
+    let pending_handoff = peek_pending_handoff(ctx, &resolved_agent);
+    let prompt_text = match &pending_handoff {
+        Some(handoff) => format!("{handoff}{CURRENT_MESSAGE_SEPARATOR}{prompt_text}"),
+        None => prompt_text,
+    };
+
     // The agent's own model wins over whatever the shared ACP session had
     // (each agent keeps its model in projection_agents). Best-effort: a model
     // switch failure must not block the turn.
@@ -474,6 +488,11 @@ pub async fn send_chat(
         }
     };
 
+    // The prompt was accepted and completed: the handoff packet it
+    // carried is spent (a failed prompt returns above and keeps it).
+    if let Some(handoff) = &pending_handoff {
+        consume_pending_handoff(ctx, &resolved_agent, handoff);
+    }
     ctx.acp.set_chunk_sink(None);
     // The turn is over: release held permission requests so none stays
     // blocked on an answer that will never come.
@@ -1308,6 +1327,544 @@ pub async fn rotate_thread(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
         return Err(RpcError::host_error("cannot start a new chat"));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Context compaction (`context-compact-v1`): host-side handoff rotation.
+//
+// The Bun host compacts an opencode session by rotation, not by asking the
+// provider to summarise (`acp-flavor-opencode.ts`: `contextCompaction:
+// "handoff"`; `context-compaction.ts` `#rotate`): the old provider session
+// is retired, a fresh one starts, and a deterministic excerpt packet built
+// from the stored history (`handoff-history.ts` `renderProviderHandoff`)
+// is prefixed to the first turn on the new session
+// (`drain-scheduler.ts`: `handoff + CURRENT_MESSAGE_SEPARATOR + text`),
+// then dropped once that turn is accepted (`deletePendingHandoff` /
+// `unsentHandoff`). This host mirrors that shape on its single shared ACP
+// session: `compact` renders the packet from `projection_thread_messages`,
+// parks it as the agent's pending handoff and drops the ACP session
+// (`Acp::reset_session`, the same rotation `agent-context/clear` uses);
+// the next `send_chat` turn for that agent carries the packet as a prefix
+// and consumes it only when the prompt succeeds, so a transport failure
+// keeps it for the retry. The public thread is NOT rotated: compaction
+// keeps the conversation, only the provider context restarts.
+//
+// Pending handoffs live in a process-wide registry keyed by
+// (userData, agentId) — the same footing as `idempotency()` above, since
+// `Ctx` has no room for per-host state without touching every
+// construction site — and are mirrored to
+// `<userData>/provider-handoffs/<sha256(agentId)>` (0600 in a 0700 dir),
+// exactly where the Bun host persists its per-session packets
+// (`thread-lifecycle.ts` `handoffPath`, reloaded by `ensureThread`), so a
+// restart between compact and the next turn still delivers the packet.
+// The Bun key is the new provider session id; this host has no provider
+// session registry and creates the replacement session lazily inside the
+// next prompt, so the agent id is the key. A file write failure is logged
+// and the in-memory packet still serves this process (the persistence
+// posture of the rest of this file).
+//
+// Documented divergences, all pre-existing or forced by the shared
+// session: compacting agent A resets the one ACP session every agent
+// shares (identical to `clear` today), while the packet only prefixes
+// A's next turn — other agents restart cold with no packet. There is no
+// `session/close` on this client, so the retired opencode session is
+// orphaned provider-side (again like `clear`). A warm-up can create the
+// session before any turn, so `compact` can answer 200 where the Bun
+// host with a stopped client answers 409 unavailable; the gate here is
+// `Acp::session_ready()`. Queued-but-not-running deliveries do not
+// refuse compaction (the Bun mailbox check has no counterpart): they run
+// after it and carry the packet. Turns that bypass `send_chat` (channel
+// turns, the local `/v1/chat`) neither carry nor consume the packet.
+// Captured work steps have no source on this host, so the steps section
+// always reads unavailable and its 2,000-char budget folds into the
+// recent budget, as the Bun formula does when no steps were captured.
+// Rendered messages are not secret-redacted (the Bun `redactSecrets` has
+// no core counterpart): the packet only ever goes back to the same agent
+// that produced the history, and the file is 0600.
+
+/// Packet markers (`delivery-content.ts` `HANDOFF_START` / `HANDOFF_END` /
+/// `CURRENT_MESSAGE_SEPARATOR`).
+pub const HANDOFF_START: &str = "Continue this OpenBot conversation.";
+pub const HANDOFF_END: &str = "--- end previous transcript ---";
+pub const CURRENT_MESSAGE_SEPARATOR: &str = "\n\n--- current message ---\n";
+
+/// Packet budgets in chars (`handoff-history.ts`): 32,000 total, split
+/// recent 24,000 / older excerpts 4,000 / captured steps 2,000, with
+/// 2,000 reserved for the header. Counted in Unicode scalar values here;
+/// the Bun counts UTF-16 code units, so astral text budgets slightly
+/// differently (the packet is prompt-internal, never wire).
+const HANDOFF_CHARACTERS: usize = 32_000;
+const OLDER_CHARACTERS: usize = 4_000;
+const STEPS_CHARACTERS: usize = 2_000;
+const HEADER_CHARACTERS: usize = 2_000;
+const RECENT_CHARACTERS: usize = 24_000;
+
+/// The two refusal messages of the Bun service layer
+/// (`error.agent.waitBeforeCompactContext` /
+/// `error.agent.compactContextUnavailable`, answered 409 through
+/// `ContextCompactRefusedError` in `route-context-compact.ts`).
+const COMPACT_WAIT_MESSAGE: &str =
+    "Wait for the active turn and queue to finish before compacting the context.";
+const COMPACT_UNAVAILABLE_MESSAGE: &str = "This agent cannot compact its context now.";
+
+fn compact_refused(message: &str) -> RpcError {
+    RpcError::new("conflict", message, 409)
+}
+
+/// Pending handoff packets, keyed by `userData \0 agentId` (see the
+/// section header for why this is process-wide).
+fn pending_handoffs() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static PENDING: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    PENDING.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn pending_handoff_key(ctx: &Ctx, agent_id: &str) -> String {
+    format!("{}\0{agent_id}", ctx.user_data.display())
+}
+
+/// `<userData>/provider-handoffs/<sha256(agentId)>`, the Bun
+/// `handoffPath` layout with the agent id as the hashed key.
+fn pending_handoff_path(ctx: &Ctx, agent_id: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let dir = if ctx.user_data.is_file() {
+        ctx.user_data
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| ctx.user_data.clone())
+    } else {
+        ctx.user_data.clone()
+    };
+    dir.join("provider-handoffs")
+        .join(format!("{:x}", Sha256::digest(agent_id.as_bytes())))
+}
+
+/// Mirrors the packet to disk (atomic tmp+rename, 0600). Best-effort:
+/// a failure is logged generically and the in-memory packet still
+/// serves this process.
+fn write_pending_handoff_file(ctx: &Ctx, agent_id: &str, handoff: &str) {
+    use std::io::Write;
+    let path = pending_handoff_path(ctx, agent_id);
+    let written = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let tmp = path.with_extension("tmp");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(handoff.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if written.is_err() {
+        eprintln!("rpc: pending handoff persist failed");
+    }
+}
+
+/// Parks `handoff` as the agent's pending packet (registry + disk
+/// mirror), replacing any packet an earlier compact left unsent: the
+/// newest rotation supersedes it, as a fresh Bun provider session
+/// supersedes the old packet.
+fn set_pending_handoff(ctx: &Ctx, agent_id: &str, handoff: &str) {
+    if let Ok(mut pending) = pending_handoffs().lock() {
+        pending.insert(pending_handoff_key(ctx, agent_id), handoff.to_string());
+    }
+    write_pending_handoff_file(ctx, agent_id, handoff);
+}
+
+/// The agent's pending packet, if any: registry first, then the disk
+/// mirror (the restart path), which is adopted back into the registry.
+/// A mirror that is oversized or not a packet is ignored, never sent.
+fn peek_pending_handoff(ctx: &Ctx, agent_id: &str) -> Option<String> {
+    let key = pending_handoff_key(ctx, agent_id);
+    if let Ok(pending) = pending_handoffs().lock() {
+        if let Some(handoff) = pending.get(&key) {
+            return Some(handoff.clone());
+        }
+    }
+    let path = pending_handoff_path(ctx, agent_id);
+    let size = std::fs::metadata(&path).ok()?.len();
+    if size > 64 * 1024 {
+        return None;
+    }
+    let handoff = std::fs::read_to_string(&path).ok()?;
+    if !handoff.starts_with(HANDOFF_START)
+        || !handoff.ends_with(HANDOFF_END)
+        || handoff.chars().count() > HANDOFF_CHARACTERS
+    {
+        return None;
+    }
+    if let Ok(mut pending) = pending_handoffs().lock() {
+        pending.insert(key, handoff.clone());
+    }
+    Some(handoff)
+}
+
+/// Drops the pending packet after a turn that carried it succeeded —
+/// the `deletePendingHandoff` step. Only the exact packet that was sent
+/// is dropped: if a newer compact parked a different packet meanwhile
+/// (the Bun `unsentHandoff` case), it stays pending for the next turn.
+fn consume_pending_handoff(ctx: &Ctx, agent_id: &str, sent: &str) {
+    let key = pending_handoff_key(ctx, agent_id);
+    let removed = match pending_handoffs().lock() {
+        Ok(mut pending) => {
+            if pending.get(&key).map(String::as_str) == Some(sent) {
+                pending.remove(&key);
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if removed {
+        let _ = std::fs::remove_file(pending_handoff_path(ctx, agent_id));
+    }
+}
+
+/// Forgets any pending packet for the agent (registry + mirror). Used
+/// when the conversation itself is discarded (`agent-context/clear`
+/// rotates to a fresh thread, so a packet from the old one must not
+/// leak into the new chat) and when a compact finds no history to carry.
+pub fn forget_pending_handoff(ctx: &Ctx, agent_id: &str) {
+    if let Ok(mut pending) = pending_handoffs().lock() {
+        pending.remove(&pending_handoff_key(ctx, agent_id));
+    }
+    let _ = std::fs::remove_file(pending_handoff_path(ctx, agent_id));
+}
+
+/// One history message rendered for the packet, newest-first order.
+struct HandoffMessage {
+    id: String,
+    author: String,
+    rendered: String,
+}
+
+/// Head+tail excerpt with the Bun omission marker
+/// (`handoff-history.ts` `historyExcerpt`), counted in chars.
+fn history_excerpt(text: &str, limit: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return text.to_string();
+    }
+    let marker = "\n[... omitted; use history_read with this messageId ...]\n";
+    let marker_len = marker.chars().count();
+    if limit <= marker_len {
+        return chars[..limit].iter().collect();
+    }
+    let head = (limit - marker_len + 1) / 2;
+    let tail = (limit - marker_len) / 2;
+    let head_text: String = chars[..head].iter().collect();
+    let tail_text: String = chars[chars.len() - tail..].iter().collect();
+    format!("{head_text}{marker}{tail_text}")
+}
+
+/// Renders one `projection_thread_messages` row the way the Bun
+/// `render` + `renderHandoffMessage` pair does:
+/// `[messageId: <id>]` then `[<createdAt>] <author>[ agent:<name> (<id>)]:`
+/// then the body and one `[attachment: ...]` line per attachment.
+/// Rows without a visible author/text render as `None`.
+fn render_handoff_message(row: &Value, names: &HashMap<String, String>) -> Option<HandoffMessage> {
+    let id = row.get("message_id").and_then(Value::as_str)?;
+    if id.is_empty() || id.contains(":thought") {
+        return None;
+    }
+    let author = match row.get("author").and_then(Value::as_str) {
+        Some("user") => "user",
+        Some("assistant") => "assistant",
+        Some("agent") => "agent",
+        _ => return None,
+    };
+    let parsed: Value = row
+        .get("message_json")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    let text = parsed.get("text").and_then(Value::as_str).unwrap_or("");
+    if text.is_empty() {
+        return None;
+    }
+    let created_at = truncate_chars(
+        row.get("created_at").and_then(Value::as_str).unwrap_or(""),
+        160,
+    );
+    let sender = match parsed.get("senderAgentId").and_then(Value::as_str) {
+        Some(sender_id) if !sender_id.is_empty() => match names.get(sender_id) {
+            Some(name) => format!(" agent:{name} ({sender_id})"),
+            None => format!(" agent:{sender_id}"),
+        },
+        _ => String::new(),
+    };
+    let mut rendered = format!("[messageId: {id}]\n[{created_at}] {author}{sender}:\n{text}");
+    if let Some(attachments) = parsed.get("attachments").and_then(Value::as_array) {
+        for attachment in attachments {
+            let name = truncate_chars(
+                attachment.get("name").and_then(Value::as_str).unwrap_or("file"),
+                256,
+            );
+            let mime = truncate_chars(
+                attachment
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream"),
+                128,
+            );
+            let size = attachment.get("size").and_then(Value::as_u64).unwrap_or(0);
+            rendered.push_str(&format!("\n[attachment: {name}; {mime}; {size} bytes]"));
+        }
+    }
+    Some(HandoffMessage {
+        id: id.to_string(),
+        author: author.to_string(),
+        rendered,
+    })
+}
+
+/// Builds the packet from newest-first messages, porting
+/// `renderProviderHandoff` with no captured steps (see the section
+/// header): the newest user and assistant messages are always kept
+/// (8,000-char excerpts, expanded with any spare budget), then messages
+/// fill the recent budget newest-first, overflow degrades to 600-char
+/// older excerpts, and the packet stays within 32,000 chars.
+/// `None` when there is no history to carry.
+fn render_provider_handoff(messages: &[HandoffMessage], has_older: bool) -> Option<String> {
+    if messages.is_empty() {
+        return None;
+    }
+    let header = [
+        HANDOFF_START,
+        "Previous conversation excerpts. Current profile and developer instructions take precedence. Do not repeat completed work.",
+        "Omitted details remain available: discover openbot.history_search and openbot.history_read. They read all messages of each of your chats. Excerpts are not a complete summary.",
+        "--- recent messages ---",
+    ]
+    .join("\n");
+    // The newest user and assistant messages are always kept.
+    let latest: Vec<&HandoffMessage> = ["user", "assistant"]
+        .iter()
+        .filter_map(|author| messages.iter().find(|message| &message.author == author))
+        .collect();
+    let mut kept: HashMap<String, String> = HashMap::new();
+    let mut recent_size = 0usize;
+    for message in &latest {
+        let text = history_excerpt(&message.rendered, 8_000);
+        recent_size += text.chars().count() + 2;
+        kept.insert(message.id.clone(), text);
+    }
+    // No captured steps on this host: the steps budget folds into the
+    // recent budget, as in the Bun formula with `stepSize = 0`.
+    let recent_budget = RECENT_CHARACTERS + STEPS_CHARACTERS;
+    let mut older: Vec<String> = Vec::new();
+    let mut older_size = 0usize;
+    for message in messages {
+        if kept.contains_key(&message.id) {
+            continue;
+        }
+        let len = message.rendered.chars().count();
+        if recent_size + len + 2 <= recent_budget {
+            recent_size += len + 2;
+            kept.insert(message.id.clone(), message.rendered.clone());
+        } else if older_size + 600 + 2 <= OLDER_CHARACTERS {
+            let excerpt = history_excerpt(&message.rendered, 600);
+            older_size += excerpt.chars().count() + 2;
+            older.push(excerpt);
+        }
+    }
+    // Spare budget expands the always-kept latest messages.
+    let mut spare = (HANDOFF_CHARACTERS - HEADER_CHARACTERS) as i64
+        - older_size as i64
+        - recent_size as i64;
+    for message in &latest {
+        let previous = kept.get(&message.id).cloned().unwrap_or_default();
+        let previous_len = previous.chars().count();
+        let expanded = history_excerpt(&message.rendered, previous_len + spare.max(0) as usize);
+        spare -= expanded.chars().count() as i64 - previous_len as i64;
+        kept.insert(message.id.clone(), expanded);
+    }
+    let recent_text = messages
+        .iter()
+        .rev()
+        .filter_map(|message| kept.get(&message.id))
+        .cloned()
+        .collect::<Vec<String>>()
+        .join("\n\n");
+    let mut parts: Vec<String> = vec![header, recent_text, "--- older excerpts ---".to_string()];
+    parts.extend(older.iter().rev().cloned());
+    parts.push("--- captured work steps ---".to_string());
+    parts.push("Captured work steps are unavailable.".to_string());
+    if has_older {
+        parts.push("More history is available through history_search/history_read.".to_string());
+    }
+    parts.push(HANDOFF_END.to_string());
+    let packet = parts.join("\n\n");
+    debug_assert!(
+        packet.chars().count() <= HANDOFF_CHARACTERS,
+        "handoff packet exceeds its character budget"
+    );
+    Some(packet)
+}
+
+/// Reads the agent thread's visible history newest-first and renders
+/// the packet. The read stops once the recent+older budgets are full
+/// (each message counting at most half the recent budget, the Bun
+/// `readHandoffHistory` accumulation); `has_older` records whether
+/// history remained beyond the packet.
+async fn render_agent_handoff(
+    ctx: &Ctx,
+    thread_id: &str,
+    names: &HashMap<String, String>,
+) -> Result<Option<String>, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT message_id, author, created_at, message_json \
+             FROM projection_thread_messages \
+             WHERE thread_id = {} AND {PAGE_VISIBLE_FILTER} \
+             ORDER BY {PAGE_ORDER_KEY_DESC} LIMIT 1001;",
+            sql_lit(thread_id)
+        ),
+    )
+    .await?;
+    let fetched = rows.len();
+    let mut messages: Vec<HandoffMessage> = Vec::new();
+    let mut size = 0usize;
+    let mut has_older = fetched > 1000;
+    for (index, row) in rows.iter().enumerate() {
+        let Some(message) = render_handoff_message(row, names) else {
+            continue;
+        };
+        size += message.rendered.chars().count().min(RECENT_CHARACTERS / 2);
+        messages.push(message);
+        if messages.len() >= 1000 {
+            break;
+        }
+        if size >= RECENT_CHARACTERS + OLDER_CHARACTERS {
+            has_older |= index + 1 < fetched;
+            break;
+        }
+    }
+    Ok(render_provider_handoff(&messages, has_older))
+}
+
+/// The `agentId` of a compact request, validated the way
+/// `route-context-compact.ts` validates it: a codec identifier (400),
+/// then hidden or unknown agents are a 404. The Bun
+/// `requireAgentLevel(chat)` is a no-op here: the single paired caller
+/// holds `manage` on every agent (see `agent_access.rs`).
+async fn compact_agent_id(ctx: &Ctx, body: &Value) -> Result<String, RpcError> {
+    let agent_id = body
+        .get("agentId")
+        .and_then(Value::as_str)
+        .filter(|id| is_identifier(id))
+        .ok_or_else(|| invalid_request("agentId is required"))?
+        .to_string();
+    let hidden = load_ui_state(ctx)
+        .get("hiddenAgents")
+        .and_then(Value::as_array)
+        .is_some_and(|list| {
+            list.iter()
+                .any(|entry| entry.get("agentId").and_then(Value::as_str) == Some(&agent_id))
+        });
+    if hidden || !agent_exists(ctx, &agent_id).await? {
+        return Err(RpcError::new("agent_not_found", "agent not found", 404));
+    }
+    Ok(agent_id)
+}
+
+/// `POST /v1/agent-context/compact` `{agentId}` -> `{}`: rotate the
+/// shared ACP session behind a history handoff packet (see the section
+/// header). Refusals mirror the Bun service layer: a turn in flight is
+/// 409 wait, and no live session (or no thread to compact) is 409
+/// unavailable. The turn lock is held across render + reset so no turn
+/// can start on the old session mid-rotation or slip in before the
+/// packet is parked.
+pub async fn compact_agent_context(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = compact_agent_id(ctx, body).await?;
+    let _turn = ctx
+        .turn
+        .try_lock()
+        .map_err(|_| compact_refused(COMPACT_WAIT_MESSAGE))?;
+    if !ctx.acp.session_ready() {
+        return Err(compact_refused(COMPACT_UNAVAILABLE_MESSAGE));
+    }
+    let agents = load_agents(ctx).await?;
+    let thread_id = agents
+        .iter()
+        .find(|row| row.id == agent_id)
+        .and_then(|row| row.thread_id.clone())
+        .filter(|thread_id| !thread_id.is_empty());
+    let Some(thread_id) = thread_id else {
+        return Err(compact_refused(COMPACT_UNAVAILABLE_MESSAGE));
+    };
+    let names: HashMap<String, String> = agents
+        .iter()
+        .filter_map(|row| {
+            row.bot
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| (row.id.clone(), name.to_string()))
+        })
+        .collect();
+    match render_agent_handoff(ctx, &thread_id, &names).await? {
+        Some(handoff) => set_pending_handoff(ctx, &agent_id, &handoff),
+        // Nothing to carry: the rotation still happens (the Bun rotates
+        // with a null handoff), and any stale packet is dropped.
+        None => forget_pending_handoff(ctx, &agent_id),
+    }
+    ctx.acp.reset_session().await;
+    Ok(json!({}))
+}
+
+/// `POST /v1/agent-context/compact-task` `{agentId, taskId}` -> `{}`.
+/// On the Bun host with opencode this always refuses: the handoff
+/// rotation only serves the agent's main thread
+/// (`context-compaction.ts` `reserve` rejects a handoff client whose
+/// thread does not rotate, and a task thread never does), so
+/// `compactTaskContext` answers 409 unavailable for every open task.
+/// This host mirrors that exactly: validate the agent (404 hidden /
+/// unknown) and the task (404 unknown, the `load_task_row` footing in
+/// `tasks.rs`), then refuse 409 unavailable. An archived task gets the
+/// same refusal here, where the Bun `requireOpen` throws its archived
+/// error instead.
+pub async fn compact_task_context(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = compact_agent_id(ctx, body).await?;
+    let task_id = body
+        .get("taskId")
+        .and_then(Value::as_str)
+        .filter(|id| is_identifier(id))
+        .ok_or_else(|| invalid_request("taskId is required"))?;
+    let tables = crate::threads::existing_tables(ctx, &["projection_agent_threads"]).await;
+    if !crate::threads::has_table(&tables, "projection_agent_threads") {
+        return Err(RpcError::new("not_found", "task not found", 404));
+    }
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT thread_id FROM projection_agent_threads \
+             WHERE agent_id = {} \
+             AND (legacy_task_id = {} OR (legacy_task_id IS NULL AND thread_id = {})) \
+             LIMIT 1;",
+            sql_lit(&agent_id),
+            sql_lit(task_id),
+            sql_lit(task_id)
+        ),
+    )
+    .await?;
+    if rows.is_empty() {
+        return Err(RpcError::new("not_found", "task not found", 404));
+    }
+    Err(compact_refused(COMPACT_UNAVAILABLE_MESSAGE))
 }
 
 pub async fn update_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Value, RpcError> {
@@ -3358,6 +3915,90 @@ mod tests {
             SQLITE_WRITE_TIMEOUT,
         )
         .expect("write after poison recovery");
+        drop_scratch(&dir);
+    }
+
+    fn handoff_message(id: &str, author: &str, text: &str) -> HandoffMessage {
+        HandoffMessage {
+            id: id.to_string(),
+            author: author.to_string(),
+            rendered: format!("[messageId: {id}]\n[2026-01-01T00:00:00.000Z] {author}:\n{text}"),
+        }
+    }
+
+    #[test]
+    fn history_excerpt_keeps_head_and_tail_within_the_limit() {
+        assert_eq!(history_excerpt("short", 100), "short");
+        let excerpt = history_excerpt(&"x".repeat(1_000), 200);
+        assert_eq!(excerpt.chars().count(), 200);
+        assert!(excerpt.contains("[... omitted; use history_read with this messageId ...]"));
+        // A limit below the marker length is a plain head cut.
+        assert_eq!(history_excerpt(&"y".repeat(100), 10), "y".repeat(10));
+    }
+
+    #[test]
+    fn provider_handoff_respects_the_packet_budget() {
+        // 60 messages of ~2,000 chars each, newest first: far beyond
+        // the 32,000-char packet, so recent/older budgeting must cut.
+        let messages: Vec<HandoffMessage> = (0..60)
+            .rev()
+            .map(|index| {
+                let author = if index % 2 == 0 { "user" } else { "assistant" };
+                handoff_message(
+                    &format!("m-{index}"),
+                    author,
+                    &format!("marker-{index} {}", "z".repeat(2_000)),
+                )
+            })
+            .collect();
+        let packet = render_provider_handoff(&messages, true).expect("packet");
+        assert!(
+            packet.chars().count() <= HANDOFF_CHARACTERS,
+            "packet is {} chars",
+            packet.chars().count()
+        );
+        assert!(packet.starts_with(HANDOFF_START), "{packet:.80}");
+        assert!(packet.ends_with(HANDOFF_END));
+        assert!(packet.contains("--- recent messages ---"));
+        assert!(packet.contains("--- older excerpts ---"));
+        assert!(packet.contains("Captured work steps are unavailable."));
+        assert!(packet.contains("More history is available through history_search/history_read."));
+        // The newest user and assistant messages survive whole.
+        assert!(packet.contains("marker-58"), "newest user kept");
+        assert!(packet.contains("marker-59"), "newest assistant kept");
+        // Chronological order inside the packet: m-58 before m-59.
+        let user_at = packet.find("[messageId: m-58]").expect("m-58 in packet");
+        let assistant_at = packet.find("[messageId: m-59]").expect("m-59 in packet");
+        assert!(user_at < assistant_at);
+        // No history, no packet.
+        assert!(render_provider_handoff(&[], false).is_none());
+    }
+
+    #[test]
+    fn pending_handoff_round_trips_through_registry_and_disk() {
+        let (dir, _db) = scratch_db("CREATE TABLE t (id INTEGER);");
+        let ctx = ctx_for(&dir);
+        let agent = format!("agent-{}", new_uuid());
+        let packet = format!("{HANDOFF_START}\n\nbody\n\n{HANDOFF_END}");
+        assert!(peek_pending_handoff(&ctx, &agent).is_none());
+        set_pending_handoff(&ctx, &agent, &packet);
+        assert_eq!(peek_pending_handoff(&ctx, &agent).as_deref(), Some(packet.as_str()));
+        // The disk mirror exists and a fresh registry read (simulated
+        // by forgetting only the in-memory entry through a second
+        // userData key) is not needed: consume with a different packet
+        // keeps the pending one (unsentHandoff), consume with the sent
+        // packet drops registry and mirror.
+        assert!(pending_handoff_path(&ctx, &agent).is_file());
+        consume_pending_handoff(&ctx, &agent, "a different packet");
+        assert_eq!(peek_pending_handoff(&ctx, &agent).as_deref(), Some(packet.as_str()));
+        consume_pending_handoff(&ctx, &agent, &packet);
+        assert!(peek_pending_handoff(&ctx, &agent).is_none());
+        assert!(!pending_handoff_path(&ctx, &agent).exists());
+        // Forget is idempotent and also clears a re-parked packet.
+        set_pending_handoff(&ctx, &agent, &packet);
+        forget_pending_handoff(&ctx, &agent);
+        forget_pending_handoff(&ctx, &agent);
+        assert!(peek_pending_handoff(&ctx, &agent).is_none());
         drop_scratch(&dir);
     }
 

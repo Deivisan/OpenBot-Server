@@ -1,4 +1,4 @@
-//! Zero-served capabilities, answered with an honest 400 (round 3, R3-A6–R3-A9).
+//! Zero-served capabilities, answered with an honest 400 (round 3, R3-A6, R3-A8, R3-A9).
 //!
 //! Wire contracts (`packages/contracts/src/team-protocol/`):
 //! - `near-wallet-v1.ts` (`NEAR_WALLET_ROUTES` / `NEAR_WALLET_CODECS`): 16
@@ -9,11 +9,6 @@
 //!   `signature`). A NEAR Intents wallet needs an SDK + gateway with a
 //!   partner key + passkey + encrypted state; none of that exists on this
 //!   host, and the Bun headless host answers 400 too.
-//! - `context-compact-v1.ts` (`CONTEXT_COMPACT_ROUTES` /
-//!   `CONTEXT_COMPACT_CODECS`): `POST /v1/agent-context/compact` and
-//!   `POST /v1/agent-context/compact-task`. Compaction needs a compactor
-//!   over a provider session; this host has none
-//!   (`compact-availability` is always false).
 //! - `host-key-rotation-v1.ts` (`HOST_KEY_ROTATION_ROUTES` /
 //!   `HOST_KEY_ROTATION_CODECS`): `POST /v1/admin/host/key/rotate`.
 //!   Rotation needs `admin.hostKey`; this host has no keystore (HA-5).
@@ -41,12 +36,6 @@ use openbot_rpc::rpc::handle_text;
 /// server cannot open its Vault (here: its wallet) from here.
 pub fn near_wallet_unavailable() -> RpcError {
     invalid_request("near wallet is unavailable on this host")
-}
-
-/// The single answer of both context-compaction routes: 400
-/// `invalid_request`.
-pub fn context_compact_unavailable() -> RpcError {
-    invalid_request("context compaction is unavailable on this host")
 }
 
 /// The single answer of the host-key rotation route: 400
@@ -164,24 +153,6 @@ mod tests {
                 "/v1/admin/near-wallet/v1/signature",
             ],
             "near wallet is unavailable on this host",
-        )
-        .await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `context-compact-v1`: both routes are an honest 400 (R3-A7).
-    #[tokio::test]
-    async fn context_compact_routes_are_honest_400() {
-        let dir = scratch("context-compact-400");
-        let ctx = ctx_for(&dir);
-        assert_honest_400(
-            &ctx,
-            "context-compact-v1",
-            &[
-                "/v1/agent-context/compact",
-                "/v1/agent-context/compact-task",
-            ],
-            "context compaction is unavailable on this host",
         )
         .await;
         let _ = std::fs::remove_dir_all(&dir);

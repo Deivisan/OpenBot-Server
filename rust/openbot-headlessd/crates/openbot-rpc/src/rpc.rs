@@ -996,12 +996,11 @@ async fn dispatch_part1(
                         "channel-delete-v1",
                         "channel-task-cancel-v1",
                         // Deliberately NOT announced (no producer yet):
-                        // `context-compact-v1` (ACP exposes no compaction
-                        // state), `ui-blocks-v1` (needs agent tool calls,
-                        // which the ACP client does not capture),
-                        // `queue-window-v1` (no window trim; see the test
-                        // below). Do not announce any of them without a
-                        // producer and a test.
+                        // `ui-blocks-v1` (needs agent tool calls, which
+                        // the ACP client does not capture) and
+                        // `queue-window-v1` (no window trim; see the
+                        // test below). Do not announce either without
+                        // a producer and a test.
                         // Remote chat content (`remote-chat-content-v1`):
                         // the `{enabled}` snapshot is a real settings
                         // section. See src/host_admin.rs.
@@ -1018,6 +1017,14 @@ async fn dispatch_part1(
                         "claude-user-setup-v1",
                         "shared-tables-v1",
                         "feedback-withdraw-v1",
+                        // Context compaction (`context-compact-v1`):
+                        // host-side handoff rotation over the shared
+                        // ACP session — `compact` parks a deterministic
+                        // history packet and drops the session, the
+                        // next turn carries the packet as a prefix;
+                        // `compact-task` refuses 409 unavailable, the
+                        // Bun/opencode parity. See `rpc_shared.rs`.
+                        "context-compact-v1",
                         // Provider bootstrap (`local-providers`,
                         // `local-providers-v2`, `local-providers-v3`,
                         // `open-providers-v1`): the frozen v5–v8 protocol
@@ -1470,6 +1477,9 @@ async fn dispatch_part1(
                 .filter(|id| is_identifier(id))
                 .ok_or_else(|| invalid_request("agentId is required"))?;
             rotate_thread(ctx, agent_id).await?;
+            // A packet parked by an earlier compact belongs to the
+            // discarded thread; it must not leak into the new chat.
+            forget_pending_handoff(ctx, agent_id);
             ctx.acp.reset_session().await;
             Ok((http_result(200, json!({})), Vec::new()))
         }
@@ -4304,10 +4314,10 @@ async fn dispatch_part4(
         ("POST", ["v1", "browser-secrets", "respond-and-save"]) => {
             Err(secrets::browser_vault_unavailable())
         }
-        // Honest-400 zero-served capabilities (round 3, R3-A6–R3-A9): no
-        // producer on this host, so every route is an explicit 400 with
-        // the body never inspected. Deliberately not announced.
-        // See src/honest_400.rs.
+        // Honest-400 zero-served capabilities (round 3, R3-A6, R3-A8,
+        // R3-A9): no producer on this host, so every route is an
+        // explicit 400 with the body never inspected. Deliberately not
+        // announced. See src/honest_400.rs.
         // NEAR wallet (`near-wallet-v1`, 16 routes): no NEAR Intents
         // SDK/gateway/passkey/encrypted state on this host.
         ("POST", ["v1", "admin", "near-wallet", "v1", "status"])
@@ -4328,12 +4338,21 @@ async fn dispatch_part4(
         | ("POST", ["v1", "admin", "near-wallet", "v1", "signature"]) => {
             Err(honest_400::near_wallet_unavailable())
         }
-        // Context compaction (`context-compact-v1`, 2 routes): no
-        // compactor over a provider session on this host.
-        ("POST", ["v1", "agent-context", "compact"])
-        | ("POST", ["v1", "agent-context", "compact-task"]) => {
-            Err(honest_400::context_compact_unavailable())
-        }
+        // Context compaction (`context-compact-v1`, announced):
+        // host-side handoff rotation — `compact` parks a history
+        // packet for the agent and drops the shared ACP session so the
+        // next turn starts fresh behind the packet; `compact-task`
+        // always refuses 409 unavailable (Bun/opencode parity: the
+        // rotation only serves the main thread). Handlers, budgets and
+        // documented divergences live in `rpc_shared.rs`.
+        ("POST", ["v1", "agent-context", "compact"]) => Ok((
+            http_result(200, compact_agent_context(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-context", "compact-task"]) => Ok((
+            http_result(200, compact_task_context(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Host key rotation (`host-key-rotation-v1`, 1 route): no keystore
         // on this host, so there is no key to rotate.
         ("POST", ["v1", "admin", "host", "key", "rotate"]) => {
@@ -8310,10 +8329,12 @@ mod tests {
         // see the justification comments on the array. If a capability is
         // removed from the array, this test fails and the audit must be
         // redone for it; if one is added, add its justification comment
-        // and its name here. The three producer-less capabilities stay
-        // out: `context-compact-v1`, `ui-blocks-v1`, `queue-window-v1`,
-        // plus the round-3 honest-400 ones (`near-wallet-v1`,
-        // `host-key-rotation-v1`, `browser-secret-handoff`).
+        // and its name here. The two producer-less capabilities stay
+        // out: `ui-blocks-v1`, `queue-window-v1`, plus the round-3
+        // honest-400 ones (`near-wallet-v1`, `host-key-rotation-v1`,
+        // `browser-secret-handoff`). `context-compact-v1` joined the
+        // announced list with the host-side handoff rotation
+        // (145 -> 146).
         // Round 3 added five producer-backed capabilities (R3-A1–R3-A5):
         // `browsing-memory-v1`, `memory-review-v1`,
         // `claude-user-setup-v1`, `shared-tables-v1`,
@@ -8343,8 +8364,8 @@ mod tests {
         // deliberately added or removed — update it with the audit.
         assert_eq!(
             capabilities.len(),
-            145,
-            "capability count changed (was 145): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
+            146,
+            "capability count changed (was 146): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
         );
         for name in [
             // Protocol-floor markers (no routes by design).
@@ -8372,6 +8393,7 @@ mod tests {
             "claude-user-setup-v1",
             "shared-tables-v1",
             "feedback-withdraw-v1",
+            "context-compact-v1",
             // Provider bootstrap: the frozen v5–v8 protocol files
             // attribute three served routes to each.
             "local-providers",
@@ -8389,10 +8411,9 @@ mod tests {
             );
         }
         for name in [
-            "context-compact-v1",
             "ui-blocks-v1",
             "queue-window-v1",
-            // Round-3 honest-400 capabilities (R3-A6–R3-A9): no producer.
+            // Round-3 honest-400 capabilities (R3-A6, R3-A8, R3-A9).
             "near-wallet-v1",
             "host-key-rotation-v1",
             "browser-secret-handoff",
@@ -9391,6 +9412,330 @@ mod tests {
         );
         // old thread + the new one, and the agent points at the new thread
         assert_eq!(out, "2|1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Agent + main thread with two history messages + one open and
+    /// one archived task, for the context-compact routes.
+    fn compact_fixture_db(dir: &Path, agent: &str) {
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(&format!(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+             title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+             turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, item_type TEXT, \
+             created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL, group_start TEXT, group_first INTEGER, \
+             group_id TEXT, turn_rank INTEGER, PRIMARY KEY(thread_id, message_id));\
+             CREATE TABLE projection_agent_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+             legacy_task_id TEXT UNIQUE, origin TEXT NOT NULL, title TEXT NOT NULL, \
+             title_source TEXT NOT NULL, outcome TEXT, error TEXT, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, archived_at TEXT, last_event_sequence INTEGER NOT NULL, \
+             branch_source_thread_id TEXT, branch_source_message_id TEXT, \
+             branch_through_message_id TEXT, routine_id TEXT);\
+             INSERT INTO projection_agents VALUES ('{agent}','t-main','fake/model',\
+             '2026-01-03T00:00:00.000Z',0,\
+             '{{\"id\":\"{agent}\",\"name\":\"Compact\",\"threadId\":\"t-main\",\"model\":\"fake/model\"}}',0);\
+             INSERT INTO projection_threads VALUES ('t-main','{agent}','Conversa',NULL,\
+             '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',2);\
+             INSERT INTO projection_thread_messages VALUES \
+             ('t-main','m-1',NULL,'user','completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+             '{{\"id\":\"m-1\",\"text\":\"pergunta antiga marcador-handoff\"}}',1,NULL,NULL,NULL,NULL),\
+             ('t-main','m-2',NULL,'assistant','completed',NULL,'2026-01-01T00:01:00.000Z',2,\
+             '{{\"id\":\"m-2\",\"text\":\"resposta antiga\"}}',2,NULL,NULL,NULL,NULL);\
+             INSERT INTO projection_agent_threads VALUES \
+             ('t-task','{agent}','task-1','user','Viva','user',NULL,NULL,\
+             '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',NULL,0,NULL,NULL,NULL,NULL),\
+             ('t-arch','{agent}','task-2','user','Arquivada','user','completed',NULL,\
+             '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z','2026-01-04T00:00:00.000Z',0,NULL,NULL,NULL,NULL);"
+        ))
+        .expect("seed compact fixture");
+    }
+
+    /// One compact-family round-trip with a fresh requestId (the
+    /// idempotency cache is process-wide).
+    async fn compact_frame(ctx: &Ctx, path: &str, body: Value) -> Value {
+        only_rpc_frame(
+            &handle_text(
+                ctx,
+                "rpc",
+                &http_request(&format!("compact-{}", new_uuid()), "POST", path, body),
+            )
+            .await,
+        )
+    }
+
+    #[tokio::test]
+    async fn compact_refuses_without_a_session_and_for_unknown_or_hidden_agents() {
+        let dir = scratch("rpc-compact-refused");
+        let agent = format!("agent-compact-{}", new_uuid());
+        compact_fixture_db(&dir, &agent);
+        // `/nonexistent-acp-agent` never establishes a session.
+        let ctx = ctx_for(&dir);
+
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact",
+            json!({"agentId": agent}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+        assert_eq!(frame["error"]["code"], "conflict", "{frame}");
+        assert_eq!(
+            frame["error"]["message"],
+            "This agent cannot compact its context now.",
+            "{frame}"
+        );
+
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact",
+            json!({"agentId": "no-such-agent"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
+
+        let frame = compact_frame(&ctx, "/v1/agent-context/compact", json!({})).await;
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+
+        // Hidden agents are a 404, like the Bun route's hidden set.
+        let hidden = compact_frame(
+            &ctx,
+            "/v1/hidden-agents/set",
+            json!({"agentId": agent, "hidden": true}),
+        )
+        .await;
+        assert_eq!(hidden["result"]["status"], 200, "{hidden}");
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact",
+            json!({"agentId": agent}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compact_refuses_while_a_turn_is_running() {
+        let dir = scratch("rpc-compact-busy");
+        let agent = format!("agent-compact-{}", new_uuid());
+        compact_fixture_db(&dir, &agent);
+        let ctx = ctx_for(&dir);
+        // Holding the turn lock is a turn in flight: compact must
+        // refuse at once (409 wait), never queue behind it. The busy
+        // refusal precedes the no-session one, as in the Bun service.
+        let _held_turn = ctx.turn.lock().await;
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact",
+            json!({"agentId": agent}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+        assert_eq!(
+            frame["error"]["message"],
+            "Wait for the active turn and queue to finish before compacting the context.",
+            "{frame}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compact_task_validates_then_refuses_unavailable() {
+        let dir = scratch("rpc-compact-task");
+        let agent = format!("agent-compact-{}", new_uuid());
+        compact_fixture_db(&dir, &agent);
+        let ctx = ctx_for(&dir);
+
+        // Open task: 409 unavailable, the Bun/opencode parity (the
+        // handoff rotation only serves the main thread).
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact-task",
+            json!({"agentId": agent, "taskId": "task-1"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+        assert_eq!(
+            frame["error"]["message"],
+            "This agent cannot compact its context now.",
+            "{frame}"
+        );
+        // Archived task: same refusal on this host.
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact-task",
+            json!({"agentId": agent, "taskId": "task-2"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+        // Unknown task / agent are 404s; a missing taskId is a 400.
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact-task",
+            json!({"agentId": agent, "taskId": "no-such-task"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact-task",
+            json!({"agentId": "no-such-agent", "taskId": "task-1"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact-task",
+            json!({"agentId": agent}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Ctx whose ACP binary is the repo's fake agent (python),
+    /// logging every prompt to `dir/fake-agent.log`.
+    fn ctx_with_fake_agent(dir: &Path) -> Ctx {
+        let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../openbot-headlessd/tests/fake-agent.py");
+        let script = dir.join("fake-acp-agent");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nexec env FAKE_AGENT_LOG={} python3 {} \"$@\"\n",
+                dir.join("fake-agent.log").display(),
+                fake.display()
+            ),
+        )
+        .expect("write fake acp wrapper");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake acp wrapper");
+        }
+        Ctx {
+            acp: Arc::new(Acp::new(script.to_string_lossy().to_string())),
+            workdir: dir.to_path_buf(),
+            user_data: dir.to_path_buf(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(openbot_core::files::Store::new(dir)),
+        }
+    }
+
+    /// The prompt texts the fake agent received, in order.
+    fn fake_agent_prompts(dir: &Path) -> Vec<String> {
+        let log = std::fs::read_to_string(dir.join("fake-agent.log")).unwrap_or_default();
+        log.lines()
+            .filter_map(|line| line.strip_prefix("prompt "))
+            .filter_map(|params| serde_json::from_str::<Value>(params).ok())
+            .filter_map(|params| {
+                params
+                    .pointer("/prompt/0/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn compact_rotates_and_the_next_turn_carries_the_handoff_once() {
+        let dir = scratch("rpc-compact-handoff");
+        let agent = format!("agent-compact-{}", new_uuid());
+        compact_fixture_db(&dir, &agent);
+        let ctx = ctx_with_fake_agent(&dir);
+        let messages_path = format!("/v1/agents/{agent}/messages");
+
+        // First turn establishes the ACP session.
+        let frame = compact_frame(
+            &ctx,
+            &messages_path,
+            json!({"text": "primeira pergunta"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 202, "{frame}");
+        assert!(ctx.acp.session_ready(), "session established by the turn");
+
+        // Compact: 200 `{}`, the session is dropped (rotation), the
+        // public thread is untouched, and a packet is parked on disk.
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact",
+            json!({"agentId": agent}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        assert_eq!(frame["result"]["body"], json!({}), "{frame}");
+        assert!(!ctx.acp.session_ready(), "compact dropped the session");
+        assert_eq!(
+            db_query(
+                &dir,
+                &format!(
+                    "SELECT thread_id FROM projection_agents WHERE agent_id = '{agent}';"
+                )
+            ),
+            "t-main",
+            "compact must not rotate the public thread"
+        );
+        let parked: Vec<PathBuf> = std::fs::read_dir(dir.join("provider-handoffs"))
+            .expect("provider-handoffs dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        assert_eq!(parked.len(), 1, "one parked packet: {parked:?}");
+
+        // The next turn carries the packet as a prefix: handoff start,
+        // the seeded history, the current-message separator, then the
+        // user's text — and only that turn.
+        let frame = compact_frame(
+            &ctx,
+            &messages_path,
+            json!({"text": "segunda pergunta"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 202, "{frame}");
+        let prompts = fake_agent_prompts(&dir);
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert_eq!(prompts[0], "primeira pergunta");
+        assert!(
+            prompts[1].starts_with("Continue this OpenBot conversation."),
+            "handoff prefix: {:.120}",
+            prompts[1]
+        );
+        assert!(prompts[1].contains("marcador-handoff"), "history carried");
+        assert!(
+            prompts[1].contains("\n\n--- current message ---\nsegunda pergunta"),
+            "separator + current text: {:.200}",
+            prompts[1]
+        );
+        assert!(
+            prompts[1].chars().count() <= 32_000 + "segunda pergunta".len() + 64,
+            "packet within budget"
+        );
+
+        // Consumed: the parked file is gone and the following turn is
+        // the bare user text again.
+        assert!(
+            !parked[0].exists(),
+            "packet mirror removed after the carrying turn"
+        );
+        let frame = compact_frame(
+            &ctx,
+            &messages_path,
+            json!({"text": "terceira pergunta"}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 202, "{frame}");
+        let prompts = fake_agent_prompts(&dir);
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
+        assert_eq!(prompts[2], "terceira pergunta");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

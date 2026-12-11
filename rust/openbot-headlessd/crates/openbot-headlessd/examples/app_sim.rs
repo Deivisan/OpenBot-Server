@@ -5090,10 +5090,15 @@ async fn harness_crud_extras(
             key: "",
             extra: None,
         },
-        // Honest-400 zero-served capabilities (round 3, R3-A6–R3-A9, not
-        // announced): `near-wallet-v1` (16), `context-compact-v1` (2),
+        // Honest-400 zero-served capabilities (round 3, R3-A6, R3-A8,
+        // R3-A9, not announced): `near-wallet-v1` (16),
         // `host-key-rotation-v1` (1), `browser-secret-handoff` (1). See
-        // crates/openbot-features-c/src/honest_400.rs.
+        // crates/openbot-features-c/src/honest_400.rs. The
+        // `context-compact-v1` pair below is announced instead: compact
+        // rotates behind a history handoff (the fake-agent session
+        // is ready: the chat round-trip already ran), and
+        // compact-task with an unknown task is a 404 (an open task
+        // would refuse 409 unavailable, Bun/opencode parity).
         RouteCheck {
             name: "extras-near-wallet-status",
             method: "POST",
@@ -5243,7 +5248,7 @@ async fn harness_crud_extras(
             method: "POST",
             path: "/v1/agent-context/compact".into(),
             body: json!({"agentId": agent_id}),
-            status: 400,
+            status: 200,
             key: "",
             extra: None,
         },
@@ -5252,7 +5257,7 @@ async fn harness_crud_extras(
             method: "POST",
             path: "/v1/agent-context/compact-task".into(),
             body: json!({"agentId": agent_id, "taskId": "t1"}),
-            status: 400,
+            status: 404,
             key: "",
             extra: None,
         },

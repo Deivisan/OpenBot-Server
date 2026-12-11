@@ -12,6 +12,10 @@ On a prompt it deliberately does two things a real agent can do:
    (JSON-RPC id spaces are independent), and records the reply in
    $FAKE_AGENT_LOG. An id collision in the client shows up as an unanswered
    request or as the prompt being resolved with `{}`.
+
+Every `session/prompt` params object is also recorded in $FAKE_AGENT_LOG
+as a `prompt {...}` line, so tests can assert what text a turn carried
+(e.g. a compaction handoff prefix).
 """
 
 import json
@@ -96,6 +100,7 @@ def main():
         elif method == "session/set_config_option":
             emit({"jsonrpc": "2.0", "id": message["id"], "result": {}})
         elif method == "session/prompt":
+            note("prompt " + json.dumps(message.get("params"), sort_keys=True))
             chunk("agent_thought_chunk", "THOUGHT-MUST-NOT-APPEAR")
             chunk("agent_message_chunk", "REPLY-OK")
             if hang:
