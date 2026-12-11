@@ -3,7 +3,23 @@
 **Leia primeiro este arquivo.** Detalhe dos bugs: [`bugs-current.md`](bugs-current.md).
 Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.md).
 
-## Estado (2026-12-11 ~09:45 -03) — retomado pelo dono; B8 resolvido no host
+## Estado (2026-12-11 ~14:30 -03) — onda de auditoria + B9
+- **Onda de auditoria 2026-12-11** (4 frentes paralelas, tudo lido
+  dos dois lados; detalhe em `bugs-current.md` §Onda): corrigidos e
+  commitados `7b241c8` (sync/turn), `d277194` (wire), `ff19599`
+  (textos EN), `db8bd56`+`2e1ab54` (higiene). Gate `--full` em
+  andamento no fechamento; push + Actions + deploy + validação
+  device a seguir. Deferidos com motivo registrado no tracker
+  (cursor cross-host, task-delta itemType, senderMember per-peer,
+  skip-policy completa, RPC bound, comentários PT).
+- **B9 (rotina no chat principal)**: fix `da84413` + refinamentos da
+  onda. Validar no device: próxima rotina agendada deve renderizar
+  só a linha de marcador (sem a bolha da instrução).
+- **Checklist (B8 follow-up do dono)**: turno 16e6ab77 entregou 6
+  `conversation-page` ao vivo sem invalidated mid-turn (ring
+  seq367–439) — host correto; resíduo é view do app (teclado
+  aberto congela). Dono: fechar o teclado ao assistir.
+- **B8 RESOLVIDO no host** (detalhe completo em `bugs-current.md` §B8):
 - **B8 RESOLVIDO no host** (detalhe completo em `bugs-current.md` §B8):
   commit do PC `9c6ced5` (pull do remoto: sync-log diff via journal
   Bun + sem invalidated mid-turn + steps estruturados + plan

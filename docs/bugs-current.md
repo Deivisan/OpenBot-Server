@@ -430,6 +430,102 @@ arquivos e próximo passo.
   conferir que o chat principal mostra só a linha de marcador de
   rotina (sem o texto da instrução como bolha), e que a resposta
   quiet segue oculta como antes.
+- **Status 2026-12-11 (onda de auditoria)**: commitado em `da84413`
+  (+ refinamento `ScheduledFor` real no manual-test). Deploy + gate
+  pendentes no fechamento da onda (ver §Onda de auditoria).
+
+### Onda de auditoria 2026-12-11 — varredura total do host Go vs Bun
+Quatro frentes paralelas (contrato wire, sync/turn-lifecycle,
+textos de erro + capabilities, higiene), todas lidas dos dois lados.
+Achados HIGH/MED corrigidos em `7b241c8` (sync/turn), `d277194`
+(wire), `ff19599` (textos EN), `db8bd56`/`2e1ab54` (higiene):
+
+- **Sync/turn (todos HIGH, corrigidos)**:
+  (a) failed/interrupted sem resposta deixavam `activeTurnId` stale
+  + plano streaming para sempre → `finishTurn` sempre faz flush
+  (sync-log, não evento; quiet preservado);
+  (b) `turn-started` sem flush pós-`SetActiveTurn` → flush adicionado
+  (indicador de digitação para clientes sync-only);
+  (c) `SetActiveTurn` ignorava erro → `setActiveTurn` loga;
+  (d) cartões de feedback e marcadores de rotina persistiam sem
+  flush → `emitFeedbackCard` resolve agente via `AgentForThread` +
+  hook `OnConversationChanged` do scheduler ligado ao flush;
+  (e) `OnTurnFailure` (queue timeout) emitia `retry` para peer sem
+  `agent-turn-retry-v1` → via `EmitMapForPeers` com strip;
+  (f) webhook runs eram loud (`Quiet:false`) → `Quiet:true`
+  (quietRoutineRun: source==webhook; teste manual segue loud);
+  (g) one-shot completava o trigger antes de inserir o run (run
+  perdido se o insert falhasse) → insert primeiro, `RetireOnce`
+  depois (`executeInsertedRun` compartilhado);
+  (h) log de canal `since` sempre resetava (flicker/rebuild) →
+  diff via journal `sync_channel_message_*` (triggers existem no
+  DB do aparelho);
+  (i) linha over-1MB matava a inscrição sync → `fitSyncValue`
+  corta o texto (fittedMessage parity, budget 768KB).
+- **Wire (corrigidos)**:
+  (a) `validIdentifier` contava bytes com teto 160 + regra de
+  charset sem par no contrato → `utf16Len ≤ 128`, sem charset
+  (idem `files.isIdentifier`, `skills.validIdentifier`); campos de
+  provider usam novo `isProviderRef` (`^[a-z][a-z0-9-]{0,63}$`);
+  testes que fixavam a regra antiga atualizados para o contrato
+  (ids com espaço são legais; inválido = >128 unidades);
+  (b) truncamentos de texto do wire em runes → `truncateUTF16`
+  (mensagem, feedback, markers, setting-link);
+  (c) plano sem clamp (texto/id/explanation over-limit ou id
+  duplicado derrubava a mensagem inteira) → `clampPlanSteps`
+  espelhando `clampConversationPlan`;
+  (d) reactions aceitavam qualquer objeto como actor → shape
+  estrito (user | agent+id | bot+id) + emoji precisa de
+  não-ASCII (heurística RGI); elemento inválido cai, nunca a msg.
+- **Textos de erro (corrigidos, lote mecânico)**: file chips,
+  email-files, instance-transfer admin, mapa do vault, canais,
+  message-delete, queue-edit, compaction/reset, channel-context,
+  turn-retry, agent-settings, workflow-node, routine
+  flows/recovery/run-command/run-places/pause-reasons/check-scripts/
+  workspace-directory/recap, email IMAP sem suporte. Verificado
+  byte-exato contra `packages/i18n/src/messages/en/*`.
+- **Higiene (corrigidos)**: `newRequestID` sem panic (fallback
+  timestamp+counter); log de Slack-answer undeliverable;
+  notes de conector com contexto destacado + timeout 15s;
+  panic de hook do vault logado; timestamps de handler em
+  millis; erros de AcquireTurn/Wait logados.
+- **Higiene (verificado limpo, sem mudança)**: tzdata — já é
+  embarcado (`_ "time/tzdata"`), então `LoadLocation` só falha
+  em nome inválido e aposentar a rotina continua correto
+  (teste `TestSchedulerTickRetiresPassedSchedule` mantido);
+  push send-path sem data race (campos lidos são write-once);
+  subagents tracker thread-safe; extras staged-save.
+- **Verificados limpos (sem mudança)**: status literals, delivery
+  statuses, plan steps, routine markers, task/subagent/memory
+  enums, attachment bounds, delivery position, readState, order
+  format/cursor/barrier, frame guards em bytes; push send-path
+  sem data race (campos lidos são write-once); tracker
+  thread-safe (todowrite segue síncrono); extras staged-save
+  (falha aparece na próxima chamada mutante).
+- **Conhecidos, documentados, NÃO corrigidos (decisão explícita)**:
+  (a) esquema de cursor `thread-journal` vs Bun `thread` + falta
+  de queue-mark — divergência só afeta migração entre hosts;
+  trocar agora forçaria reset de todos os clientes; aceitar;
+  (b) `itemType` em `agent-task-conversation-delta` é descartado
+  pelo decoder do app (thinking não resolve na trilha de task) —
+  corrigir exige mudar o decoder do app, fora do host;
+  (c) `senderMember`/`senderAgentId` no path IPC (Go emite só
+  `senderBotId`, válido no V1) — falta tradução per-peer tipo
+  `toWireAgentKeys`; sem ela, nome/avatar do sender não rende
+  no IPC. Direção registrada;
+  (d) skip-policy com usage-limit + live-deliveries (Bun usa
+  `hasLiveRun`, não contagem de linhas) e skipped-occurrence
+  accounting em vez de run `cancelled` — redesenho com risco;
+  (e) RPC sem bound por peer (DoS teórico; phone é o único
+  cliente) — precisa desenho (semáforo com drop, sem deadlock);
+  (f) `subagents` updates fora de ordem entre goroutines —
+  tracker é thread-safe; só todowrite tem garantia de ordem
+  (suficiente para o plan card);
+  (g) textos sem fonte EN no Bun (key rotation, browser
+  headless, nil-seam muted, step-execution/secret-rotation) —
+  mantidos honestos, sem paridade inventada;
+  (h) comentários PT-BR em código (convenção EN) — cosmético,
+  fora do escopo da onda.
 
 ### Reboot — PROVADO (2026-12-10)
 - Aparelho reiniciou ~14:08 -03; log do host registra
