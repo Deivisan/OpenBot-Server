@@ -183,7 +183,7 @@ of the app that actually works against the Rust host. See "Honest shapes" in
 ## Deliberate divergences (round 3, 2026-12-11)
 
 Divergences from the Bun headless host that are decided, not accidental.
-Decisions in `missions/openbot-rust-100/decisions-round3.md`.
+Decisions in `docs/decisions-round3.md`.
 
 ### D5 — email `settings` / `set-settings` answer 200 where the Bun headless answers 400
 
@@ -194,6 +194,35 @@ written through the host's settings store. The Bun headless host answers 400
 service — so the Rust host is here *more* capable than the headless host it
 is measured against. Deliberate: the flag is a real local section, and
 flipping it switches nothing on, so the 200 is honest. (Decision R3-C1.)
+
+### A1–A4 — settings-backed 200s where the Bun headless answers 400
+
+`POST /v1/admin/host/{browsing-memory, memory-review, claude-user-setup}`
+(and `/update`) and `POST /v1/admin/shared-tables/{list, delete}` return
+200 with the real settings-store preference (or its true default / true
+empty). The Bun headless host answers 400 for all four capabilities — it
+has no `admin` producer — so strict headless parity would mean 400. The
+divergence is deliberate: parity here is with the desktop / `AgentService`,
+where these are real preferences, and the Rust host has a real producer
+(the settings store), so no data is faked. (Decisions R3-A1–R3-A4,
+corrected F-R1; escalation to the owner in `docs/decisions-round3.md` —
+if the criterion is strict headless parity, these four go back to 400.)
+
+### F-R5 — `claude-user-setup/update` rejects a non-boolean `enabled` with 400
+
+The Bun coerces (`body.enabled === true` — anything not `true` becomes
+`false`); the Rust host rejects a non-boolean with 400 `invalid_request`
+and follows the codec, which requires a boolean — a coercion would only
+hide a broken client. (Decision R3-B4.)
+
+### A7 — `context-compact-v1` answers an honest 400 where the Bun headless serves for real
+
+The biggest parity divergence of this batch: the Bun headless host serves
+`context-compact-v1` (2 routes) for real, over a provider session, while
+the Rust host has no compactor (`compact-availability` is always false)
+and answers an honest 400, unannounced. Porting it needs a compaction
+mechanism plus the refusal semantics — an owner decision on the mechanism.
+(Decision R3-A7.)
 
 ### D14 — error literals stay in English: wire parity, not debt
 

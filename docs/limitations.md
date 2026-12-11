@@ -50,6 +50,20 @@ Still absent — no arm, or an honest 400/404 with no producer behind it:
   owner decision; `summary`/`export` (read-only) are a separate project.
 - **Telegram / watch relay** — wrong layer: served by the relay
   (`remote/api`), not by the Team API the host serves.
+- **Context compaction** — `context-compact-v1` (2 routes) answers an
+  honest 400; the host has no compactor (`compact-availability` is always
+  false). **Biggest parity divergence of this batch: the Bun headless host
+  serves it for real.** Porting needs a compactor over a provider session
+  plus the refusal semantics — an owner decision on the mechanism (R3-A7).
+- **NEAR wallet** — `near-wallet-v1` (16 routes) answers an honest 400; no
+  NEAR Intents SDK, gateway, passkey or encrypted state on this host. The
+  Bun headless also answers 400 here (R3-A6).
+- **Side question (fidelity gap)** — `side-question-v1`: the Bun headless
+  announces it and serves it for real (tool-less text generation via a
+  direct provider profile client); the Rust host answers an honest 400 and
+  does not announce it — there is no tool-less generation producer, and
+  porting over ACP `prompt()` would pollute the shared session history and
+  carry tools (R3-B2).
 - **Browser engine** — by design (see above); `browser-control` and
   `browser-view` do not exist in the headless host.
 

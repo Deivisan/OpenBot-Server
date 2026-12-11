@@ -9,6 +9,10 @@
 - Princípio: host honesto — 400 onde falta implementação real; nunca 200 falso
   nem dado inventado. Nada especulativo: sem evidência, o item vai para
   "pergunta ao Deivi" em vez de ser decidido no escuro.
+- Line references are against the base above (`61f2ed8`): round-3 edits shift
+  them. E.g. the dispatch fallback `_ =>` arm cited as `rpc.rs:4585` (base,
+  arm spans 4585–4588) sits at `rpc.rs:4694` after the round-3 edits (HEAD
+  `5a19c06`); the remaining D3 arm is at `rpc.rs:4303` after the edits.
 
 ## A. As 48 rotas em 15 capabilities zero-served
 
@@ -29,6 +33,19 @@ listadas em `#servedCapabilities` são servidas por padrão.
 
 Anunciar as 5 após implementar. Caveat registrado pela lane: braços de estado-vazio
 verdadeiro seguem o precedente de `vault list` e `agent-fast-mode /models`.
+
+**Correction — R3-A1–R3-A4 (F-R1, coordinator decision):** the justification
+above was framed as parity with the Bun headless host, which is wrong for
+these four: in the Bun headless host these routes are 400 (no `admin`
+producer — `main.ts` does not pass one), so headless parity would mean 400.
+The correct basis is **parity with the desktop / `AgentService`**: on the
+desktop these four are real settings-backed preferences, and the Rust host
+has a real producer for them — the settings store (settings-per-section).
+The R3-B3 rule ("announce exactly what has a producer") is therefore
+satisfied, and no data is faked: the 200s return the stored preference (or
+its true default). Recorded as a **deliberate divergence** from the Bun
+headless host; see "Deliberate divergences" in `docs/measured.md`. (R3-A5
+is not affected: the Bun headless serves `feedback-withdraw` for real.)
 
 ### A6–A9. Portar como 400 honesto, sem anunciar (4 capabilities, 20 rotas)
 
@@ -73,6 +90,22 @@ Rust também não tem subsistema de conectores. Manter reads em 200 e writes em 
 (o cliente gateia por capability). Reads passam a 400 `connectorsUnsupported`,
 checado antes de ler o body (nunca ler token/credencial do body rejeitado).
 
+**Complement (round 3, phase 2 — R3-B1 complement, commit `755d439`):**
+`POST /v1/admin/connectors/messaging/overview` changed from 200
+`{connections: []}` to 400 `connectorsUnsupported`. The Bun guard covers
+`messagingOverview` like every other connector read (same guard file,
+before `readJson`): the 200 empty imitated the desktop, where the subsystem
+exists even with zero connectors. The host has no connector subsystem, so
+the honest answer is the guard's 400, checked before the body is read.
+
+**Wire shape (D5):** the error on the wire is `invalid_request` with the
+message "connectors are unavailable on this host"
+(`connectors::connectors_unavailable()`). `error.team.connectorsUnsupported`
+is the name of the Bun error, not the code on the wire — the Rust 400 is
+"in the spirit of the Bun `error.team.X`", i.e. the same refusal expressed
+in the Rust host's error convention (`invalid_request` + message), not a
+byte-for-byte copy of the Bun error name.
+
 **Pergunta aberta (não decidível aqui):** o app mobile retenta sondas
 `admin/connectors/*` em 400 a ponto de o 200 vazio ser necessário para "manter o
 burst quieto"? A lane não encontrou referência a `admin/connectors` no mobile nem
@@ -107,6 +140,43 @@ do Rust continuará diferente do Bun headless — e deve continuar. Guard
 
 **Exceção a verificar na Fase 2:** `agent-routines-v1` é anunciada pelo Rust mas não
 existe no registro do Bun — verificar se é nome legítimo ou erro de digitação.
+
+**Outcome (round 3, phase 2 — D3, commit `fc42887`):** verified as a
+legitimate host-only marker. No such capability exists in the Bun
+`TEAM_CAPABILITY_REGISTRY` (checked against pin `7ca17a9b41`; there is no
+`routines-v1` either). The Bun serves the routine CRUD routes
+(`GET/POST /v1/agents/{id}/routines`, `PATCH/DELETE .../routines/{id}`,
+`POST .../routines/{id}/test`, `GET .../routines/{id}/runs`) with no
+capability gate at all (`route-agent-routines.ts`, dispatched
+unconditionally from `route-agents.ts`), and the app does not gate the
+routines UI on any capability. The Bun's routine surface is instead split
+into granular `routine-*-v1` / `routines-once-v1` capabilities. The Rust
+name follows the `agent-*-v1` convention so `/v1/compatibility` advertises
+the real producer (routine CRUD over `projection_agent_routines` plus the
+30 s scheduler tick); the guard treats it as a host-only marker with no
+contract routes to check. Exception closed — no rename.
+
+### R3-B4 (F-R5) — `claude-user-setup/update`: non-boolean `enabled` is a 400. Deliberate divergence.
+
+`POST /v1/admin/host/claude-user-setup/update` rejects a non-boolean
+`enabled` with 400 `invalid_request` ("claude user setup enabled is
+invalid"). The Bun coerces instead (`body.enabled === true` — anything
+that is not `true` becomes `false`). The Rust host follows the codec, which
+requires a boolean: a coercion would only hide a broken client, and every
+other settings update on this host rejects a non-boolean the same way.
+Deliberate divergence from the Bun wire behaviour; see "Deliberate
+divergences" in `docs/measured.md`.
+
+### R3-B5 (F-R4) — `browser-secrets/respond` and `respond-and-save` stay 400. No code change.
+
+Both routes stay honest 400 (`invalid_request`, "browser secrets are
+unavailable on this host" / R3-A9 handoff 400): the Bun's 409 branch for
+these routes only exists when the capability **is announced** — it answers
+a pending secret request, and a pending request can only exist where the
+capability (and the browser engine behind it) exists. This host announces
+neither capability and has no browser engine, so there is never a pending
+request to answer; the 400 is the Bun-headless analogue. No code change
+(coordinator decision).
 
 ## C. Funcionalidades
 
@@ -153,6 +223,17 @@ verificáveis levantada pela lane como escopo operativo da Fase 2:
 | R3-F1 | 7 ocorrências em `openbot-rpc` (`core_http_tests.rs` 6, `limits.rs` 1) | **Entra nesta rodada.** Todas em `#[cfg(test)]`, mecânicas, padrão rusqlite já em uso no mesmo crate. Esforço pequeno (~1–2 h + bateria do crate). |
 | R3-F2 | 31 spawns restantes em `mod tests` de `openbot-features-a/b/c` | **Fora desta rodada — item explícito de rodada futura.** Mesmo padrão; esforço adicional estimado em ~2–3 h. Não ampliar o escopo agora. |
 
+## G. Fase 2 — work items W9–W10 (landed, not previously in this log)
+
+W9 and W10 did not exist in the repo/docs before phase 2; they are
+recorded here so the log covers the fixes that landed on top of the
+round-3 decisions.
+
+| Item | What landed | Basis |
+|---|---|---|
+| W9 | `POST /v1/admin/connectors/messaging/overview` answers the honest 400 `connectorsUnsupported` instead of 200 `{connections: []}` (commit `755d439`); same commit fixed the `vault.rs` test to assert the error frame (`error.status` / `error.code` / `error.message`), not a `result` frame — an `Err(RpcError)` arm answers a top-level error frame. | R3-B1 complement (see above). |
+| W10 | Timeout-with-abandonment removed from `queue_store.rs` (commit `5a19c06`): no outer `tokio::time::timeout` around the blocking SQLite tasks in `run_read` / the write path — the task always runs to completion and the caller relies on the lock timeout + `busy_timeout` instead of abandoning a write that could commit unseen. | Complement of R3-D2 (S3 security — timeout-with-abandonment). |
+
 ## Perguntas ao Deivi (não decidíveis por nós)
 
 1. D1: o app retenta sondas `admin/connectors/*` em 400 a ponto de o 200 vazio ser necessário? (Só evidência de comportamento do app resolve; teste no aparelho.)
@@ -161,6 +242,11 @@ verificáveis levantada pela lane como escopo operativo da Fase 2:
 4. Instance transfer (A10–A12): o dono quer o `apply`? Com qual estratégia de backup antes de restore?
 5. Wallet NEAR (A6), watch (A14–A15), Telegram (A13): alguma dessas entra no roadmap do host, ou ficam fora por decisão de produto?
 6. Context-compact (A7): qual mecanismo de compactação o host deve ter?
+7. A1–A4 (F-R1, escalation): if the criterion is strict parity with the
+   Bun headless host, these four capabilities go back to 400 — the headless
+   host has no `admin` producer for them. The coordinator decided they stay
+   200 on desktop/`AgentService` parity (real settings-store producer, no
+   fake data), but that call is the owner's, not ours.
 
 ## Contagem por decisão (48 rotas)
 

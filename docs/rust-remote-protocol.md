@@ -820,7 +820,7 @@ returns a fake 200 and never invents data:
 | Shape | Meaning | Example |
 |---|---|---|
 | Real | Full implementation backed by a producer (projection tables, ACP, settings store). | `GET /v1/agents` from `projection_agents`; `POST /v1/email/set-settings` writing the real `email` section |
-| Empty shape | 200 with the codec's empty shape, where the empty state is the true state — there is a real source and it is empty. | `GET /v1/browser/tabs` → `[]` (no browser in headless mode); `vault list` with no encrypted vault store |
+| Empty shape | 200 with the codec's empty shape, where the empty state is the true state — including when the subsystem itself is absent (no real source is required; the empty is true by absence). | `GET /v1/browser/tabs` → `[]` (no browser engine on this host); `vault list` with no encrypted vault store |
 | Honest 400 | The route exists but the subsystem behind it does not; the error names the missing producer. | `POST /v1/admin/connectors/*` → 400 (no connector subsystem on this host); `POST /v1/side-questions/ask` → 400 (no tool-less text generation) |
 | Honest 404 | The route exists and the resource genuinely does not exist. | `POST /v1/agents/<id>/retry-turn` with no turn to retry → 404 `not_found` |
 
