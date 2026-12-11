@@ -114,6 +114,15 @@ pub fn is_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'-')
 }
 
+/// The Bun codec identifier (`isIdentifier` in the contracts, as
+/// `side_question::is_wire_identifier` mirrors it): non-empty, at most
+/// 128 UTF-16 units, no charset restriction. Routes whose Bun codec
+/// uses that criterion must not use the stricter [`is_identifier`],
+/// which would 400 ids the Bun host accepts.
+pub fn is_wire_identifier(value: &str) -> bool {
+    !value.is_empty() && utf16_len_ok(value, 128)
+}
+
 pub fn valid_request_id(frame: &Value) -> Option<String> {
     frame
         .get("requestId")
@@ -317,13 +326,18 @@ pub async fn send_chat(
 
     // A pending compaction handoff prefixes this turn (the Bun
     // `inputForThread` shape: packet + current-message separator +
-    // text). Peeked under the turn lock so a concurrent compact —
-    // which holds the same lock across render + session reset — either
-    // finished before this turn (packet seen, fresh session) or waits
-    // for it. The packet is consumed below only when the prompt
-    // succeeds; a transport failure keeps it for the retry, mirroring
-    // `deletePendingHandoff` / `unsentHandoff`.
-    let pending_handoff = peek_pending_handoff(ctx, &resolved_agent);
+    // text) — but only a turn on the thread the packet was rendered
+    // from: a task turn (which repoints the agent at the task thread
+    // before delegating here) must neither carry nor consume the main
+    // thread's packet. Peeked under the turn lock so a concurrent
+    // compact — which holds the same lock across render + session
+    // reset — either finished before this turn (packet seen, fresh
+    // session) or waits for it. The packet is consumed below only
+    // when the prompt ends in a successful, non-empty reply; a
+    // transport failure, a cancelled/refused turn or an empty reply
+    // keeps it for the retry, mirroring `deletePendingHandoff` /
+    // `unsentHandoff`.
+    let pending_handoff = peek_pending_handoff(ctx, &resolved_agent, &thread_id);
     let prompt_text = match &pending_handoff {
         Some(handoff) => format!("{handoff}{CURRENT_MESSAGE_SEPARATOR}{prompt_text}"),
         None => prompt_text,
@@ -494,10 +508,16 @@ pub async fn send_chat(
         }
     };
 
-    // The prompt was accepted and completed: the handoff packet it
-    // carried is spent (a failed prompt returns above and keeps it).
+    // The packet this turn carried is spent only when the turn
+    // actually landed: a successful stop reason and a non-empty
+    // reply. An `Ok` prompt that was cancelled, refused or answered
+    // empty keeps the packet, so the retry still carries the history
+    // instead of silently losing it (a failed prompt returns above
+    // and keeps it too).
     if let Some(handoff) = &pending_handoff {
-        consume_pending_handoff(ctx, &resolved_agent, handoff);
+        if handoff_consumable(&stop_reason, &reply) {
+            consume_pending_handoff(ctx, &resolved_agent, handoff);
+        }
     }
     ctx.acp.set_chunk_sink(None);
     // The turn is over: release held permission requests so none stays
@@ -1350,10 +1370,23 @@ pub async fn rotate_thread(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
 // session: `compact` renders the packet from `projection_thread_messages`,
 // parks it as the agent's pending handoff and drops the ACP session
 // (`Acp::reset_session`, the same rotation `agent-context/clear` uses);
-// the next `send_chat` turn for that agent carries the packet as a prefix
-// and consumes it only when the prompt succeeds, so a transport failure
-// keeps it for the retry. The public thread is NOT rotated: compaction
-// keeps the conversation, only the provider context restarts.
+// the next `send_chat` turn on the thread the packet was rendered from
+// carries it as a prefix and consumes it only when that turn ends in a
+// successful, non-empty reply, so a transport failure, a cancelled or
+// refused turn or an empty reply keeps it for the retry. A turn on any
+// other thread of the same agent (a task turn repoints the agent before
+// delegating to `send_chat`) neither carries nor consumes it. The
+// public thread is NOT rotated: compaction keeps the conversation, only
+// the provider context restarts.
+//
+// The packet is parked disarmed and armed only after `reset_session`
+// completes, so a compact future cancelled between parking and reset
+// leaves an inert packet instead of one the next turn would prefix onto
+// the still-live old session (duplicated context, then consumed). The
+// disarmed packet is superseded by the next compact and dropped by
+// clear/delete like any other; after a process restart the mirror is
+// adopted armed, because the ACP session necessarily died with the old
+// process and the packet is exactly what the fresh session needs.
 //
 // Pending handoffs live in a process-wide registry keyed by
 // (userData, agentId) — the same footing as `idempotency()` above, since
@@ -1365,21 +1398,30 @@ pub async fn rotate_thread(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
 // restart between compact and the next turn still delivers the packet.
 // The Bun key is the new provider session id; this host has no provider
 // session registry and creates the replacement session lazily inside the
-// next prompt, so the agent id is the key. A file write failure is logged
-// and the in-memory packet still serves this process (the persistence
-// posture of the rest of this file).
+// next prompt, so the agent id is the key and the origin thread id rides
+// inside the packet record (registry and mirror alike). The mirror is
+// this host's internal format — a one-line JSON envelope
+// (`{"openbotHandoff":2,"threadId":…,"armed":…}`) ahead of the packet —
+// and a legacy mirror holding the bare packet (written before the
+// envelope existed) is still read, as an armed packet with no recorded
+// origin thread, delivered to the agent's next turn as it would have
+// been before the upgrade. A file write failure is logged and the
+// in-memory packet still serves this process (the persistence posture of
+// the rest of this file).
 //
 // Documented divergences, all pre-existing or forced by the shared
 // session: compacting agent A resets the one ACP session every agent
 // shares (identical to `clear` today), while the packet only prefixes
-// A's next turn — other agents restart cold with no packet. There is no
+// A's next turn on the compacted thread — other agents, and A's other
+// threads, restart cold with no packet. There is no
 // `session/close` on this client, so the retired opencode session is
 // orphaned provider-side (again like `clear`). A warm-up can create the
 // session before any turn, so `compact` can answer 200 where the Bun
 // host with a stopped client answers 409 unavailable; the gate here is
 // `Acp::session_ready()`. Queued-but-not-running deliveries do not
 // refuse compaction (the Bun mailbox check has no counterpart): they run
-// after it and carry the packet. Turns that bypass `send_chat` (channel
+// after it and carry the packet when they target the compacted thread.
+// Turns that bypass `send_chat` (channel
 // turns, the local `/v1/chat`) neither carry nor consume the packet.
 // Captured work steps have no source on this host, so the steps section
 // always reads unavailable and its 2,000-char budget folds into the
@@ -1417,12 +1459,73 @@ fn compact_refused(message: &str) -> RpcError {
     RpcError::new("conflict", message, 409)
 }
 
+/// One parked packet: the history excerpt, the thread it was rendered
+/// from (`None` only for a legacy mirror with no recorded origin, see
+/// the section header) and whether the session rotation that justifies
+/// delivering it has completed (`armed`, see the section header).
+#[derive(Clone)]
+struct PendingHandoff {
+    thread_id: Option<String>,
+    packet: String,
+    armed: bool,
+}
+
+impl PendingHandoff {
+    /// The packet text for a turn on `thread_id`, when this packet may
+    /// prefix it: armed, and rendered from that very thread (or of
+    /// legacy unknown origin).
+    fn deliverable_to(&self, thread_id: &str) -> Option<String> {
+        let origin_matches = match &self.thread_id {
+            Some(origin) => origin == thread_id,
+            None => true,
+        };
+        if self.armed && origin_matches {
+            Some(self.packet.clone())
+        } else {
+            None
+        }
+    }
+}
+
+/// The pending-handoff registry plus a per-key generation counter.
+/// Every mutation (park, arm, consume, forget) bumps the generation, so
+/// a peek that read the disk mirror outside the lock can tell whether a
+/// concurrent mutation landed meanwhile and must not be undone by
+/// adopting the stale mirror copy.
+#[derive(Default)]
+struct PendingHandoffs {
+    packets: HashMap<String, PendingHandoff>,
+    generations: HashMap<String, u64>,
+}
+
+impl PendingHandoffs {
+    fn bump(&mut self, key: &str) {
+        let generation = self.generations.entry(key.to_string()).or_insert(0);
+        *generation = generation.saturating_add(1);
+    }
+
+    fn generation(&self, key: &str) -> u64 {
+        self.generations.get(key).copied().unwrap_or(0)
+    }
+}
+
 /// Pending handoff packets, keyed by `userData \0 agentId` (see the
 /// section header for why this is process-wide).
-fn pending_handoffs() -> &'static std::sync::Mutex<HashMap<String, String>> {
-    static PENDING: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+fn pending_handoffs() -> &'static std::sync::Mutex<PendingHandoffs> {
+    static PENDING: std::sync::OnceLock<std::sync::Mutex<PendingHandoffs>> =
         std::sync::OnceLock::new();
-    PENDING.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    PENDING.get_or_init(|| std::sync::Mutex::new(PendingHandoffs::default()))
+}
+
+/// Locks the registry, recovering a poisoned mutex instead of silently
+/// dropping the operation: a panic elsewhere must not wedge every later
+/// compact/clear/consume into a no-op that leaks or loses packets. The
+/// map itself is plain data, so `into_inner` is sound here (the same
+/// recovery the SQLite connection guard uses).
+fn lock_pending_handoffs() -> std::sync::MutexGuard<'static, PendingHandoffs> {
+    pending_handoffs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn pending_handoff_key(ctx: &Ctx, agent_id: &str) -> String {
@@ -1445,10 +1548,67 @@ fn pending_handoff_path(ctx: &Ctx, agent_id: &str) -> PathBuf {
         .join(format!("{:x}", Sha256::digest(agent_id.as_bytes())))
 }
 
-/// Mirrors the packet to disk (atomic tmp+rename, 0600). Best-effort:
-/// a failure is logged generically and the in-memory packet still
-/// serves this process.
-fn write_pending_handoff_file(ctx: &Ctx, agent_id: &str, handoff: &str) {
+/// A packet is only ever delivered whole: both markers present and
+/// within the character budget. Anything else on disk is ignored,
+/// never sent.
+fn valid_handoff_packet(packet: &str) -> bool {
+    packet.starts_with(HANDOFF_START)
+        && packet.ends_with(HANDOFF_END)
+        && packet.chars().count() <= HANDOFF_CHARACTERS
+}
+
+/// The mirror format: a one-line JSON envelope carrying the origin
+/// thread and the armed flag, then the packet verbatim. Internal to
+/// this host; the packet itself is prompt-internal, never wire.
+fn encode_pending_handoff(pending: &PendingHandoff) -> String {
+    let envelope = json!({
+        "openbotHandoff": 2,
+        "threadId": pending.thread_id,
+        "armed": pending.armed,
+    });
+    format!("{envelope}\n{}", pending.packet)
+}
+
+/// Parses a mirror file: the envelope format above, or a legacy bare
+/// packet (pre-envelope mirrors), which reads as armed with no recorded
+/// origin thread. `None` for anything oversized, malformed or not a
+/// packet.
+fn decode_pending_handoff(text: &str) -> Option<PendingHandoff> {
+    if text.starts_with(HANDOFF_START) {
+        if !valid_handoff_packet(text) {
+            return None;
+        }
+        return Some(PendingHandoff {
+            thread_id: None,
+            packet: text.to_string(),
+            armed: true,
+        });
+    }
+    let (envelope, packet) = text.split_once('\n')?;
+    let envelope: Value = serde_json::from_str(envelope).ok()?;
+    if envelope.get("openbotHandoff").and_then(Value::as_u64) != Some(2) {
+        return None;
+    }
+    let thread_id = match envelope.get("threadId") {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(Value::Null) => None,
+        _ => return None,
+    };
+    let armed = envelope.get("armed").and_then(Value::as_bool)?;
+    if !valid_handoff_packet(packet) {
+        return None;
+    }
+    Some(PendingHandoff {
+        thread_id,
+        packet: packet.to_string(),
+        armed,
+    })
+}
+
+/// Mirrors the packet record to disk (atomic tmp+rename, 0600).
+/// Best-effort: a failure is logged generically and the in-memory
+/// packet still serves this process.
+fn write_pending_handoff_file(ctx: &Ctx, agent_id: &str, pending: &PendingHandoff) {
     use std::io::Write;
     let path = pending_handoff_path(ctx, agent_id);
     let written = (|| -> std::io::Result<()> {
@@ -1469,7 +1629,7 @@ fn write_pending_handoff_file(ctx: &Ctx, agent_id: &str, handoff: &str) {
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
-        file.write_all(handoff.as_bytes())?;
+        file.write_all(encode_pending_handoff(pending).as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, &path)
@@ -1479,76 +1639,142 @@ fn write_pending_handoff_file(ctx: &Ctx, agent_id: &str, handoff: &str) {
     }
 }
 
-/// Parks `handoff` as the agent's pending packet (registry + disk
-/// mirror), replacing any packet an earlier compact left unsent: the
-/// newest rotation supersedes it, as a fresh Bun provider session
-/// supersedes the old packet.
-fn set_pending_handoff(ctx: &Ctx, agent_id: &str, handoff: &str) {
-    if let Ok(mut pending) = pending_handoffs().lock() {
-        pending.insert(pending_handoff_key(ctx, agent_id), handoff.to_string());
-    }
-    write_pending_handoff_file(ctx, agent_id, handoff);
-}
-
-/// The agent's pending packet, if any: registry first, then the disk
-/// mirror (the restart path), which is adopted back into the registry.
-/// A mirror that is oversized or not a packet is ignored, never sent.
-fn peek_pending_handoff(ctx: &Ctx, agent_id: &str) -> Option<String> {
-    let key = pending_handoff_key(ctx, agent_id);
-    if let Ok(pending) = pending_handoffs().lock() {
-        if let Some(handoff) = pending.get(&key) {
-            return Some(handoff.clone());
-        }
-    }
-    let path = pending_handoff_path(ctx, agent_id);
-    let size = std::fs::metadata(&path).ok()?.len();
-    if size > 64 * 1024 {
-        return None;
-    }
-    let handoff = std::fs::read_to_string(&path).ok()?;
-    if !handoff.starts_with(HANDOFF_START)
-        || !handoff.ends_with(HANDOFF_END)
-        || handoff.chars().count() > HANDOFF_CHARACTERS
+/// Parks `packet` as the agent's pending handoff for `thread_id`
+/// (registry + disk mirror), replacing any packet an earlier compact
+/// left unsent: the newest rotation supersedes it, as a fresh Bun
+/// provider session supersedes the old packet. Parked disarmed: only
+/// [`arm_pending_handoff`], after the session reset completes, makes it
+/// deliverable.
+fn set_pending_handoff(ctx: &Ctx, agent_id: &str, thread_id: &str, packet: &str) {
+    let pending = PendingHandoff {
+        thread_id: Some(thread_id.to_string()),
+        packet: packet.to_string(),
+        armed: false,
+    };
     {
-        return None;
+        let key = pending_handoff_key(ctx, agent_id);
+        let mut registry = lock_pending_handoffs();
+        registry.packets.insert(key.clone(), pending.clone());
+        registry.bump(&key);
     }
-    if let Ok(mut pending) = pending_handoffs().lock() {
-        pending.insert(key, handoff.clone());
-    }
-    Some(handoff)
+    write_pending_handoff_file(ctx, agent_id, &pending);
 }
 
-/// Drops the pending packet after a turn that carried it succeeded —
-/// the `deletePendingHandoff` step. Only the exact packet that was sent
-/// is dropped: if a newer compact parked a different packet meanwhile
+/// Arms the parked packet once the session rotation it belongs to has
+/// completed (see the section header on a cancelled compact). Only the
+/// exact packet that was parked is armed: a newer compact's packet
+/// keeps its own lifecycle. The mirror is rewritten armed so a restart
+/// after the reset still delivers it.
+fn arm_pending_handoff(ctx: &Ctx, agent_id: &str, packet: &str) {
+    let key = pending_handoff_key(ctx, agent_id);
+    let armed = {
+        let mut registry = lock_pending_handoffs();
+        match registry.packets.get_mut(&key) {
+            Some(pending) if pending.packet == packet => {
+                pending.armed = true;
+                let armed = pending.clone();
+                registry.bump(&key);
+                Some(armed)
+            }
+            _ => None,
+        }
+    };
+    if let Some(armed) = armed {
+        write_pending_handoff_file(ctx, agent_id, &armed);
+    }
+}
+
+/// The packet a turn on `thread_id` should carry, if any: registry
+/// first, then the disk mirror (the restart path), which is adopted
+/// back into the registry. Adoption arms the packet — a mirror with no
+/// registry entry means a fresh process (whose ACP session died with
+/// the old one, so even a packet parked by a compact that never
+/// finished resetting belongs in the fresh session) or a mirror whose
+/// registry entry is already gone. A concurrent park/arm/consume/forget
+/// is never undone by adoption: the generation snapshot taken before
+/// the disk read must still be current, the insert is `or_insert`
+/// only, and the value returned is always the registry's current one.
+fn peek_pending_handoff(ctx: &Ctx, agent_id: &str, thread_id: &str) -> Option<String> {
+    let key = pending_handoff_key(ctx, agent_id);
+    let generation = {
+        let registry = lock_pending_handoffs();
+        if let Some(pending) = registry.packets.get(&key) {
+            return pending.deliverable_to(thread_id);
+        }
+        registry.generation(&key)
+    };
+    let path = pending_handoff_path(ctx, agent_id);
+    // The packet budget is 32,000 chars; at up to 4 bytes per char plus
+    // the envelope line, a legitimate mirror stays well under this cap.
+    let size = std::fs::metadata(&path).ok()?.len();
+    if size > 160 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut adopted = decode_pending_handoff(&text)?;
+    adopted.armed = true;
+    let mut registry = lock_pending_handoffs();
+    if registry.generation(&key) != generation {
+        // A park/arm/consume/forget landed while the mirror was being
+        // read: its outcome stands, the stale copy is not adopted.
+        return registry
+            .packets
+            .get(&key)
+            .and_then(|pending| pending.deliverable_to(thread_id));
+    }
+    let current = registry.packets.entry(key).or_insert(adopted);
+    current.deliverable_to(thread_id)
+}
+
+/// Whether a turn that carried the packet actually landed, so the
+/// packet may be spent: a successful ACP stop reason and a non-empty
+/// reply. `cancelled`, `refusal` and unknown reasons keep the packet
+/// for the retry, as does an empty reply under any reason.
+fn handoff_consumable(stop_reason: &str, reply: &str) -> bool {
+    !reply.trim().is_empty()
+        && matches!(stop_reason, "end_turn" | "max_tokens" | "max_turn_requests")
+}
+
+/// Drops the pending packet after a turn that carried it landed — the
+/// `deletePendingHandoff` step. Only the exact packet that was sent is
+/// dropped: if a newer compact parked a different packet meanwhile
 /// (the Bun `unsentHandoff` case), it stays pending for the next turn.
+/// The mirror is removed before the registry entry, so a crash (or a
+/// concurrent peek adopting from disk) cannot resurrect a spent packet.
 fn consume_pending_handoff(ctx: &Ctx, agent_id: &str, sent: &str) {
     let key = pending_handoff_key(ctx, agent_id);
-    let removed = match pending_handoffs().lock() {
-        Ok(mut pending) => {
-            if pending.get(&key).map(String::as_str) == Some(sent) {
-                pending.remove(&key);
-                true
-            } else {
-                false
-            }
+    {
+        let registry = lock_pending_handoffs();
+        match registry.packets.get(&key) {
+            Some(pending) if pending.packet == sent => {}
+            _ => return,
         }
-        Err(_) => false,
-    };
-    if removed {
-        let _ = std::fs::remove_file(pending_handoff_path(ctx, agent_id));
+    }
+    let _ = std::fs::remove_file(pending_handoff_path(ctx, agent_id));
+    let mut registry = lock_pending_handoffs();
+    if registry
+        .packets
+        .get(&key)
+        .is_some_and(|pending| pending.packet == sent)
+    {
+        registry.packets.remove(&key);
+        registry.bump(&key);
     }
 }
 
-/// Forgets any pending packet for the agent (registry + mirror). Used
+/// Forgets any pending packet for the agent (mirror + registry). Used
 /// when the conversation itself is discarded (`agent-context/clear`
-/// rotates to a fresh thread, so a packet from the old one must not
-/// leak into the new chat) and when a compact finds no history to carry.
+/// rotates to a fresh thread, deleting the agent or its whole history,
+/// so a packet from the old conversation must not leak into a new one)
+/// and when a compact finds no history to carry. The mirror file is
+/// removed before the registry entry: a crash between the two leaves
+/// neither behind, so the forgotten packet cannot resurrect on restart.
 pub fn forget_pending_handoff(ctx: &Ctx, agent_id: &str) {
-    if let Ok(mut pending) = pending_handoffs().lock() {
-        pending.remove(&pending_handoff_key(ctx, agent_id));
-    }
     let _ = std::fs::remove_file(pending_handoff_path(ctx, agent_id));
+    let key = pending_handoff_key(ctx, agent_id);
+    let mut registry = lock_pending_handoffs();
+    registry.packets.remove(&key);
+    registry.bump(&key);
 }
 
 /// One history message rendered for the packet, newest-first order.
@@ -1764,15 +1990,17 @@ async fn render_agent_handoff(
 }
 
 /// The `agentId` of a compact request, validated the way
-/// `route-context-compact.ts` validates it: a codec identifier (400),
-/// then hidden or unknown agents are a 404. The Bun
-/// `requireAgentLevel(chat)` is a no-op here: the single paired caller
-/// holds `manage` on every agent (see `agent_access.rs`).
+/// `route-context-compact.ts` validates it: a codec identifier (400) —
+/// the wire criterion (non-empty, at most 128 UTF-16 units, no charset
+/// restriction), not the stricter shared `is_identifier` — then hidden
+/// or unknown agents are a 404. The Bun `requireAgentLevel(chat)` is a
+/// no-op here: the single paired caller holds `manage` on every agent
+/// (see `agent_access.rs`).
 async fn compact_agent_id(ctx: &Ctx, body: &Value) -> Result<String, RpcError> {
     let agent_id = body
         .get("agentId")
         .and_then(Value::as_str)
-        .filter(|id| is_identifier(id))
+        .filter(|id| is_wire_identifier(id))
         .ok_or_else(|| invalid_request("agentId is required"))?
         .to_string();
     let hidden = load_ui_state(ctx)
@@ -1794,7 +2022,10 @@ async fn compact_agent_id(ctx: &Ctx, body: &Value) -> Result<String, RpcError> {
 /// 409 wait, and no live session (or no thread to compact) is 409
 /// unavailable. The turn lock is held across render + reset so no turn
 /// can start on the old session mid-rotation or slip in before the
-/// packet is parked.
+/// packet is parked. If this future is cancelled after the packet is
+/// parked but before the reset completes, the packet stays disarmed
+/// and inert (see the section header) instead of prefixing a turn on
+/// the still-live old session.
 pub async fn compact_agent_context(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = compact_agent_id(ctx, body).await?;
     let _turn = ctx
@@ -1823,12 +2054,21 @@ pub async fn compact_agent_context(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
         })
         .collect();
     match render_agent_handoff(ctx, &thread_id, &names).await? {
-        Some(handoff) => set_pending_handoff(ctx, &agent_id, &handoff),
+        Some(handoff) => {
+            // Parked disarmed, bound to this thread; armed only once
+            // the reset below has completed, so a cancellation in
+            // between cannot leak the packet onto the old session.
+            set_pending_handoff(ctx, &agent_id, &thread_id, &handoff);
+            ctx.acp.reset_session().await;
+            arm_pending_handoff(ctx, &agent_id, &handoff);
+        }
         // Nothing to carry: the rotation still happens (the Bun rotates
         // with a null handoff), and any stale packet is dropped.
-        None => forget_pending_handoff(ctx, &agent_id),
+        None => {
+            forget_pending_handoff(ctx, &agent_id);
+            ctx.acp.reset_session().await;
+        }
     }
-    ctx.acp.reset_session().await;
     Ok(json!({}))
 }
 
@@ -1838,17 +2078,18 @@ pub async fn compact_agent_context(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
 /// (`context-compaction.ts` `reserve` rejects a handoff client whose
 /// thread does not rotate, and a task thread never does), so
 /// `compactTaskContext` answers 409 unavailable for every open task.
-/// This host mirrors that exactly: validate the agent (404 hidden /
-/// unknown) and the task (404 unknown, the `load_task_row` footing in
-/// `tasks.rs`), then refuse 409 unavailable. An archived task gets the
-/// same refusal here, where the Bun `requireOpen` throws its archived
-/// error instead.
+/// This host validates the agent (404 hidden / unknown) and the task,
+/// then refuses 409 unavailable. That is not full parity: where the
+/// Bun service layer throws an unmapped error that surfaces as a 500 —
+/// an unknown task, and an archived task via `requireOpen` — this host
+/// deliberately answers 404 (unknown) and the same 409 unavailable
+/// (archived) instead of reproducing the 500.
 pub async fn compact_task_context(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = compact_agent_id(ctx, body).await?;
     let task_id = body
         .get("taskId")
         .and_then(Value::as_str)
-        .filter(|id| is_identifier(id))
+        .filter(|id| is_wire_identifier(id))
         .ok_or_else(|| invalid_request("taskId is required"))?;
     let tables = crate::threads::existing_tables(ctx, &["projection_agent_threads"]).await;
     if !crate::threads::has_table(&tables, "projection_agent_threads") {
@@ -3986,26 +4227,191 @@ mod tests {
         let ctx = ctx_for(&dir);
         let agent = format!("agent-{}", new_uuid());
         let packet = format!("{HANDOFF_START}\n\nbody\n\n{HANDOFF_END}");
-        assert!(peek_pending_handoff(&ctx, &agent).is_none());
-        set_pending_handoff(&ctx, &agent, &packet);
-        assert_eq!(peek_pending_handoff(&ctx, &agent).as_deref(), Some(packet.as_str()));
-        // The disk mirror exists and a fresh registry read (simulated
-        // by forgetting only the in-memory entry through a second
-        // userData key) is not needed: consume with a different packet
-        // keeps the pending one (unsentHandoff), consume with the sent
-        // packet drops registry and mirror.
+        assert!(peek_pending_handoff(&ctx, &agent, "t-main").is_none());
+        // Parked disarmed: not deliverable until the rotation arms it.
+        set_pending_handoff(&ctx, &agent, "t-main", &packet);
+        assert!(peek_pending_handoff(&ctx, &agent, "t-main").is_none());
         assert!(pending_handoff_path(&ctx, &agent).is_file());
+        arm_pending_handoff(&ctx, &agent, &packet);
+        assert_eq!(
+            peek_pending_handoff(&ctx, &agent, "t-main").as_deref(),
+            Some(packet.as_str())
+        );
+        // Consume with a different packet keeps the pending one
+        // (unsentHandoff); consume with the sent packet drops registry
+        // and mirror.
         consume_pending_handoff(&ctx, &agent, "a different packet");
-        assert_eq!(peek_pending_handoff(&ctx, &agent).as_deref(), Some(packet.as_str()));
+        assert_eq!(
+            peek_pending_handoff(&ctx, &agent, "t-main").as_deref(),
+            Some(packet.as_str())
+        );
         consume_pending_handoff(&ctx, &agent, &packet);
-        assert!(peek_pending_handoff(&ctx, &agent).is_none());
+        assert!(peek_pending_handoff(&ctx, &agent, "t-main").is_none());
         assert!(!pending_handoff_path(&ctx, &agent).exists());
         // Forget is idempotent and also clears a re-parked packet.
-        set_pending_handoff(&ctx, &agent, &packet);
+        set_pending_handoff(&ctx, &agent, "t-main", &packet);
+        arm_pending_handoff(&ctx, &agent, &packet);
         forget_pending_handoff(&ctx, &agent);
         forget_pending_handoff(&ctx, &agent);
-        assert!(peek_pending_handoff(&ctx, &agent).is_none());
+        assert!(peek_pending_handoff(&ctx, &agent, "t-main").is_none());
+        assert!(!pending_handoff_path(&ctx, &agent).exists());
         drop_scratch(&dir);
+    }
+
+    #[test]
+    fn pending_handoff_waits_for_its_origin_thread() {
+        // compact -> task-send -> main-send: the packet rendered from
+        // the main thread must survive a turn on a task thread of the
+        // same agent (neither carried nor consumed there) and land on
+        // the next main-thread turn.
+        let (dir, _db) = scratch_db("CREATE TABLE t (id INTEGER);");
+        let ctx = ctx_for(&dir);
+        let agent = format!("agent-{}", new_uuid());
+        let packet = format!("{HANDOFF_START}\n\nmain history\n\n{HANDOFF_END}");
+        set_pending_handoff(&ctx, &agent, "t-main", &packet);
+        arm_pending_handoff(&ctx, &agent, &packet);
+        // The task turn sees no packet, so nothing is consumed for it.
+        assert!(peek_pending_handoff(&ctx, &agent, "t-task").is_none());
+        // The main turn still carries it, exactly once.
+        assert_eq!(
+            peek_pending_handoff(&ctx, &agent, "t-main").as_deref(),
+            Some(packet.as_str())
+        );
+        consume_pending_handoff(&ctx, &agent, &packet);
+        assert!(peek_pending_handoff(&ctx, &agent, "t-main").is_none());
+        assert!(peek_pending_handoff(&ctx, &agent, "t-task").is_none());
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn pending_handoff_mirror_adoption_arms_and_keeps_origin() {
+        // Restart path: the registry entry is gone, the mirror remains.
+        // Adoption arms the packet (the old process's session died with
+        // it) and keeps the origin-thread binding from the envelope.
+        let (dir, _db) = scratch_db("CREATE TABLE t (id INTEGER);");
+        let ctx = ctx_for(&dir);
+        let agent = format!("agent-{}", new_uuid());
+        let packet = format!("{HANDOFF_START}\n\nbody\n\n{HANDOFF_END}");
+        // Parked but never armed, as a compact cancelled before its
+        // reset would leave it; in this process it stays inert.
+        set_pending_handoff(&ctx, &agent, "t-main", &packet);
+        assert!(peek_pending_handoff(&ctx, &agent, "t-main").is_none());
+        // Simulate the restart: drop only the registry entry.
+        lock_pending_handoffs()
+            .packets
+            .remove(&pending_handoff_key(&ctx, &agent));
+        assert!(peek_pending_handoff(&ctx, &agent, "t-task").is_none());
+        assert_eq!(
+            peek_pending_handoff(&ctx, &agent, "t-main").as_deref(),
+            Some(packet.as_str())
+        );
+        forget_pending_handoff(&ctx, &agent);
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn pending_handoff_legacy_mirror_still_delivers() {
+        // A pre-envelope mirror is the bare packet: armed, no recorded
+        // origin, delivered to the agent's next turn as before.
+        let (dir, _db) = scratch_db("CREATE TABLE t (id INTEGER);");
+        let ctx = ctx_for(&dir);
+        let agent = format!("agent-{}", new_uuid());
+        let packet = format!("{HANDOFF_START}\n\nlegacy\n\n{HANDOFF_END}");
+        let path = pending_handoff_path(&ctx, &agent);
+        std::fs::create_dir_all(path.parent().expect("mirror dir")).expect("mkdir");
+        std::fs::write(&path, &packet).expect("write legacy mirror");
+        assert_eq!(
+            peek_pending_handoff(&ctx, &agent, "t-any").as_deref(),
+            Some(packet.as_str())
+        );
+        forget_pending_handoff(&ctx, &agent);
+        assert!(peek_pending_handoff(&ctx, &agent, "t-any").is_none());
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn pending_handoff_peek_returns_the_current_packet() {
+        // A mirror copy that disagrees with the registry never wins:
+        // peek returns the registry's current packet (adoption is
+        // insert-only-if-absent).
+        let (dir, _db) = scratch_db("CREATE TABLE t (id INTEGER);");
+        let ctx = ctx_for(&dir);
+        let agent = format!("agent-{}", new_uuid());
+        let current = format!("{HANDOFF_START}\n\ncurrent\n\n{HANDOFF_END}");
+        let stale = format!("{HANDOFF_START}\n\nstale\n\n{HANDOFF_END}");
+        set_pending_handoff(&ctx, &agent, "t-main", &current);
+        arm_pending_handoff(&ctx, &agent, &current);
+        write_pending_handoff_file(
+            &ctx,
+            &agent,
+            &PendingHandoff {
+                thread_id: Some("t-main".to_string()),
+                packet: stale,
+                armed: true,
+            },
+        );
+        assert_eq!(
+            peek_pending_handoff(&ctx, &agent, "t-main").as_deref(),
+            Some(current.as_str())
+        );
+        forget_pending_handoff(&ctx, &agent);
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn pending_handoff_registry_recovers_from_poison() {
+        let (dir, _db) = scratch_db("CREATE TABLE t (id INTEGER);");
+        let ctx = ctx_for(&dir);
+        let agent = format!("agent-{}", new_uuid());
+        let packet = format!("{HANDOFF_START}\n\nbody\n\n{HANDOFF_END}");
+        // Poison the registry mutex, then prove every access recovers
+        // instead of silently no-oping.
+        let panicked = std::thread::spawn(|| {
+            let _guard = lock_pending_handoffs();
+            panic!("poison the handoff registry");
+        })
+        .join();
+        assert!(panicked.is_err(), "poisoning thread panicked");
+        set_pending_handoff(&ctx, &agent, "t-main", &packet);
+        arm_pending_handoff(&ctx, &agent, &packet);
+        assert_eq!(
+            peek_pending_handoff(&ctx, &agent, "t-main").as_deref(),
+            Some(packet.as_str())
+        );
+        consume_pending_handoff(&ctx, &agent, &packet);
+        assert!(peek_pending_handoff(&ctx, &agent, "t-main").is_none());
+        set_pending_handoff(&ctx, &agent, "t-main", &packet);
+        forget_pending_handoff(&ctx, &agent);
+        assert!(peek_pending_handoff(&ctx, &agent, "t-main").is_none());
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn handoff_is_consumed_only_by_a_successful_non_empty_turn() {
+        assert!(handoff_consumable("end_turn", "resposta"));
+        assert!(handoff_consumable("max_tokens", "parcial"));
+        assert!(handoff_consumable("max_turn_requests", "parcial"));
+        // Cancelled/refused/unknown reasons keep the packet, as does an
+        // empty reply under a successful reason.
+        assert!(!handoff_consumable("cancelled", "resposta"));
+        assert!(!handoff_consumable("refusal", "não posso"));
+        assert!(!handoff_consumable("something_new", "resposta"));
+        assert!(!handoff_consumable("end_turn", ""));
+        assert!(!handoff_consumable("end_turn", "  \n "));
+    }
+
+    #[test]
+    fn wire_identifier_has_no_charset_restriction() {
+        // The compact codec criterion: non-empty, at most 128 UTF-16
+        // units, any characters (unlike the shared `is_identifier`).
+        assert!(is_wire_identifier("agent-1"));
+        assert!(is_wire_identifier("agent com espaços.e/símbolos"));
+        assert!(is_wire_identifier(&"a".repeat(128)));
+        assert!(!is_wire_identifier(""));
+        assert!(!is_wire_identifier(&"a".repeat(129)));
+        // Astral chars count two UTF-16 units each.
+        assert!(is_wire_identifier(&"🦀".repeat(64)));
+        assert!(!is_wire_identifier(&"🦀".repeat(65)));
     }
 
     fn ctx_for(dir: &Path) -> Ctx {

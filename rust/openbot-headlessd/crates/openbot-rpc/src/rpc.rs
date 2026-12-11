@@ -1100,6 +1100,11 @@ async fn dispatch_part1(
             // agent's threads (see `threads::delete_agent`); the old
             // two-statement script orphaned those rows.
             threads::delete_agent(ctx, agent_id).await?;
+            // A packet parked by an earlier compact excerpts the
+            // deleted agent's history; it must not outlive the agent
+            // (registry + disk mirror), or a re-created agent with the
+            // same id would inherit it.
+            forget_pending_handoff(ctx, agent_id);
             notify_agents_changed(ctx).await;
             Ok((http_result(204, json!({})), Vec::new()))
         }
@@ -1493,6 +1498,20 @@ async fn dispatch_part1(
                 .and_then(Value::as_str)
                 .filter(|id| is_identifier(id))
                 .ok_or_else(|| invalid_request("agentId is required"))?;
+            // The same turn lock compact takes, held across rotate +
+            // forget + reset: without it a clear landing mid-turn
+            // rotates the thread and drops the session under the
+            // running prompt, and a packet parked by a concurrent
+            // compact can leak into (or vanish from) the new chat.
+            // Refused at once while a turn runs (409), like compact,
+            // never queued behind it.
+            let _turn = ctx.turn.try_lock().map_err(|_| {
+                RpcError::new(
+                    "conflict",
+                    "Wait for the active turn and queue to finish before starting a new chat.",
+                    409,
+                )
+            })?;
             rotate_thread(ctx, agent_id).await?;
             // A packet parked by an earlier compact belongs to the
             // discarded thread; it must not leak into the new chat.
@@ -2282,6 +2301,11 @@ async fn dispatch_part2(
             http_result(200, threads::rename_thread(ctx, &body).await?),
             Vec::new(),
         )),
+        // No handoff forget here: a parked packet is bound to its
+        // origin thread, so deleting any other thread leaves it
+        // deliverable and deleting the origin thread leaves it inert
+        // (never prefixed to a turn on another thread) until the next
+        // compact, clear or agent delete supersedes it.
         ("POST", ["v1", "agent-threads", "delete"]) => Ok((
             http_result(200, threads::delete_thread(ctx, &body).await?),
             Vec::new(),
@@ -2551,10 +2575,20 @@ async fn dispatch_part2(
         // the channel routes 404 because this host keeps no per-agent
         // channel context threads to clear/compact (see chat_history.rs),
         // and a 200 would claim work that never happened.
-        ("POST", ["v1", "agent-history", "delete"]) => Ok((
-            http_result(200, chat_history::delete_agent_history(ctx, &body).await?),
-            Vec::new(),
-        )),
+        ("POST", ["v1", "agent-history", "delete"]) => {
+            let result = chat_history::delete_agent_history(ctx, &body).await?;
+            // An agent-wide history delete (no `taskId`) discards the
+            // conversation a parked packet excerpts, so the packet goes
+            // with it. A task-scoped delete leaves it alone: the packet
+            // is bound to its origin thread and stays inert if that
+            // thread is the one deleted.
+            if body.get("taskId").is_none() {
+                if let Some(agent_id) = body.get("agentId").and_then(Value::as_str) {
+                    forget_pending_handoff(ctx, agent_id);
+                }
+            }
+            Ok((http_result(200, result), Vec::new()))
+        }
         ("POST", ["v1", "channels", "context", "clear"])
         | ("POST", ["v1", "channels", "context", "compact"])
         | ("POST", ["v1", "channels", "history", "delete"]) => {
@@ -9452,6 +9486,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn new_chat_refuses_while_a_turn_is_running() {
+        let dir = scratch("rpc-clear-busy");
+        agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        // Holding the turn lock is a turn in flight: clear must refuse
+        // at once (409, like compact) instead of rotating the thread
+        // and dropping the session under the running prompt.
+        let _held_turn = ctx.turn.lock().await;
+        let cleared = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": "clear-busy-1",
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/agent-context/clear",
+                        "body": {"agentId": "agent-old"},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(cleared["error"]["status"], 409, "{cleared}");
+        assert_eq!(cleared["error"]["code"], "conflict", "{cleared}");
+        // Nothing rotated while the turn held the lock.
+        let out = db_query(&dir, "SELECT COUNT(*) FROM projection_threads;");
+        assert_eq!(out, "1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Agent + main thread with two history messages + one open and
     /// one archived task, for the context-compact routes.
     fn compact_fixture_db(dir: &Path, agent: &str) {
@@ -9590,8 +9661,9 @@ mod tests {
         compact_fixture_db(&dir, &agent);
         let ctx = ctx_for(&dir);
 
-        // Open task: 409 unavailable, the Bun/opencode parity (the
-        // handoff rotation only serves the main thread).
+        // Open task: 409 unavailable (the handoff rotation only serves
+        // the main thread; see `compact_task_context` for where this
+        // host deliberately diverges from the Bun 500s).
         let frame = compact_frame(
             &ctx,
             "/v1/agent-context/compact-task",
@@ -9773,6 +9845,50 @@ mod tests {
         let prompts = fake_agent_prompts(&dir);
         assert_eq!(prompts.len(), 3, "{prompts:?}");
         assert_eq!(prompts[2], "terceira pergunta");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_agent_forgets_its_parked_handoff() {
+        let dir = scratch("rpc-delete-handoff");
+        let agent = format!("agent-compact-{}", new_uuid());
+        compact_fixture_db(&dir, &agent);
+        let ctx = ctx_with_fake_agent(&dir);
+        let messages_path = format!("/v1/agents/{agent}/messages");
+
+        // Establish the session, then compact to park a packet.
+        let frame = compact_frame(&ctx, &messages_path, json!({"text": "oi"})).await;
+        assert_eq!(frame["result"]["status"], 202, "{frame}");
+        let frame = compact_frame(
+            &ctx,
+            "/v1/agent-context/compact",
+            json!({"agentId": agent}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let parked: Vec<PathBuf> = std::fs::read_dir(dir.join("provider-handoffs"))
+            .expect("provider-handoffs dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        assert_eq!(parked.len(), 1, "one parked packet: {parked:?}");
+
+        // Deleting the agent drops the packet with it (mirror gone),
+        // so a re-created agent with the same id cannot inherit it.
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &format!("delete-{}", new_uuid()),
+                    "DELETE",
+                    &format!("/v1/agents/{agent}"),
+                    Value::Null,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 204, "{frame}");
+        assert!(!parked[0].exists(), "packet mirror removed with the agent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
