@@ -131,6 +131,7 @@ use openbot_features_c::host_admin;
 use openbot_features_c::host_surface;
 use openbot_features_c::host_voice_model;
 use openbot_features_c::instructions;
+use openbot_features_c::instance_transfer;
 use openbot_features_c::live_voice;
 use openbot_features_c::mcp_access;
 use openbot_features_c::mcp_servers;
@@ -4530,6 +4531,17 @@ async fn dispatch_part4(
         )),
         ("POST", ["v1", "feedback", "withdraw"]) => Ok((
             http_result(200, round3_real_caps::feedback_withdraw(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Instance transfer (`instance-transfer-v1`): only the summary
+        // is real; export is a delimited future project and
+        // import/apply waits on an owner decision, so none of the
+        // three transfer capabilities is announced (announcing any
+        // lights up the client's whole transfer UI) and the other
+        // routes keep the fallback 400. Served but not announced,
+        // like notification rules. See src/instance_transfer.rs.
+        ("POST", ["v1", "instance-transfer", "summary"]) => Ok((
+            http_result(200, instance_transfer::summary(ctx, &body).await?),
             Vec::new(),
         )),
         // Event routines (`events-v1`): honest 400s — this host has no
