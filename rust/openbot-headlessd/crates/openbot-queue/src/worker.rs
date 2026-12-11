@@ -450,139 +450,180 @@ pub async fn queue_changed_frames(ctx: &Ctx, agent_id: &str) -> Vec<(String, Pay
     }
 }
 
+/// Starts the drain worker for an agent when (and only when) this call
+/// claims the worker slot: at most one worker per agent, however many
+/// messages arrive — extra calls return at the claim instead of
+/// spawning. The spawned supervisor owns the worker task: if the drain
+/// loop panics, it re-claims the slot (applying the dead worker's stale
+/// cleanup, entry back to `queued` in place) and respawns, bounded, so
+/// a panic cannot silently strand the line until the next message.
 pub async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
-    let Some(epoch) = crate::queue::claim_worker_epoch(agent_id).await else {
+    let Some(mut epoch) = crate::queue::claim_worker_epoch(agent_id).await else {
         return;
     };
     let ctx = ctx.clone();
     let agent = agent_id.to_string();
     tokio::spawn(async move {
-        // Armed from the first loop iteration: any exit that skips the
-        // normal release (panic, future cancellation) drops the guard,
-        // which records the cleanup for the next claim to apply.
-        let mut guard = QueueWorkerGuard::new(&agent, epoch);
+        const MAX_RESPAWNS: u32 = 3;
+        let mut respawns = 0u32;
         loop {
-            let Some(entry) = crate::queue::peek_head(&agent).await else {
-                if crate::queue::release_worker(&agent).await {
-                    continue;
-                }
-                // Normal exit: the slot is already released, so disarm
-                // the guard instead of letting Drop replay the cleanup.
-                guard.note_finished();
-                std::mem::forget(guard);
-                break;
-            };
-            // Wait for this agent/thread's lane before marking the
-            // entry running, so the snapshot never shows `running`
-            // for a turn still queued behind another turn on the
-            // same lane. `send_chat` re-acquires the lane in its
-            // gates; the brief release is safe because new posts see
-            // the busy queue and enqueue behind this worker.
-            let thread_id = resolve_thread(&ctx, &agent)
-                .await
-                .ok()
-                .flatten()
-                .filter(|thread| !thread.is_empty())
-                .unwrap_or_else(|| agent.clone());
-            wait_thread_lane(&agent, &thread_id).await;
-            if !crate::queue::mark_running(&agent, &entry.id).await {
-                continue;
-            }
-            guard.note_running(&entry.id);
-            // The retry target the app can act on: prefer the entry's own
-            // turn id; when the turn never recorded one, harvest the id
-            // the turn itself reports on the events channel. `turn-started`
-            // goes out live BEFORE the prompt runs, so on failure the id
-            // is already on the wire: subscribe before the turn and drain
-            // the receiver on the failure path.
-            let mut turn_id: Option<String> = entry.turn_id.clone().filter(|id| !id.is_empty());
-            let mut events_rx = ctx.events.as_ref().map(|events| events.subscribe());
-            let deadline_s = queued_turn_timeout_s(&entry.body);
-            let outcome = run_queued_turn(
-                &ctx,
-                &agent,
-                &entry.body,
-                deadline_s,
-                QUEUED_TURN_CANCEL_GRACE_S,
-            )
-            .await;
-            match outcome {
-                QueuedTurn::Finished(sent) => {
-                    // `SentChat::message_id` IS the turn uuid (the user
-                    // message id mirrors the turn id in send_chat).
-                    if turn_id.is_none() {
-                        turn_id = Some(sent.message_id.clone());
-                    }
-                    if let Some(events) = ctx.events.as_ref() {
-                        for (kind, payload) in text_frames(sent.event_frames) {
-                            if kind != "events" {
-                                continue;
-                            }
-                            let Some(text) = payload.text() else { continue };
-                            // Re-allocate the sequence at send time. These
-                            // frames were built during the turn, so their
-                            // numbers are older than anything emitted since;
-                            // forwarding them as-is can put N+1 on the wire
-                            // before N, and the client treats a gap as fatal.
-                            // Re-emitting the payload under the send lock keeps
-                            // allocation and delivery ordered.
-                            if let Ok(value) = serde_json::from_str::<Value>(text) {
-                                if let Some(payload) = value.get("payload") {
-                                    let _ = emit_event(events, payload.clone()).await;
-                                }
-                            }
-                        }
-                    }
-                }
-                QueuedTurn::Failed(error) => {
+            let task = tokio::spawn(drain_queue(ctx.clone(), agent.clone(), epoch));
+            match task.await {
+                Ok(()) => break,
+                Err(join_error) => {
                     eprintln!(
-                        "rpc: queued turn failed code={} status={}",
-                        error.code, error.status
+                        "rpc: queue worker died (panic={}); respawn {respawns}/{MAX_RESPAWNS}",
+                        join_error.is_panic()
                     );
-                    let mut saw_error = false;
-                    if let Some(rx) = events_rx.as_mut() {
-                        let (reported, already) = drain_reported_turn_id(rx);
-                        saw_error = already;
-                        if turn_id.is_none() {
-                            turn_id = reported;
-                        }
+                    if respawns >= MAX_RESPAWNS {
+                        break;
                     }
-                    // The turn emits its own failure frame; only speak up when
-                    // it did not, or the app gets two retry cards.
-                    if !saw_error {
-                        emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
+                    respawns += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(respawns)))
+                        .await;
+                    match crate::queue::claim_worker_epoch(&agent).await {
+                        Some(next_epoch) => epoch = next_epoch,
+                        // Nothing runnable (or a hold): the next enqueue /
+                        // hold-clear re-triggers through ensure_queue_worker.
+                        None => break,
                     }
                 }
-                QueuedTurn::TimedOut => {
-                    eprintln!("rpc: queued turn timed out after {}s", deadline_s);
-                    // The turn was cancelled before it could finish, so it
-                    // never emitted its own failure frame: report here.
-                    if let Some(rx) = events_rx.as_mut() {
-                        let (reported, _) = drain_reported_turn_id(rx);
-                        if turn_id.is_none() {
-                            turn_id = reported;
-                        }
-                    }
-                    emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
-                }
-            }
-            crate::queue::finish(&agent, &entry.id).await;
-            guard.note_finished();
-            if let Some(events) = ctx.events.as_ref() {
-                let snapshot = queue_snapshot(&agent).await;
-                let _ = emit_event(
-                    events,
-                    json!({
-                        "type": "queue-changed",
-                        "botId": agent,
-                        "agentId": agent,
-                        "snapshot": snapshot,
-                    }),
-                )
-                .await;
             }
         }
     });
+}
+
+async fn drain_queue(ctx: Ctx, agent: String, epoch: u64) {
+    // Armed from the first loop iteration: any exit that skips the
+    // normal release (panic, future cancellation) drops the guard,
+    // which records the cleanup for the next claim to apply.
+    let mut guard = QueueWorkerGuard::new(&agent, epoch);
+    loop {
+        let Some(entry) = crate::queue::peek_head(&agent).await else {
+            if crate::queue::release_worker_epoch(&agent, Some(epoch)).await {
+                continue;
+            }
+            // Normal exit: the slot is already released, so disarm
+            // the guard instead of letting Drop replay the cleanup.
+            guard.note_finished();
+            std::mem::forget(guard);
+            break;
+        };
+        // Wait for this agent/thread's lane before marking the
+        // entry running, so the snapshot never shows `running`
+        // for a turn still queued behind another turn on the
+        // same lane. `send_chat` re-acquires the lane in its
+        // gates; the brief release is safe because new posts see
+        // the busy queue and enqueue behind this worker.
+        let thread_id = resolve_thread(&ctx, &agent)
+            .await
+            .ok()
+            .flatten()
+            .filter(|thread| !thread.is_empty())
+            .unwrap_or_else(|| agent.clone());
+        wait_thread_lane(&agent, &thread_id).await;
+        if !crate::queue::mark_running(&agent, &entry.id).await {
+            continue;
+        }
+        guard.note_running(&entry.id);
+        // The retry target the app can act on: prefer the entry's own
+        // turn id; when the turn never recorded one, harvest the id
+        // the turn itself reports on the events channel. `turn-started`
+        // goes out live BEFORE the prompt runs, so on failure the id
+        // is already on the wire: subscribe before the turn and drain
+        // the receiver on the failure path.
+        let mut turn_id: Option<String> = entry.turn_id.clone().filter(|id| !id.is_empty());
+        let mut events_rx = ctx.events.as_ref().map(|events| events.subscribe());
+        let deadline_s = queued_turn_timeout_s(&entry.body);
+        let outcome = run_queued_turn(
+            &ctx,
+            &agent,
+            &entry.body,
+            deadline_s,
+            QUEUED_TURN_CANCEL_GRACE_S,
+        )
+        .await;
+        match outcome {
+            QueuedTurn::Finished(sent) => {
+                // `SentChat::message_id` IS the turn uuid (the user
+                // message id mirrors the turn id in send_chat).
+                if turn_id.is_none() {
+                    turn_id = Some(sent.message_id.clone());
+                }
+                if let Some(events) = ctx.events.as_ref() {
+                    for (kind, payload) in text_frames(sent.event_frames) {
+                        if kind != "events" {
+                            continue;
+                        }
+                        let Some(text) = payload.text() else { continue };
+                        // Re-allocate the sequence at send time. These
+                        // frames were built during the turn, so their
+                        // numbers are older than anything emitted since;
+                        // forwarding them as-is can put N+1 on the wire
+                        // before N, and the client treats a gap as fatal.
+                        // Re-emitting the payload under the send lock keeps
+                        // allocation and delivery ordered.
+                        if let Ok(value) = serde_json::from_str::<Value>(text) {
+                            if let Some(payload) = value.get("payload") {
+                                let _ = emit_event(events, payload.clone()).await;
+                            }
+                        }
+                    }
+                }
+            }
+            QueuedTurn::Failed(error) => {
+                eprintln!(
+                    "rpc: queued turn failed code={} status={}",
+                    error.code, error.status
+                );
+                let mut saw_error = false;
+                if let Some(rx) = events_rx.as_mut() {
+                    let (reported, already) = drain_reported_turn_id(rx);
+                    saw_error = already;
+                    if turn_id.is_none() {
+                        turn_id = reported;
+                    }
+                }
+                // The turn emits its own failure frame; only speak up when
+                // it did not, or the app gets two retry cards.
+                if !saw_error {
+                    emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
+                }
+            }
+            QueuedTurn::TimedOut => {
+                eprintln!("rpc: queued turn timed out after {}s", deadline_s);
+                // The turn was cancelled before it could finish, so it
+                // never emitted its own failure frame: report here.
+                if let Some(rx) = events_rx.as_mut() {
+                    let (reported, _) = drain_reported_turn_id(rx);
+                    if turn_id.is_none() {
+                        turn_id = reported;
+                    }
+                }
+                emit_queued_turn_failure(&ctx, &agent, &entry, turn_id.as_deref()).await;
+            }
+        }
+        if crate::queue::finish(&agent, &entry.id).await.is_err() {
+            // Already logged with retries in finish: the entry is
+            // gone from memory (the turn ran; never re-run it here),
+            // but its mirror row may reappear after a restart.
+            eprintln!("rpc: queue finish mirror delete failed; row may survive restart");
+        }
+        guard.note_finished();
+        if let Some(events) = ctx.events.as_ref() {
+            let snapshot = queue_snapshot(&agent).await;
+            let _ = emit_event(
+                events,
+                json!({
+                    "type": "queue-changed",
+                    "botId": agent,
+                    "agentId": agent,
+                    "snapshot": snapshot,
+                }),
+            )
+            .await;
+        }
+    }
 }
 
 #[cfg(test)]

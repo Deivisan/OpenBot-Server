@@ -28,10 +28,10 @@
 //! Logging: only `[signal]`-prefixed lines with message types, states and sizes.
 //! Never payloads, the ticket, SDP bodies or ICE candidate strings.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Read as _;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -145,6 +145,40 @@ fn channel_kind(label: &str) -> Option<&'static str> {
 const SIGNAL_TX_CAPACITY: usize = 256;
 const READER_TX_CAPACITY: usize = 64;
 const INTERNAL_TX_CAPACITY: usize = 128;
+/// Per-connection inbound data-channel frames waiting for the single
+/// consumer that processes them in callback order (auth before the next
+/// frame). Overflow drops the newest frame and logs its kind: a peer
+/// flooding faster than the app drains must not grow memory without
+/// bound, and sync WebRTC callbacks must never block.
+const INBOUND_TX_CAPACITY: usize = 128;
+/// ICE candidates held before the answer / remote description. A real
+/// peer trickles a handful; anything past this is a flood, dropped.
+const MAX_PENDING_ICE: usize = 64;
+/// Live peer connections one Signal socket will hold. `peer-ready` spam
+/// must not allocate peer connections without bound; existing (possibly
+/// authenticated) connections are never evicted to make room.
+const MAX_CONNECTIONS: usize = 32;
+/// ICE server entries / urls per entry accepted from the Signal server.
+const MAX_ICE_SERVERS: usize = 16;
+const MAX_ICE_URLS_PER_SERVER: usize = 8;
+/// Timeouts for the websocket connect, the hello, and every send, so a
+/// half-open socket or a stalled peer cannot wedge the loop forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HELLO_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const DC_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long delivering one inbound frame to the app may block the
+/// per-connection consumer before the frame is dropped and logged.
+const APP_DELIVER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Push onto a bounded buffer; `false` (and nothing pushed) at capacity.
+fn push_bounded<T>(buf: &mut Vec<T>, cap: usize, item: T) -> bool {
+    if buf.len() >= cap {
+        return false;
+    }
+    buf.push(item);
+    true
+}
 
 #[derive(Clone)]
 struct Shared {
@@ -168,8 +202,18 @@ enum InternalEvent {
     /// A channel entered the outbound registry (authenticated peer only).
     ChannelBound(String),
     ChannelOpen(String),
-    ChannelClosed(String),
-    ConnectionGone(String),
+    /// A channel that was still its connection's current channel of that
+    /// kind closed. The flag says it was also the outbound registry's
+    /// current channel (only then may the loop reset event resync: a
+    /// stale channel closing must not disturb the live peer).
+    ChannelClosed(String, bool),
+    /// A connection is gone, identified by connection id *and* the
+    /// connection's unique uid: a stale callback from a replaced
+    /// connection reusing the same id must never tear down its successor.
+    ConnectionGone(String, u64),
+    /// The websocket writer task ended (send error/timeout); the socket
+    /// is unusable even if the reader has not noticed yet.
+    WriterGone,
     /// Session id of the peer that just authenticated.
     Authenticated(String),
     /// Session id of an authenticated peer that is gone / must re-auth.
@@ -220,6 +264,10 @@ impl AuthInner {
 }
 
 struct ConnState {
+    /// Unique per peer connection in this process (never reused), so
+    /// stale callbacks can be told apart from a successor connection
+    /// that reuses the same Signal connection id.
+    uid: u64,
     pc: RTCPeerConnection,
     /// Current Signal connection id. Behind a lock because a resumed
     /// `peer-ready` re-keys this live connection under the new id.
@@ -245,22 +293,58 @@ struct ConnState {
     /// Remote candidates heard before `set_remote_description`.
     pending_remote: Mutex<Vec<RTCIceCandidateInit>>,
     channels: Mutex<HashMap<String, Arc<RTCDataChannel>>>,
+    /// Ordered inbound queue: data-channel callbacks only enqueue here;
+    /// one consumer task per connection processes frames in order, so
+    /// the auth handshake always completes before the frame after it.
+    inbound_tx: mpsc::Sender<InboundMsg>,
+    /// Set when teardown starts; the inbound consumer polls it and exits
+    /// (dropping its `Shared` clones) instead of leaking per reconnect.
+    closed: Arc<AtomicBool>,
+}
+
+/// One inbound data-channel message queued for ordered processing.
+struct InboundMsg {
+    kind: String,
+    msg: DataChannelMessage,
+    decoder: Arc<Mutex<FrameDecoder>>,
+    dc: Arc<RTCDataChannel>,
+}
+
+/// Whether a `ConnectionGone(id, event_uid)` may tear down the
+/// connection currently registered under `id` (uid `current_uid`).
+fn connection_gone_matches(current_uid: u64, event_uid: u64) -> bool {
+    current_uid == event_uid
 }
 
 struct LoopState {
     ice_servers: Vec<RTCIceServer>,
-    bound_kinds: HashSet<String>,
-    ever_bound: bool,
-    /// Sessions of peers that completed auth and have not closed since.
-    /// Outbound traffic is gated on this being non-empty *and* on the
-    /// outbound registry, which only ever holds authenticated channels.
-    authenticated_sessions: HashSet<String>,
+    /// Authenticated peer count per session id. Counted, not a set: two
+    /// connections can carry the same session (resume overlap), and one
+    /// of them closing must not deauthenticate the other. Outbound
+    /// traffic is gated on this being non-empty *and* on the outbound
+    /// registry, which only ever holds authenticated channels.
+    authenticated_sessions: HashMap<String, usize>,
     event_reset_pending: bool,
 }
 
 impl LoopState {
     fn authenticated(&self) -> bool {
         !self.authenticated_sessions.is_empty()
+    }
+
+    fn note_authenticated(&mut self, session_id: String) {
+        *self.authenticated_sessions.entry(session_id).or_insert(0) += 1;
+    }
+
+    /// Returns true when no authenticated peer remains at all.
+    fn note_peer_closed(&mut self, session_id: &str) -> bool {
+        if let Some(count) = self.authenticated_sessions.get_mut(session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.authenticated_sessions.remove(session_id);
+            }
+        }
+        !self.authenticated()
     }
 }
 
@@ -405,11 +489,12 @@ fn sanitize_ice_servers(servers: &[RTCIceServer]) -> Vec<RTCIceServer> {
     // credentials (or uses the turns: scheme). Drop those entries instead of
     // failing outright; the STUN-only fallback still connects on the LAN.
     let mut out = Vec::new();
-    for server in servers {
+    for server in servers.iter().take(MAX_ICE_SERVERS) {
         let urls: Vec<String> = server
             .urls
             .iter()
             .filter(|u| u.starts_with("stun:") || u.starts_with("turn:"))
+            .take(MAX_ICE_URLS_PER_SERVER)
             .cloned()
             .collect();
         if urls.is_empty() {
@@ -434,12 +519,13 @@ fn parse_ice_servers(value: &Value) -> Vec<RTCIceServer> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for server in servers {
+    for server in servers.iter().take(MAX_ICE_SERVERS) {
         let urls: Vec<String> = match server.get("urls") {
             Some(Value::String(s)) => vec![s.clone()],
             Some(Value::Array(items)) => items
                 .iter()
                 .filter_map(Value::as_str)
+                .take(MAX_ICE_URLS_PER_SERVER)
                 .map(|s| s.to_string())
                 .collect(),
             _ => Vec::new(),
@@ -743,11 +829,10 @@ async fn send_app_text(dc: &Arc<RTCDataChannel>, text: &str) -> Result<(), SendF
         return Err(SendFail::TooLarge);
     }
     if total <= MAX_DC_MESSAGE_BYTES {
-        return dc
-            .send_text(text.to_string())
-            .await
-            .map(|_| ())
-            .map_err(|_| SendFail::Io);
+        return match tokio::time::timeout(DC_SEND_TIMEOUT, dc.send_text(text.to_string())).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(SendFail::Io),
+        };
     }
     let message_id = next_message_id();
     let bytes = text.as_bytes();
@@ -762,9 +847,10 @@ async fn send_app_text(dc: &Arc<RTCDataChannel>, text: &str) -> Result<(), SendF
         frame.extend_from_slice(&(offset as u32).to_be_bytes());
         frame.push(FRAME_TYPE_TEXT);
         frame.extend_from_slice(chunk);
-        dc.send(&Bytes::from(frame))
-            .await
-            .map_err(|_| SendFail::Io)?;
+        match tokio::time::timeout(DC_SEND_TIMEOUT, dc.send(&Bytes::from(frame))).await {
+            Ok(Ok(_)) => {}
+            _ => return Err(SendFail::Io),
+        }
         offset = end;
     }
     Ok(())
@@ -789,9 +875,10 @@ async fn send_app_binary(dc: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<(), S
         frame.extend_from_slice(&(offset as u32).to_be_bytes());
         frame.push(FRAME_TYPE_BINARY);
         frame.extend_from_slice(chunk);
-        dc.send(&Bytes::from(frame))
-            .await
-            .map_err(|_| SendFail::Io)?;
+        match tokio::time::timeout(DC_SEND_TIMEOUT, dc.send(&Bytes::from(frame))).await {
+            Ok(Ok(_)) => {}
+            _ => return Err(SendFail::Io),
+        }
         offset = end;
         if offset >= total {
             break;
@@ -837,6 +924,10 @@ async fn flush_pending_remote(state: &Arc<ConnState>) {
 }
 
 async fn close_connection(state: &Arc<ConnState>, shared: &Shared) {
+    // Stop the inbound consumer first: queued frames of a dying peer are
+    // dropped, never processed after teardown (or delivered as the next
+    // peer's), and the consumer drops its Shared clones promptly.
+    state.closed.store(true, Ordering::SeqCst);
     let channels: Vec<(String, Arc<RTCDataChannel>)> = {
         let mut guard = state.channels.lock().await;
         guard.drain().collect()
@@ -861,18 +952,22 @@ async fn close_and_forget(
     state: &Arc<ConnState>,
     shared: &Shared,
     connections: &Arc<Mutex<HashMap<String, Arc<ConnState>>>>,
-    ls: &mut LoopState,
 ) {
     // LoopState drops the session when it processes PeerClosed; the
     // outbound registry entry is removed by close_connection below, so no
     // frame can reach this peer in between.
     emit_peer_closed(state, shared);
-    let kinds: Vec<String> = state.channels.lock().await.keys().cloned().collect();
     close_connection(state, shared).await;
     let current_id = state.id.lock().await.clone();
-    connections.lock().await.remove(&current_id);
-    for kind in kinds {
-        ls.bound_kinds.remove(&kind);
+    // Remove only if the registry still points at *this* connection: a
+    // successor reusing the id (peer-ready replace / resume re-key) is
+    // live and must not be forgotten by this stale teardown.
+    let mut guard = connections.lock().await;
+    if guard
+        .get(&current_id)
+        .is_some_and(|cur| Arc::ptr_eq(cur, state))
+    {
+        guard.remove(&current_id);
     }
 }
 
@@ -885,6 +980,25 @@ async fn take_connection(
     id: &str,
 ) -> Option<Arc<ConnState>> {
     connections.lock().await.remove(id)
+}
+
+/// Like [`take_connection`], but only when the registered connection is
+/// the one the event came from (same uid). A stale `ConnectionGone` for
+/// a replaced connection leaves its successor registered and alive.
+async fn take_connection_if(
+    connections: &Arc<Mutex<HashMap<String, Arc<ConnState>>>>,
+    id: &str,
+    uid: u64,
+) -> Option<Arc<ConnState>> {
+    let mut guard = connections.lock().await;
+    if guard
+        .get(id)
+        .is_some_and(|cur| connection_gone_matches(cur.uid, uid))
+    {
+        guard.remove(id)
+    } else {
+        None
+    }
 }
 
 /// Clones the connection out of the registry, releasing the map lock before
@@ -942,8 +1056,15 @@ async fn get_or_create_connection(
     peer_role: Option<String>,
     peer_session_expires_at_ms: Option<u64>,
 ) -> Result<Arc<ConnState>> {
-    if let Some(existing) = connections.lock().await.get(connection_id) {
-        return Ok(existing.clone());
+    {
+        let guard = connections.lock().await;
+        if let Some(existing) = guard.get(connection_id) {
+            return Ok(existing.clone());
+        }
+        if guard.len() >= MAX_CONNECTIONS {
+            eprintln!("[signal] peer connection refused: connection cap reached");
+            return Err(anyhow::anyhow!("signal connection cap reached"));
+        }
     }
     let clean_ice = sanitize_ice_servers(ice_servers);
     let config = RTCConfiguration {
@@ -962,7 +1083,11 @@ async fn get_or_create_connection(
             return Err(anyhow::anyhow!("webrtc peer connection create failed"));
         }
     };
+    static NEXT_CONN_UID: AtomicU64 = AtomicU64::new(1);
+    let (inbound_tx, inbound_rx) = mpsc::channel::<InboundMsg>(INBOUND_TX_CAPACITY);
+    let closed = Arc::new(AtomicBool::new(false));
     let state = Arc::new(ConnState {
+        uid: NEXT_CONN_UID.fetch_add(1, Ordering::SeqCst),
         pc,
         id: Mutex::new(connection_id.to_string()),
         session_id,
@@ -979,7 +1104,39 @@ async fn get_or_create_connection(
         pending_local: Mutex::new(Vec::new()),
         pending_remote: Mutex::new(Vec::new()),
         channels: Mutex::new(HashMap::new()),
+        inbound_tx,
+        closed: Arc::clone(&closed),
     });
+    // Single ordered consumer for this connection's inbound frames. It
+    // holds only a Weak to the state (no leak cycle) and exits when the
+    // connection closes or every sender is gone, so reconnects do not
+    // accumulate forwarder tasks holding the previous socket's clones.
+    {
+        let weak: Weak<ConnState> = Arc::downgrade(&state);
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            drain_inbound(inbound_rx, closed, move |inbound: InboundMsg| {
+                let weak = weak.clone();
+                let shared = shared.clone();
+                async move {
+                    if let Some(state) = weak.upgrade() {
+                        if !state.closed.load(Ordering::SeqCst) {
+                            deliver_incoming(
+                                inbound.kind,
+                                inbound.msg,
+                                inbound.decoder,
+                                inbound.dc,
+                                state,
+                                shared,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            })
+            .await;
+        });
+    }
 
     {
         let state = Arc::clone(&state);
@@ -997,8 +1154,12 @@ async fn get_or_create_connection(
                                 if state.answer_sent.load(Ordering::SeqCst) {
                                     let current_id = state.id.lock().await.clone();
                                     send_ice_candidate_signal(&shared, &current_id, &init);
-                                } else {
-                                    state.pending_local.lock().await.push(init);
+                                } else if !push_bounded(
+                                    &mut *state.pending_local.lock().await,
+                                    MAX_PENDING_ICE,
+                                    init,
+                                ) {
+                                    eprintln!("[signal] local ice candidate dropped (cap)");
                                 }
                             }
                             Err(_) => {
@@ -1035,7 +1196,7 @@ async fn get_or_create_connection(
                     ) {
                         let current_id = state.id.lock().await.clone();
                         if internal_tx
-                            .try_send(InternalEvent::ConnectionGone(current_id))
+                            .try_send(InternalEvent::ConnectionGone(current_id, state.uid))
                             .is_err()
                         {
                             eprintln!("[signal] internal event dropped (queue full or closed)");
@@ -1060,21 +1221,37 @@ async fn get_or_create_connection(
             }));
     }
 
-    connections
-        .lock()
-        .await
-        .insert(connection_id.to_string(), Arc::clone(&state));
+    {
+        let mut guard = connections.lock().await;
+        if let Some(existing) = guard.get(connection_id) {
+            // Lost a create race: keep the registered connection, tear
+            // this duplicate down instead of overwriting (and leaking)
+            // the live one.
+            let existing = existing.clone();
+            drop(guard);
+            close_connection(&state, shared).await;
+            return Ok(existing);
+        }
+        if guard.len() >= MAX_CONNECTIONS {
+            drop(guard);
+            close_connection(&state, shared).await;
+            return Err(anyhow::anyhow!("signal connection cap reached"));
+        }
+        guard.insert(connection_id.to_string(), Arc::clone(&state));
+    }
     Ok(state)
 }
 
 async fn deliver_to_app(shared: &Shared, kind: &str, payload: Payload) {
-    if shared
-        .to_app
-        .send((kind.to_string(), payload))
-        .await
-        .is_err()
+    match tokio::time::timeout(
+        APP_DELIVER_TIMEOUT,
+        shared.to_app.send((kind.to_string(), payload)),
+    )
+    .await
     {
-        eprintln!("[signal] app channel closed kind={kind}");
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => eprintln!("[signal] app channel closed kind={kind}"),
+        Err(_) => eprintln!("[signal] app channel stalled; frame dropped kind={kind}"),
     }
 }
 
@@ -1160,7 +1337,7 @@ async fn auth_fail(state: &Arc<ConnState>, shared: &Shared, reason: &'static str
     demote_channels(state, shared).await;
     emit_peer_closed(state, shared);
     let current_id = state.id.lock().await.clone();
-    send_internal(shared, InternalEvent::ConnectionGone(current_id));
+    send_internal(shared, InternalEvent::ConnectionGone(current_id, state.uid));
 }
 
 async fn process_auth_init(
@@ -1311,7 +1488,10 @@ async fn process_auth_init(
         "hostNonce": host_nonce,
         "signature": host_signature,
     });
-    if dc.send_text(frame.to_string()).await.is_err() {
+    if !matches!(
+        tokio::time::timeout(DC_SEND_TIMEOUT, dc.send_text(frame.to_string())).await,
+        Ok(Ok(_))
+    ) {
         auth_fail(&state, &shared, "send-failed").await;
         return;
     }
@@ -1349,7 +1529,10 @@ async fn process_auth_complete(
         "clientNonce": client_nonce,
         "hostNonce": host_nonce,
     });
-    if dc.send_text(frame.to_string()).await.is_err() {
+    if !matches!(
+        tokio::time::timeout(DC_SEND_TIMEOUT, dc.send_text(frame.to_string())).await,
+        Ok(Ok(_))
+    ) {
         auth_fail(&state, &shared, "send-failed").await;
         return;
     }
@@ -1470,6 +1653,28 @@ async fn route_binary(kind: String, bytes: Vec<u8>, state: Arc<ConnState>, share
     deliver_to_app(&shared, &kind, Payload::Binary(bytes)).await;
 }
 
+/// Drain one connection's inbound queue in enqueue order until the
+/// connection closes or every sender is gone. Sequential `await` per
+/// frame is the point: the auth handshake (and every frame after it) is
+/// processed strictly in the order the callbacks fired, across all of
+/// the connection's channels.
+async fn drain_inbound<T, F, Fut>(mut rx: mpsc::Receiver<T>, closed: Arc<AtomicBool>, mut handle: F)
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    loop {
+        if closed.load(Ordering::SeqCst) {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Some(item)) => handle(item).await,
+            Ok(None) => return,
+            Err(_) => {}
+        }
+    }
+}
+
 async fn deliver_incoming(
     kind: String,
     msg: DataChannelMessage,
@@ -1561,13 +1766,27 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
     {
         let internal_tx = shared.internal_tx.clone();
         let kind = kind.clone();
+        let state = Arc::clone(&state);
+        let dc_for_open = Arc::clone(&dc);
         dc.on_open(Box::new(move || {
             let internal_tx = internal_tx.clone();
             let kind = kind.clone();
+            let state = Arc::clone(&state);
+            let dc_for_open = Arc::clone(&dc_for_open);
             Box::pin(async move {
-                if internal_tx
-                    .try_send(InternalEvent::ChannelOpen(kind))
-                    .is_err()
+                // A stale channel (replaced by a newer bind of this kind)
+                // opening must not flush pending frames or otherwise
+                // disturb the live channel.
+                let is_current = state
+                    .channels
+                    .lock()
+                    .await
+                    .get(&kind)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &dc_for_open));
+                if is_current
+                    && internal_tx
+                        .try_send(InternalEvent::ChannelOpen(kind))
+                        .is_err()
                 {
                     eprintln!("[signal] internal event dropped (queue full or closed)");
                 }
@@ -1586,52 +1805,70 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
             let dc_for_close = Arc::clone(&dc_for_close);
             let kind = kind.clone();
             Box::pin(async move {
-                {
+                let was_current = {
                     let mut chans = state.channels.lock().await;
                     let is_current = chans
                         .get(&kind)
-                        .map(|cur| Arc::ptr_eq(cur, &dc_for_close))
-                        .unwrap_or(false);
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &dc_for_close));
                     if is_current {
                         chans.remove(&kind);
                     }
+                    is_current
+                };
+                if !was_current {
+                    // Stale channel: a newer bind replaced it, or teardown
+                    // already drained it. Its close must not tear down the
+                    // live connection or reset the live peer's resync.
+                    return;
                 }
-                {
+                let was_outbound = {
                     let mut global = shared.channels.lock().await;
                     let is_current = global
                         .get(&kind)
-                        .map(|cur| Arc::ptr_eq(cur, &dc_for_close))
-                        .unwrap_or(false);
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &dc_for_close));
                     if is_current {
                         global.remove(&kind);
                     }
-                }
-                send_internal(&shared, InternalEvent::ChannelClosed(kind));
+                    is_current
+                };
+                send_internal(&shared, InternalEvent::ChannelClosed(kind, was_outbound));
                 // Bun parity: a current channel closing tears down the whole
                 // connection (the peer connection is rebuilt on the next
                 // peer-ready). Closing our own channels during teardown does
                 // not reach here: they are already out of `state.channels`.
                 let current_id = state.id.lock().await.clone();
-                send_internal(&shared, InternalEvent::ConnectionGone(current_id));
+                send_internal(
+                    &shared,
+                    InternalEvent::ConnectionGone(current_id, state.uid),
+                );
             })
         }));
     }
 
     {
         let decoder = Arc::new(Mutex::new(FrameDecoder::default()));
-        let shared_for_msg = shared.clone();
         let kind_for_msg = kind.clone();
         let dc_for_msg = Arc::clone(&dc);
         let state_for_msg = Arc::clone(&state);
         dc.on_message(Box::new(move |msg: DataChannelMessage| {
-            let decoder = Arc::clone(&decoder);
-            let shared = shared_for_msg.clone();
-            let kind = kind_for_msg.clone();
-            let dc = Arc::clone(&dc_for_msg);
-            let state = Arc::clone(&state_for_msg);
-            Box::pin(async move {
-                deliver_incoming(kind, msg, decoder, dc, state, shared).await;
-            })
+            // Enqueue only: the connection's single consumer processes
+            // frames in callback order (auth strictly before the next
+            // frame, across channels). Spawning one future per message
+            // here let the auth handshake race the frame after it.
+            // Overflow drops the newest frame; callbacks never block.
+            let inbound = InboundMsg {
+                kind: kind_for_msg.clone(),
+                msg,
+                decoder: Arc::clone(&decoder),
+                dc: Arc::clone(&dc_for_msg),
+            };
+            if state_for_msg.inbound_tx.try_send(inbound).is_err() {
+                eprintln!(
+                    "[signal] inbound frame dropped (queue full or closed) kind={}",
+                    kind_for_msg
+                );
+            }
+            Box::pin(async {})
         }));
     }
 
@@ -1818,7 +2055,7 @@ async fn handle_signal(
                 .cloned()
                 .collect();
             for state in &states {
-                close_and_forget(state, shared, connections, ls).await;
+                close_and_forget(state, shared, connections).await;
             }
             eprintln!(
                 "[signal] signal type=sessions-ended closed={}",
@@ -1852,7 +2089,7 @@ async fn handle_signal(
                         rekey_connection_by_session(connections, sid, &connection_id).await
                     {
                         if let Some(stale) = displaced {
-                            close_and_forget(&stale, shared, connections, ls).await;
+                            close_and_forget(&stale, shared, connections).await;
                         }
                         // Authenticated sessions are keyed by session id,
                         // which a resume keeps, so loop state is unchanged.
@@ -1863,7 +2100,7 @@ async fn handle_signal(
                 eprintln!("[signal] peer-ready resumed without live session");
             }
             if let Some(existing) = take_connection(connections, &connection_id).await {
-                close_and_forget(&existing, shared, connections, ls).await;
+                close_and_forget(&existing, shared, connections).await;
             }
             let peer_user_id = get_str(&value, "userId").map(|s| s.to_string());
             let peer_membership_id = get_str(&value, "membershipId").map(|s| s.to_string());
@@ -1983,8 +2220,12 @@ async fn handle_signal(
                             candidate.len()
                         );
                     }
-                } else {
-                    state.pending_remote.lock().await.push(init);
+                } else if !push_bounded(
+                    &mut *state.pending_remote.lock().await,
+                    MAX_PENDING_ICE,
+                    init,
+                ) {
+                    eprintln!("[signal] remote ice candidate dropped (cap)");
                 }
             } else {
                 eprintln!(
@@ -2009,7 +2250,7 @@ async fn handle_signal(
             if let Some(connection_id) = get_str(&value, "connectionId") {
                 let connection_id = connection_id.to_string();
                 if let Some(state) = take_connection(connections, &connection_id).await {
-                    close_and_forget(&state, shared, connections, ls).await;
+                    close_and_forget(&state, shared, connections).await;
                 }
             }
             eprintln!("[signal] signal type=disconnect len={}", text.len());
@@ -2324,9 +2565,13 @@ async fn run_inner(
         api_url: auth_api_url,
     } = auth;
 
-    let (ws, _) = tokio_tungstenite::connect_async(signal_url.as_str())
-        .await
-        .map_err(|_| anyhow!("signal websocket connect failed"))?;
+    let (ws, _) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(signal_url.as_str()),
+    )
+    .await
+    .map_err(|_| anyhow!("signal websocket connect timed out"))?
+    .map_err(|_| anyhow!("signal websocket connect failed"))?;
     let (mut ws_tx, mut ws_rx) = ws.split();
     // goAway: a client that declares it gets the long (10 min) reconnect
     // grace from the Signal server instead of the default 30 s.
@@ -2338,20 +2583,34 @@ async fn run_inner(
         "multiplex": true,
         "goAway": true,
     });
-    ws_tx
-        .send(Message::Text(hello.to_string()))
-        .await
-        .map_err(|_| anyhow!("signal hello send failed"))?;
+    tokio::time::timeout(
+        HELLO_SEND_TIMEOUT,
+        ws_tx.send(Message::Text(hello.to_string())),
+    )
+    .await
+    .map_err(|_| anyhow!("signal hello send timed out"))?
+    .map_err(|_| anyhow!("signal hello send failed"))?;
     eprintln!("[signal] connected type=hello");
 
+    let (internal_tx, mut internal_rx) = mpsc::channel::<InternalEvent>(INTERNAL_TX_CAPACITY);
     let (signal_tx, mut signal_rx) = mpsc::channel::<String>(SIGNAL_TX_CAPACITY);
-    let writer = tokio::spawn(async move {
-        while let Some(text) = signal_rx.recv().await {
-            if ws_tx.send(Message::Text(text)).await.is_err() {
-                break;
+    let writer = {
+        let internal_tx = internal_tx.clone();
+        tokio::spawn(async move {
+            while let Some(text) = signal_rx.recv().await {
+                // A stalled socket must not wedge the writer (and with it
+                // every queued answer/ICE frame) forever: on timeout or
+                // error the writer reports its death and the loop ends
+                // the connection cycle so the caller reconnects.
+                let sent =
+                    tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(text))).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    let _ = internal_tx.try_send(InternalEvent::WriterGone);
+                    break;
+                }
             }
-        }
-    });
+        })
+    };
 
     // Dedicated reader task: polling ws_rx.next() directly inside select!
     // is cancel-unsafe for tungstenite (a dropped Next future can lose the
@@ -2371,7 +2630,6 @@ async fn run_inner(
         }
     });
 
-    let (internal_tx, mut internal_rx) = mpsc::channel::<InternalEvent>(INTERNAL_TX_CAPACITY);
     let shared = Shared {
         signal_tx,
         to_app,
@@ -2387,9 +2645,7 @@ async fn run_inner(
     let api = APIBuilder::new().build();
     let mut ls = LoopState {
         ice_servers: fallback_ice_servers(),
-        bound_kinds: HashSet::new(),
-        ever_bound: false,
-        authenticated_sessions: HashSet::new(),
+        authenticated_sessions: HashMap::new(),
         event_reset_pending: true,
     };
     let mut pending: VecDeque<(String, String)> = VecDeque::new();
@@ -2550,26 +2806,28 @@ async fn run_inner(
                 };
                 match ev {
                     InternalEvent::Authenticated(session_id) => {
-                        ls.authenticated_sessions.insert(session_id);
+                        ls.note_authenticated(session_id);
                         for kind in CHANNEL_KINDS {
                             flush_pending(&shared, &mut pending, &mut pending_bytes, kind, &mut ls.event_reset_pending).await;
                         }
                     }
                     InternalEvent::PeerClosed(session_id) => {
-                        ls.authenticated_sessions.remove(&session_id);
-                        if !ls.authenticated() {
+                        if ls.note_peer_closed(&session_id) {
                             // Queued rpc responses belong to the dead peer;
                             // never deliver them to the next one.
                             drop_pending_kind(&mut pending, &mut pending_bytes, "rpc");
                             ls.event_reset_pending = true;
                         }
                     }
-                    InternalEvent::ChannelBound(kind) => {
+                    InternalEvent::ChannelBound(_kind) => {
                         // Only authenticated peers' channels are promoted,
                         // so a bind never resets authentication state; an
                         // unauthenticated peer cannot disturb a live one.
-                        ls.ever_bound = true;
-                        ls.bound_kinds.insert(kind);
+                    }
+                    InternalEvent::WriterGone => {
+                        eprintln!("[signal] websocket writer ended; closing socket");
+                        exit_error = Some(anyhow!("signal websocket send failed"));
+                        break 'outer;
                     }
                     InternalEvent::ChannelOpen(kind) => {
                         // Pre-auth flush poisons the handshake: the client decodes
@@ -2579,17 +2837,21 @@ async fn run_inner(
                             flush_pending(&shared, &mut pending, &mut pending_bytes, &kind, &mut ls.event_reset_pending).await;
                         }
                     }
-                    InternalEvent::ChannelClosed(kind) => {
-                        ls.bound_kinds.remove(&kind);
-                        if kind == "events" {
+                    InternalEvent::ChannelClosed(kind, was_outbound) => {
+                        // Only the outbound registry's current events
+                        // channel closing forces a resync; a stale or
+                        // quarantined channel must not reset the live
+                        // peer's event stream.
+                        if kind == "events" && was_outbound {
                             ls.event_reset_pending = true;
                         }
                     }
-                    InternalEvent::ConnectionGone(id) => {
-                        // take_connection releases the map lock before the
-                        // teardown, which takes it again.
-                        if let Some(state) = take_connection(&connections, &id).await {
-                            close_and_forget(&state, &shared, &connections, &mut ls).await;
+                    InternalEvent::ConnectionGone(id, uid) => {
+                        // take_connection_if releases the map lock before
+                        // the teardown, which takes it again, and ignores
+                        // stale events from a replaced connection.
+                        if let Some(state) = take_connection_if(&connections, &id, uid).await {
+                            close_and_forget(&state, &shared, &connections).await;
                         }
                         // Rpc-pending purge and event resync happen on
                         // PeerClosed, so an unauthenticated peer dying
@@ -3218,5 +3480,93 @@ mod tests {
         send_signal(&shared, json!({"type": "ice-candidate"}));
         assert!(signal_rx.try_recv().is_ok());
         assert!(signal_rx.try_recv().is_err(), "overflow frame was queued");
+    }
+
+    #[test]
+    fn closing_one_peer_does_not_deauthenticate_the_other() {
+        let mut ls = LoopState {
+            ice_servers: Vec::new(),
+            authenticated_sessions: HashMap::new(),
+            event_reset_pending: true,
+        };
+        ls.note_authenticated("sess-1".to_string());
+        ls.note_authenticated("sess-1".to_string());
+        ls.note_authenticated("sess-2".to_string());
+        assert!(ls.authenticated());
+        assert!(!ls.note_peer_closed("sess-1"), "twin connection remains");
+        assert!(ls.authenticated());
+        assert!(!ls.note_peer_closed("sess-1"), "sess-2 remains");
+        assert!(ls.note_peer_closed("sess-2"), "last peer gone");
+        assert!(!ls.authenticated());
+        // A duplicate close for an unknown session is a no-op.
+        assert!(ls.note_peer_closed("sess-2"));
+    }
+
+    #[test]
+    fn pending_ice_buffers_are_bounded() {
+        let mut buf: Vec<u32> = Vec::new();
+        for i in 0..MAX_PENDING_ICE as u32 {
+            assert!(push_bounded(&mut buf, MAX_PENDING_ICE, i));
+        }
+        assert!(!push_bounded(&mut buf, MAX_PENDING_ICE, 999));
+        assert_eq!(buf.len(), MAX_PENDING_ICE);
+    }
+
+    #[test]
+    fn stale_connection_gone_never_matches_its_successor() {
+        assert!(connection_gone_matches(7, 7));
+        assert!(!connection_gone_matches(8, 7), "replaced connection");
+    }
+
+    #[test]
+    fn ice_server_lists_are_capped() {
+        let servers: Vec<Value> = (0..64)
+            .map(|i| {
+                json!({"urls": (0..64).map(|j| format!("stun:s{i}-{j}.example")).collect::<Vec<_>>()})
+            })
+            .collect();
+        let parsed = parse_ice_servers(&json!({"iceServers": servers}));
+        assert_eq!(parsed.len(), MAX_ICE_SERVERS);
+        assert!(parsed
+            .iter()
+            .all(|server| server.urls.len() <= MAX_ICE_URLS_PER_SERVER));
+        assert!(sanitize_ice_servers(&parsed).len() <= MAX_ICE_SERVERS);
+    }
+
+    /// Loop-level integration of the ordered inbound queue: frames are
+    /// handled strictly in enqueue order even when an early frame's
+    /// handler is slow (the auth-before-next-frame guarantee), overflow
+    /// drops instead of growing, and closing the connection ends the
+    /// consumer so no forwarder leaks into the next reconnect.
+    #[tokio::test]
+    async fn inbound_queue_preserves_order_bounds_and_stops_on_close() {
+        let (tx, rx) = mpsc::channel::<u32>(4);
+        // Fill before the consumer starts so the overflow check is exact.
+        for item in 0..4 {
+            tx.try_send(item).expect("within capacity");
+        }
+        assert!(tx.try_send(99).is_err(), "overflow must drop, not grow");
+        let closed = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let consumer = {
+            let closed = Arc::clone(&closed);
+            let seen = Arc::clone(&seen);
+            tokio::spawn(drain_inbound(rx, closed, move |item: u32| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if item == 0 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    seen.lock().await.push(item);
+                }
+            }))
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(*seen.lock().await, vec![0, 1, 2, 3], "callback order kept");
+        closed.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), consumer)
+            .await
+            .expect("consumer exits on close")
+            .expect("consumer did not panic");
     }
 }

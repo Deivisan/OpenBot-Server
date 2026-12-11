@@ -23,9 +23,10 @@
 //! receipts already use the wire keys.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// One queued user message awaiting (or undergoing) its turn.
 #[derive(Clone)]
@@ -109,28 +110,19 @@ pub fn note_stale_worker(agent_id: &str, epoch: u64, delivery_id: Option<&str>) 
     });
 }
 
-/// Applies every pending stale note for the queues currently held. Called
-/// with the queue lock already taken, so the reset is one critical section
-/// and cannot race a live worker of the same epoch.
-fn reclaim_stale(guard: &mut HashMap<String, QueueState>) {
+/// Applies pending stale notes for one agent's queue. Called with that
+/// agent's lock already taken, so the reset is one critical section and
+/// cannot race a live worker of the same epoch. Notes for other agents
+/// stay pending until their own queue is next touched (the only moment
+/// their state is observable anyway).
+fn reclaim_stale_for(key: &str, state: &mut QueueState) {
     let mut pending = lock_stale();
-    // In tests, leave other tests' notes pending: applying them here
-    // would still be a correct reclaim, but it would let one test
-    // observe (and time) another test's cleanup. Production has no
-    // namespace and drains everything, as before.
-    let namespace = test_namespace();
     let notes: Vec<StaleWorker> = pending.drain(..).collect();
     for note in notes {
-        if namespace
-            .as_deref()
-            .is_some_and(|namespace| !note.agent_id.starts_with(namespace))
-        {
+        if note.agent_id != key {
             pending.push(note);
             continue;
         }
-        let Some(state) = guard.get_mut(&note.agent_id) else {
-            continue;
-        };
         // A newer worker already owns the slot: its cleanup is not ours.
         if state.worker_epoch != note.epoch {
             continue;
@@ -166,10 +158,43 @@ fn active_scan_done() -> &'static std::sync::Mutex<std::collections::HashSet<Opt
     ACTIVE_SCAN_DONE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
-static QUEUES: std::sync::OnceLock<Mutex<HashMap<String, QueueState>>> = std::sync::OnceLock::new();
+/// One lock per agent queue. The process-wide map lock is a plain std
+/// mutex held only long enough to clone a handle — never across an
+/// `await`, and in particular never across SQLite: a slow mirror write
+/// for one agent blocks only that agent's queue operations, not every
+/// agent's snapshot/enqueue/claim.
+type QueueHandle = Arc<Mutex<QueueState>>;
 
-fn queues() -> &'static Mutex<HashMap<String, QueueState>> {
-    QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
+static QUEUES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, QueueHandle>>> =
+    std::sync::OnceLock::new();
+
+fn lock_queues() -> std::sync::MutexGuard<'static, HashMap<String, QueueHandle>> {
+    QUEUES
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Handle for `key`, creating the (empty, unhydrated) queue on first use.
+fn queue_handle(key: &str) -> QueueHandle {
+    lock_queues()
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(QueueState::default())))
+        .clone()
+}
+
+/// Handle for `key` only if the queue already exists (operations that
+/// must not conjure a queue for an unknown agent).
+fn existing_handle(key: &str) -> Option<QueueHandle> {
+    lock_queues().get(key).cloned()
+}
+
+/// Locks one agent's queue, returning its store key alongside the guard
+/// (the key is what stale-worker notes are addressed by).
+async fn agent_state(agent_id: &str) -> (String, OwnedMutexGuard<QueueState>) {
+    let key = scoped_key(agent_id).into_owned();
+    let guard = queue_handle(&key).lock_owned().await;
+    (key, guard)
 }
 
 /// Test-only namespace prefix for the process-wide stores above, set by
@@ -270,14 +295,12 @@ impl Drop for TestQueue {
     fn drop(&mut self) {
         TEST_QUEUE_NAMESPACE.with(|slot| *slot.borrow_mut() = self.previous.take());
         lock_stale().retain(|note| !note.agent_id.starts_with(&self.namespace));
-        // Best-effort: `Drop` cannot await the queue lock, and a
-        // parallel test may hold it across a hydration read. A failed
-        // `try_lock` only leaves this guard's entries behind under a
-        // namespace that is never reused, so no later test can observe
-        // them; isolation comes from the namespace, not the cleanup.
-        if let Ok(mut guard) = queues().try_lock() {
-            guard.retain(|key, _| !key.starts_with(&self.namespace));
-        }
+        // The map lock is a plain std mutex never held across an await,
+        // so cleanup here is exact: only this guard's namespace goes.
+        // (A handle cloned by an in-flight operation keeps its state
+        // alive until that operation ends; the namespace is never
+        // reused, so no later test can observe it either way.)
+        lock_queues().retain(|key, _| !key.starts_with(&self.namespace));
     }
 }
 
@@ -286,12 +309,7 @@ impl Drop for TestQueue {
 /// order, and anything already queued in memory follows. A failed read is
 /// logged once and leaves memory authoritative, so the queue never breaks
 /// a turn because of the disk.
-async fn hydrated_state<'a>(
-    guard: &'a mut HashMap<String, QueueState>,
-    key: &str,
-    agent_id: &str,
-) -> &'a mut QueueState {
-    let state = guard.entry(key.to_string()).or_default();
+async fn hydrated_state<'a>(state: &'a mut QueueState, agent_id: &str) -> &'a mut QueueState {
     if !state.hydrated {
         state.hydrated = true;
         match crate::queue_store::load(agent_id).await {
@@ -322,7 +340,7 @@ pub async fn forget_agent_for_test(agent_id: &str) {
     if let Ok(mut done) = active_scan_done().lock() {
         done.remove(&test_namespace());
     }
-    queues().lock().await.remove(&*key);
+    lock_queues().remove(&*key);
 }
 
 /// `QueueDelivery` wire object for one entry (`position` is 1-based for
@@ -383,10 +401,9 @@ pub fn snapshot_value(agent_id: &str, entries: &[QueuedMessage]) -> Value {
 /// `running` entry does not keep reporting `running` until the next
 /// claim happens to run.
 pub async fn snapshot(agent_id: &str) -> Value {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    reclaim_stale(&mut guard);
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (key, mut guard) = agent_state(agent_id).await;
+    reclaim_stale_for(&key, &mut guard);
+    let state = hydrated_state(&mut guard, agent_id).await;
     snapshot_value(agent_id, &state.entries)
 }
 
@@ -414,22 +431,34 @@ pub async fn active_agents() -> Vec<String> {
     } else {
         None
     };
-    let mut guard = queues().lock().await;
-    reclaim_stale(&mut guard);
-    if let Some(ids) = persisted {
-        for agent_id in &ids {
-            let key = scoped_key(agent_id);
-            hydrated_state(&mut guard, &key, agent_id).await;
+    if let Some(ids) = &persisted {
+        for agent_id in ids {
+            // Create handles now; hydration below runs under each
+            // agent's own lock, never under a global one.
+            let _ = queue_handle(&scoped_key(agent_id));
         }
         if let Ok(mut done) = active_scan_done().lock() {
             done.insert(namespace);
         }
     }
-    let mut ids: Vec<String> = guard
+    // Snapshot the handles under the map lock, then lock one agent at a
+    // time: hydration SQLite for one agent never blocks another agent.
+    let handles: Vec<(String, QueueHandle)> = lock_queues()
         .iter()
-        .filter(|(_, state)| !state.entries.is_empty())
-        .filter_map(|(key, _)| visible_agent_id(key))
+        .map(|(key, handle)| (key.clone(), handle.clone()))
         .collect();
+    let mut ids: Vec<String> = Vec::new();
+    for (key, handle) in handles {
+        let Some(agent_id) = visible_agent_id(&key) else {
+            continue;
+        };
+        let mut state = handle.lock_owned().await;
+        reclaim_stale_for(&key, &mut state);
+        let state = hydrated_state(&mut state, &agent_id).await;
+        if !state.entries.is_empty() {
+            ids.push(agent_id);
+        }
+    }
     ids.sort();
     ids
 }
@@ -442,9 +471,8 @@ pub async fn enqueue(
     agent_id: &str,
     entry: QueuedMessage,
 ) -> Result<usize, openbot_core::SqliteError> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     state.entries.push(entry.clone());
     let position = state.entries.len();
     if let Err(error) = crate::queue_store::insert(agent_id, &entry).await {
@@ -459,9 +487,8 @@ pub async fn enqueue(
 /// `agent-queue-task-v1` route to turn a queued message into a task
 /// (unknown ids are a 404).
 pub async fn get(agent_id: &str, delivery_id: &str) -> Option<QueuedMessage> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     state
         .entries
         .iter()
@@ -471,9 +498,8 @@ pub async fn get(agent_id: &str, delivery_id: &str) -> Option<QueuedMessage> {
 
 /// True while a worker is draining or any entry is waiting for the agent.
 pub async fn is_busy(agent_id: &str) -> bool {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     state.worker_running || !state.entries.is_empty()
 }
 
@@ -500,10 +526,9 @@ pub async fn claim_worker_epoch(agent_id: &str) -> Option<u64> {
     if crate::hold::current(agent_id).is_some() {
         return None;
     }
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    reclaim_stale(&mut guard);
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (key, mut guard) = agent_state(agent_id).await;
+    reclaim_stale_for(&key, &mut guard);
+    let state = hydrated_state(&mut guard, agent_id).await;
     if state.worker_running || runnable_head(state).is_none() {
         return None;
     }
@@ -516,11 +541,22 @@ pub async fn claim_worker_epoch(agent_id: &str) -> Option<u64> {
 /// Returns true when work appeared meanwhile and the loop should continue
 /// (the slot stays claimed), so an enqueue racing loop exit is never lost.
 pub async fn release_worker(agent_id: &str) -> bool {
+    release_worker_epoch(agent_id, None).await
+}
+
+/// [`release_worker`] for the worker that claimed `epoch`: a stale loop
+/// exiting late must never free the slot of the live worker that
+/// replaced it (same ownership rule as stale-worker reclaim). Returns
+/// false without touching the slot when the epoch no longer matches.
+pub async fn release_worker_epoch(agent_id: &str, epoch: Option<u64>) -> bool {
     let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(&*key) else {
+    let Some(handle) = existing_handle(&key) else {
         return false;
     };
+    let mut state = handle.lock_owned().await;
+    if epoch.is_some_and(|epoch| epoch != state.worker_epoch) {
+        return false;
+    }
     // A hold set while this worker was already claimed stops the drain
     // here instead of letting the loop spin on a held head: the slot is
     // freed and the loop exits; clearing the hold re-triggers a worker.
@@ -528,7 +564,7 @@ pub async fn release_worker(agent_id: &str) -> bool {
         state.worker_running = false;
         return false;
     }
-    if runnable_head(state).is_some() {
+    if runnable_head(&state).is_some() {
         return true;
     }
     state.worker_running = false;
@@ -545,14 +581,16 @@ pub async fn peek_head(agent_id: &str) -> Option<QueuedMessage> {
     if crate::hold::current(agent_id).is_some() {
         return None;
     }
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    runnable_head(hydrated_state(&mut guard, &key, agent_id).await).cloned()
+    let (_key, mut guard) = agent_state(agent_id).await;
+    runnable_head(hydrated_state(&mut guard, agent_id).await).cloned()
 }
 
-/// Marks a queued entry running (after the turn lock was taken). An entry
-/// held by an open `queue/edit` session is refused: the app owns it until
-/// the session ends, and flipping it to `running` would make `edit_save`
+/// Marks the runnable head running (after the turn lock was taken).
+/// Only the head may be marked: if a steer/reorder/cancel moved another
+/// entry in front between `peek_head` and here, this entry must wait
+/// its turn instead of jumping the line. An entry held by an open
+/// `queue/edit` session is likewise refused: the app owns it until the
+/// session ends, and flipping it to `running` would make `edit_save`
 /// answer 404 for an edit the user already made.
 pub async fn mark_running(agent_id: &str, delivery_id: &str) -> bool {
     // A hold set between `peek_head` and here still wins: the entry
@@ -561,37 +599,43 @@ pub async fn mark_running(agent_id: &str, delivery_id: &str) -> bool {
         return false;
     }
     let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(&*key) else {
+    let Some(handle) = existing_handle(&key) else {
         return false;
     };
-    match state
-        .entries
-        .iter_mut()
-        .find(|entry| entry.id == delivery_id && entry.status == "queued" && !entry.editing)
-    {
-        Some(entry) => {
-            entry.status = "running".to_string();
-            true
-        }
-        None => false,
+    let mut state = handle.lock_owned().await;
+    let is_head = runnable_head(&state).is_some_and(|head| head.id == delivery_id);
+    if !is_head {
+        return false;
     }
+    state.entries[0].status = "running".to_string();
+    true
 }
 
 /// Removes a finished entry (idempotent: cancel may have beaten it). The
 /// mirrored row goes with it, so a restart does not run the turn again.
-pub async fn finish(agent_id: &str, delivery_id: &str) {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    if let Some(state) = guard.get_mut(&*key) {
-        state.entries.retain(|entry| entry.id != delivery_id);
+/// The entry leaves memory first and is never put back — the turn
+/// already ran, and resurrecting it would run it twice — but a mirror
+/// delete that still fails after bounded retries is returned as `Err`,
+/// not swallowed: the caller logs it knowing the row may reappear (and
+/// re-run) after a restart, instead of success being reported silently.
+pub async fn finish(agent_id: &str, delivery_id: &str) -> Result<(), openbot_core::SqliteError> {
+    let (_key, mut guard) = agent_state(agent_id).await;
+    guard.entries.retain(|entry| entry.id != delivery_id);
+    // The per-agent lock stays held across the delete so a same-id
+    // re-enqueue cannot slip in and have its row deleted by this call;
+    // other agents are unaffected.
+    let mut last_error = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
+        }
+        match crate::queue_store::delete(agent_id, delivery_id).await {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
     }
-    if crate::queue_store::delete(agent_id, delivery_id)
-        .await
-        .is_err()
-    {
-        eprintln!("queue: mirror delete failed; the row may survive a restart");
-    }
+    eprintln!("queue: mirror delete failed after retries; the row may survive a restart");
+    Err(last_error.expect("three failed attempts record an error"))
 }
 
 /// Cancels one queued (not running) entry. `Ok(false)` is the unknown /
@@ -599,9 +643,8 @@ pub async fn finish(agent_id: &str, delivery_id: &str) {
 /// entry is restored in memory, so the route answers 500 instead of a
 /// success a restart would undo.
 pub async fn cancel(agent_id: &str, delivery_id: &str) -> Result<bool, openbot_core::SqliteError> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -621,9 +664,8 @@ pub async fn cancel(agent_id: &str, delivery_id: &str) -> Result<bool, openbot_c
 /// Moves one queued entry to the front of the queued line (right after
 /// any running head), which is what the app's steer action asks for.
 pub async fn steer(agent_id: &str, delivery_id: &str) -> Result<bool, openbot_core::SqliteError> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -653,9 +695,8 @@ pub async fn reorder(
     agent_id: &str,
     delivery_ids: &[String],
 ) -> Result<(), openbot_core::SqliteError> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     let before = state.entries.clone();
     let running: Vec<QueuedMessage> = state
         .entries
@@ -700,9 +741,8 @@ pub async fn update(
     new_summaries: Vec<Value>,
     new_draft_ids: Vec<String>,
 ) -> Result<bool, openbot_core::SqliteError> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -737,9 +777,8 @@ pub async fn edit_begin(
     delivery_id: &str,
     edit_id: &str,
 ) -> Result<bool, openbot_core::SqliteError> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     match state
         .entries
         .iter_mut()
@@ -761,9 +800,8 @@ pub async fn edit_cancel(
     delivery_id: &str,
     edit_id: &str,
 ) -> Result<bool, openbot_core::SqliteError> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     match state
         .entries
         .iter_mut()
@@ -788,9 +826,8 @@ pub async fn edit_retain(
     new_summaries: Vec<Value>,
     new_draft_ids: Vec<String>,
 ) -> Result<bool, openbot_core::SqliteError> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -832,9 +869,8 @@ pub async fn edit_save(
     new_summaries: Vec<Value>,
     new_draft_ids: Vec<String>,
 ) -> Result<bool, openbot_core::SqliteError> {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let (_key, mut guard) = agent_state(agent_id).await;
+    let state = hydrated_state(&mut guard, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -984,7 +1020,7 @@ mod tests {
                 .expect("edit save")
         );
         assert!(mark_running(&agent, "d1").await);
-        finish(&agent, "d1").await;
+        finish(&agent, "d1").await.expect("finish");
         release_worker(&agent).await;
     }
 
@@ -1015,7 +1051,7 @@ mod tests {
         assert_ne!(next, epoch, "a reclaim must mint a new epoch");
         assert_eq!(snapshot(&agent).await["deliveries"][0]["status"], "queued");
 
-        finish(&agent, "d1").await;
+        finish(&agent, "d1").await.expect("finish");
         release_worker(&agent).await;
     }
 
@@ -1061,7 +1097,7 @@ mod tests {
         let agent = "agent-1".to_string();
         enqueue(&agent, entry("d1")).await.expect("enqueue");
         enqueue(&agent, entry("d2")).await.expect("enqueue");
-        finish(&agent, "d1").await;
+        finish(&agent, "d1").await.expect("finish");
 
         let rows = crate::queue_store::load(&agent).await.expect("load mirror");
         assert_eq!(rows.len(), 1, "finish must delete only the finished row");
@@ -1178,7 +1214,7 @@ mod tests {
         assert_eq!(snapshot(&agent).await["deliveries"][0]["id"], "d1");
         assert_eq!(active_agents().await, vec![agent.clone()]);
 
-        finish(&agent, "d1").await;
+        finish(&agent, "d1").await.expect("finish");
         assert!(active_agents().await.is_empty());
     }
 
@@ -1207,7 +1243,7 @@ mod tests {
             "snapshot reclaim must free the worker slot"
         );
 
-        finish(&agent, "d1").await;
+        finish(&agent, "d1").await.expect("finish");
         release_worker(&agent).await;
     }
 
@@ -1240,7 +1276,7 @@ mod tests {
             "worker slot must not stay stuck after poison"
         );
 
-        finish(&agent, "d1").await;
+        finish(&agent, "d1").await.expect("finish");
         release_worker(&agent).await;
     }
 
@@ -1280,7 +1316,7 @@ mod tests {
             "clearing the hold makes the line claimable again"
         );
         assert!(peek_head(&agent).await.is_some());
-        finish(&agent, "d1").await;
+        finish(&agent, "d1").await.expect("finish");
         release_worker(&agent).await;
     }
 
@@ -1339,5 +1375,93 @@ mod tests {
         // Unknown delivery is still the honest Ok(false) (404), even
         // with a broken mirror: nothing was mutated.
         assert_eq!(cancel(&agent, "nope").await.expect("cancel unknown"), false);
+    }
+
+    #[tokio::test]
+    async fn only_the_head_may_be_marked_running() {
+        let _db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
+        enqueue(&agent, entry("d1")).await.expect("enqueue d1");
+        enqueue(&agent, entry("d2")).await.expect("enqueue d2");
+        assert!(
+            !mark_running(&agent, "d2").await,
+            "second in line must not jump the queue"
+        );
+        assert!(mark_running(&agent, "d1").await, "head runs first");
+        finish(&agent, "d1").await.expect("finish");
+        assert!(mark_running(&agent, "d2").await, "next head runs next");
+    }
+
+    #[tokio::test]
+    async fn a_stale_epoch_cannot_release_the_live_worker_slot() {
+        let _db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
+        let epoch = claim_worker_epoch(&agent).await.expect("claim");
+        assert!(
+            !release_worker_epoch(&agent, Some(epoch + 1)).await,
+            "stale epoch releases nothing"
+        );
+        assert!(
+            claim_worker_epoch(&agent).await.is_none(),
+            "slot still owned by the live worker"
+        );
+        // Drain the line so the owning epoch can release.
+        assert!(mark_running(&agent, "d1").await);
+        finish(&agent, "d1").await.expect("finish");
+        assert!(!release_worker_epoch(&agent, Some(epoch)).await);
+        enqueue(&agent, entry("d2")).await.expect("enqueue d2");
+        assert!(
+            claim_worker_epoch(&agent).await.is_some(),
+            "slot free after the owner released it"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_agents_lock_never_blocks_another_agent() {
+        let _db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        // Hold agent-1's queue lock (as a slow SQLite mirror write for
+        // that agent would): agent-2 operations must still complete.
+        let held = queue_handle(&scoped_key("agent-1")).lock_owned().await;
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            enqueue("agent-2", entry("d1")).await.expect("enqueue");
+            snapshot("agent-2").await
+        })
+        .await
+        .expect("agent-2 blocked behind agent-1's lock");
+        assert_eq!(done["deliveries"][0]["id"], "d1");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn finish_reports_a_mirror_delete_failure() {
+        let db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
+        {
+            let conn = rusqlite::Connection::open(db.path()).expect("open scratch db");
+            conn.execute_batch(
+                "PRAGMA busy_timeout = 5000;\
+                 DROP TABLE projection_queue_deliveries;\
+                 CREATE TABLE projection_queue_deliveries (bogus TEXT);",
+            )
+            .expect("break the mirror schema");
+        }
+        assert!(
+            finish(&agent, "d1").await.is_err(),
+            "finish must not swallow the delete failure"
+        );
+        assert_eq!(
+            snapshot(&agent).await["deliveries"]
+                .as_array()
+                .expect("deliveries")
+                .len(),
+            0,
+            "the finished entry is not resurrected in memory"
+        );
     }
 }
