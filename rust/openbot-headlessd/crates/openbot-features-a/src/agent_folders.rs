@@ -683,6 +683,99 @@ pub fn agent_folders_browse(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
 // Tests
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Turn context (lane B4): effective folders / reach for one agent
+// ---------------------------------------------------------------------------
+
+/// `AGENT_FOLDER_LIMIT`, public so the turn lane reports the same cap.
+pub const AGENT_FOLDER_LIMIT: usize = FOLDER_LIMIT;
+
+/// Pure reach check for the turn lane: `path` is reachable when it sits
+/// inside the workspace, the shared root or an added folder, and is not
+/// inside (or equal to) an excluded folder. Exclusions win over roots,
+/// matching `agentExclusionCoverage` (a hidden subfolder stays hidden).
+/// Paths are compared as normalized strings, like the routes; symlinks are
+/// not resolved here, so callers must pass already-resolved paths for
+/// anything security-sensitive.
+pub fn folder_path_reachable(
+    path: &str,
+    workspace: &str,
+    shared: &str,
+    folders: &[String],
+    excluded: &[String],
+) -> bool {
+    let path = normalize_path(path);
+    if excluded
+        .iter()
+        .any(|hidden| folder_inside(&normalize_path(hidden), &path))
+    {
+        return false;
+    }
+    folder_inside(&normalize_path(workspace), &path)
+        || folder_inside(&normalize_path(shared), &path)
+        || folders
+            .iter()
+            .any(|folder| folder_inside(&normalize_path(folder), &path))
+}
+
+/// Pure folder context: the roots the file tools reach plus the reach
+/// sentence of Bun `folderToolsInstruction` (developer-instructions.ts),
+/// which depends on workspace-only access and on whether any folder was
+/// added. `workspace_only` comes from the agent-settings store
+/// (`access == "workspace"`); this store does not own it.
+pub fn folder_context_from(
+    workspace: &str,
+    shared: &str,
+    folders: &[String],
+    excluded: &[String],
+    workspace_only: bool,
+) -> Value {
+    let added = !folders.is_empty();
+    let reach = if added {
+        "your working directory, the shared directory, and the folders the user gave you"
+    } else {
+        "your working directory and the shared directory"
+    };
+    let instruction = if workspace_only {
+        format!(
+            "The user limited you to Workspace only. You can run local commands and use the network, but your file tools reach only {reach}, and a sandbox lets you write only there and in the temporary directories. Do not try to get around the sandbox."
+        )
+    } else {
+        format!(
+            "You have full local computer, command, and network access as requested by the user, but your file tools reach only {reach}."
+        )
+    };
+    json!({
+        "supported": true,
+        "workspace": workspace,
+        "shared": shared,
+        "folders": folders
+            .iter()
+            .map(|path| json!({"path": path, "found": is_dir(path)}))
+            .collect::<Vec<Value>>(),
+        "excluded": excluded,
+        "addedFolders": added,
+        "workspaceOnly": workspace_only,
+        "folderLimit": FOLDER_LIMIT,
+        "instruction": instruction,
+    })
+}
+
+/// Effective folder context from the real store. On this host `workspace`
+/// is the host workdir and `shared` the user-data dir (see module docs);
+/// an unknown agent reads its own empty state, like the routes.
+pub fn effective_folder_context(ctx: &Ctx, agent_id: &str, workspace_only: bool) -> Value {
+    let store = load_store(ctx);
+    let state = state_clone(&store, agent_id);
+    folder_context_from(
+        &workspace_root(ctx),
+        &shared_root(ctx),
+        &state.folders,
+        &state.excluded,
+        workspace_only,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1314,5 +1407,89 @@ mod tests {
         assert_eq!(body["entries"][0]["name"], "d000");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_reach_respects_roots_and_exclusions() {
+        let folders = vec!["/data/extra".to_string()];
+        let excluded = vec!["/work/secret".to_string()];
+        assert!(folder_path_reachable(
+            "/work/src/main.rs",
+            "/work",
+            "/shared",
+            &folders,
+            &excluded
+        ));
+        assert!(folder_path_reachable(
+            "/data/extra/a.txt",
+            "/work",
+            "/shared",
+            &folders,
+            &excluded
+        ));
+        assert!(folder_path_reachable(
+            "/shared/note.md",
+            "/work",
+            "/shared",
+            &folders,
+            &excluded
+        ));
+        // Exclusion wins, including the excluded root itself.
+        assert!(!folder_path_reachable(
+            "/work/secret/key.pem",
+            "/work",
+            "/shared",
+            &folders,
+            &excluded
+        ));
+        assert!(!folder_path_reachable(
+            "/work/secret",
+            "/work",
+            "/shared",
+            &folders,
+            &excluded
+        ));
+        // Sibling with a shared prefix is not inside the root.
+        assert!(!folder_path_reachable(
+            "/workspace2/a",
+            "/work",
+            "/shared",
+            &folders,
+            &excluded
+        ));
+        assert!(!folder_path_reachable(
+            "/elsewhere/a",
+            "/work",
+            "/shared",
+            &folders,
+            &excluded
+        ));
+    }
+
+    #[test]
+    fn folder_context_instruction_matches_bun_reach() {
+        let none = folder_context_from("/work", "/shared", &[], &[], false);
+        assert_eq!(none["addedFolders"], false);
+        assert!(none["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("your working directory and the shared directory"));
+        let added = folder_context_from(
+            "/work",
+            "/shared",
+            &["/data/extra".to_string()],
+            &["/work/secret".to_string()],
+            true,
+        );
+        assert_eq!(added["addedFolders"], true);
+        assert_eq!(added["folderLimit"], 32);
+        assert!(added["instruction"]
+            .as_str()
+            .unwrap()
+            .starts_with("The user limited you to Workspace only."));
+        assert!(added["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("the folders the user gave you"));
     }
 }

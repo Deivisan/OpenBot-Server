@@ -153,7 +153,12 @@ fn load_settings(ctx: &Ctx) -> CacheSettings {
         .and_then(Value::as_array)
     {
         let mut sizes: Vec<(String, Option<i64>)> = Vec::new();
-        for item in list.iter().take(MAX_SIZES) {
+        // Cap valid entries, not raw ones: corrupt rows must not crowd a
+        // valid saved size out of the snapshot.
+        for item in list.iter() {
+            if sizes.len() >= MAX_SIZES {
+                break;
+            }
             if let Some((provider, tokens)) = saved_size(item) {
                 // `claude` is never persisted here (see module docs).
                 if provider != "claude" && !sizes.iter().any(|(saved, _)| saved == &provider) {
@@ -318,6 +323,108 @@ pub fn update_cache_expiry_compaction(ctx: &Ctx, body: &Value) -> Result<Value, 
     settings.cache_expiry_enabled = enabled;
     save_settings(ctx, &settings)?;
     Ok(json!({"enabled": settings.cache_expiry_enabled}))
+}
+
+// ---------------------------------------------------------------------------
+// Turn context (lane B4): effective TTL / compaction for one provider
+// ---------------------------------------------------------------------------
+
+/// Prompt-cache TTL in milliseconds (`"5m"` / `"1h"`, ipc-prompt-cache.ts);
+/// anything else is `None`, never a guessed duration.
+pub fn prompt_cache_ttl_ms(ttl: &str) -> Option<u64> {
+    match ttl {
+        "5m" => Some(5 * 60_000),
+        "1h" => Some(60 * 60_000),
+        _ => None,
+    }
+}
+
+/// Pure cache-expiry compaction decision, mirroring Bun
+/// `CacheExpiryCompaction` (cache-expiry-compaction.ts): it only arms when
+/// enabled and the observed TTL is at least one hour, fires at 90% of the
+/// TTL, is skipped when more than 60s late, and only compacts a thread
+/// using at least 100_000 tokens. `idle_ms` is time since the thread went
+/// idle; the caller owns the timer, this owns the arithmetic.
+pub fn cache_expiry_decision(
+    enabled: bool,
+    ttl_ms: Option<u64>,
+    idle_ms: u64,
+    used_tokens: u64,
+) -> Value {
+    const MIN_TTL_MS: u64 = 60 * 60_000;
+    const MIN_TOKENS: u64 = 100_000;
+    const LATE_LIMIT_MS: u64 = 60_000;
+    let armed = enabled && ttl_ms.is_some_and(|ttl| ttl >= MIN_TTL_MS);
+    let fire_after_ms = ttl_ms.map(|ttl| (ttl * 9 + 5) / 10);
+    let due = armed && fire_after_ms.is_some_and(|fire| idle_ms >= fire);
+    let late = due && fire_after_ms.is_some_and(|fire| idle_ms - fire > LATE_LIMIT_MS);
+    let should_compact = due && !late && used_tokens >= MIN_TOKENS;
+    let reason = if !enabled {
+        "disabled"
+    } else if ttl_ms.is_none() {
+        "no-ttl-observed"
+    } else if !armed {
+        "ttl-under-one-hour"
+    } else if !due {
+        "not-due"
+    } else if late {
+        "too-late"
+    } else if used_tokens < MIN_TOKENS {
+        "under-token-floor"
+    } else {
+        "compact"
+    };
+    json!({
+        "supported": true,
+        "enabled": enabled,
+        "ttlMs": ttl_ms,
+        "armed": armed,
+        "fireAfterMs": if armed { json!(fire_after_ms) } else { Value::Null },
+        "due": due,
+        "shouldCompact": should_compact,
+        "reason": reason,
+    })
+}
+
+/// Effective cache context from the real store for one provider: the TTL
+/// the turn should request, whether cache-expiry compaction is enabled,
+/// and the compaction size (`tokens` as stored/snapshotted, where `null`
+/// means "provider default"; `effectiveTokens` resolves that default to
+/// the Bun 200_000). Unknown providers report `supported: false` instead
+/// of inventing a size.
+pub fn effective_cache_context(ctx: &Ctx, provider: &str) -> Value {
+    let settings = load_settings(ctx);
+    let known = SIZE_PROVIDERS.contains(&provider);
+    let tokens = if provider == "claude" {
+        settings.claude_tokens
+    } else {
+        settings
+            .sizes
+            .iter()
+            .find(|(saved, _)| saved == provider)
+            .map(|(_, tokens)| *tokens)
+            .unwrap_or(Some(DEFAULT_TOKENS))
+    };
+    let ttl_ms = prompt_cache_ttl_ms(&settings.ttl);
+    json!({
+        "supported": known,
+        "provider": provider,
+        "ttl": settings.ttl,
+        "ttlMs": ttl_ms,
+        "cacheExpiryCompactionEnabled": settings.cache_expiry_enabled,
+        "compaction": {
+            "tokens": if known { value_or_null(tokens) } else { Value::Null },
+            "effectiveTokens": if known {
+                json!(tokens.unwrap_or(DEFAULT_TOKENS))
+            } else {
+                Value::Null
+            },
+            "defaultTokens": DEFAULT_TOKENS,
+            "minTokens": MIN_TOKENS,
+            "maxTokens": MAX_TOKENS,
+        },
+        "unsupported": if known { json!([]) } else { json!(["unknownProvider"]) },
+    })
 }
 
 #[cfg(test)]
@@ -572,6 +679,56 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttl_ms_and_expiry_decision_match_bun() {
+        assert_eq!(prompt_cache_ttl_ms("5m"), Some(300_000));
+        assert_eq!(prompt_cache_ttl_ms("1h"), Some(3_600_000));
+        assert_eq!(prompt_cache_ttl_ms("2h"), None);
+        // 5m never arms cache-expiry compaction.
+        let short = cache_expiry_decision(true, Some(300_000), 300_000, 500_000);
+        assert_eq!(short["armed"], false);
+        assert_eq!(short["reason"], "ttl-under-one-hour");
+        // 1h fires at 90% = 54min, needs >= 100k tokens.
+        let early = cache_expiry_decision(true, Some(3_600_000), 3_000_000, 500_000);
+        assert_eq!(early["fireAfterMs"], 3_240_000);
+        assert_eq!(early["shouldCompact"], false);
+        let due = cache_expiry_decision(true, Some(3_600_000), 3_240_000, 100_000);
+        assert_eq!(due["shouldCompact"], true);
+        assert_eq!(due["reason"], "compact");
+        let small = cache_expiry_decision(true, Some(3_600_000), 3_240_000, 99_999);
+        assert_eq!(small["reason"], "under-token-floor");
+        let late = cache_expiry_decision(true, Some(3_600_000), 3_240_000 + 60_001, 500_000);
+        assert_eq!(late["reason"], "too-late");
+        let off = cache_expiry_decision(false, Some(3_600_000), 3_240_000, 500_000);
+        assert_eq!(off["reason"], "disabled");
+        let none = cache_expiry_decision(true, None, 3_240_000, 500_000);
+        assert_eq!(none["reason"], "no-ttl-observed");
+    }
+
+    #[test]
+    fn effective_cache_context_defaults_and_unknown_provider() {
+        let dir = scratch("cache-context");
+        let ctx = test_ctx(&dir);
+        let value = effective_cache_context(&ctx, "codex");
+        assert_eq!(value["supported"], true);
+        assert_eq!(value["ttl"], "5m");
+        assert_eq!(value["ttlMs"], 300_000);
+        assert_eq!(value["cacheExpiryCompactionEnabled"], true);
+        assert_eq!(value["compaction"]["effectiveTokens"], 200_000);
+        // Explicit null = provider default, still resolves to 200k.
+        ok(update_context_compaction_size(
+            &ctx,
+            &json!({"provider": "codex", "tokens": null}),
+        ));
+        let value = effective_cache_context(&ctx, "codex");
+        assert!(value["compaction"]["tokens"].is_null());
+        assert_eq!(value["compaction"]["effectiveTokens"], 200_000);
+        let unknown = effective_cache_context(&ctx, "nope");
+        assert_eq!(unknown["supported"], false);
+        assert_eq!(unknown["unsupported"], json!(["unknownProvider"]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

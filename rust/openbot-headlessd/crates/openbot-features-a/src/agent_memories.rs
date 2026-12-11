@@ -561,6 +561,212 @@ pub async fn clear_memories(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Turn context (lane B4): effective essential memories for one agent
+// ---------------------------------------------------------------------------
+
+/// `AGENT_MEMORY_CONTEXT_BUDGET_BYTES` (agent-memory-context.ts), public so
+/// the turn lane budgets against the same number the store enforces.
+pub const MEMORY_CONTEXT_BUDGET_BYTES: usize = BUDGET_BYTES;
+/// `DEFAULT_AGENT_MEMORY_LIMIT` (ipc-agent-memories.ts): storage limit the
+/// prompt count line reports.
+pub const MEMORY_STORAGE_LIMIT: usize = 256;
+
+/// Conservative secret redaction for memory text entering a prompt. The Bun
+/// host runs `redactSecrets` (packages/logging) over every essential memory
+/// in `memoryContext`; this host has no port of that redactor, so this is a
+/// documented floor, not parity: it masks private-key blocks, bearer tokens,
+/// `key=value`/`key: value` credential assignments and well-known token
+/// shapes (`sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, `xox[bap]-...`).
+/// Anything else passes through unchanged, so the turn lane must not treat
+/// the result as a guarantee that no secret can appear.
+pub fn redact_memory_text(text: &str) -> String {
+    // A whole PEM block is masked as one span, not word by word.
+    if let Some(start) = text.find("-----BEGIN") {
+        if let Some(end) = text[start..].find("-----END") {
+            if let Some(close) = text[start + end..].find("-----") {
+                let stop = start + end + close + 5;
+                return format!(
+                    "{}[redacted]{}",
+                    redact_memory_text(&text[..start]),
+                    redact_memory_text(&text[stop..])
+                );
+            }
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut after_bearer = false;
+    for token in text.split_inclusive(|c: char| c.is_whitespace()) {
+        let word = token.trim_end();
+        let suffix = &token[word.len()..];
+        if after_bearer && !word.is_empty() {
+            out.push_str("[redacted]");
+            after_bearer = false;
+        } else {
+            after_bearer = word.eq_ignore_ascii_case("bearer");
+            out.push_str(&redact_memory_word(word));
+        }
+        out.push_str(suffix);
+    }
+    out
+}
+
+fn redact_memory_word(word: &str) -> String {
+    const MARK: &str = "[redacted]";
+    let lower = word.to_ascii_lowercase();
+    // Credential assignment: api_key=..., password:..., token=...
+    for key in [
+        "api_key",
+        "apikey",
+        "api-key",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "access_token",
+        "auth_token",
+        "private_key",
+    ] {
+        if let Some(rest) = lower.strip_prefix(key) {
+            if rest.starts_with('=') || rest.starts_with(':') {
+                let cut = key.len() + 1;
+                if word.len() > cut {
+                    return format!("{}{MARK}", &word[..cut]);
+                }
+            }
+        }
+    }
+    let bare =
+        word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
+    let shaped = (bare.starts_with("sk-") && bare.len() >= 20)
+        || (bare.starts_with("ghp_") && bare.len() >= 20)
+        || (bare.starts_with("github_pat_") && bare.len() >= 20)
+        || (bare.starts_with("AKIA") && bare.len() == 20)
+        || ((bare.starts_with("xoxb-") || bare.starts_with("xoxp-")) && bare.len() >= 15)
+        || lower == "bearer"
+        || word.contains("-----BEGIN")
+        || word.contains("PRIVATE") && word.contains("KEY-----");
+    if shaped {
+        // Keep surrounding punctuation readable: mask only the bare token.
+        match word.find(bare) {
+            Some(at) if !bare.is_empty() => {
+                format!("{}{MARK}{}", &word[..at], &word[at + bare.len()..])
+            }
+            _ => MARK.to_string(),
+        }
+    } else {
+        word.to_string()
+    }
+}
+
+/// Pure essential-memory context, mirroring Bun `essentialFor` +
+/// `memoryContext` (developer-instructions.ts): `memories` keep their input
+/// order (the store order, `updated_at DESC`), only ids in `essential_ids`
+/// are active, each text is redacted, and entries are admitted greedily
+/// while the serialized block stays within the 8192-byte budget (an entry
+/// that does not fit is skipped, later smaller ones may still fit).
+/// `stored_count` is every stored memory (essential + searchable), so
+/// `searchableCount = storedCount - included`. When memory is disabled the
+/// block is `null` and nothing is included (Bun sends the memory-off
+/// update instead); the counts still report what is stored.
+pub fn essential_memory_context(
+    memories: &[Value],
+    essential_ids: &[String],
+    stored_count: usize,
+    memory_enabled: bool,
+) -> Value {
+    let essential: HashSet<&str> = essential_ids.iter().map(String::as_str).collect();
+    let mut entries: Vec<Value> = Vec::new();
+    if memory_enabled {
+        for memory in memories {
+            let Some(id) = memory.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !essential.contains(id) {
+                continue;
+            }
+            let mut entry = context_entry(memory);
+            if let Some(text) = entry.get("text").and_then(Value::as_str) {
+                let redacted = redact_memory_text(text);
+                if let Some(map) = entry.as_object_mut() {
+                    map.insert("text".to_string(), json!(redacted));
+                }
+            }
+            let mut candidate = entries.clone();
+            candidate.push(entry);
+            if block_bytes(&candidate) <= BUDGET_BYTES {
+                entries = candidate;
+            }
+        }
+    }
+    let included = entries.len();
+    let block = if memory_enabled {
+        json!(format!(
+            "<agent_memories count=\"{}\">\n{}\n</agent_memories>",
+            included,
+            Value::Array(entries.clone())
+        ))
+    } else {
+        Value::Null
+    };
+    let used_bytes = if memory_enabled {
+        block_bytes(&entries)
+    } else {
+        0
+    };
+    json!({
+        "supported": true,
+        "memoryEnabled": memory_enabled,
+        "memories": entries,
+        "block": block,
+        "usedBytes": used_bytes,
+        "budgetBytes": BUDGET_BYTES,
+        "storedCount": stored_count,
+        "searchableCount": stored_count.saturating_sub(included),
+        "storageLimit": MEMORY_STORAGE_LIMIT,
+        "redaction": "floor-not-bun-parity",
+    })
+}
+
+/// Effective memory context from the real store: backfills selection rows
+/// exactly like the selection route (so a migrated agent gets its essential
+/// set instead of an empty prompt), then applies
+/// [`essential_memory_context`]. Unknown agent is the routes' 404; a missing
+/// projection table is an empty context, not an error.
+pub async fn effective_memory_context(
+    ctx: &Ctx,
+    agent_id: &str,
+    memory_enabled: bool,
+) -> Result<Value, RpcError> {
+    require_agent_exists(ctx, agent_id).await?;
+    let existing = threads::existing_tables(
+        ctx,
+        &["projection_agent_memories", "agent_memory_selections"],
+    )
+    .await;
+    if !threads::has_table(&existing, "projection_agent_memories") {
+        return Ok(essential_memory_context(&[], &[], 0, memory_enabled));
+    }
+    sqlite_exec(ctx, SELECTIONS_SCHEMA)
+        .await
+        .map_err(|_| RpcError::host_error("cannot read the memory selection"))?;
+    backfill_selections(ctx, agent_id).await?;
+    let memories = load_memories(ctx, agent_id).await;
+    let essential_ids: Vec<String> = load_selections(ctx, agent_id)
+        .await?
+        .into_iter()
+        .filter(|selection| selection.inclusion == "essential")
+        .map(|selection| selection.memory_id)
+        .collect();
+    let stored = memories.len();
+    Ok(essential_memory_context(
+        &memories,
+        &essential_ids,
+        stored,
+        memory_enabled,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,5 +1356,69 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn essential_context_orders_filters_and_budgets() {
+        let memories = vec![
+            json!({"id": "m2", "text": "newer", "origin": "manual"}),
+            json!({"id": "m1", "text": "older", "origin": "automatic", "site": "example.test"}),
+            json!({"id": "m3", "text": "searchable only", "origin": "manual"}),
+        ];
+        let ctx =
+            essential_memory_context(&memories, &["m1".to_string(), "m2".to_string()], 3, true);
+        // Input (store) order is kept, searchable m3 is excluded.
+        assert_eq!(ctx["memories"][0]["id"], "m2");
+        assert_eq!(ctx["memories"][1]["id"], "m1");
+        assert_eq!(ctx["memories"][1]["site"], "example.test");
+        assert_eq!(ctx["storedCount"], 3);
+        assert_eq!(ctx["searchableCount"], 1);
+        assert_eq!(ctx["budgetBytes"], 8192);
+        assert_eq!(ctx["storageLimit"], 256);
+        assert!(ctx["block"]
+            .as_str()
+            .unwrap()
+            .starts_with("<agent_memories count=\"2\">"));
+        assert_eq!(
+            ctx["usedBytes"].as_u64().unwrap() as usize,
+            ctx["block"].as_str().unwrap().len()
+        );
+        // Disabled memory includes nothing and has no block.
+        let off = essential_memory_context(&memories, &["m1".to_string()], 3, false);
+        assert_eq!(off["memories"], json!([]));
+        assert!(off["block"].is_null());
+        assert_eq!(off["searchableCount"], 3);
+    }
+
+    #[test]
+    fn essential_context_skips_entries_over_budget() {
+        let big = "x".repeat(9000);
+        let memories = vec![
+            json!({"id": "big", "text": big, "origin": "manual"}),
+            json!({"id": "small", "text": "fits", "origin": "manual"}),
+        ];
+        let ctx = essential_memory_context(
+            &memories,
+            &["big".to_string(), "small".to_string()],
+            2,
+            true,
+        );
+        assert_eq!(ctx["memories"].as_array().unwrap().len(), 1);
+        assert_eq!(ctx["memories"][0]["id"], "small");
+        assert!(ctx["usedBytes"].as_u64().unwrap() <= 8192);
+    }
+
+    #[test]
+    fn memory_redaction_masks_obvious_secrets() {
+        assert_eq!(redact_memory_text("likes tea"), "likes tea");
+        assert!(!redact_memory_text("key is sk-1234567890abcdefghij").contains("sk-1234"));
+        assert_eq!(
+            redact_memory_text("api_key=abc123 done"),
+            "api_key=[redacted] done"
+        );
+        assert_eq!(
+            redact_memory_text("Authorization Bearer abc123"),
+            "Authorization [redacted] [redacted]"
+        );
     }
 }

@@ -193,6 +193,67 @@ pub fn save_instructions(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     Ok(json!({"fileName": file_name, "exists": true, "text": text}))
 }
 
+// ---------------------------------------------------------------------------
+// Turn context (lane B4): prompt-ready instruction file
+// ---------------------------------------------------------------------------
+
+/// Prompt cap from Bun `promptInstructionsFile`: `INPUT_LIMITS.
+/// agentInstructionsFile` = 32_000 chars (the editor read cap is larger).
+pub const PROMPT_INSTRUCTIONS_LIMIT: usize = 32_000;
+
+/// Pure prompt shape of an instruction file, mirroring Bun
+/// `promptInstructionsFile` + `instructionsFileLines`: the text is
+/// trimmed, cut at 32_000 chars with an explicit `truncated` flag, and an
+/// absent or whitespace-only file yields `text: null` (no section is
+/// emitted for it). `readByCli` is provider-dependent (whether the CLI
+/// reads AGENTS.md/CLAUDE.md itself) and unknown to this store, so it is
+/// explicitly unsupported rather than guessed.
+pub fn prompt_instructions_context(file_name: &str, exists: bool, raw_text: &str) -> Value {
+    let trimmed = raw_text.trim();
+    if !exists || trimmed.is_empty() {
+        return json!({
+            "supported": true,
+            "fileName": file_name,
+            "exists": exists,
+            "text": Value::Null,
+            "truncated": false,
+            "readByCli": {"supported": false, "value": Value::Null,
+                          "reason": "provider-dependent; caller must decide"},
+            "unsupported": ["readByCli"],
+        });
+    }
+    let truncated = trimmed.chars().count() > PROMPT_INSTRUCTIONS_LIMIT;
+    json!({
+        "supported": true,
+        "fileName": file_name,
+        "exists": true,
+        "text": truncate_chars(trimmed, PROMPT_INSTRUCTIONS_LIMIT),
+        "truncated": truncated,
+        "readByCli": {"supported": false, "value": Value::Null,
+                      "reason": "provider-dependent; caller must decide"},
+        "unsupported": ["readByCli"],
+    })
+}
+
+/// Effective instruction context from the real store: same workdir,
+/// candidate preference (AGENTS.md over CLAUDE.md) and containment checks
+/// as the read route, shaped for the prompt by
+/// [`prompt_instructions_context`].
+pub fn effective_instructions_context(ctx: &Ctx, agent_id: &str) -> Result<Value, RpcError> {
+    if !is_identifier(agent_id) {
+        return Err(invalid_request("agentId is required"));
+    }
+    let dir = agent_workdir(ctx, agent_id)?;
+    match existing_file(&dir) {
+        Some(name) => {
+            let path = resolve_within(&dir, name)?;
+            let text = read_lossy(&path)?;
+            Ok(prompt_instructions_context(name, true, &text))
+        }
+        None => Ok(prompt_instructions_context("AGENTS.md", false, "")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +564,53 @@ mod tests {
             caps.iter().any(|cap| cap == "agent-instructions-v1"),
             "capability must be advertised: {caps:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_context_trims_truncates_and_omits_empty() {
+        let value = prompt_instructions_context("AGENTS.md", true, "  be kind\n");
+        assert_eq!(value["text"], "be kind");
+        assert_eq!(value["truncated"], false);
+        assert_eq!(value["readByCli"]["supported"], false);
+
+        let missing = prompt_instructions_context("AGENTS.md", false, "");
+        assert_eq!(missing["exists"], false);
+        assert!(missing["text"].is_null());
+        let blank = prompt_instructions_context("CLAUDE.md", true, "  \n ");
+        assert!(blank["text"].is_null());
+
+        let long = "x".repeat(PROMPT_INSTRUCTIONS_LIMIT + 5);
+        let value = prompt_instructions_context("AGENTS.md", true, &long);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(
+            value["text"].as_str().unwrap().chars().count(),
+            PROMPT_INSTRUCTIONS_LIMIT
+        );
+    }
+
+    #[test]
+    fn effective_context_reads_the_saved_file() {
+        let dir = scratch("instructions-context");
+        let ctx = ctx_for(&dir);
+        let missing = ok_or_panic(
+            effective_instructions_context(&ctx, "agent-1"),
+            "missing context",
+        );
+        assert_eq!(missing["exists"], false);
+        ok_or_panic(
+            save_instructions(
+                &ctx,
+                &json!({"agentId": "agent-1", "text": "  ship it  ", "expected": ""}),
+            ),
+            "save",
+        );
+        let value = ok_or_panic(
+            effective_instructions_context(&ctx, "agent-1"),
+            "saved context",
+        );
+        assert_eq!(value["fileName"], "AGENTS.md");
+        assert_eq!(value["text"], "ship it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

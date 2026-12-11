@@ -17,9 +17,13 @@
 //!
 //! Semantics mirror the Bun host:
 //! * `host-settings.allowAutomation` is the *effective* value
-//!   (own ?? defaults); `computerUse`/`busyMessageMode` are per-agent own
-//!   values (busy falls back to `null`, `defaultBusyMessageMode` is the
-//!   host-wide default, `"queue"` on a fresh install).
+//!   (own ?? defaults); `computerUse` is enabled unless explicitly false
+//!   (Bun `agentComputerUseEnabled`), and `busyMessageMode` is a per-agent
+//!   own value (busy falls back to `null`, `defaultBusyMessageMode` is the
+//!   host-wide default, `"queue"` on a fresh install). `allowAutomation`
+//!   and `busyMessageMode` are mirrored into both the `own` and `host`
+//!   blocks on write and read own-first, so the host-settings and
+//!   defaults-choice routes cannot diverge.
 //! * `defaults` overview lists agents with their *own* nullable values;
 //!   `choice` writes them (`default` -> null, `on`/`off` -> bool, for busy
 //!   `on` -> `steer`, `off` -> `queue`), per `agentDefaultChoiceValues`.
@@ -143,8 +147,19 @@ fn defaults_block(doc: &Value) -> Value {
         "allowAutomation": doc.get("defaults").and_then(|d| d.get("allowAutomation")).and_then(Value::as_bool).unwrap_or(false),
         "allowNewChat": doc.get("defaults").and_then(|d| d.get("allowNewChat")).and_then(Value::as_bool).unwrap_or(false),
         "quickAcknowledgement": doc.get("defaults").and_then(|d| d.get("quickAcknowledgement")).and_then(Value::as_bool).unwrap_or(false),
-        "planStartAfterMs": doc.get("defaults").and_then(|d| d.get("planStartAfterMs")).filter(|v| v.is_null() || v.is_number()).cloned().unwrap_or(json!(10_000)),
-        "automationRunsPerHour": doc.get("defaults").and_then(|d| d.get("automationRunsPerHour")).and_then(valid_count).unwrap_or(30),
+        // Numeric defaults are validated on read exactly like the Bun
+        // preference store (`isPlanStartAfterMs` /
+        // `isAutomationRunsPerHour`): a stored value outside the codec
+        // range falls back to the Bun default instead of leaking through.
+        "planStartAfterMs": match doc.get("defaults").and_then(|d| d.get("planStartAfterMs")) {
+            Some(Value::Null) => Value::Null,
+            Some(value) => match valid_count(value) {
+                Some(ms) if (5_000..=2_147_483_647).contains(&ms) && ms % 1_000 == 0 => json!(ms),
+                _ => json!(10_000),
+            },
+            None => json!(10_000),
+        },
+        "automationRunsPerHour": doc.get("defaults").and_then(|d| d.get("automationRunsPerHour")).and_then(valid_count).filter(|n| (1..=10_000).contains(n)).unwrap_or(30),
         "commitCoAuthor": doc.get("defaults").and_then(|d| d.get("commitCoAuthor")).and_then(Value::as_bool).unwrap_or(true),
     })
 }
@@ -281,17 +296,47 @@ pub async fn agent_settings_update(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
 // agent-host-settings-v1: /v1/admin/agents/host-settings[/update]
 // ---------------------------------------------------------------------------
 
+/// One per-agent flag that two route families write: `allowAutomation` and
+/// `busyMessageMode` historically landed in the `host` block (host-settings
+/// update) or the `own` block (defaults choice), so a value saved through
+/// one route read back as unset through the other. The Bun host keeps one
+/// agent record field; here reads consult `own` first (the block the
+/// defaults/new-chat/plan-card routes use) and fall back to `host`, and
+/// every write mirrors both blocks, so the routes can no longer diverge.
+fn own_or_host_flag(doc: &Value, agent_id: &str, key: &str) -> Option<bool> {
+    agent_block(doc, agent_id, "own")
+        .get(key)
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            agent_block(doc, agent_id, "host")
+                .get(key)
+                .and_then(Value::as_bool)
+        })
+}
+
+fn own_or_host_busy(doc: &Value, agent_id: &str) -> Value {
+    let own = own_busy(doc, agent_id);
+    if !own.is_null() {
+        return own;
+    }
+    agent_block(doc, agent_id, "host")
+        .get("busyMessageMode")
+        .cloned()
+        .filter(|v| valid_mode(v).is_some())
+        .unwrap_or(Value::Null)
+}
+
 fn host_settings_snapshot(doc: &Value, agent_id: &str) -> Value {
     let host = agent_block(doc, agent_id, "host");
     let defaults = defaults_block(doc);
-    let allow_automation = host
-        .get("allowAutomation")
-        .and_then(Value::as_bool)
+    let allow_automation = own_or_host_flag(doc, agent_id, "allowAutomation")
         .unwrap_or_else(|| defaults["allowAutomation"].as_bool().unwrap_or(false));
     json!({
-        "computerUse": host.get("computerUse").and_then(Value::as_bool).unwrap_or(false),
+        // Bun `agentComputerUseEnabled`: enabled unless explicitly false,
+        // so a fresh agent reads `true` here.
+        "computerUse": host.get("computerUse").and_then(Value::as_bool).unwrap_or(true),
         "allowAutomation": allow_automation,
-        "busyMessageMode": host.get("busyMessageMode").cloned().filter(|v| v.is_null() || valid_mode(v).is_some()).unwrap_or(Value::Null),
+        "busyMessageMode": own_or_host_busy(doc, agent_id),
         "defaultBusyMessageMode": host_busy_mode(doc),
     })
 }
@@ -315,9 +360,11 @@ pub async fn host_settings_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
         }
         if let Some(value) = allow_automation {
             set_agent_key(doc, &agent_id, "host", "allowAutomation", json!(value));
+            set_agent_key(doc, &agent_id, "own", "allowAutomation", json!(value));
         }
         if let Some(value) = busy_mode {
-            set_agent_key(doc, &agent_id, "host", "busyMessageMode", value);
+            set_agent_key(doc, &agent_id, "host", "busyMessageMode", value.clone());
+            set_agent_key(doc, &agent_id, "own", "busyMessageMode", value);
         }
         Ok(())
     })
@@ -358,10 +405,12 @@ fn defaults_overview(doc: &Value) -> Value {
         for agent_id in ids {
             agents.push(json!({
                 "agentId": agent_id,
-                "allowAutomation": own_flag(doc, agent_id, "allowAutomation"),
+                "allowAutomation": own_or_host_flag(doc, agent_id, "allowAutomation")
+                    .map(Value::Bool)
+                    .unwrap_or(Value::Null),
                 "allowNewChat": own_flag(doc, agent_id, "allowNewChat"),
                 "quickAcknowledgement": own_flag(doc, agent_id, "quickAcknowledgement"),
-                "busyMessageMode": own_busy(doc, agent_id),
+                "busyMessageMode": own_or_host_busy(doc, agent_id),
             }));
         }
     }
@@ -507,6 +556,10 @@ pub async fn agent_defaults_choice(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
     let doc = mutate_store(ctx, |doc| {
         for agent_id in &agent_ids {
             set_agent_key(doc, agent_id, "own", &setting, value.clone());
+            // Mirror the two settings the host-settings routes also own.
+            if setting == "allowAutomation" || setting == "busyMessageMode" {
+                set_agent_key(doc, agent_id, "host", &setting, value.clone());
+            }
         }
         Ok(())
     })
@@ -890,6 +943,104 @@ pub fn direct_page_unavailable() -> RpcError {
 // Tests (no provider, no network, no agent spawned)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Turn context (lane B4): effective per-agent settings, limits, plan card
+// ---------------------------------------------------------------------------
+
+/// Bun task-limit constants (ipc-agent-tasks.ts). The per-agent task-limit
+/// *store* does not live in this lane (no route here writes it), so the
+/// effective value below is a pure computation over caller-supplied inputs
+/// and `storeSupported` is explicitly `false`: the dispatcher must not
+/// announce a stored task limit from this helper.
+pub const TASK_LIMIT_DEFAULT: u64 = 4;
+pub const TASK_LIMIT_AGENT_MAX: u64 = 4;
+pub const TASK_LIMIT_HOST_MAX: u64 = 64;
+
+/// Pure Bun `agentTaskLimit`: a provider without concurrent turns is
+/// pinned to 1; otherwise the agent's own limit (1..=4) wins, then the
+/// host default (1..=64), then 4. Out-of-range inputs are ignored, never
+/// clamped into a value nobody configured.
+pub fn effective_task_limit(
+    own: Option<u64>,
+    host_default: Option<u64>,
+    concurrent_turns: bool,
+) -> Value {
+    if !concurrent_turns {
+        return json!({"limit": 1, "source": "single-turn-provider", "storeSupported": false});
+    }
+    if let Some(limit) = own.filter(|n| (1..=TASK_LIMIT_AGENT_MAX).contains(n)) {
+        return json!({"limit": limit, "source": "agent", "storeSupported": false});
+    }
+    if let Some(limit) = host_default.filter(|n| (1..=TASK_LIMIT_HOST_MAX).contains(n)) {
+        return json!({"limit": limit, "source": "host-default", "storeSupported": false});
+    }
+    json!({"limit": TASK_LIMIT_DEFAULT, "source": "default", "storeSupported": false})
+}
+
+/// Pure effective settings for one agent from a settings document: every
+/// value the turn lane needs, resolved own ?? host ?? defaults with the
+/// Bun fresh-install defaults (access `full`, computerUse/memory/commit
+/// co-author on, automation/new-chat/plan-card off, busy `queue`,
+/// plan start 10s, 30 automation runs/hour). `planCard.autoStartAfterMs`
+/// is the delay after which a surfaced plan card starts on its own (Bun
+/// tool-router: `planStartAfterMs`, `null` = wait for the user); it is
+/// `null` when the plan card itself is off, because no card is surfaced.
+pub fn effective_agent_settings_context_from(doc: &Value, agent_id: &str) -> Value {
+    let defaults = defaults_block(doc);
+    let admin = admin_snapshot(doc, agent_id);
+    let host = host_settings_snapshot(doc, agent_id);
+    let quick_ack = own_flag(doc, agent_id, "quickAcknowledgement")
+        .as_bool()
+        .unwrap_or_else(|| defaults["quickAcknowledgement"].as_bool().unwrap_or(false));
+    let plan_start = defaults["planStartAfterMs"].clone();
+    let busy_own = own_or_host_busy(doc, agent_id);
+    let busy_effective = if busy_own.is_null() {
+        json!(host_busy_mode(doc))
+    } else {
+        busy_own.clone()
+    };
+    json!({
+        "supported": true,
+        "agentId": agent_id,
+        "access": admin["access"],
+        "workspaceOnly": admin["access"] == "workspace",
+        "autoApprove": admin["autoApprove"],
+        "computerUse": host["computerUse"],
+        "allowAutomation": host["allowAutomation"],
+        "allowNewChat": new_chat_snapshot(doc, agent_id)["allowNewChat"],
+        "quickAcknowledgement": quick_ack,
+        "busyMessageMode": busy_effective,
+        "busyMessageModeOwn": busy_own,
+        "defaultBusyMessageMode": host["defaultBusyMessageMode"],
+        "memoryEnabled": memory_snapshot(doc, agent_id)["memory"],
+        "commitCoAuthor": defaults["commitCoAuthor"],
+        "limits": {
+            "automationRunsPerHour": defaults["automationRunsPerHour"],
+            "planStartAfterMs": plan_start.clone(),
+            "taskLimit": {
+                "supported": false,
+                "reason": "no per-agent task-limit store in this lane; use effective_task_limit with caller-supplied values",
+                "default": TASK_LIMIT_DEFAULT,
+                "agentMax": TASK_LIMIT_AGENT_MAX,
+                "hostMax": TASK_LIMIT_HOST_MAX,
+            },
+        },
+        "planCard": {
+            "supported": true,
+            "quickAcknowledgement": quick_ack,
+            "planStartAfterMs": plan_start,
+            "autoStartAfterMs": if quick_ack { plan_start } else { Value::Null },
+        },
+        "unsupported": ["taskLimitStore"],
+    })
+}
+
+/// Effective settings from the real store (unknown agents read the
+/// fresh-install defaults, like the read routes).
+pub fn effective_agent_settings_context(ctx: &Ctx, agent_id: &str) -> Value {
+    effective_agent_settings_context_from(&store(ctx), agent_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1017,7 +1168,7 @@ mod tests {
         .await;
         assert_eq!(
             result_body(&frame).clone(),
-            json!({"computerUse": false, "allowAutomation": false, "busyMessageMode": null, "defaultBusyMessageMode": "queue"})
+            json!({"computerUse": true, "allowAutomation": false, "busyMessageMode": null, "defaultBusyMessageMode": "queue"})
         );
 
         let frame = rpc(
@@ -1433,7 +1584,7 @@ mod tests {
             json!({"agentId": "a1"}),
         )
         .await;
-        assert_eq!(result_body(&frame)["computerUse"], false);
+        assert_eq!(result_body(&frame)["computerUse"], true);
         let frame = rpc(&ctx, "/v1/admin/agents/defaults", json!({})).await;
         assert_eq!(result_body(&frame)["defaults"]["automationRunsPerHour"], 30);
         assert_eq!(result_body(&frame)["busyMessageMode"], "queue");
@@ -1995,5 +2146,79 @@ mod tests {
         assert_eq!(frame["error"]["status"], 500, "{frame}");
         assert_eq!(frame["error"]["message"], "database unavailable", "{frame}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_context_fresh_install_defaults() {
+        let ctx = effective_agent_settings_context_from(&json!({}), "a1");
+        assert_eq!(ctx["access"], "full");
+        assert_eq!(ctx["workspaceOnly"], false);
+        assert_eq!(ctx["computerUse"], true);
+        assert_eq!(ctx["memoryEnabled"], true);
+        assert_eq!(ctx["allowAutomation"], false);
+        assert_eq!(ctx["allowNewChat"], false);
+        assert_eq!(ctx["quickAcknowledgement"], false);
+        assert_eq!(ctx["busyMessageMode"], "queue");
+        assert_eq!(ctx["commitCoAuthor"], true);
+        assert_eq!(ctx["limits"]["automationRunsPerHour"], 30);
+        assert_eq!(ctx["limits"]["planStartAfterMs"], 10_000);
+        assert_eq!(ctx["limits"]["taskLimit"]["supported"], false);
+        assert_eq!(ctx["planCard"]["autoStartAfterMs"], Value::Null);
+    }
+
+    #[test]
+    fn effective_context_own_wins_and_plan_card_starts() {
+        let doc = json!({
+            "defaults": {"quickAcknowledgement": false, "planStartAfterMs": 15_000,
+                         "automationRunsPerHour": 5, "allowAutomation": true},
+            "busyMessageMode": "steer",
+            "agents": {"a1": {
+                "own": {"quickAcknowledgement": true, "allowNewChat": true},
+                "host": {"allowAutomation": false, "computerUse": false},
+                "admin": {"access": "workspace"}
+            }}
+        });
+        let ctx = effective_agent_settings_context_from(&doc, "a1");
+        assert_eq!(ctx["workspaceOnly"], true);
+        assert_eq!(ctx["computerUse"], false);
+        // Legacy host-block value still counts when own is unset.
+        assert_eq!(ctx["allowAutomation"], false);
+        assert_eq!(ctx["allowNewChat"], true);
+        assert_eq!(ctx["busyMessageMode"], "steer");
+        assert_eq!(ctx["limits"]["automationRunsPerHour"], 5);
+        assert_eq!(ctx["planCard"]["quickAcknowledgement"], true);
+        assert_eq!(ctx["planCard"]["autoStartAfterMs"], 15_000);
+        // planStartAfterMs null = card waits for the user.
+        let mut doc2 = doc.clone();
+        doc2["defaults"]["planStartAfterMs"] = Value::Null;
+        let ctx2 = effective_agent_settings_context_from(&doc2, "a1");
+        assert_eq!(ctx2["planCard"]["autoStartAfterMs"], Value::Null);
+    }
+
+    #[test]
+    fn defaults_block_rejects_out_of_range_numerics() {
+        let doc = json!({"defaults": {"planStartAfterMs": 123,
+                                      "automationRunsPerHour": 0}});
+        let defaults = defaults_block(&doc);
+        assert_eq!(defaults["planStartAfterMs"], 10_000);
+        assert_eq!(defaults["automationRunsPerHour"], 30);
+        let doc = json!({"defaults": {"planStartAfterMs": 20_000,
+                                      "automationRunsPerHour": 10_001}});
+        let defaults = defaults_block(&doc);
+        assert_eq!(defaults["planStartAfterMs"], 20_000);
+        assert_eq!(defaults["automationRunsPerHour"], 30);
+    }
+
+    #[test]
+    fn task_limit_effective_values() {
+        assert_eq!(effective_task_limit(Some(2), Some(8), true)["limit"], 2);
+        assert_eq!(effective_task_limit(None, Some(8), true)["limit"], 8);
+        assert_eq!(effective_task_limit(None, None, true)["limit"], 4);
+        assert_eq!(effective_task_limit(Some(99), None, true)["limit"], 4);
+        assert_eq!(effective_task_limit(Some(2), Some(8), false)["limit"], 1);
+        assert_eq!(
+            effective_task_limit(Some(2), None, true)["storeSupported"],
+            false
+        );
     }
 }

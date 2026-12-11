@@ -443,6 +443,16 @@ fn apply_visibility_update(
     provider: &str,
     shown: Option<&[String]>,
 ) -> Vec<(String, Vec<String>)> {
+    // An empty catalog slice for this provider (agent offline, catalog not
+    // loaded yet) must not wipe the stored preference: intersecting with
+    // nothing would save "hide nothing" and the hidden models would come
+    // back shown. Preserve the preference until a real catalog arrives.
+    let catalog_has_provider = catalog
+        .iter()
+        .any(|entry| entry["provider"].as_str() == Some(provider));
+    if shown.is_some() && !catalog_has_provider {
+        return prefs.to_vec();
+    }
     let mut next: Vec<(String, Vec<String>)> = prefs
         .iter()
         .filter(|(name, _)| name != provider)
@@ -535,6 +545,82 @@ pub fn route_visibility_update(
     let next = apply_visibility_update(&prefs, catalog, &provider, shown.as_deref());
     save_visibility(ctx, &next)?;
     Ok(visibility_snapshot(catalog, &next, &provider))
+}
+
+// ---------------------------------------------------------------------------
+// Turn context (lane B4): effective model visibility for the primary model
+// ---------------------------------------------------------------------------
+
+/// Whether `model_id` of `provider` is hidden by the stored preference.
+/// Pure over the preference list shape the store loads.
+pub fn model_hidden_in(prefs: &[(String, Vec<String>)], provider: &str, model_id: &str) -> bool {
+    prefs
+        .iter()
+        .find(|(name, _)| name == provider)
+        .is_some_and(|(_, ids)| ids.iter().any(|id| id == model_id))
+}
+
+/// Effective model context for the turn lane: the provider's kept (shown)
+/// and hidden catalog ids, plus whether the caller's primary model is in
+/// the catalog, kept visible, and which inputs it reports. The primary
+/// choice itself is not stored in this lane (it lives on the agent
+/// record), so it is caller-supplied and `primaryStoreSupported` is
+/// explicitly `false`; a primary absent from the catalog reports
+/// `inCatalog: false` instead of invented modalities.
+pub fn effective_model_context(
+    ctx: &Ctx,
+    catalog: &[Value],
+    provider: &str,
+    primary_model: Option<&str>,
+) -> Value {
+    let prefs = load_visibility(ctx);
+    effective_model_context_from(catalog, &prefs, provider, primary_model)
+}
+
+/// Pure core of [`effective_model_context`] over an explicit preference.
+pub fn effective_model_context_from(
+    catalog: &[Value],
+    prefs: &[(String, Vec<String>)],
+    provider: &str,
+    primary_model: Option<&str>,
+) -> Value {
+    let snapshot = visibility_snapshot(catalog, prefs, provider);
+    let hidden: Vec<Value> = catalog
+        .iter()
+        .filter(|entry| entry["provider"].as_str() == Some(provider))
+        .filter(|entry| {
+            entry["id"]
+                .as_str()
+                .is_some_and(|id| model_hidden_in(prefs, provider, id))
+        })
+        .map(|entry| entry["id"].clone())
+        .collect();
+    let primary = match primary_model {
+        Some(model_id) => {
+            let entry = catalog.iter().find(|entry| {
+                entry["provider"].as_str() == Some(provider)
+                    && entry["id"].as_str() == Some(model_id)
+            });
+            json!({
+                "provider": provider,
+                "id": model_id,
+                "inCatalog": entry.is_some(),
+                "kept": entry.is_some() && !model_hidden_in(prefs, provider, model_id),
+                "inputs": entry.map(|entry| entry["inputs"].clone()).unwrap_or_else(|| json!([])),
+            })
+        }
+        None => Value::Null,
+    };
+    json!({
+        "supported": true,
+        "provider": provider,
+        "shown": snapshot["shown"],
+        "hidden": hidden,
+        "changed": snapshot["changed"],
+        "primary": primary,
+        "primaryStoreSupported": false,
+        "unsupported": ["primaryModelChoiceStore"],
+    })
 }
 
 #[cfg(test)]
@@ -733,5 +819,35 @@ mod tests {
             json!(["vision-pro", "text-only", "doc-model"])
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visibility_update_with_empty_catalog_preserves_preference() {
+        let prefs = vec![("codex".to_string(), vec!["old-model".to_string()])];
+        // Catalog has no codex slice: the update must not wipe the hiding.
+        let next = apply_visibility_update(&prefs, &[], "codex", Some(&[]));
+        assert_eq!(next, prefs);
+        // Clearing (shown: null) still clears even without a catalog.
+        let cleared = apply_visibility_update(&prefs, &[], "codex", None);
+        assert!(cleared.is_empty());
+    }
+
+    #[test]
+    fn effective_model_context_reports_primary_and_hidden() {
+        let catalog = catalog_fixture();
+        let provider = catalog[0]["provider"].as_str().unwrap().to_string();
+        let first = catalog[0]["id"].as_str().unwrap().to_string();
+        let second = catalog[1]["id"].as_str().unwrap().to_string();
+        let prefs = vec![(provider.clone(), vec![second.clone()])];
+        let value = effective_model_context_from(&catalog, &prefs, &provider, Some(&first));
+        assert_eq!(value["primary"]["inCatalog"], true);
+        assert_eq!(value["primary"]["kept"], true);
+        assert_eq!(value["hidden"], json!([second]));
+        assert_eq!(value["primaryStoreSupported"], false);
+        let missing = effective_model_context_from(&catalog, &prefs, &provider, Some("nope"));
+        assert_eq!(missing["primary"]["inCatalog"], false);
+        assert_eq!(missing["primary"]["inputs"], json!([]));
+        let none = effective_model_context_from(&catalog, &prefs, &provider, None);
+        assert!(none["primary"].is_null());
     }
 }

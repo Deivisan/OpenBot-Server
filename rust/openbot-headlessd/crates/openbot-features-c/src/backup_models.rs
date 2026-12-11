@@ -230,10 +230,13 @@ async fn agent_or_404(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
 pub async fn backup_models_settings(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_agent_id(body)?;
     agent_or_404(ctx, &agent_id).await?;
+    // Read back through the same decoder the update route writes with: a
+    // stored value outside the codec (hand-edited, corrupt, from a newer
+    // host) reads as "not configured" instead of leaking an invalid shape
+    // the client decoder would reject.
     let stored = load_backup_models(ctx)
         .get(&agent_id)
-        .cloned()
-        .filter(|value| !value.is_null());
+        .and_then(|value| decode_backup_models(value).ok().flatten());
     Ok(settings_shape(stored))
 }
 
@@ -259,6 +262,123 @@ pub async fn backup_models_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     }
     save_backup_models(ctx, &map)?;
     Ok(settings_shape(decoded))
+}
+
+// ---------------------------------------------------------------------------
+// Turn context (lane B4): deterministic backup fallback selection
+// ---------------------------------------------------------------------------
+
+/// Bun `sameAgentModelChoice`: provider + model + account, with a missing
+/// account normalized to `"default"` on both sides.
+pub fn same_model_choice(left: &Value, right: &Value) -> bool {
+    let account = |choice: &Value| {
+        choice
+            .get("providerAccountId")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string()
+    };
+    left.get("provider").and_then(Value::as_str) == right.get("provider").and_then(Value::as_str)
+        && left.get("model").and_then(Value::as_str) == right.get("model").and_then(Value::as_str)
+        && account(left) == account(right)
+}
+
+/// Pure deterministic fallback selection, mirroring Bun `#usageLimitBackup`
+/// / `#readyBackup` (agent-service.ts) minus the state this host does not
+/// have: the configured order is walked in order, the current choice is
+/// skipped, duplicates collapse to their first occurrence, and choices the
+/// caller reports as `blocked` (usage-limited, failed, workspace-only
+/// unavailable — readiness lives outside this store) are skipped. The gate
+/// is Bun's: automatic failover needs `automatic: true`, unless work
+/// already started (`started_work`), in which case a manual order may
+/// still rescue the turn. An invalid stored config selects nothing and
+/// says so; `next` is the first eligible choice or `null`.
+pub fn backup_fallback_order(
+    config: Option<&Value>,
+    current: &Value,
+    blocked: &[Value],
+    started_work: bool,
+) -> Value {
+    let Some(config) = config else {
+        return json!({
+            "supported": true, "configured": false, "automatic": false,
+            "eligible": [], "next": Value::Null, "reason": "not-configured",
+        });
+    };
+    let decoded = match decode_backup_models(config) {
+        Ok(Some(decoded)) => decoded,
+        _ => {
+            return json!({
+                "supported": false, "configured": false, "automatic": false,
+                "eligible": [], "next": Value::Null,
+                "reason": "invalid-stored-config",
+            })
+        }
+    };
+    let automatic = decoded["automatic"].as_bool().unwrap_or(false);
+    if !automatic && !started_work {
+        return json!({
+            "supported": true, "configured": true, "automatic": false,
+            "eligible": [], "next": Value::Null, "reason": "manual-only",
+        });
+    }
+    let mut eligible: Vec<Value> = Vec::new();
+    if let Some(order) = decoded["order"].as_array() {
+        for choice in order {
+            if same_model_choice(choice, current)
+                || blocked.iter().any(|held| same_model_choice(choice, held))
+                || eligible.iter().any(|kept| same_model_choice(choice, kept))
+            {
+                continue;
+            }
+            eligible.push(choice.clone());
+        }
+    }
+    let next = eligible.first().cloned().unwrap_or(Value::Null);
+    let reason = if next.is_null() {
+        "no-eligible-backup"
+    } else {
+        "ready"
+    };
+    json!({
+        "supported": true,
+        "configured": true,
+        "automatic": automatic,
+        "eligible": eligible,
+        "next": next,
+        "reason": reason,
+    })
+}
+
+/// Effective backup context from the real store. `usageLimitReturn` is
+/// explicitly unsupported: this host keeps no usage-limit return state, so
+/// the dispatcher must not announce return-to-primary from this helper
+/// (the wire field stays `null`, as the settings route answers).
+pub fn effective_backup_context(
+    ctx: &Ctx,
+    agent_id: &str,
+    current: &Value,
+    blocked: &[Value],
+    started_work: bool,
+) -> Value {
+    let map = load_backup_models(ctx);
+    let stored = map.get(agent_id).filter(|value| !value.is_null());
+    let mut value = backup_fallback_order(stored, current, blocked, started_work);
+    if let Some(map) = value.as_object_mut() {
+        map.insert(
+            "usageLimitReturn".to_string(),
+            json!({
+                "supported": false,
+                "value": Value::Null,
+                "reason": "no usage-limit return state on this host",
+            }),
+        );
+        map.insert(
+            "unsupported".to_string(),
+            json!(["usageLimitReturn", "usageLimitReadiness"]),
+        );
+    }
+    value
 }
 
 #[cfg(test)]
@@ -526,5 +646,58 @@ mod tests {
         assert_eq!(saved["backupModels"], want);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_order_is_deterministic_and_gated() {
+        let config = json!({"automatic": true, "order": [
+            {"provider": "claude", "model": "opus"},
+            {"provider": "codex", "model": "gpt-x"},
+            {"provider": "codex", "model": "gpt-x"},
+            {"provider": "pi", "model": "mini", "providerAccountId": "default"}
+        ]});
+        let current = json!({"provider": "claude", "model": "opus"});
+        // Current skipped, duplicate collapsed, order preserved.
+        let value = backup_fallback_order(Some(&config), &current, &[], false);
+        assert_eq!(value["reason"], "ready");
+        assert_eq!(value["next"]["provider"], "codex");
+        assert_eq!(value["eligible"].as_array().unwrap().len(), 2);
+        // Blocked choices are skipped (account default-normalized).
+        let blocked = vec![
+            json!({"provider": "codex", "model": "gpt-x"}),
+            json!({"provider": "pi", "model": "mini"}),
+        ];
+        let value = backup_fallback_order(Some(&config), &current, &blocked, false);
+        assert_eq!(value["reason"], "no-eligible-backup");
+        assert!(value["next"].is_null());
+        // Manual order only rescues already-started work.
+        let manual = json!({"automatic": false, "order": [
+            {"provider": "codex", "model": "gpt-x"}
+        ]});
+        let gated = backup_fallback_order(Some(&manual), &current, &[], false);
+        assert_eq!(gated["reason"], "manual-only");
+        let rescued = backup_fallback_order(Some(&manual), &current, &[], true);
+        assert_eq!(rescued["next"]["model"], "gpt-x");
+        // Nothing configured / invalid stored config select nothing.
+        assert_eq!(
+            backup_fallback_order(None, &current, &[], true)["reason"],
+            "not-configured"
+        );
+        let invalid = json!({"automatic": true, "order": [{"provider": "BAD!"}]});
+        let value = backup_fallback_order(Some(&invalid), &current, &[], true);
+        assert_eq!(value["supported"], false);
+        assert_eq!(value["reason"], "invalid-stored-config");
+    }
+
+    #[test]
+    fn same_choice_normalizes_default_account() {
+        assert!(same_model_choice(
+            &json!({"provider": "pi", "model": "mini"}),
+            &json!({"provider": "pi", "model": "mini", "providerAccountId": "default"})
+        ));
+        assert!(!same_model_choice(
+            &json!({"provider": "pi", "model": "mini"}),
+            &json!({"provider": "pi", "model": "mini", "providerAccountId": "a0123456789abcdef"})
+        ));
     }
 }
