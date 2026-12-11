@@ -158,14 +158,20 @@ func TestEmitConversationOnCompletionGuards(t *testing.T) {
 		t.Fatalf("calls=%d logs=%v, want 0 calls and 1 log", len(emitter.calls), logs)
 	}
 }
-func TestPlanConversationSkipsPeersWithCompleteSyncUpdate(t *testing.T) {
-	meta := &teamapi.SyncChangesMessage{Collection: teamapi.SyncConversationMetaName("agent-1"), Synced: true}
-	log := &teamapi.SyncLogChangesMessage{Log: teamapi.SyncAgentMessagesLogName("agent-1"), Synced: true}
-	recipients := conversationSyncRecipients(map[string][]teamapi.SyncServerMessage{
-		"both": {meta, log}, "meta-only": {meta}, "log-only": {log},
-		"unrelated": {meta, &teamapi.SyncLogChangesMessage{Log: teamapi.SyncAgentMessagesLogName("agent-2"), Synced: true}},
-	}, "agent-1")
-	if len(recipients) != 1 || !recipients["both"] {
-		t.Fatalf("sync recipients = %v, want only the complete subscription", recipients)
+func TestPlanPageEventShapesCurrentThreadOnly(t *testing.T) {
+	ok := planPageEvent(teamapi.Result{Status: 200, Body: map[string]any{
+		"threadId": "thread-1", "revision": uint64(7),
+	}}, "thread-1")
+	if ok["type"] != "conversation-page" {
+		t.Fatalf("event = %v, want conversation-page", ok)
+	}
+	if got := planPageEvent(teamapi.Result{Status: 200, Body: map[string]any{"threadId": "thread-2"}}, "thread-1"); got != nil {
+		t.Fatalf("other-thread page = %v, want nil", got)
+	}
+	if got := planPageEvent(teamapi.Result{Status: 500, Body: map[string]any{"threadId": "thread-1"}}, "thread-1"); got != nil {
+		t.Fatalf("error result = %v, want nil", got)
+	}
+	if got := planPageEvent(teamapi.Result{Status: 200, Body: "nope"}, "thread-1"); got != nil {
+		t.Fatalf("non-map body = %v, want nil", got)
 	}
 }

@@ -112,53 +112,54 @@ func emitConversationOnCompletion(
 	return true
 }
 
-// emitPlanConversation delivers a persisted plan via one path per peer.
-// Sync subscribers receive an upsert with the existing message ID and
-// order. The page event covers clients that load chat by RPC and is
-// applied directly by the mobile conversation store.
+// emitPlanConversation delivers a persisted plan change: the sync
+// flush (upsert with the existing message ID and order) keeps every
+// subscriber's log current, and the page event reaches peers that
+// load chat by page.
+//
+// B8 (device, app 1.4.15): a sync-subscribed mobile peer received
+// the plan upsert over sync-log-changes, yet its store never
+// surfaced the card mid-turn — the sync-read/loadLatest chain did
+// not apply the streaming plan row (it only appeared at completion),
+// even though the wire frames are contract-correct (verified with
+// the fork's sync-client/store in simulation). The
+// conversation-page event is applied directly by the mobile store
+// (applyPage), bypassing that chain, so pagination peers now get
+// BOTH paths: sync for the log base, page for the live render.
+// Page applies retain the held window when they overlap (in-place
+// replaceEqualDeep), so this does not reintroduce the reload jump.
+// Legacy peers without pagination get the full snapshot, mirroring
+// the completion emission.
 func (d *Daemon) emitPlanConversation(agentID, threadID string) {
 	if d.remoteGlue == nil {
 		return
 	}
-	synced := map[string]bool{}
 	if d.syncHub != nil {
 		frames := d.syncHub.ChangedConversation(d.ctx, agentID)
 		d.remoteGlue.EmitSyncMap(frames)
-		synced = conversationSyncRecipients(frames, agentID)
 	}
-	d.remoteGlue.EmitMapForPeersExcept(nil, synced, func(_ map[string]any, peer teamapi.PeerContext) map[string]any {
-		result := d.router.DispatchQuery(d.ctx, http.MethodGet, "/v1/agents/"+agentID+"/conversation-page", peer, nil, nil)
-		return planConversationEvent(result, threadID, peer)
+	d.remoteGlue.EmitMapForPeers(nil, func(_ map[string]any, peer teamapi.PeerContext) map[string]any {
+		if slices.Contains(peer.Capabilities, teamapi.ConversationPaginationCapability) {
+			result := d.router.DispatchQuery(d.ctx, http.MethodGet, "/v1/agents/"+agentID+"/conversation-page", peer, nil, nil)
+			return planPageEvent(result, threadID)
+		}
+		if d.sqlStore == nil {
+			return nil
+		}
+		snapshot, err := teamapi.BuildConversationSnapshot(d.ctx, d.sqlStore, agentID, threadID)
+		if err != nil {
+			return nil
+		}
+		return map[string]any{"type": "conversation", "snapshot": snapshot}
 	})
 }
 
-func conversationSyncRecipients(frames map[string][]teamapi.SyncServerMessage, agentID string) map[string]bool {
-	recipients := make(map[string]bool)
-	metaName, logName := teamapi.SyncConversationMetaName(agentID), teamapi.SyncAgentMessagesLogName(agentID)
-	for peerID, messages := range frames {
-		var meta, log bool
-		for _, msg := range messages {
-			switch msg := msg.(type) {
-			case *teamapi.SyncChangesMessage:
-				meta = meta || msg.Collection == metaName && msg.Synced
-			case *teamapi.SyncLogChangesMessage:
-				log = log || msg.Log == logName && msg.Synced
-			}
-		}
-		if meta && log {
-			recipients[peerID] = true
-		}
-	}
-	return recipients
-}
-
-func planConversationEvent(result teamapi.Result, threadID string, peer teamapi.PeerContext) map[string]any {
+// planPageEvent shapes a conversation-page result for the wire, or
+// nil when the result is not the current thread's page.
+func planPageEvent(result teamapi.Result, threadID string) map[string]any {
 	page, ok := result.Body.(map[string]any)
 	if result.Status != http.StatusOK || !ok || page["threadId"] != threadID {
 		return nil
 	}
-	if slices.Contains(peer.Capabilities, teamapi.ConversationPaginationCapability) {
-		return map[string]any{"type": "conversation-page", "page": page}
-	}
-	return map[string]any{"type": "conversation", "snapshot": page}
+	return map[string]any{"type": "conversation-page", "page": page}
 }
