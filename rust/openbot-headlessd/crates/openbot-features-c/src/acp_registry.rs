@@ -24,6 +24,7 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
+#[cfg(test)]
 use serde_json::{json, Value};
 
 /// The single answer of the six registry routes: 400 `invalid_request`.

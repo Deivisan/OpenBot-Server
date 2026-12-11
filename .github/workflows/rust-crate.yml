@@ -4,7 +4,9 @@
 # `openbot-rpc` rustc peaks at ~14 GiB RSS (2026-12-08 measurement) and the
 # default runner has been OOM-killed before (run 48073753175). This workflow
 # compiles/tests ONE crate per run so a failure can be attributed exactly,
-# and so `openbot-rpc` can run with `codegen-units=1`.
+# and so `openbot-rpc` compiles with `codegen-units=1` — job-wide
+# (CARGO_PROFILE_DEV_CODEGEN_UNITS), including when rpc is only a
+# dev-dependency of the triggered crate (features-b/-c).
 #
 # How to run ONE crate (sequentially, never parallelize):
 #   git commit --allow-empty -m "ci(rust): build <crate> [crate:<crate>] [mode:test]"
@@ -66,6 +68,15 @@ jobs:
       # ~14 GiB RSS and parallel crate compiles sum past the runner RAM,
       # OOM-killing it (run 48073753175).
       CARGO_BUILD_JOBS: "1"
+      # One codegen unit for the whole job, not just when openbot-rpc is
+      # the triggered crate: rpc is also compiled as a dev-dependency of
+      # openbot-features-b/-c, and cargo test -p <features-*> died with
+      # SIGTERM (exit 143) after ~29 min compiling rpc with the default
+      # 16 codegen units (run 48719467764). Job-level, so it covers rpc
+      # as a dependency/dev-dependency of any crate, in every step that
+      # compiles code (check/test/clippy). No step uses --release, so
+      # only the dev profile needs it.
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "1"
     defaults:
       run:
         working-directory: rust/openbot-headlessd
