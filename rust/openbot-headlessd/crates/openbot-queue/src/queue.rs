@@ -7,9 +7,14 @@
 //! Entries live in memory, keyed by agent id in a process-wide store so
 //! `rpc::Ctx` does not change shape, and are mirrored to
 //! `projection_queue_deliveries` (`queue_store.rs`) so a host restart
-//! resumes the pending line instead of dropping it. Memory stays
-//! authoritative: a mirror write/read failure is logged and the turn goes
-//! on, never the other way around.
+//! resumes the pending line instead of dropping it. A mirror *write*
+//! failure is reported to the caller (the route answers 500) and the
+//! in-memory mutation is rolled back, so the app is never told a queued
+//! message or an edit is durable when it is not; a mirror *read*
+//! (hydration) failure is still logged and memory stays authoritative
+//! for reads. While a queue hold exists (`hold.rs`, queue-hold-v1) no
+//! worker may claim or drain the line: the entries wait until the hold
+//! is cleared and the caller re-triggers the worker.
 //!
 //! Wire shapes follow the app contract (`QueueSnapshot` / `QueueDelivery`
 //! in `ipc-queue.ts`, projected to v1 wire keys by the client adapters):
@@ -429,17 +434,25 @@ pub async fn active_agents() -> Vec<String> {
     ids
 }
 
-/// Appends an entry and returns its 1-based position.
-pub async fn enqueue(agent_id: &str, entry: QueuedMessage) -> usize {
+/// Appends an entry and returns its 1-based position. When the mirror
+/// insert fails the entry is removed from memory again and the error is
+/// returned: the caller must not answer a queued receipt for a delivery
+/// a restart would silently drop.
+pub async fn enqueue(
+    agent_id: &str,
+    entry: QueuedMessage,
+) -> Result<usize, openbot_core::SqliteError> {
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     let state = hydrated_state(&mut guard, &key, agent_id).await;
     state.entries.push(entry.clone());
     let position = state.entries.len();
-    if crate::queue_store::insert(agent_id, &entry).await.is_err() {
-        eprintln!("queue: persist failed; entry stays in memory only");
+    if let Err(error) = crate::queue_store::insert(agent_id, &entry).await {
+        eprintln!("queue: persist failed; entry rolled back");
+        state.entries.retain(|known| known.id != entry.id);
+        return Err(error);
     }
-    position
+    Ok(position)
 }
 
 /// Looks up one delivery by id in an agent's queue. Used by the
@@ -476,11 +489,17 @@ fn runnable_head(state: &QueueState) -> Option<&QueuedMessage> {
 }
 
 /// Claims the worker slot for an agent with runnable work. Returns the epoch
-/// the caller now owns, or `None` when a worker is already running or
-/// nothing can run yet; the caller spawns the drain loop only on `Some`.
-/// Also applies cleanup left behind by workers that died without awaiting
-/// (see `note_stale_worker`).
+/// the caller now owns, or `None` when a worker is already running, nothing
+/// can run yet, or a queue hold (queue-hold-v1, `hold::current`) is in
+/// effect — the hold is the real stop, not just a snapshot projection, so
+/// no new worker starts while it exists. The caller spawns the drain loop
+/// only on `Some`, and re-triggers it when the hold is cleared
+/// (`cancel-restart`). Also applies cleanup left behind by workers that
+/// died without awaiting (see `note_stale_worker`).
 pub async fn claim_worker_epoch(agent_id: &str) -> Option<u64> {
+    if crate::hold::current(agent_id).is_some() {
+        return None;
+    }
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     reclaim_stale(&mut guard);
@@ -502,6 +521,13 @@ pub async fn release_worker(agent_id: &str) -> bool {
     let Some(state) = guard.get_mut(&*key) else {
         return false;
     };
+    // A hold set while this worker was already claimed stops the drain
+    // here instead of letting the loop spin on a held head: the slot is
+    // freed and the loop exits; clearing the hold re-triggers a worker.
+    if crate::hold::current(agent_id).is_some() {
+        state.worker_running = false;
+        return false;
+    }
     if runnable_head(state).is_some() {
         return true;
     }
@@ -513,6 +539,12 @@ pub async fn release_worker(agent_id: &str) -> bool {
 /// running only once the turn lock is actually acquired, so the snapshot
 /// never claims `running` for a turn still waiting behind another one.
 pub async fn peek_head(agent_id: &str) -> Option<QueuedMessage> {
+    // Held line (queue-hold-v1): nothing is runnable until the hold
+    // clears, even for a worker claimed before the hold was set. The
+    // loop then exits through `release_worker`, which frees the slot.
+    if crate::hold::current(agent_id).is_some() {
+        return None;
+    }
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     runnable_head(hydrated_state(&mut guard, &key, agent_id).await).cloned()
@@ -523,6 +555,11 @@ pub async fn peek_head(agent_id: &str) -> Option<QueuedMessage> {
 /// the session ends, and flipping it to `running` would make `edit_save`
 /// answer 404 for an edit the user already made.
 pub async fn mark_running(agent_id: &str, delivery_id: &str) -> bool {
+    // A hold set between `peek_head` and here still wins: the entry
+    // stays queued and the worker loop exits via `peek_head`/`release`.
+    if crate::hold::current(agent_id).is_some() {
+        return false;
+    }
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     let Some(state) = guard.get_mut(&*key) else {
@@ -557,29 +594,11 @@ pub async fn finish(agent_id: &str, delivery_id: &str) {
     }
 }
 
-/// Cancels one queued (not running) entry.
-pub async fn cancel(agent_id: &str, delivery_id: &str) -> bool {
-    let key = scoped_key(agent_id);
-    let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, &key, agent_id).await;
-    let before = state.entries.len();
-    state
-        .entries
-        .retain(|entry| !(entry.id == delivery_id && entry.status == "queued"));
-    let removed = state.entries.len() != before;
-    if removed
-        && crate::queue_store::delete(agent_id, delivery_id)
-            .await
-            .is_err()
-    {
-        eprintln!("queue: mirror delete failed; the row may survive a restart");
-    }
-    removed
-}
-
-/// Moves one queued entry to the front of the queued line (right after
-/// any running head), which is what the app's steer action asks for.
-pub async fn steer(agent_id: &str, delivery_id: &str) -> bool {
+/// Cancels one queued (not running) entry. `Ok(false)` is the unknown /
+/// no-longer-queued case (404); a mirror delete failure is `Err` and the
+/// entry is restored in memory, so the route answers 500 instead of a
+/// success a restart would undo.
+pub async fn cancel(agent_id: &str, delivery_id: &str) -> Result<bool, openbot_core::SqliteError> {
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     let state = hydrated_state(&mut guard, &key, agent_id).await;
@@ -588,8 +607,31 @@ pub async fn steer(agent_id: &str, delivery_id: &str) -> bool {
         .iter()
         .position(|entry| entry.id == delivery_id && entry.status == "queued")
     else {
-        return false;
+        return Ok(false);
     };
+    let removed = state.entries.remove(index);
+    if let Err(error) = crate::queue_store::delete(agent_id, delivery_id).await {
+        eprintln!("queue: mirror delete failed; cancel rolled back");
+        state.entries.insert(index, removed);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// Moves one queued entry to the front of the queued line (right after
+/// any running head), which is what the app's steer action asks for.
+pub async fn steer(agent_id: &str, delivery_id: &str) -> Result<bool, openbot_core::SqliteError> {
+    let key = scoped_key(agent_id);
+    let mut guard = queues().lock().await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let Some(index) = state
+        .entries
+        .iter()
+        .position(|entry| entry.id == delivery_id && entry.status == "queued")
+    else {
+        return Ok(false);
+    };
+    let before = state.entries.clone();
     let entry = state.entries.remove(index);
     let insert_at = state
         .entries
@@ -597,21 +639,24 @@ pub async fn steer(agent_id: &str, delivery_id: &str) -> bool {
         .position(|existing| existing.status == "queued")
         .unwrap_or(state.entries.len());
     state.entries.insert(insert_at, entry);
-    if crate::queue_store::save_positions(agent_id, &state.entries)
-        .await
-        .is_err()
-    {
-        eprintln!("queue: mirror reorder failed; the order stays in memory only");
+    if let Err(error) = crate::queue_store::save_positions(agent_id, &state.entries).await {
+        eprintln!("queue: mirror reorder failed; steer rolled back");
+        state.entries = before;
+        return Err(error);
     }
-    true
+    Ok(true)
 }
 
 /// Reorders the queued entries: ids named in `delivery_ids` come first in
 /// that order, the rest keep their relative order. A running head stays.
-pub async fn reorder(agent_id: &str, delivery_ids: &[String]) {
+pub async fn reorder(
+    agent_id: &str,
+    delivery_ids: &[String],
+) -> Result<(), openbot_core::SqliteError> {
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     let state = hydrated_state(&mut guard, &key, agent_id).await;
+    let before = state.entries.clone();
     let running: Vec<QueuedMessage> = state
         .entries
         .iter()
@@ -633,19 +678,20 @@ pub async fn reorder(agent_id: &str, delivery_ids: &[String]) {
     ordered.extend(queued);
     ordered.splice(0..0, running);
     state.entries = ordered;
-    if crate::queue_store::save_positions(agent_id, &state.entries)
-        .await
-        .is_err()
-    {
-        eprintln!("queue: mirror reorder failed; the order stays in memory only");
+    if let Err(error) = crate::queue_store::save_positions(agent_id, &state.entries).await {
+        eprintln!("queue: mirror reorder failed; reorder rolled back");
+        state.entries = before;
+        return Err(error);
     }
+    Ok(())
 }
 
 /// Applies a text/attachment update to one queued entry and mirrors it
 /// into the stored request body the worker will replay. `keep_attachment_ids`
 /// filters the entry's current attachments (draft ids and summaries);
-/// newly resolved drafts are appended. Returns false when the entry is
-/// unknown or no longer queued.
+/// newly resolved drafts are appended. `Ok(false)` when the entry is
+/// unknown or no longer queued; a mirror failure is `Err` with the entry
+/// restored, so the route answers 500 instead of a phantom save.
 pub async fn update(
     agent_id: &str,
     delivery_id: &str,
@@ -653,7 +699,7 @@ pub async fn update(
     keep_attachment_ids: Option<&[String]>,
     new_summaries: Vec<Value>,
     new_draft_ids: Vec<String>,
-) -> bool {
+) -> Result<bool, openbot_core::SqliteError> {
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     let state = hydrated_state(&mut guard, &key, agent_id).await;
@@ -662,8 +708,9 @@ pub async fn update(
         .iter()
         .position(|entry| entry.id == delivery_id && entry.status == "queued")
     else {
-        return false;
+        return Ok(false);
     };
+    let before = state.entries[index].clone();
     if !apply_update(
         &mut state.entries[index],
         text,
@@ -671,14 +718,25 @@ pub async fn update(
         new_summaries,
         new_draft_ids,
     ) {
-        return false;
+        state.entries[index] = before;
+        return Ok(false);
     }
-    persist_entry(agent_id, state, index).await;
-    true
+    if let Err(error) = persist_entry(agent_id, state, index).await {
+        eprintln!("queue: mirror write failed; update rolled back");
+        state.entries[index] = before;
+        return Err(error);
+    }
+    Ok(true)
 }
 
 /// `queue/edit` begin: marks the entry as being edited under `edit_id`.
-pub async fn edit_begin(agent_id: &str, delivery_id: &str, edit_id: &str) -> bool {
+/// In-memory only (an open edit session never survives a restart), so it
+/// cannot fail on the mirror; the `Result` keeps the route uniform.
+pub async fn edit_begin(
+    agent_id: &str,
+    delivery_id: &str,
+    edit_id: &str,
+) -> Result<bool, openbot_core::SqliteError> {
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     let state = hydrated_state(&mut guard, &key, agent_id).await;
@@ -690,14 +748,19 @@ pub async fn edit_begin(agent_id: &str, delivery_id: &str, edit_id: &str) -> boo
         Some(entry) => {
             entry.editing = true;
             entry.edit_id = Some(edit_id.to_string());
-            true
+            Ok(true)
         }
-        None => false,
+        None => Ok(false),
     }
 }
 
 /// `queue/edit` cancel: clears the edit mark when `edit_id` matches.
-pub async fn edit_cancel(agent_id: &str, delivery_id: &str, edit_id: &str) -> bool {
+/// In-memory only, like `edit_begin`.
+pub async fn edit_cancel(
+    agent_id: &str,
+    delivery_id: &str,
+    edit_id: &str,
+) -> Result<bool, openbot_core::SqliteError> {
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     let state = hydrated_state(&mut guard, &key, agent_id).await;
@@ -709,22 +772,22 @@ pub async fn edit_cancel(agent_id: &str, delivery_id: &str, edit_id: &str) -> bo
         Some(entry) if entry.edit_id.as_deref() == Some(edit_id) => {
             entry.editing = false;
             entry.edit_id = None;
-            true
+            Ok(true)
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
 /// `queue/edit` retain-attachments: swaps the entry's attachment drafts
-/// while an edit session is open. Returns false on unknown entry or a
-/// stale `edit_id`.
+/// while an edit session is open. `Ok(false)` on unknown entry or a
+/// stale `edit_id`; a mirror failure is `Err` with the entry restored.
 pub async fn edit_retain(
     agent_id: &str,
     delivery_id: &str,
     edit_id: &str,
     new_summaries: Vec<Value>,
     new_draft_ids: Vec<String>,
-) -> bool {
+) -> Result<bool, openbot_core::SqliteError> {
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     let state = hydrated_state(&mut guard, &key, agent_id).await;
@@ -733,11 +796,12 @@ pub async fn edit_retain(
         .iter()
         .position(|entry| entry.id == delivery_id && entry.status == "queued")
     else {
-        return false;
+        return Ok(false);
     };
+    let before = state.entries[index].clone();
     let entry = &mut state.entries[index];
     if entry.edit_id.as_deref() != Some(edit_id) {
-        return false;
+        return Ok(false);
     }
     entry.attachments = new_summaries;
     entry.attachment_draft_ids = new_draft_ids;
@@ -747,12 +811,17 @@ pub async fn edit_retain(
             json!(entry.attachment_draft_ids),
         );
     }
-    persist_entry(agent_id, state, index).await;
-    true
+    if let Err(error) = persist_entry(agent_id, state, index).await {
+        eprintln!("queue: mirror write failed; edit retain rolled back");
+        state.entries[index] = before;
+        return Err(error);
+    }
+    Ok(true)
 }
 
 /// `queue/edit` save: applies text/attachments and closes the session.
-/// Returns false on unknown entry or a stale `edit_id`.
+/// `Ok(false)` on unknown entry or a stale `edit_id`; a mirror failure
+/// is `Err` with the entry (edit session included) restored.
 #[allow(clippy::too_many_arguments)]
 pub async fn edit_save(
     agent_id: &str,
@@ -762,7 +831,7 @@ pub async fn edit_save(
     keep_attachment_ids: &[String],
     new_summaries: Vec<Value>,
     new_draft_ids: Vec<String>,
-) -> bool {
+) -> Result<bool, openbot_core::SqliteError> {
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     let state = hydrated_state(&mut guard, &key, agent_id).await;
@@ -771,11 +840,12 @@ pub async fn edit_save(
         .iter()
         .position(|entry| entry.id == delivery_id && entry.status == "queued")
     else {
-        return false;
+        return Ok(false);
     };
+    let before = state.entries[index].clone();
     let entry = &mut state.entries[index];
     if entry.edit_id.as_deref() != Some(edit_id) {
-        return false;
+        return Ok(false);
     }
     entry.editing = false;
     entry.edit_id = None;
@@ -786,21 +856,29 @@ pub async fn edit_save(
         new_summaries,
         new_draft_ids,
     ) {
-        return false;
+        state.entries[index] = before;
+        return Ok(false);
     }
-    persist_entry(agent_id, state, index).await;
-    true
+    if let Err(error) = persist_entry(agent_id, state, index).await {
+        eprintln!("queue: mirror write failed; edit save rolled back");
+        state.entries[index] = before;
+        return Err(error);
+    }
+    Ok(true)
 }
 
-/// Mirrors one in-memory entry to disk after an edit. Best-effort: the
-/// memory copy is what the worker reads, the row is only for hydration.
-async fn persist_entry(agent_id: &str, state: &QueueState, index: usize) {
+/// Mirrors one in-memory entry to disk after an edit. The error is the
+/// caller's to report (500 + rollback): an edit the app saw saved must
+/// survive a restart, not live in memory only.
+async fn persist_entry(
+    agent_id: &str,
+    state: &QueueState,
+    index: usize,
+) -> Result<(), openbot_core::SqliteError> {
     let Some(entry) = state.entries.get(index) else {
-        return;
+        return Ok(());
     };
-    if crate::queue_store::update(agent_id, entry).await.is_err() {
-        eprintln!("queue: mirror write failed; the edit stays in memory only");
-    }
+    crate::queue_store::update(agent_id, entry).await
 }
 
 /// Shared text/attachment application for `update` and edit-save. Split
@@ -890,8 +968,8 @@ mod tests {
         let _db = crate::queue_store::ScratchDb::new();
         let _queue = TestQueue::new();
         let agent = "agent-1".to_string();
-        enqueue(&agent, entry("d1")).await;
-        assert!(edit_begin(&agent, "d1", "e1").await);
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
+        assert!(edit_begin(&agent, "d1", "e1").await.expect("edit begin"));
 
         assert!(
             !mark_running(&agent, "d1").await,
@@ -900,7 +978,11 @@ mod tests {
         assert_eq!(snapshot(&agent).await["deliveries"][0]["status"], "queued");
 
         // The edit completes, then the entry is runnable again.
-        assert!(edit_save(&agent, "d1", "e1", "edited", &[], Vec::new(), Vec::new()).await);
+        assert!(
+            edit_save(&agent, "d1", "e1", "edited", &[], Vec::new(), Vec::new())
+                .await
+                .expect("edit save")
+        );
         assert!(mark_running(&agent, "d1").await);
         finish(&agent, "d1").await;
         release_worker(&agent).await;
@@ -914,7 +996,7 @@ mod tests {
         let _db = crate::queue_store::ScratchDb::new();
         let _queue = TestQueue::new();
         let agent = "agent-1".to_string();
-        enqueue(&agent, entry("d1")).await;
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
         let epoch = claim_worker_epoch(&agent).await.expect("first claim");
         assert!(mark_running(&agent, "d1").await);
 
@@ -949,7 +1031,7 @@ mod tests {
         queued.text = "persisted text".to_string();
         queued.client_message_id = Some("client-persist".to_string());
         queued.body = json!({"text": "persisted text", "clientMessageId": "client-persist"});
-        enqueue(&agent, queued).await;
+        enqueue(&agent, queued).await.expect("enqueue");
 
         forget_agent_for_test(&agent).await;
         let snapshot = snapshot(&agent).await;
@@ -977,8 +1059,8 @@ mod tests {
         let _db = crate::queue_store::ScratchDb::new();
         let _queue = TestQueue::new();
         let agent = "agent-1".to_string();
-        enqueue(&agent, entry("d1")).await;
-        enqueue(&agent, entry("d2")).await;
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
+        enqueue(&agent, entry("d2")).await.expect("enqueue");
         finish(&agent, "d1").await;
 
         let rows = crate::queue_store::load(&agent).await.expect("load mirror");
@@ -990,7 +1072,7 @@ mod tests {
         assert_eq!(snapshot(&agent).await["deliveries"][0]["id"], "d2");
 
         // A delivery enqueued after the stored hole still reloads last.
-        enqueue(&agent, entry("d3")).await;
+        enqueue(&agent, entry("d3")).await.expect("enqueue");
         forget_agent_for_test(&agent).await;
         let snapshot = snapshot(&agent).await;
         let deliveries = snapshot["deliveries"].as_array().expect("deliveries");
@@ -1012,12 +1094,12 @@ mod tests {
         let agent = "agent-1".to_string();
         let mut first = entry("d1");
         first.client_message_id = None;
-        enqueue(&agent, first).await;
+        enqueue(&agent, first).await.expect("enqueue");
         let mut second = entry("d2");
         second.text = "second".to_string();
         second.client_message_id = Some("client-2".to_string());
         second.body = json!({"text": "second", "clientMessageId": "client-2"});
-        enqueue(&agent, second).await;
+        enqueue(&agent, second).await.expect("enqueue");
 
         forget_agent_for_test(&agent).await;
         let snapshot = snapshot(&agent).await;
@@ -1046,7 +1128,7 @@ mod tests {
         let _db = crate::queue_store::ScratchDb::new();
         let _queue = TestQueue::new();
         let agent = "agent-1".to_string();
-        enqueue(&agent, entry("d1")).await;
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
         let _epoch = claim_worker_epoch(&agent).await.expect("outer claim");
 
         let inner_db = crate::queue_store::ScratchDb::new();
@@ -1059,7 +1141,7 @@ mod tests {
             0,
             "inner namespace must not observe the outer queue"
         );
-        enqueue(&agent, entry("d2")).await;
+        enqueue(&agent, entry("d2")).await.expect("enqueue");
         let _inner_epoch = claim_worker_epoch(&agent)
             .await
             .expect("inner claim despite the outer worker slot");
@@ -1083,7 +1165,7 @@ mod tests {
         let _db = crate::queue_store::ScratchDb::new();
         let _queue = TestQueue::new();
         let agent = "agent-1".to_string();
-        enqueue(&agent, entry("d1")).await;
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
 
         forget_agent_for_test(&agent).await;
         assert_eq!(
@@ -1108,7 +1190,7 @@ mod tests {
         let _db = crate::queue_store::ScratchDb::new();
         let _queue = TestQueue::new();
         let agent = "agent-1".to_string();
-        enqueue(&agent, entry("d1")).await;
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
         let epoch = claim_worker_epoch(&agent).await.expect("first claim");
         assert!(mark_running(&agent, "d1").await);
 
@@ -1137,7 +1219,7 @@ mod tests {
         let _db = crate::queue_store::ScratchDb::new();
         let _queue = TestQueue::new();
         let agent = "agent-1".to_string();
-        enqueue(&agent, entry("d1")).await;
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
         let epoch = claim_worker_epoch(&agent).await.expect("first claim");
         assert!(mark_running(&agent, "d1").await);
 
@@ -1160,5 +1242,102 @@ mod tests {
 
         finish(&agent, "d1").await;
         release_worker(&agent).await;
+    }
+
+    /// Queue-hold-v1 has a real effect, not just a snapshot projection:
+    /// while the hold exists no worker claims the line (and a worker
+    /// claimed before the hold cannot peek/mark/release into a drain);
+    /// clearing it makes the line claimable again, which is what
+    /// `cancel-restart` re-triggers.
+    #[tokio::test]
+    async fn a_queue_hold_blocks_the_worker_until_cleared() {
+        let _db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        // The hold store is process-wide keyed by the bare agent id (no
+        // test namespace), so this test needs an agent id of its own.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let agent = format!("agent-hold-{}-{nanos}", std::process::id());
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
+
+        crate::hold::set_restart(&agent, "opencode");
+        assert!(
+            claim_worker_epoch(&agent).await.is_none(),
+            "no worker may claim a held queue"
+        );
+        assert!(
+            peek_head(&agent).await.is_none(),
+            "held head is not runnable"
+        );
+        assert!(!mark_running(&agent, "d1").await, "held entry must not run");
+        assert_eq!(snapshot(&agent).await["deliveries"][0]["status"], "queued");
+
+        crate::hold::clear(&agent);
+        assert!(
+            claim_worker_epoch(&agent).await.is_some(),
+            "clearing the hold makes the line claimable again"
+        );
+        assert!(peek_head(&agent).await.is_some());
+        finish(&agent, "d1").await;
+        release_worker(&agent).await;
+    }
+
+    /// A mirror write failure is reported, never answered as success:
+    /// enqueue rolls the entry back out of memory, and a cancel whose
+    /// delete fails restores the entry. The store is broken by giving
+    /// `projection_queue_deliveries` a schema the mirror cannot write.
+    #[tokio::test]
+    async fn a_store_failure_rolls_back_enqueue_and_cancel() {
+        let db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
+        {
+            let conn = rusqlite::Connection::open(db.path()).expect("open scratch db");
+            conn.execute_batch(
+                "PRAGMA busy_timeout = 5000;\
+                 CREATE TABLE projection_queue_deliveries (bogus TEXT);",
+            )
+            .expect("break the mirror schema");
+        }
+        assert!(
+            enqueue(&agent, entry("d1")).await.is_err(),
+            "enqueue must report the mirror failure"
+        );
+        assert_eq!(
+            snapshot(&agent).await["deliveries"]
+                .as_array()
+                .expect("deliveries")
+                .len(),
+            0,
+            "the failed entry must not stay in memory"
+        );
+
+        // Repair the schema in a fresh scratch database, enqueue for
+        // real, then break the mirror again under the queued entry.
+        let db = crate::queue_store::ScratchDb::new();
+        enqueue(&agent, entry("d1")).await.expect("enqueue");
+        {
+            let conn = rusqlite::Connection::open(db.path()).expect("open scratch db");
+            conn.execute_batch(
+                "PRAGMA busy_timeout = 5000;\
+                 DROP TABLE projection_queue_deliveries;\
+                 CREATE TABLE projection_queue_deliveries (bogus TEXT);",
+            )
+            .expect("break the mirror schema again");
+        }
+        assert!(
+            cancel(&agent, "d1").await.is_err(),
+            "cancel must report the mirror failure"
+        );
+        assert_eq!(
+            snapshot(&agent).await["deliveries"][0]["id"],
+            "d1",
+            "the entry is restored when its delete fails"
+        );
+        // Unknown delivery is still the honest Ok(false) (404), even
+        // with a broken mirror: nothing was mutated.
+        assert_eq!(cancel(&agent, "nope").await.expect("cancel unknown"), false);
     }
 }

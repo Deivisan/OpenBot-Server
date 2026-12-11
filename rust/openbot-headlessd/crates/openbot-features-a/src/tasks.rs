@@ -382,7 +382,10 @@ async fn dispatch_task_message(
             return Err(RpcError::new("not_found", "agent not found", 404));
         }
         let entry = build_queued_entry(ctx, agent_id, message_body)?;
-        let position = openbot_queue::queue::enqueue(agent_id, entry.clone()).await;
+        // Mirror failure: 500, not a queued receipt (enqueue rolled back).
+        let position = openbot_queue::queue::enqueue(agent_id, entry.clone())
+            .await
+            .map_err(|_| RpcError::host_error("cannot queue the message"))?;
         ensure_queue_worker(ctx, agent_id).await;
         let frames = queue_changed_frames(ctx, agent_id).await;
         let receipt = json!({
@@ -472,11 +475,11 @@ pub async fn start(
 
 /// `POST /v1/agent-tasks/from-queued-message` `{agentId, deliveryId}`
 /// (agent-queue-task-v1) -> the `start` task object. Looks up the
-/// delivery in the per-agent in-memory queue, creates the task first
-/// (inheriting persistence, streaming and `agent-tasks-changed` from
-/// `start`) and only then cancels the queued delivery so it cannot run
-/// twice. A failed cancel is logged but does not fail the request: the
-/// task already exists at that point.
+/// delivery in the per-agent in-memory queue, takes it out of the line
+/// and creates the task through `start` (inheriting persistence,
+/// streaming and `agent-tasks-changed`) so the turn cannot run twice.
+/// A cancel that cannot persist is a 500 before `start`; a delivery
+/// already gone is logged and does not fail the request.
 pub async fn from_queued_message(
     ctx: &Ctx,
     body: &Value,
@@ -498,13 +501,30 @@ pub async fn from_queued_message(
     // it out of the line first, and put it back if the task cannot be
     // created. Once `start` returns the task exists, so a cancel that
     // no longer finds the delivery is not an error.
-    if !openbot_queue::queue::cancel(&agent_id, &delivery_id).await {
+    // A mirror failure here is a 500 before `start` runs: the delivery
+    // is still queued (cancel rolled back), so starting the task would
+    // run the turn twice. `Ok(false)` (already gone) stays non-fatal.
+    let cancelled = openbot_queue::queue::cancel(&agent_id, &delivery_id)
+        .await
+        .map_err(|_| RpcError::host_error("cannot cancel the queued message"))?;
+    if !cancelled {
         eprintln!("rpc: queued delivery cancel failed agent={agent_id} delivery={delivery_id}");
     }
     let (task, frames) = match start(ctx, &start_body).await {
         Ok(result) => result,
         Err(error) => {
-            openbot_queue::queue::enqueue(&agent_id, entry).await;
+            // Put the delivery back; if even that cannot persist, say
+            // so with a 500 instead of the start error — the message
+            // would otherwise be lost silently.
+            if openbot_queue::queue::enqueue(&agent_id, entry)
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "rpc: queued delivery restore failed agent={agent_id} delivery={delivery_id}"
+                );
+                return Err(RpcError::host_error("cannot restore the queued message"));
+            }
             return Err(error);
         }
     };
@@ -1015,7 +1035,9 @@ mod tests {
             client_message_id: Some("client-1".to_string()),
             ..entry
         };
-        let position = openbot_queue::queue::enqueue(&agent, entry.clone()).await;
+        let position = openbot_queue::queue::enqueue(&agent, entry.clone())
+            .await
+            .expect("enqueue");
         assert_eq!(position, 1);
         assert_eq!(
             openbot_queue::queue::get(&agent, &delivery_id)

@@ -1,11 +1,13 @@
 //! Durable mirror of the per-agent queue (`projection_queue_deliveries`).
 //!
-//! The queue itself stays authoritative in `queue.rs`: a turn never fails
-//! because of the disk. This module only mirrors the pending deliveries into
-//! the same `openbot.db` the tasks/threads projections use, so a host
-//! restart resumes what the app already saw as queued instead of dropping
-//! it silently. The table is created lazily with `IF NOT EXISTS`, through
-//! the same persistent-connection helpers, with no migration framework.
+//! The queue itself lives in `queue.rs`; this module mirrors the pending
+//! deliveries into the same `openbot.db` the tasks/threads projections
+//! use, so a host restart resumes what the app already saw as queued
+//! instead of dropping it silently. Write failures propagate to
+//! `queue.rs`, which rolls the in-memory mutation back and lets the
+//! route answer 500; read failures only lose hydration. The table is
+//! created lazily with `IF NOT EXISTS`, through the same
+//! persistent-connection helpers, with no migration framework.
 //!
 //! Only delivery fields are stored — never the request body wholesale, a
 //! credential or an attachment path. The worker's replay body is rebuilt
@@ -128,8 +130,8 @@ fn resolve_db_file(env_override: bool, exe: Option<&Path>) -> PathBuf {
 /// it here, so production callers keep the exact same signatures.
 #[cfg(not(test))]
 fn db_file() -> PathBuf {
-    let env_override = std::env::var_os("OPENBOT_HEADLESS_USER_DATA")
-        .is_some_and(|value| !value.is_empty());
+    let env_override =
+        std::env::var_os("OPENBOT_HEADLESS_USER_DATA").is_some_and(|value| !value.is_empty());
     resolve_db_file(env_override, std::env::current_exe().ok().as_deref())
 }
 
@@ -196,8 +198,7 @@ impl ScratchDb {
                 Err(error) => panic!("ScratchDb: cannot create {}: {error}", candidate.display()),
             }
         };
-        let previous =
-            TEST_DB_FILE.with(|slot| slot.borrow_mut().replace(dir.join("openbot.db")));
+        let previous = TEST_DB_FILE.with(|slot| slot.borrow_mut().replace(dir.join("openbot.db")));
         Self { dir, previous }
     }
 
@@ -366,10 +367,7 @@ pub async fn load(agent_id: &str) -> Result<Vec<QueuedMessage>, SqliteError> {
     load_at(&db_file(), agent_id).await
 }
 
-pub(crate) async fn load_at(
-    db: &Path,
-    agent_id: &str,
-) -> Result<Vec<QueuedMessage>, SqliteError> {
+pub(crate) async fn load_at(db: &Path, agent_id: &str) -> Result<Vec<QueuedMessage>, SqliteError> {
     if !db.is_file() {
         return Ok(Vec::new());
     }
@@ -502,10 +500,7 @@ pub(crate) async fn delete_at(
 }
 
 /// Rewrites the stored order after a steer/reorder, one transaction.
-pub async fn save_positions(
-    agent_id: &str,
-    entries: &[QueuedMessage],
-) -> Result<(), SqliteError> {
+pub async fn save_positions(agent_id: &str, entries: &[QueuedMessage]) -> Result<(), SqliteError> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -566,7 +561,10 @@ mod tests {
         insert_at(&first.path(), "agent", &entry("d1"))
             .await
             .expect("insert into first db");
-        assert_eq!(load_at(&first.path(), "agent").await.expect("load").len(), 1);
+        assert_eq!(
+            load_at(&first.path(), "agent").await.expect("load").len(),
+            1
+        );
 
         let second = ScratchDb::new();
         assert!(
@@ -655,7 +653,10 @@ mod tests {
     #[tokio::test]
     async fn agent_ids_lists_each_persisted_agent_once() {
         let db = ScratchDb::new();
-        assert!(agent_ids_at(&db.path()).await.expect("no file yet").is_empty());
+        assert!(agent_ids_at(&db.path())
+            .await
+            .expect("no file yet")
+            .is_empty());
         insert_at(&db.path(), "agent-b", &entry("d1"))
             .await
             .expect("insert b");

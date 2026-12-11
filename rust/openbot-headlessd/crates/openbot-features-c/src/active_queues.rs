@@ -219,7 +219,9 @@ mod tests {
         let queued = entry("pergunta enfileirada");
         let delivery_id = queued.id.clone();
         let message_id = queued.message_id.clone();
-        openbot_queue::queue::enqueue(&agent, queued).await;
+        openbot_queue::queue::enqueue(&agent, queued)
+            .await
+            .expect("enqueue");
 
         let frame = rpc_frame(
             &ctx,

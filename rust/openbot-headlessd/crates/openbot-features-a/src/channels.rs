@@ -46,10 +46,17 @@
 //! primitive `send_chat` uses, but without persisting the message into the
 //! agent's own thread — a channel turn must not pollute the agent's main
 //! chat), appends the agent's reply as a channel message, and marks the
-//! task `completed` / `failed`. A turn already in flight when the task is
-//! stopped finishes but its reply is discarded: the wake only completes a
-//! task still in `running`, so `stop` never needs to cancel somebody
-//! else's turn through the process-wide `acp.cancel()`.
+//! task `completed` / `failed`. `stop` pauses the task and, when that
+//! task's turn is the one owning the shared turn lock (registered in
+//! `CHANNEL_TURNS`, flag set after `ctx.turn.lock()`), cancels it
+//! through `acp.cancel()`; a task still waiting behind another turn is
+//! only paused — cancelling would hit the other turn — and its wake
+//! discards the outcome because the task is no longer `running`.
+//! `resume` only re-queues `paused`/`failed` tasks (400 otherwise).
+//! Commands are idempotent by `operationId`: receipts keyed by
+//! `(channelId, operationId)` plus a body hash replay an identical
+//! retry without re-applying and reject a different body under the
+//! same id with 400.
 //!
 //! Simplifications, all documented where they bite:
 //! * No assignment/delivery rows and no per-agent channel context threads:
@@ -216,6 +223,203 @@ static CHANNEL_WRITE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sy
 
 fn channel_write_lock() -> &'static tokio::sync::Mutex<()> {
     CHANNEL_WRITE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Operation receipts for `POST /v1/channels/commands`: the Bun store
+/// treats `operationId` as an idempotency key, and so does this host
+/// now. Keyed by `(channelId, operationId)` with a hash of the whole
+/// command body: an identical retry returns the stored channel without
+/// re-applying (no duplicate message/task, no double revision bump),
+/// and the same `operationId` with a different body is an honest 400
+/// instead of silently applying a second, different command under one
+/// key. In-memory only (a restart forgets receipts, like the RPC
+/// idempotency cache) and bounded FIFO.
+const OPERATION_RECEIPTS_LIMIT: usize = 1_000;
+
+struct OperationReceipt {
+    body_hash: u64,
+    response: Value,
+}
+
+#[derive(Default)]
+struct OperationReceipts {
+    entries: HashMap<(String, String), OperationReceipt>,
+    order: std::collections::VecDeque<(String, String)>,
+}
+
+/// The receipts lock is a tokio mutex held across lookup + execute +
+/// store in `command`, so a concurrent duplicate cannot slip between
+/// the lookup and the store and apply twice. That serialises channel
+/// commands, which the channel write lock already did for every
+/// mutation; no command runs a turn inline (the wake does), so the
+/// hold is bounded by database work.
+static OPERATION_RECEIPTS: std::sync::OnceLock<tokio::sync::Mutex<OperationReceipts>> =
+    std::sync::OnceLock::new();
+
+fn operation_receipts() -> &'static tokio::sync::Mutex<OperationReceipts> {
+    OPERATION_RECEIPTS.get_or_init(|| tokio::sync::Mutex::new(OperationReceipts::default()))
+}
+
+/// Canonical JSON for hashing: object keys sorted recursively, so a
+/// retry that serialises the same body in another key order still
+/// matches its receipt.
+fn canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                canonical_json(&map[*key], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// FNV-1a (64-bit) over the canonical command body. Non-crypto is
+/// enough: it only tells "same command" from "different command" for
+/// one operation id, it authenticates nothing.
+fn command_body_hash(body: &Value) -> u64 {
+    let mut canonical = String::new();
+    canonical_json(body, &mut canonical);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The same `(channelId, operationId)` already receipted a different
+/// command body.
+struct OperationConflict;
+
+impl OperationReceipts {
+    /// Stored response for an identical retry, `Err(OperationConflict)`
+    /// for the same operation id carrying a different body, `Ok(None)`
+    /// when fresh.
+    fn lookup(
+        &self,
+        channel_id: &str,
+        operation_id: &str,
+        body_hash: u64,
+    ) -> Result<Option<Value>, OperationConflict> {
+        match self
+            .entries
+            .get(&(channel_id.to_string(), operation_id.to_string()))
+        {
+            None => Ok(None),
+            Some(receipt) if receipt.body_hash == body_hash => Ok(Some(receipt.response.clone())),
+            Some(_) => Err(OperationConflict),
+        }
+    }
+
+    fn store(&mut self, channel_id: &str, operation_id: &str, body_hash: u64, response: Value) {
+        let key = (channel_id.to_string(), operation_id.to_string());
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            OperationReceipt {
+                body_hash,
+                response,
+            },
+        );
+        while self.entries.len() > OPERATION_RECEIPTS_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+/// In-flight channel turns, task id -> "this turn owns the shared turn
+/// lock". Registered by `run_channel_turn` before it waits on
+/// `ctx.turn`, flipped true only after the lock is acquired (the
+/// `turn_acquired` pattern of the queue worker), and removed on drop.
+/// `stop` consults it so `acp.cancel()` — process-wide, it hits
+/// whoever owns the session — is only sent when the stopped task is
+/// the turn actually running, never to cancel somebody else's turn
+/// queued ahead of it.
+static CHANNEL_TURNS: std::sync::OnceLock<ChannelTurns> = std::sync::OnceLock::new();
+
+type ChannelTurns =
+    std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>;
+
+fn channel_turns() -> &'static ChannelTurns {
+    CHANNEL_TURNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+struct ChannelTurnRegistration {
+    task_id: String,
+    owns_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ChannelTurnRegistration {
+    fn register(task_id: &str) -> Self {
+        let owns_turn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut turns) = channel_turns().lock() {
+            turns.insert(task_id.to_string(), std::sync::Arc::clone(&owns_turn));
+        }
+        Self {
+            task_id: task_id.to_string(),
+            owns_turn,
+        }
+    }
+
+    /// Call immediately after `ctx.turn.lock()` succeeds: from here
+    /// this task's prompt is the session a `stop` may cancel.
+    fn mark_owns_turn(&self) {
+        self.owns_turn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for ChannelTurnRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut turns) = channel_turns().lock() {
+            // Only remove our own registration: a second run of the
+            // same task may have replaced it meanwhile.
+            if turns
+                .get(&self.task_id)
+                .is_some_and(|flag| std::sync::Arc::ptr_eq(flag, &self.owns_turn))
+            {
+                turns.remove(&self.task_id);
+            }
+        }
+    }
+}
+
+/// True while `task_id`'s turn is registered *and* owns the turn lock.
+/// A stopped task still waiting behind another turn reads false, so
+/// `stop` pauses it without cancelling the other turn; its wake then
+/// discards the outcome because the task is no longer `running`.
+fn channel_turn_owns_lock(task_id: &str) -> bool {
+    channel_turns()
+        .lock()
+        .ok()
+        .and_then(|turns| turns.get(task_id).cloned())
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// Creates the channel tables when missing. Cheap (`IF NOT EXISTS`) and
@@ -601,10 +805,26 @@ pub async fn command(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_request("type is required"))?;
     let channel_id = req_id(body, "channelId")?;
-    // `operationId` is an idempotency key in the Bun store; this host
-    // applies the command once per request and does not keep receipts.
-    let _operation_id = req_id(body, "operationId")?;
-    match kind {
+    // `operationId` is an idempotency key (Bun store parity): receipts
+    // keyed by `(channelId, operationId)` + body hash. An identical
+    // retry returns the stored channel without re-applying; the same
+    // id with a different body is an honest 400. Only successful
+    // commands are receipted — a failed one may be retried for real.
+    // The receipts lock is held across execute+store (see
+    // `OPERATION_RECEIPTS`), so concurrent duplicates cannot both run.
+    let operation_id = req_id(body, "operationId")?;
+    let body_hash = command_body_hash(body);
+    let mut receipts = operation_receipts().lock().await;
+    match receipts.lookup(&channel_id, &operation_id, body_hash) {
+        Ok(Some(response)) => return Ok(response),
+        Ok(None) => {}
+        Err(OperationConflict) => {
+            return Err(invalid_request(
+                "operationId was already used for a different channel command",
+            ));
+        }
+    }
+    let response = match kind {
         "save" => command_save(ctx, body, &channel_id).await,
         "archive" => command_archive(ctx, &channel_id, true).await,
         "restore" => command_archive(ctx, &channel_id, false).await,
@@ -614,7 +834,9 @@ pub async fn command(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             command_task(ctx, body, &channel_id, kind).await
         }
         _ => Err(invalid_request("unknown channel command type")),
-    }
+    }?;
+    receipts.store(&channel_id, &operation_id, body_hash, response.clone());
+    Ok(response)
 }
 
 /// Validates a save draft against the codec: name/title/instructions
@@ -1325,8 +1547,11 @@ async fn command_send(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
 }
 
 /// `stop` / `resume` / `reassign` / `cancel`: task state transitions.
-/// A terminal task (completed/cancelled) cannot move; `cancel` needs the
-/// task paused or failed; `reassign` needs a member recipient.
+/// A terminal task (completed/cancelled) cannot move; `cancel` and
+/// `resume` need the task paused or failed (`resume` on a queued,
+/// running or terminal task is a 400, never a silent re-queue);
+/// `reassign` needs a member recipient. `stop` also cancels the ACP
+/// turn when the stopped task is the one owning the turn lock.
 async fn command_task(
     ctx: &Ctx,
     body: &Value,
@@ -1349,12 +1574,14 @@ async fn command_task(
     if task_terminal(&selected) {
         return Err(invalid_request("the channel task is already complete"));
     }
-    if kind == "cancel" {
+    if kind == "cancel" || kind == "resume" {
         let state = selected.get("state").and_then(Value::as_str).unwrap_or("");
         if state != "paused" && state != "failed" {
-            return Err(invalid_request(
-                "the channel task must be stopped before it can be cancelled",
-            ));
+            return Err(invalid_request(if kind == "cancel" {
+                "the channel task must be stopped before it can be cancelled"
+            } else {
+                "only a stopped or failed channel task can be resumed"
+            }));
         }
     }
     if kind == "reassign" {
@@ -1368,7 +1595,10 @@ async fn command_task(
     }
     let branch = task_descendants(&tasks, &selected);
     // Reassign and cancel only touch the selected task plus its paused or
-    // failed descendants; stop and resume take the whole branch.
+    // failed descendants; resume re-queues only paused/failed tasks of
+    // the branch (a running or queued descendant is left exactly as it
+    // is); stop pauses every non-terminal task of the branch (a
+    // completed descendant must not become resumable by being paused).
     let affected: Vec<Value> = match kind {
         "reassign" | "cancel" => branch
             .iter()
@@ -1381,7 +1611,32 @@ async fn command_task(
             })
             .cloned()
             .collect(),
-        _ => branch.clone(),
+        "resume" => branch
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.get("state").and_then(Value::as_str),
+                    Some("paused") | Some("failed")
+                )
+            })
+            .cloned()
+            .collect(),
+        _ => branch
+            .iter()
+            .filter(|t| !task_terminal(t))
+            .cloned()
+            .collect(),
+    };
+    // Running tasks this stop pauses: after the write, the one owning
+    // the turn lock (if any) gets its ACP turn cancelled.
+    let running_ids: Vec<String> = if kind == "stop" {
+        affected
+            .iter()
+            .filter(|t| t.get("state").and_then(Value::as_str) == Some("running"))
+            .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    } else {
+        Vec::new()
     };
     let mut script = String::from("BEGIN IMMEDIATE;\n");
     for mut task in affected {
@@ -1424,6 +1679,18 @@ async fn command_task(
     let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
     drop(_guard);
     notify_channel(ctx, channel_id, revision).await;
+    // Stop really stops: cancel the ACP turn, but only when a stopped
+    // task owns the shared turn lock right now. A running task still
+    // queued behind another turn must not cancel that other turn; it
+    // stays paused and its wake discards the outcome. Residual race
+    // (same shape as the queue worker's): the owning turn can finish
+    // between this check and the cancel landing, in which case the
+    // cancel may reach the next turn — closing that needs an ownership
+    // check inside the ACP cancel itself.
+    if running_ids.iter().any(|id| channel_turn_owns_lock(id)) {
+        let cancelled = ctx.acp.cancel().await;
+        eprintln!("channels: stop cancelled the running turn cancelled={cancelled}");
+    }
     Ok(channel_wire(&stored).ok_or_else(|| not_found("channel not found"))?)
 }
 
@@ -2113,10 +2380,14 @@ pub async fn list_routine_runs(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
 /// reason to fail the task.
 async fn run_channel_turn(
     ctx: &Ctx,
+    task_id: &str,
     agent_id: &str,
     instruction: &str,
     attachment_draft_ids: &[String],
 ) -> Result<String, String> {
+    // Registered before any pre-lock work with the flag unset; `stop`
+    // may only cancel once `mark_owns_turn` flips it after the lock.
+    let registration = ChannelTurnRegistration::register(task_id);
     if let Some(model) = agent_model(ctx, agent_id).await {
         let current = ctx
             .acp
@@ -2160,6 +2431,7 @@ async fn run_channel_turn(
     };
     let cwd = ctx.workdir.to_string_lossy().to_string();
     let _turn = ctx.turn.lock().await;
+    registration.mark_owns_turn();
     ctx.acp
         .prompt(&prompt_text, &cwd, DEFAULT_TIMEOUT_S)
         .await
@@ -2497,7 +2769,8 @@ async fn run_queued_channel_tasks(ctx: &Ctx) {
         if !marked {
             continue;
         }
-        let outcome = run_channel_turn(ctx, &owner, &instruction, &attachment_draft_ids).await;
+        let outcome =
+            run_channel_turn(ctx, task_id, &owner, &instruction, &attachment_draft_ids).await;
         complete_channel_task(ctx, &task, &outcome).await;
     }
 }
@@ -2907,6 +3180,100 @@ mod tests {
         .await;
         assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `operationId` is a real idempotency key: an identical retry
+    /// returns the stored channel without re-applying (one message, one
+    /// task), the same id with a different body is a 400, and `resume`
+    /// only re-queues a paused/failed task (400 on queued/running).
+    #[tokio::test]
+    async fn channel_operation_id_receipts_and_resume_restriction() {
+        let dir = scratch("channels-operation-id");
+        seed_agents(&dir);
+        let ctx = ctx_for(&dir);
+        // Receipts are process-wide keyed by (channelId, operationId),
+        // so this test uses its own channel id with fixed operation ids.
+        let channel_id = format!("ch-{}", new_uuid());
+        create_channel(&ctx, &channel_id).await;
+        let send = json!({"type": "send", "operationId": "op-send-1", "channelId": channel_id, "text": "work", "recipientAgentId": "agent-1", "replyToMessageId": null, "attachmentDraftIds": []});
+        let first = rpc(&ctx, "POST", "/v1/channels/commands", send.clone()).await;
+        assert_eq!(first["result"]["status"], 200, "{first}");
+        let retry = rpc(&ctx, "POST", "/v1/channels/commands", send).await;
+        assert_eq!(
+            result_body(&retry),
+            result_body(&first),
+            "identical retry must replay the receipt"
+        );
+        // Same operationId, different body: honest 400, nothing applied.
+        let conflict = rpc(
+            &ctx,
+            "POST",
+            "/v1/channels/commands",
+            json!({"type": "send", "operationId": "op-send-1", "channelId": channel_id, "text": "other work", "recipientAgentId": "agent-1", "replyToMessageId": null, "attachmentDraftIds": []}),
+        )
+        .await;
+        assert_eq!(conflict["error"]["status"], 400, "{conflict}");
+        assert_eq!(error_code(&conflict), "invalid_request", "{conflict}");
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/channels/read",
+            json!({"channelId": channel_id}),
+        )
+        .await;
+        let page = result_body(&frame);
+        assert_eq!(page["messages"].as_array().map(Vec::len), Some(1), "{page}");
+        assert_eq!(page["tasks"].as_array().map(Vec::len), Some(1), "{page}");
+        let task_id = page["tasks"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(page["tasks"][0]["state"], "queued", "{page}");
+
+        // Resume on a queued task is a 400, not a silent re-queue.
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/channels/commands",
+            json!({"type": "resume", "operationId": new_uuid(), "channelId": channel_id, "taskId": task_id, "recipientAgentId": null}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        // Stop -> resume works once; a second resume is a 400 again.
+        for kind in ["stop", "resume"] {
+            let frame = rpc(
+                &ctx,
+                "POST",
+                "/v1/channels/commands",
+                json!({"type": kind, "operationId": new_uuid(), "channelId": channel_id, "taskId": task_id, "recipientAgentId": null}),
+            )
+            .await;
+            assert_eq!(frame["result"]["status"], 200, "{kind}: {frame}");
+        }
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/channels/commands",
+            json!({"type": "resume", "operationId": new_uuid(), "channelId": channel_id, "taskId": task_id, "recipientAgentId": null}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The turn registry only reports ownership after the turn lock is
+    /// marked acquired, and unregisters on drop — the gate `stop` uses
+    /// before cancelling the shared ACP session.
+    #[test]
+    fn channel_turn_registration_gates_stop_cancel() {
+        let task_id = format!("task-{}", new_uuid());
+        assert!(!channel_turn_owns_lock(&task_id));
+        let registration = ChannelTurnRegistration::register(&task_id);
+        assert!(
+            !channel_turn_owns_lock(&task_id),
+            "registered but still waiting on the turn lock"
+        );
+        registration.mark_owns_turn();
+        assert!(channel_turn_owns_lock(&task_id));
+        drop(registration);
+        assert!(!channel_turn_owns_lock(&task_id));
     }
 
     #[tokio::test]

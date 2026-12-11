@@ -35,6 +35,11 @@
 //!   fetch failure is a 409 (the Bun route converts errors to 409).
 //!
 //! What is NOT implemented (honest 400, never announced as working):
+//! toggling a skill with `set-enabled` (the lock flag has no consumer —
+//! the provider reads the skill folders directly, so a stored
+//! `enabled: false` would not stop the skill from loading; the route
+//! answers 400 until something actually honours the flag, while
+//! `skills-admin-v1` stays announced for list/install/uninstall),
 //! installing a marketplace skill (no marketplace catalog on this host)
 //! and installing a `local-skill-*` id with no local library on the
 //! device. `install` works for skills the host can resolve: a folder
@@ -795,35 +800,38 @@ pub async fn uninstall(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     Ok(json!({}))
 }
 
-/// `POST /v1/admin/skills/set-enabled` `{agentId, skillId, enabled}` ->
-/// the installed skill.
+/// `POST /v1/admin/skills/set-enabled` `{agentId, skillId, enabled}`:
+/// honest 400. The lock file's `enabled` flag has no consumer on this
+/// host — the provider discovers skills from the workspace folders
+/// (`.opencode/skills`, `.agents/skills`, `.claude/skills`) and never
+/// reads the lock — so storing `enabled: false` would report a disabled
+/// skill that still loads. Until something honours the flag (folder
+/// rename, provider config, or a lock-aware loader), the route refuses
+/// instead of lying; `skills-admin-v1` stays announced because
+/// list/install/uninstall are real. The body is still validated first,
+/// so a malformed request is a 400 for the malformed field, and an
+/// unknown agent/skill keeps its 404.
 pub async fn set_enabled(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     require_object(body, "skills set-enabled")?;
     let agent_id = agent_id_field(body)?;
     let skill_id = skill_id_field(body)?;
-    let enabled = match body.get("enabled") {
-        Some(Value::Bool(enabled)) => *enabled,
+    match body.get("enabled") {
+        Some(Value::Bool(_)) => {}
         _ => return Err(invalid_request("enabled must be a boolean")),
-    };
+    }
     if !agent_exists(ctx, &agent_id).await? {
         return Err(not_found("agent not found"));
     }
     let workspace = agent_workspace(ctx, &agent_id);
-    let mut lock = read_lock(&workspace);
-    let found = lock
-        .get_mut("skills")
-        .and_then(|s| s.get_mut(&skill_id))
-        .map(|entry| {
-            entry["enabled"] = json!(enabled);
-        })
-        .is_some();
-    if !found {
+    let lock = read_lock(&workspace);
+    if lock_entry(&lock, &skill_id).is_none() {
         return Err(not_found("skill not found"));
     }
-    write_lock(&workspace, &lock)?;
-    let entry =
-        lock_entry(&lock, &skill_id).ok_or_else(|| RpcError::host_error("skills unavailable"))?;
-    Ok(locked_skill(&workspace, &entry))
+    Err(invalid_request(
+        "enabling or disabling a skill is not supported on this host yet: \
+         the provider loads skills from the workspace folders and does \
+         not honour the enabled flag",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,7 +1526,9 @@ mod tests {
         )
         .await;
         assert_eq!(result_body(&frame)["skillId"], "workspace:folder-one");
-        // Disable it.
+        // Disabling is an honest 400: nothing on this host honours the
+        // enabled flag (the provider reads the folders directly), so the
+        // route refuses instead of storing a flag that changes nothing.
         let frame = rpc(
             &ctx,
             "POST",
@@ -1526,7 +1536,24 @@ mod tests {
             json!({"agentId": "agent-1", "skillId": "workspace:folder-one", "enabled": false}),
         )
         .await;
-        assert_eq!(result_body(&frame)["enabled"], false);
+        assert_eq!(error_code(&frame), ("invalid_request", 400), "{frame}");
+        // Enabling is refused the same way, and an unknown skill is 404.
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/skills/set-enabled",
+            json!({"agentId": "agent-1", "skillId": "workspace:folder-one", "enabled": true}),
+        )
+        .await;
+        assert_eq!(error_code(&frame), ("invalid_request", 400), "{frame}");
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/skills/set-enabled",
+            json!({"agentId": "agent-1", "skillId": "no-such-skill", "enabled": false}),
+        )
+        .await;
+        assert_eq!(error_code(&frame), ("not_found", 404), "{frame}");
         // Uninstall removes the lock entry (the files stay, so it shows
         // up again as a folder skill).
         let frame = rpc(

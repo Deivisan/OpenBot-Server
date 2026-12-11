@@ -168,7 +168,9 @@ mod tests {
         let entry = build_queued_entry(&ctx, &agent, &json!({"text": "pergunta enfileirada"}))
             .expect("queued entry");
         let message_id = entry.message_id.clone();
-        openbot_queue::queue::enqueue(&agent, entry).await;
+        openbot_queue::queue::enqueue(&agent, entry)
+            .await
+            .expect("enqueue");
 
         let frame = rpc_frame(
             &ctx,

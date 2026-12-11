@@ -130,8 +130,8 @@ use openbot_features_c::honest_400;
 use openbot_features_c::host_admin;
 use openbot_features_c::host_surface;
 use openbot_features_c::host_voice_model;
-use openbot_features_c::instructions;
 use openbot_features_c::instance_transfer;
+use openbot_features_c::instructions;
 use openbot_features_c::live_voice;
 use openbot_features_c::mcp_access;
 use openbot_features_c::mcp_servers;
@@ -606,6 +606,70 @@ fn idempotency_finish(request_id: &str, slot: &Arc<IdempotencySlot>, frame: Stri
     }
 }
 
+/// Canonical JSON for hashing: object keys sorted recursively, so two
+/// serialisations of the same payload hash alike regardless of the key
+/// order the peer happened to send.
+fn canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                canonical_json(&map[*key], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// FNV-1a (64-bit) over the canonical payload. A plain non-crypto hash
+/// is enough here: it only separates cache entries, it authenticates
+/// nothing, and no new dependency is worth a cache key.
+fn payload_hash(payload: &Value) -> u64 {
+    let mut canonical = String::new();
+    canonical_json(payload, &mut canonical);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Idempotency cache key: the request id *and* a hash of the payload.
+/// Keying on the request id alone replayed the first response for a
+/// reused id carrying a different request (the second write silently
+/// never ran); with the hash, only a true retry (same id, same payload)
+/// replays or joins, and a different payload under a reused id executes
+/// as its own request.
+///
+/// Limitation: peer identity is not available at this layer (`handle_rpc`
+/// sees only the frame), so the key cannot include which peer sent it.
+/// Two peers reusing the same request id with the same payload would
+/// share an entry; request ids are peer-generated UUIDs in practice, so
+/// the collision needs a deliberate or broken peer. Scoping by peer
+/// needs the transport to pass an identity down — out of scope here.
+fn idempotency_key(request_id: &str, payload: &Value) -> String {
+    format!("{request_id}\u{1f}{:016x}", payload_hash(payload))
+}
+
 /// Only non-GET `http.request` calls are cached (spec §4.1).
 fn cacheable_write(payload: &Value) -> bool {
     payload
@@ -654,9 +718,11 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, openbot_signal::si
 
     // Idempotency (spec §4.1): a retried non-GET request returns the cached
     // frame instead of re-running the turn; a concurrent duplicate joins the
-    // in-flight operation.
+    // in-flight operation. The key carries a payload hash (see
+    // `idempotency_key`), so a reused request id with a different payload
+    // is a new request, not a replay of the first one.
     let cache_key = if operation == "http.request" && cacheable_write(&rpc_payload) {
-        Some(request_id.clone())
+        Some(idempotency_key(&request_id, &rpc_payload))
     } else {
         None
     };
@@ -849,8 +915,12 @@ async fn dispatch_part1(
                         // `cancel-provider-restart` routes are the hold
                         // source (in-memory store in `openbot_queue::hold`);
                         // `queue_snapshot` projects it onto every queue
-                        // snapshot. Proven by
-                        // `provider_restart_hold_round_trip`. The `sign-in`
+                        // snapshot and the queue really stops draining
+                        // while it exists (no worker claim/peek/mark;
+                        // `cancel-restart` re-triggers the worker).
+                        // Proven by `provider_restart_hold_round_trip`
+                        // and `a_queue_hold_blocks_the_worker_until_cleared`.
+                        // The `sign-in`
                         // reason has no producer here (no provider auth
                         // state) and stays unannounced.
                         "queue-hold-v1",
@@ -900,7 +970,10 @@ async fn dispatch_part1(
                         "claude-compact-window-v1",
                         "cache-expiry-compaction-v1",
                         "agent-session-settings-v1",
-                        "agent-folders-v1",
+                        // `agent-folders-v1` deliberately NOT announced
+                        // (fix-1 audit): the routes stay served, but the
+                        // capability is not advertised until it is
+                        // verified end to end.
                         "agent-thread-requests-v1",
                         "agent-thread-replies-v1",
                         "agent-thread-files-v1",
@@ -966,7 +1039,9 @@ async fn dispatch_part1(
                         "library-folders-v1",
                         "github-skills-v1",
                         "mcp-access-v1",
-                        "local-servers-v1",
+                        // `local-servers-v1` deliberately NOT announced
+                        // (fix-1 audit; routes stay served, see
+                        // `agent-folders-v1` above).
                         "workspace-directory-v1",
                         "attention-queue-v1",
                         "channel-folders-v1",
@@ -1009,10 +1084,11 @@ async fn dispatch_part1(
                         // surface reaches the agent; see waits.rs).
                         // Do not announce any of them without a
                         // producer and a test.
-                        // Remote chat content (`remote-chat-content-v1`):
-                        // the `{enabled}` snapshot is a real settings
-                        // section. See src/host_admin.rs.
-                        "remote-chat-content-v1",
+                        // Remote chat content (`remote-chat-content-v1`)
+                        // deliberately NOT announced (fix-1 audit): the
+                        // `{enabled}` snapshot routes stay served
+                        // (src/host_admin.rs), but the capability is
+                        // not advertised until verified end to end.
                         // Round-3 real capabilities (R3-A1–R3-A5): the
                         // `{enabled}` / `{interval, choices}` snapshots
                         // are real settings sections, `shared-tables`
@@ -1247,7 +1323,11 @@ async fn dispatch_part1(
                     return Err(RpcError::new("not_found", "agent not found", 404));
                 }
                 let entry = build_queued_entry(ctx, agent_id, &body)?;
-                let position = openbot_queue::queue::enqueue(agent_id, entry.clone()).await;
+                // A mirror failure is a 500, not a queued receipt for a
+                // delivery a restart would drop (enqueue rolled it back).
+                let position = openbot_queue::queue::enqueue(agent_id, entry.clone())
+                    .await
+                    .map_err(|_| RpcError::host_error("cannot queue the message"))?;
                 ensure_queue_worker(ctx, agent_id).await;
                 let frames = queue_changed_frames(ctx, agent_id).await;
                 let result_body = json!({
@@ -2942,7 +3022,10 @@ async fn dispatch_part3(
         }
         ("POST", ["v1", "agents", agent_id, "queue", "cancel"]) => {
             let delivery_id = queue_delivery_id(&body)?;
-            if !openbot_queue::queue::cancel(agent_id, &delivery_id).await {
+            let cancelled = openbot_queue::queue::cancel(agent_id, &delivery_id)
+                .await
+                .map_err(|_| RpcError::host_error("cannot cancel the queued message"))?;
+            if !cancelled {
                 return Err(RpcError::new("not_found", "queued message not found", 404));
             }
             // Cancelling the head can unblock the line; the worker may have
@@ -2961,7 +3044,10 @@ async fn dispatch_part3(
             // The running turn id is generated inside `send_chat`, so the
             // expected turn cannot be matched here; steer accepts the
             // delivery and moves it to the front of the queued line.
-            if !openbot_queue::queue::steer(agent_id, &delivery_id).await {
+            let steered = openbot_queue::queue::steer(agent_id, &delivery_id)
+                .await
+                .map_err(|_| RpcError::host_error("cannot steer the queued message"))?;
+            if !steered {
                 return Err(RpcError::new("not_found", "queued message not found", 404));
             }
             ensure_queue_worker(ctx, agent_id).await;
@@ -2974,7 +3060,7 @@ async fn dispatch_part3(
             let keep = queue_id_list(&body, "keepAttachmentIds", 10)?;
             let drafts = queue_id_list(&body, "attachmentDraftIds", 10)?;
             let (summaries, draft_ids) = resolve_draft_summaries(ctx, &drafts)?;
-            if !openbot_queue::queue::update(
+            let updated = openbot_queue::queue::update(
                 agent_id,
                 &delivery_id,
                 Some(&text),
@@ -2983,7 +3069,8 @@ async fn dispatch_part3(
                 draft_ids,
             )
             .await
-            {
+            .map_err(|_| RpcError::host_error("cannot update the queued message"))?;
+            if !updated {
                 return Err(RpcError::new("not_found", "queued message not found", 404));
             }
             let frames = queue_changed_frames(ctx, agent_id).await;
@@ -3031,7 +3118,8 @@ async fn dispatch_part3(
                     .await
                 }
                 _ => return Err(invalid_request("action is invalid")),
-            };
+            }
+            .map_err(|_| RpcError::host_error("cannot edit the queued message"))?;
             if !applied {
                 return Err(RpcError::new("not_found", "queued message not found", 404));
             }
@@ -3043,15 +3131,18 @@ async fn dispatch_part3(
         }
         ("POST", ["v1", "agents", agent_id, "queue", "reorder"]) => {
             let delivery_ids = queue_id_list(&body, "deliveryIds", 100)?;
-            openbot_queue::queue::reorder(agent_id, &delivery_ids).await;
+            openbot_queue::queue::reorder(agent_id, &delivery_ids)
+                .await
+                .map_err(|_| RpcError::host_error("cannot reorder the queue"))?;
             ensure_queue_worker(ctx, agent_id).await;
             let frames = queue_changed_frames(ctx, agent_id).await;
             Ok((http_result(200, json!({})), frames))
         }
         // Provider restart hold (queue-hold-v1): the app announces a
         // provider CLI restart and the queue snapshot carries the hold
-        // until the app cancels it. This host has no provider-swap
-        // lifecycle of its own, so the hold lives until
+        // until the app cancels it; while it exists the queue worker
+        // does not claim or drain the line. This host has no
+        // provider-swap lifecycle of its own, so the hold lives until
         // `cancel-restart`; there is no automatic expiry.
         ("POST", ["v1", "agents", agent_id, "providers", "restart"]) => {
             let provider = body
@@ -3066,6 +3157,10 @@ async fn dispatch_part3(
         }
         ("POST", ["v1", "agents", agent_id, "providers", "cancel-restart"]) => {
             queue_hold::clear(agent_id);
+            // The hold really stopped the worker (no claim/drain while
+            // it existed), so clearing it must re-trigger the drain or
+            // the held line would wait for the next enqueue.
+            ensure_queue_worker(ctx, agent_id).await;
             let snapshot = queue_snapshot(agent_id).await;
             let frames = queue_changed_frames(ctx, agent_id).await;
             Ok((http_result(200, snapshot), frames))
@@ -3105,7 +3200,9 @@ async fn dispatch_part3(
                 .filter(|id| is_identifier(id))
                 .ok_or_else(|| invalid_request("agentId is required"))?;
             let delivery_ids = queue_id_list(&body, "deliveryIds", 100)?;
-            openbot_queue::queue::reorder(list_agent, &delivery_ids).await;
+            openbot_queue::queue::reorder(list_agent, &delivery_ids)
+                .await
+                .map_err(|_| RpcError::host_error("cannot reorder the queue"))?;
             let frames = queue_changed_frames(ctx, list_agent).await;
             Ok((http_result(200, json!({})), frames))
         }
@@ -8400,7 +8497,10 @@ mod tests {
         // tool-less generation, `taskId` thread selection) and
         // un-announced `agent-waits-v1` (served, but its producer is
         // the agent's `openbot.await_event` tool, which this host
-        // does not expose): 146 + 2 - 1 = 147.
+        // does not expose): 146 + 2 - 1 = 147. The fix-1 audit then
+        // un-announced `local-servers-v1`, `remote-chat-content-v1`
+        // and `agent-folders-v1` (routes still served, not verified
+        // end to end): 147 - 3 = 144.
         // Round 3 added five producer-backed capabilities (R3-A1–R3-A5):
         // `browsing-memory-v1`, `memory-review-v1`,
         // `claude-user-setup-v1`, `shared-tables-v1`,
@@ -8430,8 +8530,8 @@ mod tests {
         // deliberately added or removed — update it with the audit.
         assert_eq!(
             capabilities.len(),
-            147,
-            "capability count changed (was 147): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
+            144,
+            "capability count changed (was 144): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
         );
         for name in [
             // Protocol-floor markers (no routes by design).
@@ -8453,7 +8553,6 @@ mod tests {
             "channel-task-cancel-v1",
             "email-templates-v1",
             "email-signature-cards-v1",
-            "remote-chat-content-v1",
             "browsing-memory-v1",
             "memory-review-v1",
             "claude-user-setup-v1",
@@ -8484,6 +8583,12 @@ mod tests {
             // Served but producer-less: waits open only through the
             // agent tool this host does not expose (see waits.rs).
             "agent-waits-v1",
+            // Fix-1 un-announced (routes served, not verified end
+            // to end): local servers, remote chat content, agent
+            // folders.
+            "local-servers-v1",
+            "remote-chat-content-v1",
+            "agent-folders-v1",
             // Round-3 honest-400 capabilities (R3-A6, R3-A8, R3-A9).
             "near-wallet-v1",
             "host-key-rotation-v1",
@@ -8675,6 +8780,17 @@ mod tests {
     async fn retried_message_post_is_replayed_instead_of_rerun() {
         let dir = scratch("rpc-idem");
         let ctx = ctx_for(&dir);
+        let request_id = format!("idem-set-{}", new_uuid());
+        // The payload hash is key-order independent (canonical JSON) and
+        // separates different payloads under one request id.
+        assert_eq!(
+            payload_hash(&json!({"b": 1, "a": {"d": 4, "c": 3}})),
+            payload_hash(&json!({"a": {"c": 3, "d": 4}, "b": 1}))
+        );
+        assert_ne!(
+            idempotency_key("r", &json!({"agentId": "a"})),
+            idempotency_key("r", &json!({"agentId": "b"}))
+        );
         // The first set hides "a".
         let first = only_rpc_frame(
             &handle_text(
@@ -8683,7 +8799,7 @@ mod tests {
                 &json!({
                     "version": 2,
                     "type": "request",
-                    "requestId": "idem-set-1",
+                    "requestId": request_id,
                     "operation": "http.request",
                     "payload": {
                         "method": "POST",
@@ -8697,8 +8813,32 @@ mod tests {
             .await,
         );
         assert_eq!(first["result"]["status"], 200);
-        // The retry carries a different body but the same requestId: the cached
-        // frame wins and "b" must not be hidden.
+        // A true retry (same requestId, same payload) replays the cached
+        // frame instead of running again.
+        let replay = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &json!({
+                    "version": 2,
+                    "type": "request",
+                    "requestId": request_id,
+                    "operation": "http.request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/hidden-agents/set",
+                        "body": {"agentId": "a", "hidden": true},
+                        "capabilities": ["capability-baseline-v1"],
+                    },
+                })
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(replay, first, "true retry must return the cached frame");
+        // The same requestId with a *different* body is a different
+        // request (the cache key carries a payload hash): it executes,
+        // so "b" is hidden too instead of silently replaying "a".
         let retry = only_rpc_frame(
             &handle_text(
                 &ctx,
@@ -8706,7 +8846,7 @@ mod tests {
                 &json!({
                     "version": 2,
                     "type": "request",
-                    "requestId": "idem-set-1",
+                    "requestId": request_id,
                     "operation": "http.request",
                     "payload": {
                         "method": "POST",
@@ -8719,7 +8859,7 @@ mod tests {
             )
             .await,
         );
-        assert_eq!(retry, first, "replay must return the cached frame");
+        assert_eq!(retry["result"]["status"], 200, "{retry}");
         let state = only_rpc_frame(
             &handle_text(
                 &ctx,
@@ -8732,11 +8872,12 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let ids: Vec<Option<&str>> = hidden
+        let mut ids: Vec<&str> = hidden
             .iter()
-            .map(|entry| entry.get("agentId").and_then(Value::as_str))
+            .filter_map(|entry| entry.get("agentId").and_then(Value::as_str))
             .collect();
-        assert_eq!(ids, vec![Some("a")]);
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["a", "b"], "both writes must have run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9585,17 +9726,12 @@ mod tests {
         // `/nonexistent-acp-agent` never establishes a session.
         let ctx = ctx_for(&dir);
 
-        let frame = compact_frame(
-            &ctx,
-            "/v1/agent-context/compact",
-            json!({"agentId": agent}),
-        )
-        .await;
+        let frame =
+            compact_frame(&ctx, "/v1/agent-context/compact", json!({"agentId": agent})).await;
         assert_eq!(frame["error"]["status"], 409, "{frame}");
         assert_eq!(frame["error"]["code"], "conflict", "{frame}");
         assert_eq!(
-            frame["error"]["message"],
-            "This agent cannot compact its context now.",
+            frame["error"]["message"], "This agent cannot compact its context now.",
             "{frame}"
         );
 
@@ -9619,12 +9755,8 @@ mod tests {
         )
         .await;
         assert_eq!(hidden["result"]["status"], 200, "{hidden}");
-        let frame = compact_frame(
-            &ctx,
-            "/v1/agent-context/compact",
-            json!({"agentId": agent}),
-        )
-        .await;
+        let frame =
+            compact_frame(&ctx, "/v1/agent-context/compact", json!({"agentId": agent})).await;
         assert_eq!(frame["error"]["status"], 404, "{frame}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9639,12 +9771,8 @@ mod tests {
         // refuse at once (409 wait), never queue behind it. The busy
         // refusal precedes the no-session one, as in the Bun service.
         let _held_turn = ctx.turn.lock().await;
-        let frame = compact_frame(
-            &ctx,
-            "/v1/agent-context/compact",
-            json!({"agentId": agent}),
-        )
-        .await;
+        let frame =
+            compact_frame(&ctx, "/v1/agent-context/compact", json!({"agentId": agent})).await;
         assert_eq!(frame["error"]["status"], 409, "{frame}");
         assert_eq!(
             frame["error"]["message"],
@@ -9672,8 +9800,7 @@ mod tests {
         .await;
         assert_eq!(frame["error"]["status"], 409, "{frame}");
         assert_eq!(
-            frame["error"]["message"],
-            "This agent cannot compact its context now.",
+            frame["error"]["message"], "This agent cannot compact its context now.",
             "{frame}"
         );
         // Archived task: same refusal on this host.
@@ -9764,32 +9891,21 @@ mod tests {
         let messages_path = format!("/v1/agents/{agent}/messages");
 
         // First turn establishes the ACP session.
-        let frame = compact_frame(
-            &ctx,
-            &messages_path,
-            json!({"text": "primeira pergunta"}),
-        )
-        .await;
+        let frame = compact_frame(&ctx, &messages_path, json!({"text": "primeira pergunta"})).await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
         assert!(ctx.acp.session_ready(), "session established by the turn");
 
         // Compact: 200 `{}`, the session is dropped (rotation), the
         // public thread is untouched, and a packet is parked on disk.
-        let frame = compact_frame(
-            &ctx,
-            "/v1/agent-context/compact",
-            json!({"agentId": agent}),
-        )
-        .await;
+        let frame =
+            compact_frame(&ctx, "/v1/agent-context/compact", json!({"agentId": agent})).await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         assert_eq!(frame["result"]["body"], json!({}), "{frame}");
         assert!(!ctx.acp.session_ready(), "compact dropped the session");
         assert_eq!(
             db_query(
                 &dir,
-                &format!(
-                    "SELECT thread_id FROM projection_agents WHERE agent_id = '{agent}';"
-                )
+                &format!("SELECT thread_id FROM projection_agents WHERE agent_id = '{agent}';")
             ),
             "t-main",
             "compact must not rotate the public thread"
@@ -9803,12 +9919,7 @@ mod tests {
         // The next turn carries the packet as a prefix: handoff start,
         // the seeded history, the current-message separator, then the
         // user's text — and only that turn.
-        let frame = compact_frame(
-            &ctx,
-            &messages_path,
-            json!({"text": "segunda pergunta"}),
-        )
-        .await;
+        let frame = compact_frame(&ctx, &messages_path, json!({"text": "segunda pergunta"})).await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
         let prompts = fake_agent_prompts(&dir);
         assert_eq!(prompts.len(), 2, "{prompts:?}");
@@ -9835,12 +9946,7 @@ mod tests {
             !parked[0].exists(),
             "packet mirror removed after the carrying turn"
         );
-        let frame = compact_frame(
-            &ctx,
-            &messages_path,
-            json!({"text": "terceira pergunta"}),
-        )
-        .await;
+        let frame = compact_frame(&ctx, &messages_path, json!({"text": "terceira pergunta"})).await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
         let prompts = fake_agent_prompts(&dir);
         assert_eq!(prompts.len(), 3, "{prompts:?}");
@@ -9859,12 +9965,8 @@ mod tests {
         // Establish the session, then compact to park a packet.
         let frame = compact_frame(&ctx, &messages_path, json!({"text": "oi"})).await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
-        let frame = compact_frame(
-            &ctx,
-            "/v1/agent-context/compact",
-            json!({"agentId": agent}),
-        )
-        .await;
+        let frame =
+            compact_frame(&ctx, "/v1/agent-context/compact", json!({"agentId": agent})).await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
         let parked: Vec<PathBuf> = std::fs::read_dir(dir.join("provider-handoffs"))
             .expect("provider-handoffs dir")
@@ -10788,7 +10890,9 @@ mod tests {
         };
         let entry_id = entry.id.clone();
         let entry_message_id = entry.message_id.clone();
-        openbot_queue::queue::enqueue(&agent, entry).await;
+        openbot_queue::queue::enqueue(&agent, entry)
+            .await
+            .expect("enqueue");
         ensure_queue_worker(&ctx, &agent).await;
 
         // Wait for the failure frame (or the queue to drain, whichever the
@@ -10891,7 +10995,9 @@ mod tests {
             Ok(entry) => entry,
             Err(_) => panic!("second entry must build"),
         };
-        openbot_queue::queue::enqueue(&agent, second).await;
+        openbot_queue::queue::enqueue(&agent, second)
+            .await
+            .expect("enqueue");
         ensure_queue_worker(&ctx, &agent).await;
         // Wait until the worker has claimed the slot before polling
         // `is_busy`, so the not-yet-spawned window cannot read as idle.
