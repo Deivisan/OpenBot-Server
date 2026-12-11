@@ -52,6 +52,10 @@
 //! (default `askWhenBlocked: true`, so `muted: false` on a fresh
 //! install). The Bun's separate per-member mute list
 //! (`CreditAsksMutedStore`) is irrelevant here and is not implemented.
+//! Installs from before the unification may still carry the retired
+//! `media-approval-muted` section (`{"muted": bool}`); `muted/read`
+//! migrates it lazily into `askWhenBlocked` and deletes it (see
+//! `migrate_legacy_media_muted`).
 //! The capability is **not** announced: the offer flow at its core can
 //! never fire here.
 //!
@@ -597,6 +601,12 @@ pub async fn memory_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 /// Bun's separate per-member mute list is not implemented.
 const MEDIA_APPROVAL_CREDITS_SECTION: &str = "media-approval-credits";
 
+/// The retired pre-unification home of the `muted` preference:
+/// `{"muted": bool}`, one flag for the single user. Nothing writes it
+/// any more; `migrate_legacy_media_muted` folds a leftover file into
+/// `MEDIA_APPROVAL_CREDITS_SECTION` and deletes it.
+const MEDIA_APPROVAL_MUTED_LEGACY_SECTION: &str = "media-approval-muted";
+
 /// The four credits-hold actions (`CREDITS_HOLD_ACTIONS` in
 /// `packages/contracts/src/ipc-media-approval.ts`).
 const MEDIA_HOLD_ACTIONS: [&str; 4] = ["continue", "enable", "skip", "mute"];
@@ -711,10 +721,60 @@ pub async fn media_muted(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     Ok(json!({}))
 }
 
+/// Lazily migrate a leftover `media-approval-muted` section
+/// (`{"muted": bool}`) into `askWhenBlocked` in the credits section,
+/// then delete the legacy file. Idempotent and safe to run on every
+/// read: with no legacy section (missing, empty or corrupt file, all
+/// of which `settings::load` reports as `{}`) it returns without
+/// writing anything. An explicit boolean `askWhenBlocked` already in
+/// the credits section wins over the legacy value; the legacy file is
+/// still removed. A legacy section without a boolean `muted` carries
+/// no preference to translate and is only removed. The new value is
+/// written before the legacy file is deleted, so a crash in between
+/// just re-runs the cleanup on the next read. Any write failure is
+/// logged and swallowed — the caller degrades to reading the credits
+/// section as-is and the next read retries.
+async fn migrate_legacy_media_muted(ctx: &Ctx) {
+    let legacy = settings::load(ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION);
+    let Some(legacy) = legacy.as_object().filter(|doc| !doc.is_empty()) else {
+        return;
+    };
+    if let Some(muted) = legacy.get("muted").and_then(Value::as_bool) {
+        // Skip the write entirely when the credits section already
+        // holds an explicit value; the re-check inside `mutate` (under
+        // the section lock) closes the race with a concurrent writer.
+        let explicit = settings::load(ctx, MEDIA_APPROVAL_CREDITS_SECTION)
+            .get("askWhenBlocked")
+            .and_then(Value::as_bool)
+            .is_some();
+        if !explicit {
+            let migrated = settings::mutate(ctx, MEDIA_APPROVAL_CREDITS_SECTION, move |doc| {
+                let root = doc.as_object_mut().expect("settings doc is an object");
+                if root.get("askWhenBlocked").and_then(Value::as_bool).is_none() {
+                    root.insert("askWhenBlocked".to_string(), json!(!muted));
+                }
+                Ok(())
+            })
+            .await;
+            if migrated.is_err() {
+                // Keep the legacy file so the next read retries.
+                eprintln!("rpc: legacy media muted migration failed");
+                return;
+            }
+        }
+    }
+    if settings::remove(ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION).is_err() {
+        eprintln!("rpc: legacy media muted migration failed");
+    }
+}
+
 /// `POST /v1/agent-approvals/media/muted/read`: `{muted}`; `false` on a
 /// fresh install (the Bun default: `askWhenBlocked` is `true`, so asks
-/// are not muted).
+/// are not muted). A leftover legacy `media-approval-muted` section is
+/// migrated into `askWhenBlocked` first (see
+/// `migrate_legacy_media_muted`).
 pub async fn media_muted_read(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
+    migrate_legacy_media_muted(ctx).await;
     let ask_when_blocked = settings::load(ctx, MEDIA_APPROVAL_CREDITS_SECTION)
         .get("askWhenBlocked")
         .and_then(Value::as_bool)
@@ -1591,6 +1651,128 @@ mod tests {
         )
         .await;
         assert_invalid(&frame);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn media_muted_read_migrates_legacy_section() {
+        // Legacy `muted: true` with no credits section: the read
+        // answers muted, writes `askWhenBlocked: false` and deletes
+        // the legacy file; a second read is a no-op.
+        let dir = scratch("agent-settings-media-muted-legacy");
+        let ctx = ctx_for(&dir);
+        settings::save(&ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION, &json!({"muted": true}))
+            .map_err(|e| e.code)
+            .expect("seed legacy section");
+        let legacy_path = dir.join("settings").join("media-approval-muted.json");
+        assert!(legacy_path.exists(), "legacy file seeded");
+
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": true}));
+        assert_eq!(
+            settings::load(&ctx, MEDIA_APPROVAL_CREDITS_SECTION),
+            json!({"askWhenBlocked": false})
+        );
+        assert!(!legacy_path.exists(), "legacy file removed by migration");
+        assert_eq!(
+            settings::load(&ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION),
+            json!({})
+        );
+
+        // Repeated migration is a no-op: same answer, nothing changes.
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": true}));
+        assert_eq!(
+            settings::load(&ctx, MEDIA_APPROVAL_CREDITS_SECTION),
+            json!({"askWhenBlocked": false})
+        );
+        assert!(!legacy_path.exists(), "legacy file stays removed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Legacy `muted: false` translates the other way and preserves
+        // the other credits fields.
+        let dir = scratch("agent-settings-media-muted-legacy-false");
+        let ctx = ctx_for(&dir);
+        settings::save(&ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION, &json!({"muted": false}))
+            .map_err(|e| e.code)
+            .expect("seed legacy section");
+        settings::save(&ctx, MEDIA_APPROVAL_CREDITS_SECTION, &json!({"credits": 10}))
+            .map_err(|e| e.code)
+            .expect("seed credits section");
+
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": false}));
+        assert_eq!(
+            settings::load(&ctx, MEDIA_APPROVAL_CREDITS_SECTION),
+            json!({"credits": 10, "askWhenBlocked": true})
+        );
+        assert!(
+            !dir.join("settings")
+                .join("media-approval-muted.json")
+                .exists(),
+            "legacy file removed by migration"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An explicit `askWhenBlocked` wins over the legacy value; the
+        // legacy file is still removed and the credits section is
+        // left untouched.
+        let dir = scratch("agent-settings-media-muted-legacy-loses");
+        let ctx = ctx_for(&dir);
+        settings::save(&ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION, &json!({"muted": true}))
+            .map_err(|e| e.code)
+            .expect("seed legacy section");
+        settings::save(
+            &ctx,
+            MEDIA_APPROVAL_CREDITS_SECTION,
+            &json!({"askWhenBlocked": true, "credits": 3}),
+        )
+        .map_err(|e| e.code)
+        .expect("seed credits section");
+
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": false}));
+        assert_eq!(
+            settings::load(&ctx, MEDIA_APPROVAL_CREDITS_SECTION),
+            json!({"askWhenBlocked": true, "credits": 3})
+        );
+        assert!(
+            !dir.join("settings")
+                .join("media-approval-muted.json")
+                .exists(),
+            "legacy file removed even when the new value wins"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A legacy section without a boolean `muted` carries no
+        // preference: it is only removed, the default applies and the
+        // credits section is not created.
+        let dir = scratch("agent-settings-media-muted-legacy-corrupt");
+        let ctx = ctx_for(&dir);
+        settings::save(&ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION, &json!({"muted": "yes"}))
+            .map_err(|e| e.code)
+            .expect("seed legacy section");
+
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": false}));
+        assert_eq!(settings::load(&ctx, MEDIA_APPROVAL_CREDITS_SECTION), json!({}));
+        assert!(
+            !dir.join("settings")
+                .join("media-approval-muted.json")
+                .exists(),
+            "corrupt legacy file removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // No legacy section: nothing changes and nothing is written.
+        let dir = scratch("agent-settings-media-muted-no-legacy");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": false}));
+        assert!(
+            !dir.join("settings").exists(),
+            "read without a legacy section writes nothing"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -129,6 +129,19 @@ pub fn save(ctx: &Ctx, section: &str, value: &Value) -> Result<(), RpcError> {
     })
 }
 
+/// Remove one section file (retired sections, migration cleanup).
+/// A missing file is success, so cleanup is idempotent.
+pub fn remove(ctx: &Ctx, section: &str) -> Result<(), RpcError> {
+    match std::fs::remove_file(section_path(ctx, section)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => {
+            eprintln!("rpc: settings remove failed");
+            Err(RpcError::host_error("settings unavailable"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
