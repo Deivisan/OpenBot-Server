@@ -97,9 +97,7 @@ fn set_own_quick_acknowledgement(doc: &mut Value, agent_id: &str, value: bool) {
     let Some(agent) = agent.as_object_mut() else {
         return;
     };
-    let own = agent
-        .entry("own".to_string())
-        .or_insert_with(|| json!({}));
+    let own = agent.entry("own".to_string()).or_insert_with(|| json!({}));
     if !own.is_object() {
         *own = json!({});
     }

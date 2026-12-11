@@ -154,7 +154,11 @@ async fn unread_after(
     if let Some(row) = cursor {
         use std::fmt::Write as _;
         // Writing to a String cannot fail.
-        let _ = write!(condition, " AND ({PAGE_ORDER_KEY}) > ({})", row_key_tuple(row));
+        let _ = write!(
+            condition,
+            " AND ({PAGE_ORDER_KEY}) > ({})",
+            row_key_tuple(row)
+        );
     }
     let rows = sqlite_json_rows(
         ctx,
