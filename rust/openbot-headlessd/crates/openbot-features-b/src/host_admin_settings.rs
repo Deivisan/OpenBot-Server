@@ -47,6 +47,19 @@
 //!
 //! All five capabilities are announced: every route of each file works.
 //!
+//! Event routines (`events-v1`) and webhook tests (`webhook-tests-v1`)
+//! live here too, as honest 400s: the Bun host serves them from its
+//! `HostEventsApi` (`src/main/team-api/route-events.ts`) — a store of
+//! webhook-triggered routines with per-routine secrets, a webhook
+//! receiver and a test-event sender. This host has none of those: its
+//! routines are the recurring scheduler (`projection_agent_routines`,
+//! no secret, no webhook trigger) and there is no webhook ingress at
+//! all, so no event routine can exist to list, save, test or rotate.
+//! The seven `events-v1` routes and the one `webhook-tests-v1` route
+//! therefore answer 400 before the body is read (the same refusal the
+//! Bun makes when its events service is absent), and neither
+//! capability is announced.
+//!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod host_admin_settings` in rpc.rs) so it can reuse the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `emit_event`, `load_agents`).
@@ -365,6 +378,32 @@ pub async fn set_early_access(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
         .and_then(Value::as_bool)
         .unwrap_or(false);
     Ok(early_access_snapshot(early_access))
+}
+
+// ---------------------------------------------------------------------------
+// Event routines (`events-v1`) and webhook tests (`webhook-tests-v1`)
+// ---------------------------------------------------------------------------
+
+/// The single answer of the seven `events-v1` routes
+/// (`POST /v1/admin/events/status`, `/routines/list`, `/routines/save`,
+/// `/routines/delete`, `/routines/test`, `/routines/rotate-secret`,
+/// `/v1/admin/events/activity`): 400 `invalid_request`, with the Bun
+/// `error.backend.eventsUnavailable` message. The body is never
+/// inspected, matching `routeEvents` (the service check comes before
+/// `readJson`). No event routine can exist on this host — see the module
+/// header — so a 200 with an empty list would claim a store that does
+/// not exist. The capability is **not** announced.
+pub fn events_unavailable() -> RpcError {
+    invalid_request("events are unavailable on this host")
+}
+
+/// The single answer of `POST /v1/admin/webhook-tests/send`
+/// (`webhook-tests-v1`): 400 `invalid_request`. Sending a test event
+/// needs the same events service as `events-v1` (`sendTestEvent` in
+/// `routeEvents`), which this host does not have. The capability is
+/// **not** announced.
+pub fn webhook_test_unavailable() -> RpcError {
+    invalid_request("webhook tests are unavailable on this host")
 }
 
 // ---------------------------------------------------------------------------
@@ -693,6 +732,140 @@ mod tests {
         }
 
         assert_eq!(settings::load(&ctx, SECTION_EARLY_ACCESS), json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One test per `events-v1` route: every one is an honest 400,
+    /// whatever the body — empty, garbage or a well-formed routine.
+    #[tokio::test]
+    async fn events_status_is_an_honest_400() {
+        let dir = scratch("host-events-status");
+        let ctx = ctx_for(&dir);
+        for body in [json!({}), json!({"owner": {"kind": "agent", "id": "a1"}})] {
+            let frame = rpc(&ctx, "/v1/admin/events/status", body).await;
+            assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+            assert_eq!(frame["error"]["status"], 400, "{frame}");
+            assert_eq!(
+                frame["error"]["message"], "events are unavailable on this host",
+                "{frame}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn events_list_routines_is_an_honest_400() {
+        let dir = scratch("host-events-list");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/events/routines/list",
+            json!({"owner": {"kind": "agent", "id": "a1"}}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn events_save_routine_is_an_honest_400() {
+        let dir = scratch("host-events-save");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/events/routines/save",
+            json!({
+                "owner": {"kind": "agent", "id": "a1"},
+                "name": "Ping",
+                "instruction": "ping",
+                "active": true,
+                "timezone": "UTC",
+                "trigger": {"kind": "webhook", "eventType": null, "filters": []},
+            }),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn events_delete_routine_is_an_honest_400() {
+        let dir = scratch("host-events-delete");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/events/routines/delete",
+            json!({"id": "r1", "owner": {"kind": "agent", "id": "a1"}}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn events_test_routine_is_an_honest_400() {
+        let dir = scratch("host-events-test");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/events/routines/test",
+            json!({"id": "r1", "owner": {"kind": "agent", "id": "a1"}}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn events_rotate_secret_is_an_honest_400() {
+        let dir = scratch("host-events-rotate");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/events/routines/rotate-secret",
+            json!({"id": "r1", "owner": {"kind": "agent", "id": "a1"}}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn events_activity_is_an_honest_400() {
+        let dir = scratch("host-events-activity");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/events/activity",
+            json!({"owner": {"kind": "agent", "id": "a1"}, "routineId": "r1"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn webhook_test_send_is_an_honest_400() {
+        let dir = scratch("host-webhook-test");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/webhook-tests/send",
+            json!({"id": "r1", "owner": {"kind": "agent", "id": "a1"}}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        assert_eq!(
+            frame["error"]["message"], "webhook tests are unavailable on this host",
+            "{frame}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

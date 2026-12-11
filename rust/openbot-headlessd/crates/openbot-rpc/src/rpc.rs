@@ -201,6 +201,24 @@ use serde_json::{json, Value};
 // Media approval credits (`media-approval-credits-v1`): settings/update
 // over the `media-approval-credits` section. Announced.
 // See src/media_approval_credits.rs.
+// Media approval choice (`media-approval-choice-v1`): `read` is the true
+// empty (`{media: null, hold: null}`), `respond`/`hold` are always 409,
+// `muted` is a real stored preference. Not announced — no media offer can
+// ever be pending without a media engine. See src/agent_settings.rs.
+// Routine check scripts (`routine-check-scripts-v1`): the list is the true
+// empty over the real routine store, remove answers `{routineId}` for a
+// routine that exists. Not announced — no check script can ever be set.
+// See src/agent_settings.rs.
+// Channel picture (`channel-picture-v1`): a known channel has no picture
+// (GET 404), PUT/DELETE are honest 400s (no image store). Not announced.
+// See src/agent_settings.rs.
+// History extent (`history-extent-v1`): the direct-conversation page is an
+// honest 400 (no DM store). Not announced. See src/agent_settings.rs.
+// Dashboard (`dashboard-v1`): honest 400s (no dashboard store). Not
+// announced. See src/host_analytics.rs.
+// Event routines (`events-v1`) and webhook tests (`webhook-tests-v1`):
+// honest 400s (no events service: no webhook routine store, no webhook
+// receiver). Not announced. See src/host_admin_settings.rs.
 // Admin list routes (`/v1/admin/*`, `/v1/usage-credits/list`): honest
 // empty shapes, deliberately not announced — this host has no source for
 // any of them (and provider accounts must never travel to the app).
@@ -232,7 +250,10 @@ use serde_json::{json, Value};
 // Host admin settings (`POST /v1/admin/host/appearance`,
 // `POST /v1/admin/host/personality/update`, `POST /v1/admin/host/identity`):
 // persisted in settings sections, announced — every route of each codec
-// is served. See src/host_admin.rs.
+// is served. Remote chat content (`remote-chat-content-v1`,
+// `POST /v1/host/remote-chat-content` +
+// `POST /v1/admin/host/remote-chat-content/update`) is a real `{enabled}`
+// settings section, announced too. See src/host_admin.rs.
 // Server audit log (`POST /v1/admin/host/audit`): the `server_audit_entries`
 // table in `openbot.db`, written by `agent_access::set`; announced — the
 // codec's only route is served. See src/server_audit.rs.
@@ -951,6 +972,24 @@ async fn dispatch_part1(
                         // `queue-window-v1` (no window trim; see the test
                         // below). Do not announce any of them without a
                         // producer and a test.
+                        // Remote chat content (`remote-chat-content-v1`):
+                        // the `{enabled}` snapshot is a real settings
+                        // section. See src/host_admin.rs.
+                        "remote-chat-content-v1",
+                        // Provider bootstrap (`local-providers`,
+                        // `local-providers-v2`, `local-providers-v3`,
+                        // `open-providers-v1`): the frozen v5–v8 protocol
+                        // files (`team-protocol/v5.ts`–`v8.ts`) attribute
+                        // three routes to each — `GET /v1/agents` (long
+                        // served), `GET /v1/sidebar-layout` (the UI-state
+                        // layout snapshot) and `POST
+                        // /v1/agents/*/duplicate` (a real copy plus its
+                        // layout placement). All three are served, so all
+                        // four are announced.
+                        "local-providers",
+                        "local-providers-v2",
+                        "local-providers-v3",
+                        "open-providers-v1",
                     ],
                     // V10 `absent`: baseline capabilities this host never
                     // serves (host-admin design §5; Bun
@@ -997,6 +1036,18 @@ async fn dispatch_part1(
             threads::delete_agent(ctx, agent_id).await?;
             notify_agents_changed(ctx).await;
             Ok((http_result(204, json!({})), Vec::new()))
+        }
+        // Agent duplication (`POST /v1/agents/<id>/duplicate`, the frozen
+        // v5–v8 route): a real copy of the agent record — same provider,
+        // model, effort, title, description, access and avatar, new id
+        // and thread, `" copy"` name — placed right after the source in
+        // the sidebar layout. 201 `{agent, layout}` (Bun
+        // `route-agents.ts` + `duplication-gate.ts`). Announced through
+        // `local-providers`, `local-providers-v2`,
+        // `local-providers-v3` and `open-providers-v1`.
+        ("POST", ["v1", "agents", agent_id, "duplicate"]) => {
+            let duplicated = duplicate_agent(ctx, agent_id, &body).await?;
+            Ok((http_result(201, duplicated), Vec::new()))
         }
         // Agent instruction files (agent-instructions-v1): read/save the
         // AGENTS.md / CLAUDE.md of the agent's working directory; saves
@@ -1727,6 +1778,15 @@ async fn dispatch_part2(
         // GET is accepted too so a method variance cannot re-open the polling
         // loop. Mutations live on the /set, /actions, /seed and /server
         // subroutes, exactly as in the Bun route modules.
+        // Sidebar layout (`GET /v1/sidebar-layout`, the frozen v5–v8
+        // route): the same UI-state snapshot the sidebar-folders read
+        // returns. Announced through `local-providers`,
+        // `local-providers-v2`, `local-providers-v3` and
+        // `open-providers-v1`.
+        ("GET" | "POST", ["v1", "sidebar-layout"]) => {
+            let state = load_ui_state(ctx);
+            Ok((http_result(200, state_layout_snapshot(&state)), Vec::new()))
+        }
         ("GET" | "POST", ["v1", "sidebar-folders"]) => {
             let state = load_ui_state(ctx);
             Ok((http_result(200, state_layout_snapshot(&state)), Vec::new()))
@@ -3654,6 +3714,73 @@ async fn dispatch_part4(
             http_result(200, media_approval_credits::update(ctx, &body).await?),
             Vec::new(),
         )),
+        // Media approval choice (`media-approval-choice-v1`): `read`
+        // answers the true empty (`{media: null, hold: null}` — no media
+        // offer can be pending without a media engine), `respond`/`hold`
+        // always answer 409, and `muted`/`muted/read` are a real stored
+        // preference. Deliberately not announced — the offer flow at the
+        // core of the capability can never fire on this host.
+        // See src/agent_settings.rs.
+        ("POST", ["v1", "agent-approvals", "media", "read"]) => Ok((
+            http_result(200, agent_settings::media_approval_read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-approvals", "media", "respond"]) => Ok((
+            http_result(
+                200,
+                agent_settings::media_approval_respond(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-approvals", "media", "hold"]) => Ok((
+            http_result(200, agent_settings::media_approval_hold(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-approvals", "media", "muted"]) => Ok((
+            http_result(204, agent_settings::media_muted(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "agent-approvals", "media", "muted", "read"]) => Ok((
+            http_result(200, agent_settings::media_muted_read(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Routine check scripts (`routine-check-scripts-v1`): the list is
+        // the true empty over the real routine store (no routine can
+        // carry a check script here) and remove answers `{routineId}`
+        // for a routine that exists. Deliberately not announced — the
+        // check-script feature itself does not exist on this host.
+        // See src/agent_settings.rs.
+        ("POST", ["v1", "routine-check-scripts"]) => Ok((
+            http_result(
+                200,
+                agent_settings::routine_check_scripts(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "routine-check-scripts", "remove"]) => Ok((
+            http_result(
+                200,
+                agent_settings::routine_check_script_remove(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        // Channel picture (`channel-picture-v1`, `ANY /v1/channels/image`):
+        // a known channel has no picture on this host (no image store),
+        // so GET is a 404 and PUT/DELETE are honest 400s. Deliberately
+        // not announced. See src/agent_settings.rs.
+        ("GET" | "PUT" | "DELETE", ["v1", "channels", "image"]) => Ok((
+            http_result(
+                200,
+                agent_settings::channel_picture(ctx, method, query).await?,
+            ),
+            Vec::new(),
+        )),
+        // History extent (`history-extent-v1`): the direct-conversation
+        // page is an honest 400 — direct messages have no store on this
+        // host. Deliberately not announced. See src/agent_settings.rs.
+        ("GET", ["v1", "direct", "conversations", _member_id, "page"]) => {
+            Err(agent_settings::direct_page_unavailable())
+        }
         ("POST", ["v1", "admin", "providers", "accounts", "list"]) => Ok((
             http_result(200, admin_lists::provider_accounts(ctx, &body).await?),
             Vec::new(),
@@ -4248,6 +4375,46 @@ async fn dispatch_part4(
             http_result(200, host_admin::identity(ctx, &body).await?),
             Vec::new(),
         )),
+        // Remote chat content (`remote-chat-content-v1`): the `{enabled}`
+        // snapshot over the `remote-chat-content` settings section.
+        // Announced — both routes of the codec are served.
+        // See src/host_admin.rs.
+        ("POST", ["v1", "host", "remote-chat-content"]) => Ok((
+            http_result(200, host_admin::remote_chat_content(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "remote-chat-content", "update"]) => Ok((
+            http_result(
+                200,
+                host_admin::remote_chat_content_update(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        // Event routines (`events-v1`): honest 400s — this host has no
+        // events service (no webhook-triggered routine store, no webhook
+        // receiver, no per-routine secrets). Deliberately not announced.
+        // See src/host_admin_settings.rs.
+        ("POST", ["v1", "admin", "events", "status"])
+        | ("POST", ["v1", "admin", "events", "routines", "list"])
+        | ("POST", ["v1", "admin", "events", "routines", "save"])
+        | ("POST", ["v1", "admin", "events", "routines", "delete"])
+        | ("POST", ["v1", "admin", "events", "routines", "test"])
+        | ("POST", ["v1", "admin", "events", "routines", "rotate-secret"])
+        | ("POST", ["v1", "admin", "events", "activity"]) => {
+            Err(host_admin_settings::events_unavailable())
+        }
+        // Webhook tests (`webhook-tests-v1`): an honest 400 — sending a
+        // test event needs the same events service. Deliberately not
+        // announced. See src/host_admin_settings.rs.
+        ("POST", ["v1", "admin", "webhook-tests", "send"]) => {
+            Err(host_admin_settings::webhook_test_unavailable())
+        }
+        // Dashboard (`dashboard-v1`): honest 400s — this host has no
+        // dashboard store (no card producer). Deliberately not announced.
+        // See src/host_analytics.rs.
+        ("POST", ["v1", "dashboard"]) | ("POST", ["v1", "dashboard", "actions"]) => {
+            Err(host_analytics::dashboard_unavailable())
+        }
         // Server audit log (`server-audit-v1`): the newest 500 entries of
         // the `server_audit_entries` table, written by `agent_access::set`.
         // Announced — the codec's only route is served.
@@ -4277,11 +4444,13 @@ async fn dispatch_part4(
             Vec::new(),
         )),
         // Server safe-mode reason (`server-safe-mode-v1`): the reason the
-        // host is in safe mode. GET, not POST — the app and the desktop
-        // safe-mode server both use GET. Served but not announced: this
-        // host never enters safe mode, so the honest answer is a 400.
+        // host is in safe mode. GET is what the app and the desktop
+        // safe-mode server use; POST is what the contract's codec
+        // declares — both answer the same honest 400, because this host
+        // never enters safe mode. Served but not announced: announcing
+        // would claim a feature that cannot fire.
         // See src/host_lifecycle.rs.
-        ("GET", ["v1", "server", "safe-mode"]) => Ok((
+        ("GET" | "POST", ["v1", "server", "safe-mode"]) => Ok((
             http_result(200, host_lifecycle::safe_mode_reason(ctx, &body).await?),
             Vec::new(),
         )),
@@ -5548,6 +5717,274 @@ async fn create_agent(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         return Err(RpcError::host_error("cannot create the agent"));
     }
     Ok(agent)
+}
+
+/// `POST /v1/agents/<id>/duplicate` — a real copy of an agent (Bun
+/// `route-agents.ts` + `agent-store.ts#duplicateAgent`, gated by
+/// `duplication-gate.ts#duplicateAgentIntoLayout`).
+///
+/// The copy takes the source's provider, model, reasoning effort,
+/// title, description, notifications, access, computer-use flag,
+/// backup models and avatar (seed/hue/color/url verbatim — the Bun
+/// copies the avatar file; this host has no avatar files, so the
+/// seed is the avatar). The name follows `duplicateAgentName`: the
+/// trailing `" copy"` / `" copy N"` is stripped, then `" copy"`,
+/// `" copy 2"`, … is appended until the name is unused (80 chars max).
+/// The copy gets a new id, a new thread and its own workspace dir; the
+/// source workspace files are copied best-effort (a failure leaves an
+/// empty workspace rather than failing the duplicate).
+///
+/// The request body is exactly `{operationId}` with a UUID v4
+/// (the frozen v5–v8 decoder rejects anything else). The response is
+/// 201 `{agent, layout}` where `layout` is the sidebar snapshot with
+/// the copy placed right after the source (`placeDuplicateAfter`:
+/// same section as the source, inserted before the next agent of that
+/// section, else directly after the source; revision +1).
+///
+/// Divergences from the Bun, documented, not hidden: memories and
+/// routines are NOT duplicated (the Bun copies both); the copy starts
+/// with no memories and no routines. The operation is not idempotent
+/// across restarts — a repeated `operationId` duplicates again — the
+/// Bun commits the operation id, this host keeps no operation store.
+
+/// A UUID v4: 8-4-4-4-12 hex, version nibble `4`, variant `8`/`9`/`a`/`b`.
+fn is_uuid_v4(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        match index {
+            8 | 13 | 18 | 23 => {
+                if *byte != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if *byte != b'4' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(byte, b'8' | b'9' | b'a' | b'b' | b'A' | b'B') {
+                    return false;
+                }
+            }
+            _ => {
+                if !byte.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The Bun `duplicateAgentName`: strip a trailing `" copy"` /
+/// `" copy N"` (case-insensitive), then append the first free suffix.
+/// Suffix detection runs on the lowercased string but cuts chars from
+/// the original, so a non-ASCII name cannot panic on a byte boundary.
+fn duplicate_agent_name(source_name: &str, existing: &[String]) -> String {
+    let trimmed = source_name.trim().to_string();
+    let lower = trimmed.to_lowercase();
+    let mut base = trimmed.clone();
+    if lower.ends_with(" copy") {
+        let keep = trimmed.chars().count().saturating_sub(5);
+        base = trimmed.chars().take(keep).collect::<String>();
+        base = base.trim_end().to_string();
+    } else if let Some(byte_pos) = lower.rfind(" copy ") {
+        let suffix = &lower[byte_pos + 6..];
+        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            let char_pos = lower[..byte_pos].chars().count();
+            base = trimmed.chars().take(char_pos).collect::<String>();
+            base = base.trim_end().to_string();
+        }
+    }
+    if base.is_empty() {
+        base = trimmed;
+    }
+    let taken: std::collections::HashSet<String> =
+        existing.iter().map(|name| name.to_lowercase()).collect();
+    for index in 1..=501usize {
+        let suffix = if index == 1 {
+            " copy".to_string()
+        } else {
+            format!(" copy {index}")
+        };
+        let keep = 80usize.saturating_sub(suffix.chars().count()).max(1);
+        let candidate = format!(
+            "{}{}",
+            base.chars().take(keep).collect::<String>().trim_end(),
+            suffix
+        );
+        if !taken.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    // Unreachable in practice (501 candidates); fall back to a UUID name.
+    format!("copy {}", new_uuid())
+}
+
+/// Best-effort recursive copy of a directory tree (files only;
+/// symlinks and unreadable entries are skipped, never fatal).
+fn copy_dir_best_effort(from: &Path, to: &Path) {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(to);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let target = to.join(entry.file_name());
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            copy_dir_best_effort(&path, &target);
+        } else if kind.is_file() {
+            let _ = std::fs::copy(&path, &target);
+        }
+    }
+}
+
+/// Place the duplicate in the sidebar layout after its source, like
+/// `placeDuplicateAfter`: the copy inherits the source's section, and
+/// goes before the next agent of that section after the source (or
+/// directly after the source when there is none). The layout revision
+/// increments once, like every sidebar mutation.
+fn place_duplicate_in_layout(ctx: &Ctx, source_id: &str, duplicate_id: &str) -> Value {
+    let mut state = load_ui_state(ctx);
+    let (sections, order, mut assignments, mut agent_order, revision) =
+        layout_parts(state.get("sidebarLayout"));
+    let section = assignments.get(source_id).cloned();
+    agent_order.retain(|id| id != duplicate_id);
+    let insert_at = match agent_order.iter().position(|id| id == source_id) {
+        Some(source_pos) => {
+            let after = agent_order
+                .iter()
+                .skip(source_pos + 1)
+                .position(|id| assignments.get(id) == section.as_ref())
+                .map(|offset| source_pos + 1 + offset)
+                .unwrap_or(source_pos + 1);
+            after
+        }
+        None => agent_order.len(),
+    };
+    agent_order.insert(insert_at, duplicate_id.to_string());
+    match section {
+        Some(section) => {
+            assignments.insert(duplicate_id.to_string(), section);
+        }
+        None => {
+            assignments.remove(duplicate_id);
+        }
+    }
+    let next_revision = revision.saturating_add(1);
+    let layout = build_layout_value(next_revision, &sections, &order, &assignments, &agent_order);
+    if let Some(map) = state.as_object_mut() {
+        map.insert("sidebarLayout".to_string(), layout.clone());
+    }
+    if save_ui_state(ctx, &state).is_err() {
+        eprintln!("rpc: duplicate layout save failed");
+    }
+    layout
+}
+
+async fn duplicate_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Value, RpcError> {
+    // Exactly `{operationId}` with a UUID v4, like the frozen decoder.
+    let operation_id = body
+        .as_object()
+        .filter(|obj| obj.len() == 1)
+        .and_then(|obj| obj.get("operationId"))
+        .and_then(Value::as_str)
+        .filter(|id| is_uuid_v4(id))
+        .ok_or_else(|| invalid_request("operationId must be a UUID v4"))?;
+    let _ = operation_id;
+    let agents = load_agents(ctx).await?;
+    let Some(source) = agents.iter().find(|row| row.id == agent_id) else {
+        return Err(RpcError::new("agent_not_found", "agent not found", 404));
+    };
+    let source_bot = &source.bot;
+    let name = duplicate_agent_name(
+        source_bot
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Agent"),
+        &agents
+            .iter()
+            .filter_map(|row| {
+                row.bot
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect::<Vec<String>>(),
+    );
+    let id = format!("agent-{}", new_uuid());
+    let thread_id = format!("openbot-thread-{id}");
+    let model = source_bot
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let provider = source_bot
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("opencode")
+        .to_string();
+    let now = now_rfc3339_millis();
+    let workspace = ctx.workdir.join("Agents").join(&id);
+    let _ = std::fs::create_dir_all(&workspace);
+    if let Some(source_workspace) = source_bot
+        .get("workspacePath")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+    {
+        copy_dir_best_effort(Path::new(source_workspace), &workspace);
+    }
+    let agent = json!({
+        "id": id,
+        "name": name,
+        "title": source_bot.get("title").and_then(Value::as_str).unwrap_or(""),
+        "description": source_bot.get("description").and_then(Value::as_str).unwrap_or(""),
+        "notifications": source_bot.get("notifications").and_then(Value::as_bool).unwrap_or(true),
+        "provider": provider,
+        "model": model,
+        "reasoningEffort": source_bot.get("reasoningEffort").and_then(Value::as_str).unwrap_or("medium"),
+        "threadId": thread_id,
+        "workspacePath": workspace.to_string_lossy(),
+        "preview": "",
+        "updatedAt": now,
+        "avatarSeed": source_bot.get("avatarSeed").cloned().unwrap_or(Value::Null),
+        "avatarHue": source_bot.get("avatarHue").cloned().unwrap_or(Value::Null),
+        "avatarColor": source_bot.get("avatarColor").cloned().unwrap_or(Value::Null),
+        "avatarUrl": source_bot.get("avatarUrl").cloned().unwrap_or(Value::Null),
+        "access": source_bot.get("access").and_then(Value::as_str).unwrap_or("full"),
+        "computerUse": source_bot.get("computerUse").and_then(Value::as_bool).unwrap_or(true),
+        "backupModels": source_bot.get("backupModels").cloned().unwrap_or(json!({"automatic": true, "order": [{"provider": provider, "model": model}]})),
+    });
+    let script = format!(
+        "BEGIN IMMEDIATE;\n\
+         INSERT INTO projection_threads \n\
+           (thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence) \n\
+         VALUES ({thread}, {agent}, {title}, NULL, {now}, {now}, 0);\n\
+         INSERT INTO projection_agents \n\
+           (agent_id, thread_id, model, updated_at, sort_order, agent_json, last_event_sequence) \n\
+         SELECT {agent}, {thread}, {model}, {now}, \n\
+           COALESCE((SELECT MAX(sort_order) FROM projection_agents), -1) + 1, {json}, 0;\n\
+         COMMIT;\n",
+        thread = sql_lit(&thread_id),
+        agent = sql_lit(&id),
+        title = sql_lit(&name),
+        now = sql_lit(&now),
+        model = sql_lit(&model),
+        json = sql_lit(&agent.to_string()),
+    );
+    if sqlite_exec(ctx, &script).await.is_err() {
+        eprintln!("rpc: duplicate agent failed");
+        return Err(RpcError::host_error("cannot duplicate the agent"));
+    }
+    let layout = place_duplicate_in_layout(ctx, agent_id, &id);
+    Ok(json!({"agent": agent, "layout": layout}))
 }
 
 /// `PATCH /v1/agents/<id>` — profile and runtime edits (name, description,
@@ -10585,6 +11022,183 @@ mod tests {
             "an expired deadline must be reported"
         );
         drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sidebar_layout_read_returns_the_ui_state_snapshot() {
+        let dir = scratch("rpc-sidebar-layout");
+        let ctx = ctx_for(&dir);
+        // Fresh host: the default layout (people/unassigned order,
+        // revision 0).
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("layout-1", "GET", "/v1/sidebar-layout", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let body = &frame["result"]["body"];
+        assert_eq!(body["revision"], 0);
+        assert_eq!(body["order"], json!(["people", "unassigned"]));
+        assert_eq!(body["sections"], json!([]));
+        assert_eq!(body["agentAssignments"], json!({}));
+        assert_eq!(body["agentOrder"], json!([]));
+
+        // POST reads the same snapshot (the Bun handlers are POST-only
+        // reads; GET is accepted too).
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("layout-2", "POST", "/v1/sidebar-layout", json!({})),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        assert_eq!(frame["result"]["body"]["revision"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_agent_copies_the_record_and_places_it_after_the_source() {
+        let dir = scratch("rpc-duplicate");
+        agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+
+        // Create the source through the real route.
+        let created = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-create",
+                    "POST",
+                    "/v1/agents",
+                    json!({"name": "Pesquisador", "description": "Acha coisas"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(created["result"]["status"], 201, "{created}");
+        let source_id = created["result"]["body"]["id"]
+            .as_str()
+            .expect("created id")
+            .to_string();
+        let source_model = created["result"]["body"]["model"].clone();
+
+        // Seed the layout with the source in the agent order.
+        std::fs::write(
+            dir.join("openbot-rust-ui-state.json"),
+            json!({"sidebarLayout": {
+                "revision": 3,
+                "sections": [],
+                "order": ["people", "unassigned"],
+                "agentAssignments": {},
+                "agentOrder": [source_id],
+            }})
+            .to_string(),
+        )
+        .expect("seed ui state");
+
+        let operation = "123e4567-e89b-42d3-a456-426614174000";
+        let duplicated = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-1",
+                    "POST",
+                    &format!("/v1/agents/{source_id}/duplicate"),
+                    json!({"operationId": operation}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(duplicated["result"]["status"], 201, "{duplicated}");
+        let agent = &duplicated["result"]["body"]["agent"];
+        let copy_id = agent["id"].as_str().expect("copy id").to_string();
+        assert_ne!(copy_id, source_id);
+        assert!(copy_id.starts_with("agent-"), "{copy_id}");
+        assert_eq!(agent["name"], "Pesquisador copy");
+        assert_eq!(agent["description"], "Acha coisas");
+        assert_eq!(agent["model"], source_model);
+        assert_eq!(agent["provider"], "opencode");
+        assert_eq!(agent["reasoningEffort"], "medium");
+        assert_ne!(agent["threadId"], created["result"]["body"]["threadId"]);
+        // The copy sits right after the source in the layout, revision +1.
+        let layout = &duplicated["result"]["body"]["layout"];
+        assert_eq!(layout["revision"], 4);
+        assert_eq!(layout["agentOrder"], json!([source_id, copy_id]));
+
+        // A second duplicate of the same source gets "copy 2" — and, like
+        // the Bun's `placeDuplicateAfter`, it goes before the next agent
+        // of the source's section (the first copy), not after it.
+        let duplicated2 = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-2",
+                    "POST",
+                    &format!("/v1/agents/{source_id}/duplicate"),
+                    json!({"operationId": "123e4567-e89b-42d3-a456-426614174001"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(duplicated2["result"]["status"], 201, "{duplicated2}");
+        assert_eq!(
+            duplicated2["result"]["body"]["agent"]["name"],
+            "Pesquisador copy 2"
+        );
+        let copy2_id = duplicated2["result"]["body"]["agent"]["id"]
+            .as_str()
+            .expect("copy2 id");
+        assert_eq!(
+            duplicated2["result"]["body"]["layout"]["agentOrder"],
+            json!([source_id, copy2_id, copy_id])
+        );
+
+        // Unknown source is 404; a malformed operation id is 400.
+        let missing = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-404",
+                    "POST",
+                    "/v1/agents/agent-nope/duplicate",
+                    json!({"operationId": operation}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(missing["error"]["code"], "agent_not_found", "{missing}");
+        assert_eq!(missing["error"]["status"], 404, "{missing}");
+        for body in [
+            json!({}),
+            json!({"operationId": "not-a-uuid"}),
+            json!({"operationId": operation, "extra": 1}),
+        ] {
+            let bad = only_rpc_frame(
+                &handle_text(
+                    &ctx,
+                    "rpc",
+                    &http_request(
+                        &format!("dup-bad-{}", new_uuid()),
+                        "POST",
+                        &format!("/v1/agents/{source_id}/duplicate"),
+                        body,
+                    ),
+                )
+                .await,
+            );
+            assert_eq!(bad["error"]["code"], "invalid_request", "{bad}");
+            assert_eq!(bad["error"]["status"], 400, "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

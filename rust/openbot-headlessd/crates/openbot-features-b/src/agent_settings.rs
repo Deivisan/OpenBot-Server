@@ -33,6 +33,45 @@
 //!   (`agent_exists`), unlike the defaults overview, which also stores ids
 //!   it has never seen.
 //!
+//! Media approval choice (`media-approval-choice-v1`,
+//! `POST /v1/agent-approvals/media/read|respond|hold|muted|muted/read`)
+//! lives here too. The Bun host answers it from the credit-media engine
+//! (`src/main/team-api/route-media-approval-choice.ts`): `read` returns
+//! the pending offer (`{media, hold}`, both null when nothing is
+//! pending), `respond`/`hold` answer it (409 `InactiveAttentionRequest`
+//! when nothing is pending) and `muted`/`muted/read` are a per-member
+//! preference. This host has no media engine — no turn can ever raise a
+//! media offer — so `read` truthfully answers `{media: null,
+//! hold: null}` for a known agent (404 otherwise) and `respond`/`hold`
+//! always answer 409; `muted` is a real stored preference (this host is
+//! single-user, so one flag, not one per member). The capability is
+//! **not** announced: the offer flow at its core can never fire here.
+//!
+//! Routine check scripts (`routine-check-scripts-v1`,
+//! `POST /v1/routine-check-scripts[/remove]`) are answered over the real
+//! routine store: `list` returns the agent's routines that carry a
+//! check script, and this host never sets one — the field is a file
+//! name in the agent workspace's check-script folder, set by the
+//! routine tools and evaluated by the Bun scheduler before scheduled
+//! runs, and neither the setter nor the evaluation exists here — so the
+//! list is always `{routines: []}` for a known agent (404 otherwise).
+//! `remove` answers `{routineId}` for a routine that exists (404
+//! otherwise), matching the Bun route, which succeeds even when the
+//! routine has no check script set. The capability is **not** announced:
+//! the check-script feature itself does not exist on this host.
+//!
+//! Channel picture (`channel-picture-v1`, `ANY /v1/channels/image`) is
+//! answered over the real channel store: an unknown `channelId` is a
+//! 404, and a known channel has no picture — this host stores no
+//! channel images (the Bun keeps them as files and serves the bytes) —
+//! so GET is a 404 and PUT/DELETE are honest 400s. Not announced.
+//!
+//! History extent (`history-extent-v1`,
+//! `GET /v1/direct/conversations/*/page`) is an honest 400: direct
+//! messages between team members have no store on this host (the DM
+//! routes are not served at all), so there is no page to read. Not
+//! announced.
+//!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod agent_settings` in rpc.rs) so it can reuse the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, ...).
@@ -536,6 +575,229 @@ pub async fn memory_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     })
     .await?;
     Ok(memory_snapshot(&doc, &agent_id))
+}
+
+// ---------------------------------------------------------------------------
+// media-approval-choice-v1: /v1/agent-approvals/media/*
+// ---------------------------------------------------------------------------
+
+/// The `muted` preference lives in its own settings section (one flag:
+/// this host is single-user, so there is no per-member mute like the
+/// Bun's `CreditAsksControl`).
+const MEDIA_APPROVAL_MUTED_SECTION: &str = "media-approval-muted";
+
+/// The four credits-hold actions (`CREDITS_HOLD_ACTIONS` in
+/// `packages/contracts/src/ipc-media-approval.ts`).
+const MEDIA_HOLD_ACTIONS: [&str; 4] = ["continue", "enable", "skip", "mute"];
+
+/// No media approval is ever pending on this host (no media engine),
+/// so answering one is always a 409 — the Bun `InactiveAttentionRequest`.
+fn media_approval_inactive() -> RpcError {
+    RpcError::new(
+        "media_approval_inactive",
+        "no media approval is pending for this request",
+        409,
+    )
+}
+
+/// A media-approval request id: a number or a non-empty identifier
+/// string (`isRequestId` in `packages/contracts/src/ipc-bounded-values.ts`).
+fn parse_media_request_id(body: &Value) -> Result<Value, RpcError> {
+    match body.get("requestId") {
+        Some(Value::Number(_)) => Ok(body["requestId"].clone()),
+        Some(Value::String(id)) if !id.is_empty() && id.chars().count() <= 256 => Ok(json!(id)),
+        _ => Err(invalid_request("media approval requestId is invalid")),
+    }
+}
+
+/// `POST /v1/agent-approvals/media/read` `{agentId, requestId}`:
+/// `{media: null, hold: null}` — no media offer can be pending on this
+/// host, so the empty answer is the true one. Unknown agent is 404.
+pub async fn media_approval_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = required_agent_id(body)?;
+    let _request_id = parse_media_request_id(body)?;
+    require_known_agent(ctx, &agent_id).await?;
+    Ok(json!({"media": null, "hold": null}))
+}
+
+/// The media choice the codec requires: a model id, nullable
+/// aspect/resolution, a nullable duration in seconds (1..600) and the
+/// audio flag (`media-approval-choice-v1.ts`). The model id is only
+/// shape-checked: the credit-media model registry does not exist on
+/// this host, so no offer can name a model this host would accept.
+fn parse_media_choice(body: &Value) -> Result<(), RpcError> {
+    let choice = body
+        .get("choice")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_request("media approval choice is invalid"))?;
+    match choice.get("model").and_then(Value::as_str) {
+        Some(model) if !model.is_empty() && model.chars().count() <= 128 => {}
+        _ => return Err(invalid_request("media approval model is invalid")),
+    }
+    for key in ["aspect", "resolution"] {
+        match choice.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= 128 => {}
+            _ => return Err(invalid_request("media approval choice is invalid")),
+        }
+    }
+    match choice.get("duration") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|n| (1..=600).contains(&n)) => {}
+        _ => return Err(invalid_request("media approval duration is invalid")),
+    }
+    if !matches!(choice.get("audio"), Some(Value::Bool(_))) {
+        return Err(invalid_request("media approval audio is invalid"));
+    }
+    Ok(())
+}
+
+/// `POST /v1/agent-approvals/media/respond`: the body is validated like
+/// the Bun (`parseRespondToMediaApprovalInput`, 400 on malformed input)
+/// and the agent must exist (404), but there is never a pending offer
+/// to answer, so the answer is always 409.
+pub async fn media_approval_respond(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = required_agent_id(body)?;
+    let _request_id = parse_media_request_id(body)?;
+    parse_media_choice(body)?;
+    require_known_agent(ctx, &agent_id).await?;
+    Err(media_approval_inactive())
+}
+
+/// `POST /v1/agent-approvals/media/hold`: same shape as `respond` —
+/// validated body, known agent, then 409 because no credits hold can
+/// be pending on this host.
+pub async fn media_approval_hold(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = required_agent_id(body)?;
+    let _request_id = parse_media_request_id(body)?;
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|action| MEDIA_HOLD_ACTIONS.contains(action))
+        .ok_or_else(|| invalid_request("media approval hold action is invalid"))?;
+    let _ = action;
+    require_known_agent(ctx, &agent_id).await?;
+    Err(media_approval_inactive())
+}
+
+/// `POST /v1/agent-approvals/media/muted` `{muted: bool}`: store the
+/// preference. The Bun answers 204 empty; this handler returns `{}` and
+/// the dispatch arm maps it to 204.
+pub async fn media_muted(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let muted = body
+        .get("muted")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid_request("media approval muted is invalid"))?;
+    settings::mutate(ctx, MEDIA_APPROVAL_MUTED_SECTION, move |doc| {
+        doc.as_object_mut()
+            .expect("settings doc is an object")
+            .insert("muted".to_string(), json!(muted));
+        Ok(())
+    })
+    .await?;
+    Ok(json!({}))
+}
+
+/// `POST /v1/agent-approvals/media/muted/read`: `{muted}`; `false` on a
+/// fresh install (the Bun default: asks are not muted).
+pub async fn media_muted_read(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
+    let muted = settings::load(ctx, MEDIA_APPROVAL_MUTED_SECTION)
+        .get("muted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(json!({"muted": muted}))
+}
+
+// ---------------------------------------------------------------------------
+// routine-check-scripts-v1: /v1/routine-check-scripts[/remove]
+// ---------------------------------------------------------------------------
+
+/// `POST /v1/routine-check-scripts` `{agentId}`: `{routines: []}`.
+/// The agent must exist (404, Bun `requireListedAgent`); the list is
+/// always empty because no routine on this host can carry a check
+/// script — see the module header.
+pub async fn routine_check_scripts(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = required_agent_id(body)?;
+    require_known_agent(ctx, &agent_id).await?;
+    Ok(json!({"routines": []}))
+}
+
+/// `POST /v1/routine-check-scripts/remove` `{agentId, routineId}`:
+/// `{routineId}` when the routine exists, 404 when it does not (Bun
+/// `routineGone`). The check script itself is never stored here, so
+/// there is nothing to clear — the route succeeds exactly like the Bun
+/// when the routine has no script set.
+pub async fn routine_check_script_remove(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let agent_id = required_agent_id(body)?;
+    let routine_id =
+        body_id(body, "routineId").ok_or_else(|| invalid_request("routineId is required"))?;
+    require_known_agent(ctx, &agent_id).await?;
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT routine_id FROM projection_agent_routines \
+             WHERE routine_id = {routine} AND agent_id = {agent} LIMIT 1;",
+            routine = sql_lit(&routine_id),
+            agent = sql_lit(&agent_id),
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    if rows.is_empty() {
+        return Err(RpcError::new("not_found", "routine not found", 404));
+    }
+    Ok(json!({"routineId": routine_id}))
+}
+
+// ---------------------------------------------------------------------------
+// channel-picture-v1: ANY /v1/channels/image
+// ---------------------------------------------------------------------------
+
+/// `ANY /v1/channels/image?channelId=&v=`: the channel picture. The
+/// channel must exist (404 `channel not found`, Bun parity); a known
+/// channel has no picture on this host — images are stored as files by
+/// the Bun and this host keeps no image store — so GET is a 404, and
+/// PUT (upload) / DELETE (clear) are honest 400s. The `v` query param
+/// is accepted and ignored: there is no version to match.
+pub async fn channel_picture(
+    ctx: &Ctx,
+    method: &str,
+    query: &[(String, String)],
+) -> Result<Value, RpcError> {
+    let channel_id = query_get(query, "channelId")
+        .filter(|id| !id.is_empty() && id.chars().count() <= 128)
+        .ok_or_else(|| invalid_request("channelId is required"))?;
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT channel_id FROM projection_channels WHERE channel_id = {id} LIMIT 1;",
+            id = sql_lit(&channel_id),
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    if rows.is_empty() {
+        return Err(RpcError::new("not_found", "channel not found", 404));
+    }
+    if method == "GET" {
+        return Err(RpcError::new("not_found", "channel has no picture", 404));
+    }
+    Err(invalid_request(
+        "channel pictures are unavailable on this host",
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// history-extent-v1: GET /v1/direct/conversations/*/page
+// ---------------------------------------------------------------------------
+
+/// The single answer of `GET /v1/direct/conversations/<member>/page`
+/// (`history-extent-v1`): 400 `invalid_request`. Direct messages
+/// between team members have no store on this host — the DM routes are
+/// not served at all — so there is no conversation page to read. The
+/// capability is **not** announced.
+pub fn direct_page_unavailable() -> RpcError {
+    invalid_request("direct messages are unavailable on this host")
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,6 +1363,298 @@ mod tests {
         )
         .await;
         assert_eq!(result_body(&frame)["autoApprove"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One RPC round-trip with an explicit method (the `rpc` helper above
+    /// is POST-only).
+    async fn rpc_method(ctx: &Ctx, method: &str, path: &str, body: Value) -> Value {
+        let request = json!({
+            "version": 2,
+            "type": "request",
+            "requestId": format!("agent-settings-{}", new_uuid()),
+            "operation": "http.request",
+            "payload": {
+                "method": method,
+                "path": path,
+                "body": body,
+                "capabilities": ["capability-baseline-v1"],
+            },
+        });
+        only_rpc_frame(&handle_text(ctx, "rpc", &request.to_string()).await)
+    }
+
+    fn sqlite(dir: &Path, sql: &str) {
+        let status = std::process::Command::new("sqlite3")
+            .arg(dir.join("openbot.db"))
+            .arg(sql)
+            .status()
+            .expect("sqlite3");
+        assert!(status.success(), "sqlite3 failed: {sql}");
+    }
+
+    /// One known agent, one of its routines and one channel, so the
+    /// store-backed routes have something real to resolve against.
+    fn store_fixture(dir: &Path) {
+        sqlite(
+            dir,
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT, updated_at TEXT, agent_json TEXT, sort_order INTEGER); \
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+             '2026-01-05T10:00:00.000Z','{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',1); \
+             CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, \
+             agent_id TEXT NOT NULL); \
+             INSERT INTO projection_agent_routines VALUES ('routine-1','agent-1'); \
+             CREATE TABLE projection_channels (channel_id TEXT PRIMARY KEY, channel_json TEXT); \
+             INSERT INTO projection_channels VALUES ('c-1','{\"id\":\"c-1\"}');",
+        );
+    }
+
+    fn media_choice() -> Value {
+        json!({
+            "model": "image-model-1",
+            "aspect": null,
+            "resolution": null,
+            "duration": null,
+            "audio": false,
+        })
+    }
+
+    #[tokio::test]
+    async fn media_approval_read_is_empty_for_a_known_agent() {
+        let dir = scratch("agent-settings-media-read");
+        store_fixture(&dir);
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/media/read",
+            json!({"agentId": "agent-1", "requestId": "req-1"}),
+        )
+        .await;
+        assert_eq!(result_body(&frame), &json!({"media": null, "hold": null}));
+
+        // Unknown agent is 404; a malformed body is 400.
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/media/read",
+            json!({"agentId": "agent-nope", "requestId": "req-1"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/media/read",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
+        assert_invalid(&frame);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn media_approval_respond_is_409_with_no_pending_offer() {
+        let dir = scratch("agent-settings-media-respond");
+        store_fixture(&dir);
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/media/respond",
+            json!({"agentId": "agent-1", "requestId": "req-1", "choice": media_choice()}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "media_approval_inactive", "{frame}");
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+
+        // Malformed bodies are 400 and never reach the 409.
+        for body in [
+            json!({"agentId": "agent-1", "requestId": "req-1"}),
+            json!({"agentId": "agent-1", "requestId": "req-1", "choice": {}}),
+            json!({"agentId": "agent-1", "requestId": "req-1", "choice": {"model": "", "audio": false}}),
+            json!({"agentId": "agent-1", "requestId": "req-1", "choice": {"model": "m", "duration": 0, "audio": false}}),
+            json!({"agentId": "agent-1", "requestId": "req-1", "choice": {"model": "m", "duration": 601, "audio": false}}),
+            json!({"agentId": "agent-1", "requestId": "req-1", "choice": {"model": "m", "audio": "yes"}}),
+        ] {
+            let frame = rpc(&ctx, "/v1/agent-approvals/media/respond", body).await;
+            assert_invalid(&frame);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn media_approval_hold_is_409_with_no_pending_hold() {
+        let dir = scratch("agent-settings-media-hold");
+        store_fixture(&dir);
+        let ctx = ctx_for(&dir);
+        for action in ["continue", "enable", "skip", "mute"] {
+            let frame = rpc(
+                &ctx,
+                "/v1/agent-approvals/media/hold",
+                json!({"agentId": "agent-1", "requestId": "req-1", "action": action}),
+            )
+            .await;
+            assert_eq!(frame["error"]["code"], "media_approval_inactive", "{frame}");
+            assert_eq!(frame["error"]["status"], 409, "{frame}");
+        }
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/media/hold",
+            json!({"agentId": "agent-1", "requestId": "req-1", "action": "explode"}),
+        )
+        .await;
+        assert_invalid(&frame);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn media_muted_round_trips_with_204() {
+        let dir = scratch("agent-settings-media-muted");
+        let ctx = ctx_for(&dir);
+
+        // Fresh install: not muted.
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": false}));
+
+        // Mute: the Bun answers 204 empty.
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/media/muted",
+            json!({"muted": true}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 204, "expected 204: {frame}");
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": true}));
+        assert_eq!(
+            settings::load(&ctx, MEDIA_APPROVAL_MUTED_SECTION),
+            json!({"muted": true})
+        );
+
+        // Unmute again.
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/media/muted",
+            json!({"muted": false}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 204, "expected 204: {frame}");
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": false}));
+
+        // A non-boolean is 400 and leaves the stored value alone.
+        let frame = rpc(
+            &ctx,
+            "/v1/agent-approvals/media/muted",
+            json!({"muted": "yes"}),
+        )
+        .await;
+        assert_invalid(&frame);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn routine_check_scripts_list_is_empty_and_remove_needs_a_routine() {
+        let dir = scratch("agent-settings-check-scripts");
+        store_fixture(&dir);
+        let ctx = ctx_for(&dir);
+
+        let frame = rpc(
+            &ctx,
+            "/v1/routine-check-scripts",
+            json!({"agentId": "agent-1"}),
+        )
+        .await;
+        assert_eq!(result_body(&frame), &json!({"routines": []}));
+
+        // Unknown agent is 404.
+        let frame = rpc(
+            &ctx,
+            "/v1/routine-check-scripts",
+            json!({"agentId": "agent-nope"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+
+        // Removing the existing routine succeeds (nothing to clear).
+        let frame = rpc(
+            &ctx,
+            "/v1/routine-check-scripts/remove",
+            json!({"agentId": "agent-1", "routineId": "routine-1"}),
+        )
+        .await;
+        assert_eq!(result_body(&frame), &json!({"routineId": "routine-1"}));
+
+        // An unknown routine is 404.
+        let frame = rpc(
+            &ctx,
+            "/v1/routine-check-scripts/remove",
+            json!({"agentId": "agent-1", "routineId": "routine-nope"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "not_found", "{frame}");
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn channel_picture_needs_a_channel_and_has_no_image() {
+        let dir = scratch("agent-settings-channel-picture");
+        store_fixture(&dir);
+        let ctx = ctx_for(&dir);
+
+        // No channelId at all is 400.
+        let frame = rpc_method(&ctx, "GET", "/v1/channels/image", json!({})).await;
+        assert_invalid(&frame);
+
+        // Unknown channel is 404.
+        let frame = rpc_method(
+            &ctx,
+            "GET",
+            "/v1/channels/image?channelId=c-nope",
+            json!({}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "not_found", "{frame}");
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        assert_eq!(frame["error"]["message"], "channel not found", "{frame}");
+
+        // A known channel has no picture: GET is 404.
+        let frame = rpc_method(&ctx, "GET", "/v1/channels/image?channelId=c-1", json!({})).await;
+        assert_eq!(frame["error"]["code"], "not_found", "{frame}");
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        assert_eq!(
+            frame["error"]["message"], "channel has no picture",
+            "{frame}"
+        );
+
+        // PUT/DELETE need an image store this host does not have: 400.
+        for method in ["PUT", "DELETE"] {
+            let frame =
+                rpc_method(&ctx, method, "/v1/channels/image?channelId=c-1", json!({})).await;
+            assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+            assert_eq!(frame["error"]["status"], 400, "{frame}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn direct_conversation_page_is_an_honest_400() {
+        let dir = scratch("agent-settings-direct-page");
+        let ctx = ctx_for(&dir);
+        let frame = rpc_method(
+            &ctx,
+            "GET",
+            "/v1/direct/conversations/member-1/page",
+            json!({}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        assert_eq!(
+            frame["error"]["message"], "direct messages are unavailable on this host",
+            "{frame}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

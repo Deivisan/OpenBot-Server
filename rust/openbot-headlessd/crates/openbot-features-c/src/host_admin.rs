@@ -21,6 +21,17 @@
 //! served. Shapes confirmed against `packages/contracts` (fork-recon §2):
 //! `host-appearance-v1.ts`, `host-personality-v1.ts`, `host-admin-v1.ts`.
 //!
+//! Remote chat content (`remote-chat-content-v1`) lives here too:
+//! `POST /v1/host/remote-chat-content` reads the `{enabled}` snapshot
+//! and `POST /v1/admin/host/remote-chat-content/update` stores it, in
+//! the `remote-chat-content` settings section. Default `enabled: true`
+//! (`DEFAULT_REMOTE_CHAT_CONTENT_PREFERENCE` in
+//! `packages/contracts/src/ipc-remote-chat-content.ts`); the Bun host
+//! keeps the same flag in a preference file and gates remote-chat
+//! delivery on it (`remoteChatContent: () => ...enabled` in
+//! `application-services.ts`). Announced: both routes of the codec are
+//! served.
+//!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod host_admin` in rpc.rs) so it can reuse the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `utf16_len_ok`).
@@ -34,6 +45,7 @@ use serde_json::{json, Value};
 const APPEARANCE_SECTION: &str = "host-appearance";
 const PERSONALITY_SECTION: &str = "host-personality";
 const IDENTITY_SECTION: &str = "host-admin";
+const REMOTE_CHAT_CONTENT_SECTION: &str = "remote-chat-content";
 
 /// The ten server appearance shapes (`SERVER_APPEARANCE_SHAPES`).
 const APPEARANCE_SHAPES: [&str; 10] = [
@@ -192,6 +204,48 @@ fn parse_identity(body: &Value) -> Result<Vec<(String, Value)>, RpcError> {
         }
     }
     Ok(updates)
+}
+
+// ---------------------------------------------------------------------------
+// Remote chat content (`remote-chat-content-v1`)
+// ---------------------------------------------------------------------------
+
+/// The stored flag, defaulting to `true` (the Bun default) when nothing
+/// (or nothing valid) is stored.
+pub fn remote_chat_content_snapshot(ctx: &Ctx) -> Value {
+    let enabled = settings::load(ctx, REMOTE_CHAT_CONTENT_SECTION)
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    json!({"enabled": enabled})
+}
+
+/// `POST /v1/host/remote-chat-content`: answer the `{enabled}`
+/// snapshot. The body is the codec's `empty`; any object is accepted,
+/// like the other settings reads.
+pub async fn remote_chat_content(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
+    Ok(remote_chat_content_snapshot(ctx))
+}
+
+/// `POST /v1/admin/host/remote-chat-content/update`: store
+/// `{enabled: bool}` and echo the snapshot.
+pub async fn remote_chat_content_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let enabled = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid_request("remote chat content enabled is invalid"))?;
+    let saved = settings::mutate(ctx, REMOTE_CHAT_CONTENT_SECTION, move |doc| {
+        doc.as_object_mut()
+            .expect("settings doc is an object")
+            .insert("enabled".to_string(), json!(enabled));
+        Ok(())
+    })
+    .await?;
+    let enabled = saved
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Ok(json!({"enabled": enabled}))
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +501,78 @@ mod tests {
             json!({"serverName": "DeiviCel", "logo": null}),
             "a rejected write must not touch the stored identity"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_chat_content_defaults_to_enabled_and_round_trips() {
+        let dir = scratch("host-admin-remote-chat-content");
+        let ctx = ctx_for(&dir);
+
+        // Fresh install: enabled (the Bun default).
+        let frame = rpc(&ctx, "POST", "/v1/host/remote-chat-content", json!({})).await;
+        assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
+        assert_eq!(frame["result"]["body"], json!({"enabled": true}));
+
+        // Disable; the update echoes the snapshot and the read follows.
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/host/remote-chat-content/update",
+            json!({"enabled": false}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
+        assert_eq!(frame["result"]["body"], json!({"enabled": false}));
+        let frame = rpc(&ctx, "POST", "/v1/host/remote-chat-content", json!({})).await;
+        assert_eq!(frame["result"]["body"], json!({"enabled": false}));
+        assert_eq!(
+            settings::load(&ctx, REMOTE_CHAT_CONTENT_SECTION),
+            json!({"enabled": false})
+        );
+
+        // Back to enabled.
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/host/remote-chat-content/update",
+            json!({"enabled": true}),
+        )
+        .await;
+        assert_eq!(frame["result"]["body"], json!({"enabled": true}));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_chat_content_update_rejects_bad_values() {
+        let dir = scratch("host-admin-remote-chat-content-400");
+        let ctx = ctx_for(&dir);
+
+        for body in [
+            json!(null),
+            json!([]),
+            json!("x"),
+            json!(7),
+            json!({}),
+            json!({"enabled": "yes"}),
+            json!({"enabled": 1}),
+            json!({"enabled": null}),
+        ] {
+            let frame = rpc(
+                &ctx,
+                "POST",
+                "/v1/admin/host/remote-chat-content/update",
+                body.clone(),
+            )
+            .await;
+            assert_eq!(frame["error"]["code"], "invalid_request", "{body}: {frame}");
+            assert_eq!(frame["error"]["status"], 400, "{body}: {frame}");
+        }
+        // Nothing stored: the read still answers the default.
+        let frame = rpc(&ctx, "POST", "/v1/host/remote-chat-content", json!({})).await;
+        assert_eq!(frame["result"]["body"], json!({"enabled": true}));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

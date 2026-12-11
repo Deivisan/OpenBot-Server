@@ -39,6 +39,16 @@
 //! yet means zero counters, and the burst probe must never fail on a
 //! fresh host.
 //!
+//! Dashboard (`dashboard-v1`) lives here too, as an honest 400: the Bun
+//! host serves `POST /v1/dashboard` and `/v1/dashboard/actions` from a
+//! dashboard store (`src/main/team-api/route-dashboard.ts`, cards with
+//! revision, move/resize/remove actions). This host has no dashboard
+//! store — nothing creates dashboard cards (no agent dashboard
+//! producer, no workflow dashboard) — so there is no snapshot to read
+//! and no card to act on. Both routes answer 400 before the body is
+//! read (the same refusal the Bun makes when its dashboard service is
+//! absent), and the capability is **not** announced.
+//!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod host_analytics` in rpc.rs) so it can reuse the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `sqlite_json_rows`, `query_get`,
@@ -493,6 +503,22 @@ pub async fn analytics(
 }
 
 // ---------------------------------------------------------------------------
+// Dashboard (`dashboard-v1`): honest 400, no dashboard store
+// ---------------------------------------------------------------------------
+
+/// The single answer of `POST /v1/dashboard` and
+/// `POST /v1/dashboard/actions` (`dashboard-v1`): 400
+/// `invalid_request`, with the Bun `error.team.dashboardUnsupported`
+/// message. The body is never inspected, matching `routeDashboard`
+/// (the service check comes before `readJson`). See the module header:
+/// this host has no dashboard store, so there is no snapshot to read
+/// and no card to move, resize or remove. The capability is **not**
+/// announced.
+pub fn dashboard_unavailable() -> RpcError {
+    invalid_request("dashboard is unavailable on this host")
+}
+
+// ---------------------------------------------------------------------------
 // Tests (no provider, no network, no agent spawned)
 // ---------------------------------------------------------------------------
 
@@ -500,6 +526,28 @@ pub async fn analytics(
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use openbot_rpc::rpc::handle_text;
+
+    /// One RPC round-trip with a fresh requestId (the idempotency cache is
+    /// process-wide, so reused ids would replay cached frames).
+    async fn rpc(ctx: &Ctx, path: &str, body: Value) -> Value {
+        let request = json!({
+            "version": 2,
+            "type": "request",
+            "requestId": format!("host-analytics-{}", new_uuid()),
+            "operation": "http.request",
+            "payload": {
+                "method": "POST",
+                "path": path,
+                "body": body,
+                "capabilities": ["capability-baseline-v1"],
+            },
+        });
+        let frames = handle_text(ctx, "rpc", &request.to_string()).await;
+        let rpc: Vec<&(String, String)> = frames.iter().filter(|(k, _)| k == "rpc").collect();
+        assert_eq!(rpc.len(), 1, "exactly one rpc frame, got {frames:?}");
+        serde_json::from_str(&rpc[0].1).expect("rpc frame is JSON")
+    }
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir =
@@ -753,5 +801,34 @@ mod tests {
                 assert_eq!(err.status, 400, "case {index}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn dashboard_read_is_an_honest_400() {
+        let dir = scratch("dashboard-read");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(&ctx, "/v1/dashboard", json!({})).await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        assert_eq!(
+            frame["error"]["message"], "dashboard is unavailable on this host",
+            "{frame}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dashboard_actions_is_an_honest_400() {
+        let dir = scratch("dashboard-actions");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/dashboard/actions",
+            json!({"type": "remove", "cardId": "card-1"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

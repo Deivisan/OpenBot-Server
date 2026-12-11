@@ -6320,6 +6320,247 @@ async fn harness_crud_extras(
             key: "",
             extra: None,
         },
+        // Host events (`events-v1`, 7 routes): honest 400s — no events
+        // service on this host. Not announced.
+        RouteCheck {
+            name: "extras-events-status",
+            method: "POST",
+            path: "/v1/admin/events/status".into(),
+            body: json!({}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-events-routines-list",
+            method: "POST",
+            path: "/v1/admin/events/routines/list".into(),
+            body: json!({"owner": {"kind": "agent", "id": agent_id}}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-events-routines-save",
+            method: "POST",
+            path: "/v1/admin/events/routines/save".into(),
+            body: json!({"owner": {"kind": "agent", "id": agent_id}}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-events-routines-delete",
+            method: "POST",
+            path: "/v1/admin/events/routines/delete".into(),
+            body: json!({"id": "r1", "owner": {"kind": "agent", "id": agent_id}}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-events-routines-test",
+            method: "POST",
+            path: "/v1/admin/events/routines/test".into(),
+            body: json!({"id": "r1", "owner": {"kind": "agent", "id": agent_id}}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-events-routines-rotate-secret",
+            method: "POST",
+            path: "/v1/admin/events/routines/rotate-secret".into(),
+            body: json!({"id": "r1", "owner": {"kind": "agent", "id": agent_id}}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-events-activity",
+            method: "POST",
+            path: "/v1/admin/events/activity".into(),
+            body: json!({"owner": {"kind": "agent", "id": agent_id}, "routineId": "r1"}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        // Dashboard (`dashboard-v1`, 2 routes): honest 400s — no
+        // dashboard store. Not announced.
+        RouteCheck {
+            name: "extras-dashboard-read",
+            method: "POST",
+            path: "/v1/dashboard".into(),
+            body: json!({}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-dashboard-actions",
+            method: "POST",
+            path: "/v1/dashboard/actions".into(),
+            body: json!({"type": "remove", "cardId": "card-1"}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        // Routine check scripts (`routine-check-scripts-v1`, 2 routes):
+        // the list is the true empty; remove of an unknown routine is 404.
+        // Not announced.
+        RouteCheck {
+            name: "extras-routine-check-scripts",
+            method: "POST",
+            path: "/v1/routine-check-scripts".into(),
+            body: json!({"agentId": agent_id}),
+            status: 200,
+            key: "routines",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-routine-check-scripts-remove",
+            method: "POST",
+            path: "/v1/routine-check-scripts/remove".into(),
+            body: json!({"agentId": agent_id, "routineId": "routine-nope"}),
+            status: 404,
+            key: "",
+            extra: None,
+        },
+        // Server safe-mode POST (`server-safe-mode-v1`): the contract's
+        // POST answers the same honest 400 as the GET (the host never
+        // enters safe mode). Not announced.
+        RouteCheck {
+            name: "extras-server-safe-mode-post",
+            method: "POST",
+            path: "/v1/server/safe-mode".into(),
+            body: json!({}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        // Webhook tests (`webhook-tests-v1`): honest 400 — no events
+        // service. Not announced.
+        RouteCheck {
+            name: "extras-webhook-tests-send",
+            method: "POST",
+            path: "/v1/admin/webhook-tests/send".into(),
+            body: json!({"id": "r1", "owner": {"kind": "agent", "id": agent_id}}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        // Channel picture (`channel-picture-v1`): no channelId is 400.
+        // Not announced.
+        RouteCheck {
+            name: "extras-channel-picture",
+            method: "GET",
+            path: "/v1/channels/image".into(),
+            body: json!({}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        // History extent (`history-extent-v1`): the direct-conversation
+        // page is an honest 400 — no DM store. Not announced.
+        RouteCheck {
+            name: "extras-history-extent-direct-page",
+            method: "GET",
+            path: "/v1/direct/conversations/member-1/page".into(),
+            body: json!({}),
+            status: 400,
+            key: "",
+            extra: None,
+        },
+        // Media approval choice (`media-approval-choice-v1`, 5 routes):
+        // read is the true empty, respond/hold are 409 (nothing pending),
+        // muted is a real preference. Not announced.
+        RouteCheck {
+            name: "extras-media-approval-read",
+            method: "POST",
+            path: "/v1/agent-approvals/media/read".into(),
+            body: json!({"agentId": agent_id, "requestId": "req-1"}),
+            status: 200,
+            key: "media",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-media-approval-respond",
+            method: "POST",
+            path: "/v1/agent-approvals/media/respond".into(),
+            body: json!({"agentId": agent_id, "requestId": "req-1", "choice": {"model": "m1", "aspect": null, "resolution": null, "duration": null, "audio": false}}),
+            status: 409,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-media-approval-hold",
+            method: "POST",
+            path: "/v1/agent-approvals/media/hold".into(),
+            body: json!({"agentId": agent_id, "requestId": "req-1", "action": "skip"}),
+            status: 409,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-media-approval-muted",
+            method: "POST",
+            path: "/v1/agent-approvals/media/muted".into(),
+            body: json!({"muted": false}),
+            status: 204,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-media-approval-muted-read",
+            method: "POST",
+            path: "/v1/agent-approvals/media/muted/read".into(),
+            body: json!({}),
+            status: 200,
+            key: "muted",
+            extra: None,
+        },
+        // Remote chat content (`remote-chat-content-v1`, 2 routes): the
+        // real `{enabled}` snapshot. Announced.
+        RouteCheck {
+            name: "extras-remote-chat-content",
+            method: "POST",
+            path: "/v1/host/remote-chat-content".into(),
+            body: json!({}),
+            status: 200,
+            key: "enabled",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-remote-chat-content-update",
+            method: "POST",
+            path: "/v1/admin/host/remote-chat-content/update".into(),
+            body: json!({"enabled": true}),
+            status: 200,
+            key: "enabled",
+            extra: None,
+        },
+        // Sidebar layout (`local-providers` family): the real UI-state
+        // snapshot. Announced.
+        RouteCheck {
+            name: "extras-sidebar-layout",
+            method: "GET",
+            path: "/v1/sidebar-layout".into(),
+            body: json!({}),
+            status: 200,
+            key: "revision",
+            extra: None,
+        },
+        // Agent duplication (`local-providers` family): a real copy,
+        // 201 `{agent, layout}`. Announced.
+        RouteCheck {
+            name: "extras-agent-duplicate",
+            method: "POST",
+            path: format!("/v1/agents/{agent_id}/duplicate"),
+            body: json!({"operationId": "123e4567-e89b-42d3-a456-426614174000"}),
+            status: 201,
+            key: "agent",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 
