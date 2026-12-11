@@ -4,6 +4,15 @@
 > (or believed) at that date/commit and may be superseded. Current state:
 > [`README.md`](README.md) index in `docs/` (living vs snapshot), root
 > `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+>
+> **Resolução (2026-12-11, fases 1–3 de correção):** os bloqueadores e "deve corrigir"
+> deste review foram corrigidos nas fases 1 (segurança), 2 (semântica de turno) e 3
+> (estrutura/concorrência/contratos/testes/docs) — branch `rust`, de `f7df765` em diante.
+> Achados do review do Claude: 19/19 `fixed` em `review/claude/findings.json`.
+> Restam, fora de correção de código: compilação/testes no PC do dono, e decisões dele
+> (keystore/rotação, wallet, import apply do instance-transfer, PR `rust`→`main`,
+> settlement de rotinas de canal que exige contrato novo, profile `panic=abort`).
+> Capabilities anunciadas caíram de 147 para **134** por desanúncio honesto.
 
 
 Data: 2026-12-11. Somente leitura, nada compilado/editado/commitado. 7 revisores em paralelo, um por ângulo, sobre o projeto inteiro (8 crates).
