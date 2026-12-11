@@ -4939,8 +4939,8 @@ async fn harness_crud_extras(
             method: "POST",
             path: "/v1/admin/connectors/messaging/overview".into(),
             body: json!({}),
-            status: 200,
-            key: "connections",
+            status: 400,
+            key: "",
             extra: None,
         },
         RouteCheck {

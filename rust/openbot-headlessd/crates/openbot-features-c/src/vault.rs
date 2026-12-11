@@ -128,10 +128,17 @@ mod tests {
             "/v1/admin/vault/import",
         ] {
             let frame = rpc_frame(&ctx, "POST", path, json!({})).await;
-            assert_eq!(frame["result"]["status"], 400, "{frame}");
+            // An `Err(RpcError)` arm answers a top-level error frame, not
+            // an HTTP-status result frame (see `custom_agents.rs`).
+            assert_eq!(frame["error"]["status"], 400, "{frame}");
+            assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
             assert_eq!(
-                frame["result"]["body"]["error"]["message"], "vault is unavailable on this host",
+                frame["error"]["message"], "vault is unavailable on this host",
                 "{frame}"
+            );
+            assert!(
+                frame.get("result").is_none(),
+                "{path} must not claim success: {frame}"
             );
         }
 

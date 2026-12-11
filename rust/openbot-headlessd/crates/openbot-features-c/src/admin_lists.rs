@@ -1,5 +1,6 @@
 //! Admin list routes — probed by the app every sync burst, answered with
-//! honest empty shapes because this host has no source for any of them.
+//! honest empty shapes because this host has no source for any of them —
+//! except `messaging/overview`, which is an honest 400 (see below).
 //!
 //! (The local-servers list used to live here as an empty shape; it now
 //! serves the stored registry from `src/host_files.rs`.)
@@ -15,10 +16,11 @@
 //!   both lists empty: `{"providers": [], "agents": []}`.
 //! - `POST /v1/admin/providers/accounts/usage` (7 probes): same reason —
 //!   no per-account usage is exposed, so `{"limits": []}`.
-//! - `POST /v1/admin/connectors/messaging/overview` (2–3 probes):
-//!   channels/connectors are out of scope; there are no messaging
-//!   connectors on this host, so `{"connections": []}`. The request
-//!   carries `platform`; this host only checks the body is an object.
+//! - `POST /v1/admin/connectors/messaging/overview` (2–3 probes): same
+//!   `connectors-v1` group and same Bun guard as the connector reads in
+//!   `connectors.rs` (round 3, R3-B1 complement): this host has no
+//!   connector subsystem, so the honest answer is 400
+//!   `connectorsUnsupported`, checked before the body is ever read.
 //! - `POST /v1/admin/password-managers/list` (1 probe): the vault is out
 //!   of scope; there are no password managers on this host, so
 //!   `{"managers": []}`.
@@ -73,11 +75,15 @@ pub async fn provider_usage(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
     Ok(json!({"limits": []}))
 }
 
-/// Codec-shaped answer: the messaging connections — none on this host.
+/// The messaging connections — no connector subsystem on this host, so
+/// the honest answer is the Bun guard's 400 `connectorsUnsupported`
+/// (round 3, R3-B1 complement: same `connectors-v1` group and guard as
+/// the connector reads in `connectors.rs`). The subsystem check comes
+/// before any parse: the body is never read.
 pub async fn messaging_overview(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
-    require_object(body, "messaging overview")?;
-    Ok(json!({"connections": []}))
+    let _ = body;
+    Err(crate::connectors::connectors_unavailable())
 }
 
 /// Codec-shaped answer: the password managers — none on this host.
@@ -142,8 +148,10 @@ mod tests {
         &frame["result"]["body"]
     }
 
-    /// (route, expected honest-empty body) for every route in this module.
-    const CASES: [(&str, &str); 6] = [
+    /// (route, expected honest-empty body) for every 200 route in this
+    /// module. `messaging/overview` is not here: it is an honest 400
+    /// (see `messaging_overview_answers_honest_400`).
+    const CASES: [(&str, &str); 5] = [
         ("/v1/admin/skills/list", r#"[]"#),
         ("/v1/usage-credits/list", r#"{"accounts": []}"#),
         (
@@ -151,10 +159,6 @@ mod tests {
             r#"{"providers": [], "agents": []}"#,
         ),
         ("/v1/admin/providers/accounts/usage", r#"{"limits": []}"#),
-        (
-            "/v1/admin/connectors/messaging/overview",
-            r#"{"connections": []}"#,
-        ),
         ("/v1/admin/password-managers/list", r#"{"managers": []}"#),
     ];
 
@@ -186,6 +190,46 @@ mod tests {
                 );
                 assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
             }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `messaging/overview` is the same `connectors-v1` read as the ones
+    /// in `connectors.rs` (round 3, R3-B1 complement): no connector
+    /// subsystem on this host, so it is an honest 400 — checked before
+    /// the body is ever read, so a well-formed body, a malformed one,
+    /// and a body carrying a token all get the same answer.
+    #[tokio::test]
+    async fn messaging_overview_answers_honest_400() {
+        let dir = scratch("admin-lists-messaging-overview-400");
+        let ctx = ctx_for(&dir);
+
+        for body in [
+            json!({}),
+            json!({"platform": "discord"}),
+            json!(null),
+            json!([]),
+            json!("x"),
+            json!(7),
+            json!({"token": "token"}),
+        ] {
+            let frame = rpc(
+                &ctx,
+                "/v1/admin/connectors/messaging/overview",
+                body.clone(),
+            )
+            .await;
+            assert_eq!(frame["error"]["status"], 400, "{body}: {frame}");
+            assert_eq!(frame["error"]["code"], "invalid_request", "{body}: {frame}");
+            assert_eq!(
+                frame["error"]["message"], "connectors are unavailable on this host",
+                "{body}: {frame}"
+            );
+            assert!(
+                frame.get("result").is_none(),
+                "{body} must not claim success: {frame}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
