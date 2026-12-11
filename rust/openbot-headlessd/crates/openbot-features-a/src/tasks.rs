@@ -1243,9 +1243,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// While the turn lock is held (busy agent), `start` still creates
-    /// the task — state `queued` — and `send` answers the queued
-    /// receipt mirrored from the queue snapshot.
+    /// While the agent is busy (a queued delivery ahead, worker
+    /// parked on the held thread lane), `start` still creates the
+    /// task — state `queued` — and `send` answers the queued receipt
+    /// mirrored from the queue snapshot.
     #[tokio::test]
     async fn start_and_send_queue_while_the_turn_is_busy() {
         let dir = scratch("tasks-queued");
@@ -1263,7 +1264,13 @@ mod tests {
             ),
             ""
         );
-        let _held_turn = ctx.turn.lock().await;
+        let _held_turn = try_acquire_thread_lane(&agent, &agent).expect("lane free");
+        let parked =
+            build_queued_entry(&ctx, &agent, &json!({"text": "na frente"})).expect("queued entry");
+        openbot_queue::queue::enqueue(&agent, parked)
+            .await
+            .expect("enqueue parked entry");
+        ensure_queue_worker(&ctx, &agent).await;
 
         let frame = rpc_frame(
             &ctx,
@@ -1292,15 +1299,15 @@ mod tests {
         );
         let deliveries = receipt["deliveries"].as_array().expect("deliveries");
         assert_eq!(deliveries[0]["status"], "queued", "{frame}");
-        assert_eq!(deliveries[0]["position"], 2, "{frame}");
+        assert_eq!(deliveries[0]["position"], 3, "{frame}");
         // The receipt mirrors the queue snapshot entry.
         let snapshot = openbot_queue::queue::snapshot(&agent).await;
         assert_eq!(
-            snapshot["deliveries"][1]["id"], deliveries[0]["id"],
+            snapshot["deliveries"][2]["id"], deliveries[0]["id"],
             "{frame}"
         );
         assert_eq!(
-            snapshot["deliveries"][1]["messageId"], receipt["messageId"],
+            snapshot["deliveries"][2]["messageId"], receipt["messageId"],
             "{frame}"
         );
 

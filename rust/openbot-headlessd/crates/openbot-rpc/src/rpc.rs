@@ -5093,13 +5093,10 @@ fn http_result(status: u64, body: Value) -> Value {
 /// through the async path; the guard only fires when the loop did not reach
 /// that point.
 
-/// Per-turn deadline for a queued turn, derived from the same body
-/// knobs `send_chat` reads (`timeout_s`/`timeout`/`timeoutSec`, default
-/// `DEFAULT_TIMEOUT_S`, cap `MAX_TIMEOUT_S`) plus one extra turn
-/// allowance: `Acp::prompt` internally retries ONCE after a transport
-/// restart with the same per-attempt timeout, so a single
-/// `MAX_TIMEOUT_S` deadline could cut a healthy long turn mid-retry.
-/// Doubling the cap is the file's existing constants, not a new number.
+/// Per-turn deadline for a queued turn: only an explicit body timeout
+/// (`timeout_s`/`timeout`/`timeoutSec`, cap `MAX_TIMEOUT_S`) creates
+/// one, doubled so the prompt's own timeout plus one transport retry
+/// can unwind first. No explicit timeout means no deadline.
 
 /// Drains already-buffered events-channel frames looking for the turn id
 /// the turn reported itself (`turn-started` is emitted live before the
@@ -10297,9 +10294,9 @@ mod tests {
         let ctx = ctx_for(&dir);
         // A queued delivery for THIS agent blocks the clear (409, like
         // compact): rotating the thread would land the queued message
-        // in the fresh chat. Holding the turn lock parks the queue
+        // in the fresh chat. Holding the thread lane parks the queue
         // worker so the delivery stays queued deterministically.
-        let _held_turn = ctx.turn.lock().await;
+        let _held_turn = try_acquire_thread_lane(&agent, "t-busy").expect("lane free");
         let posted = only_rpc_frame(
             &handle_text(
                 &ctx,
@@ -10462,10 +10459,10 @@ mod tests {
         let agent = format!("agent-compact-{}", new_uuid());
         compact_fixture_db(&dir, &agent);
         let ctx = ctx_for(&dir);
-        // Holding the turn lock is a turn in flight: compact must
+        // Holding the thread lane is a turn in flight: compact must
         // refuse at once (409 wait), never queue behind it. The busy
         // refusal precedes the no-session one, as in the Bun service.
-        let _held_turn = ctx.turn.lock().await;
+        let _held_turn = try_acquire_thread_lane(&agent, "t-main").expect("lane free");
         let frame =
             compact_frame(&ctx, "/v1/agent-context/compact", json!({"agentId": agent})).await;
         assert_eq!(frame["error"]["status"], 409, "{frame}");
@@ -11138,9 +11135,9 @@ mod tests {
 
     #[tokio::test]
     async fn queue_routes_enqueue_edit_steer_reorder_and_cancel() {
-        // Holding the turn lock forces `messages` posts onto the queue
-        // (and keeps the worker parked before it can mark anything
-        // running), so every assertion below is deterministic.
+        // Holding the thread lane forces `messages` posts onto the
+        // queue (and keeps the worker parked before it can mark
+        // anything running), so every assertion below is deterministic.
         let dir = scratch("rpc-queue");
         let agent = format!("agent-{}", new_uuid());
         let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
@@ -11153,7 +11150,7 @@ mod tests {
         ))
         .expect("seed queue fixture");
         let ctx = ctx_for(&dir);
-        let _held_turn = ctx.turn.lock().await;
+        let _held_turn = try_acquire_thread_lane(&agent, &agent).expect("lane free");
         let rid = |label: &str| format!("queue-{label}-{}", new_uuid());
         let queue_path = format!("/v1/agents/{agent}/queue");
 
@@ -11410,7 +11407,7 @@ mod tests {
         ))
         .expect("seed queue-hold fixture");
         let ctx = ctx_for(&dir);
-        let _held_turn = ctx.turn.lock().await;
+        let _held_turn = try_acquire_thread_lane(&agent, &agent).expect("lane free");
         let rid = |label: &str| format!("queue-hold-{label}-{}", new_uuid());
         let queue_path = format!("/v1/agents/{agent}/queue");
         let restart_path = format!("/v1/agents/{agent}/providers/restart");
@@ -12681,7 +12678,7 @@ mod tests {
     async fn queued_turn_deadline_reports_a_turn_blocked_on_the_lock() {
         let dir = scratch("rpc-queued-deadline");
         let ctx = ctx_for(&dir);
-        let held = ctx.turn.clone().lock_owned().await;
+        let held = try_acquire_thread_lane("agent-deadline", "agent-deadline").expect("lane free");
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             run_queued_turn(&ctx, "agent-deadline", &json!({"text": "hi"}), Some(0), 0),
@@ -13433,7 +13430,7 @@ mod tests {
         let agent = format!("agent-{}", new_uuid());
         seed_dispatch_agent(&dir, &agent);
         let ctx = ctx_for(&dir);
-        let _held_turn = ctx.turn.lock().await;
+        let _held_turn = try_acquire_thread_lane(&agent, &format!("t-{agent}")).expect("lane free");
         let request_id = format!("queued-{}", new_uuid());
         let body = json!({"text": "oi, fila", "clientMessageId": "client-queued-1"});
         let path = format!("/v1/agents/{agent}/messages");
@@ -13710,7 +13707,7 @@ mod tests {
 
         // Queue work for the agent (worker parked on the held lock):
         // phase and provider state move with the queue, not a constant.
-        let _held_turn = ctx.turn.lock().await;
+        let _held_turn = try_acquire_thread_lane(&agent, &format!("t-{agent}")).expect("lane free");
         let posted = only_rpc_frame(
             &handle_text(
                 &ctx,

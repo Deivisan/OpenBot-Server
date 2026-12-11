@@ -42,11 +42,6 @@ pub const MAX_JSON_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 pub const MAX_TEXT_CHARS: usize = 100_000;
 
-/// Legacy default kept for callers that still name it. Chat turns no
-/// longer default to a hard timeout (the Bun host has none); see
-/// [`explicit_turn_timeout`].
-pub const DEFAULT_TIMEOUT_S: u64 = 180;
-
 /// Safety ceiling for an explicit per-request turn timeout: 24 h. A
 /// request may ask for less; nothing may hold a turn gate longer.
 pub const MAX_TIMEOUT_S: u64 = 24 * 60 * 60;
@@ -412,6 +407,15 @@ fn thread_lane_gate(agent_id: &str, thread_id: &str) -> Arc<tokio::sync::Mutex<(
 /// Try to hold one thread lane without waiting (the compact path:
 /// render + scoped reset must not interleave with a turn starting on
 /// the same thread). `None` means a turn holds or awaits the lane.
+/// Wait until one agent/thread lane is free, then release it. The
+/// queue worker waits here before marking an entry running, so the
+/// snapshot never shows `running` for a turn still queued behind
+/// another turn on the same lane; `send_chat` re-acquires the lane
+/// itself as part of its gates.
+pub async fn wait_thread_lane(agent_id: &str, thread_id: &str) {
+    let _guard = thread_lane_gate(agent_id, thread_id).lock_owned().await;
+}
+
 pub fn try_acquire_thread_lane(
     agent_id: &str,
     thread_id: &str,

@@ -35,8 +35,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use openbot_core::{
-    emit_event, event_frame, frame_turn_id, resolve_thread, send_chat_marking_turn_acquired, Ctx,
-    RpcError, SentChat, MAX_TIMEOUT_S,
+    emit_event, event_frame, frame_turn_id, resolve_thread, send_chat_marking_turn_acquired,
+    wait_thread_lane, Ctx, RpcError, SentChat, MAX_TIMEOUT_S,
 };
 use openbot_signal::signal::Payload;
 use openbot_signal::text_frames::text_frames;
@@ -235,15 +235,12 @@ pub async fn run_queued_turn(
     };
     // Expiry cancels only this agent/thread scope, never another
     // agent's turn on the shared process.
-    let thread_id = body
-        .get("threadId")
-        .and_then(Value::as_str)
+    let thread_id = resolve_thread(ctx, agent)
+        .await
+        .ok()
+        .flatten()
         .filter(|thread| !thread.is_empty())
-        .map(str::to_string);
-    let thread_id = match thread_id {
-        Some(thread) => Some(thread),
-        None => resolve_thread(ctx, agent).await.ok().flatten(),
-    };
+        .unwrap_or_else(|| agent.to_string());
     let acp_cancel = ctx.acp.clone();
     let agent_owned = agent.to_string();
     run_turn_task(
@@ -256,7 +253,7 @@ pub async fn run_queued_turn(
             let agent = agent_owned.clone();
             let thread = thread_id.clone();
             async move {
-                let _ = acp.cancel_scope(&agent, thread.as_deref()).await;
+                let _ = acp.cancel_scope(&agent, Some(&thread)).await;
             }
         },
         // No process kill: other scopes share the agent process. The
@@ -475,10 +472,19 @@ pub async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
                 std::mem::forget(guard);
                 break;
             };
-            // No global turn lock to wait on: `send_chat`'s scoped
-            // gates serialise this agent/thread and bound host-wide
-            // concurrency, so the entry is claimed as soon as the
-            // worker picks it up.
+            // Wait for this agent/thread's lane before marking the
+            // entry running, so the snapshot never shows `running`
+            // for a turn still queued behind another turn on the
+            // same lane. `send_chat` re-acquires the lane in its
+            // gates; the brief release is safe because new posts see
+            // the busy queue and enqueue behind this worker.
+            let thread_id = resolve_thread(&ctx, &agent)
+                .await
+                .ok()
+                .flatten()
+                .filter(|thread| !thread.is_empty())
+                .unwrap_or_else(|| agent.clone());
+            wait_thread_lane(&agent, &thread_id).await;
             if !crate::queue::mark_running(&agent, &entry.id).await {
                 continue;
             }
@@ -831,7 +837,8 @@ mod tests {
     async fn waiting_on_the_turn_lock_leaves_the_flag_unset() {
         let dir = scratch_dir("queued");
         let ctx = test_ctx(&dir);
-        let held = ctx.turn.clone().lock_owned().await;
+        let held = openbot_core::try_acquire_thread_lane("agent-queued", "agent-queued")
+            .expect("lane free");
         let flag = Arc::new(AtomicBool::new(false));
         let task = {
             let ctx = ctx.clone();
@@ -873,10 +880,11 @@ mod tests {
         // Hold the turn lock so the spawned turn can never start its
         // prompt; deadline and grace are both zero, so it expires while
         // still queued behind this guard.
-        let held = ctx.turn.clone().lock_owned().await;
+        let held = openbot_core::try_acquire_thread_lane("agent-timeout", "agent-timeout")
+            .expect("lane free");
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            run_queued_turn(&ctx, "agent-timeout", &json!({ "text": "hi" }), 0, 0),
+            run_queued_turn(&ctx, "agent-timeout", &json!({ "text": "hi" }), Some(0), 0),
         )
         .await
         .expect("the deadline path must not hang");
