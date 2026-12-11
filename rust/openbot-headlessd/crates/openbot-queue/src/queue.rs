@@ -153,7 +153,7 @@ async fn hydrated_state<'a>(
                     state.entries = loaded;
                 }
             }
-            Err(()) => eprintln!("queue: hydration failed; keeping memory only"),
+            Err(_) => eprintln!("queue: hydration failed; keeping memory only"),
         }
     }
     state

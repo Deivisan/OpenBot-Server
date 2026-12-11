@@ -16,6 +16,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use openbot_core::SqliteError;
 use serde_json::{json, Value};
 
 use crate::queue::QueuedMessage;
@@ -66,7 +67,7 @@ fn db_file() -> PathBuf {
 /// Reads and writes share the core's persistent-connection helpers; the
 /// connection carries a 5 s busy timeout, so a concurrent host write
 /// waits the lock out instead of failing on the spot.
-async fn run_read(query: String) -> Result<Vec<Value>, ()> {
+async fn run_read(query: String) -> Result<Vec<Value>, SqliteError> {
     let db = db_file();
     let joined = tokio::time::timeout(
         openbot_core::SQLITE_READ_TIMEOUT,
@@ -77,16 +78,18 @@ async fn run_read(query: String) -> Result<Vec<Value>, ()> {
     .await;
     // `joined` nests three levels: timeout `Elapsed`, the blocking
     // task's `JoinError`, then the helper's `Result<Vec<Value>, SqliteError>`.
+    // Same collapse as `sqlite_exec` in the core: the helper's error
+    // propagates, timeout and `JoinError` map to the same named error.
     match joined {
-        Ok(Ok(Ok(rows))) => Ok(rows),
+        Ok(Ok(result)) => result,
         _ => {
             eprintln!("queue: sqlite read failed");
-            Err(())
+            Err(SqliteError)
         }
     }
 }
 
-async fn run_write(script: String) -> Result<(), ()> {
+async fn run_write(script: String) -> Result<(), SqliteError> {
     let db = db_file();
     let joined = tokio::time::timeout(
         openbot_core::SQLITE_WRITE_TIMEOUT,
@@ -97,15 +100,15 @@ async fn run_write(script: String) -> Result<(), ()> {
     .await;
     // Same three-level nesting as `run_read` (see above).
     match joined {
-        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(result)) => result,
         _ => {
             eprintln!("queue: sqlite write failed");
-            Err(())
+            Err(SqliteError)
         }
     }
 }
 
-async fn ensure_schema() -> Result<(), ()> {
+async fn ensure_schema() -> Result<(), SqliteError> {
     if SCHEMA_READY.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -198,7 +201,7 @@ fn queued_from_row(row: &Value) -> QueuedMessage {
 /// per process by `queue.rs`; any error means "no mirror", and the
 /// in-memory queue stays authoritative. A host with no database yet reads
 /// as empty instead of creating one just to answer a snapshot.
-pub async fn load(agent_id: &str) -> Result<Vec<QueuedMessage>, ()> {
+pub async fn load(agent_id: &str) -> Result<Vec<QueuedMessage>, SqliteError> {
     if !db_file().is_file() {
         return Ok(Vec::new());
     }
@@ -217,7 +220,7 @@ pub async fn load(agent_id: &str) -> Result<Vec<QueuedMessage>, ()> {
 /// Inserts one pending delivery. The stored position is greater than every
 /// position already stored for the agent, so a reload keeps insertion order
 /// even after finished deliveries left holes in the column.
-pub async fn insert(agent_id: &str, entry: &QueuedMessage) -> Result<(), ()> {
+pub async fn insert(agent_id: &str, entry: &QueuedMessage) -> Result<(), SqliteError> {
     ensure_schema().await?;
     let script = format!(
         "INSERT OR REPLACE INTO projection_queue_deliveries \
@@ -244,7 +247,7 @@ pub async fn insert(agent_id: &str, entry: &QueuedMessage) -> Result<(), ()> {
 /// Updates the editable columns of one delivery (queue/update and the
 /// queue/edit actions). The position is left alone: only a reorder decides
 /// the stored order.
-pub async fn update(agent_id: &str, entry: &QueuedMessage) -> Result<(), ()> {
+pub async fn update(agent_id: &str, entry: &QueuedMessage) -> Result<(), SqliteError> {
     ensure_schema().await?;
     let script = format!(
         "UPDATE projection_queue_deliveries SET text = {text}, \
@@ -263,7 +266,7 @@ pub async fn update(agent_id: &str, entry: &QueuedMessage) -> Result<(), ()> {
 }
 
 /// Removes one delivery row (idempotent: `finish` may beat `cancel`).
-pub async fn delete(agent_id: &str, delivery_id: &str) -> Result<(), ()> {
+pub async fn delete(agent_id: &str, delivery_id: &str) -> Result<(), SqliteError> {
     ensure_schema().await?;
     run_write(format!(
         "DELETE FROM projection_queue_deliveries WHERE agent_id = {} AND delivery_id = {};",
@@ -274,7 +277,10 @@ pub async fn delete(agent_id: &str, delivery_id: &str) -> Result<(), ()> {
 }
 
 /// Rewrites the stored order after a steer/reorder, one transaction.
-pub async fn save_positions(agent_id: &str, entries: &[QueuedMessage]) -> Result<(), ()> {
+pub async fn save_positions(
+    agent_id: &str,
+    entries: &[QueuedMessage],
+) -> Result<(), SqliteError> {
     if entries.is_empty() {
         return Ok(());
     }
