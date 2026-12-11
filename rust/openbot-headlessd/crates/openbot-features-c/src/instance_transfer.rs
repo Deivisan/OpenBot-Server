@@ -70,7 +70,39 @@
 //!   creates agents, routines, memories and files from an uploaded
 //!   archive, which is a trust decision, not just missing code.
 //!
-//! Export/summary hardening (round-3 review FX-C): a symlinked skill
+//! Export/summary hardening (S3, defense in depth): the stored
+//! `workspacePath` is untrusted input, so before any walk it is
+//! canonicalized and refused when it is, contains, or sits inside
+//! host state — the userData directory (except the agent's own
+//! designated `workspaces/<id>` / `agents/<id>` subtree), the host
+//! home itself or an ancestor of it, a sensitive home subtree
+//! (`.config`, `.ssh`, `.gnupg`, `.aws`, …), another agent's
+//! `~/OpenBot/Agents/<id>` folder, or a system root (`/etc`,
+//! `/root`, `/proc`, `/sys`, `/dev`). A blanket refusal of every
+//! path inside home would break the default agent workspace
+//! (`~/OpenBot/Agents/<id>`) and ordinary project folders, so home
+//! descendants are refused only where they are dangerous; userData
+//! descendants get no such allowance outside the designated
+//! subtree. The lexical (symlink-unresolved) path is checked too,
+//! so a stored path pointing into userData is refused even when a
+//! symlink would resolve it elsewhere, and a symlink resolving
+//! into host state is refused by the canonical check. Export
+//! refuses with a 400 naming the agent; the summary folds a refused
+//! workspace to zero counts, like a missing one, so it leaks not
+//! even file counts of host state. On top of that, the archive-path
+//! denylist (`is_unsafe_archive_path`) excludes credential-shaped
+//! names at any depth, and every exported entry's bytes are
+//! scanned for obvious secret patterns (`contains_secret_pattern`:
+//! PEM private keys, known token prefixes, JWTs, bearer tokens and
+//! credential assignments with long values) with a fail-closed 400
+//! naming the entry — never a silent exclusion, which would ship
+//! an incomplete package, and never a manifest warning field, which
+//! the v1 manifest schema does not define. The scan is a last line
+//! of defense, not a guarantee: a secret in an unrecognized shape
+//! can still pass, which is why the workspace guard and the
+//! denylist come first.
+//!
+//! Earlier hardening (round-3 review FX-C): a symlinked skill
 //! root must canonicalize inside the workspace and the avatar must
 //! canonicalize inside `avatars/agents/<validated-id>/` under
 //! userData, so neither can pull `settings`/`opencode.json` (or any
@@ -145,13 +177,17 @@ pub async fn summary(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
         // stored path to 512 chars, so a longer real path walks
         // nothing and also counts as empty.)
         let workspace = text("workspacePath");
-        let (skill_count, file_count, file_bytes) = if workspace.is_empty() {
-            (0, 0, 0)
-        } else {
-            let root = Path::new(workspace);
-            let (files, bytes) = workspace_files(root);
-            (skill_count(root), files, bytes)
-        };
+        // A workspace refused as host state (or missing/unreadable)
+        // counts as empty: the summary must not leak even the file
+        // counts of userData or home. See the module header (S3).
+        let (skill_count, file_count, file_bytes) =
+            match validated_workspace(ctx, &agent.id, workspace) {
+                WorkspaceCheck::Ok(root) => {
+                    let (files, bytes) = workspace_files(&root);
+                    (skill_count(&root), files, bytes)
+                }
+                _ => (0, 0, 0),
+            };
         out.push(json!({
             "id": truncate_utf16(&agent.id, 128),
             "name": truncate_utf16(text("name"), 80),
@@ -216,7 +252,11 @@ async fn counts_by_agent(ctx: &Ctx, table: &str) -> Result<HashMap<String, u64>,
         let n = row
             .get("n")
             .and_then(Value::as_u64)
-            .or_else(|| row.get("n").and_then(Value::as_i64).map(|n| n.max(0) as u64))
+            .or_else(|| {
+                row.get("n")
+                    .and_then(Value::as_i64)
+                    .map(|n| n.max(0) as u64)
+            })
             .unwrap_or(0);
         counts.insert(agent_id.to_string(), n);
     }
@@ -274,8 +314,7 @@ fn walk(root: &Path, workspace: bool) -> Option<Vec<WalkFile>> {
             } else {
                 format!("{prefix}/{name}")
             };
-            if (workspace && is_workspace_skipped(&relative)) || is_unsafe_archive_path(&relative)
-            {
+            if (workspace && is_workspace_skipped(&relative)) || is_unsafe_archive_path(&relative) {
                 continue;
             }
             let file_type = entry.file_type().ok()?;
@@ -324,20 +363,28 @@ fn is_workspace_skipped(relative: &str) -> bool {
 /// `.git` or `node_modules` anywhere, a `.env*` file, a
 /// `private…key` file, or an archive extension — plus, beyond the
 /// Bun, the credential-shaped names a workspace or skill folder must
-/// never carry into a package: the exact file names `settings.json`,
-/// `auth.json`, `opencode.json`, `opencode.jsonc` and `config.json`
-/// at any depth (the file name alone decides, wherever it sits),
-/// their `.bak` backups (a backup copy holds the same secrets as
-/// the file it backs up), any `*.pem`/`*.key`, `id_rsa*`/
-/// `id_ed25519*`, `credentials*`, and any path through a `.ssh`
+/// never carry into a package, matched case-insensitively on every
+/// path component at any depth (a `secrets/` folder is refused as
+/// a whole, not just the files whose own names look sensitive):
+/// the exact names `settings.json`, `auth.json`, `opencode.json`,
+/// `opencode.jsonc`, `config.json`, `hosts.yml`/`hosts.yaml` (the
+/// `gh` credential store), `.netrc`/`_netrc`, `.npmrc`, `.pypirc`,
+/// `.git-credentials`, `.dockercfg` and `.htpasswd`, their backups
+/// (`.bak`/`.backup`/`.old`/`.orig`/`.save` — a backup copy holds
+/// the same secrets as the file it backs up), any `*.pem`/`*.key`/
+/// `*.p12`/`*.pfx`/`*.keystore`/`*.jks`, database files (`*.db`,
+/// `*.sqlite`, `*.sqlite3` and their `-wal`/`-shm`/`-journal`
+/// sidecars, `openbot.db` included), `id_rsa*`/`id_ed25519*`/
+/// `id_ecdsa*`/`id_dsa*`, `service-account*.json`, any name carrying
+/// a bounded `secret`/`secrets` or `credential`/`credentials` word
+/// (`my-secret.txt`, `credentials.json`; `secretary.md` passes),
+/// any `.env*`/`*.env`, and any path through a `.ssh`, `.gnupg`,
+/// `.aws`, `.azure`, `.kube`, `.docker` or `.password-store`
 /// component — and any backslash in the path, which a Windows
 /// importer would read as a separator (zip-slip).
 fn is_unsafe_archive_path(relative: &str) -> bool {
     let parts: Vec<&str> = relative.split('/').collect();
     let file = parts.last().copied().unwrap_or("").to_lowercase();
-    // A `.bak` of a credential-shaped name is that name for this
-    // filter; any other suffix (`.md`, say) is a different file.
-    let credential_base = file.strip_suffix(".bak").unwrap_or(&file);
     relative.is_empty()
         || relative.starts_with('/')
         || relative.contains('\\')
@@ -346,21 +393,103 @@ fn is_unsafe_archive_path(relative: &str) -> bool {
             .any(|part| part.is_empty() || *part == "." || *part == "..")
         || parts.contains(&".git")
         || parts.contains(&"node_modules")
-        || parts.iter().any(|part| part.eq_ignore_ascii_case(".ssh"))
-        || file.starts_with(".env")
-        || matches!(
-            credential_base,
-            "settings.json" | "auth.json" | "opencode.json" | "opencode.jsonc" | "config.json"
-        )
-        || file.ends_with(".pem")
-        || file.ends_with(".key")
-        || file.starts_with("id_rsa")
-        || file.starts_with("id_ed25519")
-        || file.starts_with("credentials")
-        || is_private_key_name(&file)
+        || parts.iter().any(|part| {
+            [
+                ".ssh",
+                ".gnupg",
+                ".aws",
+                ".azure",
+                ".kube",
+                ".docker",
+                ".password-store",
+            ]
+            .iter()
+            .any(|dir| part.eq_ignore_ascii_case(dir))
+                || is_sensitive_name(&part.to_lowercase())
+        })
         || [".zip", ".tar", ".tgz", ".gz", ".7z", ".rar"]
             .iter()
             .any(|ext| file.ends_with(ext))
+}
+
+/// One lowercased path component against the credential-shaped
+/// denylist (see `is_unsafe_archive_path`).
+fn is_sensitive_name(name: &str) -> bool {
+    // A backup of a credential-shaped name is that name for this
+    // filter; any other suffix (`.md`, say) is a different file.
+    let mut base = name;
+    loop {
+        match [".bak", ".backup", ".old", ".orig", ".save"]
+            .iter()
+            .find_map(|suffix| base.strip_suffix(suffix))
+        {
+            Some(stripped) => base = stripped,
+            None => break,
+        }
+    }
+    matches!(
+        base,
+        "settings.json"
+            | "auth.json"
+            | "opencode.json"
+            | "opencode.jsonc"
+            | "config.json"
+            | "hosts.yml"
+            | "hosts.yaml"
+            | ".netrc"
+            | "_netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | ".dockercfg"
+            | ".htpasswd"
+            | "openbot.db"
+    ) || name.starts_with(".env")
+        || base.ends_with(".env")
+        || [
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".keystore",
+            ".jks",
+            ".db",
+            ".sqlite",
+            ".sqlite3",
+        ]
+        .iter()
+        .any(|ext| base.ends_with(ext))
+        || base.contains(".db-")
+        || base.contains(".sqlite-")
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            .iter()
+            .any(|prefix| base.starts_with(prefix))
+        || (base.starts_with("service-account") && base.ends_with(".json"))
+        || contains_bounded_word(base, "secret")
+        || contains_bounded_word(base, "credential")
+        || is_private_key_name(base)
+}
+
+/// `word` (or its plural `words`) as a bounded word in `name`: not
+/// glued to another letter on either side, so `my-secret.txt` and
+/// `secrets.json` match but `secretary.md` does not.
+fn contains_bounded_word(name: &str, word: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut from = 0;
+    while let Some(at) = name[from..].find(word) {
+        let start = from + at;
+        let mut end = start + word.len();
+        if bytes.get(end) == Some(&b's') {
+            end += 1;
+        }
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphabetic();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphabetic();
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
 }
 
 /// The Bun `/private.*key/iu` on the lowercased file name.
@@ -460,6 +589,453 @@ fn read_file_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
         return None;
     }
     Some(data)
+}
+
+/// Outcome of validating a stored `workspacePath` before any walk
+/// (S3, module header). `Missing` keeps the historical behavior —
+/// a workspace that does not exist walks empty and the export
+/// still succeeds; `Refused` is host state and never walks.
+enum WorkspaceCheck {
+    Ok(PathBuf),
+    Missing,
+    Refused,
+    Unreadable,
+}
+
+/// The userData directory that actually holds host state, mirroring
+/// `db_path`: a `user_data` pointing at the database file means its
+/// parent; a database under `.config/OpenBot/` means that nested
+/// directory is the userData root (and its parent is ordinary home
+/// territory); otherwise `user_data` itself.
+fn user_data_root(ctx: &Ctx) -> PathBuf {
+    let base = if ctx.user_data.is_file() {
+        match ctx.user_data.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => ctx.user_data.clone(),
+        }
+    } else {
+        ctx.user_data.clone()
+    };
+    let nested = base.join(".config/OpenBot");
+    if !base.join("openbot.db").is_file() && nested.join("openbot.db").is_file() {
+        nested
+    } else {
+        base
+    }
+}
+
+/// The host home directory: `$HOME`, then `%USERPROFILE%`, then the
+/// headless fallback the rest of the host uses.
+fn host_home() -> PathBuf {
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(value) = std::env::var(var) {
+            if !value.is_empty() {
+                return PathBuf::from(value);
+            }
+        }
+    }
+    PathBuf::from("/var/lib/openbot")
+}
+
+/// Lexically normalized absolute form of `path` (`.` dropped, `..`
+/// popped where possible, relative paths anchored at the cwd); no
+/// filesystem access, so symlinks stay unresolved. This is the
+/// stored path as written, checked alongside its canonical form.
+fn normalize_absolute(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Validate the stored workspace before the summary/export walks.
+/// Both the lexical path (as stored, normalized) and the canonical
+/// path (symlinks resolved) must pass `workspace_is_host_state`
+/// against their matching roots: the lexical check refuses a
+/// stored path pointing into userData even if a symlink resolves
+/// it elsewhere, the canonical check refuses a symlink resolving
+/// into host state from an innocent-looking stored path.
+fn validated_workspace(ctx: &Ctx, agent_id: &str, workspace: &str) -> WorkspaceCheck {
+    if workspace.is_empty() {
+        return WorkspaceCheck::Missing;
+    }
+    let stored = Path::new(workspace);
+    let canonical = match std::fs::canonicalize(stored) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return WorkspaceCheck::Missing;
+        }
+        Err(_) => return WorkspaceCheck::Unreadable,
+    };
+    if !canonical.is_dir() {
+        return WorkspaceCheck::Unreadable;
+    }
+    let user_data = user_data_root(ctx);
+    let home = host_home();
+    let lexical_refused = workspace_is_host_state(
+        &normalize_absolute(stored),
+        &normalize_absolute(&user_data),
+        Some(&normalize_absolute(&home)),
+        agent_id,
+    );
+    let canonical_user_data =
+        std::fs::canonicalize(&user_data).unwrap_or_else(|_| normalize_absolute(&user_data));
+    let canonical_home = std::fs::canonicalize(&home).ok();
+    let canonical_refused = workspace_is_host_state(
+        &canonical,
+        &canonical_user_data,
+        canonical_home.as_deref(),
+        agent_id,
+    );
+    if lexical_refused || canonical_refused {
+        WorkspaceCheck::Refused
+    } else {
+        WorkspaceCheck::Ok(canonical)
+    }
+}
+
+/// Is `candidate` host state that must never be walked for export?
+/// `candidate`, `user_data` and `home` must already be in the same
+/// form (all lexical-normalized or all canonical). Rules, in order:
+///
+/// * the candidate is, contains, or sits inside userData — refused,
+///   except the agent's own designated subtree
+///   (`<userData>/workspaces/<id>` or `<userData>/agents/<id>`, the
+///   per-agent dirs `storage::agent_dir` knows), which is the one
+///   legitimate workspace location inside userData;
+/// * the candidate is or contains the home directory — refused
+///   (an ancestor of home contains userData and every credential
+///   store under it);
+/// * inside home: a sensitive first component (`.config`, `.ssh`,
+///   `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`,
+///   `.password-store`), the all-agents parents `OpenBot`,
+///   `OpenBot/Agents`, `OpenBot/Workspaces`, or another agent's
+///   `OpenBot/Agents/<other>` / `OpenBot/Workspaces/<other>` folder
+///   — refused. Ordinary home descendants (the default
+///   `~/OpenBot/Agents/<own id>`, a project folder) are allowed:
+///   refusing all of home would break the default workspace;
+/// * a system root (`/etc`, `/root`, `/proc`, `/sys`, `/dev`) or a
+///   path inside one — refused.
+fn workspace_is_host_state(
+    candidate: &Path,
+    user_data: &Path,
+    home: Option<&Path>,
+    agent_id: &str,
+) -> bool {
+    if candidate == user_data || user_data.starts_with(candidate) {
+        return true;
+    }
+    if candidate.starts_with(user_data) {
+        let designated = is_safe_avatar_id(agent_id)
+            && ["workspaces", "agents"]
+                .iter()
+                .any(|tree| candidate.starts_with(user_data.join(tree).join(agent_id)));
+        return !designated;
+    }
+    if let Some(home) = home {
+        if candidate == home || home.starts_with(candidate) {
+            return true;
+        }
+        if let Ok(relative) = candidate.strip_prefix(home) {
+            let parts: Vec<String> = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+                .collect();
+            if let Some(first) = parts.first() {
+                if [
+                    ".config",
+                    ".ssh",
+                    ".gnupg",
+                    ".aws",
+                    ".azure",
+                    ".kube",
+                    ".docker",
+                    ".password-store",
+                ]
+                .contains(&first.as_str())
+                {
+                    return true;
+                }
+            }
+            if parts.first().map(String::as_str) == Some("openbot") {
+                match parts.len() {
+                    // ~/OpenBot itself holds every agent plus Shared.
+                    1 => return true,
+                    2 if ["agents", "workspaces"].contains(&parts[1].as_str()) => {
+                        return true;
+                    }
+                    _ if ["agents", "workspaces"].contains(&parts[1].as_str()) => {
+                        // Another agent's folder is not this agent's
+                        // workspace. (The stored id is compared
+                        // case-insensitively: the parts are lowered.)
+                        if parts[2] != agent_id.to_lowercase() {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    ["/etc", "/root", "/proc", "/sys", "/dev"]
+        .iter()
+        .any(|root| candidate == Path::new(root) || candidate.starts_with(root))
+}
+
+/// Obvious secret patterns in exported bytes (S3, module header):
+/// returns a short kind label for the refusal message, never any
+/// of the matched content. Deliberately specific shapes only — PEM
+/// private-key headers, known provider token prefixes with a long
+/// token body, AWS access key ids, Google API keys, JWTs, bearer
+/// tokens and credential assignments (`api_key = …`, `token: …`)
+/// with a long value — so ordinary documents, hashes and lockfiles
+/// do not false-positive. This is a last line of defense behind
+/// the workspace guard and the name denylist, not a guarantee that
+/// no secret can pass.
+fn contains_secret_pattern(data: &[u8]) -> Option<&'static str> {
+    let lower: Vec<u8> = data.iter().map(u8::to_ascii_lowercase).collect();
+    // PEM private key: `-----BEGIN … PRIVATE KEY-----` (also the
+    // PGP `PRIVATE KEY BLOCK-----` form).
+    if contains_bytes(&lower, b"-----begin") && contains_bytes(&lower, b"private key") {
+        return Some("a PEM private key");
+    }
+    // Known token prefixes; each needs a long token body after it
+    // and a non-token byte before it, so words merely containing
+    // the prefix (`risk-management` contains `sk-`) do not match.
+    for (prefix, min_body) in [
+        ("ghp_", 30),
+        ("gho_", 30),
+        ("ghu_", 30),
+        ("ghs_", 30),
+        ("ghr_", 30),
+        ("github_pat_", 30),
+        ("glpat-", 16),
+        ("sk-ant-", 24),
+        ("sk-", 32),
+        ("xoxb-", 16),
+        ("xoxp-", 16),
+        ("xoxa-", 16),
+        ("xoxr-", 16),
+        ("xoxs-", 16),
+    ] {
+        if token_after_prefix(&lower, prefix.as_bytes(), min_body) {
+            return Some("a provider access token");
+        }
+    }
+    // Case-sensitive shapes, checked on the original bytes: AWS
+    // access key id (`AKIA` + 16) and Google API key (`AIza` + 35).
+    if token_after_prefix(data, b"AKIA", 16) || token_after_prefix(data, b"AIza", 35) {
+        return Some("a cloud access key");
+    }
+    if contains_jwt(&lower) {
+        return Some("a JSON web token");
+    }
+    if token_after_prefix(&lower, b"bearer ", 24) {
+        return Some("a bearer token");
+    }
+    if contains_credential_assignment(&lower) {
+        return Some("a credential assignment");
+    }
+    None
+}
+
+/// Plain substring search over bytes.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    find_bytes(haystack, needle, 0).is_some()
+}
+
+/// First occurrence of `needle` in `haystack` at or after `from`.
+/// First-byte scan, so scanning a 100 MiB export entry per pattern
+/// stays a simple byte loop instead of a window compare per byte.
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from + needle.len() > haystack.len() {
+        return None;
+    }
+    let last_start = haystack.len() - needle.len();
+    let mut at = from;
+    while at <= last_start {
+        let offset = haystack[at..=last_start]
+            .iter()
+            .position(|byte| *byte == needle[0])?;
+        at += offset;
+        if haystack[at..at + needle.len()] == *needle {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Bytes that can appear in an opaque token body.
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+/// `prefix` occurring with a token body of at least `min_body`
+/// token bytes right after it, and not glued to a preceding token
+/// byte (so the prefix is a token start, not part of a word).
+fn token_after_prefix(data: &[u8], prefix: &[u8], min_body: usize) -> bool {
+    let mut from = 0;
+    while let Some(start) = find_bytes(data, prefix, from) {
+        let body_at = start + prefix.len();
+        let glued = start > 0 && is_token_byte(data[start - 1]);
+        let body_len = data[body_at..]
+            .iter()
+            .take_while(|byte| is_token_byte(**byte))
+            .count();
+        // Only the head of the body matters for the placeholder
+        // check; do not copy a megabyte-long token run.
+        let body: Vec<u8> = data[body_at..body_at + body_len.min(256)]
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .collect();
+        let placeholder = ["example", "placeholder", "your-", "your_", "xxxx"]
+            .iter()
+            .any(|marker| contains_bytes(&body, marker.as_bytes()));
+        if !glued && body_len >= min_body && !placeholder {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// A JWT: `eyJ…` header segment, dot, payload segment, dot,
+/// signature segment, each a real token run.
+fn contains_jwt(lower: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(start) = find_bytes(lower, b"eyj", from) {
+        let glued = start > 0 && is_token_byte(lower[start - 1]);
+        if !glued {
+            let mut segments = 0;
+            let mut cursor = start;
+            while segments < 3 {
+                let run = lower[cursor..]
+                    .iter()
+                    .take_while(|byte| is_token_byte(**byte) && **byte != b'.')
+                    .count();
+                if run < 10 {
+                    break;
+                }
+                segments += 1;
+                cursor += run;
+                if segments < 3 {
+                    if lower.get(cursor) != Some(&b'.') {
+                        break;
+                    }
+                    cursor += 1;
+                }
+            }
+            if segments == 3 {
+                return true;
+            }
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// A credential keyword assigned a long value: `api_key = "…"`,
+/// `token: …`, `"password": "…"`. The value must be at least 16
+/// token bytes and not an obvious placeholder, so documentation
+/// examples (`token: your-token-here`, `password = "changeme"`)
+/// pass while a pasted real credential refuses the export.
+fn contains_credential_assignment(lower: &[u8]) -> bool {
+    // `(keyword, minimum value length, value must contain a digit)`.
+    // The bare `secret`/`token` words get a stricter bar than the
+    // specific credential names: source code assigns variables
+    // called `token` from function calls all the time, and a value
+    // with no digit at 20+ bytes is far more likely an identifier
+    // than a pasted token.
+    const KEYWORDS: [(&str, usize, bool); 14] = [
+        ("api_key", 16, false),
+        ("apikey", 16, false),
+        ("api-key", 16, false),
+        ("access_key", 16, false),
+        ("access-key", 16, false),
+        ("auth_token", 16, false),
+        ("auth-token", 16, false),
+        ("client_secret", 16, false),
+        ("client-secret", 16, false),
+        ("private_key", 16, false),
+        ("password", 16, false),
+        ("passwd", 16, false),
+        ("secret", 20, true),
+        ("token", 20, true),
+    ];
+    for (keyword, min_value, needs_digit) in KEYWORDS {
+        let needle = keyword.as_bytes();
+        let mut from = 0;
+        while let Some(start) = find_bytes(lower, needle, from) {
+            // Not glued to a preceding letter: `mypassword` is a
+            // different word. (A preceding quote or underscore is
+            // the usual JSON/env shape and stays a match.)
+            let glued = start > 0 && lower[start - 1].is_ascii_alphabetic();
+            from = start + 1;
+            if glued {
+                continue;
+            }
+            // Skip to the `=`/`:` separator, allowing quotes and
+            // spaces (`"api_key": "…"`, `API_KEY=…`).
+            let mut cursor = start + needle.len();
+            let separator = loop {
+                match lower.get(cursor) {
+                    Some(b'=' | b':') => break Some(cursor),
+                    Some(b' ' | b'\t' | b'"' | b'\'') if cursor - (start + needle.len()) < 8 => {
+                        cursor += 1;
+                    }
+                    _ => break None,
+                }
+            };
+            let Some(separator) = separator else {
+                continue;
+            };
+            let mut value_at = separator + 1;
+            while matches!(lower.get(value_at), Some(b' ' | b'\t' | b'"' | b'\'')) {
+                value_at += 1;
+            }
+            let value: Vec<u8> = lower[value_at..]
+                .iter()
+                .take(512)
+                .take_while(|byte| is_token_byte(**byte))
+                .copied()
+                .collect();
+            if value.len() < min_value || (needs_digit && !value.iter().any(u8::is_ascii_digit)) {
+                continue;
+            }
+            let placeholder = [
+                "example",
+                "placeholder",
+                "your-",
+                "your_",
+                "changeme",
+                "redacted",
+                "xxxx",
+                "todo",
+            ]
+            .iter()
+            .any(|marker| contains_bytes(&value, marker.as_bytes()));
+            if !placeholder {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The Bun `skillFolders` count for the summary. Any hard error
@@ -852,12 +1428,7 @@ pub async fn export(
 /// is the byte ceiling (100 MiB in production; injectable so the
 /// ceiling test needs no 100 MiB fixture). On error no partial
 /// archive is left behind.
-async fn build_export(
-    ctx: &Ctx,
-    body: &Value,
-    limit: u64,
-    path: &Path,
-) -> Result<u64, RpcError> {
+async fn build_export(ctx: &Ctx, body: &Value, limit: u64, path: &Path) -> Result<u64, RpcError> {
     let input = parse_export_input(body)?;
     let agents = load_agents(ctx).await?;
     let mut selected: Vec<&AgentRow> = Vec::with_capacity(input.agent_ids.len());
@@ -946,16 +1517,32 @@ async fn build_export(
 
         // Skills always export (not gated on `includeFiles`), sliced
         // at the Bun limit. An empty workspace path walks nothing —
-        // never the process cwd, the summary rule.
+        // never the process cwd, the summary rule. A workspace
+        // pointing at host state (userData, home, …) refuses the
+        // whole export before any walk (S3, module header); a
+        // missing workspace walks empty, as before.
         let workspace = text("workspacePath");
-        // Walk the canonical workspace so entry paths are already
-        // symlink-resolved at the root; a missing workspace keeps
-        // the lexical path and walks empty, as before.
-        let root_buf = std::fs::canonicalize(workspace)
-            .unwrap_or_else(|_| PathBuf::from(workspace));
-        let root = root_buf.as_path();
+        let root_buf = match validated_workspace(ctx, &agent.id, workspace) {
+            WorkspaceCheck::Ok(root) => Some(root),
+            WorkspaceCheck::Missing => None,
+            WorkspaceCheck::Refused => {
+                return Err(invalid_request(&format!(
+                    "Agent {} has a workspace that points at host state \
+                     (the userData directory, the host home or a system \
+                     directory), so it cannot be exported. Move the \
+                     workspace to the agent's own folder or export \
+                     without it.",
+                    agent.id
+                )));
+            }
+            WorkspaceCheck::Unreadable => {
+                return Err(invalid_request(
+                    "The agent workspace could not be read for the export.",
+                ));
+            }
+        };
         let mut skill_paths: Vec<String> = Vec::new();
-        if !workspace.is_empty() {
+        if let Some(root) = root_buf.as_deref() {
             let folders = skill_folders(root).ok_or_else(|| {
                 invalid_request("The agent workspace could not be read for the export.")
             })?;
@@ -976,20 +1563,22 @@ async fn build_export(
         // Workspace files only with `includeFiles`, and only when
         // there is at least one (otherwise `files: null`, the Bun).
         let mut files_field: Value = Value::Null;
-        if input.include_files && !workspace.is_empty() {
-            let files = walk(root, true).ok_or_else(|| {
-                invalid_request("The agent workspace could not be read for the export.")
-            })?;
-            if !files.is_empty() {
-                let folder = format!("{prefix}workspace");
-                files_field = json!(folder);
-                for file in files {
-                    entries.push(PendingEntry {
-                        name: format!("{folder}/{}", file.name),
-                        size: file.size,
-                        executable: Some(file.executable),
-                        source: EntrySource::File(file.path),
-                    });
+        if input.include_files {
+            if let Some(root) = root_buf.as_deref() {
+                let files = walk(root, true).ok_or_else(|| {
+                    invalid_request("The agent workspace could not be read for the export.")
+                })?;
+                if !files.is_empty() {
+                    let folder = format!("{prefix}workspace");
+                    files_field = json!(folder);
+                    for file in files {
+                        entries.push(PendingEntry {
+                            name: format!("{folder}/{}", file.name),
+                            size: file.size,
+                            executable: Some(file.executable),
+                            source: EntrySource::File(file.path),
+                        });
+                    }
                 }
             }
         }
@@ -1027,10 +1616,8 @@ async fn build_export(
         // Optional identity fields the stored agent JSON carries but
         // the `load_agents` projection drops, copied when valid (the
         // Bun omits them when absent).
-        if let (Some(map), Some(raw)) = (
-            manifest_agent.as_object_mut(),
-            raw_agents.get(&agent.id),
-        ) {
+        if let (Some(map), Some(raw)) = (manifest_agent.as_object_mut(), raw_agents.get(&agent.id))
+        {
             for field in ["avatarColor", "chatColor", "liveVoice", "spokenVoice"] {
                 if let Some(value) = raw
                     .get(field)
@@ -1144,7 +1731,13 @@ fn create_transfer_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// Stream the pending entries into the archive. Every entry must
 /// still be exactly what was counted — a vanished, swapped or
 /// resized file aborts the export before the 200, instead of
-/// shipping a manifest that references missing entries.
+/// shipping a manifest that references missing entries. Every
+/// entry's bytes (the manifest included: routines and memories are
+/// user text and can carry a pasted credential) are also scanned
+/// for obvious secret patterns, fail-closed (S3, module header):
+/// the refusal names the entry and the pattern kind, never the
+/// matched content, and the partial archive is removed by the
+/// caller like any other export failure.
 fn write_entries<W: std::io::Write>(
     writer: &mut crate::zip_store::ZipWriter<W>,
     entries: &[PendingEntry],
@@ -1159,6 +1752,14 @@ fn write_entries<W: std::io::Write>(
             }
             EntrySource::File(path) => read_entry_file(path, entry.size)?,
         };
+        if let Some(kind) = contains_secret_pattern(&data) {
+            return Err(invalid_request(&format!(
+                "Export refused: {} appears to contain {} and would \
+                 leak it in the transfer file. Remove or redact it, \
+                 then export again.",
+                entry.name, kind
+            )));
+        }
         writer
             .add(&crate::zip_store::ZipEntry {
                 name: &entry.name,
@@ -1218,10 +1819,7 @@ async fn raw_agent_json(
 /// error fails the export; a row that cannot form a valid manifest
 /// routine (missing text, a schedule `isRoutineSchedule` refuses)
 /// is left out instead of invalidating the agent.
-async fn export_routines(
-    ctx: &Ctx,
-    agent_id: &str,
-) -> Result<(Vec<Value>, Vec<Value>), RpcError> {
+async fn export_routines(ctx: &Ctx, agent_id: &str) -> Result<(Vec<Value>, Vec<Value>), RpcError> {
     let rows = sqlite_json_rows(
         ctx,
         &format!(
@@ -1241,8 +1839,7 @@ async fn export_routines(
         let (Some(key), Some(name), Some(instruction), Some(timezone), Some(schedule)) = (
             text("routine_id").filter(|key| !key.is_empty() && utf16_len_ok(key, 128)),
             text("name").filter(|name| !name.is_empty() && utf16_len_ok(name, 80)),
-            text("instruction")
-                .filter(|text| !text.is_empty() && utf16_len_ok(text, 100_000)),
+            text("instruction").filter(|text| !text.is_empty() && utf16_len_ok(text, 100_000)),
             text("timezone").filter(|timezone| utf16_len_ok(timezone, 64)),
             text("schedule_json")
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
@@ -1373,9 +1970,7 @@ fn is_routine_schedule(value: &Value) -> bool {
         "custom" => value
             .get("expression")
             .and_then(Value::as_str)
-            .is_some_and(|expression| {
-                !expression.is_empty() && utf16_len_ok(expression, 255)
-            }),
+            .is_some_and(|expression| !expression.is_empty() && utf16_len_ok(expression, 255)),
         "once" => {
             value
                 .get("date")
@@ -1454,9 +2049,7 @@ fn is_routine_day_selection(value: &Value) -> bool {
                         && days.iter().all(|day| {
                             day.as_i64()
                                 .or_else(|| {
-                                    day.as_f64()
-                                        .filter(|f| f.fract() == 0.0)
-                                        .map(|f| f as i64)
+                                    day.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)
                                 })
                                 .is_some_and(|n| (min..=max).contains(&n))
                         })
@@ -1553,11 +2146,7 @@ fn resolve_avatar(ctx: &Ctx, agent: &AgentRow) -> Option<(&'static str, PathBuf,
         "image/webp" => "webp",
         _ => return None,
     };
-    let dir = if ctx.user_data.is_file() {
-        ctx.user_data.parent()?.to_path_buf()
-    } else {
-        ctx.user_data.clone()
-    };
+    let dir = user_data_root(ctx);
     let path = dir
         .join("avatars")
         .join("agents")
@@ -1571,10 +2160,7 @@ fn resolve_avatar(ctx: &Ctx, agent: &AgentRow) -> Option<(&'static str, PathBuf,
     }
     let canonical_dir = std::fs::canonicalize(&dir).ok()?;
     let canonical_path = std::fs::canonicalize(&path).ok()?;
-    let avatar_root = canonical_dir
-        .join("avatars")
-        .join("agents")
-        .join(&agent.id);
+    let avatar_root = canonical_dir.join("avatars").join("agents").join(&agent.id);
     if !canonical_path.starts_with(&avatar_root) {
         return None;
     }
@@ -1629,10 +2215,14 @@ mod tests {
     }
 
     fn ctx_for(dir: &Path) -> Ctx {
+        // userData is its own subtree of the scratch dir, so a
+        // workspace under `dir` is outside host state (S3) and the
+        // fixtures model the real layout instead of a workspace
+        // nested inside userData.
         Ctx {
             acp: Arc::new(Acp::new("/nonexistent-acp-agent".to_string())),
             workdir: dir.to_path_buf(),
-            user_data: dir.to_path_buf(),
+            user_data: dir.join("user-data"),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             events: None,
             files: Arc::new(openbot_core::files::Store::new(dir)),
@@ -1669,7 +2259,9 @@ mod tests {
     }
 
     fn sqlite(dir: &Path, sql: &str) {
-        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        std::fs::create_dir_all(dir.join("user-data")).expect("create user-data dir");
+        let conn =
+            rusqlite::Connection::open(dir.join("user-data/openbot.db")).expect("open fixture db");
         if let Err(err) = conn.execute_batch(sql) {
             panic!("fixture seed failed for {sql}: {err}");
         }
@@ -1754,7 +2346,10 @@ mod tests {
         write(&root.join(".claude/skills/delta/SKILL.md"), "# delta");
         write(&root.join(".agents/skills/beta/README.md"), "no skill");
         write(&root.join(".agents/skills/gamma/SKILL.md"), "# gamma");
-        write(&root.join(".agents/skills/gamma/.openbot-managed.json"), "{}");
+        write(
+            &root.join(".agents/skills/gamma/.openbot-managed.json"),
+            "{}",
+        );
         // Symlinks are never followed by the file walk.
         #[cfg(unix)]
         {
@@ -2008,11 +2603,11 @@ mod tests {
         workspace_fixture(workspace);
         let version = "123e4567-e89b-42d3-a456-426614174000";
         write(
-            &dir.join(format!("avatars/agents/agent-1/{version}.png")),
+            &dir.join(format!("user-data/avatars/agents/agent-1/{version}.png")),
             "PNGDATA",
         );
         // Host state that must never enter the package.
-        write(&dir.join("settings.json"), "{\"secret\":true}");
+        write(&dir.join("user-data/settings.json"), "{\"secret\":true}");
         let agent = json!({
             "id": "agent-1",
             "name": "Alpha",
@@ -2173,10 +2768,7 @@ mod tests {
         assert_eq!(agent["taskLimit"], 2);
         assert_eq!(
             agent["skills"],
-            json!([
-                "agents/agent-1/skills/alpha",
-                "agents/agent-1/skills/delta"
-            ])
+            json!(["agents/agent-1/skills/alpha", "agents/agent-1/skills/delta"])
         );
         assert_eq!(agent["files"], "agents/agent-1/workspace");
         // Recurring and one-time routines split, policies carried.
@@ -2489,7 +3081,11 @@ mod tests {
     fn hue_is_restricted_to_the_enum_and_unsafe_names_are_refused() {
         assert_eq!(valid_hue(Some(&json!(215))), json!(215));
         assert_eq!(valid_hue(Some(&json!(215.0))), json!(215));
-        assert_eq!(valid_hue(Some(&json!(210))), Value::Null, "outside AVATAR_HUES");
+        assert_eq!(
+            valid_hue(Some(&json!(210))),
+            Value::Null,
+            "outside AVATAR_HUES"
+        );
         assert_eq!(valid_hue(Some(&json!(0))), json!(0));
         assert_eq!(valid_hue(Some(&json!("215"))), Value::Null);
         assert_eq!(valid_hue(None), Value::Null);
@@ -2521,16 +3117,41 @@ mod tests {
             "a/.ssh/b.txt",
             "a\\b.txt",
             "sub\\settings.json",
+            // S3 denylist: credential stores, databases and
+            // secret-shaped names at any depth, case-insensitive,
+            // on directory components too.
+            "hosts.yml",
+            "sub/Hosts.YAML",
+            ".netrc",
+            "sub/_netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            "openbot.db",
+            "data/app.db",
+            "data/app.db-wal",
+            "cache.sqlite",
+            "cache.sqlite3",
+            "my-secret.txt",
+            "secrets/notes.txt",
+            "sub/client-credentials.json",
+            "prod.env",
+            "cert.p12",
+            "keystore.jks",
+            "id_ecdsa",
+            "service-account-prod.json",
+            ".gnupg/notes.txt",
+            "sub/.aws/notes.txt",
+            ".kube/config-copy.txt",
         ] {
             assert!(is_unsafe_archive_path(unsafe_name), "{unsafe_name}");
         }
         // `auth.json.md` stays safe on purpose: the `.md` suffix
         // makes it a document about auth, not the auth store and
         // not a backup copy of it (unlike `.bak` above) — the same
-        // reason `settings.json.md`/`config.json.md` pass. This
-        // filter is name-shaped; it does not scan file contents,
-        // so a secret pasted into any document is out of its reach
-        // either way.
+        // reason `settings.json.md`/`config.json.md` pass. The
+        // content scan (`contains_secret_pattern`) is the layer
+        // that catches a secret pasted into such a document.
         for safe_name in [
             "notes.txt",
             "auth.json.md",
@@ -2538,6 +3159,9 @@ mod tests {
             "sub/config.json.md",
             "ssh/notes.txt",
             "monkey",
+            "secretary.md",
+            "tokenizer.py",
+            "keyboard.txt",
         ] {
             assert!(!is_unsafe_archive_path(safe_name), "{safe_name}");
         }
@@ -2648,16 +3272,28 @@ mod tests {
         std::fs::create_dir_all(workspace.join(".agents/skills")).expect("skills dir");
         std::os::unix::fs::symlink(&outside, workspace.join(".agents/skills/evil"))
             .expect("symlink skill root");
-        seed_agents(&dir, &[exportable_agent("agent-1", &workspace)], EXPORT_TABLES);
+        seed_agents(
+            &dir,
+            &[exportable_agent("agent-1", &workspace)],
+            EXPORT_TABLES,
+        );
         let ctx = ctx_for(&dir);
 
         let frame = rpc(&ctx, "POST", "/v1/instance-transfer/summary", json!({})).await;
         let agents = result_body(&frame)["agents"].as_array().expect("agents");
-        assert_eq!(agents[0]["skillCount"], 1, "evil does not count: {agents:?}");
+        assert_eq!(
+            agents[0]["skillCount"], 1,
+            "evil does not count: {agents:?}"
+        );
 
-        let entries = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
-            .await
-            .expect("export builds");
+        let entries = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect("export builds");
         let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
         assert!(
             names.contains(&"agents/agent-1/skills/alpha/SKILL.md"),
@@ -2682,15 +3318,20 @@ mod tests {
         export_fixture(&dir, &workspace);
         // Replace the avatar file with a symlink at the settings.
         let version = "123e4567-e89b-42d3-a456-426614174000";
-        let avatar = dir.join(format!("avatars/agents/agent-1/{version}.png"));
+        let avatar = dir.join(format!("user-data/avatars/agents/agent-1/{version}.png"));
         std::fs::remove_file(&avatar).expect("remove avatar");
-        std::os::unix::fs::symlink(dir.join("settings.json"), &avatar)
+        std::os::unix::fs::symlink(dir.join("user-data/settings.json"), &avatar)
             .expect("symlink avatar");
         let ctx = ctx_for(&dir);
 
-        let entries = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
-            .await
-            .expect("export builds");
+        let entries = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect("export builds");
         assert!(
             entries.iter().all(|(name, _)| !name.contains("avatar")),
             "no avatar entry: {entries:?}"
@@ -2705,7 +3346,10 @@ mod tests {
 
         // A traversal id is never joined into the avatar path, even
         // when the file it would reach exists.
-        write(&dir.join(format!("avatars/agent-1/{version}.png")), "PNGDATA");
+        write(
+            &dir.join(format!("user-data/avatars/agent-1/{version}.png")),
+            "PNGDATA",
+        );
         let traversal = AgentRow {
             id: "../agent-1".to_string(),
             thread_id: None,
@@ -2734,9 +3378,14 @@ mod tests {
         agent["model"] = json!("gpt-x");
         seed_agents(&dir, &[agent], EXPORT_TABLES);
         let ctx = ctx_for(&dir);
-        let err = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
-            .await
-            .expect_err("openai is not a manifest provider");
+        let err = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect_err("openai is not a manifest provider");
         assert_eq!(err.status, 400);
         assert!(err.message.contains("agent-1"), "{}", err.message);
         assert!(err.message.contains("openai"), "{}", err.message);
@@ -2748,9 +3397,14 @@ mod tests {
         agent["model"] = json!("");
         seed_agents(&dir, &[agent], EXPORT_TABLES);
         let ctx = ctx_for(&dir);
-        let err = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
-            .await
-            .expect_err("empty model refused");
+        let err = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect_err("empty model refused");
         assert_eq!(err.status, 400);
         assert!(err.message.contains("agent-1"), "{}", err.message);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2761,9 +3415,14 @@ mod tests {
         agent["reasoningEffort"] = json!("turbo");
         seed_agents(&dir, &[agent], EXPORT_TABLES);
         let ctx = ctx_for(&dir);
-        let entries = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
-            .await
-            .expect("export builds");
+        let entries = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect("export builds");
         let manifest = manifest_of(&entries);
         assert_eq!(manifest["agents"][0]["provider"], "opencode");
         assert_eq!(manifest["agents"][0]["reasoningEffort"], "medium");
@@ -2825,9 +3484,14 @@ mod tests {
              created_at TEXT, updated_at TEXT, site TEXT);",
         );
         let ctx = ctx_for(&dir);
-        let err = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
-            .await
-            .expect_err("missing routines table fails the export");
+        let err = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect_err("missing routines table fails the export");
         assert_eq!(err.status, 500);
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -2844,9 +3508,14 @@ mod tests {
              schedule_json TEXT);",
         );
         let ctx = ctx_for(&dir);
-        let err = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
-            .await
-            .expect_err("missing memories table fails the export");
+        let err = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect_err("missing memories table fails the export");
         assert_eq!(err.status, 500);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2854,7 +3523,11 @@ mod tests {
     #[tokio::test]
     async fn invalid_schedule_routines_are_left_out_of_the_manifest() {
         let dir = scratch("instance-transfer-schedule");
-        seed_agents(&dir, &[exportable_agent("agent-1", Path::new(""))], EXPORT_TABLES);
+        seed_agents(
+            &dir,
+            &[exportable_agent("agent-1", Path::new(""))],
+            EXPORT_TABLES,
+        );
         sqlite(
             &dir,
             "INSERT INTO projection_agent_routines VALUES \
@@ -2867,9 +3540,14 @@ mod tests {
                ('r-once','{\"kind\":\"once\",\"at\":\"2026-12-20T12:00:00.000Z\"}');",
         );
         let ctx = ctx_for(&dir);
-        let entries = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
-            .await
-            .expect("export builds");
+        let entries = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect("export builds");
         let manifest = manifest_of(&entries);
         let routines = manifest["agents"][0]["routines"]
             .as_array()
@@ -2935,6 +3613,289 @@ mod tests {
         let frame = rpc(&ctx, "POST", "/v1/instance-transfer/summary", json!({})).await;
         let agents = result_body(&frame)["agents"].as_array().expect("agents");
         assert_eq!(agents[0]["skillCount"], 3, "{agents:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_host_state_rules_cover_userdata_home_and_system_roots() {
+        let user_data = Path::new("/home/host/.config/OpenBot");
+        let home = Path::new("/home/host");
+        let refused = |candidate: &str| {
+            workspace_is_host_state(Path::new(candidate), user_data, Some(home), "agent-1")
+        };
+        // userData itself, an ancestor of it, and anything inside
+        // it outside the agent's designated subtree.
+        for candidate in [
+            "/home/host/.config/OpenBot",
+            "/home/host/.config",
+            "/home/host",
+            "/home",
+            "/",
+            "/home/host/.config/OpenBot/settings",
+            "/home/host/.config/OpenBot/workspaces",
+            "/home/host/.config/OpenBot/workspaces/agent-2",
+            "/home/host/.config/OpenBot/agents/agent-2/files",
+            // Sensitive home subtrees and the all-agents parents.
+            "/home/host/.ssh",
+            "/home/host/.gnupg",
+            "/home/host/.aws",
+            "/home/host/OpenBot",
+            "/home/host/OpenBot/Agents",
+            "/home/host/OpenBot/Agents/agent-2",
+            "/home/host/OpenBot/Workspaces/agent-2/project",
+            // System roots.
+            "/etc",
+            "/etc/openbot",
+            "/root",
+            "/proc",
+        ] {
+            assert!(refused(candidate), "{candidate} must be refused");
+        }
+        // The designated own-agent subtrees, the default workspace
+        // under home, and ordinary folders inside or outside home.
+        for candidate in [
+            "/home/host/.config/OpenBot/workspaces/agent-1",
+            "/home/host/.config/OpenBot/agents/agent-1/project",
+            "/home/host/OpenBot/Agents/agent-1",
+            "/home/host/OpenBot/Agents/agent-1/project",
+            "/home/host/projects/thing",
+            "/srv/workspaces/agent-1",
+            "/tmp/scratch/workspace-1",
+        ] {
+            assert!(!refused(candidate), "{candidate} must be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn export_refuses_workspace_pointing_at_userdata() {
+        // The stored workspacePath is the userData directory
+        // itself: the export refuses before any walk, and the
+        // summary counts nothing instead of leaking host-state
+        // file counts.
+        let dir = scratch("instance-transfer-workspace-userdata");
+        let user_data = dir.join("user-data");
+        write(&user_data.join("settings/mcp.json"), "{\"secret\":true}");
+        write(&user_data.join("notes.txt"), "host state");
+        seed_agents(
+            &dir,
+            &[exportable_agent("agent-1", &user_data)],
+            EXPORT_TABLES,
+        );
+        let ctx = ctx_for(&dir);
+
+        let frame = rpc(&ctx, "POST", "/v1/instance-transfer/summary", json!({})).await;
+        let agents = result_body(&frame)["agents"].as_array().expect("agents");
+        assert_eq!(agents[0]["fileCount"], 0, "{agents:?}");
+        assert_eq!(agents[0]["fileBytes"], 0, "{agents:?}");
+        assert_eq!(agents[0]["skillCount"], 0, "{agents:?}");
+
+        let err = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect_err("userData workspace refused");
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("agent-1"), "{}", err.message);
+        assert!(err.message.contains("host state"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Inside userData but not the agent's designated subtree
+        // (here: the settings folder) is refused the same way,
+        // while the designated subtree exports normally.
+        let dir = scratch("instance-transfer-workspace-settings");
+        let settings = dir.join("user-data/settings");
+        write(&settings.join("mcp.json"), "{\"secret\":true}");
+        seed_agents(
+            &dir,
+            &[exportable_agent("agent-1", &settings)],
+            EXPORT_TABLES,
+        );
+        let ctx = ctx_for(&dir);
+        let err = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect_err("settings workspace refused");
+        assert_eq!(err.status, 400);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = scratch("instance-transfer-workspace-designated");
+        let workspace = dir.join("user-data/workspaces/agent-1");
+        write(&workspace.join("notes.txt"), "mine");
+        seed_agents(
+            &dir,
+            &[exportable_agent("agent-1", &workspace)],
+            EXPORT_TABLES,
+        );
+        let ctx = ctx_for(&dir);
+        let entries = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect("designated workspace exports");
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(
+            names.contains(&"agents/agent-1/workspace/notes.txt"),
+            "{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_workspace_into_userdata_is_refused() {
+        // An innocent-looking stored path that resolves into
+        // userData: the canonical check refuses it.
+        let dir = scratch("instance-transfer-workspace-symlink");
+        write(&dir.join("user-data/notes.txt"), "host state");
+        let link = dir.join("workspace-link");
+        std::os::unix::fs::symlink(dir.join("user-data"), &link).expect("symlink workspace");
+        seed_agents(&dir, &[exportable_agent("agent-1", &link)], EXPORT_TABLES);
+        let ctx = ctx_for(&dir);
+        let err = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect_err("symlinked userData workspace refused");
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("host state"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn denylisted_files_never_enter_the_export() {
+        let dir = scratch("instance-transfer-denylist");
+        let workspace = dir.join("workspace-1");
+        write(&workspace.join("notes.txt"), "keep me");
+        for banned in [
+            "hosts.yml",
+            ".netrc",
+            "openbot.db",
+            "data.sqlite",
+            "sub/Hosts.YML",
+            "sub/my-secret.txt",
+            "secrets/notes.txt",
+            ".env.local",
+        ] {
+            write(&workspace.join(banned), "hidden");
+        }
+        seed_agents(
+            &dir,
+            &[exportable_agent("agent-1", &workspace)],
+            EXPORT_TABLES,
+        );
+        let ctx = ctx_for(&dir);
+        let entries = build(
+            &ctx,
+            &dir,
+            export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect("export builds");
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(
+            names.contains(&"agents/agent-1/workspace/notes.txt"),
+            "{names:?}"
+        );
+        for (name, data) in &entries {
+            assert!(
+                !String::from_utf8_lossy(data).contains("hidden"),
+                "{name} leaks a denylisted file"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_scan_catches_obvious_patterns_and_passes_benign_text() {
+        for secret in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nabc\n",
+            "token is ghp_0123456789abcdefghijklmnopqrstuvwx ok",
+            "github_pat_0123456789abcdefghijklmnopqrstuvwx",
+            "sk-ant-api03-0123456789abcdefghijklmnopqrstuv",
+            "AKIA0123456789ABCDEF",
+            "AIza0123456789abcdefghijklmnopqrstuvwxy",
+            "Authorization: Bearer 0123456789abcdefghijklmnopqrstuv",
+            "api_key = \"0123456789abcdefghij\"",
+            "\"password\": \"correct-horse-battery\"",
+            "token = abcdef0123456789abcdef01",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature0123456789",
+        ] {
+            assert!(
+                contains_secret_pattern(secret.as_bytes()).is_some(),
+                "{secret:?} must be caught"
+            );
+        }
+        for benign in [
+            "Likes coffee. Lives in Feira.",
+            // A sha256 hex digest and a git sha are not tokens.
+            "sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "commit 0123456789abcdef0123456789abcdef01234567",
+            // Placeholders and short values pass.
+            "api_key = \"your-api-key-here-please\"",
+            "token: example-token-value-0123456789",
+            "password = \"changeme\"",
+            "token = fetch_access_token_from_store()",
+            "the risk-management secretary wrote tokenizer notes",
+        ] {
+            assert!(
+                contains_secret_pattern(benign.as_bytes()).is_none(),
+                "{benign:?} must pass"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn export_fails_closed_on_secret_content() {
+        // A PEM private key pasted into an innocently named file:
+        // the name denylist cannot see it, the content scan
+        // refuses the whole export and names the entry, never the
+        // key material.
+        let dir = scratch("instance-transfer-secret-content");
+        let workspace = dir.join("workspace-1");
+        write(&workspace.join("notes.txt"), "keep me");
+        write(
+            &workspace.join("backup-notes.md"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nZmFrZS1rZXktbWF0ZXJpYWw=\n\
+             -----END OPENSSH PRIVATE KEY-----\n",
+        );
+        seed_agents(
+            &dir,
+            &[exportable_agent("agent-1", &workspace)],
+            EXPORT_TABLES,
+        );
+        let ctx = ctx_for(&dir);
+        let path = dir.join("secret.zip");
+        let err = build_export(
+            &ctx,
+            &export_body(json!(["agent-1"])),
+            EXPORT_LIMIT_BYTES,
+            &path,
+        )
+        .await
+        .expect_err("secret content refused");
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("backup-notes.md"), "{}", err.message);
+        assert!(
+            !err.message.contains("ZmFrZS1rZXktbWF0ZXJpYWw="),
+            "the refusal must not echo the secret: {}",
+            err.message
+        );
+        assert!(!path.exists(), "no partial archive left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
