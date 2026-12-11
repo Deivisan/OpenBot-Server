@@ -70,7 +70,9 @@
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `utf16_len_ok`).
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
+use crate::opencode_config::{self, OpencodeConfig};
 use openbot_core::settings;
 use openbot_core::*;
 #[cfg(test)]
@@ -650,12 +652,16 @@ pub async fn step_settings(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 // `redactSecrets` (`packages/logging/src/index.ts`) — known key
 // prefixes, JWT/PEM/Bearer, webhook URLs, URL passwords, credential
 // assignments and JSON secret keys — because that is what the Bun
-// exporter calls as `hasSecret`. Two Bun behaviours this host cannot
-// mirror: `redactSecrets` also matches secrets the host registered
-// (`registerSecretValues`, e.g. saved provider keys), and this host
-// keeps no such registry; and there is no attachments registry, so any
-// `fileId` reference reports `asset-missing` — the same answer the Bun
-// host gives for an attachment it cannot find.
+// exporter calls as `hasSecret`. Saved secrets are matched by value
+// too: the Bun host registers them in memory
+// (`registerSecretValues`, e.g. saved provider keys), while this host
+// collects them at export time from the stores that persist them (see
+// `saved_secret_forms`), so a saved secret with no recognisable
+// format still refuses the export, across restarts and external
+// writes alike. The one Bun behaviour this host cannot mirror: there
+// is no attachments registry, so any `fileId` reference reports
+// `asset-missing` — the same answer the Bun host gives for an
+// attachment it cannot find.
 // ---------------------------------------------------------------------------
 
 const WORKFLOW_FILE_FORMAT: &str = "openbot.workflow";
@@ -1230,15 +1236,22 @@ fn workflow_graph_format(graph: &Value) -> u64 {
 
 // ---------------------------------------------------------------------------
 // Secret detection (`hasSecret` in the Bun host: `redactSecrets(text) !==
-// text`, `packages/logging/src/index.ts`). Only the format rules are
-// ported — known key prefixes, JWT/PEM/Bearer, webhook URLs, URL
-// passwords, credential assignments and JSON secret keys — because this
-// host keeps no registry of saved secrets (`registerSecretValues`).
-// A field value is scanned as text and, when it holds JSON, as a JSON
-// value: any key matching a secret label, any `{"name"|"key": <secret>,
-// "value": ...}` pair, and any string under a `headers` key counts.
-// Unscannable JSON-looking payloads count too: the Bun redactor
-// redacts them whole rather than risk leaking through them.
+// text`, `packages/logging/src/index.ts`). The format rules are ported
+// — known key prefixes, JWT/PEM/Bearer, webhook URLs, URL passwords,
+// credential assignments and JSON secret keys — and saved secrets are
+// matched by value: at export time the host collects the secrets it
+// persists (provider keys and headers and secret-named MCP pairs in
+// `opencode.json`, sensitive `provider-environment` variables, browser
+// proxy passwords) and any field holding one — raw, JSON-escaped or
+// URI-encoded — counts. That read-at-export collection stands in for
+// the Bun host's in-memory `registerSecretValues` registry, which
+// this host does not keep; see `saved_secret_forms` for the residue
+// and the deliberate divergences. A field value is scanned as text
+// and, when it holds JSON, as a JSON value: any key matching a secret
+// label, any `{"name"|"key": <secret>, "value": ...}` pair, and any
+// string under a `headers` key counts. Unscannable JSON-looking
+// payloads count too: the Bun redactor redacts them whole rather than
+// risk leaking through them.
 // ---------------------------------------------------------------------------
 
 /// A byte of the `(?<![A-Za-z0-9_-])` lookbehind set: a word char other
@@ -1930,7 +1943,7 @@ fn text_rules_have_secret(text: &str) -> bool {
 /// `packages/logging/src/index.ts`): a secret-named key, a
 /// secret-named `{"name"|"key", "value"}` pair, any string under a
 /// `headers` key, or a string leaf that itself holds a secret.
-fn json_value_has_secret(value: &Value) -> bool {
+fn json_value_has_secret(value: &Value, saved: &[String]) -> bool {
     match value {
         Value::Object(map) => {
             if let Some(name) = map
@@ -1949,19 +1962,19 @@ fn json_value_has_secret(value: &Value) -> bool {
                     {
                         return true;
                     }
-                    if json_value_has_secret(val) {
+                    if json_value_has_secret(val, saved) {
                         return true;
                     }
                 } else if is_secret_key_name(key) {
                     return true;
-                } else if json_value_has_secret(val) {
+                } else if json_value_has_secret(val, saved) {
                     return true;
                 }
             }
             false
         }
-        Value::Array(items) => items.iter().any(json_value_has_secret),
-        Value::String(text) => has_secret(text),
+        Value::Array(items) => items.iter().any(|item| json_value_has_secret(item, saved)),
+        Value::String(text) => has_secret(text, saved),
         _ => false,
     }
 }
@@ -2040,7 +2053,7 @@ fn starts_like_json(text: &str) -> bool {
 /// (`redactEmbeddedJson` in `packages/logging/src/index.ts`): at most
 /// 16 payloads are scanned, and a JSON-looking payload that does not
 /// parse counts as a secret — the Bun redactor redacts it whole.
-fn embedded_json_has_secret(text: &str) -> bool {
+fn embedded_json_has_secret(text: &str, saved: &[String]) -> bool {
     const MAX_EMBEDDED_SCANS: usize = 16;
     let mut scans = 0;
     let mut index = 0;
@@ -2058,7 +2071,7 @@ fn embedded_json_has_secret(text: &str) -> bool {
                 if starts_like_json(candidate) {
                     match serde_json::from_str::<Value>(candidate) {
                         Ok(value) => {
-                            if json_value_has_secret(&value) {
+                            if json_value_has_secret(&value, saved) {
                                 return true;
                             }
                         }
@@ -2081,21 +2094,25 @@ fn embedded_json_has_secret(text: &str) -> bool {
 }
 
 /// Whether a field value holds a secret, in Bun's sense
-/// (`redactSecrets(text) !== text`).
-fn has_secret(text: &str) -> bool {
+/// (`redactSecrets(text) !== text`): a saved secret's form appearing
+/// in the text (see `saved_secret_forms`), or a format rule matching.
+fn has_secret(text: &str, saved: &[String]) -> bool {
     if text.is_empty() {
         return false;
     }
-    embedded_json_has_secret(text) || text_rules_have_secret(text)
+    saved.iter().any(|form| text.contains(form.as_str()))
+        || embedded_json_has_secret(text, saved)
+        || text_rules_have_secret(text)
 }
 
 /// The secret fields of a title and graph (`secretFields` in
 /// `packages/contracts/src/ipc-workflow-file.ts`): the title first,
 /// then every string node field holding a secret, capped at the
-/// codec's list limit.
-fn secret_fields(title: &str, graph: &Value) -> Vec<Value> {
+/// codec's list limit. The answer names fields only; a matched saved
+/// secret's value never appears in it.
+fn secret_fields(title: &str, graph: &Value, saved: &[String]) -> Vec<Value> {
     let mut fields: Vec<Value> = Vec::new();
-    if has_secret(title) {
+    if has_secret(title, saved) {
         fields.push(json!({"node": "", "step": "", "field": "title"}));
     }
     if let Some(nodes) = graph.get("nodes").and_then(Value::as_array) {
@@ -2105,7 +2122,7 @@ fn secret_fields(title: &str, graph: &Value) -> Vec<Value> {
             if let Some(map) = node.get("fields").and_then(Value::as_object) {
                 for (field, value) in map {
                     if let Value::String(text) = value {
-                        if !text.is_empty() && has_secret(text) {
+                        if !text.is_empty() && has_secret(text, saved) {
                             fields.push(json!({"node": node_id, "step": step, "field": field}));
                             if fields.len() >= SECRET_FIELD_LIMIT {
                                 return fields;
@@ -2117,6 +2134,233 @@ fn secret_fields(title: &str, graph: &Value) -> Vec<Value> {
         }
     }
     fields
+}
+
+/// Settings section holding sensitive provider variables
+/// (`provider-environment-v1`): `{providers: {<id>: [{name,
+/// sensitive, value}]}}`, written by the features-a provider routes.
+const PROVIDER_ENVIRONMENT_SECTION: &str = "provider-environment";
+/// Settings section holding browser proxy passwords by proxy id
+/// (`browser-proxies-v1`, see `browser_proxies.rs`).
+const BROWSER_PROXY_PASSWORDS_SECTION: &str = "browser-proxy-passwords";
+/// A saved secret shorter than this is not matched, like the Bun
+/// registry's minimum, unless it is a password (`allow_short`).
+const SAVED_SECRET_MIN_CHARS: usize = 8;
+
+/// JS `encodeURIComponent`: everything but `A-Za-z0-9-_.!~*'()` is
+/// percent-encoded, byte by byte over the UTF-8 form.
+fn encode_uri_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Add one saved secret to the matched forms, expanded the way the
+/// Bun registry expands a registered value: raw, JSON-escaped (the
+/// inside of its JSON string form) and URI-encoded. Values under
+/// `SAVED_SECRET_MIN_CHARS` are skipped unless `allow_short` (the Bun
+/// registry's password case); empty and whitespace-only values never
+/// count, so a blank store entry cannot refuse every export.
+fn push_secret_forms(forms: &mut Vec<String>, value: &str, allow_short: bool) {
+    if value.trim().is_empty() {
+        return;
+    }
+    if !allow_short && value.chars().count() < SAVED_SECRET_MIN_CHARS {
+        return;
+    }
+    let json_escaped = serde_json::to_string(value)
+        .map(|quoted| quoted[1..quoted.len() - 1].to_string())
+        .unwrap_or_else(|_| value.to_string());
+    for form in [value.to_string(), json_escaped, encode_uri_component(value)] {
+        if !form.is_empty() && !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+}
+
+/// Collect the secret-named pairs of one MCP `env`/`environment`/
+/// `headers` value, in either stored shape: a name-to-value map (the
+/// opencode-native `environment`/`headers`) or a `[{key, value}]`
+/// list (the shape this host's MCP routes store). Only pairs whose
+/// name reads as a secret count, like the Bun host's MCP redaction
+/// (`mcp-redaction.ts`): a plain `REGION=eu-west-1` pair is config,
+/// not a credential.
+fn collect_secret_pairs(forms: &mut Vec<String>, pairs: Option<&Value>) {
+    match pairs {
+        Some(Value::Object(map)) => {
+            for (name, value) in map {
+                if is_secret_key_name(name) {
+                    if let Some(value) = value.as_str() {
+                        push_secret_forms(forms, value, false);
+                    }
+                }
+            }
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                let name = item
+                    .get("key")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str);
+                let value = item.get("value").and_then(Value::as_str);
+                if let (Some(name), Some(value)) = (name, value) {
+                    if is_secret_key_name(name) {
+                        push_secret_forms(forms, value, false);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect every string value of a provider's `options.headers`,
+/// whatever the header is named: a stored provider header is
+/// credential material by position (the custom-provider routes keep
+/// `Authorization`-style values there), so no name test applies.
+fn collect_header_values(forms: &mut Vec<String>, headers: Option<&Value>) {
+    match headers {
+        Some(Value::Object(map)) => {
+            for value in map.values() {
+                if let Some(value) = value.as_str() {
+                    push_secret_forms(forms, value, false);
+                }
+            }
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                let value = item
+                    .as_str()
+                    .or_else(|| item.get("value").and_then(Value::as_str));
+                if let Some(value) = value {
+                    push_secret_forms(forms, value, false);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect the saved secrets of one opencode config document:
+/// provider API keys (`provider.<id>.options.apiKey`, builtin and
+/// custom alike), provider header values, and the secret-named MCP
+/// pairs of every `mcp.<id>` entry.
+fn collect_opencode_secrets(forms: &mut Vec<String>, config: &OpencodeConfig) {
+    let doc = config.as_value();
+    if let Some(providers) = doc.get("provider").and_then(Value::as_object) {
+        for (id, entry) in providers {
+            if let Some(key) = config.provider_api_key(id) {
+                push_secret_forms(forms, key, false);
+            }
+            collect_header_values(
+                forms,
+                entry.get("options").and_then(|options| options.get("headers")),
+            );
+        }
+    }
+    if let Some(servers) = config.mcp_servers() {
+        for server in servers.values() {
+            for field in ["env", "environment", "headers"] {
+                collect_secret_pairs(forms, server.get(field));
+            }
+        }
+    }
+}
+
+/// The saved-secret forms an export must refuse, collected at export
+/// time from the stores this host persists secrets in: the opencode
+/// config at `config_path` (provider keys and headers, secret-named
+/// MCP pairs), the sensitive variables of the `provider-environment`
+/// settings section, and the passwords of the
+/// `browser-proxy-passwords` section (matched however short, like the
+/// Bun registry's passwords).
+///
+/// This read-at-export collection stands in for the Bun host's
+/// in-memory `registerSecretValues` registry, which this host does
+/// not keep: every secret the Rust host saves is persisted in one of
+/// these stores, so reading them back covers restarts and external
+/// writes, which a registry populated at save time would miss. The
+/// residue is what no store holds: the machine token (in memory in
+/// the binary, out of this crate's reach) and any other
+/// memory-only secret — the format rules still apply to those.
+///
+/// Deliberate divergences from the Bun registry, all fail-closed or
+/// neutral: matching is a plain substring test, a superset of the
+/// Bun `markRegisteredSecrets` marking (a saved secret that happens
+/// to be a substring of, say, a hostname refuses here and not there);
+/// a secret deleted from its store stops refusing (the Bun registry
+/// refuses until restart), which is the store's current truth; and
+/// the `provider-environment` and proxy-password stores are collected
+/// because they provably hold saved secrets, whether or not the Bun
+/// host registers those particular stores.
+///
+/// An unreadable opencode config degrades to the format rules plus
+/// the settings stores, with a content-free log line — the Bun host
+/// does not block an export on an unreadable store either, and
+/// `opencode_config` never logs file content. The config path is a
+/// parameter so tests collect from a scratch file instead of the
+/// process-global environment resolution.
+fn saved_secret_forms_from(ctx: &Ctx, config_path: &Path) -> Vec<String> {
+    let mut forms: Vec<String> = Vec::new();
+    match OpencodeConfig::load(config_path) {
+        Ok(config) => collect_opencode_secrets(&mut forms, &config),
+        Err(_) => {
+            eprintln!(
+                "workflows: opencode config unreadable; \
+                 export secret scan uses format rules and settings stores only"
+            );
+        }
+    }
+    let environment = settings::load(ctx, PROVIDER_ENVIRONMENT_SECTION);
+    if let Some(providers) = environment.get("providers").and_then(Value::as_object) {
+        for variables in providers.values() {
+            if let Some(list) = variables.as_array() {
+                for variable in list {
+                    let sensitive = variable
+                        .get("sensitive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if sensitive {
+                        if let Some(value) = variable.get("value").and_then(Value::as_str) {
+                            push_secret_forms(&mut forms, value, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let passwords = settings::load(ctx, BROWSER_PROXY_PASSWORDS_SECTION);
+    if let Some(map) = passwords.as_object() {
+        for value in map.values() {
+            if let Some(password) = value.as_str() {
+                push_secret_forms(&mut forms, password, true);
+            }
+        }
+    }
+    forms
+}
+
+/// `saved_secret_forms_from` over the resolved default opencode
+/// config file (`opencode_config::config_file`, the file
+/// `load_default` reads).
+fn saved_secret_forms(ctx: &Ctx) -> Vec<String> {
+    saved_secret_forms_from(ctx, &opencode_config::config_file())
 }
 
 /// What a node field that holds an id refers to
@@ -2269,7 +2513,10 @@ fn js_truthy(value: &Value) -> bool {
 /// `packages/contracts/src/ipc-workflow-file.ts`). The agents and
 /// channels maps hold only what the host knows; an id the host cannot
 /// resolve blanks its field, like the Bun host. There is no assets
-/// map: this host has no attachments registry.
+/// map: this host has no attachments registry. `saved_secrets` is
+/// this host's addition: the saved-secret forms collected at export
+/// time (`saved_secret_forms`), matched by value on top of the
+/// format rules.
 struct WorkflowFileSource<'a> {
     title: &'a str,
     graph: &'a Value,
@@ -2277,6 +2524,7 @@ struct WorkflowFileSource<'a> {
     timezone: &'a str,
     agents: &'a HashMap<String, (String, String)>,
     channels: &'a HashMap<String, String>,
+    saved_secrets: &'a [String],
 }
 
 #[derive(Debug)]
@@ -2426,7 +2674,7 @@ fn encode_workflow_file(source: &WorkflowFileSource) -> WorkflowFileExport {
     {
         return WorkflowFileExport::Problem(json!({"kind": "too-large"}));
     }
-    let secrets = secret_fields(source.title, &graph);
+    let secrets = secret_fields(source.title, &graph, source.saved_secrets);
     if !secrets.is_empty() {
         return WorkflowFileExport::Problem(json!({"kind": "secret", "fields": secrets}));
     }
@@ -2516,6 +2764,10 @@ pub async fn export(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             }
         }
     }
+    // Saved secrets are collected now, from their stores, so the
+    // export refuses a graph holding one even when its format is
+    // unrecognisable (the `registerSecretValues` stand-in).
+    let saved_secrets = saved_secret_forms(ctx);
     let source = WorkflowFileSource {
         title: &title,
         graph: &graph,
@@ -2523,6 +2775,7 @@ pub async fn export(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         timezone: &timezone,
         agents: &agents,
         channels: &channels,
+        saved_secrets: &saved_secrets,
     };
     Ok(workflow_file_host_export(encode_workflow_file(&source)))
 }
@@ -3186,6 +3439,7 @@ mod tests {
         agents: &'a HashMap<String, (String, String)>,
         channels: &'a HashMap<String, String>,
     ) -> WorkflowFileSource<'a> {
+        static NO_SAVED_SECRETS: &[String] = &[];
         WorkflowFileSource {
             title,
             graph,
@@ -3193,6 +3447,7 @@ mod tests {
             timezone: "America/Sao_Paulo",
             agents,
             channels,
+            saved_secrets: NO_SAVED_SECRETS,
         }
     }
 
@@ -3410,7 +3665,180 @@ mod tests {
             (format!("12345:{}", "A".repeat(35)), false),
         ];
         for (text, expected) in cases {
-            assert_eq!(has_secret(&text), expected, "has_secret({text:?})");
+            assert_eq!(has_secret(&text, &[]), expected, "has_secret({text:?})");
         }
+    }
+
+    #[test]
+    fn export_refuses_saved_secret_without_recognisable_format() {
+        let dir = scratch("workflow-export-saved-secret");
+        let ctx = ctx_for(&dir);
+        // No known key prefix, no credential label: the format rules
+        // alone would let this saved provider key through.
+        let secret = "zebra lantern@42quiet";
+        assert!(!has_secret(secret, &[]), "no format rule matches it");
+        let config_path = dir.join("opencode.json");
+        std::fs::write(
+            &config_path,
+            json!({
+                "provider": {
+                    "custom-1": {"options": {
+                        "apiKey": secret,
+                        "headers": {"X-Custom": "header-value-98765"},
+                    }},
+                    "shorty": {"options": {"apiKey": "abc123"}},
+                },
+                "mcp": {
+                    "srv": {
+                        "env": [
+                            {"key": "MY_API_TOKEN", "value": "tok\"en-value-123"},
+                            {"key": "REGION", "value": "eu-west-1-visible"},
+                        ],
+                        "headers": {
+                            "Authorization": "mcp-header-value-55",
+                            "X-Region": "region-header-visible",
+                        },
+                    },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        settings::save(
+            &ctx,
+            PROVIDER_ENVIRONMENT_SECTION,
+            &json!({"providers": {"claude": [
+                {"name": "PRIVATE_THING", "sensitive": true, "value": "env-secret-value-77"},
+                {"name": "PUBLIC_THING", "sensitive": false, "value": "plain-visible-value"},
+            ]}}),
+        )
+        .expect("seed provider-environment");
+
+        let forms = saved_secret_forms_from(&ctx, &config_path);
+        for expected in [
+            secret,
+            "zebra%20lantern%4042quiet",
+            "header-value-98765",
+            "tok\"en-value-123",
+            "tok\\\"en-value-123",
+            "mcp-header-value-55",
+            "env-secret-value-77",
+        ] {
+            assert!(
+                forms.iter().any(|form| form == expected),
+                "collected forms hold {expected:?}"
+            );
+        }
+        for absent in [
+            "abc123",
+            "eu-west-1-visible",
+            "region-header-visible",
+            "plain-visible-value",
+        ] {
+            assert!(
+                !forms.iter().any(|form| form == absent),
+                "short or non-secret value {absent:?} is not collected"
+            );
+        }
+
+        let agents = HashMap::new();
+        let channels = HashMap::new();
+        let prompt_graph = |prompt: String| {
+            json!({
+                "nodes": [
+                    {"id": "n1", "kind": "llm", "at": {"x": 0, "y": 0},
+                     "fields": {"prompt": prompt}},
+                ],
+                "edges": [],
+                "strokes": [],
+            })
+        };
+
+        // The saved key in a field refuses the export, without the
+        // value appearing anywhere in the problem.
+        let graph = prompt_graph(format!("lembrete: {secret} fim"));
+        let mut source = encode_source("T", &graph, &agents, &channels);
+        source.saved_secrets = &forms;
+        let problem = expect_problem(&source);
+        assert_eq!(
+            problem,
+            json!({"kind": "secret", "fields": [{"node": "n1", "step": "llm", "field": "prompt"}]})
+        );
+        assert!(
+            !problem.to_string().contains(secret),
+            "the saved secret must not leak into the problem"
+        );
+
+        // A clean graph, a short saved key and a non-secret MCP pair
+        // value all still export.
+        for prompt in [
+            "resumo da manhã".to_string(),
+            "codigo abc123 aqui".to_string(),
+            "regiao eu-west-1-visible".to_string(),
+        ] {
+            let graph = prompt_graph(prompt);
+            let mut source = encode_source("T", &graph, &agents, &channels);
+            source.saved_secrets = &forms;
+            expect_ok_file(&source);
+        }
+
+        // A secret removed from the config stops refusing: collection
+        // reads the store as it is at export time.
+        std::fs::write(&config_path, "{}").unwrap();
+        let forms = saved_secret_forms_from(&ctx, &config_path);
+        assert!(!forms.iter().any(|form| form == secret));
+        let graph = prompt_graph(format!("lembrete: {secret} fim"));
+        let mut source = encode_source("T", &graph, &agents, &channels);
+        source.saved_secrets = &forms;
+        expect_ok_file(&source);
+    }
+
+    #[test]
+    fn export_refuses_short_saved_proxy_password() {
+        let dir = scratch("workflow-export-proxy-password");
+        let ctx = ctx_for(&dir);
+        settings::save(
+            &ctx,
+            BROWSER_PROXY_PASSWORDS_SECTION,
+            &json!({"proxy-1": "x9q"}),
+        )
+        .expect("seed browser-proxy-passwords");
+        // A corrupt opencode config degrades to format rules plus the
+        // settings stores; it neither blocks nor loses the password.
+        let config_path = dir.join("opencode.json");
+        std::fs::write(&config_path, "{ not json").unwrap();
+        let forms = saved_secret_forms_from(&ctx, &config_path);
+        assert!(
+            forms.iter().any(|form| form == "x9q"),
+            "a short proxy password is collected (allowShort)"
+        );
+
+        let agents = HashMap::new();
+        let channels = HashMap::new();
+        let graph = json!({
+            "nodes": [
+                {"id": "n1", "kind": "llm", "at": {"x": 0, "y": 0},
+                 "fields": {"prompt": "codigo x9q aqui"}},
+            ],
+            "edges": [],
+            "strokes": [],
+        });
+        let mut source = encode_source("T", &graph, &agents, &channels);
+        source.saved_secrets = &forms;
+        let problem = expect_problem(&source);
+        assert_eq!(problem["kind"], json!("secret"));
+        assert!(!problem.to_string().contains("x9q"));
+
+        let graph = json!({
+            "nodes": [
+                {"id": "n1", "kind": "llm", "at": {"x": 0, "y": 0},
+                 "fields": {"prompt": "resumo da manhã"}},
+            ],
+            "edges": [],
+            "strokes": [],
+        });
+        let mut source = encode_source("T", &graph, &agents, &channels);
+        source.saved_secrets = &forms;
+        expect_ok_file(&source);
     }
 }
