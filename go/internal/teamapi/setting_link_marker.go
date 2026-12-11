@@ -92,7 +92,7 @@ func SettingLinkMarkerProjectRow(row MessageRow) *ConversationMessage {
 	if _, ok := ParseSettingLinkMarkerItemType(parsed.ItemType); !ok {
 		return nil
 	}
-	text := truncateChars(parsed.Text, 50000)
+	text := truncateUTF16(parsed.Text, 50000)
 	if text == "" {
 		return nil
 	}

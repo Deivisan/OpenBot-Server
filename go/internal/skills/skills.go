@@ -38,7 +38,6 @@ package skills
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
 )
 
 // Capabilities announced by this package (one per contract file).
@@ -200,18 +199,12 @@ func utf16LenOK(s string, limit int) bool {
 	return utf16Len(s) <= limit
 }
 
-// validIdentifier mirrors the teamapi identifier rule: non-empty, at most
-// 160 bytes, no whitespace/control runes, valid UTF-8.
+// validIdentifier mirrors the teamapi identifier rule: non-empty, at
+// most 128 UTF-16 units (contracts isIdentifier). Byte counting plus
+// the old whitespace rule wrongly rejected valid astral ids and
+// accepted over-limit ones that every decoder drops.
 func validIdentifier(id string) bool {
-	if id == "" || len(id) > 160 {
-		return false
-	}
-	for _, r := range id {
-		if r <= ' ' || r == utf8.RuneError {
-			return false
-		}
-	}
-	return true
+	return id != "" && utf16Len(id) <= 128
 }
 
 // ValidSlug reports whether slug is a single path component: it is joined

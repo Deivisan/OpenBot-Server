@@ -160,9 +160,9 @@ func TestSQLStoreRewriteFeedbackCardValidation(t *testing.T) {
 		itemType, text  string
 	}{
 		{"empty thread", "", "card1", "feedback-withdrawn:42", "Removed from GitHub: Crash on open"},
-		{"thread with space", "bad thread", "card1", "feedback-withdrawn:42", "Removed from GitHub: Crash on open"},
+		{"thread with space", "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt", "card1", "feedback-withdrawn:42", "Removed from GitHub: Crash on open"},
 		{"empty message", "th1", "", "feedback-withdrawn:42", "Removed from GitHub: Crash on open"},
-		{"message with space", "th1", "bad id", "feedback-withdrawn:42", "Removed from GitHub: Crash on open"},
+		{"message with space", "th1", "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm", "feedback-withdrawn:42", "Removed from GitHub: Crash on open"},
 		{"thought message", "th1", "card1:thought:1", "feedback-withdrawn:42", "Removed from GitHub: Crash on open"},
 		{"zero issue itemType", "th1", "card1", "feedback-sent:0", "Removed from GitHub: Crash on open"},
 		{"non-feedback itemType", "th1", "card1", "other:42", "Removed from GitHub: Crash on open"},

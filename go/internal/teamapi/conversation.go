@@ -32,9 +32,9 @@ const pageOrderKeyDesc = "COALESCE(group_start, created_at) DESC, COALESCE(group
 // pageOrderKeyAsc is the order key, ascending (chronological).
 const pageOrderKeyAsc = "COALESCE(group_start, created_at) ASC, COALESCE(group_first, ordinal) ASC, COALESCE(group_id, '') ASC, COALESCE(turn_rank, 0) ASC, created_at ASC, ordinal ASC, message_id ASC"
 
-// truncateChars cuts s to at most max runes. The Rust host truncates
-// message text and wire strings by char count (not bytes, not UTF-16
-// units) in the chat projections.
+// truncateChars cuts s to at most max runes. Kept for test fakes;
+// wire projections use truncateUTF16: contract bounds count JS
+// .length (UTF-16 units), and rune counting over-admits astral text.
 func truncateChars(s string, max int) string {
 	if max < 0 {
 		return ""
@@ -111,7 +111,10 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		// never projects it as a chat bubble).
 		return nil
 	}
-	text := truncateChars(parsed.Text, 50000)
+	// Wire length limits are UTF-16 code units (JS .length), so the
+	// text bound counts UTF-16, not runes (astral text cut by runes
+	// could still exceed the wire bound and fail the whole message).
+	text := truncateUTF16(parsed.Text, 50000)
 	if text == "" {
 		return nil
 	}
@@ -284,13 +287,14 @@ func conversationDelivery(raw json.RawMessage) *ConversationDelivery {
 }
 
 // conversationReactions passes the stored reaction elements through
-// verbatim (bounded), keeping only elements that are objects with a
-// non-empty emoji of at most 32 UTF-16 units (the v1/ipc emoji bound)
-// and an object actor, capped at conversationMaxReactions. The actor
-// shape itself passes through as stored ({kind:"user"} or
-// {kind:"agent",agentId} in the ipc/current shape, {kind:"bot",botId}
-// on the v1 wire — key translation is the wire boundary's job, as in
-// Bun's toWireAgentKeys). Nil when none survive (key omitted).
+// (bounded), keeping only elements with a plausible single emoji
+// (non-empty, at most 32 UTF-16 units, containing a non-ASCII rune —
+// every RGI grapheme does; pure-ASCII strings like "thumbsup" never
+// validate) and a strict actor shape ({kind:"user"}, or
+// {kind:"agent"|"bot"} with a non-empty id). Anything looser fails
+// isConversationReaction for the WHOLE message client-side (the
+// validators run every() over the array), so invalid elements drop,
+// never the message. Nil when none survive (key omitted).
 func conversationReactions(raws []json.RawMessage) []json.RawMessage {
 	var out []json.RawMessage
 	for _, raw := range raws {
@@ -301,22 +305,47 @@ func conversationReactions(raws []json.RawMessage) []json.RawMessage {
 			continue
 		}
 		var parsed struct {
-			Emoji string          `json:"emoji"`
-			Actor json.RawMessage `json:"actor"`
+			Emoji string `json:"emoji"`
+			Actor struct {
+				Kind    string `json:"kind"`
+				AgentID string `json:"agentId"`
+				BotID   string `json:"botId"`
+			} `json:"actor"`
 		}
 		if err := json.Unmarshal(raw, &parsed); err != nil {
 			continue
 		}
-		if parsed.Emoji == "" || utf16Len(parsed.Emoji) > 32 {
+		if parsed.Emoji == "" || utf16Len(parsed.Emoji) > 32 || isASCIReaction(parsed.Emoji) {
 			continue
 		}
-		actor := strings.TrimSpace(string(parsed.Actor))
-		if !strings.HasPrefix(actor, "{") {
+		switch parsed.Actor.Kind {
+		case "user":
+		case "agent":
+			if !validIdentifier(parsed.Actor.AgentID) {
+				continue
+			}
+		case "bot":
+			if !validIdentifier(parsed.Actor.BotID) {
+				continue
+			}
+		default:
 			continue
 		}
 		out = append(out, raw)
 	}
 	return out
+}
+
+// isASCIReaction reports whether s is pure ASCII: no RGI emoji
+// grapheme is, so ASCII-only "emoji" strings always fail the
+// contract validators.
+func isASCIReaction(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // ConversationSnapshotStore is the narrow READ surface the

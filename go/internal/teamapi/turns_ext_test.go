@@ -64,7 +64,7 @@ func TestTurnsExtRoutineThreadTurnWire(t *testing.T) {
 		t.Fatal("non-routine wire built")
 	}
 	input.Routine = true
-	if _, ok := TurnsExtRoutineThreadTurnWire(input, "bad task"); ok {
+	if _, ok := TurnsExtRoutineThreadTurnWire(input, "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"); ok {
 		t.Fatal("invalid task id built a wire")
 	}
 	if _, ok := TurnsExtRoutineThreadTurnWire(input, ""); ok {
@@ -117,7 +117,7 @@ func TestTurnsExtModelSwitchErrorWire(t *testing.T) {
 	// Codec-invalid inputs drop: bad agent id, empty model/reason.
 	for _, tc := range [][3]string{
 		{"", "m", "r"},
-		{"bad agent", "m", "r"},
+		{strings.Repeat("a", 200), "m", "r"},
 		{"a1", "", "r"},
 		{"a1", "m", ""},
 	} {

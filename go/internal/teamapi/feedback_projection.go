@@ -58,7 +58,7 @@ func projectFeedbackCardRow(row MessageRow) *ConversationMessage {
 	if !ok {
 		return nil
 	}
-	text = truncateChars(text, 50000)
+	text = truncateUTF16(text, 50000)
 	if text == "" {
 		return nil
 	}

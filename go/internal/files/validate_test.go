@@ -70,7 +70,7 @@ func TestDecodeStartWithFilesRejects(t *testing.T) {
 	}{
 		{"extra key", func(b map[string]any) { b["surprise"] = 1 }},
 		{"missing agentId", func(b map[string]any) { delete(b, "agentId") }},
-		{"bad agentId", func(b map[string]any) { b["agentId"] = "has space" }},
+		{"bad agentId", func(b map[string]any) { b["agentId"] = strings.Repeat("a", 200) }},
 		{"missing text", func(b map[string]any) { delete(b, "text") }},
 		{"text not a string", func(b map[string]any) { b["text"] = 42 }},
 		{"text too long", func(b map[string]any) { b["text"] = strings.Repeat("a", MaxTextUTF16+1) }},
@@ -81,13 +81,13 @@ func TestDecodeStartWithFilesRejects(t *testing.T) {
 			}
 			b["attachmentDraftIds"] = ids
 		}},
-		{"bad draft id", func(b map[string]any) { b["attachmentDraftIds"] = []string{"bad id!"} }},
+		{"bad draft id", func(b map[string]any) { b["attachmentDraftIds"] = []string{strings.Repeat("d", 200)} }},
 		{"drafts not an array", func(b map[string]any) { b["attachmentDraftIds"] = "draft-1" }},
 		{"empty text and no drafts", func(b map[string]any) {
 			b["text"] = ""
 			b["attachmentDraftIds"] = []string{}
 		}},
-		{"bad clientMessageId", func(b map[string]any) { b["clientMessageId"] = "bad id!" }},
+		{"bad clientMessageId", func(b map[string]any) { b["clientMessageId"] = strings.Repeat("c", 200) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,9 +169,14 @@ func TestIdentifierRule(t *testing.T) {
 	if !isIdentifier("agent-1") || !isIdentifier("a:b_c-9") {
 		t.Fatal("valid identifiers rejected")
 	}
-	for _, bad := range []string{"", "has space", "tab\there", strings.Repeat("a", 161)} {
+	for _, bad := range []string{"", strings.Repeat("a", 161), strings.Repeat("😀", 65)} {
 		if isIdentifier(bad) {
 			t.Fatalf("identifier %q accepted, want rejection", bad)
 		}
+	}
+	// Contract isIdentifier has no charset rule (65 astral chars =
+	// 130 UTF-16 units > 128 is what rejects the emoji id above).
+	if !isIdentifier("has space") || !isIdentifier("agent-1") {
+		t.Fatal("contract-valid identifiers rejected")
 	}
 }

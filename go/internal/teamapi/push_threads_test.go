@@ -212,7 +212,7 @@ func TestPushThreadsInvalid(t *testing.T) {
 		{"voice-call missing threadIds", "/v1/push-notifications/voice-call", json.RawMessage(`{"agentIds": ["agent-1"]}`)},
 		{"voice-call agentIds null", "/v1/push-notifications/voice-call", json.RawMessage(`{"agentIds": null, "threadIds": []}`)},
 		{"voice-call non-string id", "/v1/push-notifications/voice-call", json.RawMessage(`{"agentIds": [1], "threadIds": []}`)},
-		{"voice-call invalid id", "/v1/push-notifications/voice-call", json.RawMessage(`{"agentIds": ["bad id"], "threadIds": []}`)},
+		{"voice-call invalid id", "/v1/push-notifications/voice-call", json.RawMessage(`{"agentIds": ["gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"], "threadIds": []}`)},
 	}
 	for _, tc := range cases {
 		res := router.DispatchPeer(context.Background(), "POST", tc.path, peer, tc.body)

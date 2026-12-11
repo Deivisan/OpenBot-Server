@@ -250,7 +250,7 @@ func TestMemoryChangesApplyStoreErrorNotChanged(t *testing.T) {
 func TestMemoryChangesApplyProjectionAndAnnounce(t *testing.T) {
 	malformed := MessageRow{
 		MessageID: "turn-1:memory-changes", Author: "system", Status: "completed",
-		MessageJSON: `{"id":"turn-1:memory-changes","author":"system","status":"completed","itemType":"memory-changes","text":"Memory: 1 saved.","memoryChanges":[{"memoryId":"bad id","action":"saved","text":"x"}]}`,
+		MessageJSON: `{"id":"turn-1:memory-changes","author":"system","status":"completed","itemType":"memory-changes","text":"Memory: 1 saved.","memoryChanges":[{"memoryId":"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm","action":"saved","text":"x"}]}`,
 	}
 	if message := projectMessageRow(malformed); message != nil {
 		t.Fatalf("malformed stamp projected: %+v", message)

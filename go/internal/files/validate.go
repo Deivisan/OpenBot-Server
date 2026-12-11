@@ -5,7 +5,6 @@ import (
 	"errors"
 	"strings"
 	"unicode/utf16"
-	"unicode/utf8"
 )
 
 // MaxTextUTF16 is the contract text limit (string(100_000)): 100,000
@@ -179,19 +178,13 @@ func (s *Store) DraftTitle(draftIDs []string) (string, bool) {
 }
 
 // isIdentifier is the contract identifier rule used by the Go Team API
-// lanes (teamapi validIdentifier): non-empty, at most 160 characters, no
-// whitespace or control runes. TransferIds on the files wire use the
+// lanes (teamapi validIdentifier): non-empty, at most 128 UTF-16 units
+// (contracts isIdentifier — byte/run counting plus the old whitespace
+// rule wrongly rejected valid astral ids and accepted over-limit ones
+// that every decoder drops). TransferIds on the files wire use the
 // stricter isTransferID instead.
 func isIdentifier(id string) bool {
-	if id == "" || utf8.RuneCountInString(id) > 160 {
-		return false
-	}
-	for _, r := range id {
-		if r <= ' ' || r == utf8.RuneError {
-			return false
-		}
-	}
-	return true
+	return id != "" && utf16Len(id) <= 128
 }
 
 // utf16Len counts the UTF-16 code units of s (the JS .length the wire

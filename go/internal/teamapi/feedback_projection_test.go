@@ -57,7 +57,7 @@ func TestProjectFeedbackCardRow(t *testing.T) {
 			name: "sent card without createdAt falls back to epoch",
 			row: feedbackProjectionRow(t, "card3", "system", "completed",
 				"feedback-sent:9", "Sent to the OpenBot team: ",
-				"", "bad turn"),
+				"", "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"),
 			wantText:    "Sent to the OpenBot team: ",
 			wantCreated: "1970-01-01T00:00:00Z",
 			// turnID "bad turn" is not a valid identifier: absent.

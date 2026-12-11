@@ -249,7 +249,7 @@ func TestTurnDriverTaskDecodeErrors(t *testing.T) {
 		{"empty text", "/v1/agent-tasks/start", `{"agentId":"a1","text":"   "}`},
 		{"missing text", "/v1/agent-tasks/start", `{"agentId":"a1"}`},
 		{"extra key", "/v1/agent-tasks/start", `{"agentId":"a1","text":"hi","nope":1}`},
-		{"bad agent id", "/v1/agent-tasks/start", `{"agentId":"a 1","text":"hi"}`},
+		{"bad agent id", "/v1/agent-tasks/start", `{"agentId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text":"hi"}`},
 		{"send missing task", "/v1/agent-tasks/send", `{"agentId":"a1","text":"hi"}`},
 		{"stop missing task", "/v1/agent-tasks/stop", `{"agentId":"a1"}`},
 	}
@@ -353,7 +353,7 @@ func TestQueueUpdateRoute(t *testing.T) {
 	}
 	// A bad agent id in the path is 400; empty text rides through to
 	// the driver (it decides the empty-text rule, since keep counts).
-	if res := dispatchJSON(t, router, "POST", "/v1/agents/a b/queue/update",
+	if res := dispatchJSON(t, router, "POST", "/v1/agents/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/queue/update",
 		`{"deliveryId":"d1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":[]}`); res.Status != 400 {
 		t.Errorf("bad agentId status = %d, want 400", res.Status)
 	}
@@ -429,7 +429,7 @@ func TestQueueEditRoute(t *testing.T) {
 	for _, body := range []string{
 		`{"action":"hold","deliveryId":"d1","editId":"e1"}`,
 		`{"action":"begin","deliveryId":"d1"}`,
-		`{"action":"begin","deliveryId":"d 1","editId":"e1"}`,
+		`{"action":"begin","deliveryId":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","editId":"e1"}`,
 		`{"action":"retain-attachments","deliveryId":"d1","editId":"e1"}`,
 		`{"action":"save","deliveryId":"d1","editId":"e1","keepAttachmentIds":[],"attachmentDraftIds":[]}`,
 		`{"action":"save","deliveryId":"d1","editId":"e1","text":"x","keepAttachmentIds":[],"attachmentDraftIds":"n1"}`,
@@ -451,7 +451,7 @@ func TestQueueEditRoute(t *testing.T) {
 		t.Errorf("11 draftIds status = %d, want 400", res.Status)
 	}
 	// A bad agent id in the path is 400.
-	if res := router.DispatchPeer(context.Background(), "POST", "/v1/agents/a b/queue/edit", peer, json.RawMessage(`{"action":"begin","deliveryId":"d1","editId":"e1"}`)); res.Status != 400 {
+	if res := router.DispatchPeer(context.Background(), "POST", "/v1/agents/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/queue/edit", peer, json.RawMessage(`{"action":"begin","deliveryId":"d1","editId":"e1"}`)); res.Status != 400 {
 		t.Errorf("bad agentId status = %d, want 400", res.Status)
 	}
 	// A driver error passes through with its status.
@@ -564,7 +564,7 @@ func TestTurnDriverMessagesRoute(t *testing.T) {
 		t.Errorf("11 draftIds status = %d, want 400", res.Status)
 	}
 	// A malformed draft id is invalid.
-	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"hi","attachmentDraftIds":["bad id"]}`)
+	res = dispatchJSON(t, router, "POST", "/v1/agents/a1/messages", `{"text":"hi","attachmentDraftIds":["dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"]}`)
 	if res.Status != 400 {
 		t.Errorf("malformed draftId status = %d, want 400", res.Status)
 	}

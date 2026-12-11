@@ -314,7 +314,7 @@ func projectFeedbackFinalMemoryChangesRow(row MessageRow) (*ConversationMessage,
 	if author != "system" || status != "completed" || parsed.ItemType != FeedbackFinalMemoryChangesItemType {
 		return nil, nil
 	}
-	text := truncateChars(parsed.Text, 50000)
+	text := truncateUTF16(parsed.Text, 50000)
 	if text == "" {
 		return nil, nil
 	}

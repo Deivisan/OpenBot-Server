@@ -292,7 +292,9 @@ func TestLocalServersWriteValidationAndLimit(t *testing.T) {
 	}{
 		{`{}`, 400},
 		{`{"serverId":""}`, 400},
-		{`{"serverId":"has space"}`, 400},
+		// Contract isIdentifier has no charset rule: a spaced id is
+		// well-formed but unknown (409), not malformed (400).
+		{`{"serverId":"has space"}`, 409},
 		{`{"serverId":7}`, 400},
 		{fmt.Sprintf(`{"serverId":%q}`, strings.Repeat("s", 129)), 400},
 		{`{"serverId":"unknown-one"}`, 409},

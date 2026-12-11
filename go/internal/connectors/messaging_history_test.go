@@ -94,7 +94,7 @@ func TestParseMessagingHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if call.limit != 5 || call.query != "hi there" || call.before != "2026-12-09T00:00:00Z" {
+	if call.limit != 5 || call.query != "hi there" || call.before != "2026-12-09T00:00:00.000Z" {
 		t.Fatalf("call = %+v, want limit 5, query hi there, before 2026-12-09", call)
 	}
 	cases := []struct {

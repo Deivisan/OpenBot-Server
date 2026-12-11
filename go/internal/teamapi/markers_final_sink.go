@@ -127,7 +127,7 @@ func markersFinalProjectRow(row MessageRow) *ConversationMessage {
 			return nil
 		}
 	}
-	text := truncateChars(parsed.Text, 50000)
+	text := truncateUTF16(parsed.Text, 50000)
 	if text == "" {
 		return nil
 	}

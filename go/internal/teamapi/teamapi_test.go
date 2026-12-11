@@ -194,7 +194,7 @@ func TestTasksListBodyValidation(t *testing.T) {
 		`{"agentId":42}`,
 		`not json`,
 		`{"agentId":""}`,
-		`{"agentId":"a b"}`,
+		`{"agentId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`,
 	} {
 		result := router.Dispatch(context.Background(), "POST", "/v1/agent-tasks/list", json.RawMessage(body))
 		if result.Status != 400 || errorCode(t, result) != "invalid_request" {

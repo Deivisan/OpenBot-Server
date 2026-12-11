@@ -89,7 +89,7 @@ func TestProjectMessageRowPassthroughSenderKeys(t *testing.T) {
 		{"senderBotId key", `{"text":"x","senderBotId":"b1"}`, "b1"},
 		{"senderAgentId key", `{"text":"x","senderAgentId":"a1"}`, "a1"},
 		{"senderBotId wins over senderAgentId", `{"text":"x","senderBotId":"b1","senderAgentId":"a1"}`, "b1"},
-		{"invalid senderBotId falls back to senderAgentId", `{"text":"x","senderBotId":"has space","senderAgentId":"a1"}`, "a1"},
+		{"invalid senderBotId falls back to senderAgentId", `{"text":"x","senderBotId":"` + strings.Repeat("b", 200) + `","senderAgentId":"a1"}`, "a1"},
 		{"bare sender string", `{"text":"x","sender":"s1"}`, "s1"},
 		{"sender object agentId", `{"text":"x","sender":{"kind":"agent","agentId":"a7"}}`, "a7"},
 		{"sender object botId", `{"text":"x","sender":{"kind":"bot","botId":"b7"}}`, "b7"},
@@ -115,7 +115,7 @@ func TestProjectMessageRowPassthroughInvalidValuesDrop(t *testing.T) {
 	}{
 		{"reply null", `{"text":"x","replyToMessageId":null}`},
 		{"reply empty", `{"text":"x","replyToMessageId":""}`},
-		{"reply with space", `{"text":"x","replyToMessageId":"has space"}`},
+		{"reply over identifier limit", `{"text":"x","replyToMessageId":"` + strings.Repeat("r", 200) + `"}`},
 		{"reply number", `{"text":"x","replyToMessageId":42}`},
 		{"source out of enum", `{"text":"x","source":"bogus"}`},
 		{"source number", `{"text":"x","source":7}`},

@@ -21,12 +21,16 @@ func TestValidRoutinePromptRef(t *testing.T) {
 	for _, tc := range [][4]string{
 		{"", "run-1", "n", "s"},
 		{"routine-1", "", "n", "s"},
-		{"   ", "run-1", "n", "s"},
-		{"a b", "run-1", "n", "s"},
+		{strings.Repeat("r", 200), "run-1", "n", "s"},
+		{"routine-1", strings.Repeat("r", 200), "n", "s"},
 	} {
 		if _, ok := ValidRoutinePromptRef(tc[0], tc[1], tc[2], tc[3]); ok {
 			t.Fatalf("invalid ids accepted: %q", tc)
 		}
+	}
+	// Contract isIdentifier has no charset rule: spaces pass.
+	if _, ok := ValidRoutinePromptRef("a b", "run-1", "n", "s"); !ok {
+		t.Fatal("spaced id rejected, want accept (contract parity)")
 	}
 	longName := strings.Repeat("n", 200)
 	longWhen := strings.Repeat("2", 300)
@@ -67,8 +71,9 @@ func TestRoutinePayloadProjection(t *testing.T) {
 	for _, payload := range []string{
 		`{"routineId":"","runId":"run-9","name":"n","scheduledFor":"s"}`,
 		`{"routineId":"r1","runId":"","name":"n","scheduledFor":"s"}`,
-		`{"routineId":"r 1","runId":"run-9","name":"n","scheduledFor":"s"}`,
+		`{"routineId":"` + strings.Repeat("r", 200) + `","runId":"run-9","name":"n","scheduledFor":"s"}`,
 		`{"routineId":"r1","runId":"run-9","name":"` + strings.Repeat("n", 200) + `","scheduledFor":"s"}`,
+		`{"routineId":"r1","runId":"run-9","name":"n","scheduledFor":"` + strings.Repeat("2", 300) + `"}`,
 		`"not-an-object"`,
 	} {
 		row := projectionRow(`{"id":"m1","author":"user","text":"hi","status":"completed","itemType":"routine","routine":` + payload + `}`)

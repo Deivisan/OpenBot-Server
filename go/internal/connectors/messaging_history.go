@@ -200,7 +200,7 @@ func parseMessagingHistory(args map[string]any) (messagingHistoryCall, error) {
 		if err != nil {
 			return invalid("before: must be an ISO datetime with an offset")
 		}
-		call.before = parsed.UTC().Format(time.RFC3339)
+		call.before = parsed.UTC().Format("2006-01-02T15:04:05.000Z")
 	}
 	return call, nil
 }
@@ -462,7 +462,7 @@ func (r *Registry) telegramRecent(workspaceID string, limit int) []messagingHist
 		}
 		out = append(out, messagingHistoryEntry{
 			id: m.id, author: m.authorName,
-			sentAt: time.Unix(m.sentAt, 0).UTC().Format(time.RFC3339),
+			sentAt: time.Unix(m.sentAt, 0).UTC().Format("2006-01-02T15:04:05.000Z"),
 			text:   m.text, files: files,
 		})
 	}

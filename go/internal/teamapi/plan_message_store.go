@@ -12,11 +12,59 @@ import (
 // ipc-conversation-plan.ts). The app renders it via projectPlan.
 const ConversationPlanItemType = "plan"
 
+// planTextLimit mirrors INPUT_LIMITS.promptQuestion (2000): the bound
+// on plan step text, activeText and explanation (UTF-16 units).
+const planTextLimit = 2000
+
+// clampPlanText mirrors Bun's clampText: collapse whitespace, trim,
+// cut to 2000 UTF-16 units.
+func clampPlanText(s string) string {
+	return truncateUTF16(strings.Join(strings.Fields(s), " "), planTextLimit)
+}
+
+// clampPlanSteps mirrors Bun's clampConversationPlan step loop: cap
+// 100, skip empty texts, clamp statuses, validate/repair ids
+// (duplicate or non-identifier ids become step-<n>), drop empty
+// activeTexts. Without this an over-limit or duplicate-id plan fails
+// isConversationPlan and drops the WHOLE message client-side.
+func clampPlanSteps(steps []ConversationPlanStep) []ConversationPlanStep {
+	out := make([]ConversationPlanStep, 0, len(steps))
+	seen := map[string]bool{}
+	for _, s := range steps {
+		if len(out) >= 100 {
+			break
+		}
+		text := clampPlanText(s.Text)
+		if text == "" {
+			continue
+		}
+		status := s.Status
+		switch status {
+		case "completed", "inProgress", "pending":
+		default:
+			status = "pending"
+		}
+		id := clampPlanText(s.ID)
+		if id == "" {
+			id = strconv.Itoa(len(out))
+		}
+		if !validIdentifier(id) || seen[id] {
+			id = "step-" + strconv.Itoa(len(out))
+		}
+		seen[id] = true
+		step := ConversationPlanStep{ID: id, Text: text, Status: status}
+		if active := clampPlanText(s.ActiveText); active != "" {
+			step.ActiveText = active
+		}
+		out = append(out, step)
+	}
+	return out
+}
+
 // planFromMessageJSON extracts+clamps the structured plan stamped on
-// a plan row (the Bun message.plan shape): capped at 100 steps,
-// empty texts dropped, statuses clamped to
-// pending|inProgress|completed. Returns nil when absent/unusable
-// (the app then falls back to parsing the checklist text).
+// a plan row (the Bun message.plan shape). Returns nil when
+// absent/unusable (the app then falls back to parsing the checklist
+// text).
 func planFromMessageJSON(messageJSON string) *ConversationPlan {
 	var parsed struct {
 		Plan *struct {
@@ -32,31 +80,21 @@ func planFromMessageJSON(messageJSON string) *ConversationPlan {
 	if err := json.Unmarshal([]byte(messageJSON), &parsed); err != nil || parsed.Plan == nil {
 		return nil
 	}
-	plan := &ConversationPlan{Explanation: parsed.Plan.Explanation}
+	raw := make([]ConversationPlanStep, 0, len(parsed.Plan.Steps))
 	for _, s := range parsed.Plan.Steps {
-		if len(plan.Steps) >= 100 {
-			break
-		}
-		text := strings.TrimSpace(s.Text)
-		if text == "" {
-			continue
-		}
-		status := s.Status
-		switch status {
-		case "completed", "inProgress", "pending":
-		default:
-			status = "pending"
-		}
-		id := s.ID
-		if id == "" {
-			id = strconv.Itoa(len(plan.Steps))
-		}
-		plan.Steps = append(plan.Steps, ConversationPlanStep{ID: id, Text: text, ActiveText: s.ActiveText, Status: status})
+		raw = append(raw, ConversationPlanStep{ID: s.ID, Text: s.Text, ActiveText: s.ActiveText, Status: s.Status})
 	}
-	if len(plan.Steps) == 0 {
+	steps := clampPlanSteps(raw)
+	if len(steps) == 0 {
 		return nil
 	}
-	return plan
+	var explanation *string
+	if parsed.Plan.Explanation != nil {
+		if clamped := clampPlanText(*parsed.Plan.Explanation); clamped != "" {
+			explanation = &clamped
+		}
+	}
+	return &ConversationPlan{Explanation: explanation, Steps: steps}
 }
 
 // UpsertPlanMessage writes the idempotent `${turnId}:plan` conversation
@@ -152,28 +190,11 @@ func (s *SQLStore) UpsertPlanMessage(ctx context.Context, threadID, messageID, t
 }
 
 // planStepsJSON renders the structured plan value for message_json
-// (nil when there are no steps — the app then parses the text).
+// (nil when there are no steps — the app then parses the text). Steps
+// go through clampPlanSteps so stored rows always satisfy
+// isConversationPlan (see planFromMessageJSON).
 func planStepsJSON(steps []ConversationPlanStep) any {
-	if len(steps) == 0 {
-		return nil
-	}
-	clean := make([]ConversationPlanStep, 0, len(steps))
-	for _, s := range steps {
-		if strings.TrimSpace(s.Text) == "" {
-			continue
-		}
-		status := s.Status
-		switch status {
-		case "completed", "inProgress", "pending":
-		default:
-			status = "pending"
-		}
-		id := s.ID
-		if id == "" {
-			id = strconv.Itoa(len(clean))
-		}
-		clean = append(clean, ConversationPlanStep{ID: id, Text: s.Text, ActiveText: s.ActiveText, Status: status})
-	}
+	clean := clampPlanSteps(steps)
 	if len(clean) == 0 {
 		return nil
 	}

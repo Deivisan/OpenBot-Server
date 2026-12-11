@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"unicode/utf16"
-	"unicode/utf8"
 )
 
 // Store is the read/write surface the Team API needs. It is deliberately
@@ -115,7 +114,7 @@ var ErrTaskNotFound = &Error{Code: "not_found", Message: "task not found", Statu
 
 // ErrMessageNotFound marks an unknown message id. Handlers map it to
 // 404 `not_found`.
-var ErrMessageNotFound = &Error{Code: "not_found", Message: "message not found", Status: 404}
+var ErrMessageNotFound = &Error{Code: "not_found", Message: "This message is not in the chat.", Status: 404}
 
 // ErrTurnBusy marks a second turn for an agent that already has one in
 // flight. Handlers answer 409 `turn_busy`; the queue owns the line, so
@@ -425,16 +424,32 @@ func truncateUTF16(s string, max int) string {
 	return string(utf16.Decode(units))
 }
 
-// validIdentifier reports whether id is a usable agent/task identifier:
-// non-empty, at most 160 characters, no whitespace or control characters.
-// Mirrors the contracts' `identifier` decoder intent without guessing a
-// narrower charset (ids are UUIDs or slugs in practice).
+// validIdentifier reports whether id is a usable wire identifier:
+// non-empty, at most INPUT_LIMITS.identifier (128) UTF-16 units — the
+// contracts' `isIdentifier` rule (isBoundedString, no charset
+// restriction). Byte counting wrongly rejected astral ids and the old
+// 160-byte cap wrongly accepted 129–160 byte ids that every decoder
+// rejects (dropping whole messages client-side).
 func validIdentifier(id string) bool {
-	if id == "" || len(id) > 160 {
+	return id != "" && utf16Len(id) <= 128
+}
+
+// isProviderRef reports whether s is a usable agent provider ref:
+// Bun's PROVIDER_ID_PATTERN (`^[a-z][a-z0-9-]{0,63}$`, covering both
+// known AgentProviderIds and foreign ids). Provider fields must use
+// this, not the generic validIdentifier (which accepts "Bad Provider"
+// and would leak unsanitized provider rows to the app).
+func isProviderRef(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
 		return false
 	}
-	for _, r := range id {
-		if r <= ' ' || r == utf8.RuneError {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 {
+			if c < 'a' || c > 'z' {
+				return false
+			}
+		} else if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
 			return false
 		}
 	}
