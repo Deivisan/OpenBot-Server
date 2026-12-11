@@ -121,7 +121,10 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **144 capabilities anunciadas** (147 até a fase 1 de correção de
+- Rust — **134 capabilities anunciadas** (144 após a fase 1; a fase 2
+  desanunciou 16 sem consumidor e reanunciou 6 com consumidor real —
+  backup-models/effort, memory/task limit, builtin-memory e
+  host-agent-limit — 144 - 16 + 6 = 134; 147 até a fase 1 de correção de
   2026-12-11, que desanunciou `agent-folders-v1`, `local-servers-v1` e
   `remote-chat-content-v1` por serem no-op/não verificadas — as rotas seguem
   servidas; auditoria de 2026-12-08 sobre o código,

@@ -963,24 +963,26 @@ async fn dispatch_part1(
                         // `agent-usage-limit-v1` stays announced: its
                         // switch route really moves the agent's model
                         // (scoped, see limits.rs) and clears the stored
-                        // hold. The other limit capabilities are NOT
-                        // announced (B4 audit): memory/task limits and
-                        // fast-mode/speed are persisted settings with no
-                        // enforcement consumer on this host (no memory
-                        // cap, no task concurrency gate, no fast service
-                        // tier in the ACP model list), so announcing them
-                        // would show a toggle that does nothing. Routes
+                        // hold. Memory/task limits are announced again
+                        // (fix-2 integration): the memory limit bounds
+                        // the essential memories entering the prompt
+                        // and the task limit is the per-agent turn
+                        // gate. Fast-mode/speed stay NOT announced: no
+                        // fast service tier exists in the ACP model
+                        // list, so the toggle would do nothing. Routes
                         // stay served (limits.rs).
                         "agent-usage-limit-v1",
+                        "agent-memory-limit-v1",
+                        "agent-task-limit-v1",
                         "agent-admin-v1",
                         "agent-host-settings-v1",
                         "agent-defaults-v1",
-                        // `agent-backup-models-v1` +
-                        // `agent-backup-model-effort-v1` deliberately NOT
-                        // announced (B4 audit): the fallback order is
-                        // persisted, but no turn path retries on a backup
-                        // model, so the setting has no consumer. Routes
-                        // stay served (backup_models.rs).
+                        // Backup models announced again (fix-2
+                        // integration): on a provider usage-limit
+                        // failure the turn fails over in stored order,
+                        // applying each choice's reasoning effort.
+                        "agent-backup-models-v1",
+                        "agent-backup-model-effort-v1",
                         // `prompt-cache-ttl-v1`/`-pi`, the compaction-size
                         // trio (`context-compaction-sizes-v1`,
                         // `claude-compact-window-v1`,
@@ -1008,17 +1010,15 @@ async fn dispatch_part1(
                         "agent-active-queues-v1",
                         "agent-activity",
                         // `agent-plan-card-v1` deliberately NOT announced
-                        // (B4 audit): the quick-acknowledgement preference
-                        // is persisted, but no turn emits a plan card /
-                        // acknowledgement for it to gate. Routes stay
-                        // served (plan_card.rs).
+                        // (B4 audit): quick-acknowledgement now reaches
+                        // the prompt as an instruction, but no turn
+                        // emits a plan card for the capability to gate.
+                        // Routes stay served (plan_card.rs).
                         "agent-new-chat-v1",
-                        // `agent-builtin-memory-v1` deliberately NOT
-                        // announced (B4 audit): the flag is persisted, but
-                        // nothing reads it — agent memories themselves
-                        // stay announced (`agent-memories-v1`, real CRUD
-                        // the app renders, injected by the turn path).
-                        // Routes stay served (agent_settings.rs).
+                        // Builtin memory announced again (fix-2
+                        // integration): the flag gates the essential
+                        // memories entering the prompt.
+                        "agent-builtin-memory-v1",
                         "routine-recovery-v1",
                         "routine-flow-stop-v1",
                         "routine-run-command-v1",
@@ -1054,10 +1054,10 @@ async fn dispatch_part1(
                         // `host-turn-limits-changed` event, emitted by the
                         // update route (`host_admin_settings.rs`).
                         "host-turn-limits-events-v1",
-                        // `host-agent-limit-v1` deliberately NOT announced
-                        // (B4 audit): the cap is persisted, but agent
-                        // creation never consults it. Routes stay served
-                        // (host_admin_settings.rs).
+                        // Host agent limit announced again (fix-2
+                        // integration): agent creation consults the
+                        // stored cap and refuses past it.
+                        "host-agent-limit-v1",
                         "host-signal-home-v1",
                         "host-update-early-access-v1",
                         "host-release-v1",
@@ -6040,45 +6040,44 @@ pub async fn scheduler_tick(ctx: &Ctx) {
             // still holds the stored instant, so overlapping ticks or
             // a manual run cannot fire the same occurrence twice. A
             // one-off (or unresolvable schedule) retires instead.
-            let (scheduled_for, advance) = if schedule.get("kind").and_then(Value::as_str)
-                == Some("once")
-            {
-                (
-                    stored_next.clone(),
-                    format!(
-                        "UPDATE projection_agent_routines SET active = 0, updated_at = {now} \
-                             WHERE routine_id = {routine} AND active = 1;",
-                        now = sql_lit(&now_rfc3339()),
-                        routine = sql_lit(&routine_id),
-                    ),
-                )
-            } else {
-                match openbot_core::routines::collapse_missed_occurrences(
-                    &schedule, timezone, from, now,
-                ) {
-                    Ok((scheduled_for, next)) => (
-                        rfc3339_millis(scheduled_for),
-                        format!(
-                            "UPDATE projection_routine_triggers \
-                                 SET next_run_at = {next}, updated_at = {now} \
-                                 WHERE routine_id = {routine} AND next_run_at = {stored};",
-                            next = sql_lit(&rfc3339_millis(next)),
-                            now = sql_lit(&now_rfc3339()),
-                            routine = sql_lit(&routine_id),
-                            stored = sql_lit(&stored_next),
-                        ),
-                    ),
-                    Err(_) => (
+            let (scheduled_for, advance) =
+                if schedule.get("kind").and_then(Value::as_str) == Some("once") {
+                    (
                         stored_next.clone(),
                         format!(
+                            "UPDATE projection_agent_routines SET active = 0, updated_at = {now} \
+                             WHERE routine_id = {routine} AND active = 1;",
+                            now = sql_lit(&now_rfc3339()),
+                            routine = sql_lit(&routine_id),
+                        ),
+                    )
+                } else {
+                    match openbot_core::routines::collapse_missed_occurrences(
+                        &schedule, timezone, from, now,
+                    ) {
+                        Ok((scheduled_for, next)) => (
+                            rfc3339_millis(scheduled_for),
+                            format!(
+                                "UPDATE projection_routine_triggers \
+                                 SET next_run_at = {next}, updated_at = {now} \
+                                 WHERE routine_id = {routine} AND next_run_at = {stored};",
+                                next = sql_lit(&rfc3339_millis(next)),
+                                now = sql_lit(&now_rfc3339()),
+                                routine = sql_lit(&routine_id),
+                                stored = sql_lit(&stored_next),
+                            ),
+                        ),
+                        Err(_) => (
+                            stored_next.clone(),
+                            format!(
                             "UPDATE projection_agent_routines SET active = 0, updated_at = {now} \
                                  WHERE routine_id = {routine} AND active = 1;",
                             now = sql_lit(&now_rfc3339()),
                             routine = sql_lit(&routine_id),
                         ),
-                    ),
-                }
-            };
+                        ),
+                    }
+                };
             let script = format!("BEGIN IMMEDIATE;\n{advance}\nCOMMIT;\n");
             if sqlite_exec(ctx, &script).await.is_err() {
                 continue;
@@ -9119,7 +9118,15 @@ mod tests {
         // memory flags, memory/task/fast-mode/speed limits and the
         // host agent limit: 144 - 16 = 128. Their routes stay served;
         // memories/instructions/UI folders/usage-limit stay announced
-        // (real consumers — see the array comments).
+        // (real consumers — see the array comments). The fix-2
+        // integration then wired real consumers for six of the
+        // sixteen and re-announced them: backup models (+effort,
+        // usage-limit failover), memory limit (essential-memory
+        // bound), task limit (per-agent turn gate), builtin memory
+        // (gates essential memories in the prompt) and host agent
+        // limit (creation gate): 128 + 6 = 134. Cache TTL, compaction
+        // sizes, plan-card, browsing/review memory and fast/speed
+        // stay unannounced (still no consumer).
         let dir = scratch("rpc-compat-audited");
         let ctx = ctx_for(&dir);
         let frame = only_rpc_frame(
@@ -9145,8 +9152,8 @@ mod tests {
         // deliberately added or removed — update it with the audit.
         assert_eq!(
             capabilities.len(),
-            128,
-            "capability count changed (was 128): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
+            134,
+            "capability count changed (was 134): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
         );
         for name in [
             // Protocol-floor markers (no routes by design).
@@ -9164,6 +9171,13 @@ mod tests {
             "agent-memories-v1",
             "agent-instructions-v1",
             "agent-usage-limit-v1",
+            // Re-announced with real consumers (fix-2 integration).
+            "agent-backup-models-v1",
+            "agent-backup-model-effort-v1",
+            "agent-memory-limit-v1",
+            "agent-task-limit-v1",
+            "agent-builtin-memory-v1",
+            "host-agent-limit-v1",
             "library-folders-v1",
             "channel-folders-v1",
             "workflow-folders-v1",
@@ -9214,22 +9228,16 @@ mod tests {
             // B4 un-announced (settings persist, no consumer; routes
             // stay served): backup models, cache TTL/compaction sizes,
             // plan-card, memory flags, unenforced limits.
-            "agent-backup-models-v1",
-            "agent-backup-model-effort-v1",
             "prompt-cache-ttl-v1",
             "prompt-cache-ttl-pi-v1",
             "context-compaction-sizes-v1",
             "claude-compact-window-v1",
             "cache-expiry-compaction-v1",
             "agent-plan-card-v1",
-            "agent-builtin-memory-v1",
             "browsing-memory-v1",
             "memory-review-v1",
-            "agent-memory-limit-v1",
-            "agent-task-limit-v1",
             "agent-fast-mode-v1",
             "agent-speed-v1",
-            "host-agent-limit-v1",
         ] {
             assert!(
                 !announced(name),

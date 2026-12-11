@@ -18,7 +18,7 @@ control surface**, not the product.
 
 **[Landing (EN)](https://deivisan.github.io/OpenBot-Server/) · [(PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
 
-**Status: 147 capabilities advertised in `GET /v1/compatibility`; 570 of 587 contract
+**Status: 134 capabilities advertised in `GET /v1/compatibility`; 570 of 587 contract
 routes served (97.1%); 191 of 195 v1 codecs fully dispatched (97.9%).**
 Measured 2026-12-11 — see [Completion](#completion). The breakdown is updated with
 every release.

@@ -18,7 +18,7 @@ controle a mais**, não o produto.
 
 **[Landing (PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [(EN)](https://deivisan.github.io/OpenBot-Server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
 
-**Estado: 147 capabilities anunciadas em `GET /v1/compatibility`; 570 de 587 rotas
+**Estado: 134 capabilities anunciadas em `GET /v1/compatibility`; 570 de 587 rotas
 de contrato atendidas (97,1%); 191 de 195 codecs v1 totalmente despachados (97,9%).**
 Medido em 2026-12-11 — ver [Completude](#completude). O detalhamento é atualizado a
 cada release.
