@@ -38,10 +38,9 @@
 //!   save requires (the codec alone would accept an empty string).
 //! * Run fields outside the codec (`agentId`, ...) are not emitted.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on
-//! `mod routine_recovery` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...) and the routine row
-//! loader without widening their visibility.
+//! loader.
 
 use chrono::Utc;
 use openbot_core::threads::{existing_tables, has_table};

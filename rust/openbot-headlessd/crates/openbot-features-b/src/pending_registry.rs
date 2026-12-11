@@ -42,8 +42,7 @@
 //!   (404 when the approval's agent is gone or unreachable) is not
 //!   implemented either, consistent with the sibling respond route.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod pending_registry` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `agent_exists`).
 
 use openbot_core::acp::PendingRequest;

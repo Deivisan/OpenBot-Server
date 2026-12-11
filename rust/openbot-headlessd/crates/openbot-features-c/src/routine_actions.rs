@@ -37,10 +37,8 @@
 //!   sent for a routine that does not exist yet is kept for the routine that
 //!   later takes that id, so listing never needs the routines projection.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on `mod
-//! routine_actions` in rpc.rs) so it reuses the dispatch helpers
-//! (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...) without widening their
-//! visibility.
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
+//! (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...).
 
 use openbot_core::threads::{body_id, require_agent};
 use openbot_core::*;

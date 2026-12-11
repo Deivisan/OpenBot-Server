@@ -30,8 +30,7 @@
 //! `whatsapp-status-reactions-v1.ts`, `whatsapp-working-message-v1.ts`,
 //! `discord-access-v1.ts`.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod connectors` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`).
 
 use openbot_core::*;

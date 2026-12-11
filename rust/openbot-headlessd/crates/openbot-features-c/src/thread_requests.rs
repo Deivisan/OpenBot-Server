@@ -20,9 +20,7 @@
 //! snapshot), so `starting` is in the contract enum but never emitted
 //! here.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod thread_requests` in rpc.rs) so it can reuse the dispatch
-//! helpers without widening their visibility.
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers.
 
 use openbot_core::threads::{body_id, canonical_task_id, require_agent};
 use openbot_core::*;

@@ -23,8 +23,7 @@
 //! Shapes confirmed against `packages/contracts` (fork-recon §2.2):
 //! `host-personality-v1.ts` (responseStyle), `focus-use-v1.ts` (empty).
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod host_surface` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`).
 
 use crate::host_admin;

@@ -26,8 +26,7 @@
 //! * a successful write emits the codec's `chat-colors-changed` event with
 //!   the fresh snapshot (best-effort: no subscriber is fine).
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod chat_colors` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `emit_event`,
 //! `load_agents`, ...).
 

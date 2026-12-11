@@ -12,9 +12,7 @@
 //! `omitted` only carries agents dropped for a declared limit (more
 //! than 200 deliveries), so the client can re-read those one by one.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod active_queues` in rpc.rs) so it can reuse the dispatch
-//! helpers without widening their visibility.
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers.
 
 use openbot_core::*;
 #[cfg(test)]

@@ -49,8 +49,7 @@
 //! read (the same refusal the Bun makes when its dashboard service is
 //! absent), and the capability is **not** announced.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod host_analytics` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `sqlite_json_rows`, `query_get`,
 //! `load_agents`).
 

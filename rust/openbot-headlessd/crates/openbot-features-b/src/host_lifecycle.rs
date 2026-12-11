@@ -38,10 +38,9 @@
 //!   (`/mnt/data-android/adb/openbot` in the chroot, the watchdog's
 //!   `/data/adb/openbot` on the Android side); both views are tried.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `pub mod host_lifecycle` in rpc.rs) so it can reuse the dispatch
-//! helpers (`Ctx`, `RpcError`, `invalid_request`) and so `main.rs` can
-//! watch the restart signal.
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
+//! (`Ctx`, `RpcError`, `invalid_request`), and `main.rs` can watch the restart
+//! signal.
 
 use openbot_core::*;
 #[cfg(test)]

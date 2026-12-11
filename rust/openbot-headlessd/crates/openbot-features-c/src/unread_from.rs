@@ -36,10 +36,9 @@
 //!   `fromMessageId` 400s (`invalid_request`), matching the codec's
 //!   `identifier` decoder.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on `mod unread_from`
-//! in rpc.rs) so it can reuse the dispatch helpers (`sqlite_json_rows`,
-//! `sql_lit`, `row_key_tuple`, `fetch_message_row`, `threads::require_agent`)
-//! without widening their visibility.
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
+//! (`sqlite_json_rows`, `sql_lit`, `row_key_tuple`, `fetch_message_row`,
+//! `threads::require_agent`).
 
 use openbot_core::*;
 #[cfg(test)]

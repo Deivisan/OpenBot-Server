@@ -27,8 +27,7 @@
 //! does not decode. Rows that fail validation on read are skipped, never
 //! served.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod server_audit` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-a` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `utf16_len_ok`,
 //! `sql_lit`, `sqlite_json_rows`, `sqlite_exec`, `new_uuid`).
 

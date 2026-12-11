@@ -39,8 +39,7 @@
 //! session is ever invented: a relay that cannot run is a 400, not a
 //! fake `started` shape.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod provider_accounts` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `utf16_len_ok`).
 
 use openbot_core::*;

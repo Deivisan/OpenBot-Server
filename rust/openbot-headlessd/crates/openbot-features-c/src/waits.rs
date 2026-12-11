@@ -18,10 +18,8 @@
 //! The listing therefore stays honestly empty until a producer lands;
 //! rows are only ever created by that future producer.
 //!
-//! This file is declared as a submodule of `rpc` (see the `#[path]` on
-//! the `mod waits` in rpc.rs) so it can reuse the dispatch helpers
-//! (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...) without widening
-//! their visibility.
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
+//! (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...).
 
 use openbot_core::threads::{body_id, require_agent};
 use openbot_core::*;

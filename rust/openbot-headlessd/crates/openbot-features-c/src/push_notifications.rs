@@ -37,8 +37,7 @@
 //! `live-activity-push-android-v1.ts` and
 //! `push-notification-voice-call-v1.ts`.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod push_notifications` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`).
 
 use openbot_core::*;

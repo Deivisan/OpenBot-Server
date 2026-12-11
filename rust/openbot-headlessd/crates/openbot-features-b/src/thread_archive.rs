@@ -10,10 +10,9 @@
 //! provenance in `branch_source_thread_id` / `branch_source_message_id` /
 //! `branch_through_message_id` on the branch's registry row.
 //!
-//! This file is declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod thread_archive` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`sqlite_json_rows`, `sql_lit`, `fetch_message_row`, ...) and the shared
-//! thread helpers from `mod threads` without widening their visibility.
+//! thread helpers from `openbot_core::threads`.
 
 use openbot_core::threads::{
     body_id, canonical_task_id, existing_tables, has_table, require_agent, resolve_task_thread,

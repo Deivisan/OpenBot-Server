@@ -35,8 +35,7 @@
 //! (providers/agents, limits), `connectors-v1.ts` (connections),
 //! `password-managers-v1.ts` (managers).
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod admin_lists` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`).
 
 use openbot_core::*;

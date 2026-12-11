@@ -19,8 +19,7 @@
 //! when sent it must be an identifier (400 otherwise) and a listed agent
 //! (404 otherwise). Absent, every agent is listed.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod pending_prompts` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `agent_exists`).
 
 use openbot_core::*;

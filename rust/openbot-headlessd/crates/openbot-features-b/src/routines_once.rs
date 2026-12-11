@@ -32,10 +32,8 @@
 //! so a `channel` owner is the honest 404 the other channel-scoped routes
 //! return.
 //!
-//! This file is declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod routines_once` in rpc.rs) so it can reuse the dispatch helpers
-//! (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...) without widening
-//! their visibility.
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
+//! (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...).
 
 use chrono::{NaiveDate, Utc};
 

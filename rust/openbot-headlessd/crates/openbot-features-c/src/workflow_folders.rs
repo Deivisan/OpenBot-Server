@@ -31,8 +31,7 @@
 //! workflow store in `workflows.rs`), so a workflow can only be placed
 //! after it exists.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod workflow_folders` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `utf16_len_ok`).
 
 use openbot_core::settings;

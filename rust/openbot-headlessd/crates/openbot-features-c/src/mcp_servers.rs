@@ -26,8 +26,7 @@
 //! back in list/save responses (the app is the config editor), so they
 //! are never written to logs. The probe never logs the config.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod mcp_servers` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `utf16_len_ok`).
 
 use openbot_core::*;

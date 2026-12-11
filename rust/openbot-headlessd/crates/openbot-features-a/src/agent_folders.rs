@@ -27,8 +27,7 @@
 //! unknown agent ids simply read/write their own empty state — the codec
 //! defines no existence error for these routes.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod agent_folders` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-a` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, ...).
 
 use std::io::Write;

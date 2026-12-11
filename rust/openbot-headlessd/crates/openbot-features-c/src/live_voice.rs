@@ -39,8 +39,7 @@
 //!   checked before parsing the body. `side-question-v1` is **not**
 //!   announced.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod live_voice` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`).
 
 use openbot_core::*;

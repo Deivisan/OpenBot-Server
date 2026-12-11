@@ -13,10 +13,8 @@
 //! list/read project the registry (plus `projection_threads` for the
 //! active turn); close/reopen flip `archived_at`/`outcome`.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod tasks` in rpc.rs) so it can reuse the dispatch helpers
-//! (`sqlite_json_rows`, `sql_lit`, `load_thread_meta`, ...) without
-//! widening their visibility.
+//! Module of the `openbot-features-a` crate; it reuses the dispatch helpers
+//! (`sqlite_json_rows`, `sql_lit`, `load_thread_meta`, ...).
 
 use openbot_core::*;
 use openbot_queue::entry::build_queued_entry;

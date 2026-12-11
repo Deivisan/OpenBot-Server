@@ -8,10 +8,8 @@
 //! `projection_thread_reads` table (latest row per thread wins, the same
 //! projection `GET /v1/agents/conversation-reads` reads).
 //!
-//! This file is declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod threads` in rpc.rs) so it can reuse the dispatch helpers
-//! (`sqlite_json_rows`, `sql_lit`, `project_message_row`, ...) without
-//! widening their visibility.
+//! Module of the `openbot-core` crate; it reuses the dispatch helpers
+//! (`sqlite_json_rows`, `sql_lit`, `project_message_row`, ...).
 
 use super::*;
 use serde_json::{json, Value};

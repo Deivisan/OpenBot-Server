@@ -17,8 +17,7 @@
 //! `quiet: true`. The run row still records `succeeded`/`failed`, so a
 //! failed quiet run stays visible in the routine's run history.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod routine_quiet` in rpc.rs) so the runner can reuse the dispatch
+//! Module of the `openbot-features-c` crate; the runner reuses the dispatch
 //! helpers (`Ctx`, `RpcError`, ...).
 
 /// Mirrors Bun `quietRoutineRun`: scheduled runs are quiet, and so are

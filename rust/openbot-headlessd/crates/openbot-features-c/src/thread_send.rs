@@ -17,10 +17,8 @@
 //! `agent-tasks` routes return. There is exactly one implementation of a
 //! task turn; these routes must not fork it.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on `mod
-//! thread_send` in rpc.rs) so it can reuse `is_identifier`,
-//! `invalid_request` and `fetch_message_row` without widening their
-//! visibility.
+//! Module of the `openbot-features-c` crate; it reuses `is_identifier`,
+//! `invalid_request` and `fetch_message_row`.
 
 use openbot_core::threads;
 use openbot_core::*;

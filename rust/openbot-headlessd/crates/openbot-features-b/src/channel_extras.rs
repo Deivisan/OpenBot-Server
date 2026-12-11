@@ -38,10 +38,9 @@
 //!   compactor (the compact route answers an honest 400), so the answer
 //!   is always `{available: false}`. Served but **not** announced.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod channel_extras` in rpc.rs) so it can reuse the dispatch helpers
-//! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`,
-//! `truncate_utf16`, `utf16_len_ok`).
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
+//! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `truncate_utf16`,
+//! `utf16_len_ok`).
 
 use openbot_core::*;
 #[cfg(test)]

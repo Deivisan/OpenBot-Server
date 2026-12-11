@@ -31,10 +31,8 @@
 //!
 //! All four routes work, so the capability is announced.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod channel_folders` in rpc.rs) so it can reuse the dispatch helpers
-//! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`,
-//! `utf16_len_ok`).
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
+//! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `utf16_len_ok`).
 
 use openbot_core::*;
 #[cfg(test)]

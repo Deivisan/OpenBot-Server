@@ -66,8 +66,7 @@
 //! `host-turn-limits-changed`). All string limits are UTF-16 units (JS
 //! `.length`), never chars.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod workflows` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `utf16_len_ok`).
 
 use std::collections::{HashMap, HashSet};

@@ -17,9 +17,8 @@
 //! `default|a[0-9a-f]{16}`, effort at most 32 chars, order at most 8 items.
 //! Anything outside -> 400 `invalid_request`, mirroring the TS decoder.
 //!
-//! This file is declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod backup_models` in rpc.rs) so it can reuse the dispatch helpers
-//! (`agent_exists`, `invalid_request`, ...) without widening their visibility.
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
+//! (`agent_exists`, `invalid_request`, ...).
 //!
 //! `usageLimitReturn` has no route or field of its own in this codec (the
 //! update codec only carries `backupModels`, and the response field decodes

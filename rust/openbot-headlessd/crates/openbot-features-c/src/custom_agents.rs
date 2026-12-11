@@ -15,8 +15,7 @@
 //! empty list (or an echo of the request) would claim a store that does not
 //! exist and would make the app hide the real failure.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on
-//! `mod custom_agents` in rpc.rs) so it can reuse `RpcError` and
+//! Module of the `openbot-features-c` crate; it reuses `RpcError` and
 //! `invalid_request`.
 
 use openbot_core::*;

@@ -47,8 +47,7 @@
 //! (install answers 400 only for a skill id the host cannot resolve,
 //! which is the honest "not available here", not a broken route).
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod skills` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-a` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `agent_exists`,
 //! `truncate_utf16`, `utf16_len_ok`).
 

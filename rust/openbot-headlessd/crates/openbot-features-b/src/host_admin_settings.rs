@@ -60,8 +60,7 @@
 //! Bun makes when its events service is absent), and neither
 //! capability is announced.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod host_admin_settings` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `emit_event`, `load_agents`).
 
 use openbot_core::settings;

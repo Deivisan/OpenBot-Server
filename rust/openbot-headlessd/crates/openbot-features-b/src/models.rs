@@ -30,13 +30,12 @@
 //!   the models the user kept visible (the catalog minus the hidden ids);
 //!   the host-side reading of `model-visibility-kept-v1`.
 //!
-//! This file is declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod models` in rpc.rs) so it can reuse the catalog helpers
+//! Module of the `openbot-features-b` crate; it reuses the catalog helpers
 //! (`acp_model_entries`, `models_provider`, `agent_models`) and the dispatch
-//! helpers (`invalid_request`, `is_identifier`, `truncate_chars`) without
-//! widening their visibility. All functions below that touch the catalog are
-//! pure transforms over a supplied catalog `Value`, so the routes and the
-//! tests share exactly one shape-deriving path.
+//! helpers (`invalid_request`, `is_identifier`, `truncate_chars`). All
+//! functions below that touch the catalog are pure transforms over a supplied
+//! catalog `Value`, so the routes and the tests share exactly one
+//! shape-deriving path.
 
 use openbot_core::*;
 use serde_json::{json, Value};

@@ -22,9 +22,8 @@
 //! refused before any read/write). Writes are atomic: a sibling tmp
 //! file (mode 0644) renamed over the target.
 //!
-//! This file is declared as a submodule of `rpc` (see the `#[path]` on
-//! the `mod instructions` in rpc.rs) so it can reuse the dispatch
-//! helpers (`is_identifier`, `invalid_request`, `truncate_chars`).
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
+//! (`is_identifier`, `invalid_request`, `truncate_chars`).
 
 use openbot_core::*;
 #[cfg(test)]

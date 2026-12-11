@@ -34,10 +34,9 @@
 //! `"not-running"` when no session exists. Save rejects a duplicate id
 //! and update/delete reject an unknown id (the fork throws the same way).
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod custom_providers` in rpc.rs) so it can reuse the dispatch helpers
-//! (`Ctx`, `RpcError`, `invalid_request`, `utf16_len_ok`) and the
-//! opencode config module.
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
+//! (`Ctx`, `RpcError`, `invalid_request`, `utf16_len_ok`) and the opencode
+//! config module.
 
 use openbot_core::*;
 use openbot_features_b::opencode_config;

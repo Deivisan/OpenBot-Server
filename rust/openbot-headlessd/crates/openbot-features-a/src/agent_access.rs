@@ -28,8 +28,7 @@
 //! * `set` with a `revision` that is not the current one -> 409 `conflict`
 //!   (`AgentAccessStale` in Bun), so two writers cannot blind-overwrite.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod agent_access` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-a` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`,
 //! `sqlite_json_rows`).
 

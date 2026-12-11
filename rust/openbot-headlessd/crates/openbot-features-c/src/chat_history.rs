@@ -29,9 +29,8 @@
 //!   channel history to delete. Answering 200 would claim work that never
 //!   happened.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on `mod chat_history`)
-//! so it can reuse the dispatch helpers and the shared thread deletes without
-//! widening their visibility.
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
+//! and the shared thread deletes.
 
 use openbot_core::threads::{body_id, require_agent};
 use openbot_core::*;

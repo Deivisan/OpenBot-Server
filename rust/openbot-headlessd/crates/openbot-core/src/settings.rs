@@ -7,9 +7,8 @@
 //! mirrors the UI-state store in `rpc.rs`, with one file per section so
 //! unrelated features do not collide.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the `mod settings`
-//! in rpc.rs) so it can reuse the dispatch error type (`RpcError`) without
-//! widening its visibility.
+//! Module of the `openbot-core` crate; it reuses the dispatch error type
+//! (`RpcError`).
 
 use super::*;
 use serde_json::{json, Value};

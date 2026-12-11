@@ -26,8 +26,7 @@
 //! host ever changes it) and every local model reports phase `missing`,
 //! because no model file is ever present on this host.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod host_voice_model` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`).
 
 use openbot_core::*;

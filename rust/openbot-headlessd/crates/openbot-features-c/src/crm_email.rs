@@ -66,8 +66,7 @@
 //! `custom_agents::unavailable`, `host_update::remote_updates_disabled`).
 //! All string limits are UTF-16 units (JS `.length`), never chars.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod crm_email` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `utf16_len_ok`).
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};

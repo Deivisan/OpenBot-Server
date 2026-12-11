@@ -37,8 +37,7 @@
 //! which does not work headless, so the whole family stays hidden even
 //! though the api-key and runtime routes are real.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod provider_admin` in rpc.rs).
+//! Module of the `openbot-features-c` crate.
 
 use openbot_core::*;
 use openbot_features_b::opencode_config;

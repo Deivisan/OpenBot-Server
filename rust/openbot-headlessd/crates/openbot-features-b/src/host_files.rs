@@ -49,8 +49,7 @@
 //! `src/backend/workspace-paths.ts` (`listWorkspaceDirectory`) and
 //! `src/main/hosted-site-service.ts` (`listServerSites`).
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod host_files` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `utf16_len_ok`, `truncate_utf16`,
 //! `new_uuid`).
 

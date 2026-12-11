@@ -32,8 +32,7 @@
 //! `application-services.ts`). Announced: both routes of the codec are
 //! served.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod host_admin` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `utf16_len_ok`).
 
 use openbot_core::settings;

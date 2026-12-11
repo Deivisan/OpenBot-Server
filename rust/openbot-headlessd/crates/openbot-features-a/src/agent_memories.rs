@@ -53,9 +53,8 @@
 //! `{id, text, origin[, site]}` + `\n</agent_memories>`, measured in UTF-8
 //! bytes (key order does not change the length).
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on `mod agent_memories`
-//! in rpc.rs) so it can reuse the dispatch helpers and the shared
-//! `load_memories` wire projection without widening their visibility.
+//! Module of the `openbot-features-a` crate; it reuses the dispatch helpers
+//! and the shared `load_memories` wire projection.
 
 use std::collections::HashSet;
 

@@ -41,11 +41,10 @@
 //! save/delete responses), not this module's: the module only owns the
 //! file.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod opencode_config` in rpc.rs) so it can reuse `RpcError` and the
-//! dispatch helpers. The core functions take an explicit path (testable
-//! with scratch dirs); `config_file()` resolves the production path
-//! from the environment.
+//! Module of the `openbot-features-b` crate; it reuses `RpcError` and the
+//! dispatch helpers. The core functions take an explicit path (testable with
+//! scratch dirs); `config_file()` resolves the production path from the
+//! environment.
 
 use openbot_core::*;
 use serde_json::{json, Map, Value};

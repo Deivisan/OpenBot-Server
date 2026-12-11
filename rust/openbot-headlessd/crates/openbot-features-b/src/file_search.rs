@@ -25,10 +25,8 @@
 //! database or projection table reads as an empty page, and no match is
 //! `{results: [], nextCursor: null}` — never a 500.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on
-//! `mod file_search` in rpc.rs) so it can reuse `sqlite_json_rows`,
-//! `invalid_request` and `is_identifier` without widening their
-//! visibility.
+//! Module of the `openbot-features-b` crate; it reuses `sqlite_json_rows`,
+//! `invalid_request` and `is_identifier`.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 

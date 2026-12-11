@@ -22,10 +22,8 @@
 //! back into the owner, the source must already be on the flow path, no
 //! duplicate pair, no cycle, at most 50 links per routine).
 //!
-//! This file is declared as a submodule of `rpc` (see the `#[path]` on
-//! the `mod routine_flows` in rpc.rs) so it can reuse the dispatch
-//! helpers (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...) without
-//! widening their visibility.
+//! Module of the `openbot-features-a` crate; it reuses the dispatch helpers
+//! (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...).
 
 use std::collections::{HashMap, HashSet};
 

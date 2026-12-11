@@ -33,8 +33,7 @@
 //! error. The stored record is re-validated against the codec on read, so a
 //! damaged field degrades to "no destination" instead of a guessed one.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod routine_results` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, ...).
 
 use openbot_core::settings;

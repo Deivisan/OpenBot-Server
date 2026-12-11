@@ -27,10 +27,8 @@
 //! frame budget drops results from the end and points the cursor at the last
 //! kept one, like Bun's `searchPageWithinFrame`.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on
-//! `mod thread_search` in rpc.rs) so it can reuse `sqlite_json_rows`,
-//! `invalid_request`, `is_identifier` and `MAX_JSON_FRAME_BYTES` without
-//! widening their visibility.
+//! Module of the `openbot-features-b` crate; it reuses `sqlite_json_rows`,
+//! `invalid_request`, `is_identifier` and `MAX_JSON_FRAME_BYTES`.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 

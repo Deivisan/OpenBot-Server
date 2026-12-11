@@ -23,8 +23,7 @@
 //! before any parse, as in `custom_agents.rs` and `host_update.rs`).
 //! None of the vault capabilities is announced.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod vault` in rpc.rs) so it can reuse the dispatch helpers
+//! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`RpcError`, `invalid_request`).
 
 use openbot_core::*;
