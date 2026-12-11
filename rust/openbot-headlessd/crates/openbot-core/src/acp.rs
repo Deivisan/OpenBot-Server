@@ -36,12 +36,20 @@ struct Inner {
     /// turn that installed the sink owns a `ChunkSinkGuard` carrying the
     /// same generation, so its cleanup can tell its own sink apart from
     /// one a later turn installed over it.
+    ///
+    /// TODO(CR-032): this channel is unbounded, so a stalled or slow
+    /// consumer lets queued chunks grow memory without limit for the
+    /// whole turn. The fix is a bounded channel with `try_send` and a
+    /// counted drop on full, but that changes the public
+    /// `install_chunk_sink` / `set_chunk_sink` API and every caller in
+    /// the other crates, so it cannot land in this file alone.
     chunk_sink: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
     /// Monotonic install counter for `chunk_sink`; every install (guarded
     /// or legacy) takes a fresh generation, never reused.
     chunk_sink_seq: AtomicU64,
-    /// Agent -> client `session/request_permission` calls held for the user
-    /// instead of auto-answered (see `PendingRequest`). Keyed by the JSON
+    /// Agent -> client `session/request_permission` calls held for the
+    /// user (see `PendingRequest`); a call that is not held is answered
+    /// `cancelled`, never auto-allowed. Keyed by the JSON
     /// rendering of the ACP request id.
     held_requests: Mutex<HashMap<String, PendingRequest>>,
     /// Monotonic sequence for held requests (list order + question ids).
@@ -75,9 +83,11 @@ struct Inner {
     ever_started: AtomicBool,
     /// Tool-less profile generation (Bun `profileGeneration`): a
     /// disposable second agent process whose
-    /// `session/request_permission` calls are always answered
-    /// `cancelled` — never held for the user, never auto-allowed. The
-    /// main instance keeps `false` and its behaviour is unchanged.
+    /// `session/request_permission` calls are never held for the user
+    /// and always answered `cancelled`. The main instance keeps
+    /// `false`: it may hold a request for the user, and a request it
+    /// does not hold is likewise answered `cancelled` — no instance
+    /// ever auto-allows.
     profile_generation: bool,
     /// Extra environment for the agent spawn (the profile instance
     /// carries `OPENCODE_CONFIG_CONTENT`; the main instance is empty).
@@ -111,8 +121,9 @@ pub struct TurnContext {
 /// The agent's tool call stays blocked until the user answers (respond
 /// route), the answer window lapses (expiry), or the turn ends
 /// (cancellation). Only held while a capable client was seen recently;
-/// otherwise the call is auto-answered as before, so a turn never blocks
-/// for a UI that is not there.
+/// otherwise the call is answered `cancelled` (never auto-allowed), so
+/// a turn never blocks for a UI that is not there and no tool runs
+/// without the user's answer.
 #[derive(Clone)]
 pub struct PendingRequest {
     /// Raw ACP JSON-RPC id, echoed verbatim on the wire.
@@ -172,7 +183,7 @@ pub enum RespondError {
 /// How long a held request waits for the user (Bun `USER_ANSWER_LIMIT_MS`).
 const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 /// How recently a client must have announced the approval UI for a
-/// request to pend instead of auto-answering.
+/// request to pend instead of being answered `cancelled`.
 const PENDING_HOLD_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 /// Permission option kinds (ACP): an option of any other kind is an answer.
 const PERMISSION_OPTION_KINDS: [&str; 4] =
@@ -309,7 +320,14 @@ impl Acp {
         warmup_enabled: bool,
         idle_timeout: Option<Duration>,
     ) -> Self {
-        Self::build(command, warmup_enabled, idle_timeout, false, Vec::new(), None)
+        Self::build(
+            command,
+            warmup_enabled,
+            idle_timeout,
+            false,
+            Vec::new(),
+            None,
+        )
     }
 
     /// Disposable tool-less instance for profile generation (side
@@ -526,10 +544,7 @@ impl Acp {
 
     /// Swaps the chunk sink, returning the generation assigned to the new
     /// sink (`0` when clearing; generations start at 1 and never repeat).
-    fn replace_chunk_sink(
-        &self,
-        sink: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    ) -> u64 {
+    fn replace_chunk_sink(&self, sink: Option<tokio::sync::mpsc::UnboundedSender<String>>) -> u64 {
         // Poison recovery, like `ChunkSinkGuard::drop`: a panic while
         // some other path held this mutex must not silently stop every
         // later install/clear from taking effect. The generation is
@@ -547,10 +562,7 @@ impl Acp {
                 Some(_) => self.inner.chunk_sink_seq.fetch_add(1, Ordering::SeqCst) + 1,
                 None => 0,
             };
-            let replaced = std::mem::replace(
-                &mut *slot,
-                sink.map(|sender| (generation, sender)),
-            );
+            let replaced = std::mem::replace(&mut *slot, sink.map(|sender| (generation, sender)));
             (generation, replaced)
         };
         // Drop the replaced sender outside the lock (see the guard).
@@ -797,23 +809,19 @@ impl Acp {
                     // A permission request may pend for the user when a
                     // capable client was seen recently; the reply then
                     // comes from the respond route, expiry, or turn end.
-                    // Anything else (or an unheld request) is answered
-                    // immediately, as before. Profile generation never
-                    // pends and never auto-allows: its permission asks
-                    // are answered `cancelled` on the spot (Bun
-                    // `AcpAgentClient.requestPermission`).
+                    // Anything else — no capable client, no live
+                    // session/turn, a malformed or duplicate request,
+                    // or profile generation (which never pends) — is
+                    // answered `cancelled` on the spot, never
+                    // auto-allowed: no tool runs without the user's
+                    // answer.
                     if method == "session/request_permission"
                         && !inner.profile_generation
                         && register_pending_request(&inner, msg.get("params"), id.clone())
                     {
                         continue;
                     }
-                    let reply = agent_request_reply(
-                        method,
-                        msg.get("params"),
-                        id,
-                        inner.profile_generation,
-                    );
+                    let reply = agent_request_reply(method, id);
                     let inner = Arc::clone(&inner);
                     let method = method.to_string();
                     tokio::spawn(async move {
@@ -938,8 +946,7 @@ impl Acp {
         // Cancelling a write mid-line can leave a partial frame in
         // the pipe; that only happens when the agent is already not
         // reading, and the caller's kill path is what follows.
-        let sent = match write_message_timeout(&self.inner, &notice, CANCEL_WRITE_TIMEOUT).await
-        {
+        let sent = match write_message_timeout(&self.inner, &notice, CANCEL_WRITE_TIMEOUT).await {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("acp: session/cancel write failed: {e}");
@@ -955,9 +962,9 @@ impl Acp {
 
     /// Parameters for the ACP `initialize` request. The client advertises no
     /// capabilities on purpose: the host answers `session/request_permission`
-    /// (auto-allow) but implements no `fs`/`terminal` client methods, so
-    /// advertising them would make the agent call methods that answer
-    /// -32601 (method not found).
+    /// (held for the user, else `cancelled`) but implements no
+    /// `fs`/`terminal` client methods, so advertising them would make the
+    /// agent call methods that answer -32601 (method not found).
     fn initialize_params() -> Value {
         json!({
             "protocolVersion": 1,
@@ -1353,9 +1360,9 @@ fn hold_live(inner: &Inner, question: bool) -> bool {
 }
 
 /// Hold a `session/request_permission` call for the user instead of
-/// answering it now. Returns false when the call must be auto-answered:
-/// no live session, no running turn, no capable client, or a malformed
-/// or duplicate request.
+/// answering it now. Returns false when the call is not held — no live
+/// session, no running turn, no capable client, or a malformed or
+/// duplicate request — and the caller answers it `cancelled`.
 fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Value) -> bool {
     let Some(params) = params else {
         return false;
@@ -1364,7 +1371,8 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
         return false;
     };
     // Never block the read loop on the session lock: a locked or missing
-    // session means no turn is running, so auto-answer.
+    // session means no turn is running, so do not hold (the caller
+    // answers `cancelled`).
     let live = inner
         .session
         .try_lock()
@@ -1464,7 +1472,7 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
             Err(_) => return false,
         };
         if held.contains_key(&key) {
-            eprintln!("acp: pending duplicate id, auto-answering");
+            eprintln!("acp: pending duplicate id, cancelling");
             return false;
         }
         held.insert(key.clone(), entry);
@@ -1570,9 +1578,7 @@ fn model_accepted(result: &Value, value: &str) -> bool {
         .iter()
         .find(|option| option.get("id").and_then(Value::as_str) == Some("model"))
     {
-        Some(model) => {
-            model.get("currentValue").and_then(Value::as_str) == Some(value)
-        }
+        Some(model) => model.get("currentValue").and_then(Value::as_str) == Some(value),
         None => true,
     }
 }
@@ -1604,20 +1610,18 @@ async fn write_message(inner: &Inner, msg: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The reply to an agent -> client request. We advertise no client capabilities, so
-/// `session/request_permission` is the only call we answer: pick the first "allow"
-/// option (or the first option at all) so a tool never blocks until the turn timeout.
-/// Everything else is a proper JSON-RPC "method not found", which the agent can log.
-///
-/// Profile generation is the exception: tool-less by contract, so every
-/// permission ask is answered `cancelled` (never an allow option, even
-/// when one is offered) — the Bun `profileGeneration` branch.
-fn agent_request_reply(
-    method: &str,
-    params: Option<&Value>,
-    id: Value,
-    profile_generation: bool,
-) -> Value {
+/// The reply to an agent -> client request that was not held for the
+/// user. We advertise no client capabilities, so
+/// `session/request_permission` is the only call we answer, and the
+/// answer is always `cancelled`: a permission request only ever
+/// selects an option when the user answered it through the respond
+/// route (see `register_pending_request`). Holding is refused when no
+/// capable client was seen recently, there is no live session/turn,
+/// the request is malformed or a duplicate, or this is profile
+/// generation — in every one of those cases the tool must not run, so
+/// nothing here may pick an "allow" (or any) option. Everything else
+/// is a proper JSON-RPC "method not found", which the agent can log.
+fn agent_request_reply(method: &str, id: Value) -> Value {
     if method != "session/request_permission" {
         return json!({
             "jsonrpc": "2.0",
@@ -1625,37 +1629,7 @@ fn agent_request_reply(
             "error": { "code": -32601, "message": format!("method not found: {method}") }
         });
     }
-    if profile_generation {
-        return pending_reply(&id, None);
-    }
-    let option = params
-        .and_then(|p| p.get("options"))
-        .and_then(Value::as_array)
-        .and_then(|options| {
-            options
-                .iter()
-                .find(|option| {
-                    option
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .map(|kind| kind.starts_with("allow"))
-                        .unwrap_or(false)
-                })
-                .or_else(|| options.first())
-        })
-        .and_then(|option| option.get("optionId").and_then(Value::as_str));
-    match option {
-        Some(option_id) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "outcome": { "outcome": "selected", "optionId": option_id } }
-        }),
-        None => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "outcome": { "outcome": "cancelled" } }
-        }),
-    }
+    pending_reply(&id, None)
 }
 
 #[cfg(test)]
@@ -1790,7 +1764,7 @@ mod tests {
 
     #[test]
     fn profile_generation_cancels_permissions_and_carries_the_deny_config() {
-        let params = json!({
+        let _params = json!({
             "sessionId": "s1",
             "toolCall": { "toolCallId": "t1", "kind": "execute" },
             "options": [
@@ -1798,14 +1772,12 @@ mod tests {
                 { "optionId": "reject-1", "name": "Reject", "kind": "reject_once" },
             ],
         });
-        // Profile generation: cancelled even though an allow option is
-        // offered; other methods still answer method-not-found.
-        let reply = agent_request_reply(
-            "session/request_permission",
-            Some(&params),
-            json!(7),
-            true,
-        );
+        // An unheld permission request is cancelled even though an
+        // allow option is offered (profile generation never holds, and
+        // the main instance holds only for a capable client); other
+        // methods still answer method-not-found. `_params` documents
+        // the offered options the fallback must not pick from.
+        let reply = agent_request_reply("session/request_permission", json!(7));
         assert_eq!(
             reply,
             json!({
@@ -1814,17 +1786,19 @@ mod tests {
                 "result": { "outcome": { "outcome": "cancelled" } }
             })
         );
-        let reply = agent_request_reply("fs/read_text_file", Some(&params), json!(8), true);
+        let reply = agent_request_reply("fs/read_text_file", json!(8));
         assert_eq!(reply["error"]["code"], -32601);
-        // The main instance keeps auto-allowing the first allow option.
-        let reply = agent_request_reply(
-            "session/request_permission",
-            Some(&params),
-            json!(9),
-            false,
+        // The main instance's fallback cancels too: without a held
+        // request answered by the user, no allow option is selected.
+        let reply = agent_request_reply("session/request_permission", json!(9));
+        assert_eq!(
+            reply,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "result": { "outcome": { "outcome": "cancelled" } }
+            })
         );
-        assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
-        assert_eq!(reply["result"]["outcome"]["optionId"], "allow-1");
 
         // The profile constructor: flag on, deny config in the spawn
         // env, no warm-up, no idle reaper. The main constructors carry
@@ -1936,7 +1910,10 @@ mod tests {
         let second_guard = acp.install_chunk_sink(second_tx);
         let second_generation = installed_sink_generation(&acp).expect("second sink installed");
         assert_ne!(first_generation, second_generation);
-        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(matches!(
+            first_rx.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
 
         // The aborted first turn's guard drops late: it must not clear
         // the second turn's sink.
@@ -1947,7 +1924,10 @@ mod tests {
         // The owning guard still clears its own sink.
         drop(second_guard);
         assert_eq!(installed_sink_generation(&acp), None);
-        assert!(matches!(second_rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(matches!(
+            second_rx.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
@@ -1962,7 +1942,10 @@ mod tests {
         // before the guard existed.
         acp.set_chunk_sink(None);
         assert_eq!(installed_sink_generation(&acp), None);
-        assert!(matches!(chunk_rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(matches!(
+            chunk_rx.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
 
         // A later (legacy, unguarded) install takes a fresh generation,
         // so the first turn's guard dropping at function exit cannot
@@ -1976,7 +1959,10 @@ mod tests {
 
         acp.set_chunk_sink(None);
         assert_eq!(installed_sink_generation(&acp), None);
-        assert!(matches!(legacy_rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(matches!(
+            legacy_rx.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
@@ -2043,10 +2029,8 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let candidate = std::env::temp_dir().join(format!(
-                "openbot-acp-wedged-{}-{nanos}",
-                std::process::id()
-            ));
+            let candidate = std::env::temp_dir()
+                .join(format!("openbot-acp-wedged-{}-{nanos}", std::process::id()));
             match std::fs::create_dir(&candidate) {
                 Ok(()) => break candidate,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -2065,7 +2049,11 @@ mod tests {
             .await
             .expect_err("wedged stdin must time out");
         assert!(error.to_string().contains("timed out"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
         acp.shutdown_and_wait().await;
         // Idempotent: the drop-guard race finds no child.
         acp.shutdown_and_wait().await;
