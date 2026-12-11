@@ -685,6 +685,35 @@ fn context_fingerprint(material: &str) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Essential memory ids for one agent from the selection table, or
+/// `None` when the table/rows do not exist yet (no selection has
+/// been materialised for this agent).
+async fn essential_memory_ids(ctx: &Ctx, agent_id: &str) -> Option<Vec<String>> {
+    let tables = crate::threads::existing_tables(ctx, &["agent_memory_selections"]).await;
+    if !crate::threads::has_table(&tables, "agent_memory_selections") {
+        return None;
+    }
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT memory_id, inclusion FROM agent_memory_selections WHERE agent_id = {};",
+            sql_lit(agent_id)
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    if rows.is_empty() {
+        return None;
+    }
+    Some(
+        rows.iter()
+            .filter(|row| row.get("inclusion").and_then(Value::as_str) == Some("essential"))
+            .filter_map(|row| row.get("memory_id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
 /// Assemble the agent's turn context from the existing stores:
 /// workspace, instruction file, memories (bounded by the stored
 /// memory limit and the builtin-memory flag), enabled skills, folders,
@@ -791,14 +820,37 @@ pub async fn assemble_agent_context(
         .filter(|ttl| matches!(*ttl, "5m" | "1h"))
         .map(str::to_string);
 
+    // Only essential memories enter the prompt (the selection the
+    // app toggles, `agent-memories-v1` inclusion), bounded by the
+    // stored memory limit and the 8192-byte essential budget. When
+    // no selection rows exist yet (migrated agent, selection route
+    // never read), fall back to the stored memories under the same
+    // bounds instead of sending none.
     let memories: Vec<String> = if memory_enabled {
-        load_memories(ctx, agent_id)
-            .await
-            .iter()
-            .filter_map(|memory| memory.get("text").and_then(Value::as_str))
-            .take(memory_limit)
-            .map(|text| truncate_chars(text, 500))
-            .collect()
+        let essential = essential_memory_ids(ctx, agent_id).await;
+        let mut picked: Vec<String> = Vec::new();
+        let mut bytes = 0usize;
+        for memory in load_memories(ctx, agent_id).await {
+            if picked.len() >= memory_limit {
+                break;
+            }
+            if let Some(ids) = &essential {
+                let id = memory.get("id").and_then(Value::as_str).unwrap_or("");
+                if !ids.iter().any(|known| known == id) {
+                    continue;
+                }
+            }
+            let Some(text) = memory.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            let text = truncate_chars(text, 500);
+            if bytes + text.len() > 8192 {
+                continue;
+            }
+            bytes += text.len();
+            picked.push(text);
+        }
+        picked
     } else {
         Vec::new()
     };
@@ -2277,7 +2329,14 @@ pub async fn save_routine(
         })
         .unwrap_or(true);
     let limit_policy = pick("limitPolicy").unwrap_or_else(|| "wait".to_string());
-    let missed_policy = pick("missedPolicy").unwrap_or_else(|| "skip".to_string());
+    // `pick` already preserves the stored policy on an update that
+    // omits the field; a fresh save defaults by schedule kind
+    // (once = run-once, recurring = skip), like the Bun store.
+    let missed_policy = pick("missedPolicy").unwrap_or_else(|| {
+        crate::routines::MissedPolicy::default_for_schedule(&schedule)
+            .as_str()
+            .to_string()
+    });
     let run_in = pick("runIn").unwrap_or_else(|| "chat".to_string());
     if !["wait", "skip"].contains(&limit_policy.as_str()) {
         return Err(invalid_request("limitPolicy is invalid"));

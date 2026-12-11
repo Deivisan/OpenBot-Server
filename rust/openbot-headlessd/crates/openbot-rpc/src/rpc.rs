@@ -1339,25 +1339,50 @@ async fn dispatch_part1(
         }
         ("POST", ["v1", "agents", agent_id, "retry-turn"])
         | ("POST", ["v1", "agents", agent_id, "retry-turn", "model"]) => {
-            // Re-run the last user message of the thread. The reply reaches
-            // the client through the events channel, not the response.
+            // Re-run the failed turn's original user prompt, never the
+            // agent's reply (`chat_history::retry_prompt` selects only
+            // user messages, keyed by the body's turnId when given).
+            // The reply reaches the client through the events channel,
+            // not the response. No retryable prompt is the Bun
+            // `error.agent.retryUnavailable`.
             let snapshot = load_conversation(ctx, agent_id).await?;
-            let last_user = snapshot
+            let turn_id = body
+                .get("turnId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
+            let prompt = snapshot
                 .get("messages")
                 .and_then(Value::as_array)
-                .and_then(|messages| {
-                    messages.iter().rev().find(|message| {
-                        matches!(
-                            message.get("author").and_then(Value::as_str),
-                            Some("user") | Some("agent")
-                        )
-                    })
-                })
-                .and_then(|message| message.get("text"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            match last_user {
-                Some(text) => {
+                .and_then(|messages| chat_history::retry_prompt(messages, turn_id));
+            let retry_unavailable =
+                || RpcError::new("retry_unavailable", "This turn cannot be retried now.", 409);
+            match prompt {
+                Some(prompt) => {
+                    // Claim once per failed turn: a duplicate retry
+                    // (double tap, lost response) must not re-run it.
+                    let claim_key = turn_id
+                        .map(str::to_string)
+                        .or_else(|| {
+                            prompt
+                                .get("turnId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            prompt
+                                .get("messageId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    if !claim_key.is_empty() && !chat_history::claim_retry(agent_id, &claim_key) {
+                        return Err(retry_unavailable());
+                    }
+                    let text = prompt
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
                     // `retry-turn/model` carries the model to retry on; apply
                     // it to the agent row first so send_chat picks it up.
                     if normalized.ends_with("/model") {
@@ -1387,7 +1412,7 @@ async fn dispatch_part1(
                         text_frames(sent.event_frames),
                     ))
                 }
-                None => Err(RpcError::new("not_found", "no user message to retry", 404)),
+                None => Err(retry_unavailable()),
             }
         }
         // Model picker: the app persists provider/model/reasoningEffort per
@@ -5887,106 +5912,181 @@ async fn execute_routine_run(ctx: &Ctx, routine: &Value, run_id: &str) {
     }
 }
 
+fn scheduler_lock() -> &'static tokio::sync::Mutex<()> {
+    SCHEDULER_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// The live (queued/running) run of one routine, if any.
+async fn live_routine_run(ctx: &Ctx, routine_id: &str) -> Option<String> {
+    sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT run_id FROM projection_routine_runs \
+             WHERE routine_id = {routine} AND status IN ('queued', 'running') \
+             ORDER BY created_at DESC LIMIT 1;",
+            routine = sql_lit(routine_id)
+        ),
+    )
+    .await
+    .unwrap_or_default()
+    .first()
+    .and_then(|row| row.get("run_id"))
+    .and_then(Value::as_str)
+    .map(str::to_string)
+}
+
 async fn run_routine_now(
     ctx: &Ctx,
     agent_id: &str,
     routine_id: &str,
     source: Option<&str>,
 ) -> Result<Value, RpcError> {
-    let routine = load_routine_row(ctx, agent_id, routine_id).await?;
-    let run_id = insert_routine_run(ctx, &routine, "manual", source, &now_rfc3339()).await?;
+    // Claim under the scheduler lock, execute outside it: a manual
+    // run never races a tick's claim and never duplicates a live run
+    // (it answers with the live run instead of starting a second).
+    let (routine, run_id) = {
+        let _guard = scheduler_lock().lock().await;
+        let routine = load_routine_row(ctx, agent_id, routine_id).await?;
+        if let Some(live) = live_routine_run(ctx, routine_id).await {
+            return load_routine_run(ctx, &live).await;
+        }
+        let run_id = insert_routine_run(ctx, &routine, "manual", source, &now_rfc3339()).await?;
+        (routine, run_id)
+    };
     execute_routine_run(ctx, &routine, &run_id).await;
     load_routine_run(ctx, &run_id).await
 }
 
-/// One scheduler pass: fires every trigger that is due. Serialised by
-/// [`SCHEDULER_LOCK`] so overlapping ticks cannot run the same routine twice.
+/// One scheduler pass: claim every due trigger under
+/// [`SCHEDULER_LOCK`] (collapse missed occurrences into the newest,
+/// advance the trigger guarded on its stored `next_run_at`, insert
+/// the run row), then execute the claimed runs outside the lock, in
+/// parallel — the scoped turn gates bound real concurrency, so one
+/// long routine never blocks the tick or the other routines.
 pub async fn scheduler_tick(ctx: &Ctx) {
-    let _guard = SCHEDULER_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
-    let now = Utc::now();
-    let due = sqlite_json_rows(
-        ctx,
-        &format!(
-            "SELECT r.routine_id, r.agent_id, r.name, r.instruction, r.active, r.timezone, \
-                    r.created_at, r.updated_at, r.limit_policy, r.missed_policy, r.run_in, \
-                    t.trigger_id, t.schedule_json, t.next_run_at, \
-                    t.created_at AS trigger_created_at, t.updated_at AS trigger_updated_at \
-             FROM projection_routine_triggers t \
-             JOIN projection_agent_routines r ON r.routine_id = t.routine_id \
-             WHERE r.active = 1 AND t.next_run_at <= {now} \
-             ORDER BY t.next_run_at LIMIT 8;",
-            now = sql_lit(&rfc3339_millis(now)),
-        ),
-    )
-    .await
-    .unwrap_or_default();
-    for row in due {
-        let Some(routine) = routine_wire(&row) else {
-            continue;
-        };
-        let routine_id = routine
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let scheduled_for = routine
-            .get("trigger")
-            .and_then(|trigger| trigger.get("nextRunAt"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let schedule = routine
-            .get("trigger")
-            .and_then(|trigger| trigger.get("schedule"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let timezone = routine
-            .get("timezone")
-            .and_then(Value::as_str)
-            .unwrap_or("UTC");
-        // Advance the trigger first: a failing run must not make the routine
-        // fire again on the next tick.
-        match openbot_core::routines::next_occurrence(&schedule, timezone, now) {
-            Ok(next) => {
-                let script = format!(
-                    "UPDATE projection_routine_triggers SET next_run_at = {next}, updated_at = {now} \
-                     WHERE routine_id = {routine};",
-                    next = sql_lit(&rfc3339_millis(next)),
-                    now = sql_lit(&now_rfc3339()),
-                    routine = sql_lit(routine_id),
-                );
-                let _ = sqlite_exec(ctx, &script).await;
+    let claimed: Vec<(Value, String)> = {
+        let _guard = scheduler_lock().lock().await;
+        let now = Utc::now();
+        let due = sqlite_json_rows(
+            ctx,
+            &format!(
+                "SELECT r.routine_id, r.agent_id, r.name, r.instruction, r.active, r.timezone, \
+                        r.created_at, r.updated_at, r.limit_policy, r.missed_policy, r.run_in, \
+                        t.trigger_id, t.schedule_json, t.next_run_at, \
+                        t.created_at AS trigger_created_at, t.updated_at AS trigger_updated_at \
+                 FROM projection_routine_triggers t \
+                 JOIN projection_agent_routines r ON r.routine_id = t.routine_id \
+                 WHERE r.active = 1 AND t.next_run_at <= {now} \
+                 ORDER BY t.next_run_at LIMIT 8;",
+                now = sql_lit(&rfc3339_millis(now)),
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        let mut claimed = Vec::new();
+        for row in due {
+            // `routine_wire` hides one-shot schedules from the
+            // recurring list contract; the scheduler still fires them.
+            let routine = match routine_wire(&row) {
+                Some(routine) => routine,
+                None => {
+                    let schedule: Value = row
+                        .get("schedule_json")
+                        .and_then(Value::as_str)
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or(Value::Null);
+                    if schedule.get("kind").and_then(Value::as_str) != Some("once") {
+                        continue;
+                    }
+                    json!({
+                        "id": row.get("routine_id").cloned().unwrap_or(Value::Null),
+                        "agentId": row.get("agent_id").cloned().unwrap_or(Value::Null),
+                        "name": row.get("name").cloned().unwrap_or(Value::Null),
+                        "instruction": row.get("instruction").cloned().unwrap_or(Value::Null),
+                        "timezone": row.get("timezone").cloned().unwrap_or(Value::Null),
+                        "limitPolicy": row.get("limit_policy").cloned().unwrap_or(Value::Null),
+                        "trigger": {
+                            "id": row.get("trigger_id").cloned().unwrap_or(Value::Null),
+                            "schedule": schedule,
+                            "nextRunAt": row.get("next_run_at").cloned().unwrap_or(Value::Null),
+                        },
+                    })
+                }
+            };
+            let routine_id = routine
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let stored_next = routine
+                .get("trigger")
+                .and_then(|trigger| trigger.get("nextRunAt"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let schedule = routine
+                .get("trigger")
+                .and_then(|trigger| trigger.get("schedule"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let timezone = routine
+                .get("timezone")
+                .and_then(Value::as_str)
+                .unwrap_or("UTC");
+            let from = DateTime::parse_from_rfc3339(&stored_next)
+                .map(|value| value.with_timezone(&Utc))
+                .unwrap_or(now);
+            // Collapse + atomic claim: advance only while the trigger
+            // still holds the stored instant, so overlapping ticks or
+            // a manual run cannot fire the same occurrence twice. A
+            // one-off (or unresolvable schedule) retires instead.
+            let (scheduled_for, advance) = if schedule.get("kind").and_then(Value::as_str)
+                == Some("once")
+            {
+                (
+                    stored_next.clone(),
+                    format!(
+                        "UPDATE projection_agent_routines SET active = 0, updated_at = {now} \
+                             WHERE routine_id = {routine} AND active = 1;",
+                        now = sql_lit(&now_rfc3339()),
+                        routine = sql_lit(&routine_id),
+                    ),
+                )
+            } else {
+                match openbot_core::routines::collapse_missed_occurrences(
+                    &schedule, timezone, from, now,
+                ) {
+                    Ok((scheduled_for, next)) => (
+                        rfc3339_millis(scheduled_for),
+                        format!(
+                            "UPDATE projection_routine_triggers \
+                                 SET next_run_at = {next}, updated_at = {now} \
+                                 WHERE routine_id = {routine} AND next_run_at = {stored};",
+                            next = sql_lit(&rfc3339_millis(next)),
+                            now = sql_lit(&now_rfc3339()),
+                            routine = sql_lit(&routine_id),
+                            stored = sql_lit(&stored_next),
+                        ),
+                    ),
+                    Err(_) => (
+                        stored_next.clone(),
+                        format!(
+                            "UPDATE projection_agent_routines SET active = 0, updated_at = {now} \
+                                 WHERE routine_id = {routine} AND active = 1;",
+                            now = sql_lit(&now_rfc3339()),
+                            routine = sql_lit(&routine_id),
+                        ),
+                    ),
+                }
+            };
+            let script = format!("BEGIN IMMEDIATE;\n{advance}\nCOMMIT;\n");
+            if sqlite_exec(ctx, &script).await.is_err() {
+                continue;
             }
-            Err(_) => {
-                // A one-off schedule that has passed: retire the routine.
-                let script = format!(
-                    "UPDATE projection_agent_routines SET active = 0, updated_at = {now} \
-                     WHERE routine_id = {routine};",
-                    now = sql_lit(&now_rfc3339()),
-                    routine = sql_lit(routine_id),
-                );
-                let _ = sqlite_exec(ctx, &script).await;
-            }
-        }
-        // "skip" means: drop this occurrence when a run is still going.
-        if routine.get("limitPolicy").and_then(Value::as_str) == Some("skip") {
-            let busy = sqlite_json_rows(
-                ctx,
-                &format!(
-                    "SELECT COUNT(*) AS running FROM projection_routine_runs \
-                     WHERE routine_id = {routine} AND status IN ('queued', 'running');",
-                    routine = sql_lit(routine_id)
-                ),
-            )
-            .await
-            .unwrap_or_default()
-            .first()
-            .and_then(|row| row.get("running"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-            if busy > 0 {
+            // "skip" means: drop this occurrence when a run is still going.
+            if routine.get("limitPolicy").and_then(Value::as_str) == Some("skip")
+                && live_routine_run(ctx, &routine_id).await.is_some()
+            {
                 if let Ok(run_id) =
                     insert_routine_run(ctx, &routine, "scheduled", None, &scheduled_for).await
                 {
@@ -6000,21 +6100,47 @@ pub async fn scheduler_tick(ctx: &Ctx) {
                 }
                 continue;
             }
+            if let Ok(run_id) =
+                insert_routine_run(ctx, &routine, "scheduled", None, &scheduled_for).await
+            {
+                claimed.push((routine, run_id));
+            }
         }
-        let run = insert_routine_run(ctx, &routine, "scheduled", None, &scheduled_for).await;
-        if let Ok(run_id) = run {
-            execute_routine_run(ctx, &routine, &run_id).await;
-        }
+        claimed
+    };
+    // Execute outside the lock, in parallel; channel work runs
+    // alongside, not behind, the agent routines.
+    let mut handles = Vec::new();
+    for (routine, run_id) in claimed {
+        let ctx = ctx.clone();
+        handles.push(tokio::spawn(async move {
+            execute_routine_run(&ctx, &routine, &run_id).await;
+        }));
     }
-    // Channel work, after the agent routines: fire due channel routines
-    // and run queued channel tasks (the `send` route only enqueues).
     channels::wake_channel_work(ctx).await;
+    for handle in handles {
+        let _ = handle.await;
+    }
 }
 
 static SCHEDULER_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
-/// Background loop: one tick every 30 s. Runs until the process exits.
+/// Background loop: settle missed occurrences once at startup (under
+/// the scheduler lock, before the first tick, so a `skip` routine
+/// never fires late and a `run-once` routine fires exactly once),
+/// then one tick every 30 s. Runs until the process exits.
 pub async fn scheduler_loop(ctx: Arc<Ctx>) {
+    {
+        let _guard = scheduler_lock().lock().await;
+        let summary = routine_recovery::settle_missed_routines(&ctx, Utc::now(), None).await;
+        if summary.recorded + summary.advanced + summary.completed + summary.failed > 0 {
+            eprintln!(
+                "rpc: missed routine settlement recorded={} advanced={} completed={} left_due={} failed={}",
+                summary.recorded, summary.advanced, summary.completed, summary.left_due,
+                summary.failed
+            );
+        }
+    }
     // Align to the next half minute so a restart does not shift the cadence.
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
     loop {
@@ -6260,7 +6386,29 @@ async fn default_agent_model(ctx: &Ctx) -> String {
 /// `POST /v1/agents` — the app's "new agent" flow. Writes the thread row and
 /// the agent row (projection tables only, never the mailbox store) and
 /// returns the same `AgentSummary` shape the list route serves.
+/// Stored host agent limit (`host-agent-limit-v1`): `None` means no
+/// cap stored. Creation (and duplication) consult it, so the setting
+/// is a real gate, not just a persisted number.
+async fn check_host_agent_limit(ctx: &Ctx) -> Result<(), RpcError> {
+    let limit = settings::load(ctx, "host-agent-limit")
+        .get("limit")
+        .and_then(Value::as_u64)
+        .filter(|limit| (1..=500).contains(limit));
+    if let Some(limit) = limit {
+        let count = load_agents(ctx).await.map(|rows| rows.len()).unwrap_or(0);
+        if count as u64 >= limit {
+            return Err(RpcError::new(
+                "agent_limit_reached",
+                "host agent limit reached",
+                409,
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn create_agent(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    check_host_agent_limit(ctx).await?;
     let name = body
         .get("name")
         .and_then(Value::as_str)
