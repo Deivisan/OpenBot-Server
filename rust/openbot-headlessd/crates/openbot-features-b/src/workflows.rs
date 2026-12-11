@@ -522,45 +522,135 @@ fn workflow_and_version_ids(body: &Value) -> Result<(&str, &str), RpcError> {
 // workflows-v1: runs (no engine)
 // ---------------------------------------------------------------------------
 
-/// Honest 400: starting a run needs a workflow engine.
-pub async fn start_run(_ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
-    Err(invalid_request(
-        "workflow runs are unavailable on this host",
+/// One required identifier field of a run request (`requestId`,
+/// `nodeId`, `stepId`, `runId` in the codec).
+fn run_identifier<'a>(body: &'a Value, key: &str) -> Result<&'a str, RpcError> {
+    match body.get(key).and_then(Value::as_str) {
+        Some(id) if is_identifier(id) => Ok(id),
+        _ => Err(invalid_request(&format!("{key} must be an identifier"))),
+    }
+}
+
+/// The stored workflow a run request names, or the honest 404. A run
+/// request for a workflow that does not exist is never answered as
+/// if a run had been considered.
+fn run_workflow<'a>(doc: &'a Value, body: &Value) -> Result<&'a Value, RpcError> {
+    let id = workflow_id(body)?;
+    find_workflow(doc, id).ok_or_else(|| RpcError::new("not_found", "workflow not found", 404))
+}
+
+/// The node a run request names inside its workflow, or a 404.
+fn run_node<'a>(record: &'a Value, node_id: &str) -> Result<&'a Value, RpcError> {
+    record["graph"]["nodes"]
+        .as_array()
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|node| node.get("id").and_then(Value::as_str) == Some(node_id))
+        })
+        .ok_or_else(|| RpcError::new("not_found", "workflow step not found", 404))
+}
+
+/// The step kinds a workflow's graph would need executed, sorted and
+/// deduplicated, for the honest refusal below.
+fn graph_step_kinds(record: &Value) -> Vec<String> {
+    let mut kinds: Vec<String> = record["graph"]["nodes"]
+        .as_array()
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|node| node.get("kind").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
+/// Honest 400 for a run this host cannot execute. There is no
+/// workflow engine here — no step kind is executed, no run or step
+/// record is created, and `workflows-v1` is not announced (see the
+/// module docs) — so the request is validated (workflow and node
+/// must exist) and then refused naming the step kinds it would have
+/// needed, instead of a fabricated run that never happens.
+fn unsupported_run(record: &Value) -> RpcError {
+    let kinds = graph_step_kinds(record);
+    let kinds = if kinds.is_empty() {
+        "no steps".to_string()
+    } else {
+        kinds.join(", ")
+    };
+    invalid_request(&format!(
+        "workflow runs are unavailable on this host: there is no workflow          engine to execute its steps ({kinds}), and no run was started"
     ))
+}
+
+/// Honest 400: starting a run needs a workflow engine.
+pub async fn start_run(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    require_object(body, "workflow start run")?;
+    run_identifier(body, "requestId")?;
+    let doc = settings::load(ctx, SECTION);
+    let record = run_workflow(&doc, body)?;
+    if let Some(from) = body.get("fromNodeId") {
+        let from = match from.as_str() {
+            Some(id) if is_identifier(id) => id,
+            _ => return Err(invalid_request("fromNodeId must be an identifier")),
+        };
+        run_node(record, from)?;
+    }
+    Err(unsupported_run(record))
 }
 
 /// Honest 400: running a step needs a workflow engine.
-pub async fn run_step(_ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
-    Err(invalid_request(
-        "workflow runs are unavailable on this host",
-    ))
+pub async fn run_step(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    require_object(body, "workflow run step")?;
+    run_identifier(body, "requestId")?;
+    let node_id = run_identifier(body, "nodeId")?;
+    let doc = settings::load(ctx, SECTION);
+    let record = run_workflow(&doc, body)?;
+    run_node(record, node_id)?;
+    Err(unsupported_run(record))
 }
 
 /// Honest 400: no step is running on this host.
-pub async fn stop_step(_ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
+pub async fn stop_step(_ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    require_object(body, "workflow stop step")?;
+    run_identifier(body, "stepId")?;
     Err(invalid_request(
-        "workflow runs are unavailable on this host",
+        "workflow runs are unavailable on this host: no step is running",
     ))
 }
 
 /// Honest 400: no run is running on this host.
-pub async fn stop_run(_ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
+pub async fn stop_run(_ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    require_object(body, "workflow stop run")?;
+    run_identifier(body, "runId")?;
     Err(invalid_request(
-        "workflow runs are unavailable on this host",
+        "workflow runs are unavailable on this host: no run is running",
     ))
 }
 
 /// Honest 400: no step is waiting on this host.
-pub async fn retry_step(_ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
+pub async fn retry_step(_ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    require_object(body, "workflow retry step")?;
+    run_identifier(body, "stepId")?;
+    run_identifier(body, "requestId")?;
     Err(invalid_request(
-        "workflow runs are unavailable on this host",
+        "workflow runs are unavailable on this host: no step is waiting to retry",
     ))
 }
 
 /// Honest 400: no step is waiting for a decision on this host.
-pub async fn decide(_ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
+pub async fn decide(_ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    require_object(body, "workflow decide")?;
+    run_identifier(body, "stepId")?;
+    if !matches!(body.get("approved"), Some(Value::Bool(_))) {
+        return Err(invalid_request("approved must be a boolean"));
+    }
     Err(invalid_request(
-        "workflow runs are unavailable on this host",
+        "workflow runs are unavailable on this host: no step is waiting for a decision",
     ))
 }
 
@@ -592,9 +682,16 @@ pub async fn run(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 }
 
 /// Honest 400: there is no webhook server to rotate a secret for.
-pub async fn rotate_webhook_secret(_ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
+/// The workflow and node are still validated first, so a request
+/// naming neither is a 404, not a fabricated secret.
+pub async fn rotate_webhook_secret(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    require_object(body, "workflow rotate webhook secret")?;
+    let node_id = run_identifier(body, "nodeId")?;
+    let doc = settings::load(ctx, SECTION);
+    let record = run_workflow(&doc, body)?;
+    run_node(record, node_id)?;
     Err(invalid_request(
-        "workflow webhooks are unavailable on this host",
+        "workflow webhooks are unavailable on this host: there is no webhook server",
     ))
 }
 
@@ -4203,5 +4300,64 @@ mod tests {
         let error = saved_secret_forms_from(&ctx, &config_path)
             .expect_err("a non-object proxy-passwords section refuses");
         assert!(error.contains(BROWSER_PROXY_PASSWORDS_SECTION), "{error}");
+    }
+
+    #[tokio::test]
+    async fn workflow_run_requests_validate_then_refuse_honestly() {
+        let dir = scratch("workflow-run-validate");
+        let ctx = ctx_for(&dir);
+        let id = create_workflow(&ctx).await;
+        // A real workflow and node: validated, then an honest 400
+        // naming the step kinds — and no run record is created.
+        let frame = rpc(
+            &ctx,
+            "/v1/workflows/start-run",
+            json!({"workflowId": id, "requestId": "req-1"}),
+        )
+        .await;
+        assert_eq!(
+            error_code(&frame),
+            (&json!("invalid_request"), &json!(400)),
+            "{frame}"
+        );
+        let message = frame["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("no run was started"), "{frame}");
+        let frame = rpc(
+            &ctx,
+            "/v1/workflows/runs",
+            json!({"workflowId": id, "limit": 10}),
+        )
+        .await;
+        assert_eq!(
+            result_body(&frame).clone(),
+            json!({"runs": [], "soloSteps": [], "nextBefore": null}),
+            "a refused run must not leave a fake run record: {frame}"
+        );
+        // Unknown workflow / node are 404s, malformed ids are 400s:
+        // the refusal never masks a request that names nothing real.
+        let frame = rpc(
+            &ctx,
+            "/v1/workflows/start-run",
+            json!({"workflowId": "no-such-workflow", "requestId": "req-1"}),
+        )
+        .await;
+        assert_eq!(error_code(&frame), (&json!("not_found"), &json!(404)));
+        let frame = rpc(
+            &ctx,
+            "/v1/workflows/run-step",
+            json!({"workflowId": id, "nodeId": "no-such-node", "requestId": "req-1"}),
+        )
+        .await;
+        assert_eq!(error_code(&frame), (&json!("not_found"), &json!(404)));
+        let frame = rpc(&ctx, "/v1/workflows/start-run", json!({"workflowId": id})).await;
+        assert_eq!(error_code(&frame), (&json!("invalid_request"), &json!(400)));
+        let frame = rpc(
+            &ctx,
+            "/v1/workflows/decide",
+            json!({"stepId": "s1", "approved": "yes"}),
+        )
+        .await;
+        assert_eq!(error_code(&frame), (&json!("invalid_request"), &json!(400)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

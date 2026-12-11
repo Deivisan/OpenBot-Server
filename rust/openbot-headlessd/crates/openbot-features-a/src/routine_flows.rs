@@ -316,12 +316,36 @@ fn routine_info(row: &Value) -> Option<Value> {
 }
 
 /// Next occurrences of an active routine within the window, up to the
-/// codec cap, in the routine's own timezone.
-fn upcoming_runs(schedule: &Value, timezone: &str) -> Vec<Value> {
+/// codec cap, in the routine's own timezone. An occurrence that fell
+/// due while the host was off is only upcoming when the routine's
+/// missed policy is `run-once` (it fires once when the host returns,
+/// collapsed to the newest missed occurrence); with `skip` it is
+/// recorded as missed and never fires late, so it is not listed.
+fn upcoming_runs(
+    schedule: &Value,
+    timezone: &str,
+    missed_policy: Option<&str>,
+    next_run_at: Option<&str>,
+) -> Vec<Value> {
     let now = Utc::now();
     let end = now + chrono::Duration::days(UPCOMING_WINDOW_DAYS);
     let mut times = Vec::new();
     let mut cursor = now;
+    let overdue = (missed_policy == Some("run-once"))
+        .then_some(next_run_at)
+        .flatten()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|value| value.with_timezone(&Utc))
+        .filter(|due| *due <= now)
+        .and_then(|due| {
+            openbot_core::routines::collapse_missed_occurrences(schedule, timezone, due, now).ok()
+        });
+    if let Some((scheduled_for, _)) = overdue {
+        times.push(json!(
+            scheduled_for.to_rfc3339_opts(SecondsFormat::Millis, true)
+        ));
+        cursor = scheduled_for;
+    }
     while times.len() < UPCOMING_LIMIT {
         match openbot_core::routines::next_occurrence(schedule, timezone, cursor) {
             Ok(next) if next < end => {
@@ -504,7 +528,7 @@ async fn flow_agents(ctx: &Ctx, routine_id: &str, owner: &str) -> Vec<String> {
 async fn canvas_routine_rows(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
     let own = format!(
         "SELECT r.routine_id, r.agent_id, r.name, r.instruction, r.active, r.timezone, \
-                r.created_at, r.updated_at, r.limit_policy, t.schedule_json \
+                r.created_at, r.updated_at, r.limit_policy, r.missed_policy, t.schedule_json, t.next_run_at \
          FROM projection_agent_routines r \
          LEFT JOIN projection_routine_triggers t ON t.routine_id = r.routine_id \
          WHERE r.agent_id = {agent} \
@@ -523,7 +547,7 @@ async fn canvas_routine_rows(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
         .collect();
     let touching = format!(
         "SELECT DISTINCT r.routine_id, r.agent_id, r.name, r.instruction, r.active, r.timezone, \
-                r.created_at, r.updated_at, r.limit_policy, t.schedule_json \
+                r.created_at, r.updated_at, r.limit_policy, r.missed_policy, t.schedule_json, t.next_run_at \
          FROM projection_routine_flow_links l \
          JOIN projection_agent_routines r ON r.routine_id = l.routine_id \
          LEFT JOIN projection_routine_triggers t ON t.routine_id = r.routine_id \
@@ -667,7 +691,13 @@ pub async fn canvas(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_id(body, "agentId")?;
     require_agent(ctx, &agent_id).await?;
     ensure_flows_tables(ctx).await?;
-    let rows = canvas_routine_rows(ctx, &agent_id).await;
+    // The routine rows and the saved positions are independent
+    // reads; do not serialise one behind the other.
+    let (rows, positions) = tokio::join!(
+        canvas_routine_rows(ctx, &agent_id),
+        load_positions(ctx, &agent_id)
+    );
+    let positions = positions?;
     let routine_ids: Vec<String> = rows
         .iter()
         .filter_map(|row| {
@@ -717,7 +747,12 @@ pub async fn canvas(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             .unwrap_or(Value::Null);
         let recent_runs = runs.get(&id).cloned().unwrap_or_default();
         let upcoming = if active && schedule.get("kind").is_some() {
-            upcoming_runs(&schedule, &timezone)
+            upcoming_runs(
+                &schedule,
+                &timezone,
+                row.get("missed_policy").and_then(Value::as_str),
+                row.get("next_run_at").and_then(Value::as_str),
+            )
         } else {
             Vec::new()
         };
@@ -739,7 +774,6 @@ pub async fn canvas(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         }
     }
     let links = load_links_for_routines(ctx, &routine_ids).await?;
-    let positions = load_positions(ctx, &agent_id).await?;
     let placed_agent_ids: Vec<&str> = positions
         .iter()
         .filter_map(|position| position.get("nodeKey").and_then(Value::as_str))
@@ -1399,5 +1433,27 @@ mod tests {
             "{frame}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upcoming_runs_only_lists_overdue_for_run_once() {
+        // Daily 09:00 UTC, stored trigger three days overdue.
+        let schedule = json!({"kind": "daily", "time": "09:00"});
+        let due = (Utc::now() - chrono::Duration::days(3))
+            .format("%Y-%m-%dT09:00:00.000Z")
+            .to_string();
+        let skipped = upcoming_runs(&schedule, "UTC", Some("skip"), Some(&due));
+        assert!(
+            skipped
+                .iter()
+                .all(|time| time.as_str().unwrap_or_default() > Utc::now().to_rfc3339().as_str()),
+            "skip must not list a late firing: {skipped:?}"
+        );
+        let run_once = upcoming_runs(&schedule, "UTC", Some("run-once"), Some(&due));
+        assert_eq!(run_once.len(), skipped.len() + 1, "{run_once:?}");
+        assert!(
+            run_once[0].as_str().unwrap_or_default() <= Utc::now().to_rfc3339().as_str(),
+            "run-once lists the collapsed missed occurrence first: {run_once:?}"
+        );
     }
 }

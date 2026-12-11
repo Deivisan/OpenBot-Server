@@ -401,6 +401,289 @@ pub fn next_occurrence(
     }
 }
 
+/// `ROUTINE_MISSED_COUNT_LIMIT` in the contracts: a stored count above
+/// this reads as "more than 999" in the app.
+pub const ROUTINE_MISSED_COUNT_LIMIT: i64 = 999;
+/// The Bun store walks at most this many missed occurrences before it
+/// reports the count as truncated (`MISSED_WALK_LIMIT`).
+const MISSED_WALK_LIMIT: i64 = ROUTINE_MISSED_COUNT_LIMIT + 1;
+
+/// What happens to occurrences that fell due while the host was off
+/// (`missedPolicy`): `skip` records them as missed and never fires them
+/// late; `run-once` records all but the newest and leaves that one due
+/// so the scheduler fires it exactly once when the host is back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissedPolicy {
+    Skip,
+    RunOnce,
+}
+
+impl MissedPolicy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "skip" => Some(Self::Skip),
+            "run-once" => Some(Self::RunOnce),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::RunOnce => "run-once",
+        }
+    }
+
+    /// The Bun store's default when a save omits the policy: a one-off
+    /// runs once when the host returns, a recurring routine skips.
+    pub fn default_for_schedule(schedule: &Value) -> Self {
+        if schedule.get("kind").and_then(Value::as_str) == Some("once") {
+            Self::RunOnce
+        } else {
+            Self::Skip
+        }
+    }
+}
+
+/// One cancelled run row recording missed occurrences: `scheduledFor` is
+/// `first`, `missed_count` is `count`, and `missed_until` is `until`
+/// (`None` when a single occurrence was missed, as the Bun store
+/// writes it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissedRecord {
+    pub first: DateTime<Utc>,
+    pub count: i64,
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// The startup settlement for one routine (the Bun store's `skipMissed`,
+/// run once when the host starts, before the scheduler ticks): record
+/// `record` if present, move the trigger to `advance_to` if present,
+/// retire the routine when `complete` is set, and leave the occurrence
+/// at `fire_at` due for the scheduler to fire exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissedSettlement {
+    pub record: Option<MissedRecord>,
+    pub advance_to: Option<DateTime<Utc>>,
+    pub complete: bool,
+    pub fire_at: Option<DateTime<Utc>>,
+}
+
+struct MissedOccurrences {
+    count: i64,
+    truncated: bool,
+    last: DateTime<Utc>,
+    previous: Option<DateTime<Utc>>,
+    next: DateTime<Utc>,
+}
+
+/// Occurrences in `[first, now]`, walking at most `MISSED_WALK_LIMIT`
+/// of them; past that the newest two are found by searching widening
+/// windows backwards from `now` (the Bun store's `missedOccurrences`),
+/// so `last`/`previous`/`next` stay exact while `count` saturates.
+fn missed_occurrences(
+    schedule: &Value,
+    timezone: &str,
+    first: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<MissedOccurrences, String> {
+    let step = |after: DateTime<Utc>| next_occurrence(schedule, timezone, after);
+    let mut previous = None;
+    let mut last = first;
+    let mut count: i64 = 1;
+    let mut next = step(last)?;
+    while next <= now && count < MISSED_WALK_LIMIT {
+        previous = Some(last);
+        last = next;
+        count += 1;
+        next = step(last)?;
+    }
+    if next > now {
+        return Ok(MissedOccurrences {
+            count,
+            truncated: false,
+            last,
+            previous,
+            next,
+        });
+    }
+    // Truncated: more than the walk limit fell due. Find the newest
+    // occurrence at or before `now` (and the one before it) without
+    // walking the whole backlog.
+    const HOUR_MS: i64 = 3_600_000;
+    for window_ms in [
+        Some(HOUR_MS),
+        Some(24 * HOUR_MS),
+        Some(32 * 24 * HOUR_MS),
+        Some(400 * 24 * HOUR_MS),
+        None,
+    ] {
+        let start = match window_ms {
+            Some(window) => {
+                let floor = now - Duration::milliseconds(window);
+                if floor > last {
+                    floor
+                } else {
+                    last
+                }
+            }
+            None => last,
+        };
+        let mut newest = if start == last { Some(last) } else { None };
+        let mut before = if start == last { previous } else { None };
+        let mut cursor = step(start)?;
+        while cursor <= now {
+            before = newest;
+            newest = Some(cursor);
+            cursor = step(cursor)?;
+        }
+        if let (Some(last), Some(previous)) = (newest, before) {
+            return Ok(MissedOccurrences {
+                count,
+                truncated: true,
+                last,
+                previous: Some(previous),
+                next: cursor,
+            });
+        }
+    }
+    Err("the missed routine occurrences could not be found".to_string())
+}
+
+/// Collapse every occurrence at or before `now` into the newest one
+/// (the Bun scheduler's `collapseMissedOccurrences`): returns
+/// `(scheduledFor, nextRunAt)` — the run fires once for `scheduledFor`
+/// and the trigger advances to `nextRunAt`, strictly after `now`.
+pub fn collapse_missed_occurrences(
+    schedule: &Value,
+    timezone: &str,
+    from: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
+    if from > now {
+        return Ok((from, next_occurrence(schedule, timezone, from)?));
+    }
+    let missed = missed_occurrences(schedule, timezone, from, now)?;
+    Ok((missed.last, missed.next))
+}
+
+/// Settle one active routine at host startup, exactly as the Bun
+/// store's `skipMissed` does. `next_run_at` is the stored trigger,
+/// `latest_scheduled_run` is the newest `scheduledFor` of a scheduled
+/// run at or after `next_run_at` (so a restart after the run was
+/// recorded does not record or fire it again), and `held` is a
+/// restart-hold window inside which due occurrences are left alone.
+/// `Ok(None)` means nothing changes.
+pub fn settle_missed(
+    schedule: &Value,
+    timezone: &str,
+    policy: MissedPolicy,
+    next_run_at: DateTime<Utc>,
+    latest_scheduled_run: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    held: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> Result<Option<MissedSettlement>, String> {
+    if let Some((since, until)) = held {
+        if next_run_at >= since && next_run_at <= until {
+            return Ok(None);
+        }
+    }
+    let leave = |fire_at| MissedSettlement {
+        record: None,
+        advance_to: None,
+        complete: false,
+        fire_at,
+    };
+    if schedule.get("kind").and_then(Value::as_str) == Some("once") {
+        if next_run_at > now {
+            return Ok(None);
+        }
+        if latest_scheduled_run.is_some() {
+            // Already ran: retire instead of firing or recording again.
+            return Ok(Some(MissedSettlement {
+                record: None,
+                advance_to: None,
+                complete: true,
+                fire_at: None,
+            }));
+        }
+        return Ok(Some(match policy {
+            // Left due: the scheduler fires it once when it ticks.
+            MissedPolicy::RunOnce => leave(Some(next_run_at)),
+            MissedPolicy::Skip => MissedSettlement {
+                record: Some(MissedRecord {
+                    first: next_run_at,
+                    count: 1,
+                    until: None,
+                }),
+                advance_to: None,
+                complete: true,
+                fire_at: None,
+            },
+        }));
+    }
+    if next_run_at > now {
+        // Realign a stored trigger that is not the schedule's next
+        // occurrence (timezone/schedule drift), as the Bun store does.
+        let next = next_occurrence(schedule, timezone, now)?;
+        return Ok((next != next_run_at).then_some(MissedSettlement {
+            record: None,
+            advance_to: Some(next),
+            complete: false,
+            fire_at: None,
+        }));
+    }
+    let first = match latest_scheduled_run {
+        Some(ran) => next_occurrence(schedule, timezone, ran)?,
+        None => next_run_at,
+    };
+    if first > now {
+        return Ok(Some(MissedSettlement {
+            record: None,
+            advance_to: Some(first),
+            complete: false,
+            fire_at: None,
+        }));
+    }
+    let missed = missed_occurrences(schedule, timezone, first, now)?;
+    Ok(Some(match policy {
+        MissedPolicy::RunOnce => match missed.previous {
+            // A single missed occurrence: leave it due, fire it once,
+            // record nothing.
+            None => leave(Some(missed.last)),
+            Some(previous) => {
+                let count = if missed.truncated {
+                    missed.count
+                } else {
+                    missed.count - 1
+                };
+                MissedSettlement {
+                    record: Some(MissedRecord {
+                        first,
+                        count,
+                        until: (count > 1).then_some(previous),
+                    }),
+                    // The newest missed occurrence stays due and fires
+                    // exactly once; the rest are only recorded.
+                    advance_to: Some(missed.last),
+                    complete: false,
+                    fire_at: Some(missed.last),
+                }
+            }
+        },
+        MissedPolicy::Skip => MissedSettlement {
+            record: Some(MissedRecord {
+                first,
+                count: missed.count,
+                until: (missed.count > 1).then_some(missed.last),
+            }),
+            advance_to: Some(missed.next),
+            complete: false,
+            fire_at: None,
+        },
+    }))
+}
+
 /// The schedule's canonical cron expression (for docs/tests), if it has one.
 #[cfg(test)]
 pub fn cron_expression(schedule: &Value) -> Result<Option<String>, String> {
@@ -525,5 +808,209 @@ mod tests {
         let schedule = json!({"kind": "daily", "time": "01:30"});
         let next = next_occurrence(&schedule, "Europe/Lisbon", at("2026-03-28T12:00:00Z")).unwrap();
         assert_eq!(next.to_rfc3339(), "2026-03-30T00:30:00+00:00");
+    }
+
+    #[test]
+    fn missed_policy_skip_records_and_never_fires_late() {
+        let schedule = json!({"kind": "daily", "time": "09:00"});
+        // Due Mon 09:00, host back Thu 10:00: Mon/Tue/Wed/Thu missed.
+        let settled = settle_missed(
+            &schedule,
+            "UTC",
+            MissedPolicy::Skip,
+            at("2026-12-07T09:00:00Z"),
+            None,
+            at("2026-12-10T10:00:00Z"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let record = settled.record.unwrap();
+        assert_eq!(record.first, at("2026-12-07T09:00:00Z"));
+        assert_eq!(record.count, 4);
+        assert_eq!(record.until, Some(at("2026-12-10T09:00:00Z")));
+        assert_eq!(settled.advance_to, Some(at("2026-12-11T09:00:00Z")));
+        assert_eq!(settled.fire_at, None);
+        assert!(!settled.complete);
+    }
+
+    #[test]
+    fn missed_policy_run_once_fires_only_the_newest() {
+        let schedule = json!({"kind": "daily", "time": "09:00"});
+        let settled = settle_missed(
+            &schedule,
+            "UTC",
+            MissedPolicy::RunOnce,
+            at("2026-12-07T09:00:00Z"),
+            None,
+            at("2026-12-10T10:00:00Z"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let record = settled.record.unwrap();
+        assert_eq!(record.count, 3);
+        assert_eq!(record.until, Some(at("2026-12-09T09:00:00Z")));
+        assert_eq!(settled.advance_to, Some(at("2026-12-10T09:00:00Z")));
+        assert_eq!(settled.fire_at, Some(at("2026-12-10T09:00:00Z")));
+        // Exactly two missed: one recorded (until stays null), one fires.
+        let settled = settle_missed(
+            &schedule,
+            "UTC",
+            MissedPolicy::RunOnce,
+            at("2026-12-09T09:00:00Z"),
+            None,
+            at("2026-12-10T10:00:00Z"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let record = settled.record.unwrap();
+        assert_eq!(record.count, 1);
+        assert_eq!(record.until, None);
+        assert_eq!(settled.fire_at, Some(at("2026-12-10T09:00:00Z")));
+        // A single missed occurrence fires with no record at all.
+        let settled = settle_missed(
+            &schedule,
+            "UTC",
+            MissedPolicy::RunOnce,
+            at("2026-12-10T09:00:00Z"),
+            None,
+            at("2026-12-10T10:00:00Z"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settled.record, None);
+        assert_eq!(settled.advance_to, None);
+        assert_eq!(settled.fire_at, Some(at("2026-12-10T09:00:00Z")));
+    }
+
+    #[test]
+    fn missed_policy_once_and_restart_dedup() {
+        let schedule = json!({"kind": "once", "date": "2026-12-07", "time": "09:00"});
+        let due = at("2026-12-07T09:00:00Z");
+        let now = at("2026-12-10T10:00:00Z");
+        // Default for a one-off is run-once: left due, fires once.
+        assert_eq!(
+            MissedPolicy::default_for_schedule(&schedule),
+            MissedPolicy::RunOnce
+        );
+        assert_eq!(
+            MissedPolicy::default_for_schedule(&json!({"kind": "daily", "time": "09:00"})),
+            MissedPolicy::Skip
+        );
+        let settled = settle_missed(
+            &schedule,
+            "UTC",
+            MissedPolicy::RunOnce,
+            due,
+            None,
+            now,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settled.fire_at, Some(due));
+        assert!(!settled.complete);
+        // Skip records one missed occurrence and retires the routine.
+        let settled = settle_missed(&schedule, "UTC", MissedPolicy::Skip, due, None, now, None)
+            .unwrap()
+            .unwrap();
+        assert!(settled.complete);
+        assert_eq!(settled.fire_at, None);
+        assert_eq!(settled.record.unwrap().count, 1);
+        // Already ran before the restart: retire, never fire/record again.
+        let settled = settle_missed(
+            &schedule,
+            "UTC",
+            MissedPolicy::RunOnce,
+            due,
+            Some(due),
+            now,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(settled.complete);
+        assert_eq!(settled.record, None);
+        assert_eq!(settled.fire_at, None);
+        // A recurring routine whose newest occurrence already ran only
+        // advances past it.
+        let daily = json!({"kind": "daily", "time": "09:00"});
+        let settled = settle_missed(
+            &daily,
+            "UTC",
+            MissedPolicy::Skip,
+            at("2026-12-07T09:00:00Z"),
+            Some(at("2026-12-10T09:00:00Z")),
+            now,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settled.record, None);
+        assert_eq!(settled.advance_to, Some(at("2026-12-11T09:00:00Z")));
+        // A restart hold leaves a due occurrence untouched.
+        assert_eq!(
+            settle_missed(
+                &daily,
+                "UTC",
+                MissedPolicy::Skip,
+                at("2026-12-10T09:00:00Z"),
+                None,
+                now,
+                Some((at("2026-12-10T00:00:00Z"), at("2026-12-11T00:00:00Z"))),
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn missed_policy_truncated_count_and_collapse() {
+        // Hourly for ~50 days: far past the 999 display limit.
+        let schedule = json!({"kind": "hourly", "minute": 0});
+        let now = at("2026-12-10T10:30:00Z");
+        let settled = settle_missed(
+            &schedule,
+            "UTC",
+            MissedPolicy::Skip,
+            at("2026-10-20T09:00:00Z"),
+            None,
+            now,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let record = settled.record.unwrap();
+        assert_eq!(record.count, MISSED_WALK_LIMIT);
+        assert_eq!(record.until, Some(at("2026-12-10T10:00:00Z")));
+        assert_eq!(settled.advance_to, Some(at("2026-12-10T11:00:00Z")));
+        let settled = settle_missed(
+            &schedule,
+            "UTC",
+            MissedPolicy::RunOnce,
+            at("2026-10-20T09:00:00Z"),
+            None,
+            now,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let record = settled.record.unwrap();
+        assert_eq!(record.count, MISSED_WALK_LIMIT);
+        assert_eq!(record.until, Some(at("2026-12-10T09:00:00Z")));
+        assert_eq!(settled.fire_at, Some(at("2026-12-10T10:00:00Z")));
+        // Collapse fires once for the newest occurrence at or before now.
+        let (scheduled_for, next) = collapse_missed_occurrences(
+            &schedule,
+            "UTC",
+            at("2026-12-07T09:00:00Z"),
+            at("2026-12-07T12:30:00Z"),
+        )
+        .unwrap();
+        assert_eq!(scheduled_for, at("2026-12-07T12:00:00Z"));
+        assert_eq!(next, at("2026-12-07T13:00:00Z"));
     }
 }

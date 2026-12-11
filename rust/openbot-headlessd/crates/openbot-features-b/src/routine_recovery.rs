@@ -30,9 +30,10 @@
 //! * `once` schedules exist in the host scheduler but have no variant in
 //!   this codec's `routineSchedule`; such rows are left out of the list
 //!   instead of being coerced into another kind.
-//! * `missed` on a run is only present when the stored row carries
-//!   `missed_count`; this host's scheduler does not record missed
-//!   occurrences yet, so it is normally absent. Statuses/kinds/sources the
+//! * `missed` on a run is present when the stored row carries
+//!   `missed_count`, written by the startup settlement
+//!   ([`settle_missed_routines`], the Bun store's `skipMissed`).
+//!   Statuses/kinds/sources the
 //!   codec does not know are dropped the same way (not remapped).
 //! * `name` and `instruction` must be non-empty, as the host's own routine
 //!   save requires (the codec alone would accept an empty string).
@@ -382,18 +383,36 @@ pub async fn save_routine(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_bool)
         .ok_or_else(|| invalid_request("active is required"))?;
     let schedule = save_schedule(body)?;
-    let limit_policy = policy_field(body, "limitPolicy", &LIMIT_POLICIES, "wait")?;
-    let missed_policy = policy_field(body, "missedPolicy", &MISSED_POLICIES, "skip")?;
     let requested_id = optional_identifier(body, "id")?;
-
-    let now = Utc::now();
-    let next = openbot_core::routines::next_occurrence(&schedule, &timezone, now)
-        .map_err(|reason| invalid_request(&reason))?;
-
     let existing = match &requested_id {
         Some(id) => Some(load_routine_row(ctx, &agent_id, id).await?),
         None => None,
     };
+    // An omitted policy keeps the stored one (the Bun store's
+    // `input.missedPolicy ?? current.missedPolicy`); only a new routine
+    // gets the schedule's default. Resetting to `skip`/`wait` here
+    // would silently change what a restart does to this routine.
+    let stored_policy = |key: &str, allowed: &[&str]| {
+        existing
+            .as_ref()
+            .and_then(|routine| routine.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| allowed.contains(value))
+            .map(str::to_string)
+    };
+    let limit_default =
+        stored_policy("limitPolicy", &LIMIT_POLICIES).unwrap_or_else(|| "wait".to_string());
+    let missed_default = stored_policy("missedPolicy", &MISSED_POLICIES).unwrap_or_else(|| {
+        openbot_core::routines::MissedPolicy::default_for_schedule(&schedule)
+            .as_str()
+            .to_string()
+    });
+    let limit_policy = policy_field(body, "limitPolicy", &LIMIT_POLICIES, &limit_default)?;
+    let missed_policy = policy_field(body, "missedPolicy", &MISSED_POLICIES, &missed_default)?;
+
+    let now = Utc::now();
+    let next = openbot_core::routines::next_occurrence(&schedule, &timezone, now)
+        .map_err(|reason| invalid_request(&reason))?;
 
     let routine_id = requested_id.unwrap_or_else(new_uuid);
     let trigger_id = existing
@@ -505,6 +524,211 @@ pub async fn list_runs(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     Ok(Value::Array(
         rows.iter().filter_map(recovery_run_json).collect(),
     ))
+}
+
+/// Outcome of one startup missed-occurrence settlement pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MissedSettlementSummary {
+    /// Cancelled run rows recording missed occurrences.
+    pub recorded: usize,
+    /// Triggers advanced past the missed occurrences.
+    pub advanced: usize,
+    /// One-off routines retired (missed with `skip`, or already ran).
+    pub completed: usize,
+    /// Occurrences left due for the scheduler to fire exactly once
+    /// (`run-once`).
+    pub left_due: usize,
+    /// Routines whose stored schedule/policy could not be settled;
+    /// they are left untouched rather than guessed at.
+    pub failed: usize,
+}
+
+fn parse_instant(value: Option<&Value>) -> Option<chrono::DateTime<Utc>> {
+    value
+        .and_then(Value::as_str)
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|value| value.with_timezone(&Utc))
+}
+
+/// Startup settlement of occurrences that fell due while the host was
+/// off — the Bun store's `skipMissed`, which the host must run once at
+/// startup, before the scheduler's first tick and under the same lock
+/// that serialises ticks, so a `skip` routine never fires late and a
+/// `run-once` routine fires exactly once. The decision itself is
+/// [`openbot_core::routines::settle_missed`]; this applies it to the
+/// stored rows.
+///
+/// Each routine is applied in one `BEGIN IMMEDIATE` transaction guarded
+/// on the trigger still holding the `next_run_at` the decision was made
+/// from (and on no missed record for the same first occurrence already
+/// existing), so a concurrent settlement, a manual run racing startup,
+/// or a second restart cannot record the same missed occurrences or
+/// leave the same occurrence due twice. `held` is the restart-hold
+/// window whose due occurrences are left alone.
+pub async fn settle_missed_routines(
+    ctx: &Ctx,
+    now: chrono::DateTime<Utc>,
+    held: Option<(chrono::DateTime<Utc>, chrono::DateTime<Utc>)>,
+) -> MissedSettlementSummary {
+    let mut summary = MissedSettlementSummary::default();
+    let tables = existing_tables(
+        ctx,
+        &[
+            "projection_agent_routines",
+            "projection_routine_triggers",
+            "projection_routine_runs",
+        ],
+    )
+    .await;
+    if !has_table(&tables, "projection_agent_routines")
+        || !has_table(&tables, "projection_routine_triggers")
+        || !has_table(&tables, "projection_routine_runs")
+    {
+        return summary;
+    }
+    let rows = sqlite_json_rows(
+        ctx,
+        "SELECT r.routine_id, r.agent_id, r.name, r.instruction, r.timezone, \
+                r.missed_policy, t.trigger_id, t.schedule_json, t.next_run_at, \
+                (SELECT MAX(scheduled_for) FROM projection_routine_runs \
+                  WHERE trigger_id = t.trigger_id AND run_kind = 'scheduled') \
+                  AS latest_scheduled \
+         FROM projection_agent_routines r \
+         JOIN projection_routine_triggers t ON t.routine_id = r.routine_id \
+         WHERE r.active = 1 \
+         ORDER BY t.next_run_at, t.trigger_id;",
+    )
+    .await
+    .unwrap_or_default();
+    let now_text = rfc3339_millis(now);
+    for row in &rows {
+        let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or_default();
+        let (routine_id, agent_id, trigger_id) =
+            (text("routine_id"), text("agent_id"), text("trigger_id"));
+        let schedule: Value = match serde_json::from_str(text("schedule_json")) {
+            Ok(schedule) => schedule,
+            Err(_) => {
+                summary.failed += 1;
+                continue;
+            }
+        };
+        let Some(next_run_at) = parse_instant(row.get("next_run_at")) else {
+            summary.failed += 1;
+            continue;
+        };
+        let policy = openbot_core::routines::MissedPolicy::parse(text("missed_policy"))
+            .unwrap_or_else(|| {
+                openbot_core::routines::MissedPolicy::default_for_schedule(&schedule)
+            });
+        let latest = parse_instant(row.get("latest_scheduled")).filter(|ran| *ran >= next_run_at);
+        let settlement = match openbot_core::routines::settle_missed(
+            &schedule,
+            text("timezone"),
+            policy,
+            next_run_at,
+            latest,
+            now,
+            held,
+        ) {
+            Ok(Some(settlement)) => settlement,
+            Ok(None) => continue,
+            Err(reason) => {
+                eprintln!("rpc: routine {routine_id} missed settlement failed: {reason}");
+                summary.failed += 1;
+                continue;
+            }
+        };
+        if settlement.fire_at.is_some() {
+            summary.left_due += 1;
+        }
+        if settlement.record.is_none() && settlement.advance_to.is_none() && !settlement.complete {
+            // Left due as stored (`run-once`, single occurrence).
+            continue;
+        }
+        let old_next = text("next_run_at").to_string();
+        let guard = format!(
+            "EXISTS (SELECT 1 FROM projection_routine_triggers t \
+                      JOIN projection_agent_routines r \
+                        ON r.routine_id = t.routine_id \
+                      WHERE t.routine_id = {routine} \
+                        AND t.trigger_id = {trigger} \
+                        AND t.next_run_at = {old_next} AND r.active = 1)",
+            routine = sql_lit(routine_id),
+            trigger = sql_lit(trigger_id),
+            old_next = sql_lit(&old_next),
+        );
+        let mut script = String::from("BEGIN IMMEDIATE;\n");
+        if let Some(record) = &settlement.record {
+            script.push_str(&format!(
+                "INSERT INTO projection_routine_runs \
+                   (run_id, routine_id, agent_id, trigger_id, run_kind, scheduled_for, \
+                    routine_name, instruction, delivery_id, status, error, created_at, \
+                    updated_at, last_event_sequence, missed_count, missed_until, run_source) \
+                 SELECT {run}, {routine}, {agent}, {trigger}, 'scheduled', {first}, \
+                        {name}, {instruction}, NULL, 'cancelled', NULL, {now}, {now}, \
+                        COALESCE((SELECT MAX(last_event_sequence) \
+                                   FROM projection_routine_runs), 0) + 1, \
+                        {count}, {until}, NULL \
+                 WHERE {guard} \
+                   AND NOT EXISTS (SELECT 1 FROM projection_routine_runs \
+                                    WHERE trigger_id = {trigger} \
+                                      AND scheduled_for = {first} \
+                                      AND missed_count IS NOT NULL);\n",
+                run = sql_lit(&new_uuid()),
+                routine = sql_lit(routine_id),
+                agent = sql_lit(agent_id),
+                trigger = sql_lit(trigger_id),
+                first = sql_lit(&rfc3339_millis(record.first)),
+                name = sql_lit(text("name")),
+                instruction = sql_lit(text("instruction")),
+                now = sql_lit(&now_text),
+                count = record.count,
+                until = match record.until {
+                    Some(until) => sql_lit(&rfc3339_millis(until)),
+                    None => "NULL".to_string(),
+                },
+            ));
+        }
+        if let Some(advance_to) = settlement.advance_to {
+            script.push_str(&format!(
+                "UPDATE projection_routine_triggers \
+                 SET next_run_at = {next}, updated_at = {now} \
+                 WHERE routine_id = {routine} AND trigger_id = {trigger} \
+                   AND next_run_at = {old_next};\n",
+                next = sql_lit(&rfc3339_millis(advance_to)),
+                now = sql_lit(&now_text),
+                routine = sql_lit(routine_id),
+                trigger = sql_lit(trigger_id),
+                old_next = sql_lit(&old_next),
+            ));
+        }
+        if settlement.complete {
+            script.push_str(&format!(
+                "UPDATE projection_agent_routines \
+                 SET active = 0, updated_at = {now} \
+                 WHERE routine_id = {routine} AND active = 1 AND {guard};\n",
+                now = sql_lit(&now_text),
+                routine = sql_lit(routine_id),
+            ));
+        }
+        script.push_str("COMMIT;\n");
+        if sqlite_exec(ctx, &script).await.is_err() {
+            eprintln!("rpc: routine {routine_id} missed settlement write failed");
+            summary.failed += 1;
+            continue;
+        }
+        if settlement.record.is_some() {
+            summary.recorded += 1;
+        }
+        if settlement.advance_to.is_some() {
+            summary.advanced += 1;
+        }
+        if settlement.complete {
+            summary.completed += 1;
+        }
+        notify_agent(ctx, "routines-changed", agent_id).await;
+    }
+    summary
 }
 
 #[cfg(test)]
@@ -864,6 +1088,121 @@ mod tests {
             let frame = rpc_frame(&ctx, path, json!({"owner": "agent-1"})).await;
             assert_eq!(frame["error"]["status"], 400, "{path}: {frame}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settle_missed_records_skip_and_leaves_run_once_due() {
+        let dir = scratch("recovery-settle");
+        fixture_db(&dir);
+        // routine-1 is inactive in the fixture; make three active
+        // routines that fell due while the host was off.
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "UPDATE projection_agent_routines SET active = 1, missed_policy = 'skip' \
+              WHERE routine_id = 'routine-1';\
+             UPDATE projection_routine_triggers \
+                SET next_run_at = '2026-12-07T09:00:00.000Z' WHERE routine_id = 'routine-1';\
+             DELETE FROM projection_routine_runs;\
+             INSERT INTO projection_agent_routines VALUES \
+             ('routine-2','agent-1','Once-ish','run it',1,'UTC',\
+             '2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z',1,'wait','run-once','chat');\
+             INSERT INTO projection_routine_triggers VALUES \
+             ('trigger-2','routine-2','{\"kind\":\"daily\",\"time\":\"09:00\"}',\
+             '2026-12-07T09:00:00.000Z','2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z',1);",
+        )
+        .expect("settle fixture");
+        drop(conn);
+        let ctx = ctx_for(&dir);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let summary = settle_missed_routines(&ctx, now, None).await;
+        // skip: 4 missed recorded, trigger advanced past now.
+        // run-once: 3 recorded, newest left due. The fixture `once`
+        // routine (skip, due 2026-01-05) records 1 and retires.
+        assert_eq!(summary.recorded, 3, "{summary:?}");
+        assert_eq!(summary.advanced, 2, "{summary:?}");
+        assert_eq!(summary.completed, 1, "{summary:?}");
+        assert_eq!(summary.left_due, 1, "{summary:?}");
+        assert_eq!(summary.failed, 0, "{summary:?}");
+
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("reopen fixture db");
+        let missed: Vec<(String, i64, Option<String>, String)> = conn
+            .prepare(
+                "SELECT routine_id, missed_count, missed_until, scheduled_for \
+                 FROM projection_routine_runs WHERE missed_count IS NOT NULL \
+                 ORDER BY routine_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            missed,
+            vec![
+                (
+                    "routine-1".to_string(),
+                    4,
+                    Some("2026-12-10T09:00:00.000Z".to_string()),
+                    "2026-12-07T09:00:00.000Z".to_string(),
+                ),
+                (
+                    "routine-2".to_string(),
+                    3,
+                    Some("2026-12-09T09:00:00.000Z".to_string()),
+                    "2026-12-07T09:00:00.000Z".to_string(),
+                ),
+                (
+                    "routine-once".to_string(),
+                    1,
+                    None,
+                    "2026-01-05T09:00:00.000Z".to_string(),
+                ),
+            ]
+        );
+        let next: Vec<(String, String, i64)> = conn
+            .prepare(
+                "SELECT t.routine_id, t.next_run_at, r.active \
+                 FROM projection_routine_triggers t \
+                 JOIN projection_agent_routines r ON r.routine_id = t.routine_id \
+                 ORDER BY t.routine_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            next,
+            vec![
+                (
+                    "routine-1".to_string(),
+                    "2026-12-11T09:00:00.000Z".to_string(),
+                    1
+                ),
+                (
+                    "routine-2".to_string(),
+                    "2026-12-10T09:00:00.000Z".to_string(),
+                    1
+                ),
+                (
+                    "routine-once".to_string(),
+                    "2026-01-05T09:00:00.000Z".to_string(),
+                    0
+                ),
+            ]
+        );
+        drop(conn);
+        // A second startup before the tick records nothing again: the
+        // run-once occurrence is still simply left due.
+        let summary = settle_missed_routines(&ctx, now, None).await;
+        assert_eq!(summary.recorded, 0, "{summary:?}");
+        assert_eq!(summary.completed, 0, "{summary:?}");
+        assert_eq!(summary.left_due, 1, "{summary:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

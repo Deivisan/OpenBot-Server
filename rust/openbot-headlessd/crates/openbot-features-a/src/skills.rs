@@ -45,8 +45,11 @@
 //! device. `install` works for skills the host can resolve: a folder
 //! skill already in the agent workspace (`workspace:<slug>`, adopted into
 //! the lock) and a home skill (`home:<slug>`, copied into the agent
-//! workspace). `uninstall` removes the lock entry only — the skill files
-//! stay on disk, so the skill shows up again as a folder skill.
+//! workspace). `uninstall` removes the skill folders (every provider
+//! folder plus the disabled stash, symlink-safe and contained) and
+//! then the lock entry; a modified skill needs `removeModified`, and
+//! a partial failure keeps the lock entry so the uninstall can be
+//! retried instead of reporting a removal that did not happen.
 //!
 //! All six capabilities are announced: every route of each file works
 //! (install answers 400 only for a skill id the host cannot resolve,
@@ -695,6 +698,7 @@ pub async fn install(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         return Err(not_found("agent not found"));
     }
     let workspace = agent_workspace(ctx, &agent_id);
+    let _guard = skills_guard();
     if let Some(entry) = lock_entry(&read_lock(&workspace), &skill_id) {
         return Ok(locked_skill(&workspace, &entry));
     }
@@ -724,7 +728,7 @@ pub async fn install(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         "version": 1,
         "bundleSha256": "",
         "receiptId": "",
-        "files": {},
+        "files": skill_file_hashes(&source_dir),
         "enabled": true,
     });
     if let Some(description) = &description {
@@ -771,32 +775,306 @@ fn copy_skill_dir(source: &Path, target: &Path) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// Serialises install/uninstall read-modify-write of the skills lock
+/// (and the folders it points at) within this process, so a manual
+/// install racing an uninstall cannot resurrect a removed entry or
+/// delete folders another operation just wrote. Held only across
+/// synchronous filesystem work, never across an `.await`.
+static SKILLS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn skills_guard() -> std::sync::MutexGuard<'static, ()> {
+    SKILLS_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `409` for a skill state conflict (modified files, a symlinked path,
+/// a folder shared with another skill), matching the Bun route, which
+/// answers skill failures with 409.
+fn skill_conflict(message: &str) -> RpcError {
+    RpcError::new("conflict", message, 409)
+}
+
+/// The folders a lock entry owns: its slug plus any pack children
+/// (`folders`), each a single path component.
+fn entry_folders(entry: &Value) -> Result<Vec<String>, RpcError> {
+    let slug = entry
+        .get("slug")
+        .and_then(Value::as_str)
+        .filter(|slug| valid_slug(slug))
+        .ok_or_else(|| skill_conflict("the stored skill slug is invalid"))?;
+    let mut folders = vec![slug.to_string()];
+    if let Some(children) = entry.get("folders").and_then(Value::as_array) {
+        for child in children {
+            let child = child
+                .as_str()
+                .filter(|child| valid_slug(child))
+                .ok_or_else(|| skill_conflict("the stored skill folder is invalid"))?;
+            if !folders.iter().any(|folder| folder == child) {
+                folders.push(child.to_string());
+            }
+        }
+    }
+    Ok(folders)
+}
+
+/// Every place a skill folder can live in the workspace: the three
+/// provider folders plus the disabled stash. Uninstall removes all of
+/// them, or the skill would resurface as a folder skill.
+fn skill_targets(workspace: &Path, folder: &str) -> Vec<PathBuf> {
+    SKILL_FOLDERS
+        .iter()
+        .map(|root| workspace.join(root).join(folder))
+        .chain(std::iter::once(
+            workspace.join(".openbot/skills-disabled").join(folder),
+        ))
+        .collect()
+}
+
+/// Refuse when any existing component of `target` below `workspace`
+/// is a symlink (the Bun `assertSkillPaths`): deleting through a
+/// linked `.agents` or a linked skill folder would remove files
+/// outside the workspace. A missing component ends the check.
+fn assert_no_symlink_components(workspace: &Path, target: &Path) -> Result<(), RpcError> {
+    let relative = target
+        .strip_prefix(workspace)
+        .map_err(|_| skill_conflict("the skill path escapes the workspace"))?;
+    let mut current = workspace.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(skill_conflict(
+                    "the skill path contains a symbolic link; refusing to remove through it",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(RpcError::host_error("skills unavailable")),
+        }
+    }
+    Ok(())
+}
+
+/// Remove a file, symlink or directory tree without ever following a
+/// symlink: a link inside the tree is unlinked itself, its target is
+/// untouched. Missing paths are already removed.
+fn remove_tree_contained(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_dir() {
+        return std::fs::remove_file(path);
+    }
+    for entry in std::fs::read_dir(path)? {
+        remove_tree_contained(&entry?.path())?;
+    }
+    std::fs::remove_dir(path)
+}
+
+/// Relative file paths under `root` (`/`-joined), symlinks reported
+/// as their own entries and never followed.
+fn skill_tree_files(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                walk(root, &path, out);
+            } else if let Ok(relative) = path.strip_prefix(root) {
+                out.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// `files` for a lock entry: sha256 of every regular file in the
+/// skill folder, so a later uninstall can tell a modified skill from
+/// an untouched one. Capped; past the cap the map is empty and
+/// modification simply cannot be detected (never guessed).
+fn skill_file_hashes(root: &Path) -> Value {
+    let files = skill_tree_files(root);
+    if files.len() > 1_000 {
+        return json!({});
+    }
+    let mut map = serde_json::Map::new();
+    for relative in files {
+        let path = root.join(&relative);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(hash) = openbot_core::files::sha256_file(&path) {
+            map.insert(relative, json!(hash));
+        }
+    }
+    Value::Object(map)
+}
+
+/// Whether any copy of the skill differs from the lock's recorded
+/// hashes: a changed file or an unexpected extra file is `modified`
+/// (the Bun `installedState`); a missing file is only needs-repair
+/// and does not block removal. Entries recorded without hashes
+/// (older installs) cannot be verified and are not called modified.
+fn skill_is_modified(workspace: &Path, entry: &Value, folders: &[String]) -> bool {
+    let Some(recorded) = entry.get("files").and_then(Value::as_object) else {
+        return false;
+    };
+    if recorded.is_empty() {
+        return false;
+    }
+    // Split the recorded paths per folder: `skills/<child>/<rest>`
+    // belongs to the child folder, everything else to the slug.
+    let expected_for = |folder: &str| -> Vec<(String, String)> {
+        recorded
+            .iter()
+            .filter_map(|(path, hash)| {
+                let hash = hash.as_str()?.to_string();
+                if let Some(rest) = path.strip_prefix("skills/") {
+                    let (child, rest) = rest.split_once('/')?;
+                    if folders.iter().any(|known| known == child) {
+                        return (child == folder).then(|| (rest.to_string(), hash));
+                    }
+                }
+                (folder == folders[0]).then(|| (path.clone(), hash))
+            })
+            .collect()
+    };
+    for folder in folders {
+        let expected = expected_for(folder);
+        if expected.is_empty() {
+            continue;
+        }
+        for target in skill_targets(workspace, folder) {
+            if !target.is_dir() {
+                continue;
+            }
+            for actual in skill_tree_files(&target) {
+                // Finder/runtime litter is not a user modification.
+                let base = actual.rsplit('/').next().unwrap_or(&actual);
+                if base == ".DS_Store" || actual.contains("__pycache__/") {
+                    continue;
+                }
+                match expected.iter().find(|(path, _)| path == &actual) {
+                    None => return true,
+                    Some((_, hash)) => {
+                        let path = target.join(&actual);
+                        let is_link = std::fs::symlink_metadata(&path)
+                            .map(|meta| meta.file_type().is_symlink())
+                            .unwrap_or(false);
+                        if is_link
+                            || openbot_core::files::sha256_file(&path)
+                                .map(|actual_hash| actual_hash != *hash)
+                                .unwrap_or(true)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// `POST /v1/admin/skills/uninstall` `{agentId, skillId,
-/// removeModified?}` -> `{}`. Only the lock entry is removed; the skill
-/// files stay on disk, so the skill shows up again as a folder skill.
+/// removeModified?}` -> `{}`. Removes the skill's folders from every
+/// provider folder and the disabled stash, then the lock entry — in
+/// that order, so a failure midway keeps the entry (the skill reads
+/// as needs-repair) and the uninstall can be retried, instead of
+/// reporting a removal that only half happened. A skill whose files
+/// differ from the recorded hashes is a 409 unless `removeModified`
+/// is set, a symlinked path component is a 409 (nothing is deleted
+/// through a link), and an unknown skill id is an idempotent `{}` —
+/// all as the Bun `SkillMarketplaceService.uninstall`. A folder skill
+/// that was never adopted into the lock (`workspace:<slug>`, which
+/// this host's list reports as installed) is removed from disk too;
+/// a `home:` skill is shared and is never deleted from here.
 pub async fn uninstall(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     require_object(body, "skills uninstall")?;
     let agent_id = agent_id_field(body)?;
     let skill_id = skill_id_field(body)?;
-    if let Some(remove) = body.get("removeModified") {
-        if !remove.is_boolean() {
-            return Err(invalid_request("removeModified must be a boolean"));
-        }
-    }
+    let remove_modified = match body.get("removeModified") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(invalid_request("removeModified must be a boolean")),
+    };
     if !agent_exists(ctx, &agent_id).await? {
         return Err(not_found("agent not found"));
     }
     let workspace = agent_workspace(ctx, &agent_id);
+    let _guard = skills_guard();
     let mut lock = read_lock(&workspace);
-    let removed = lock
-        .get_mut("skills")
-        .and_then(Value::as_object_mut)
-        .map(|skills| skills.remove(&skill_id).is_some())
-        .unwrap_or(false);
-    if !removed {
-        return Err(not_found("skill not found"));
+    let entry = lock_entry(&lock, &skill_id);
+    let (folders, entry) = match entry {
+        Some(entry) => (entry_folders(&entry)?, Some(entry)),
+        None => match skill_id.strip_prefix("workspace:") {
+            Some(slug) if valid_slug(slug) => (vec![slug.to_string()], None),
+            _ => return Ok(json!({})),
+        },
+    };
+    // A folder another lock entry still owns is not this skill's to
+    // delete.
+    for other in lock_skills(&lock) {
+        if other.get("skillId").and_then(Value::as_str) == Some(skill_id.as_str()) {
+            continue;
+        }
+        if let Ok(other_folders) = entry_folders(&other) {
+            if other_folders.iter().any(|folder| folders.contains(folder)) {
+                return Err(skill_conflict(
+                    "another installed skill uses the same folder; refusing to remove it",
+                ));
+            }
+        }
     }
-    write_lock(&workspace, &lock)?;
+    let targets: Vec<PathBuf> = folders
+        .iter()
+        .flat_map(|folder| skill_targets(&workspace, folder))
+        .collect();
+    // Preflight every target before deleting anything: one symlinked
+    // component or a modified skill refuses the whole uninstall with
+    // the disk untouched.
+    for target in &targets {
+        assert_no_symlink_components(&workspace, target)?;
+    }
+    if let Some(entry) = &entry {
+        if !remove_modified && skill_is_modified(&workspace, entry, &folders) {
+            return Err(skill_conflict(
+                "the skill was modified on disk; pass removeModified to remove it anyway",
+            ));
+        }
+    }
+    let mut failures = 0usize;
+    for target in &targets {
+        if remove_tree_contained(target).is_err() {
+            failures += 1;
+        }
+    }
+    if failures > 0 {
+        return Err(RpcError::host_error(
+            "the skill could not be fully removed; its lock entry was kept so the uninstall can be retried",
+        ));
+    }
+    if entry.is_some() {
+        if let Some(skills) = lock.get_mut("skills").and_then(Value::as_object_mut) {
+            skills.remove(&skill_id);
+        }
+        write_lock(&workspace, &lock)?;
+    }
     Ok(json!({}))
 }
 
@@ -1554,8 +1832,8 @@ mod tests {
         )
         .await;
         assert_eq!(error_code(&frame), ("not_found", 404), "{frame}");
-        // Uninstall removes the lock entry (the files stay, so it shows
-        // up again as a folder skill).
+        // Uninstall removes the files and the lock entry: the skill
+        // does not resurface as a folder skill.
         let frame = rpc(
             &ctx,
             "POST",
@@ -1572,8 +1850,8 @@ mod tests {
         )
         .await;
         let skills = result_body(&frame).as_array().unwrap();
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0]["skillId"], "workspace:folder-one");
+        assert_eq!(skills.len(), 0, "{frame}");
+        assert!(!workspace.join(".agents/skills/folder-one").exists());
         // A marketplace id has no source on this host.
         let frame = rpc(
             &ctx,
@@ -1583,7 +1861,8 @@ mod tests {
         )
         .await;
         assert_eq!(error_code(&frame), ("invalid_request", 400));
-        // Uninstalling an unknown skill is a 404.
+        // Uninstalling an unknown skill is an idempotent `{}` (the
+        // Bun service returns without touching the disk).
         let frame = rpc(
             &ctx,
             "POST",
@@ -1591,7 +1870,7 @@ mod tests {
             json!({"agentId": "agent-1", "skillId": "no-such-skill"}),
         )
         .await;
-        assert_eq!(error_code(&frame), ("not_found", 404));
+        assert_eq!(result_body(&frame), &json!({}));
     }
 
     #[tokio::test]
@@ -1791,5 +2070,102 @@ mod tests {
         });
         let skill = locked_skill(&workspace, &entry);
         assert_eq!(skill["state"], "installed", "{skill}");
+    }
+
+    #[tokio::test]
+    async fn uninstall_refuses_modified_and_symlinked_skills() {
+        let dir = scratch("skills-uninstall-guard");
+        let ctx = ctx_for(&dir);
+        let workspace = make_agent(&ctx, "agent-1").await;
+        write_skill_md(
+            &workspace.join(".agents/skills/folder-one"),
+            "folder-one",
+            "folder-one",
+            "Folder skill.",
+        );
+        // A second copy in another provider folder is removed too.
+        write_skill_md(
+            &workspace.join(".claude/skills/folder-one"),
+            "folder-one",
+            "folder-one",
+            "Folder skill.",
+        );
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/skills/install",
+            json!({"agentId": "agent-1", "skillId": "workspace:folder-one"}),
+        )
+        .await;
+        assert_eq!(result_body(&frame)["skillId"], "workspace:folder-one");
+        // Editing a recorded file makes it modified: 409, disk and
+        // lock untouched, until removeModified is passed.
+        std::fs::write(
+            workspace.join(".agents/skills/folder-one/notes.txt"),
+            "user notes",
+        )
+        .unwrap();
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/skills/uninstall",
+            json!({"agentId": "agent-1", "skillId": "workspace:folder-one"}),
+        )
+        .await;
+        assert_eq!(error_code(&frame), ("conflict", 409), "{frame}");
+        assert!(workspace
+            .join(".agents/skills/folder-one/SKILL.md")
+            .exists());
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/skills/uninstall",
+            json!({"agentId": "agent-1", "skillId": "workspace:folder-one", "removeModified": true}),
+        )
+        .await;
+        assert_eq!(result_body(&frame), &json!({}));
+        assert!(!workspace.join(".agents/skills/folder-one").exists());
+        assert!(!workspace.join(".claude/skills/folder-one").exists());
+        let lock = read_lock(&workspace);
+        assert!(lock_entry(&lock, "workspace:folder-one").is_none());
+
+        // A symlinked skill folder is refused and its target is never
+        // touched.
+        let outside = dir.join("outside-skill");
+        write_skill_md(&outside, "linked-one", "linked-one", "Outside.");
+        std::fs::create_dir_all(workspace.join(".agents/skills")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, workspace.join(".agents/skills/linked-one")).unwrap();
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/skills/uninstall",
+            json!({"agentId": "agent-1", "skillId": "workspace:linked-one", "removeModified": true}),
+        )
+        .await;
+        assert_eq!(error_code(&frame), ("conflict", 409), "{frame}");
+        assert!(outside.join("SKILL.md").exists());
+        // A symlink inside a real skill folder is unlinked itself;
+        // what it points at survives the uninstall.
+        write_skill_md(
+            &workspace.join(".agents/skills/plain-one"),
+            "plain-one",
+            "plain-one",
+            "Plain.",
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, workspace.join(".agents/skills/plain-one/link"))
+            .unwrap();
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/admin/skills/uninstall",
+            json!({"agentId": "agent-1", "skillId": "workspace:plain-one"}),
+        )
+        .await;
+        assert_eq!(result_body(&frame), &json!({}));
+        assert!(!workspace.join(".agents/skills/plain-one").exists());
+        assert!(outside.join("SKILL.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

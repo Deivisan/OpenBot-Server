@@ -363,10 +363,16 @@ fn create_fields(body: &Value) -> Result<Fields, RpcError> {
         instruction: required_text(body, "instruction", INSTRUCTION_LIMIT)?,
         active,
         timezone: required_text(body, "timezone", TIMEZONE_LIMIT)?,
+        // Create only accepts a `once` schedule, and the Bun store
+        // forces its policies: `limitPolicy` is always `wait` for a
+        // one-off and an omitted `missedPolicy` defaults to
+        // `run-once` (it fires once when the host returns, it is not
+        // silently dropped). A supplied value is still validated.
         limit_policy: policy_field(body, "limitPolicy", &["wait", "skip"])?
+            .map(|_| "wait".to_string())
             .unwrap_or_else(|| "wait".to_string()),
         missed_policy: policy_field(body, "missedPolicy", &["skip", "run-once"])?
-            .unwrap_or_else(|| "skip".to_string()),
+            .unwrap_or_else(|| "run-once".to_string()),
         run_in: policy_field(body, "runIn", &["chat", "thread"])?
             .unwrap_or_else(|| "chat".to_string()),
     })
@@ -469,12 +475,11 @@ pub async fn update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let active = bool_field(body, "active")?
         .or_else(|| existing.get("active").and_then(Value::as_bool))
         .unwrap_or(true);
-    let limit_policy = policy_field(body, "limitPolicy", &["wait", "skip"])?
+    let mut limit_policy = policy_field(body, "limitPolicy", &["wait", "skip"])?
         .or_else(|| stored("limitPolicy"))
         .unwrap_or_else(|| "wait".to_string());
     let missed_policy = policy_field(body, "missedPolicy", &["skip", "run-once"])?
-        .or_else(|| stored("missedPolicy"))
-        .unwrap_or_else(|| "skip".to_string());
+        .or_else(|| stored("missedPolicy"));
     let run_in = policy_field(body, "runIn", &["chat", "thread"])?
         .or_else(|| stored("runIn"))
         .unwrap_or_else(|| "chat".to_string());
@@ -488,6 +493,17 @@ pub async fn update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             .cloned()
             .ok_or_else(|| invalid_request("schedule is missing"))?,
     };
+    // Same policy rules as create, against the resulting schedule:
+    // a one-off always waits out a usage limit, and a row with no
+    // stored missed policy takes the schedule's default.
+    if schedule.get("kind").and_then(Value::as_str) == Some("once") {
+        limit_policy = "wait".to_string();
+    }
+    let missed_policy = missed_policy.unwrap_or_else(|| {
+        openbot_core::routines::MissedPolicy::default_for_schedule(&schedule)
+            .as_str()
+            .to_string()
+    });
     let next_run_at = if schedule_given.is_some() || timezone_given {
         next_instant(&schedule, &timezone)?
     } else {
@@ -677,6 +693,10 @@ mod tests {
                 .is_some_and(|v| !v.is_empty()),
             "{frame}"
         );
+        // A one-off defaults to firing once when the host returns and
+        // always waits out a usage limit (the Bun store's defaults).
+        assert_eq!(routine["missedPolicy"], "run-once", "{frame}");
+        assert_eq!(routine["limitPolicy"], "wait", "{frame}");
         // The table is created lazily and holds exactly the new row.
         assert_eq!(
             db_query(&dir, "SELECT COUNT(*) FROM projection_routine_once;"),
