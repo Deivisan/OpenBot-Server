@@ -326,10 +326,16 @@ o side-question fora do port (R3-B2) não se sustentam:
 - **Context-compact** é um handoff host-side: rotacionar a sessão e
   semear a nova com o histórico renderizado a partir do banco, com
   orçamento de 32k caracteres. Não exige compactador sobre sessão de
-  provider. A rota `compact-task` responde sempre 409 para o opencode.
+  provider. A rota `compact-task` responde 409 **só para tarefa
+  aberta** (paridade Bun/opencode: tarefa aberta não compacta); o
+  resto é validação — corpo inválido é 400 e tarefa desconhecida é
+  404. Não é "sempre 409".
 - **Side-question** é um segundo processo `opencode acp` descartável,
-  tool-less, com permission deny e cancel ao fim. Não polui a sessão
-  compartilhada nem persiste na conversa.
+  tool-less. Não há "cancel ao fim": durante a execução, pedidos de
+  permissão são respondidos como **cancelled** (nada é aprovado), e ao
+  fim o processo descartável é **morto** — não se cancela um turno numa
+  sessão que continua existindo. Não polui a sessão compartilhada nem
+  persiste na conversa.
 
 Ambos são implementáveis de verdade com o que o host já tem; deixam de
 ser lacuna de fidelidade conhecida e entram como implementação real.
@@ -338,12 +344,16 @@ ser lacuna de fidelidade conhecida e entram como implementação real.
 
 Revisão parcial de R3-A10–R3-A12, só na parte de leitura:
 
-- `summary` é servido, mas **não anunciado**, com contagens reais do
-  banco — nada de número inventado.
+- `summary` é servido, mas **não anunciado**, com contagens reais —
+  das **tabelas e do filesystem** (não só do banco) — nada de número
+  inventado.
 - `export` v1 é servido sem settings: `includeSettings: true` responde
-  400 por request (a recusa é da requisição, não da capability),
-  `shared` e `userData` ficam fora do pacote, há teto de 100 MiB e a
-  capability continua sem anúncio.
+  400 por request (a recusa é da requisição, não da capability), e o
+  mesmo vale para pedidos de **history**, **channel** e
+  **serverPrefs** — recusados por request, não servidos em silêncio.
+  `shared` fica fora do pacote e `userData` também, **exceto o avatar,
+  que entra a partir de `userData`**. Há teto de 100 MiB e a capability
+  continua sem anúncio.
 - `import`, `apply`, chunks e full-copy continuam fora. O `apply` é um
   merge aditivo e irreversível de settings/shared: só entra com decisão
   explícita do dono, como já dizia R3-A10.
@@ -352,10 +362,22 @@ Revisão parcial de R3-A10–R3-A12, só na parte de leitura:
 
 Em vez de um registry global de segredos, a coleta acontece no momento
 do export, varrendo as fontes onde segredo pode estar salvo: apiKeys,
-headers, MCP, environment de provider e proxy. Se qualquer segredo
-salvo aparecer no pacote, o export é recusado. Resíduo conhecido e
-aceito por ora: o machine token vive em memória e não é coberto por
-essa coleta.
+headers, MCP, environment de provider e proxy. Se um segredo coletado
+aparecer no pacote, o export é recusado. A cobertura tem limites
+explícitos, não é "qualquer segredo salvo":
+
+- só entram segredos com **mínimo de 8 caracteres** — **exceto os de
+  proxy**, coletados sem esse mínimo;
+- a coleta é filtrada por **nome/sensitive**: só campos cujo nome ou
+  marcação indicam segredo são varridos, então um segredo guardado
+  num campo de nome genérico pode escapar;
+- resíduo conhecido e aceito por ora: segredo que vive **só em
+  memória** não é coberto pela coleta (o machine token é o exemplo
+  conhecido, não o único caso possível).
+
+A lane FX-D torna esse caminho **fail-closed** — o que não apaga os
+limites de coleta acima, que continuam sendo a cobertura real onde a
+coleta acontece.
 
 ### R3-A20 — Correções de robustez da leva
 
@@ -363,16 +385,25 @@ essa coleta.
   detachada ressuscitava o agente depois da falha reportada (mesma
   família de R3-D2/W10, agora no worker).
 - Mutex envenenado: recupera o guard com rollback, em vez de propagar
-  o veneno para os próximos chamadores.
+  o veneno para os próximos chamadores. O rollback é **só do lock da
+  conexão SQLite** — não é um tratamento genérico para todo mutex do
+  host.
 - Chunk-sink com guard por geração: chunk de geração velha não escreve
   no sink da geração atual.
 - Migração preguiçosa da seção legada `media-approval-muted` para a
-  fonte única de R3-C3, na primeira leitura, sem passo de migração
-  separado.
+  fonte única de R3-C3, sem passo de migração separado. Na leva, ela
+  disparava **só em `muted/read`** — a leitura do snapshot de credits
+  ainda respondia o default pré-migração até um `muted/read` rodar;
+  a lane FX-G estende o mesmo disparo à leitura e ao update do
+  snapshot de credits.
 - Isolamento dos testes de QUEUES por namespace, para um teste não
   enxergar fila de outro.
-- Guard de capabilities fail-loud sem `--protocol`: sem o protocolo,
-  o guard falha alto em vez de passar em silêncio.
+- Guard de capabilities fail-loud **sem contratos resolvidos**: se o
+  diretório de contratos não existe ou rende zero rotas de contrato
+  atribuídas, o guard falha alto em vez de passar no vazio. Não é
+  "sem `--protocol`" em si — o default pode resolver dentro do fork; e
+  no gate local sem `--fork`/`OPENBOT_CONTRACTS` o guard completo nem
+  é invocado (só o self-test, com SKIP explícito).
 - Os 31 spawns da CLI `sqlite3` que restavam em testes (item R3-F2,
   antes fora da rodada) foram convertidos para rusqlite.
 - Texto falso de `#[path]` removido de 55 arquivos, onde o atributo

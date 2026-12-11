@@ -2133,7 +2133,33 @@ async fn harness_crud_extras(
         format!("status={:?}", xstatus(&delete_msg)),
     );
 
-    // --- context clear (new chat) — last: it rotates the thread ---------------
+    // --- context compact — before clear, on purpose ---------------------------
+    // Compact needs the live provider session the chat round-trip created:
+    // it rotates the session behind a history handoff and answers 200.
+    // The route-check table further down runs after the clear below, and
+    // clear zeroes the session, so a compact probe there would only ever
+    // see the 409 refusal — the probe has to run here, while the session
+    // is still alive.
+    let compact = xreq(
+        rpc,
+        rx,
+        "sim-x-extras-context-compact",
+        "POST",
+        "/v1/agent-context/compact",
+        json!({"agentId": agent_id}),
+    )
+    .await;
+    xverdict(
+        &mut failures,
+        "extras-context-compact",
+        &compact,
+        xstatus(&compact) == Some(200),
+        format!("status={:?}", xstatus(&compact)),
+    );
+
+    // --- context clear (new chat) — after compact: it rotates the thread -----
+    // and zeroes the session, which is why the compact probe above runs
+    // before it, not in the route-check table below.
     let clear = xreq(
         rpc,
         rx,
@@ -5138,11 +5164,13 @@ async fn harness_crud_extras(
         // R3-A9, not announced): `near-wallet-v1` (16),
         // `host-key-rotation-v1` (1), `browser-secret-handoff` (1). See
         // crates/openbot-features-c/src/honest_400.rs. The
-        // `context-compact-v1` pair below is announced instead: compact
-        // rotates behind a history handoff (the fake-agent session
-        // is ready: the chat round-trip already ran), and
-        // compact-task with an unknown task is a 404 (an open task
-        // would refuse 409 unavailable, Bun/opencode parity).
+        // `context-compact-v1` is announced instead. The compact probe
+        // itself (`extras-context-compact`, expecting 200) runs earlier,
+        // before the context clear: this table runs after clear zeroed
+        // the session, so compact here would only refuse 409. What stays
+        // in the table is compact-task with an unknown task: a 404 (an
+        // open task would refuse 409 unavailable, Bun/opencode parity;
+        // validation failures are 400).
         RouteCheck {
             name: "extras-near-wallet-status",
             method: "POST",
@@ -5284,15 +5312,6 @@ async fn harness_crud_extras(
             path: "/v1/admin/near-wallet/v1/signature".into(),
             body: json!({"nonce": "n1", "data": "d"}),
             status: 400,
-            key: "",
-            extra: None,
-        },
-        RouteCheck {
-            name: "extras-context-compact",
-            method: "POST",
-            path: "/v1/agent-context/compact".into(),
-            body: json!({"agentId": agent_id}),
-            status: 200,
             key: "",
             extra: None,
         },
@@ -6912,9 +6931,11 @@ async fn harness_crud_extras(
             key: "agent",
             extra: None,
         },
-        // Instance transfer (`instance-transfer-v1`): only the summary
-        // is served, with real per-agent counts; export/import stay
-        // unserved and the capability is not announced.
+        // Instance transfer (`instance-transfer-v1`): summary and the
+        // export v1 are served, neither announced. Summary carries real
+        // per-agent counts; export is served without settings, so
+        // `includeSettings: true` is refused per request (400, probed
+        // below). Import/apply stay unserved.
         RouteCheck {
             name: "extras-instance-transfer-summary",
             method: "POST",
@@ -6923,6 +6944,15 @@ async fn harness_crud_extras(
             status: 200,
             key: "agents",
             extra: Some(instance_transfer_summary_ok),
+        },
+        RouteCheck {
+            name: "extras-instance-transfer-export-settings",
+            method: "POST",
+            path: "/v1/instance-transfer/export".into(),
+            body: json!({"includeSettings": true}),
+            status: 400,
+            key: "",
+            extra: None,
         },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;

@@ -38,7 +38,7 @@ An arm existing is not a claim of a full surface, and the route counts in
 What round 2 added, family by family, is in the "Round 2 surfaces" table in
 [`rust-remote-protocol.md`](rust-remote-protocol.md).
 
-Still absent — no arm, or an honest 400/404 with no producer behind it:
+Still absent, only partly served, or served with a caveat — no arm, an honest 400/404 with no producer behind it, or a real surface whose limits are the ones named:
 
 - **Push sender** — `push-notifications/android-registration` answers an
   honest 400; the host has no push sender.
@@ -46,24 +46,35 @@ Still absent — no arm, or an honest 400/404 with no producer behind it:
   only as honest shapes.
 - **Keystore** — no secret storage; `host-key-rotation` answers an honest
   400 and is never announced.
-- **Instance transfer `apply`** — destructive restore, out of scope by
-  owner decision; `summary`/`export` (read-only) are a separate project.
+- **Instance transfer `apply`/import** — out of scope by owner
+  decision (the `apply` is an additive, irreversible merge). `summary`
+  and the export v1 are served but **not announced**: real counts
+  (tables and filesystem), export without settings — asking for
+  settings, history, channel data or server prefs is refused per
+  request (400), and the avatar is the one `userData` file that does
+  enter the package.
 - **Telegram / watch relay** — wrong layer: served by the relay
   (`remote/api`), not by the Team API the host serves.
-- **Context compaction** — `context-compact-v1` (2 routes) answers an
-  honest 400; the host has no compactor (`compact-availability` is always
-  false). **Biggest parity divergence of this batch: the Bun headless host
-  serves it for real.** Porting needs a compactor over a provider session
-  plus the refusal semantics — an owner decision on the mechanism (R3-A7).
+- **Context compaction** — no longer an honest 400: `context-compact-v1`
+  is served and announced as a host-side handoff (rotate the session,
+  seed the new one with the history rendered from the database, 32k
+  character budget). `compact-task` refuses 409 only for an open task;
+  invalid bodies are 400 and unknown tasks 404. The channel
+  `compact-availability` route is served but not announced, and its
+  `available` value follows the host's gates and channel state — it is
+  not a constant `false`, and this page does not promise `true` either
+  (R3-A17, superseding R3-A7).
 - **NEAR wallet** — `near-wallet-v1` (16 routes) answers an honest 400; no
   NEAR Intents SDK, gateway, passkey or encrypted state on this host. The
   Bun headless also answers 400 here (R3-A6).
-- **Side question (fidelity gap)** — `side-question-v1`: the Bun headless
-  announces it and serves it for real (tool-less text generation via a
-  direct provider profile client); the Rust host answers an honest 400 and
-  does not announce it — there is no tool-less generation producer, and
-  porting over ACP `prompt()` would pollute the shared session history and
-  carry tools (R3-B2).
+- **Side question** — no longer an honest 400 either: `side-question-v1`
+  (and `side-question-threads-v1`) are served and announced, via a
+  second, disposable `opencode acp` process — tool-less, permission
+  requests answered cancelled during the run, process killed at the
+  end — so the shared session history is not polluted and nothing
+  persists in the conversation (R3-A17, superseding R3-B2). It is still
+  not the Bun's direct provider profile client; it is a throwaway ACP
+  process per question.
 - **Browser engine** — by design (see above); `browser-control` and
   `browser-view` do not exist in the headless host.
 

@@ -19,7 +19,8 @@ rustup component add clippy rustfmt
   - Arch: `sudo pacman -S lld`
   - Debian/Ubuntu: `sudo apt-get install -y lld`
 - Python 3 (para o guard de capabilities e o gate completo).
-- Bun (opcional: o gate usa para checar o painel e, com `--fork`, os gates do host Bun; sem ele essas partes são puladas/falham).
+- `curl`, `openssl` e `sqlite3`: o smoke e o ACP falam com o host via `curl --unix-socket`, e o e2e remoto (`remote-e2e.sh`) exige os três mais o Python 3 — ele confere e para se faltar algum. Arch: `sudo pacman -S curl openssl sqlite`; Debian/Ubuntu: `sudo apt-get install -y curl openssl sqlite3`.
+- Bun (opcional, mas com efeito desigual: sem ele, a checagem de sintaxe do painel no gate é **pulada**; já os gates do host Bun, que só rodam com `--fork` e sem `--fast`, **falham** sem Bun — não são pulados).
 - Só para o binário do aparelho (aarch64): target + gcc cross:
 
 ```sh
@@ -27,9 +28,11 @@ rustup target add aarch64-unknown-linux-gnu
 # Arch: pacote aarch64-linux-gnu-gcc (AUR) | Debian/Ubuntu: sudo apt-get install -y gcc-aarch64-linux-gnu
 ```
 
-- Só para o guard de capabilities: um clone do fork `Deivisan/openbot` (branch `headless-server-mode-0850`), porque os contratos ficam lá, em `packages/contracts/src`.
+- Só para o guard de capabilities completo e para os gates do host Bun: um clone do fork `Deivisan/openbot` (branch `headless-server-mode-0850`), porque os contratos ficam lá, em `packages/contracts/src`. Sem o fork, o gate roda só o self-test do guard e pula o guard completo (ver passo 7).
 
-## Ordem sugerida (do menor ao maior)
+## Ordem sugerida (do barato ao caro — não é estritamente do menor ao maior)
+
+A ressalva importa: `openbot-features-a`, `-b` e `-c` têm o `openbot-rpc` como **dev-dependency**, então `cargo test` neles já compila e linka o rpc e já exercita o dispatcher pelos testes HTTP deles. Ou seja, o primeiro crate de features que você testar paga a compilação do crate pesado — ele não é um degrau barato e isolado, e erro de compilação do rpc pode aparecer já ali. Por isso a ordem abaixo isola antes o `cargo check` do rpc: se ele passar, o que falhar nos features é dos features (ou dos testes), não da compilação básica do rpc.
 
 Pare no primeiro erro e mande o erro de volta — não precisa continuar a lista.
 Todos os comandos abaixo rodam a partir de `rust/openbot-headlessd`, salvo onde indicado.
@@ -48,16 +51,16 @@ cargo fmt --all -- --check
 cargo fmt --all
 ```
 
-2. Testes crate a crate, do menor ao maior:
+2. Testes crate a crate, do barato ao caro (com a ressalva acima: os três features já exercitam o rpc via dev-dependency, então o `cargo test -p openbot-rpc` depois deles roda os testes **próprios** do rpc — não é o primeiro contato com ele):
 
 ```sh
 cargo test -p openbot-core
 cargo test -p openbot-queue
 cargo test -p openbot-signal
+cargo check -p openbot-rpc
 cargo test -p openbot-features-a
 cargo test -p openbot-features-b
 cargo test -p openbot-features-c
-cargo check -p openbot-rpc
 cargo test -p openbot-rpc
 cargo test -p openbot-headlessd
 ```
@@ -87,7 +90,7 @@ sh crates/openbot-headlessd/tests/smoke.sh
 sh crates/openbot-headlessd/tests/acp.sh
 ```
 
-6. Guard de capabilities (da raiz do repo; troque `<fork>` pelo caminho do seu clone do fork):
+6. Guard de capabilities (da raiz do repo; troque `<fork>` pelo caminho do seu clone do fork). O self-test roda sozinho; o guard completo precisa dos contratos resolvidos — sem `--protocol` apontando para um diretório de contratos existente (ou com zero rotas de contrato atribuídas), ele **falha alto** em vez de passar no vazio:
 
 ```sh
 cd ../..
@@ -95,12 +98,20 @@ python3 scripts/check-capability-routes.py --self-test
 python3 scripts/check-capability-routes.py --rpc rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs --protocol <fork>/packages/contracts/src
 ```
 
-7. Gate completo local (da raiz do repo). Ele roda tudo de uma vez: sintaxe dos scripts, painel, controller, build release, clippy, guard, `cargo test --release`, fmt, smoke, ACP e o e2e remoto offline. Com `--fork`, roda também os gates do host Bun. Com `--fast`, pula o e2e remoto.
+7. Gate completo local (da raiz do repo), `scripts/verify-headless.sh`. O que ele roda de fato, na ordem: sintaxe dos scripts shell, sintaxe do JS do painel, controller (`status --json`), host mode (rust é o padrão), build release (bins e examples), clippy release `-D warnings`, guard de capabilities, `cargo test --release`, `cargo fmt --check`, smoke, ACP e o e2e remoto offline. Ele **não para no primeiro erro**: acumula as falhas, imprime os segundos de cada passo e termina com `VERIFY PASS` ou `VERIFY FAILED` — exceção: sem o binário release, ele para antes do smoke/ACP/e2e. Os modos, fiéis ao script:
+
+   - **Sem `--fork` e sem `OPENBOT_CONTRACTS`**: o guard completo **não roda** — só o self-test dele, e o passo imprime `SKIP capability routes (no fork)`. Isso não é falha. Com `--fork <fork>` (contratos em `<fork>/packages/contracts/src`) ou com `OPENBOT_CONTRACTS` apontando para os contratos, o guard completo roda.
+   - **Bun ausente**: a checagem do painel é pulada (`skip bun não encontrado`), mas os gates do host Bun (abaixo) **falham** sem Bun.
+   - **`--fork <fork>` sem `--fast`**: além do guard completo, roda a checagem de overlay aditivo do fork (`check-host-sync.sh --no-fetch`) e os três gates do host Bun (`quality-gates`, `webrtc-bridge-check`, `headless-remote-host-check`).
+   - **`--fast`**: pula o e2e remoto **e** os gates do fork (overlay + host Bun), mesmo com `--fork`. O guard completo, porém, continua rodando se houver `--fork` ou `OPENBOT_CONTRACTS`.
+   - **`--with-agent`** (opt-in): soma o e2e com provider real.
 
 ```sh
 scripts/verify-headless.sh --fork <fork>
-# ou, sem o fork:
+# ou, sem o fork (guard completo pulado, só o self-test):
 scripts/verify-headless.sh
+# loop interno:
+scripts/verify-headless.sh --fast
 ```
 
 ## Avisos práticos
@@ -108,7 +119,7 @@ scripts/verify-headless.sh
 - `openbot-rpc` é o crate pesado: um único `rustc` dele chegou a ~14 GiB de RSS no runner do GitHub (medição de 2026-12-08; local, 12,7 GiB). No seu PC deve passar, mas feche o resto se faltar RAM.
 - Se faltar RAM, as alavancas são: `CARGO_BUILD_JOBS=1` (um crate por vez, igual ao CI) e `CARGO_PROFILE_DEV_DEBUG=0` (menos debug info nos testes). Exemplo: `CARGO_BUILD_JOBS=1 cargo test -p openbot-rpc`.
 - Atenção: `scripts/verify-headless.sh` força `CARGO_BUILD_JOBS=$(nproc)` se a variável não estiver setada. Para limitar, sete antes: `CARGO_BUILD_JOBS=1 scripts/verify-headless.sh`.
-- `openbot-features-a`, `-b` e `-c` compilam o `openbot-rpc` como dev-dependency nos testes. Ou seja: o teste deles também paga o custo do rpc. Não é erro, é esperado demorar.
+- Como dito na ordem sugerida: `openbot-features-a`, `-b` e `-c` compilam o `openbot-rpc` como dev-dependency nos testes e já exercitam o dispatcher. O teste deles também paga o custo do rpc. Não é erro, é esperado demorar.
 - A primeira compilação demora (baixa e compila todas as dependências). As seguintes reaproveitam o cache em `target/`.
 
 ## Binário aarch64 (aparelho)

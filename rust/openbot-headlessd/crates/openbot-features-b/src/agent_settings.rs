@@ -53,24 +53,29 @@
 //! install). The Bun's separate per-member mute list
 //! (`CreditAsksMutedStore`) is irrelevant here and is not implemented.
 //! Installs from before the unification may still carry the retired
-//! `media-approval-muted` section (`{"muted": bool}`); `muted/read`
-//! migrates it lazily into `askWhenBlocked` and deletes it (see
-//! `migrate_legacy_media_muted`).
+//! `media-approval-muted` section (`{"muted": bool}`); it is migrated
+//! lazily into `askWhenBlocked` and deleted on the first read that can
+//! observe the flag — `muted/read` here, and the credits snapshot
+//! read/update in `media_approval_credits.rs`, which call the same
+//! `migrate_legacy_media_muted` — so no reader sees the pre-migration
+//! default while a legacy value is still on disk.
 //! The capability is **not** announced: the offer flow at its core can
 //! never fire here.
 //!
 //! Routine check scripts (`routine-check-scripts-v1`,
-//! `POST /v1/routine-check-scripts[/remove]`) are answered over the real
-//! routine store: `list` returns the agent's routines that carry a
-//! check script, and this host never sets one — the field is a file
-//! name in the agent workspace's check-script folder, set by the
-//! routine tools and evaluated by the Bun scheduler before scheduled
-//! runs, and neither the setter nor the evaluation exists here — so the
-//! list is always `{routines: []}` for a known agent (404 otherwise).
-//! `remove` answers `{routineId}` for a routine that exists (404
-//! otherwise), matching the Bun route, which succeeds even when the
-//! routine has no check script set. The capability is **not** announced:
-//! the check-script feature itself does not exist on this host.
+//! `POST /v1/routine-check-scripts[/remove]`): the list is **always
+//! empty** — `{routines: []}` for a known agent, 404 otherwise — because
+//! there is **no setter** on this host. In the Bun the check script is a
+//! file name in the agent workspace's check-script folder, set only by
+//! the agent's routine tools and evaluated by the scheduler before
+//! scheduled runs; the host exposes no agent tools via MCP (the ACP
+//! `session/new` goes up with `mcpServers: []`), so no routine here can
+//! ever carry one, and the empty list is the true state, not a query
+//! over the routine store. `remove` answers `{routineId}` for a routine
+//! that exists (404 otherwise), matching the Bun route, which succeeds
+//! even when the routine has no check script set. The capability is
+//! **not** announced: the check-script feature itself does not exist on
+//! this host.
 //!
 //! Channel picture (`channel-picture-v1`, `ANY /v1/channels/image`) is
 //! answered over the real channel store: an unknown `channelId` is a
@@ -734,7 +739,11 @@ pub async fn media_muted(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 /// just re-runs the cleanup on the next read. Any write failure is
 /// logged and swallowed — the caller degrades to reading the credits
 /// section as-is and the next read retries.
-async fn migrate_legacy_media_muted(ctx: &Ctx) {
+/// Public because the credits snapshot (`media_approval_credits.rs`,
+/// in `openbot-features-c`, which already depends on this crate) reads
+/// the same `askWhenBlocked` flag and must migrate before answering,
+/// not only `muted/read`.
+pub async fn migrate_legacy_media_muted(ctx: &Ctx) {
     let legacy = settings::load(ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION);
     let Some(legacy) = legacy.as_object().filter(|doc| !doc.is_empty()) else {
         return;
@@ -786,10 +795,10 @@ pub async fn media_muted_read(ctx: &Ctx, _body: &Value) -> Result<Value, RpcErro
 // routine-check-scripts-v1: /v1/routine-check-scripts[/remove]
 // ---------------------------------------------------------------------------
 
-/// `POST /v1/routine-check-scripts` `{agentId}`: `{routines: []}`.
-/// The agent must exist (404, Bun `requireListedAgent`); the list is
-/// always empty because no routine on this host can carry a check
-/// script — see the module header.
+/// `POST /v1/routine-check-scripts` `{agentId}`: `{routines: []}` —
+/// always empty, because there is no setter for a check script on this
+/// host (see the module header). The agent must exist (404, Bun
+/// `requireListedAgent`).
 pub async fn routine_check_scripts(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = required_agent_id(body)?;
     require_known_agent(ctx, &agent_id).await?;
