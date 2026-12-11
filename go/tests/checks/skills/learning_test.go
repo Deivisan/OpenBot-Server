@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/skills"
@@ -115,8 +116,9 @@ func TestCheckSuggestions(t *testing.T) {
 		t.Fatalf("Saved after reload = %v, %v, want true, nil", was, err)
 	}
 
-	// Identifiers with whitespace refuse.
-	if _, err := store.Save("agent 1", "msg-3"); err == nil {
+	// Over-limit identifiers refuse (contract isIdentifier has no
+	// charset rule, so spaced ids are legal).
+	if _, err := store.Save(strings.Repeat("a", 200), "msg-3"); err == nil {
 		t.Fatalf("Save bad agent id: no error")
 	} else {
 		checkSkillsError(t, err, "invalid_request", 400)
