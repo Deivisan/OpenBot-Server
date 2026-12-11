@@ -100,7 +100,7 @@ fn parse_node_key(value: &str) -> Option<(&str, &str)> {
     if !matches!(kind, "agent" | "routine") {
         return None;
     }
-    if id.is_empty() || id.contains(':') || id.chars().count() > 128 {
+    if id.is_empty() || id.contains(':') || !utf16_len_ok(id, 128) {
         return None;
     }
     Some((kind, id))
@@ -125,7 +125,7 @@ fn instruction_value(value: &Value) -> Result<String, RpcError> {
     let text = value
         .as_str()
         .ok_or_else(|| invalid_request("instruction is required"))?;
-    if text.chars().count() > INSTRUCTION_LIMIT {
+    if !utf16_len_ok(text, INSTRUCTION_LIMIT) {
         return Err(invalid_request("instruction is too long"));
     }
     Ok(text.trim().to_string())
@@ -149,7 +149,7 @@ fn body_instruction(body: &Value) -> Result<String, RpcError> {
 fn optional_text(row: &Value, key: &str) -> Value {
     row.get(key)
         .and_then(Value::as_str)
-        .map(|value| json!(truncate_chars(value, STEP_TEXT_LIMIT)))
+        .map(|value| json!(truncate_utf16(value, STEP_TEXT_LIMIT)))
         .unwrap_or(Value::Null)
 }
 
@@ -172,11 +172,11 @@ fn link_value(row: &Value) -> Option<Value> {
         "routineId": row.get("routine_id").and_then(Value::as_str).unwrap_or_default(),
         "fromAgentId": row.get("from_agent_id").and_then(Value::as_str).unwrap_or_default(),
         "toAgentId": row.get("to_agent_id").and_then(Value::as_str).unwrap_or_default(),
-        "instruction": truncate_chars(
+        "instruction": truncate_utf16(
             row.get("instruction").and_then(Value::as_str).unwrap_or(""),
             INSTRUCTION_LIMIT,
         ),
-        "createdAt": truncate_chars(
+        "createdAt": truncate_utf16(
             row.get("created_at").and_then(Value::as_str).unwrap_or(""),
             64,
         ),
@@ -205,25 +205,25 @@ fn flow_run_value(row: &Value) -> Option<Value> {
         "routineId": row.get("routine_id").and_then(Value::as_str).unwrap_or_default(),
         "triggerId": optional_identifier(row, "trigger_id"),
         "kind": kind,
-        "scheduledFor": truncate_chars(
+        "scheduledFor": truncate_utf16(
             row.get("scheduled_for").and_then(Value::as_str).unwrap_or(""),
             64,
         ),
-        "routineName": truncate_chars(
+        "routineName": truncate_utf16(
             row.get("routine_name").and_then(Value::as_str).unwrap_or(""),
             256,
         ),
-        "instruction": truncate_chars(
+        "instruction": truncate_utf16(
             row.get("instruction").and_then(Value::as_str).unwrap_or(""),
             INSTRUCTION_LIMIT,
         ),
         "status": status,
         "error": optional_text(row, "error"),
-        "createdAt": truncate_chars(
+        "createdAt": truncate_utf16(
             row.get("created_at").and_then(Value::as_str).unwrap_or(""),
             64,
         ),
-        "updatedAt": truncate_chars(
+        "updatedAt": truncate_utf16(
             row.get("updated_at").and_then(Value::as_str).unwrap_or(""),
             64,
         ),
@@ -249,18 +249,18 @@ fn flow_step_value(row: &Value) -> Option<Value> {
         "runId": row.get("run_id").and_then(Value::as_str).unwrap_or_default(),
         "agentId": row.get("agent_id").and_then(Value::as_str).unwrap_or_default(),
         "deliveryId": optional_identifier(row, "delivery_id"),
-        "input": truncate_chars(
+        "input": truncate_utf16(
             row.get("input").and_then(Value::as_str).unwrap_or(""),
             STEP_TEXT_LIMIT,
         ),
         "output": optional_text(row, "output"),
         "status": status,
         "error": optional_text(row, "error"),
-        "createdAt": truncate_chars(
+        "createdAt": truncate_utf16(
             row.get("created_at").and_then(Value::as_str).unwrap_or(""),
             64,
         ),
-        "updatedAt": truncate_chars(
+        "updatedAt": truncate_utf16(
             row.get("updated_at").and_then(Value::as_str).unwrap_or(""),
             64,
         ),
@@ -283,22 +283,22 @@ fn routine_info(row: &Value) -> Option<Value> {
     let mut routine = json!({
         "id": id,
         "agentId": agent_id,
-        "name": truncate_chars(row.get("name").and_then(Value::as_str).unwrap_or(""), 256),
-        "instruction": truncate_chars(
+        "name": truncate_utf16(row.get("name").and_then(Value::as_str).unwrap_or(""), 256),
+        "instruction": truncate_utf16(
             row.get("instruction").and_then(Value::as_str).unwrap_or(""),
             INSTRUCTION_LIMIT,
         ),
         "active": row.get("active").and_then(Value::as_i64).unwrap_or(0) != 0,
-        "timezone": truncate_chars(
+        "timezone": truncate_utf16(
             row.get("timezone").and_then(Value::as_str).unwrap_or(""),
             128,
         ),
         "trigger": {"kind": "schedule", "schedule": schedule},
-        "createdAt": truncate_chars(
+        "createdAt": truncate_utf16(
             row.get("created_at").and_then(Value::as_str).unwrap_or(""),
             64,
         ),
-        "updatedAt": truncate_chars(
+        "updatedAt": truncate_utf16(
             row.get("updated_at").and_then(Value::as_str).unwrap_or(""),
             64,
         ),

@@ -25,6 +25,7 @@ use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 
 /// Exact DDL of the desktop migration v56
 /// (`src/backend/migrations/0056-browser-proxies.ts`). Created lazily
@@ -305,7 +306,9 @@ fn encode_uri_component(value: &str) -> String {
             | b'\''
             | b'('
             | b')' => out.push(byte as char),
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
         }
     }
     out
@@ -597,7 +600,9 @@ pub async fn save(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             None => set_password(ctx, &id, None).await?,
         }
     }
-    let saved = get_address_proxy(ctx, &id).await.expect("saved proxy");
+    let saved = get_address_proxy(ctx, &id)
+        .await
+        .ok_or_else(|| RpcError::host_error("cannot read the saved browser proxy"))?;
     Ok(summary(ctx, &saved, &assignments(ctx).await))
 }
 

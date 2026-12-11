@@ -70,6 +70,7 @@
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `utf16_len_ok`).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::opencode_config::{self, OpencodeConfig};
@@ -2366,9 +2367,9 @@ fn percent_encode(value: &str, form: bool, lowercase_hex: bool) -> String {
         } else if form && byte == b' ' {
             out.push('+');
         } else if lowercase_hex {
-            out.push_str(&format!("%{byte:02x}"));
+            let _ = write!(out, "%{byte:02x}");
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
@@ -2387,7 +2388,7 @@ fn push_secret_forms(forms: &mut Vec<String>, value: &str, allow_short: bool) {
     if value.trim().is_empty() {
         return;
     }
-    if !allow_short && value.chars().count() < SAVED_SECRET_MIN_CHARS {
+    if !allow_short && utf16_len_ok(value, SAVED_SECRET_MIN_CHARS - 1) {
         return;
     }
     let json_escaped = serde_json::to_string(value)

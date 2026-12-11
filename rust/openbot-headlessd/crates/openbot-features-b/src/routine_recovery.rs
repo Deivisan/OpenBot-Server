@@ -49,6 +49,7 @@ use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 
 /// `list(routine, 10_000)` in the codec.
 const LIST_LIMIT: usize = 10_000;
@@ -105,7 +106,7 @@ fn parse_owner(body: &Value) -> Result<Owner, RpcError> {
     let id = owner
         .get("id")
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty() && id.chars().count() <= 128)
+        .filter(|id| !id.is_empty() && utf16_len_ok(id, 128))
         .ok_or_else(|| invalid_request("owner.id is required"))?;
     match kind {
         "agent" => Ok(Owner::Agent(id.to_string())),
@@ -118,7 +119,7 @@ fn parse_owner(body: &Value) -> Result<Owner, RpcError> {
 fn column_text(row: &Value, key: &str, max: usize) -> Option<String> {
     row.get(key)
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty() && value.chars().count() <= max)
+        .filter(|value| !value.is_empty() && utf16_len_ok(value, max))
         .map(str::to_string)
 }
 
@@ -127,14 +128,14 @@ fn column_text(row: &Value, key: &str, max: usize) -> Option<String> {
 fn column_bounded(row: &Value, key: &str, max: usize) -> Option<String> {
     row.get(key)
         .and_then(Value::as_str)
-        .map(|value| truncate_chars(value, max))
+        .map(|value| truncate_utf16(value, max))
 }
 
 /// Required request-body string: non-empty, at most `max` chars.
 fn required_text(body: &Value, key: &str, max: usize) -> Option<String> {
     body.get(key)
         .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty() && text.chars().count() <= max)
+        .filter(|text| !text.trim().is_empty() && utf16_len_ok(text, max))
         .map(str::to_string)
 }
 
@@ -202,7 +203,7 @@ fn recovery_run_json(row: &Value) -> Option<Value> {
     let error = row
         .get("error")
         .and_then(Value::as_str)
-        .map(|text| truncate_chars(text, 100_000))
+        .map(|text| truncate_utf16(text, 100_000))
         .map(Value::String)
         .unwrap_or(Value::Null);
     let trigger_id = column_text(row, "trigger_id", 128);
@@ -274,6 +275,62 @@ pub async fn list_routines(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     ))
 }
 
+/// Reject an `advanced` schedule whose fields are out of range instead
+/// of letting the core cron builder accept-and-truncate them
+/// (`months: [257]` used to become month 1, `days: [300]` day 44,
+/// `every 90 minutes` silently `*/59`): a wrong-month cron stored
+/// without an error is worse than a 400. Other kinds are already
+/// range-checked by the core; only `advanced` casts `as u8` / caps
+/// with `min`. (Durable fix belongs in the core builder; this guard
+/// keeps every save path in this crate honest.)
+pub(crate) fn validate_advanced_schedule(schedule: &Value) -> Result<(), RpcError> {
+    if schedule.get("kind").and_then(Value::as_str) != Some("advanced") {
+        return Ok(());
+    }
+    let bad = |field: &str| invalid_request(&format!("schedule.{field} is invalid"));
+    let list_in = |value: &Value, key: &str, range: std::ops::RangeInclusive<u64>| {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|items| {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| item.as_u64().is_some_and(|n| range.contains(&n)))
+            })
+            .map(|_| ())
+            .ok_or_else(|| bad(key))
+    };
+    list_in(schedule, "months", 1..=12)?;
+    let days = schedule.get("days").ok_or_else(|| bad("days"))?;
+    match days.get("kind").and_then(Value::as_str) {
+        Some("every-day") => {}
+        Some("days-of-week") => list_in(days, "days", 0..=6)?,
+        Some("days-of-month") => list_in(days, "days", 1..=31)?,
+        _ => return Err(bad("days.kind")),
+    }
+    let time = schedule.get("time").ok_or_else(|| bad("time"))?;
+    match time.get("kind").and_then(Value::as_str) {
+        Some("at-time") => {}
+        Some("every") => {
+            let amount = time
+                .get("amount")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| bad("time.amount"))?;
+            let max = match time.get("unit").and_then(Value::as_str) {
+                Some("minutes") => 59,
+                Some("hours") => 23,
+                _ => return Err(bad("time.unit")),
+            };
+            if !(1..=max).contains(&amount) {
+                return Err(bad("time.amount"));
+            }
+        }
+        _ => return Err(bad("time.kind")),
+    }
+    Ok(())
+}
+
 /// The stored trigger kind for the save body: this codec only carries
 /// schedule and webhook triggers, and the host has no webhook store.
 fn save_schedule(body: &Value) -> Result<Value, RpcError> {
@@ -291,6 +348,7 @@ fn save_schedule(body: &Value) -> Result<Value, RpcError> {
                 .get("kind")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid_request("trigger.schedule.kind is required"))?;
+            validate_advanced_schedule(&schedule)?;
             if !SCHEDULE_KINDS.contains(&kind) {
                 return Err(invalid_request(
                     "that schedule kind is not part of the routine-recovery contract",
@@ -323,7 +381,7 @@ fn policy_field(
 fn optional_identifier(body: &Value, key: &str) -> Result<Option<String>, RpcError> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= 128 => {
+        Some(Value::String(value)) if !value.is_empty() && utf16_len_ok(value, 128) => {
             Ok(Some(value.clone()))
         }
         _ => Err(invalid_request(&format!("{key} is invalid"))),
@@ -495,7 +553,7 @@ pub async fn list_runs(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let routine_id = body
         .get("routineId")
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty() && id.chars().count() <= 128)
+        .filter(|id| !id.is_empty() && utf16_len_ok(id, 128))
         .ok_or_else(|| invalid_request("routineId is required"))?;
     let limit = match body.get("limit") {
         None | Some(Value::Null) => RUNS_DEFAULT_LIMIT,
@@ -659,7 +717,8 @@ pub async fn settle_missed_routines(
         );
         let mut script = String::from("BEGIN IMMEDIATE;\n");
         if let Some(record) = &settlement.record {
-            script.push_str(&format!(
+            let _ = write!(
+                script,
                 "INSERT INTO projection_routine_runs \
                    (run_id, routine_id, agent_id, trigger_id, run_kind, scheduled_for, \
                     routine_name, instruction, delivery_id, status, error, created_at, \
@@ -687,10 +746,11 @@ pub async fn settle_missed_routines(
                     Some(until) => sql_lit(&rfc3339_millis(until)),
                     None => "NULL".to_string(),
                 },
-            ));
+            );
         }
         if let Some(advance_to) = settlement.advance_to {
-            script.push_str(&format!(
+            let _ = write!(
+                script,
                 "UPDATE projection_routine_triggers \
                  SET next_run_at = {next}, updated_at = {now} \
                  WHERE routine_id = {routine} AND trigger_id = {trigger} \
@@ -700,16 +760,17 @@ pub async fn settle_missed_routines(
                 routine = sql_lit(routine_id),
                 trigger = sql_lit(trigger_id),
                 old_next = sql_lit(&old_next),
-            ));
+            );
         }
         if settlement.complete {
-            script.push_str(&format!(
+            let _ = write!(
+                script,
                 "UPDATE projection_agent_routines \
                  SET active = 0, updated_at = {now} \
                  WHERE routine_id = {routine} AND active = 1 AND {guard};\n",
                 now = sql_lit(&now_text),
                 routine = sql_lit(routine_id),
-            ));
+            );
         }
         script.push_str("COMMIT;\n");
         if sqlite_exec(ctx, &script).await.is_err() {
@@ -735,6 +796,34 @@ pub async fn settle_missed_routines(
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+
+    #[test]
+    fn advanced_schedule_out_of_range_is_rejected_not_truncated() {
+        let ok = json!({"kind": "advanced", "months": [1, 12],
+            "days": {"kind": "days-of-month", "days": [1, 31]},
+            "time": {"kind": "every", "amount": 59, "unit": "minutes"}});
+        assert!(validate_advanced_schedule(&ok).is_ok());
+        assert!(validate_advanced_schedule(&json!({"kind": "daily", "time": "09:00"})).is_ok());
+        for bad in [
+            json!({"kind": "advanced", "months": [257],
+                "days": {"kind": "every-day"}, "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [0],
+                "days": {"kind": "every-day"}, "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "days-of-month", "days": [300]},
+                "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "days-of-week", "days": [7]},
+                "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "every-day"},
+                "time": {"kind": "every", "amount": 90, "unit": "minutes"}}),
+            json!({"kind": "advanced", "months": [],
+                "days": {"kind": "every-day"}, "time": {"kind": "at-time", "time": "09:00"}}),
+        ] {
+            assert!(validate_advanced_schedule(&bad).is_err(), "{bad}");
+        }
+    }
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));

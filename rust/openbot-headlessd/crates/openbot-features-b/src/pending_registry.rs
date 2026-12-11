@@ -45,7 +45,7 @@
 //! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `agent_exists`).
 
-use openbot_core::acp::{PendingRequest, RespondError};
+use openbot_core::acp::{pending_key, PendingRequest, RespondError};
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
@@ -156,11 +156,11 @@ fn printable_command(raw_input: &Value) -> Option<String> {
 }
 
 /// A wire request id: a finite number or a non-empty string of at most
-/// 128 chars (the codec's `requestId`).
+/// 128 UTF-16 units (the codec's `requestId`).
 fn valid_request_id(value: &Value) -> Option<Value> {
     match value {
         Value::Number(_) if value.as_f64().is_some_and(f64::is_finite) => Some(value.clone()),
-        Value::String(text) if !text.is_empty() && text.len() <= 128 => Some(value.clone()),
+        Value::String(text) if !text.is_empty() && utf16_len_ok(text, 128) => Some(value.clone()),
         _ => None,
     }
 }
@@ -204,6 +204,34 @@ fn respond_error(error: RespondError, inactive_code: &str, inactive_message: &st
     }
 }
 
+/// Refuse a respond aimed at the wrong projection *before* calling the
+/// core: `respond_to_*` removes the entry and only then filters by kind,
+/// so answering a question through the approval route (or the reverse)
+/// would destroy the held request and still answer 409. The kind of a
+/// held entry never changes, so this pre-check cannot go stale in a way
+/// that matters: a racing correct answer just makes the core call
+/// report `Unknown`. (The durable fix belongs in the core's remove;
+/// this guard keeps the routes honest from this crate.)
+fn ensure_held_kind(
+    ctx: &Ctx,
+    request_id: &Value,
+    want_question: bool,
+    inactive_code: &str,
+    inactive_message: &str,
+) -> Result<(), RpcError> {
+    let key = pending_key(request_id);
+    let held = ctx
+        .acp
+        .pending_requests()
+        .into_iter()
+        .any(|entry| entry.key == key && entry.is_question() == want_question);
+    if held {
+        Ok(())
+    } else {
+        Err(RpcError::new(inactive_code, inactive_message, 409))
+    }
+}
+
 /// `POST /v1/approvals/respond`: accept or decline a held approval.
 /// Unknown requests and questions answer 409; the reply to the agent is
 /// the first `allow_*` / `reject_*` option, else `cancelled`.
@@ -220,6 +248,13 @@ pub async fn respond_approval(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
         .and_then(Value::as_str)
         .filter(|decision| matches!(*decision, "accept" | "decline"))
         .ok_or_else(|| invalid_request("decision must be accept or decline"))?;
+    ensure_held_kind(
+        ctx,
+        &request_id,
+        false,
+        "approval_inactive",
+        "approval is not active",
+    )?;
     ctx.acp
         .respond_to_approval(&request_id, decision)
         .await
@@ -279,6 +314,13 @@ pub async fn send_phone_feedback(ctx: &Ctx, body: &Value) -> Result<Value, RpcEr
     if !object.get("phone").is_some_and(valid_feedback_phone) {
         return Err(invalid_request("phone is invalid."));
     }
+    ensure_held_kind(
+        ctx,
+        &request_id,
+        false,
+        "approval_inactive",
+        "approval is not active",
+    )?;
     ctx.acp
         .respond_to_approval(&request_id, "accept")
         .await
@@ -301,6 +343,13 @@ pub async fn respond_prompt(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
         .get("answers")
         .filter(|value| value.is_object())
         .ok_or_else(|| invalid_request("answers must be an object"))?;
+    ensure_held_kind(
+        ctx,
+        &request_id,
+        true,
+        "prompt_inactive",
+        "prompt is not active",
+    )?;
     ctx.acp
         .respond_to_prompt(&request_id, answers)
         .await
@@ -459,6 +508,17 @@ mod tests {
         assert_eq!(approval["grantRoot"], Value::Null, "{frame}");
         assert_eq!(approval["permissions"], Value::Null, "{frame}");
 
+        // Answering through the prompt route is inactive (409) and
+        // must not destroy the held approval.
+        let frame = rpc(
+            &ctx,
+            "/v1/prompts/respond",
+            json!({"requestId": 7, "answers": {}}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+        assert_eq!(ctx.acp.pending_requests().len(), 1);
+
         // Accept resolves the entry: a second answer is inactive (409)
         // and the registry is empty.
         let frame = rpc(
@@ -552,6 +612,17 @@ mod tests {
         assert_eq!(options.len(), 2);
         assert_eq!(options[0]["label"], "Red");
         assert_eq!(options[1]["label"], "Blue");
+
+        // Answering through the approval route is inactive (409) and
+        // must not destroy the held question.
+        let frame = rpc(
+            &ctx,
+            "/v1/approvals/respond",
+            json!({"requestId": "q-req-1", "decision": "accept"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+        assert_eq!(ctx.acp.pending_requests().len(), 1);
 
         // Answering with the "Blue" label resolves the entry.
         let question_id = questions[0]["id"].as_str().expect("question id");

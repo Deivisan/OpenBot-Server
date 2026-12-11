@@ -685,7 +685,7 @@ fn media_approval_inactive() -> RpcError {
 fn parse_media_request_id(body: &Value) -> Result<Value, RpcError> {
     match body.get("requestId") {
         Some(Value::Number(_)) => Ok(body["requestId"].clone()),
-        Some(Value::String(id)) if !id.is_empty() && id.chars().count() <= 256 => Ok(json!(id)),
+        Some(Value::String(id)) if !id.is_empty() && utf16_len_ok(id, 256) => Ok(json!(id)),
         _ => Err(invalid_request("media approval requestId is invalid")),
     }
 }
@@ -711,13 +711,13 @@ fn parse_media_choice(body: &Value) -> Result<(), RpcError> {
         .and_then(Value::as_object)
         .ok_or_else(|| invalid_request("media approval choice is invalid"))?;
     match choice.get("model").and_then(Value::as_str) {
-        Some(model) if !model.is_empty() && model.chars().count() <= 128 => {}
+        Some(model) if !model.is_empty() && utf16_len_ok(model, 128) => {}
         _ => return Err(invalid_request("media approval model is invalid")),
     }
     for key in ["aspect", "resolution"] {
         match choice.get(key) {
             None | Some(Value::Null) => {}
-            Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= 128 => {}
+            Some(Value::String(value)) if !value.is_empty() && utf16_len_ok(value, 128) => {}
             _ => return Err(invalid_request("media approval choice is invalid")),
         }
     }
@@ -905,7 +905,7 @@ pub async fn channel_picture(
     query: &[(String, String)],
 ) -> Result<Value, RpcError> {
     let channel_id = query_get(query, "channelId")
-        .filter(|id| !id.is_empty() && id.chars().count() <= 128)
+        .filter(|id| !id.is_empty() && utf16_len_ok(id, 128))
         .ok_or_else(|| invalid_request("channelId is required"))?;
     let rows = sqlite_json_rows(
         ctx,

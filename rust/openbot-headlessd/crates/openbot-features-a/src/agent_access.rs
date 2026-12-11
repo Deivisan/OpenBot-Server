@@ -105,7 +105,7 @@ fn role(value: &Value) -> Result<Value, RpcError> {
     let name = object
         .get("name")
         .and_then(Value::as_str)
-        .filter(|name| name.len() <= MAX_NAME_UNITS)
+        .filter(|name| utf16_len_ok(name, MAX_NAME_UNITS))
         .ok_or_else(|| invalid_request(INVALID))?;
     let agents = levels(
         object

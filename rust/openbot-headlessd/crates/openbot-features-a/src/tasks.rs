@@ -67,7 +67,7 @@ fn task_value(agent_id: &str, row: &Value, active_turn_id: Option<String>, pendi
         .get("archived_at")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .map(|value| truncate_chars(value, 160));
+        .map(|value| truncate_utf16(value, 160));
     let state = if closed_at.is_some() {
         "closed"
     } else if active_turn_id.is_some() {
@@ -89,7 +89,7 @@ fn task_value(agent_id: &str, row: &Value, active_turn_id: Option<String>, pendi
         "agentId": agent_id,
         "threadId": thread_id,
         "origin": origin,
-        "title": truncate_chars(row.get("title").and_then(Value::as_str).unwrap_or(""), 120),
+        "title": truncate_utf16(row.get("title").and_then(Value::as_str).unwrap_or(""), 120),
         "state": state,
         "outcome": outcome,
         "hold": Value::Null,
@@ -99,10 +99,10 @@ fn task_value(agent_id: &str, row: &Value, active_turn_id: Option<String>, pendi
             .get("error")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .map(|value| json!(truncate_chars(value, 2_000))),
+            .map(|value| json!(truncate_utf16(value, 2_000))),
         "queuedMessages": [],
-        "createdAt": truncate_chars(row.get("created_at").and_then(Value::as_str).unwrap_or(""), 160),
-        "updatedAt": truncate_chars(row.get("updated_at").and_then(Value::as_str).unwrap_or(""), 160),
+        "createdAt": truncate_utf16(row.get("created_at").and_then(Value::as_str).unwrap_or(""), 160),
+        "updatedAt": truncate_utf16(row.get("updated_at").and_then(Value::as_str).unwrap_or(""), 160),
         "closedAt": closed_at,
     })
 }
@@ -292,7 +292,7 @@ fn body_text(body: &Value) -> Result<String, RpcError> {
         .get("text")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|text| !text.is_empty() && text.chars().count() <= MAX_TEXT_CHARS)
+        .filter(|text| !text.is_empty() && utf16_len_ok(text, MAX_TEXT_CHARS))
         .ok_or_else(|| invalid_request("text is required"))?;
     Ok(text.to_string())
 }
@@ -321,7 +321,7 @@ fn body_text_or_draft_title(ctx: &Ctx, body: &Value) -> Result<String, RpcError>
         if let Some(name) = name {
             let name = name.trim();
             if !name.is_empty() {
-                return Ok(truncate_chars(name, MAX_TEXT_CHARS));
+                return Ok(truncate_utf16(name, MAX_TEXT_CHARS));
             }
         }
     }
@@ -433,7 +433,7 @@ pub async fn start(
     let thread_id = format!("openbot-thread-{}", new_uuid());
     let task_id = new_uuid();
     let now = now_rfc3339_millis();
-    let title = truncate_chars(text.lines().next().unwrap_or(""), 120);
+    let title = truncate_utf16(text.lines().next().unwrap_or(""), 120);
     let script = format!(
         "BEGIN IMMEDIATE;\n\
          INSERT INTO projection_threads \

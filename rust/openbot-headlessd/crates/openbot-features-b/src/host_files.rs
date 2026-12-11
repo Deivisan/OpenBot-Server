@@ -58,6 +58,7 @@ use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -191,7 +192,7 @@ fn encode_segment(segment: &str) -> String {
         if UNRESERVED.contains(&byte) {
             out.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out

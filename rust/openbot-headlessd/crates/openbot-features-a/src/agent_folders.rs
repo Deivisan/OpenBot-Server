@@ -103,7 +103,7 @@ fn sanitize_paths(value: Option<&Value>) -> Vec<String> {
             let Some(path) = item.as_str() else {
                 continue;
             };
-            if path.is_empty() || path.chars().count() > MAX_PATH_CHARS {
+            if path.is_empty() || !utf16_len_ok(path, MAX_PATH_CHARS) {
                 continue;
             }
             let path = normalize_path(path);
@@ -116,7 +116,7 @@ fn sanitize_paths(value: Option<&Value>) -> Vec<String> {
 }
 
 fn valid_codec_id(value: &str) -> bool {
-    !value.is_empty() && value.chars().count() <= MAX_ID_CHARS
+    !value.is_empty() && utf16_len_ok(value, MAX_ID_CHARS)
 }
 
 /// Lazy load: missing/corrupt file yields the empty state (never an error).
@@ -360,7 +360,7 @@ fn required_agent_id(body: &Value) -> Result<String, RpcError> {
 }
 
 fn valid_path_text(value: &str) -> bool {
-    value.chars().count() <= MAX_PATH_CHARS
+    utf16_len_ok(value, MAX_PATH_CHARS)
 }
 
 fn required_path(body: &Value, key: &str) -> Result<String, RpcError> {
@@ -651,7 +651,7 @@ pub fn agent_folders_browse(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
         .take(BROWSE_LIMIT)
         .map(|name| {
             json!({
-                "name": truncate_chars(name, MAX_NAME_CHARS),
+                "name": truncate_utf16(name, MAX_NAME_CHARS),
                 "path": join_folder(&display, name),
             })
         })
@@ -674,7 +674,7 @@ pub fn agent_folders_browse(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
         "parentPath": parent_path,
         "entries": entries,
         "truncated": truncated,
-        "home": truncate_chars(&home, MAX_PATH_CHARS),
+        "home": truncate_utf16(&home, MAX_PATH_CHARS),
         "volumes": volumes,
     }))
 }

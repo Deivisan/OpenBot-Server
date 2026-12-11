@@ -549,8 +549,7 @@ mod tests {
     }
 
     fn scratch(prefix: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("openbot-analytics-{prefix}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openbot-analytics-{prefix}-{}", new_uuid()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         dir

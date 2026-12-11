@@ -169,7 +169,7 @@ impl Candidate {
         if !normalize(raw_text).contains(needle) {
             return None;
         }
-        let text = truncate_chars(raw_text, TEXT_LIMIT);
+        let text = truncate_utf16(raw_text, TEXT_LIMIT);
         if text.is_empty() {
             return None;
         }
@@ -183,7 +183,7 @@ impl Candidate {
         let created_at = if created_raw.is_empty() {
             "1970-01-01T00:00:00Z".to_string()
         } else {
-            truncate_chars(created_raw, CREATED_AT_LIMIT)
+            truncate_utf16(created_raw, CREATED_AT_LIMIT)
         };
         let mut message = json!({
             "id": message_id,
@@ -242,7 +242,7 @@ fn escape_like(value: &str) -> String {
 /// Rust).
 fn longest_term(normalized: &str) -> &str {
     normalized.split(' ').fold("", |longest, term| {
-        if term.chars().count() > longest.chars().count() {
+        if !utf16_len_ok(term, longest).chars().count() {
             term
         } else {
             longest

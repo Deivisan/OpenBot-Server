@@ -36,6 +36,7 @@ use openbot_core::*;
 use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 /// Codec bounds: `list(entry, 500)`, `string(200)` on names,
 /// `string(40)` on `at`, `kind` at most 64 chars.
@@ -264,17 +265,18 @@ pub async fn record(ctx: &Ctx, changes: &[Value]) {
         let Ok(change_json) = serde_json::to_string(change) else {
             continue;
         };
-        script.push_str(&format!(
+        let _ = write!(script,
             "INSERT INTO server_audit_entries (id, at, actor_json, change_json) VALUES ({}, {}, NULL, {});\n",
             sql_lit(&new_uuid()),
             sql_lit(&now),
             sql_lit(&change_json),
-        ));
+        );
     }
-    script.push_str(&format!(
+    let _ = write!(
+        script,
         "DELETE FROM server_audit_entries WHERE seq NOT IN \
          (SELECT seq FROM server_audit_entries ORDER BY seq DESC LIMIT {ENTRY_LIMIT});\n",
-    ));
+    );
     script.push_str("COMMIT;\n");
     if sqlite_exec(ctx, &script).await.is_err() {
         eprintln!("server_audit: record failed");
@@ -431,7 +433,7 @@ mod tests {
     use openbot_core::acp::Acp;
 
     fn scratch(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{new_uuid}"));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         dir
     }

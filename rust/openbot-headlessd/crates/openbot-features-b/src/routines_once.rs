@@ -136,7 +136,7 @@ async fn ensure_table(ctx: &Ctx) -> Result<(), RpcError> {
 fn text_field(body: &Value, key: &str, max: usize) -> Result<Option<String>, RpcError> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) if text.chars().count() <= max => Ok(Some(text.clone())),
+        Some(Value::String(text)) if utf16_len_ok(text, max) => Ok(Some(text.clone())),
         Some(_) => Err(invalid_request(&format!("{key} is invalid"))),
     }
 }
@@ -239,6 +239,7 @@ fn any_schedule(schedule: &Value) -> Result<Value, RpcError> {
     ) {
         return Err(invalid_request("schedule.kind is invalid"));
     }
+    crate::routine_recovery::validate_advanced_schedule(schedule)?;
     Ok(schedule.clone())
 }
 
@@ -268,7 +269,7 @@ fn routine_wire(row: &Value) -> Option<Value> {
         .and_then(Value::as_str)
         .and_then(|text| serde_json::from_str(text).ok())?;
     let text = |key: &str, max: usize| {
-        truncate_chars(row.get(key).and_then(Value::as_str).unwrap_or(""), max)
+        truncate_utf16(row.get(key).and_then(Value::as_str).unwrap_or(""), max)
     };
     let mut routine = json!({
         "id": id,

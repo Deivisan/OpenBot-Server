@@ -133,19 +133,19 @@ fn normalize_catalog_entry(entry: &Value, fallback_provider: &str) -> Option<Val
         .or_else(|| entry.get("id").and_then(Value::as_str))
         .or_else(|| entry.get("model").and_then(Value::as_str))
         .filter(|s| !s.is_empty())?;
-    let id = truncate_chars(raw_id, MODEL_ID_MAX_CHARS);
+    let id = truncate_utf16(raw_id, MODEL_ID_MAX_CHARS);
     let name = entry
         .get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, 160))
+        .map(|s| truncate_utf16(s, 160))
         .unwrap_or_else(|| id.clone());
     let inputs = derived_inputs(entry);
     let provider = entry
         .get("provider")
         .and_then(Value::as_str)
         .filter(|s| valid_provider(s))
-        .map(|s| truncate_chars(s, PROVIDER_MAX_CHARS))
+        .map(|s| truncate_utf16(s, PROVIDER_MAX_CHARS))
         .unwrap_or_else(|| fallback_provider.to_string());
     Some(json!({
         "provider": provider,
@@ -233,12 +233,12 @@ fn visibility_path(ctx: &Ctx) -> PathBuf {
 /// `identifier` decoder in admin-wire (any string within the cap), not the
 /// stricter `is_identifier` character pattern used for request ids.
 fn valid_provider(value: &str) -> bool {
-    !value.is_empty() && value.chars().count() <= PROVIDER_MAX_CHARS
+    !value.is_empty() && utf16_len_ok(value, PROVIDER_MAX_CHARS)
 }
 
 /// Model id wire shape (`<= 160` chars, non-empty).
 fn valid_model_id(value: &str) -> bool {
-    !value.is_empty() && value.chars().count() <= MODEL_ID_MAX_CHARS
+    !value.is_empty() && utf16_len_ok(value, MODEL_ID_MAX_CHARS)
 }
 
 /// Decodes the on-disk preference (`{version:1, providers:{<p>:{hidden:[ids]}}}`).
@@ -498,7 +498,7 @@ fn route_provider(body: &Value) -> Result<String, RpcError> {
     body.get("provider")
         .and_then(Value::as_str)
         .filter(|s| valid_provider(s))
-        .map(|s| truncate_chars(s, PROVIDER_MAX_CHARS))
+        .map(|s| truncate_utf16(s, PROVIDER_MAX_CHARS))
         .ok_or_else(|| invalid_request("provider is required"))
 }
 

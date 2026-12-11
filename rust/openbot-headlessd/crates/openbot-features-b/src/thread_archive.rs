@@ -37,7 +37,7 @@ fn registry_string(row: &Value, key: &str) -> Option<String> {
 fn registry_bounded(row: &Value, key: &str, max: usize) -> Option<String> {
     row.get(key)
         .and_then(Value::as_str)
-        .filter(|value| value.chars().count() <= max)
+        .filter(|value| utf16_len_ok(value, max))
         .map(str::to_string)
 }
 
@@ -45,7 +45,7 @@ fn registry_bounded(row: &Value, key: &str, max: usize) -> Option<String> {
 /// object the archived codec re-validates, forced to `state: "closed"`.
 fn archived_task_json(agent_id: &str, row: &Value) -> Value {
     let thread_id = registry_string(row, "thread_id").unwrap_or_default();
-    let title = truncate_chars(&registry_string(row, "title").unwrap_or_default(), 120);
+    let title = truncate_utf16(&registry_string(row, "title").unwrap_or_default(), 120);
     let origin = match row.get("origin").and_then(Value::as_str) {
         Some("agent") => "agent",
         _ => "user",
@@ -87,7 +87,7 @@ pub async fn list_archived_threads(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
             let updated_at = before
                 .get("updatedAt")
                 .and_then(Value::as_str)
-                .filter(|value| !value.is_empty() && value.len() <= 160)
+                .filter(|value| !value.is_empty() && utf16_len_ok(value, 160))
                 .ok_or_else(|| invalid_request("before.updatedAt is required"))?
                 .to_string();
             let thread_id = before
@@ -147,7 +147,7 @@ async fn branch_link(ctx: &Ctx, row: &Value) -> Value {
         None => None,
     };
     let source_title =
-        registry_string(row, "source_title").map(|title| truncate_chars(&title, 120));
+        registry_string(row, "source_title").map(|title| truncate_utf16(&title, 120));
     json!({
         "taskId": registry_string(row, "legacy_task_id").unwrap_or_else(|| thread_id.clone()),
         "sourceTaskId": source_task_id,
@@ -197,7 +197,7 @@ pub async fn list_thread_branches(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
 fn branch_title(ctx_title: Option<String>, agent: &Value) -> String {
     if let Some(title) = ctx_title {
         let title = title.trim();
-        if !title.is_empty() && title.chars().count() <= 120 {
+        if !title.is_empty() && utf16_len_ok(title, 120) {
             return title.to_string();
         }
     }
@@ -427,7 +427,7 @@ async fn branch_answer(
     let title = row
         .get("source_title")
         .and_then(Value::as_str)
-        .map(|value| truncate_chars(value, 120))
+        .map(|value| truncate_utf16(value, 120))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "Chat".to_string());
     json!({

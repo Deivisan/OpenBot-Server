@@ -57,6 +57,7 @@
 //! and the shared `load_memories` wire projection.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use openbot_core::threads::body_id;
 use openbot_core::*;
@@ -268,13 +269,14 @@ async fn backfill_selections(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> 
         if essential {
             selected.push(candidate.pop().unwrap_or(Value::Null));
         }
-        script.push_str(&format!(
+        let _ = write!(
+            script,
             "INSERT INTO agent_memory_selections(memory_id, inclusion) VALUES ({}, {}) \
              ON CONFLICT(memory_id) DO UPDATE SET inclusion = excluded.inclusion, \
              revision = revision + 1 WHERE user_controlled = 0;\n",
             sql_lit(id),
             sql_lit(if essential { "essential" } else { "searchable" }),
-        ));
+        );
     }
     script.push_str("COMMIT;\n");
     sqlite_exec(ctx, &script)
@@ -509,14 +511,15 @@ pub async fn memory_inclusion(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
     }
     let mut script = String::from("BEGIN IMMEDIATE;\n");
     for row in &updated {
-        script.push_str(&format!(
+        let _ = write!(
+            script,
             "UPDATE agent_memory_selections SET inclusion = {}, user_controlled = {}, \
              revision = {} WHERE memory_id = {};\n",
             sql_lit(&row.inclusion),
             if row.user_controlled { 1 } else { 0 },
             row.revision,
             sql_lit(&row.memory_id),
-        ));
+        );
     }
     script.push_str("COMMIT;\n");
     sqlite_exec(ctx, &script)
@@ -543,10 +546,11 @@ pub async fn clear_memories(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
     }
     let mut script = String::from("BEGIN IMMEDIATE;\n");
     if memories {
-        script.push_str(&format!(
+        let _ = write!(
+            script,
             "DELETE FROM projection_agent_memories WHERE agent_id = {};\n",
             sql_lit(agent_id)
-        ));
+        );
     }
     if selections {
         script.push_str(

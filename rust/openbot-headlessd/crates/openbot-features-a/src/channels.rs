@@ -89,6 +89,7 @@ use openbot_core::*;
 use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 /// The paired owner, as a channel member author and read-cursor owner.
 const OWNER_ID: &str = "owner";
@@ -544,14 +545,14 @@ fn channel_wire(stored: &Value) -> Option<Value> {
     };
     Some(json!({
         "id": id,
-        "name": truncate_chars(stored.get("name").and_then(Value::as_str).unwrap_or(""), 80),
-        "title": truncate_chars(stored.get("title").and_then(Value::as_str).unwrap_or(""), 120),
-        "instructions": truncate_chars(stored.get("instructions").and_then(Value::as_str).unwrap_or(""), 2_000),
+        "name": truncate_utf16(stored.get("name").and_then(Value::as_str).unwrap_or(""), 80),
+        "title": truncate_utf16(stored.get("title").and_then(Value::as_str).unwrap_or(""), 120),
+        "instructions": truncate_utf16(stored.get("instructions").and_then(Value::as_str).unwrap_or(""), 2_000),
         "members": members,
         "leadAgentId": lead_agent_id,
         "archived": stored.get("archived").and_then(Value::as_bool).unwrap_or(false),
         "revision": stored.get("revision").and_then(Value::as_u64).unwrap_or(0),
-        "createdAt": stored.get("createdAt").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| truncate_chars(s, 80)).unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string()),
+        "createdAt": stored.get("createdAt").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| truncate_utf16(s, 80)).unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string()),
     }))
 }
 
@@ -1016,7 +1017,8 @@ async fn command_save(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
         })
         .unwrap_or_default();
     let mut script = String::from("BEGIN IMMEDIATE;\n");
-    script.push_str(&format!(
+    let _ = write!(
+        script,
         "INSERT INTO projection_channels(channel_id, channel_json) VALUES ({}, {}) \
          ON CONFLICT(channel_id) DO UPDATE SET channel_json = excluded.channel_json;\n",
         sql_lit(channel_id),
@@ -1024,7 +1026,7 @@ async fn command_save(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
             &serde_json::to_string(&stored)
                 .map_err(|_| RpcError::host_error("cannot serialise the channel"))?
         )
-    ));
+    );
     let mut paused = 0usize;
     for mut task in tasks {
         let owner = task
@@ -1428,13 +1430,14 @@ async fn create_channel_message(
     let mut script = String::from("BEGIN IMMEDIATE;\n");
     let message_json = serde_json::to_string(&message)
         .map_err(|_| RpcError::host_error("cannot serialise the message"))?;
-    script.push_str(&format!(
+    let _ =
+        write!(script,
         "INSERT INTO projection_channel_messages(channel_id, message_id, sequence, message_json) \
          VALUES ({}, {}, {sequence}, {});\n",
         sql_lit(&channel_id),
         sql_lit(&message_id),
         sql_lit(&message_json)
-    ));
+    );
     // Supersede the resumed tasks' earlier agent messages.
     let resumed_ids: Vec<String> = resumed
         .iter()
@@ -1446,12 +1449,12 @@ async fn create_channel_message(
             .map(|id| sql_lit(id))
             .collect::<Vec<_>>()
             .join(", ");
-        script.push_str(&format!(
+        let _ = write!(script,
             "UPDATE projection_channel_messages SET message_json = json_set(message_json, '$.superseded', 1) \
              WHERE channel_id = {} AND json_extract(message_json, '$.taskId') IN ({list}) \
                AND json_extract(message_json, '$.author.kind') = 'agent';\n",
             sql_lit(&channel_id)
-        ));
+        );
     }
     for task in &tasks {
         let id = task.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1463,12 +1466,12 @@ async fn create_channel_message(
         {
             script.push_str(&requeue_task_sql(task)?);
         } else {
-            script.push_str(&format!(
+            let _ = write!(script,
                 "INSERT INTO projection_channel_tasks(task_id, channel_id, task_json) VALUES ({}, {}, {});\n",
                 sql_lit(id),
                 sql_lit(&channel_id),
                 sql_lit(&json)
-            ));
+            );
         }
     }
     let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
@@ -1482,7 +1485,7 @@ async fn create_channel_message(
     if let Some(spec) = run_spec {
         let run_id = new_uuid();
         let now = now_rfc3339_millis();
-        script.push_str(&format!(
+        let _ = write!(script,
             "INSERT INTO projection_channel_routine_runs \
              (run_id, routine_id, channel_id, trigger_id, run_kind, scheduled_for, routine_name, instruction, \
               request_message_id, status, error, created_at, updated_at, last_event_sequence) \
@@ -1498,7 +1501,7 @@ async fn create_channel_message(
             sql_lit(&message_id),
             sql_lit(&now),
             sql_lit(&now)
-        ));
+        );
         run = Some(json!({
             "id": run_id,
             "channelId": channel_id,
@@ -2101,7 +2104,64 @@ async fn load_routine(
 
 /// The next run of a schedule in its timezone, or a 400 when the schedule
 /// or the timezone is invalid (validated the way the agent routines do).
+/// Reject an `advanced` schedule whose fields are out of range instead
+/// of letting the core cron builder accept-and-truncate them
+/// (`months: [257]` used to become month 1, `days: [300]` day 44,
+/// `every 90 minutes` silently `*/59`): a wrong-month cron stored
+/// without an error is worse than a 400. Other kinds are already
+/// range-checked by the core; only `advanced` casts `as u8` / caps
+/// with `min`. (Durable fix belongs in the core builder; this guard
+/// keeps every save path in this crate honest.)
+fn validate_advanced_schedule(schedule: &Value) -> Result<(), RpcError> {
+    if schedule.get("kind").and_then(Value::as_str) != Some("advanced") {
+        return Ok(());
+    }
+    let bad = |field: &str| invalid_request(&format!("schedule.{field} is invalid"));
+    let list_in = |value: &Value, key: &str, range: std::ops::RangeInclusive<u64>| {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|items| {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| item.as_u64().is_some_and(|n| range.contains(&n)))
+            })
+            .map(|_| ())
+            .ok_or_else(|| bad(key))
+    };
+    list_in(schedule, "months", 1..=12)?;
+    let days = schedule.get("days").ok_or_else(|| bad("days"))?;
+    match days.get("kind").and_then(Value::as_str) {
+        Some("every-day") => {}
+        Some("days-of-week") => list_in(days, "days", 0..=6)?,
+        Some("days-of-month") => list_in(days, "days", 1..=31)?,
+        _ => return Err(bad("days.kind")),
+    }
+    let time = schedule.get("time").ok_or_else(|| bad("time"))?;
+    match time.get("kind").and_then(Value::as_str) {
+        Some("at-time") => {}
+        Some("every") => {
+            let amount = time
+                .get("amount")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| bad("time.amount"))?;
+            let max = match time.get("unit").and_then(Value::as_str) {
+                Some("minutes") => 59,
+                Some("hours") => 23,
+                _ => return Err(bad("time.unit")),
+            };
+            if !(1..=max).contains(&amount) {
+                return Err(bad("time.amount"));
+            }
+        }
+        _ => return Err(bad("time.kind")),
+    }
+    Ok(())
+}
+
 fn routine_next_run(schedule: &Value, timezone: &str) -> Result<String, RpcError> {
+    validate_advanced_schedule(schedule)?;
     let next = openbot_core::routines::next_occurrence(schedule, timezone, chrono::Utc::now())
         .map_err(|_| invalid_request("the routine schedule is invalid"))?;
     Ok(rfc3339_millis(next))
@@ -2262,23 +2322,24 @@ pub async fn update_routine(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
         sets.push(format!("active = {}", if active { "1" } else { "0" }));
     }
     sets.push(format!("updated_at = {}", sql_lit(&now)));
-    script.push_str(&format!(
+    let _ =
+        write!(script,
         "UPDATE projection_channel_routines SET {} WHERE routine_id = {} AND channel_id = {};\n",
         sets.join(", "),
         sql_lit(&routine_id),
         sql_lit(&channel_id)
-    ));
+    );
     if let Some(schedule) = &schedule {
         let schedule_json = serde_json::to_string(schedule)
             .map_err(|_| RpcError::host_error("cannot serialise the schedule"))?;
-        script.push_str(&format!(
+        let _ = write!(script,
             "UPDATE projection_channel_routine_triggers SET schedule_json = {}, next_run_at = {}, updated_at = {} \
              WHERE routine_id = {};\n",
             sql_lit(&schedule_json),
             sql_lit(next_run_at.as_ref().unwrap()),
             sql_lit(&now),
             sql_lit(&routine_id)
-        ));
+        );
     }
     script.push_str("COMMIT;\n");
     channel_exec(ctx, &script).await?;
@@ -2616,10 +2677,11 @@ async fn run_channel_turn(
             .get("mimeType")
             .and_then(Value::as_str)
             .unwrap_or("application/octet-stream");
-        listing.push_str(&format!(
+        let _ = write!(
+            listing,
             "- {name} ({mime}): {}\n",
             staged.path.to_string_lossy()
-        ));
+        );
     }
     let prompt_text = if listing.is_empty() {
         instruction
@@ -2785,13 +2847,13 @@ async fn complete_channel_task(
             .unwrap_or("")
             .to_string();
         let reply_json = serde_json::to_string(&reply_message).unwrap_or_default();
-        script.push_str(&format!(
+        let _ = write!(script,
             "INSERT INTO projection_channel_messages(channel_id, message_id, sequence, message_json) \
              VALUES ({}, {}, {sequence}, {});\n",
             sql_lit(channel_id),
             sql_lit(&reply_id),
             sql_lit(&reply_json)
-        ));
+        );
     }
     let revision = task.get("revision").and_then(Value::as_u64).unwrap_or(0);
     if let Some(map) = task.as_object_mut() {
@@ -2806,7 +2868,8 @@ async fn complete_channel_task(
         script.push_str(&sql);
     }
     if !request_message_id.is_empty() {
-        script.push_str(&format!(
+        let _ =
+            write!(script,
             "UPDATE projection_channel_routine_runs SET status = {}, error = {}, updated_at = {} \
              WHERE request_message_id = {} AND status IN ('queued', 'running');\n",
             sql_lit(run_status),
@@ -2816,7 +2879,7 @@ async fn complete_channel_task(
             },
             sql_lit(&now_rfc3339_millis()),
             sql_lit(request_message_id)
-        ));
+        );
     }
     if let Ok(Some(mut stored)) = load_channel_json(ctx, channel_id).await {
         let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
@@ -3110,6 +3173,34 @@ mod tests {
     use super::*;
     use openbot_core::acp::Acp;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn advanced_schedule_out_of_range_is_rejected_not_truncated() {
+        let ok = json!({"kind": "advanced", "months": [1, 12],
+            "days": {"kind": "days-of-month", "days": [1, 31]},
+            "time": {"kind": "every", "amount": 59, "unit": "minutes"}});
+        assert!(validate_advanced_schedule(&ok).is_ok());
+        assert!(validate_advanced_schedule(&json!({"kind": "daily", "time": "09:00"})).is_ok());
+        for bad in [
+            json!({"kind": "advanced", "months": [257],
+                "days": {"kind": "every-day"}, "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [0],
+                "days": {"kind": "every-day"}, "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "days-of-month", "days": [300]},
+                "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "days-of-week", "days": [7]},
+                "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "every-day"},
+                "time": {"kind": "every", "amount": 90, "unit": "minutes"}}),
+            json!({"kind": "advanced", "months": [],
+                "days": {"kind": "every-day"}, "time": {"kind": "at-time", "time": "09:00"}}),
+        ] {
+            assert!(validate_advanced_schedule(&bad).is_err(), "{bad}");
+        }
+    }
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
