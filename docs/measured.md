@@ -135,7 +135,7 @@ untouched — this is the 201 MB the host process was costing.
 
 ## Rust host completeness (2026-12-11)
 
-Recount at HEAD `6918574`, fork pinned at `7ca17a9b41`, with the guard's own
+Recount at HEAD `5a19c06`, fork pinned at `7ca17a9b41`, with the guard's own
 method (`scripts/check-capability-routes.py` applied to `dispatch_part1`–`4`
 in `crates/openbot-rpc/src/rpc.rs`; the guard counts distinct (method,
 path-template) pairs and attributes contract routes to capabilities from
@@ -143,15 +143,27 @@ path-template) pairs and attributes contract routes to capabilities from
 
 | What | Count |
 |---|---|
-| Capabilities advertised (`GET /v1/compatibility`) | 140 |
-| Dispatch match arms in `dispatch_part1`–`4` | 502 |
-| (method, path-template) pairs served | 685 (684 distinct — one duplicate pair) |
-| Distinct contract routes served | **539 / 587 (91.8%)** |
-| Distinct contract routes served, counting multi-capability files | 582 / 630 (92.4%) |
-| v1 codecs fully dispatched | **183 / 195 (93.8%)** |
+| Capabilities advertised (`GET /v1/compatibility`) | 145 |
+| Dispatch match arms in `dispatch_part1`–`4` | 506 |
+| (method, path-template) pairs served | 713 (713 distinct — no duplicate pair; the duplicate from the `6918574` recount was removed by round-3 D3) |
+| Distinct contract routes served | **568 / 587 (96.8%)** |
+| Distinct contract routes served, counting multi-capability files | 611 / 630 (97.0%) |
+| v1 codecs fully dispatched | **191 / 195 (97.9%)** |
 
-Of the 140 advertised capabilities, 127 end in `-v1` and 13 do not (10
+Of the 145 advertised capabilities, 132 end in `-v1` and 13 do not (10
 markers plus `local-providers`, `local-providers-v2`, `local-providers-v3`).
+
+Round 3 vs the pre-round-3 recount at HEAD `6918574` (same day, same method):
++5 advertised capabilities (the five real-capability ports —
+`browsing-memory-v1`, `memory-review-v1`, `claude-user-setup-v1`,
+`shared-tables-v1`, `feedback-withdraw-v1` — 9 routes), +29 distinct contract
+routes served (568 vs 539), +8 v1 codecs fully dispatched (191 vs 183), and
+the guard now checks 246 routes (was 237). The 4 v1 codecs still not fully
+dispatched are the out-of-scope instance-transfer family
+(`instance-transfer-v1`, `instance-transfer-chunks-v1`,
+`instance-transfer-full-copy-v1`) plus `watch-relay-v1`; the remaining 19
+unserved single-capability routes are those 4 plus `telegram` (3 routes) and
+`watch-relay` (1 route).
 
 Retired denominators: 749 routes and 294 v1 codecs do not reproduce with the
 guard's method. The old 274 counted 79 capabilities whose routes were never

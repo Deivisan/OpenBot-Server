@@ -21,10 +21,10 @@ Measured against the Bun host on the same machine and workload (see
 
 ## Status (2026-12-11)
 
-Measured 2026-12-11 at HEAD `6918574` (fork pinned @ `7ca17a9b41`): **140
-capabilities advertised** in `GET /v1/compatibility`, **539 of 587** distinct
-contract routes served (91.8%), **183 of 195** v1 codecs fully dispatched
-(93.8%). No daily-use / every-screen percentage is published anymore — the old
+Measured 2026-12-11 at HEAD `5a19c06` (fork pinned @ `7ca17a9b41`): **145
+capabilities advertised** in `GET /v1/compatibility`, **568 of 587** distinct
+contract routes served (96.8%), **191 of 195** v1 codecs fully dispatched
+(97.9%). No daily-use / every-screen percentage is published anymore — the old
 "85% / 63%" (and "~90% / ~75%") had no reproducible measurement. The full
 measured table lives in the root [`README.md`](../../README.md#completion),
 including the retired figures.
@@ -36,7 +36,7 @@ those landed in the 2026-12-08 Rust 100% migration; the per-area percentages
 from that date were retired with the rest of the unmeasured figures. The "294"
 denominator does not reproduce: the 2026-12-11 recount with the guard's method
 gives 195 v1 codecs with attributable routes — the contracts declare 306 `-v1`
-names in total — and 183 of those 195 fully dispatched (93.8%). See "Rust host
+names in total — and 191 of those 195 fully dispatched (97.9%). See "Rust host
 completeness (2026-12-11)" in the root [`docs/measured.md`](../../docs/measured.md).)
 
 ## What it implements

@@ -2,11 +2,11 @@
 
 State at 2026-12-11 (Rust 100% migration landed, round 2 landed): the remote path is complete and
 validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
-queue), the gate is green, and the host advertises **140 capabilities** in
+queue), the gate is green, and the host advertises **145 capabilities** in
 `GET /v1/compatibility` (`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`),
-serving **539 of 587** distinct contract routes (**91.8%**) and fully dispatching
-**183 of 195** v1 codecs with attributed routes (**93.8%**) — measured 2026-12-11 at
-HEAD `6918574` against the pinned fork @ `7ca17a9b41` (method in
+serving **568 of 587** distinct contract routes (**96.8%**) and fully dispatching
+**191 of 195** v1 codecs with attributed routes (**97.9%**) — measured 2026-12-11 at
+HEAD `5a19c06` against the pinned fork @ `7ca17a9b41` (method in
 [`README.md`](README.md#completion)). No daily-use / every-screen percentage is
 published anymore: the old "~90% / ~75%" had no reproducible measurement (see
 [`README.md`](README.md#superseded-figures)).
@@ -151,14 +151,14 @@ producer, see `792992f`.)
 
 The remaining unadvertised capability files belong to families still in progress
 (channels/push, desktop/browser/protocol, CRM/email/workflows/credits/mailbox — lanes
-running) or to refused families (marketplace install/publish, browsing memory, claude
-setup, memory review, shared tables, events/webhooks, feedback). Local servers, audit,
+running) or to refused families (marketplace install/publish, events/webhooks,
+feedback). Local servers, audit,
 safe mode and connectors left this list on 2026-12-08 — they are served now (HA-4, HA-6,
 HA-8, routes-400-fix). Round 2 delivered the bulk of the in-progress families
 (connectors, sign-in relay/OAuth, import/export/transfer, workflows media/CRM/email,
-host/misc/provider — 126 new dispatch arms); what is left unserved is 48 routes in 15
+host/misc/provider — 126 new dispatch arms); what is left unserved is 19 routes in 6
 capabilities with zero routes served, all unadvertised (measured 2026-12-11 at HEAD
-`6918574`, same guard method as `README.md`).
+`5a19c06`, same guard method as `README.md`).
 
 ## P2 — providers and host admin — REVERSED (2026-12-08, Rust 100%)
 
@@ -239,12 +239,12 @@ when it is cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
 before the merge — the same rule that produced `72fc9a7`.
 
-| Measure | Now (2026-12-11, 140 capabilities) |
+| Measure | Now (2026-12-11, 145 capabilities) |
 |---|---|
-| Capabilities advertised in `GET /v1/compatibility` | 140 (127 `-v1` names + 13 non-`-v1`: 10 markers + `local-providers`, `local-providers-v2`, `local-providers-v3`) |
-| Dispatch arms (`dispatch_part1`–`4`) | 502 match arms → 685 (method, path) pairs, 684 distinct |
-| Contract routes served | 539 / 587 distinct (91.8%); 582 / 630 (92.4%) counting multi-capability files |
-| v1 codecs fully dispatched | 183 / 195 with attributed routes (93.8%) |
+| Capabilities advertised in `GET /v1/compatibility` | 145 (132 `-v1` names + 13 non-`-v1`: 10 markers + `local-providers`, `local-providers-v2`, `local-providers-v3`) |
+| Dispatch arms (`dispatch_part1`–`4`) | 506 match arms → 713 (method, path) pairs, 713 distinct |
+| Contract routes served | 568 / 587 distinct (96.8%); 611 / 630 (97.0%) counting multi-capability files |
+| v1 codecs fully dispatched | 191 / 195 with attributed routes (97.9%) |
 | Useful coverage | ~50–55% (estimate from 2026-12-08, not re-measured; the served percentage now counts honest-400/empty-shape routes as served) |
 
 The "After P2" column is gone: P2 was reversed on 2026-12-08 (Rust 100%) and its target is

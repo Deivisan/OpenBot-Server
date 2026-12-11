@@ -121,17 +121,22 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **140 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código,
-  **confirmado por recontagem em 2026-12-11** no HEAD `6918574`: 140 entradas únicas
-  no array de `GET /v1/compatibility`, sem duplicata); 127 são nomes terminados em
+- Rust — **145 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código,
+  **confirmado por recontagem em 2026-12-11** no HEAD `5a19c06`: 145 entradas únicas
+  no array de `GET /v1/compatibility`, sem duplicata); 132 são nomes terminados em
   `-v1` e 13 não têm o sufixo `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`,
   `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`,
   `conversation-unread`, `agent-activity` — mais `local-providers`,
-  `local-providers-v2`, `local-providers-v3`). Destas 140, **109 têm rotas de codec
+  `local-providers-v2`, `local-providers-v3`). Destas 145, **114 têm rotas de codec
   atribuíveis nos contracts do fork pinado** e **31 não têm** (os 10 markers + 21
   nomes `-v1` cujas rotas vivem em arquivos multi-capability ou são host-only).
+  As 5 a mais que na recontagem anterior são as da rodada 3
+  (`browsing-memory-v1`, `memory-review-v1`, `claude-user-setup-v1`,
+  `shared-tables-v1`, `feedback-withdraw-v1`).
   O desdobramento antigo "114 nomes v1 estritos + 31 markers" (soma 145)
-  **não se reproduz** e foi corrigido por esta contagem. Array em
+  **não se reproduz** — o desdobramento real é 132 nomes `-v1` + 13 sem `-v1`;
+  o total 145 agora coincide com a soma antiga por acaso, não pelo desdobramento.
+  Array em
   `crates/openbot-rpc/src/rpc.rs`. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
   `agent-plan-card-v1`, `routine-recovery-v1`, flow-stop/run-command/pause-reasons/
@@ -155,15 +160,15 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   `dispatch_part1`–`4`, então rodado como estava ele encontrava **0 arms servidos**
   e reportava 222 FAILs espúrios. O fix landed em `b7cad08` (o guarda agora lê as
   quatro partes e endurece contra falso-positivo) e o guarda **passa** neste HEAD
-  (140 capabilities, 237 rotas).
+  (145 capabilities, 246 rotas).
   **Completude medida (2026-12-08)**: rotas presentes 526/749 (70,2%), codecs v1
   totalmente despachados 146/294 (49,7%) e cobertura útil estimada em ~50–55%
   descontando os ~140–150 pares honest-400.
-  **Recontagem (2026-12-11, HEAD `6918574`, fork pinado `7ca17a9b41`)**: 502 match
-  arms em `dispatch_part1`–`4` → 685 pares (método, path-template), 684
-  distintos; rotas de contrato atendidas **539/587 distintas (91,8%)** (582/630,
-  92,4%, contando os arquivos multi-capability); codecs v1
-  totalmente despachados **183/195 com rotas atribuídas (93,8%)** — os denominadores
+  **Recontagem (2026-12-11, HEAD `5a19c06`, fork pinado `7ca17a9b41`)**: 506 match
+  arms em `dispatch_part1`–`4` → 713 pares (método, path-template), 713
+  distintos; rotas de contrato atendidas **568/587 distintas (96,8%)** (611/630,
+  97,0%, contando os arquivos multi-capability); codecs v1
+  totalmente despachados **191/195 com rotas atribuídas (97,9%)** — os denominadores
   **749 e 294 não se reproduzem** com o método do próprio guarda, e o antigo **274**
   contava 79 capabilities sem rota parseada (o certo é 195 codecs v1 com rotas
   atribuídas; os contracts declaram 306 nomes `-v1` no total).
