@@ -73,6 +73,23 @@ arquivos e próximo passo.
     Bun emite no completed (ex.: `conversation`/delta final
     reconciliável sem reload) vs o trio do Go; se houver diferença de
     contrato, portar a emissão — sem diferença, fecha como bug do app.
+  - **Comparativo feito (2026-12-10 23:16, fork `turn-lifecycle.ts`)**:
+    o Bun emite `emitConversation(snapshot, "turn.completed",
+    {turnId, status})` **antes** do evento `turn-completed`
+    (linha 3927→3944; idem interrupted 4295→4303) e `emitConversation`
+    durante o streaming todo. O Go emite **zero `conversation`** no
+    turno (só deltas + `sync-changes`/snapshot/completed). Hipótese de
+    trabalho: sem o snapshot `conversation` final, o app só reconcilia
+    via reload — daí o pulo de scroll e a atividade presa. **Próxima
+    implementação**: portar a emissão `conversation` no completion do
+    Go (e checar o streaming), reaplicando o teste do virtual-display.
+  - **Tour hands-off no virtual-display (2026-12-10 23:15, turno
+    `e10f253b…`)** reproduziu o B2 sem o dono tocar no aparelho:
+    resposta renderizou 23:15:54, mas "Pensando…" + botão parar presos
+    em 23:16:06 (host completed 23:15:51). Nesta rodada o pulo pro
+    topo **não** ocorreu (teclado aberto durante todo o turno) —
+    correlação a observar: na captura das 23:04 (teclado fechado no
+    completion) o pulo ocorreu 1–2s após o completed.
 - **Sintoma**: ao enviar, o chat "sobe pra cima totalmente" e fica piscando;
   a mensagem enviada some por um instante; ao descer reaparece; a cada passo
   do agente a tela volta ao topo. Depois responde e o cartão de tarefas
