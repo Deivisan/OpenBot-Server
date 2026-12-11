@@ -2,35 +2,25 @@
 //!
 //! Channels/connectors are out of scope for this host (ROADMAP P2): there
 //! is no WhatsApp, GitHub, Slack/Discord/Telegram, 1Password or Bitwarden
-//! connector here, so every status probe is honestly disconnected. The
-//! probes are rare (1x each in the 2026-12-08 measurement) but the client
-//! retries them, so answering in contract shape keeps the sync burst quiet.
+//! connector here, and no connector subsystem at all. Every route — reads
+//! included — answers an honest 400 `connectorsUnsupported` (round 3,
+//! R3-B1), mirroring the Bun headless host, whose guard is identical in
+//! every connector route file and runs before `readJson`.
 //!
-//! WhatsApp has no `status` route: the app probes link state instead
-//! (`POST /v1/admin/connectors/whatsapp/link/state`), answered with the
-//! idle shape (`{"status": "idle", ...}`).
-//!
-//! Two honest answers, split by whether the route needs an engine:
-//!
-//! * Reads whose true answer on a host with no connector configured is
-//!   the empty shape (`overview`, `groups`, the per-number lists,
-//!   `github/repositories`, `discord/access`, `discord/roles`) answer
-//!   200 in contract shape. No engine is needed to know nothing is
-//!   connected.
-//! * Every flow/mutation (`link/start`, `connect`, `disconnect`,
-//!   `reconnect`, `enabled`, `orchestrator`, sender/request/own-number
-//!   writes, the per-number `update`s, `access/update`) refuses with an
-//!   honest 400 from the per-connector `*_unavailable()` below: there is
-//!   no WhatsApp link engine (no QR/pairing), no GitHub OAuth flow, no
-//!   messaging bot token, no Discord guild access and no vault access to
-//!   run them against. The Bun headless host has no connector code at
-//!   all (`packages/server-headless/src` has no `connectors` match), so
-//!   it refuses these too; the desktop server implements them for real.
+//! The 200 empty shapes this module used to answer (disconnected status,
+//! idle link state, empty overview/groups/numbers/repositories/access/
+//! roles) imitated the wrong host: on the desktop the subsystem exists
+//! even with zero connectors configured, so the reads return the real
+//! empty shape there; on a headless host the subsystem does not exist.
+//! Keeping reads at 200 while flows were 400 was a split with no
+//! counterpart in the Bun headless host, so the reads now refuse exactly
+//! like the flows — checked before the body is ever inspected, so no
+//! token or credential from a rejected body is ever read.
 //!
 //! None of these is an announced capability: a client that does not see
 //! them will not offer connector UI for connectors that can never
-//! connect. The routes exist and are unit-tested so the contract shapes
-//! are pinned.
+//! connect. The routes exist and are unit-tested so the 400 contract is
+//! pinned.
 //!
 //! Shapes confirmed against `packages/contracts` (fork-recon §2.4):
 //! `connectors-v1.ts` (github status, repositories, messaging),
@@ -47,59 +37,16 @@
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
-use serde_json::{json, Value};
 
-/// Codec-shaped answer: the named connector is not configured on this
-/// host, so the contract's disconnected shape for that connector.
-pub async fn status(ctx: &Ctx, body: &Value, name: &str) -> Result<Value, RpcError> {
-    let _ = ctx;
-    if !body.is_object() {
-        return Err(invalid_request("connector status body must be an object"));
-    }
-    match name {
-        "github" => Ok(json!({
-            "available": false,
-            "state": "disconnected",
-            "login": null,
-            "avatarUrl": null,
-            "userCode": null,
-            "verificationUri": null,
-            "error": null,
-            "installUrl": null,
-            "revokeUrl": null,
-        })),
-        "onepassword" => Ok(json!({
-            "state": "disconnected",
-            "vaultNames": [],
-            "loginCount": null,
-            "error": null,
-        })),
-        "bitwarden" => Ok(json!({
-            "state": "disconnected",
-            "serverUrl": null,
-            "error": null,
-        })),
-        _ => Err(invalid_request("unknown connector")),
-    }
-}
-
-/// Codec-shaped answer: WhatsApp link state — no link on this host, so
-/// the idle shape. WhatsApp has no `status` route; the app probes
-/// `link/state` instead.
-pub async fn link_state(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    if !body.is_object() {
-        return Err(invalid_request(
-            "whatsapp link state body must be an object",
-        ));
-    }
-    Ok(json!({
-        "status": "idle",
-        "qr": null,
-        "code": null,
-        "workspaceId": null,
-        "error": null,
-    }))
+/// The single answer of every connector read on this host (status probes,
+/// link state, overview, groups, the per-number lists, repositories,
+/// Discord access/roles): 400 `invalid_request`, in the spirit of the Bun
+/// `error.team.connectorsUnsupported` message — this server cannot manage
+/// its connections from here. The body is never inspected: the subsystem
+/// check comes before any parse, as in `bitwarden_unavailable()` /
+/// `onepassword_unavailable()` below.
+pub fn connectors_unavailable() -> RpcError {
+    invalid_request("connectors are unavailable on this host")
 }
 
 /// WhatsApp is unavailable on this host: no WhatsApp link engine — no
@@ -141,71 +88,6 @@ pub fn bitwarden_unavailable() -> RpcError {
 /// never stored: the request body is rejected before any field is read.
 pub fn onepassword_unavailable() -> RpcError {
     invalid_request("onepassword connector is unavailable on this host")
-}
-
-/// Codec-shaped answer: WhatsApp overview — no WhatsApp connector is
-/// configured on this host, so there are no connections and no accounts.
-pub async fn whatsapp_overview(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    if !body.is_object() {
-        return Err(invalid_request("whatsapp overview body must be an object"));
-    }
-    Ok(json!({"connections": [], "accounts": []}))
-}
-
-/// Codec-shaped answer: WhatsApp groups — no WhatsApp workspace exists
-/// on this host, so there are no groups to list.
-pub async fn whatsapp_groups(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    if !body.is_object() {
-        return Err(invalid_request("whatsapp groups body must be an object"));
-    }
-    Ok(json!({"groups": []}))
-}
-
-/// Codec-shaped answer: the per-number WhatsApp lists
-/// (`every-message`, `read-only`, `status-reactions`, `working-message`)
-/// — no WhatsApp number is configured on this host, so every list is
-/// empty. One handler serves all four routes; they share the
-/// `{numbers: []}` shape.
-pub async fn whatsapp_numbers(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    if !body.is_object() {
-        return Err(invalid_request("whatsapp numbers body must be an object"));
-    }
-    Ok(json!({"numbers": []}))
-}
-
-/// Codec-shaped answer: GitHub repositories — no GitHub connector is
-/// configured on this host, so there are no repositories.
-pub async fn github_repositories(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    if !body.is_object() {
-        return Err(invalid_request(
-            "github repositories body must be an object",
-        ));
-    }
-    Ok(json!({"repositories": [], "total": 0}))
-}
-
-/// Codec-shaped answer: Discord access — no Discord workspace exists on
-/// this host, so no role is allowed.
-pub async fn discord_access(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    if !body.is_object() {
-        return Err(invalid_request("discord access body must be an object"));
-    }
-    Ok(json!({"allowedRoles": []}))
-}
-
-/// Codec-shaped answer: Discord roles — no Discord workspace exists on
-/// this host, so there are no roles to list.
-pub async fn discord_roles(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    if !body.is_object() {
-        return Err(invalid_request("discord roles body must be an object"));
-    }
-    Ok(json!({"roles": []}))
 }
 
 // ---------------------------------------------------------------------------
@@ -258,88 +140,30 @@ mod tests {
         only_rpc_frame(&handle_text(ctx, "rpc", &request.to_string()).await)
     }
 
-    fn result_body(frame: &Value) -> &Value {
-        assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
-        &frame["result"]["body"]
-    }
-
-    /// (route, expected honest-disconnected body) for every route here.
-    /// WhatsApp has no `status` route; the app probes `link/state`.
-    const CASES: [(&str, &str); 4] = [
-        (
-            "/v1/admin/connectors/github/status",
-            r#"{"available": false, "state": "disconnected", "login": null, "avatarUrl": null, "userCode": null, "verificationUri": null, "error": null, "installUrl": null, "revokeUrl": null}"#,
-        ),
-        (
-            "/v1/admin/connectors/onepassword/status",
-            r#"{"state": "disconnected", "vaultNames": [], "loginCount": null, "error": null}"#,
-        ),
-        (
-            "/v1/admin/connectors/bitwarden/status",
-            r#"{"state": "disconnected", "serverUrl": null, "error": null}"#,
-        ),
-        (
-            "/v1/admin/connectors/whatsapp/link/state",
-            r#"{"status": "idle", "qr": null, "code": null, "workspaceId": null, "error": null}"#,
-        ),
-    ];
-
-    /// (route, request body, expected 200 body) for the new reads whose
-    /// honest answer on a host with no connector configured is the empty
-    /// shape. One entry per route.
-    const READ_CASES: [(&str, &str, &str); 10] = [
-        (
-            "/v1/admin/connectors/whatsapp/overview",
-            r#"{}"#,
-            r#"{"connections": [], "accounts": []}"#,
-        ),
-        (
-            "/v1/admin/connectors/whatsapp/groups",
-            r#"{"workspaceId": "ws-test"}"#,
-            r#"{"groups": []}"#,
-        ),
-        (
-            "/v1/admin/connectors/whatsapp/every-message",
-            r#"{}"#,
-            r#"{"numbers": []}"#,
-        ),
-        (
-            "/v1/admin/connectors/whatsapp/read-only",
-            r#"{}"#,
-            r#"{"numbers": []}"#,
-        ),
-        (
-            "/v1/admin/connectors/whatsapp/status-reactions",
-            r#"{}"#,
-            r#"{"numbers": []}"#,
-        ),
-        (
-            "/v1/admin/connectors/whatsapp/working-message",
-            r#"{}"#,
-            r#"{"numbers": []}"#,
-        ),
-        (
-            "/v1/admin/connectors/github/repositories",
-            r#"{}"#,
-            r#"{"repositories": [], "total": 0}"#,
-        ),
-        (
-            "/v1/admin/connectors/discord/access",
-            r#"{"workspaceId": "ws-test"}"#,
-            r#"{"allowedRoles": []}"#,
-        ),
-        (
-            "/v1/admin/connectors/discord/roles",
-            r#"{"workspaceId": "ws-test"}"#,
-            r#"{"roles": []}"#,
-        ),
-        // `messaging/overview` is served by `admin_lists` but belongs to
-        // this capability group; pin its empty shape here too.
-        (
-            "/v1/admin/connectors/messaging/overview",
-            r#"{"platform": "discord"}"#,
-            r#"{"connections": []}"#,
-        ),
+    /// Every connector read (round 3, R3-B1): no connector subsystem on
+    /// this host, so each one is an honest 400 `invalid_request` with the
+    /// single `connectorsUnsupported` message — the status probes, the
+    /// WhatsApp link state (WhatsApp has no `status` route; the app
+    /// probes `link/state`), the overview/groups/per-number lists, the
+    /// GitHub repositories and the Discord access/roles reads. One entry
+    /// per route. The body is never inspected: a well-formed body and a
+    /// malformed one get the same 400.
+    /// (`messaging/overview` is NOT here: it is served by `admin_lists`,
+    /// not this module, and still answers its 200 empty shape.)
+    const READ_CASES: [&str; 13] = [
+        "/v1/admin/connectors/whatsapp/link/state",
+        "/v1/admin/connectors/github/status",
+        "/v1/admin/connectors/onepassword/status",
+        "/v1/admin/connectors/bitwarden/status",
+        "/v1/admin/connectors/whatsapp/overview",
+        "/v1/admin/connectors/whatsapp/groups",
+        "/v1/admin/connectors/whatsapp/every-message",
+        "/v1/admin/connectors/whatsapp/read-only",
+        "/v1/admin/connectors/whatsapp/status-reactions",
+        "/v1/admin/connectors/whatsapp/working-message",
+        "/v1/admin/connectors/github/repositories",
+        "/v1/admin/connectors/discord/access",
+        "/v1/admin/connectors/discord/roles",
     ];
 
     /// (route, request body) for the new flows: no engine on this host,
@@ -439,67 +263,39 @@ mod tests {
         ("/v1/admin/connectors/onepassword/disconnect", r#"{}"#),
     ];
 
+    /// Every connector read is the same honest 400 (R3-B1): no connector
+    /// subsystem on this host. The body is never inspected — a well-formed
+    /// body, a malformed one, and a body carrying a token/credential all
+    /// get the same 400, and no field is ever read from it.
     #[tokio::test]
-    async fn connector_status_answers_disconnected() {
-        let dir = scratch("connectors-status");
-        let ctx = ctx_for(&dir);
-
-        for (path, expected) in CASES {
-            let frame = rpc(&ctx, path, json!({})).await;
-            let expected: Value = serde_json::from_str(expected).expect("case is JSON");
-            assert_eq!(result_body(&frame).clone(), expected, "{path}: {frame}");
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn connector_status_rejects_malformed_body() {
-        let dir = scratch("connectors-400");
-        let ctx = ctx_for(&dir);
-
-        for (path, _) in CASES {
-            for body in [json!(null), json!([]), json!("x"), json!(7)] {
-                let frame = rpc(&ctx, path, body.clone()).await;
-                assert_eq!(
-                    frame["error"]["code"], "invalid_request",
-                    "{path} {body}: {frame}"
-                );
-                assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
-            }
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn connector_reads_answer_empty_shapes() {
-        let dir = scratch("connectors-reads");
-        let ctx = ctx_for(&dir);
-
-        for (path, request, expected) in READ_CASES {
-            let body: Value = serde_json::from_str(request).expect("case is JSON");
-            let frame = rpc(&ctx, path, body).await;
-            let expected: Value = serde_json::from_str(expected).expect("case is JSON");
-            assert_eq!(result_body(&frame).clone(), expected, "{path}: {frame}");
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn connector_reads_reject_malformed_body() {
+    async fn connector_reads_are_honest_400() {
         let dir = scratch("connectors-reads-400");
         let ctx = ctx_for(&dir);
 
-        for (path, _, _) in READ_CASES {
-            for body in [json!(null), json!([]), json!("x"), json!(7)] {
+        for path in READ_CASES {
+            for body in [
+                json!({}),
+                json!({"workspaceId": "ws-test"}),
+                json!(null),
+                json!([]),
+                json!("x"),
+                json!(7),
+                json!({"token": "token", "masterPassword": "pw"}),
+            ] {
                 let frame = rpc(&ctx, path, body.clone()).await;
                 assert_eq!(
                     frame["error"]["code"], "invalid_request",
                     "{path} {body}: {frame}"
                 );
                 assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
+                assert_eq!(
+                    frame["error"]["message"], "connectors are unavailable on this host",
+                    "{path} {body}: {frame}"
+                );
+                assert!(
+                    frame.get("result").is_none(),
+                    "{path} {body} must not claim success: {frame}"
+                );
             }
         }
 

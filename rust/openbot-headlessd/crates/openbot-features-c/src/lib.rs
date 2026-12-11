@@ -16,6 +16,7 @@ pub mod connectors;
 pub mod crm_email;
 pub mod custom_agents;
 pub mod custom_providers;
+pub mod honest_400;
 pub mod host_admin;
 pub mod host_surface;
 pub mod host_voice_model;

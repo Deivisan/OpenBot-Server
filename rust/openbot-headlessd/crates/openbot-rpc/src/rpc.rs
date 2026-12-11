@@ -126,6 +126,7 @@ use openbot_features_c::connectors;
 use openbot_features_c::crm_email;
 use openbot_features_c::custom_agents;
 use openbot_features_c::custom_providers;
+use openbot_features_c::honest_400;
 use openbot_features_c::host_admin;
 use openbot_features_c::host_surface;
 use openbot_features_c::host_voice_model;
@@ -1921,7 +1922,7 @@ async fn dispatch_part2(
         // `browser-permissions-v1`, `browser-http-sign-in-v1`,
         // `browser-element-notes-v1`, `browser-sign-in-v1`,
         // `browser-sign-in-storage-v1`, `browser-view`,
-        // `browser-secret-vault-v1`, `client-browser-v1`): the reads
+        // `client-browser-v1`): the reads
         // answer the empty shapes and every action refuses — this host has
         // no browser engine, mirroring the Bun headless host. None is
         // announced. See src/browser.rs.
@@ -1959,7 +1960,6 @@ async fn dispatch_part2(
         | ("POST", ["v1", "browser", "sign-in", "storage"])
         | ("POST", ["v1", "browser", "view", "sessions"])
         | ("DELETE", ["v1", "browser", "view", "sessions", _])
-        | ("POST", ["v1", "browser-secrets", "respond-and-save"])
         | ("POST", ["v1", "client-browser", "presence"])
         | ("POST", ["v1", "client-browser", "result"]) => Err(browser::unavailable()),
         // `computer-activity-v1`: no push service to notify, so no phone
@@ -4279,6 +4279,47 @@ async fn dispatch_part4(
         ("POST", ["v1", "browser-secrets", "respond-and-save"]) => {
             Err(secrets::browser_vault_unavailable())
         }
+        // Honest-400 zero-served capabilities (round 3, R3-A6–R3-A9): no
+        // producer on this host, so every route is an explicit 400 with
+        // the body never inspected. Deliberately not announced.
+        // See src/honest_400.rs.
+        // NEAR wallet (`near-wallet-v1`, 16 routes): no NEAR Intents
+        // SDK/gateway/passkey/encrypted state on this host.
+        ("POST", ["v1", "admin", "near-wallet", "v1", "status"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "create"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "set-budget"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "set-agents"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "renew-grant"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "freeze"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "unfreeze"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "deposit"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "save-rule"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "remove-rule"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "allow-payment"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "cancel-signing"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "check-backup"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "disconnect"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "signing-page"])
+        | ("POST", ["v1", "admin", "near-wallet", "v1", "signature"]) => {
+            Err(honest_400::near_wallet_unavailable())
+        }
+        // Context compaction (`context-compact-v1`, 2 routes): no
+        // compactor over a provider session on this host.
+        ("POST", ["v1", "agent-context", "compact"])
+        | ("POST", ["v1", "agent-context", "compact-task"]) => {
+            Err(honest_400::context_compact_unavailable())
+        }
+        // Host key rotation (`host-key-rotation-v1`, 1 route): no keystore
+        // on this host, so there is no key to rotate.
+        ("POST", ["v1", "admin", "host", "key", "rotate"]) => {
+            Err(honest_400::host_key_rotation_unavailable())
+        }
+        // Browser secret handoff (`browser-secret-handoff`, 1 route): no
+        // browser engine on this host, so there is never a pending secret
+        // request to answer.
+        ("POST", ["v1", "browser-secrets", "respond"]) => {
+            Err(honest_400::browser_secret_unavailable())
+        }
         // Host surface: host/personality (5) answers the stored response
         // style (default natural) and client/focus (2-3) is a POST answered
         // with the empty object because focus takes no action. Client/focus
@@ -4550,61 +4591,32 @@ async fn dispatch_part4(
             http_result(200, host_files::hosted_sites_remove(ctx, &body).await?),
             Vec::new(),
         )),
-        // Connector status (`POST /v1/admin/connectors/<name>/status`, 1
-        // probe each): answers each connector's honest disconnected shape
-        // because no connector is configured on this host; not an
-        // announced capability. WhatsApp has no `status` route — the app
-        // probes `link/state`, answered with the idle shape.
-        // See src/connectors.rs.
-        ("POST", ["v1", "admin", "connectors", "whatsapp", "link", "state"]) => Ok((
-            http_result(200, connectors::link_state(ctx, &body).await?),
-            Vec::new(),
-        )),
-        ("POST", ["v1", "admin", "connectors", "github", "status"]) => Ok((
-            http_result(200, connectors::status(ctx, &body, "github").await?),
-            Vec::new(),
-        )),
-        ("POST", ["v1", "admin", "connectors", "onepassword", "status"]) => Ok((
-            http_result(200, connectors::status(ctx, &body, "onepassword").await?),
-            Vec::new(),
-        )),
-        ("POST", ["v1", "admin", "connectors", "bitwarden", "status"]) => Ok((
-            http_result(200, connectors::status(ctx, &body, "bitwarden").await?),
-            Vec::new(),
-        )),
-        // Connector reads (`whatsapp-connector-v1` overview/groups, the
-        // four per-number lists, `connectors-v1` github/repositories,
-        // `discord-access-v1` access/roles): no connector is configured
-        // on this host, so the honest answer is the empty contract shape.
-        // Not announced capabilities — no flow behind them can run.
-        // See src/connectors.rs.
-        ("POST", ["v1", "admin", "connectors", "whatsapp", "overview"]) => Ok((
-            http_result(200, connectors::whatsapp_overview(ctx, &body).await?),
-            Vec::new(),
-        )),
-        ("POST", ["v1", "admin", "connectors", "whatsapp", "groups"]) => Ok((
-            http_result(200, connectors::whatsapp_groups(ctx, &body).await?),
-            Vec::new(),
-        )),
-        ("POST", ["v1", "admin", "connectors", "whatsapp", "every-message"])
+        // Connector reads (round 3, R3-B1): the Bun headless host has no
+        // connector subsystem at all, so its guard answers 400
+        // `error.team.connectorsUnsupported` for every connector route —
+        // reads included — before reading the body. The 200 empty shapes
+        // imitated the desktop host, where the subsystem exists even with
+        // zero connectors configured. This host has no connector
+        // subsystem either, so every read here is the same honest 400,
+        // checked before the body is ever inspected (no token or
+        // credential from a rejected body is ever read, as in
+        // `bitwarden_unavailable()` / `onepassword_unavailable()`).
+        // Not an announced capability. See src/connectors.rs.
+        ("POST", ["v1", "admin", "connectors", "whatsapp", "link", "state"])
+        | ("POST", ["v1", "admin", "connectors", "github", "status"])
+        | ("POST", ["v1", "admin", "connectors", "onepassword", "status"])
+        | ("POST", ["v1", "admin", "connectors", "bitwarden", "status"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "overview"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "groups"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "every-message"])
         | ("POST", ["v1", "admin", "connectors", "whatsapp", "read-only"])
         | ("POST", ["v1", "admin", "connectors", "whatsapp", "status-reactions"])
-        | ("POST", ["v1", "admin", "connectors", "whatsapp", "working-message"]) => Ok((
-            http_result(200, connectors::whatsapp_numbers(ctx, &body).await?),
-            Vec::new(),
-        )),
-        ("POST", ["v1", "admin", "connectors", "github", "repositories"]) => Ok((
-            http_result(200, connectors::github_repositories(ctx, &body).await?),
-            Vec::new(),
-        )),
-        ("POST", ["v1", "admin", "connectors", "discord", "access"]) => Ok((
-            http_result(200, connectors::discord_access(ctx, &body).await?),
-            Vec::new(),
-        )),
-        ("POST", ["v1", "admin", "connectors", "discord", "roles"]) => Ok((
-            http_result(200, connectors::discord_roles(ctx, &body).await?),
-            Vec::new(),
-        )),
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "working-message"])
+        | ("POST", ["v1", "admin", "connectors", "github", "repositories"])
+        | ("POST", ["v1", "admin", "connectors", "discord", "access"])
+        | ("POST", ["v1", "admin", "connectors", "discord", "roles"]) => {
+            Err(connectors::connectors_unavailable())
+        }
         // Connector flows (`whatsapp-connector-v1` link/connect/disconnect/
         // reconnect/enabled/orchestrator/senders/requests/own-number and
         // the four per-number updates, `connectors-v1` github connect/
@@ -8263,7 +8275,9 @@ mod tests {
         // removed from the array, this test fails and the audit must be
         // redone for it; if one is added, add its justification comment
         // and its name here. The three producer-less capabilities stay
-        // out: `context-compact-v1`, `ui-blocks-v1`, `queue-window-v1`.
+        // out: `context-compact-v1`, `ui-blocks-v1`, `queue-window-v1`,
+        // plus the round-3 honest-400 ones (`near-wallet-v1`,
+        // `host-key-rotation-v1`, `browser-secret-handoff`).
         // Round 3 added five producer-backed capabilities (R3-A1–R3-A5):
         // `browsing-memory-v1`, `memory-review-v1`,
         // `claude-user-setup-v1`, `shared-tables-v1`,
@@ -8338,7 +8352,15 @@ mod tests {
                 "{name} must stay announced: {capabilities:?}"
             );
         }
-        for name in ["context-compact-v1", "ui-blocks-v1", "queue-window-v1"] {
+        for name in [
+            "context-compact-v1",
+            "ui-blocks-v1",
+            "queue-window-v1",
+            // Round-3 honest-400 capabilities (R3-A6–R3-A9): no producer.
+            "near-wallet-v1",
+            "host-key-rotation-v1",
+            "browser-secret-handoff",
+        ] {
             assert!(
                 !announced(name),
                 "{name} must stay unannounced (no producer): {capabilities:?}"
