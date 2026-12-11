@@ -768,12 +768,10 @@ mod tests {
     }
 
     fn sqlite(dir: &Path, sql: &str) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "sqlite fixture: {sql}");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        if let Err(err) = conn.execute_batch(sql) {
+            panic!("fixture seed failed for {sql}: {err}");
+        }
     }
 
     fn seed_profiles(dir: &Path) {

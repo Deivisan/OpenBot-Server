@@ -383,20 +383,17 @@ mod tests {
     /// Two listed agents: the snapshot's `shown` counterpart, and the known
     /// ids of the 404 assertions.
     fn fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
-                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);\
-                 INSERT INTO projection_agents VALUES ('agent-2','t-2','opencode/x', \
-                 '2026-01-01T00:00:00.000Z',1,'{\"id\":\"agent-2\"}',0);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "agent access fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
+             '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);\
+             INSERT INTO projection_agents VALUES ('agent-2','t-2','opencode/x', \
+             '2026-01-01T00:00:00.000Z',1,'{\"id\":\"agent-2\"}',0);",
+        )
+        .expect("agent access fixture");
     }
 
     fn only_rpc_frame(frames: &[(String, String)]) -> Value {

@@ -475,43 +475,40 @@ mod tests {
     /// `projection_attachments` (metadata JSON in the app's shape) plus a
     /// third attachment only present in the message JSON.
     fn fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, \
-                 agent_id TEXT NOT NULL, title TEXT NOT NULL, active_turn_id TEXT, \
-                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
-                 last_event_sequence INTEGER NOT NULL);\
-                 CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, \
-                 message_id TEXT NOT NULL, turn_id TEXT, author TEXT NOT NULL, \
-                 status TEXT NOT NULL, item_type TEXT, created_at TEXT NOT NULL, \
-                 ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
-                 last_event_sequence INTEGER NOT NULL, PRIMARY KEY(thread_id, message_id));\
-                 CREATE TABLE projection_agent_threads (thread_id TEXT PRIMARY KEY, \
-                 agent_id TEXT NOT NULL);\
-                 CREATE TABLE projection_channel_contexts (thread_id TEXT PRIMARY KEY);\
-                 CREATE TABLE projection_attachments (attachment_id TEXT, \
-                 owner_kind TEXT, owner_id TEXT, name TEXT, path TEXT, \
-                 metadata_json TEXT, created_at TEXT, last_event_sequence INTEGER);\
-                 INSERT INTO projection_threads VALUES \
-                 ('t-1','agent-1','Chat',NULL,'2026-01-01T00:00:00.000Z',\
-                  '2026-01-02T00:00:00.000Z',2);\
-                 INSERT INTO projection_thread_messages VALUES \
-                 ('t-1','m-1','turn-1','user','completed',NULL, \
-                  '2026-01-01T00:00:00.000Z',1, \
-                  '{\"id\":\"m-1\",\"text\":\"files\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"attachments\":[{\"id\":\"att-3\",\"name\":\"notas.txt\",\"size\":12,\"kind\":\"file\",\"mimeType\":\"text/plain\",\"previewKind\":\"text\",\"previewUrl\":null}]}', \
-                  1);\
-                 INSERT INTO projection_attachments VALUES \
-                 ('att-1','thread-message','m-1','Relatorio.PDF','/tmp/a.pdf', \
-                  '{\"id\":\"att-1\",\"name\":\"Relatorio.PDF\",\"size\":42,\"kind\":\"file\",\"mimeType\":\"application/pdf\",\"previewKind\":\"pdf\",\"previewUrl\":null}', \
-                  '2026-01-02T00:00:00.000Z',1),\
-                 ('att-2','thread-message','m-1','foto.png','/tmp/b.png', \
-                  '{\"id\":\"att-2\",\"name\":\"foto.png\",\"size\":7,\"kind\":\"image\",\"mimeType\":\"image/png\",\"previewKind\":\"image\",\"previewUrl\":\"openbot-attachment://file/att-2\"}', \
-                  '2026-01-01T00:00:00.000Z',2);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "fixture db");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, \
+             agent_id TEXT NOT NULL, title TEXT NOT NULL, active_turn_id TEXT, \
+             created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, \
+             message_id TEXT NOT NULL, turn_id TEXT, author TEXT NOT NULL, \
+             status TEXT NOT NULL, item_type TEXT, created_at TEXT NOT NULL, \
+             ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL, PRIMARY KEY(thread_id, message_id));\
+             CREATE TABLE projection_agent_threads (thread_id TEXT PRIMARY KEY, \
+             agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_channel_contexts (thread_id TEXT PRIMARY KEY);\
+             CREATE TABLE projection_attachments (attachment_id TEXT, \
+             owner_kind TEXT, owner_id TEXT, name TEXT, path TEXT, \
+             metadata_json TEXT, created_at TEXT, last_event_sequence INTEGER);\
+             INSERT INTO projection_threads VALUES \
+             ('t-1','agent-1','Chat',NULL,'2026-01-01T00:00:00.000Z',\
+              '2026-01-02T00:00:00.000Z',2);\
+             INSERT INTO projection_thread_messages VALUES \
+             ('t-1','m-1','turn-1','user','completed',NULL, \
+              '2026-01-01T00:00:00.000Z',1, \
+              '{\"id\":\"m-1\",\"text\":\"files\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"attachments\":[{\"id\":\"att-3\",\"name\":\"notas.txt\",\"size\":12,\"kind\":\"file\",\"mimeType\":\"text/plain\",\"previewKind\":\"text\",\"previewUrl\":null}]}', \
+              1);\
+             INSERT INTO projection_attachments VALUES \
+             ('att-1','thread-message','m-1','Relatorio.PDF','/tmp/a.pdf', \
+              '{\"id\":\"att-1\",\"name\":\"Relatorio.PDF\",\"size\":42,\"kind\":\"file\",\"mimeType\":\"application/pdf\",\"previewKind\":\"pdf\",\"previewUrl\":null}', \
+              '2026-01-02T00:00:00.000Z',1),\
+             ('att-2','thread-message','m-1','foto.png','/tmp/b.png', \
+              '{\"id\":\"att-2\",\"name\":\"foto.png\",\"size\":7,\"kind\":\"image\",\"mimeType\":\"image/png\",\"previewKind\":\"image\",\"previewUrl\":\"openbot-attachment://file/att-2\"}', \
+              '2026-01-01T00:00:00.000Z',2);",
+        )
+        .expect("fixture db");
     }
 
     #[tokio::test]

@@ -628,58 +628,67 @@ mod tests {
     }
 
     fn db_query(dir: &Path, sql: &str) -> String {
-        let output = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .output()
-            .expect("sqlite3 query");
-        assert!(output.status.success(), "sqlite3 query failed: {sql}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        // Also used to seed rows: an INSERT script printed nothing on
+        // the old `sqlite3` CLI (callers assert `""`), so write scripts
+        // go through `execute_batch` and only reads return a scalar.
+        let head = sql.trim_start().to_ascii_lowercase();
+        if !(head.starts_with("select") || head.starts_with("with")) {
+            conn.execute_batch(sql).expect("fixture exec");
+            return String::new();
+        }
+        let value: rusqlite::types::Value = conn
+            .query_row(sql, [], |row| row.get(0))
+            .expect("fixture query");
+        match value {
+            rusqlite::types::Value::Integer(i) => i.to_string(),
+            rusqlite::types::Value::Real(f) => f.to_string(),
+            rusqlite::types::Value::Text(s) => s,
+            rusqlite::types::Value::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+            rusqlite::types::Value::Null => String::new(),
+        }
     }
 
     /// Two tasks for agent-1: `t-1` live (legacy id `task-1`, with one
     /// message), `t-2` archived. Mirrors the real registry schema.
     fn task_fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
-                 title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
-                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, message_id TEXT NOT NULL, \
-                 turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, item_type TEXT, \
-                 created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
-                 last_event_sequence INTEGER NOT NULL, group_start TEXT, group_first INTEGER, \
-                 group_id TEXT, turn_rank INTEGER, PRIMARY KEY(thread_id, message_id));\
-                 CREATE TABLE projection_agent_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
-                 legacy_task_id TEXT UNIQUE, origin TEXT NOT NULL, title TEXT NOT NULL, \
-                 title_source TEXT NOT NULL, outcome TEXT, error TEXT, created_at TEXT NOT NULL, \
-                 updated_at TEXT NOT NULL, archived_at TEXT, last_event_sequence INTEGER NOT NULL, \
-                 branch_source_thread_id TEXT, branch_source_message_id TEXT, \
-                 branch_through_message_id TEXT, routine_id TEXT);\
-                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
-                 '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);\
-                 INSERT INTO projection_threads VALUES ('t-1','agent-1','Viva',NULL,\
-                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',3);\
-                 INSERT INTO projection_threads VALUES ('t-2','agent-1','Arquivada',NULL,\
-                 '2025-12-01T00:00:00.000Z','2025-12-04T00:00:00.000Z',2);\
-                 INSERT INTO projection_thread_messages VALUES \
-                 ('t-1','m-1',NULL,'user','completed',NULL,'2026-01-01T00:00:00.000Z',1,\
-                 '{\"id\":\"m-1\",\"text\":\"oi\"}',1,NULL,NULL,NULL,NULL),\
-                 ('t-2','x-1',NULL,'user','completed',NULL,'2025-12-01T00:00:00.000Z',1,\
-                 '{\"id\":\"x-1\",\"text\":\"antes\"}',1,NULL,NULL,NULL,NULL);\
-                 INSERT INTO projection_agent_threads VALUES \
-                 ('t-1','agent-1','task-1','user','Viva','user',NULL,NULL,\
-                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',NULL,3,NULL,NULL,NULL,NULL),\
-                 ('t-2','agent-1',NULL,'user','Arquivada','user','completed',NULL,\
-                 '2025-12-01T00:00:00.000Z','2025-12-04T00:00:00.000Z','2025-12-05T00:00:00.000Z',2,NULL,NULL,NULL,NULL);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "task fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+             title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+             turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, item_type TEXT, \
+             created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL, group_start TEXT, group_first INTEGER, \
+             group_id TEXT, turn_rank INTEGER, PRIMARY KEY(thread_id, message_id));\
+             CREATE TABLE projection_agent_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+             legacy_task_id TEXT UNIQUE, origin TEXT NOT NULL, title TEXT NOT NULL, \
+             title_source TEXT NOT NULL, outcome TEXT, error TEXT, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, archived_at TEXT, last_event_sequence INTEGER NOT NULL, \
+             branch_source_thread_id TEXT, branch_source_message_id TEXT, \
+             branch_through_message_id TEXT, routine_id TEXT);\
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+             '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);\
+             INSERT INTO projection_threads VALUES ('t-1','agent-1','Viva',NULL,\
+             '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',3);\
+             INSERT INTO projection_threads VALUES ('t-2','agent-1','Arquivada',NULL,\
+             '2025-12-01T00:00:00.000Z','2025-12-04T00:00:00.000Z',2);\
+             INSERT INTO projection_thread_messages VALUES \
+             ('t-1','m-1',NULL,'user','completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+             '{\"id\":\"m-1\",\"text\":\"oi\"}',1,NULL,NULL,NULL,NULL),\
+             ('t-2','x-1',NULL,'user','completed',NULL,'2025-12-01T00:00:00.000Z',1,\
+             '{\"id\":\"x-1\",\"text\":\"antes\"}',1,NULL,NULL,NULL,NULL);\
+             INSERT INTO projection_agent_threads VALUES \
+             ('t-1','agent-1','task-1','user','Viva','user',NULL,NULL,\
+             '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',NULL,3,NULL,NULL,NULL,NULL),\
+             ('t-2','agent-1',NULL,'user','Arquivada','user','completed',NULL,\
+             '2025-12-01T00:00:00.000Z','2025-12-04T00:00:00.000Z','2025-12-05T00:00:00.000Z',2,NULL,NULL,NULL,NULL);",
+        )
+        .expect("task fixture");
     }
 
     #[tokio::test]

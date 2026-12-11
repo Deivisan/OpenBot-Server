@@ -1389,6 +1389,7 @@ dependencies = [
  "openbot-rpc",
  "openbot-signal",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

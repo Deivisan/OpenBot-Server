@@ -190,20 +190,17 @@ mod tests {
     /// The agent projection `require_agent`/`load_agents` read, with two
     /// known chats.
     fn agent_fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
-                 '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);\
-                 INSERT INTO projection_agents VALUES ('agent-2','t-2','opencode/x',\
-                 '2026-01-03T00:00:01.000Z',1,'{\"id\":\"agent-2\",\"threadId\":\"t-2\"}',0);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "agent fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+             '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);\
+             INSERT INTO projection_agents VALUES ('agent-2','t-2','opencode/x',\
+             '2026-01-03T00:00:01.000Z',1,'{\"id\":\"agent-2\",\"threadId\":\"t-2\"}',0);",
+        )
+        .expect("agent fixture");
     }
 
     /// One RPC round-trip with a fresh requestId (the idempotency cache is

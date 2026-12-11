@@ -21,3 +21,5 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 [dev-dependencies]
 openbot-rpc = { path = "../openbot-rpc" }
+# Test-only: fixture seeding via rusqlite (no `sqlite3` CLI binary).
+rusqlite = { version = "0.37", features = ["bundled"] }

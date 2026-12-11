@@ -592,22 +592,24 @@ mod tests {
     }
 
     fn db_exec(dir: &Path, sql: &str) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "sqlite3: {sql}");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        if let Err(err) = conn.execute_batch(sql) {
+            panic!("fixture seed failed for {sql}: {err}");
+        }
     }
 
     fn db_query(dir: &Path, sql: &str) -> String {
-        let output = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .output()
-            .expect("sqlite3 query");
-        assert!(output.status.success(), "sqlite3 query failed: {sql}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        let value: rusqlite::types::Value = conn
+            .query_row(sql, [], |row| row.get(0))
+            .expect("fixture query");
+        match value {
+            rusqlite::types::Value::Integer(i) => i.to_string(),
+            rusqlite::types::Value::Real(f) => f.to_string(),
+            rusqlite::types::Value::Text(s) => s,
+            rusqlite::types::Value::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+            rusqlite::types::Value::Null => String::new(),
+        }
     }
 
     /// One agent row (the same projection `require_agent` reads). The once

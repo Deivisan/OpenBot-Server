@@ -308,16 +308,10 @@ mod tests {
     }
 
     fn db_exec(dir: &Path, sql: &str) {
-        let output = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .output()
-            .expect("sqlite3");
-        assert!(
-            output.status.success(),
-            "sqlite3 failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        if let Err(err) = conn.execute_batch(sql) {
+            panic!("fixture seed failed for {sql}: {err}");
+        }
     }
 
     /// One agent row (the `require_agent` projection), the routines

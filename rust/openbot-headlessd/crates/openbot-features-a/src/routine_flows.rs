@@ -1054,59 +1054,60 @@ mod tests {
     }
 
     fn db_query(dir: &Path, sql: &str) -> String {
-        let output = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .output()
-            .expect("sqlite3 query");
-        assert!(output.status.success(), "sqlite3 query failed: {sql}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        let value: rusqlite::types::Value = conn
+            .query_row(sql, [], |row| row.get(0))
+            .expect("fixture query");
+        match value {
+            rusqlite::types::Value::Integer(i) => i.to_string(),
+            rusqlite::types::Value::Real(f) => f.to_string(),
+            rusqlite::types::Value::Text(s) => s,
+            rusqlite::types::Value::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+            rusqlite::types::Value::Null => String::new(),
+        }
     }
 
     /// Three agents and one routine (owned by agent-1) with its schedule.
     /// The flow tables are intentionally absent: the first call must
     /// create them lazily.
     fn flows_fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
-                 '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0),\
-                 ('agent-2','t-2','opencode/x','2026-01-03T00:00:00.000Z',1,\
-                 '{\"id\":\"agent-2\",\"threadId\":\"t-2\"}',0),\
-                 ('agent-3','t-3','opencode/x','2026-01-03T00:00:00.000Z',2,\
-                 '{\"id\":\"agent-3\",\"threadId\":\"t-3\"}',0);\
-                 CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, \
-                 agent_id TEXT NOT NULL, name TEXT NOT NULL, instruction TEXT NOT NULL, \
-                 active INTEGER NOT NULL, timezone TEXT NOT NULL, created_at TEXT NOT NULL, \
-                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
-                 limit_policy TEXT NOT NULL DEFAULT 'wait', \
-                 missed_policy TEXT NOT NULL DEFAULT 'skip', \
-                 run_in TEXT NOT NULL DEFAULT 'chat');\
-                 CREATE TABLE projection_routine_triggers (trigger_id TEXT PRIMARY KEY, \
-                 routine_id TEXT NOT NULL, schedule_json TEXT NOT NULL, next_run_at TEXT NOT NULL, \
-                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
-                 last_event_sequence INTEGER NOT NULL, UNIQUE(routine_id));\
-                 CREATE TABLE projection_routine_runs (run_id TEXT PRIMARY KEY, \
-                 routine_id TEXT NOT NULL, agent_id TEXT NOT NULL, trigger_id TEXT, \
-                 run_kind TEXT NOT NULL, scheduled_for TEXT NOT NULL, routine_name TEXT NOT NULL, \
-                 instruction TEXT NOT NULL, delivery_id TEXT, status TEXT NOT NULL, error TEXT, \
-                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
-                 last_event_sequence INTEGER NOT NULL, missed_count INTEGER, missed_until TEXT, \
-                 run_source TEXT);\
-                 INSERT INTO projection_agent_routines VALUES ('routine-1','agent-1','Briefing',\
-                 'Resuma as notícias',1,'UTC','2026-01-01T00:00:00.000Z',\
-                 '2026-01-01T00:00:00.000Z',1,'wait','skip','chat');\
-                 INSERT INTO projection_routine_triggers VALUES ('trigger-1','routine-1',\
-                 '{\"kind\":\"daily\",\"time\":\"09:00\"}','2026-01-02T09:00:00.000Z',\
-                 '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',1);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "flows fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+             '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0),\
+             ('agent-2','t-2','opencode/x','2026-01-03T00:00:00.000Z',1,\
+             '{\"id\":\"agent-2\",\"threadId\":\"t-2\"}',0),\
+             ('agent-3','t-3','opencode/x','2026-01-03T00:00:00.000Z',2,\
+             '{\"id\":\"agent-3\",\"threadId\":\"t-3\"}',0);\
+             CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, \
+             agent_id TEXT NOT NULL, name TEXT NOT NULL, instruction TEXT NOT NULL, \
+             active INTEGER NOT NULL, timezone TEXT NOT NULL, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
+             limit_policy TEXT NOT NULL DEFAULT 'wait', \
+             missed_policy TEXT NOT NULL DEFAULT 'skip', \
+             run_in TEXT NOT NULL DEFAULT 'chat');\
+             CREATE TABLE projection_routine_triggers (trigger_id TEXT PRIMARY KEY, \
+             routine_id TEXT NOT NULL, schedule_json TEXT NOT NULL, next_run_at TEXT NOT NULL, \
+             created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL, UNIQUE(routine_id));\
+             CREATE TABLE projection_routine_runs (run_id TEXT PRIMARY KEY, \
+             routine_id TEXT NOT NULL, agent_id TEXT NOT NULL, trigger_id TEXT, \
+             run_kind TEXT NOT NULL, scheduled_for TEXT NOT NULL, routine_name TEXT NOT NULL, \
+             instruction TEXT NOT NULL, delivery_id TEXT, status TEXT NOT NULL, error TEXT, \
+             created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL, missed_count INTEGER, missed_until TEXT, \
+             run_source TEXT);\
+             INSERT INTO projection_agent_routines VALUES ('routine-1','agent-1','Briefing',\
+             'Resuma as notícias',1,'UTC','2026-01-01T00:00:00.000Z',\
+             '2026-01-01T00:00:00.000Z',1,'wait','skip','chat');\
+             INSERT INTO projection_routine_triggers VALUES ('trigger-1','routine-1',\
+             '{\"kind\":\"daily\",\"time\":\"09:00\"}','2026-01-02T09:00:00.000Z',\
+             '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',1);",
+        )
+        .expect("flows fixture");
     }
 
     #[tokio::test]

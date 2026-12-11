@@ -153,12 +153,8 @@ mod tests {
              ('{agent}','t-req','opencode/x','2026-01-03T00:00:00.000Z',0,\
              '{agent_json}',0);"
         );
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "agents fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(&sql).expect("agents fixture");
     }
 
     /// A delivery pending in the agent's real queue shows up as one

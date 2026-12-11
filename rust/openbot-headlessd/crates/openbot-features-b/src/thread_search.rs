@@ -445,89 +445,86 @@ mod tests {
     /// side thread, one live side thread registered as a task and one
     /// channel thread.
     fn fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                r#"CREATE TABLE projection_threads (
-                     thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
-                     title TEXT NOT NULL, active_turn_id TEXT,
-                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                     last_event_sequence INTEGER NOT NULL);
-                   CREATE TABLE projection_thread_messages (
-                     thread_id TEXT NOT NULL, message_id TEXT NOT NULL,
-                     turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL,
-                     item_type TEXT, created_at TEXT NOT NULL,
-                     ordinal INTEGER NOT NULL, message_json TEXT NOT NULL,
-                     last_event_sequence INTEGER NOT NULL,
-                     PRIMARY KEY(thread_id, message_id));
-                   CREATE TABLE projection_agent_threads (
-                     thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
-                     legacy_task_id TEXT, archived_at TEXT);
-                   CREATE TABLE projection_channel_contexts (
-                     thread_id TEXT PRIMARY KEY);
-                   INSERT INTO projection_threads VALUES
-                     ('t-1','agent-1','Conversa',NULL,
-                      '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',20),
-                     ('t-2','agent-1','Arquivada',NULL,
-                      '2025-12-01T00:00:00.000Z','2025-12-02T00:00:00.000Z',1),
-                     ('t-3','agent-1','Lateral',NULL,
-                      '2025-12-03T00:00:00.000Z','2025-12-04T00:00:00.000Z',1),
-                     ('t-4','agent-1','Canal',NULL,
-                      '2025-12-05T00:00:00.000Z','2025-12-06T00:00:00.000Z',1);
-                   INSERT INTO projection_thread_messages VALUES
-                     ('t-1','m-1','turn-1','user','completed',NULL,
-                      '2026-01-01T00:00:01.000Z',1,
-                      '{"id":"m-1","text":"budget report","createdAt":"2026-01-01T00:00:01.000Z","author":"user","status":"completed"}',1),
-                     ('t-1','m-2','turn-1','assistant','completed',NULL,
-                      '2026-01-01T00:00:02.000Z',2,
-                      '{"id":"m-2","text":"budget queued","createdAt":"2026-01-01T00:00:02.000Z","author":"assistant","status":"completed","delivery":{"id":"d-2","status":"queued","position":1}}',2),
-                     ('t-1','m-3','turn-1','assistant','completed','commentary',
-                      '2026-01-01T00:00:03.000Z',3,
-                      '{"id":"m-3","text":"budget note","createdAt":"2026-01-01T00:00:03.000Z","author":"assistant","status":"completed"}',3),
-                     ('t-1','m-6',NULL,'user','completed',NULL,
-                      '2026-01-01T00:00:06.000Z',6,
-                      '{"id":"m-6","text":"alpha   beta gamma","createdAt":"2026-01-01T00:00:06.000Z","author":"user","status":"completed"}',6),
-                     ('t-1','m-7',NULL,'user','completed',NULL,
-                      '2026-01-01T00:00:07.000Z',7,
-                      '{"id":"m-7","text":"alpha only","createdAt":"2026-01-01T00:00:07.000Z","author":"user","status":"completed"}',7),
-                     ('t-1','m-8',NULL,'user','completed',NULL,
-                      '2026-01-01T00:00:08.000Z',8,
-                      '{"id":"m-8","text":"page one","createdAt":"2026-01-01T00:00:08.000Z","author":"user","status":"completed"}',8),
-                     ('t-1','m-9',NULL,'user','completed',NULL,
-                      '2026-01-01T00:00:09.000Z',9,
-                      '{"id":"m-9","text":"page two","createdAt":"2026-01-01T00:00:09.000Z","author":"user","status":"completed"}',9),
-                     ('t-1','m-10',NULL,'user','completed',NULL,
-                      '2026-01-01T00:00:10.000Z',10,
-                      '{"id":"m-10","text":"page three","createdAt":"2026-01-01T00:00:10.000Z","author":"user","status":"completed"}',10),
-                     ('t-1','m-11',NULL,'user','completed',NULL,
-                      '2026-01-01T00:00:11.000Z',11,
-                      '{"id":"m-11","text":"page four","createdAt":"2026-01-01T00:00:11.000Z","author":"user","status":"completed"}',11),
-                     ('t-1','m-12','turn-1','assistant','completed',NULL,
-                      '2026-01-01T00:00:12.000Z',12,
-                      '{"id":"m-12","text":"budget cancelled","createdAt":"2026-01-01T00:00:12.000Z","author":"assistant","status":"completed","delivery":{"id":"d-12","status":"cancelled","position":1}}',12),
-                     ('t-1','m-13','turn-1','assistant','completed',
-                      'skill-event:create:s-1:1','2026-01-01T00:00:13.000Z',13,
-                      '{"id":"m-13","text":"budget skill","createdAt":"2026-01-01T00:00:13.000Z","author":"assistant","status":"completed"}',13),
-                     ('t-1','m-14','turn-1','assistant','completed',NULL,
-                      '2026-01-01T00:00:14.000Z',14,
-                      '{"id":"m-14","text":"budget routine","createdAt":"2026-01-01T00:00:14.000Z","author":"assistant","status":"completed","routine":{"routineId":"r-1","runId":"run-1","name":"Rotina","scheduledFor":"2026-01-01T00:00:14.000Z"}}',14),
-                     ('t-2','m-4',NULL,'assistant','completed',NULL,
-                      '2025-12-01T00:00:01.000Z',1,
-                      '{"id":"m-4","text":"budget archived","createdAt":"2025-12-01T00:00:01.000Z","author":"assistant","status":"completed"}',1),
-                     ('t-3','m-5',NULL,'assistant','completed',NULL,
-                      '2025-12-03T00:00:01.000Z',1,
-                      '{"id":"m-5","text":"lateral relatorio","createdAt":"2025-12-03T00:00:01.000Z","author":"assistant","status":"completed"}',1),
-                     ('t-4','m-15',NULL,'assistant','completed',NULL,
-                      '2025-12-05T00:00:01.000Z',1,
-                      '{"id":"m-15","text":"budget channel","createdAt":"2025-12-05T00:00:01.000Z","author":"assistant","status":"completed"}',1);
-                   INSERT INTO projection_agent_threads VALUES
-                     ('t-2','agent-1',NULL,'2025-12-02T00:00:00.000Z'),
-                     ('t-3','agent-1','task-9',NULL);
-                   INSERT INTO projection_channel_contexts VALUES ('t-4');"#,
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "thread search fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            r#"CREATE TABLE projection_threads (
+                 thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
+                 title TEXT NOT NULL, active_turn_id TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                 last_event_sequence INTEGER NOT NULL);
+               CREATE TABLE projection_thread_messages (
+                 thread_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                 turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL,
+                 item_type TEXT, created_at TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL, message_json TEXT NOT NULL,
+                 last_event_sequence INTEGER NOT NULL,
+                 PRIMARY KEY(thread_id, message_id));
+               CREATE TABLE projection_agent_threads (
+                 thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
+                 legacy_task_id TEXT, archived_at TEXT);
+               CREATE TABLE projection_channel_contexts (
+                 thread_id TEXT PRIMARY KEY);
+               INSERT INTO projection_threads VALUES
+                 ('t-1','agent-1','Conversa',NULL,
+                  '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',20),
+                 ('t-2','agent-1','Arquivada',NULL,
+                  '2025-12-01T00:00:00.000Z','2025-12-02T00:00:00.000Z',1),
+                 ('t-3','agent-1','Lateral',NULL,
+                  '2025-12-03T00:00:00.000Z','2025-12-04T00:00:00.000Z',1),
+                 ('t-4','agent-1','Canal',NULL,
+                  '2025-12-05T00:00:00.000Z','2025-12-06T00:00:00.000Z',1);
+               INSERT INTO projection_thread_messages VALUES
+                 ('t-1','m-1','turn-1','user','completed',NULL,
+                  '2026-01-01T00:00:01.000Z',1,
+                  '{"id":"m-1","text":"budget report","createdAt":"2026-01-01T00:00:01.000Z","author":"user","status":"completed"}',1),
+                 ('t-1','m-2','turn-1','assistant','completed',NULL,
+                  '2026-01-01T00:00:02.000Z',2,
+                  '{"id":"m-2","text":"budget queued","createdAt":"2026-01-01T00:00:02.000Z","author":"assistant","status":"completed","delivery":{"id":"d-2","status":"queued","position":1}}',2),
+                 ('t-1','m-3','turn-1','assistant','completed','commentary',
+                  '2026-01-01T00:00:03.000Z',3,
+                  '{"id":"m-3","text":"budget note","createdAt":"2026-01-01T00:00:03.000Z","author":"assistant","status":"completed"}',3),
+                 ('t-1','m-6',NULL,'user','completed',NULL,
+                  '2026-01-01T00:00:06.000Z',6,
+                  '{"id":"m-6","text":"alpha   beta gamma","createdAt":"2026-01-01T00:00:06.000Z","author":"user","status":"completed"}',6),
+                 ('t-1','m-7',NULL,'user','completed',NULL,
+                  '2026-01-01T00:00:07.000Z',7,
+                  '{"id":"m-7","text":"alpha only","createdAt":"2026-01-01T00:00:07.000Z","author":"user","status":"completed"}',7),
+                 ('t-1','m-8',NULL,'user','completed',NULL,
+                  '2026-01-01T00:00:08.000Z',8,
+                  '{"id":"m-8","text":"page one","createdAt":"2026-01-01T00:00:08.000Z","author":"user","status":"completed"}',8),
+                 ('t-1','m-9',NULL,'user','completed',NULL,
+                  '2026-01-01T00:00:09.000Z',9,
+                  '{"id":"m-9","text":"page two","createdAt":"2026-01-01T00:00:09.000Z","author":"user","status":"completed"}',9),
+                 ('t-1','m-10',NULL,'user','completed',NULL,
+                  '2026-01-01T00:00:10.000Z',10,
+                  '{"id":"m-10","text":"page three","createdAt":"2026-01-01T00:00:10.000Z","author":"user","status":"completed"}',10),
+                 ('t-1','m-11',NULL,'user','completed',NULL,
+                  '2026-01-01T00:00:11.000Z',11,
+                  '{"id":"m-11","text":"page four","createdAt":"2026-01-01T00:00:11.000Z","author":"user","status":"completed"}',11),
+                 ('t-1','m-12','turn-1','assistant','completed',NULL,
+                  '2026-01-01T00:00:12.000Z',12,
+                  '{"id":"m-12","text":"budget cancelled","createdAt":"2026-01-01T00:00:12.000Z","author":"assistant","status":"completed","delivery":{"id":"d-12","status":"cancelled","position":1}}',12),
+                 ('t-1','m-13','turn-1','assistant','completed',
+                  'skill-event:create:s-1:1','2026-01-01T00:00:13.000Z',13,
+                  '{"id":"m-13","text":"budget skill","createdAt":"2026-01-01T00:00:13.000Z","author":"assistant","status":"completed"}',13),
+                 ('t-1','m-14','turn-1','assistant','completed',NULL,
+                  '2026-01-01T00:00:14.000Z',14,
+                  '{"id":"m-14","text":"budget routine","createdAt":"2026-01-01T00:00:14.000Z","author":"assistant","status":"completed","routine":{"routineId":"r-1","runId":"run-1","name":"Rotina","scheduledFor":"2026-01-01T00:00:14.000Z"}}',14),
+                 ('t-2','m-4',NULL,'assistant','completed',NULL,
+                  '2025-12-01T00:00:01.000Z',1,
+                  '{"id":"m-4","text":"budget archived","createdAt":"2025-12-01T00:00:01.000Z","author":"assistant","status":"completed"}',1),
+                 ('t-3','m-5',NULL,'assistant','completed',NULL,
+                  '2025-12-03T00:00:01.000Z',1,
+                  '{"id":"m-5","text":"lateral relatorio","createdAt":"2025-12-03T00:00:01.000Z","author":"assistant","status":"completed"}',1),
+                 ('t-4','m-15',NULL,'assistant','completed',NULL,
+                  '2025-12-05T00:00:01.000Z',1,
+                  '{"id":"m-15","text":"budget channel","createdAt":"2025-12-05T00:00:01.000Z","author":"assistant","status":"completed"}',1);
+               INSERT INTO projection_agent_threads VALUES
+                 ('t-2','agent-1',NULL,'2025-12-02T00:00:00.000Z'),
+                 ('t-3','agent-1','task-9',NULL);
+               INSERT INTO projection_channel_contexts VALUES ('t-4');"#,
+        )
+        .expect("thread search fixture");
     }
 
     #[tokio::test]

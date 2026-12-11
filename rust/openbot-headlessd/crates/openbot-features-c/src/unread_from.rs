@@ -265,12 +265,10 @@ mod tests {
     }
 
     fn sqlite(dir: &Path, sql: &str) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "sqlite3 script failed: {sql}");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        if let Err(err) = conn.execute_batch(sql) {
+            panic!("fixture seed failed for {sql}: {err}");
+        }
     }
 
     /// `agent-1` owns `t-1` with three agent messages (`m-1`, `m-2`, `m-3`)

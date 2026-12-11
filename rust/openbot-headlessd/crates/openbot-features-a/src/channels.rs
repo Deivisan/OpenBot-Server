@@ -2568,17 +2568,14 @@ mod tests {
     /// Two known agents, so save drafts validate their members.
     fn seed_agents(dir: &Path) {
         let db = dir.join("openbot.db");
-        let status = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg(
-                "CREATE TABLE IF NOT EXISTS projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, model TEXT, updated_at TEXT, sort_order INTEGER, agent_json TEXT NOT NULL);\
-                 INSERT INTO projection_agents VALUES \
-                 ('agent-1','thread-1','model-1','2026-01-01T00:00:00Z',0,'{\"id\":\"agent-1\",\"name\":\"Agent One\",\"threadId\":\"thread-1\"}'),\
-                 ('agent-2','thread-2','model-2','2026-01-01T00:00:00Z',1,'{\"id\":\"agent-2\",\"name\":\"Agent Two\",\"threadId\":\"thread-2\"}');",
-            )
-            .status()
-            .expect("run sqlite3");
-        assert!(status.success(), "seed agents");
+        let conn = rusqlite::Connection::open(&db).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, model TEXT, updated_at TEXT, sort_order INTEGER, agent_json TEXT NOT NULL);\
+             INSERT INTO projection_agents VALUES \
+             ('agent-1','thread-1','model-1','2026-01-01T00:00:00Z',0,'{\"id\":\"agent-1\",\"name\":\"Agent One\",\"threadId\":\"thread-1\"}'),\
+             ('agent-2','thread-2','model-2','2026-01-01T00:00:00Z',1,'{\"id\":\"agent-2\",\"name\":\"Agent Two\",\"threadId\":\"thread-2\"}');",
+        )
+        .expect("seed agents");
     }
 
     fn draft() -> Value {

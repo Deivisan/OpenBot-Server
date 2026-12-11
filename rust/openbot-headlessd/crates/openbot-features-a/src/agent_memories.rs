@@ -604,13 +604,17 @@ mod tests {
     }
 
     fn sqlite_scalar(dir: &Path, sql: &str) -> String {
-        let output = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .output()
-            .expect("sqlite3 query");
-        assert!(output.status.success(), "sqlite3 query failed: {sql}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        let value: rusqlite::types::Value = conn
+            .query_row(sql, [], |row| row.get(0))
+            .expect("fixture query");
+        match value {
+            rusqlite::types::Value::Integer(i) => i.to_string(),
+            rusqlite::types::Value::Real(f) => f.to_string(),
+            rusqlite::types::Value::Text(s) => s,
+            rusqlite::types::Value::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+            rusqlite::types::Value::Null => String::new(),
+        }
     }
 
     const SCHEMA: &str = "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, \
@@ -627,12 +631,9 @@ mod tests {
         '2026-01-03T00:00:00.000Z',1,'{\"id\":\"agent-2\"}',0);";
 
     fn fixture(dir: &Path, extra: &str) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(format!("{SCHEMA}{extra}"))
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "memories fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(&format!("{SCHEMA}{extra}"))
+            .expect("memories fixture");
     }
 
     fn memory_row(
@@ -884,17 +885,14 @@ mod tests {
     #[tokio::test]
     async fn selection_without_the_memory_table_is_empty() {
         let dir = scratch("agent-memories-no-table");
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',NULL,0,'{}',0);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "empty fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',NULL,0,'{}',0);",
+        )
+        .expect("empty fixture");
         let ctx = ctx_for(&dir);
 
         let frame = rpc_frame(
