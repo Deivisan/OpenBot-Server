@@ -9,8 +9,9 @@ the two sides:
 
   advertised  capabilities parsed from the `"capabilities": [...]` array
               inside the `GET /v1/compatibility` handler of rpc.rs;
-  served      route arms parsed only from the body of `async fn dispatch_http`
-              (tests are never parsed);
+  served      route arms parsed from the bodies of `async fn dispatch_part1`
+              through `dispatch_part4` (`dispatch_http` only delegates to
+              them; tests are never parsed);
   contracts   every `*.ts` under the protocol directory.  For each file with a
               single `_CAPABILITY = "name"`, string routes (`"/v1/..."`) and
               regex literals (`/^\\/v1\\/...$/u`, with `[^/]+` treated as a
@@ -157,25 +158,30 @@ def parse_segments(raw):
 
 
 def parse_served_arms(text):
-    """Parse route match arms that live only inside async fn dispatch_http."""
-    marker = re.search(r"async fn dispatch_http\s*\(", text)
-    if marker is None:
-        raise ValueError("async fn dispatch_http not found in rpc.rs")
-    start = marker.start()
-    following = re.search(r"(?m)^(?:pub )?(?:async )?fn ", text[start + 1:])
-    end = start + 1 + following.start() if following else len(text)
-    body = text[start:end]
-
+    """Parse route match arms inside dispatch_part1..4 (dispatch_http only delegates)."""
     arms = []
-    for head in ARM_HEAD_RE.finditer(body):
-        for unit in ARM_BODY_RE.finditer(head.group(0)):
-            segments = parse_segments(unit.group(2))
-            if segments is None:
-                continue
-            for method in re.findall(
-                r'"(GET|POST|PUT|PATCH|DELETE)"', unit.group(1)
-            ):
-                arms.append((method, segments))
+    for part in (
+        "dispatch_part1",
+        "dispatch_part2",
+        "dispatch_part3",
+        "dispatch_part4",
+    ):
+        marker = re.search(r"async fn %s\s*\(" % part, text)
+        if marker is None:
+            raise ValueError(part + " not found in rpc.rs")
+        start = marker.start()
+        following = re.search(r"(?m)^(?:pub )?(?:async )?fn ", text[start + 1:])
+        end = start + 1 + following.start() if following else len(text)
+        body = text[start:end]
+        for head in ARM_HEAD_RE.finditer(body):
+            for unit in ARM_BODY_RE.finditer(head.group(0)):
+                segments = parse_segments(unit.group(2))
+                if segments is None:
+                    continue
+                for method in re.findall(
+                    r'"(GET|POST|PUT|PATCH|DELETE)"', unit.group(1)
+                ):
+                    arms.append((method, segments))
     return arms
 
 
@@ -605,8 +611,26 @@ def _write_fixture(directory, rpc_text, contracts):
     return rpc, protocol
 
 
-GOOD_RPC = """
+# Fixture dispatch shape (mirrors the real rpc.rs after the split):
+# `dispatch_http` only delegates to `dispatch_part1..4`; the route arms live
+# in the parts, and the parts not holding arms fall through.
+DISPATCH_STUB = """
 async fn dispatch_http(method: &str, seg: &[&str]) -> Result<(), ()> {
+    dispatch_part1(method, seg)
+}
+async fn dispatch_part2(method: &str, seg: &[&str]) -> Result<(), ()> {
+    Err(())
+}
+async fn dispatch_part3(method: &str, seg: &[&str]) -> Result<(), ()> {
+    Err(())
+}
+async fn dispatch_part4(method: &str, seg: &[&str]) -> Result<(), ()> {
+    Err(())
+}
+"""
+
+GOOD_RPC = DISPATCH_STUB + """
+async fn dispatch_part1(method: &str, seg: &[&str]) -> Result<(), ()> {
     match (method, seg) {
         ("GET", ["v1", "served"]) | ("POST", ["v1", "served", "item"]) => Ok(()),
         ("POST", ["v1", "regex", item]) => Ok(()),
@@ -626,8 +650,8 @@ export function isRegex(path: string): boolean {
 }
 """
 
-BAD_RPC = """
-async fn dispatch_http(method: &str, seg: &[&str]) -> Result<(), ()> {
+BAD_RPC = DISPATCH_STUB + """
+async fn dispatch_part1(method: &str, seg: &[&str]) -> Result<(), ()> {
     match (method, seg) {
         ("GET", ["v1", "served"]) => Ok(()),
         _ => Err(()),
@@ -647,8 +671,8 @@ export const POST_CAPABILITY = "post-cap";
 export const POST_CODECS = new Map([["/v1/post-only", adminRoute(empty, empty)]]);
 """
 
-POST_BAD_RPC = """
-async fn dispatch_http(method: &str, seg: &[&str]) -> Result<(), ()> {
+POST_BAD_RPC = DISPATCH_STUB + """
+async fn dispatch_part1(method: &str, seg: &[&str]) -> Result<(), ()> {
     match (method, seg) {
         ("GET", ["v1", "post-only"]) => Ok(()),
         _ => Err(()),
@@ -660,13 +684,52 @@ LEGACY_PROTOCOL = """
 export const LEGACY_CAPABILITY = "legacy-cap";
 """
 
-LEGACY_RPC = """
-async fn dispatch_http(method: &str, seg: &[&str]) -> Result<(), ()> {
+LEGACY_RPC = DISPATCH_STUB + """
+async fn dispatch_part1(method: &str, seg: &[&str]) -> Result<(), ()> {
     match (method, seg) {
         ("DELETE", ["v1", "agents", agent_id, "memories"]) => Ok(()),
         _ => Err(()),
     }
 }
+"""
+
+PARTED_RPC = """
+async fn dispatch_http(method: &str, seg: &[&str]) -> Result<(), ()> {
+    match (method, seg) {
+        ("GET", ["v1", "only-here"]) => dispatch_part1(method, seg),
+        _ => Err(()),
+    }
+}
+async fn dispatch_part1(method: &str, seg: &[&str]) -> Result<(), ()> {
+    match (method, seg) {
+        ("GET", ["v1", "served"]) => Ok(()),
+        _ => Err(()),
+    }
+}
+async fn dispatch_part2(method: &str, seg: &[&str]) -> Result<(), ()> {
+    match (method, seg) {
+        ("POST", ["v1", "served", "item"]) => Ok(()),
+        _ => Err(()),
+    }
+}
+async fn dispatch_part3(method: &str, seg: &[&str]) -> Result<(), ()> {
+    match (method, seg) {
+        ("POST", ["v1", "regex", item]) => Ok(()),
+        _ => Err(()),
+    }
+}
+async fn dispatch_part4(method: &str, seg: &[&str]) -> Result<(), ()> {
+    match (method, seg) {
+        _ => Err(()),
+    }
+}
+"""
+
+ONLY_HERE_PROTOCOL = """
+export const ONLY_HERE_CAPABILITY = "only-here-cap";
+export const ONLY_HERE_ROUTES = {
+  list: "/v1/only-here",
+};
 """
 
 UNPARSED_PROTOCOL = """
@@ -806,12 +869,63 @@ def self_test():
             "declared capability with no routes and no marker fails",
             " expected %r, got %r" % (expected, orphan_failures),
         )
+
+        # Regression: dispatch_http only delegates (rpc.rs split).  Arms must
+        # be collected from dispatch_part1..4, and an arm that lives only in
+        # dispatch_http must not count as served.
+        parted_arms = parse_served_arms(PARTED_RPC)
+        report(
+            ("GET", ["v1", "served"]) in parted_arms
+            and ("POST", ["v1", "served", "item"]) in parted_arms
+            and ("POST", ["v1", "regex", None]) in parted_arms
+            and len(parted_arms) == 3,
+            "parse_served_arms collects arms from dispatch_part1..3",
+            " got %r" % (parted_arms,),
+        )
+        report(
+            ("GET", ["v1", "only-here"]) not in parted_arms,
+            "arms inside dispatch_http itself are not counted",
+            " got %r" % (parted_arms,),
+        )
+
+        parted_dir = root / "parted"
+        parted_dir.mkdir()
+        parted_rpc, parted_protocol = _write_fixture(
+            parted_dir,
+            PARTED_RPC + ANNOUNCE_WRAPPER % '"served-cap"',
+            {"parted.ts": GOOD_PROTOCOL},
+        )
+        parted_failures, _, _, parted_checked = run_check(
+            parted_rpc, parted_protocol
+        )
+        report(
+            not parted_failures and parted_checked >= 3,
+            "delegating dispatch_http does not zero the served count",
+            " failures=%r checked=%d" % (parted_failures, parted_checked),
+        )
+
+        only_here_dir = root / "only-here"
+        only_here_dir.mkdir()
+        only_here_rpc, only_here_protocol = _write_fixture(
+            only_here_dir,
+            PARTED_RPC + ANNOUNCE_WRAPPER % '"only-here-cap"',
+            {"only-here.ts": ONLY_HERE_PROTOCOL},
+        )
+        only_here_failures, _, _, _ = run_check(
+            only_here_rpc, only_here_protocol
+        )
+        expected = ["only-here-cap: ANY /v1/only-here"]
+        report(
+            only_here_failures == expected,
+            "route served only by dispatch_http delegation still fails",
+            " expected %r, got %r" % (expected, only_here_failures),
+        )
     return 0 if passed else 1
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Check that advertised capabilities have dispatch_http routes."
+        description="Check that advertised capabilities have dispatch routes."
     )
     parser.add_argument("--rpc", default=DEFAULT_RPC, help="path to rpc.rs")
     parser.add_argument(
