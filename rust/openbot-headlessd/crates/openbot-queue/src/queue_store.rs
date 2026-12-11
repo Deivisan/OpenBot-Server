@@ -69,20 +69,21 @@ fn db_file() -> PathBuf {
 /// waits the lock out instead of failing on the spot.
 async fn run_read(query: String) -> Result<Vec<Value>, SqliteError> {
     let db = db_file();
-    let joined = tokio::time::timeout(
-        openbot_core::SQLITE_READ_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            openbot_core::sqlite_query_rows_sync(&db, &query, openbot_core::SQLITE_READ_TIMEOUT)
-        }),
-    )
+    // No outer timeout: the blocking task always runs to completion —
+    // bounded by the lock wait inside `sqlite_query_rows_sync` plus the
+    // connection's busy timeout — so a slow read reports its true result
+    // instead of abandoning a write that later commits unseen.
+    let joined = tokio::task::spawn_blocking(move || {
+        openbot_core::sqlite_query_rows_sync(&db, &query, openbot_core::SQLITE_READ_TIMEOUT)
+    })
     .await;
-    // `joined` nests three levels: timeout `Elapsed`, the blocking
-    // task's `JoinError`, then the helper's `Result<Vec<Value>, SqliteError>`.
-    // Same collapse as `sqlite_exec` in the core: the helper's error
-    // propagates, timeout and `JoinError` map to the same named error.
+    // `joined` nests two levels: the blocking task's `JoinError`, then
+    // the helper's `Result<Vec<Value>, SqliteError>`. Same collapse as
+    // `sqlite_exec` in the core: the helper's error propagates, and a
+    // `JoinError` maps to the same named error.
     match joined {
-        Ok(Ok(result)) => result,
-        _ => {
+        Ok(result) => result,
+        Err(_) => {
             eprintln!("queue: sqlite read failed");
             Err(SqliteError)
         }
@@ -91,17 +92,16 @@ async fn run_read(query: String) -> Result<Vec<Value>, SqliteError> {
 
 async fn run_write(script: String) -> Result<(), SqliteError> {
     let db = db_file();
-    let joined = tokio::time::timeout(
-        openbot_core::SQLITE_WRITE_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            openbot_core::sqlite_exec_script_sync(&db, &script, openbot_core::SQLITE_WRITE_TIMEOUT)
-        }),
-    )
+    // No outer timeout (see `run_read`): the task always runs to
+    // completion, so the caller learns the write's true outcome.
+    let joined = tokio::task::spawn_blocking(move || {
+        openbot_core::sqlite_exec_script_sync(&db, &script, openbot_core::SQLITE_WRITE_TIMEOUT)
+    })
     .await;
-    // Same three-level nesting as `run_read` (see above).
+    // Same two-level nesting as `run_read` (see above).
     match joined {
-        Ok(Ok(result)) => result,
-        _ => {
+        Ok(result) => result,
+        Err(_) => {
             eprintln!("queue: sqlite write failed");
             Err(SqliteError)
         }
