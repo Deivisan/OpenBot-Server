@@ -528,6 +528,13 @@ func capabilityDefs() []CapabilityDef {
 			Announced: true,
 		},
 		{
+			Name: "agent-thread-unread-v1",
+			Routes: []RouteRef{
+				{Method: "POST", Path: "/v1/agent-threads/unread"},
+			},
+			Announced: true,
+		},
+		{
 			Name: "agent-thread-pages-v1",
 			Routes: []RouteRef{
 				{Method: "POST", Path: "/v1/agent-threads/read-older"},

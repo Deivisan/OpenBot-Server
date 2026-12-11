@@ -119,6 +119,7 @@ const (
 	RoutExtLargeAgentListsCapability      = "large-agent-lists-v1"
 	RoutExtModelSwitchErrorCapability     = "model-switch-error-v1"
 	RoutExtMediaApprovalChoiceCapability  = "media-approval-choice-v1"
+	RoutExtCreditsHoldOwnCapability       = "credits-hold-own-v1"
 	RoutExtVideoGenerationCapability      = "video-generation-v1"
 	RoutExtWorkspaceDirectoryCapability   = "workspace-directory-v1"
 	RoutExtServerRecapCapability          = "server-recap-v1"
@@ -206,6 +207,12 @@ func (r *Router) WithRoutExt(store Store, deps RoutExtDeps) []string {
 		{Method: "POST", Pattern: "/v1/agent-approvals/media/muted", Capability: RoutExtMediaApprovalChoiceCapability, Handler: svc.routExtMediaMutedSet},
 		{Method: "POST", Pattern: "/v1/agent-approvals/media/muted/read", Capability: RoutExtMediaApprovalChoiceCapability, Handler: svc.routExtMediaMutedRead},
 	}
+	// credits-hold-own-v1 (v0.88): the owner-pays answer lives on
+	// its own route; the regular hold route rejects action "own"
+	// (Bun parity, route-media-approval-choice.ts).
+	creditsHoldOwnRoutes := []Route{
+		{Method: "POST", Pattern: "/v1/agent-approvals/media/hold/own", Capability: RoutExtCreditsHoldOwnCapability, Handler: svc.routExtMediaHoldOwn},
+	}
 	recapRoutes := []Route{
 		{Method: "POST", Pattern: "/v1/recap", Capability: RoutExtServerRecapCapability, Handler: svc.routExtServerRecap},
 	}
@@ -216,12 +223,14 @@ func (r *Router) WithRoutExt(store Store, deps RoutExtDeps) []string {
 	r.routes = append(r.routes, checkRoutes...)
 	r.routes = append(r.routes, workspaceRoutes...)
 	r.routes = append(r.routes, mediaRoutes...)
+	r.routes = append(r.routes, creditsHoldOwnRoutes...)
 	r.routes = append(r.routes, recapRoutes...)
 	r.ensureCapabilityDefLocked(RoutExtRoutineRunPlaceCapability, routeRefsOf(runPlaceRoutes))
 	r.ensureCapabilityDefLocked(RoutExtRoutinePauseReasonsCapability, routeRefsOf(pauseRoutes))
 	r.ensureCapabilityDefLocked(RoutExtRoutineCheckScriptsCapability, routeRefsOf(checkRoutes))
 	r.ensureCapabilityDefLocked(RoutExtWorkspaceDirectoryCapability, routeRefsOf(workspaceRoutes))
 	r.ensureCapabilityDefLocked(RoutExtMediaApprovalChoiceCapability, routeRefsOf(mediaRoutes))
+	r.ensureCapabilityDefLocked(RoutExtCreditsHoldOwnCapability, routeRefsOf(creditsHoldOwnRoutes))
 	r.ensureCapabilityDefLocked(RoutExtServerRecapCapability, routeRefsOf(recapRoutes))
 	for _, name := range routExtDeferredCapabilities() {
 		r.ensureCapabilityDefLocked(name, nil)
@@ -241,6 +250,7 @@ func (r *Router) WithRoutExt(store Store, deps RoutExtDeps) []string {
 	announce(RoutExtRoutineCheckScriptsCapability, deps.CheckScripts != nil)
 	announce(RoutExtWorkspaceDirectoryCapability, deps.WorkspaceResolver != nil)
 	announce(RoutExtMediaApprovalChoiceCapability, deps.MediaApproval != nil)
+	announce(RoutExtCreditsHoldOwnCapability, deps.MediaApproval != nil)
 	announce(RoutExtServerRecapCapability, deps.Recap != nil)
 	announce(RoutExtLargeAgentListsCapability, store != nil)
 	return attached
@@ -978,6 +988,11 @@ type RoutExtCreditsHold struct {
 	Cost      float64  `json:"cost"`
 	Balance   *float64 `json:"balance"`
 	CanEnable bool     `json:"canEnable"`
+	// Own is the owner's own-credit amount (v0.88 hold codec
+	// optional field). It is stripped from wire answers unless
+	// the peer is the owner AND claims credits-hold-own-v1
+	// (Bun shownHold edge rule).
+	Own *float64 `json:"own,omitempty"`
 }
 
 var routExtCreditsHoldActions = []string{"continue", "enable", "skip", "mute"}
@@ -1032,7 +1047,7 @@ func (s *routExtService) routExtMediaRead(ctx context.Context, req Request) (Res
 	if offer != nil {
 		offer.CanSetDefault = routExtPeerAdmin(req)
 	}
-	return Result{Status: http.StatusOK, Body: map[string]any{"media": offer, "hold": hold}}, nil
+	return Result{Status: http.StatusOK, Body: map[string]any{"media": offer, "hold": routExtShownHold(hold, req)}}, nil
 }
 
 // routExtMediaRespond serves POST /v1/agent-approvals/media/respond
@@ -1083,7 +1098,50 @@ func (s *routExtService) routExtMediaHold(ctx context.Context, req Request) (Res
 	if err != nil {
 		return Result{}, routExtMediaErr(err)
 	}
-	return Result{Status: http.StatusOK, Body: map[string]any{"hold": hold}}, nil
+	return Result{Status: http.StatusOK, Body: map[string]any{"hold": routExtShownHold(hold, req)}}, nil
+}
+
+// routExtMediaHoldOwn serves POST /v1/agent-approvals/media/hold/own
+// {agentId, requestId} -> {hold} (credits-hold-own-v1, v0.88): the
+// owner-pays answer. The action is forced to "own" (the regular
+// hold route rejects action "own" as invalid — Bun parity); the
+// registry enforces owner-only (403).
+func (s *routExtService) routExtMediaHoldOwn(ctx context.Context, req Request) (Result, error) {
+	if err := agentExtClaimCheck(req, RoutExtCreditsHoldOwnCapability, "credits hold own unsupported"); err != nil {
+		return Result{}, err
+	}
+	agentID, requestID, _, err := s.routExtMediaAgent(ctx, req, req.Body)
+	if err != nil {
+		return Result{}, err
+	}
+	if s.deps.MediaApproval == nil {
+		return Result{}, errUnsupported("media approval unsupported")
+	}
+	hold, err := s.deps.MediaApproval.RespondToCreditsHold(ctx, agentID, requestID, "own", req.Peer.Role == RoleOwner, routExtPeerAdmin(req))
+	if err != nil {
+		return Result{}, routExtMediaErr(err)
+	}
+	return Result{Status: http.StatusOK, Body: map[string]any{"hold": routExtShownHold(hold, req)}}, nil
+}
+
+// routExtShownHold applies the Bun shownHold edge rule: the
+// hold's `own` amount rides the wire only when the peer is the
+// owner AND claims credits-hold-own-v1; otherwise it is stripped
+// (on a clone — the registry's minted hold is never mutated).
+func routExtShownHold(hold *RoutExtCreditsHold, req Request) *RoutExtCreditsHold {
+	if hold == nil || hold.Own == nil {
+		return hold
+	}
+	if req.Peer.Role == RoleOwner {
+		for _, capability := range req.Peer.Capabilities {
+			if capability == RoutExtCreditsHoldOwnCapability {
+				return hold
+			}
+		}
+	}
+	shown := *hold
+	shown.Own = nil
+	return &shown
 }
 
 // routExtMediaMutedSet serves POST /v1/agent-approvals/media/muted

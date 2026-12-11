@@ -184,6 +184,7 @@ func routes(store Store) []Route {
 		{Method: "POST", Pattern: "/v1/agent-threads/delete", Capability: "agent-threads-v1", Handler: deleteThread(store)},
 		{Method: "POST", Pattern: "/v1/agent-threads/reads", Capability: "agent-thread-reads-v1", Handler: listThreadReads(store)},
 		{Method: "POST", Pattern: "/v1/agent-threads/read", Capability: "agent-thread-reads-v1", Handler: markThreadRead(store)},
+		{Method: "POST", Pattern: "/v1/agent-threads/unread", Capability: agentThreadUnreadCapability, Handler: listThreadUnread(store)},
 		{Method: "POST", Pattern: "/v1/agent-threads/read-older", Capability: "agent-thread-pages-v1", Handler: readOlder(store)},
 		{Method: "POST", Pattern: "/v1/messages/search-threads", Capability: "thread-message-search-v1", Handler: searchMessages(store)},
 		{Method: "POST", Pattern: "/v1/message-pins/list", Capability: "message-pins-v1", Handler: listMessagePins(store)},

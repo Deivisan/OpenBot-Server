@@ -59,6 +59,7 @@ type feedbackFinalMediaEntry struct {
 	ownerOnly bool
 	choice    *RoutExtMediaChoice
 	resolved  bool
+	paidOwn   bool // resolved via the owner-pays ("own") answer
 }
 
 // FeedbackFinalMediaRegistry is the in-memory pending media-approval
@@ -251,7 +252,7 @@ func (r *FeedbackFinalMediaRegistry) TakeMediaApprovalChoice(agentID string, req
 // header for the per-action semantics). skip/mute/enable resolve
 // the entry and return a nil hold; continue returns the
 // still-standing hold. enable requires canAdminister.
-func (r *FeedbackFinalMediaRegistry) RespondToCreditsHold(_ context.Context, agentID string, requestID json.RawMessage, action string, _ bool, canAdminister bool) (*RoutExtCreditsHold, error) {
+func (r *FeedbackFinalMediaRegistry) RespondToCreditsHold(_ context.Context, agentID string, requestID json.RawMessage, action string, owner bool, canAdminister bool) (*RoutExtCreditsHold, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry, live := r.liveEntryLocked(agentID, requestID)
@@ -272,6 +273,20 @@ func (r *FeedbackFinalMediaRegistry) RespondToCreditsHold(_ context.Context, age
 			return nil, ErrRoutExtMediaApprovalForbidden
 		}
 		entry.resolved = true
+		entry.hold = nil
+		entry.offer = nil
+		return nil, nil
+	case "own":
+		// credits-hold-own-v1 (v0.88): only the owner may pay
+		// from their own credits. Bun re-summarizes instead of
+		// resolving when the owner's own balance is
+		// null/insufficient — this host has no wallet, so (like
+		// enable) a permitted own answer resolves the hold.
+		if !owner {
+			return nil, ErrRoutExtMediaApprovalForbidden
+		}
+		entry.resolved = true
+		entry.paidOwn = true
 		entry.hold = nil
 		entry.offer = nil
 		return nil, nil

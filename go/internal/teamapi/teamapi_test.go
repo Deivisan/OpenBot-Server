@@ -255,6 +255,7 @@ func TestCompatibilityAnnouncesServedCapabilities(t *testing.T) {
 		"long-capability-lists-v1",
 		"agent-threads-v1",
 		"agent-thread-reads-v1",
+		"agent-thread-unread-v1",
 		"agent-thread-pages-v1",
 		"thread-message-search-v1",
 		"message-pins-v1",
