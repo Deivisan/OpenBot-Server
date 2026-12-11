@@ -174,10 +174,12 @@ impl PendingRequest {
 }
 
 /// Error resolving a held request: no live entry with that id (or the
-/// entry is of the other kind).
-#[derive(Debug)]
+/// entry is of the other kind), or the reply could not be written to
+/// the agent (the entry is put back so the client can retry).
+#[derive(Debug, PartialEq, Eq)]
 pub enum RespondError {
     Unknown,
+    WriteFailed,
 }
 
 /// How long a held request waits for the user (Bun `USER_ANSWER_LIMIT_MS`).
@@ -681,6 +683,14 @@ impl Acp {
         let reply = approval_reply(&entry, decision);
         if let Err(error) = write_message(&self.inner, &reply).await {
             eprintln!("acp: pending approval reply failed: {error}");
+            // The reply never reached the agent: put the entry back
+            // (without clobbering a newer entry with the same id) so
+            // the client can retry instead of losing the approval.
+            // The expiry task armed at registration still bounds it.
+            if let Ok(mut held) = self.inner.held_requests.lock() {
+                held.entry(key).or_insert(entry);
+            }
+            return Err(RespondError::WriteFailed);
         }
         Ok(())
     }
@@ -706,6 +716,13 @@ impl Acp {
         let reply = prompt_reply(&entry, answers);
         if let Err(error) = write_message(&self.inner, &reply).await {
             eprintln!("acp: pending prompt reply failed: {error}");
+            // Same retry contract as `respond_to_approval`: restore
+            // the entry (never clobbering a newer one) and report the
+            // failure instead of a false success.
+            if let Ok(mut held) = self.inner.held_requests.lock() {
+                held.entry(key).or_insert(entry);
+            }
+            return Err(RespondError::WriteFailed);
         }
         Ok(())
     }
@@ -2058,6 +2075,74 @@ mod tests {
         // Idempotent: the drop-guard race finds no child.
         acp.shutdown_and_wait().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn respond_write_failure_is_reported_and_entry_kept_for_retry() {
+        // No agent process: stdin is `None`, so every reply write
+        // fails deterministically with "agent not running".
+        let acp = Acp::new_with_config("opencode".to_string(), false, None);
+        acp.set_session_id_for_test("sess-1").await;
+        acp.set_turn_context(TurnContext {
+            agent_id: "agent-1".to_string(),
+            thread_id: "t-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            cwd: "/work".to_string(),
+        });
+        acp.note_client_capabilities(&["pending-approval-v1", "pending-prompts-v1"]);
+        let approval = json!({
+            "sessionId": "sess-1",
+            "toolCall": { "toolCallId": "call-1", "title": "Run ls", "kind": "execute" },
+            "options": [
+                { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "deny-1", "name": "Reject once", "kind": "reject_once" },
+            ],
+        });
+        let question = json!({
+            "sessionId": "sess-1",
+            "toolCall": { "toolCallId": "call-2", "title": "Which color?", "kind": "other" },
+            "options": [
+                { "optionId": "opt-red", "name": "Red", "kind": "answer" },
+                { "optionId": "opt-blue", "name": "Blue", "kind": "answer" },
+            ],
+        });
+        assert!(acp.register_pending(&approval, json!(7)));
+        assert!(acp.register_pending(&question, json!("q-req-1")));
+        assert_eq!(acp.pending_requests().len(), 2);
+
+        // A failed write is an error, not a silent success, and the
+        // entry survives for a retry (which fails the same way, not
+        // as `Unknown`).
+        assert_eq!(
+            acp.respond_to_approval(&json!(7), "accept").await,
+            Err(RespondError::WriteFailed)
+        );
+        assert_eq!(acp.pending_requests().len(), 2);
+        assert_eq!(
+            acp.respond_to_approval(&json!(7), "accept").await,
+            Err(RespondError::WriteFailed)
+        );
+
+        let question_id = acp
+            .pending_requests()
+            .into_iter()
+            .find(|entry| entry.is_question())
+            .expect("question kept")
+            .question_id;
+        let mut answers = serde_json::Map::new();
+        answers.insert(question_id, json!(["Blue"]));
+        assert_eq!(
+            acp.respond_to_prompt(&json!("q-req-1"), &Value::Object(answers))
+                .await,
+            Err(RespondError::WriteFailed)
+        );
+        assert_eq!(acp.pending_requests().len(), 2);
+
+        // Unknown ids stay `Unknown`, distinct from a write failure.
+        assert_eq!(
+            acp.respond_to_approval(&json!("nope"), "accept").await,
+            Err(RespondError::Unknown)
+        );
     }
 }
 

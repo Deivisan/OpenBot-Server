@@ -45,7 +45,7 @@
 //! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `agent_exists`).
 
-use openbot_core::acp::PendingRequest;
+use openbot_core::acp::{PendingRequest, RespondError};
 use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
@@ -194,6 +194,16 @@ pub async fn read_approval(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     }
 }
 
+/// Map a failed respond: an unknown (or wrong-kind) request is the
+/// route's inactive 409; a reply that could not be written to the
+/// agent is a host failure (500), and the entry stays held for retry.
+fn respond_error(error: RespondError, inactive_code: &str, inactive_message: &str) -> RpcError {
+    match error {
+        RespondError::Unknown => RpcError::new(inactive_code, inactive_message, 409),
+        RespondError::WriteFailed => RpcError::host_error("cannot deliver the answer to the agent"),
+    }
+}
+
 /// `POST /v1/approvals/respond`: accept or decline a held approval.
 /// Unknown requests and questions answer 409; the reply to the agent is
 /// the first `allow_*` / `reject_*` option, else `cancelled`.
@@ -213,7 +223,7 @@ pub async fn respond_approval(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
     ctx.acp
         .respond_to_approval(&request_id, decision)
         .await
-        .map_err(|_| RpcError::new("approval_inactive", "approval is not active", 409))?;
+        .map_err(|error| respond_error(error, "approval_inactive", "approval is not active"))?;
     Ok(json!({}))
 }
 
@@ -272,7 +282,7 @@ pub async fn send_phone_feedback(ctx: &Ctx, body: &Value) -> Result<Value, RpcEr
     ctx.acp
         .respond_to_approval(&request_id, "accept")
         .await
-        .map_err(|_| RpcError::new("approval_inactive", "approval is not active", 409))?;
+        .map_err(|error| respond_error(error, "approval_inactive", "approval is not active"))?;
     Ok(json!({}))
 }
 
@@ -294,7 +304,7 @@ pub async fn respond_prompt(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
     ctx.acp
         .respond_to_prompt(&request_id, answers)
         .await
-        .map_err(|_| RpcError::new("prompt_inactive", "prompt is not active", 409))?;
+        .map_err(|error| respond_error(error, "prompt_inactive", "prompt is not active"))?;
     Ok(json!({}))
 }
 
@@ -314,8 +324,20 @@ mod tests {
     }
 
     fn ctx_for(dir: &Path) -> Ctx {
+        // A fake agent that just echoes stdin: answering a held
+        // request writes the reply to a real stdin, so the respond
+        // routes only succeed when delivery actually happens (a
+        // missing stdin is a 500 now, not a swallowed success).
+        let fake_agent = dir.join("fake-agent");
+        std::fs::write(&fake_agent, "#!/bin/sh\nexec cat\n").expect("write fake agent");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake agent");
+        }
         Ctx {
-            acp: Arc::new(Acp::new("/nonexistent-acp-agent".to_string())),
+            acp: Arc::new(Acp::new(fake_agent.to_string_lossy().into_owned())),
             workdir: dir.to_path_buf(),
             user_data: dir.to_path_buf(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
@@ -364,6 +386,7 @@ mod tests {
     /// A live session + running turn + capable client, so a permission
     /// request pends instead of auto-answering.
     async fn arm_hold(ctx: &Ctx) {
+        ctx.acp.ensure_started().await.expect("spawn fake agent");
         ctx.acp.set_session_id_for_test("sess-1").await;
         ctx.acp.set_turn_context(TurnContext {
             agent_id: "agent-1".to_string(),
@@ -454,6 +477,38 @@ mod tests {
         .await;
         assert_eq!(frame["error"]["status"], 409, "{frame}");
         assert_eq!(frame["error"]["code"], "approval_inactive", "{frame}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn respond_write_failure_is_500_and_entry_kept_for_retry() {
+        let dir = scratch("pending-registry-write-failure");
+        let ctx = ctx_for(&dir);
+        arm_hold(&ctx).await;
+        assert!(ctx.acp.register_pending(&approval_params(), json!(7)));
+
+        // Kill the agent: the reply write now fails, so the route
+        // answers 500 `host_error` (not a false 204, not the inactive
+        // 409) and the approval stays held for a retry.
+        ctx.acp.shutdown_and_wait().await;
+        let frame = rpc(
+            &ctx,
+            "/v1/approvals/respond",
+            json!({"requestId": 7, "decision": "accept"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 500, "{frame}");
+        assert_eq!(frame["error"]["code"], "host_error", "{frame}");
+        assert_eq!(ctx.acp.pending_requests().len(), 1);
+        let frame = rpc(
+            &ctx,
+            "/v1/approvals/respond",
+            json!({"requestId": 7, "decision": "accept"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["status"], 500, "{frame}");
+        assert_eq!(ctx.acp.pending_requests().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
