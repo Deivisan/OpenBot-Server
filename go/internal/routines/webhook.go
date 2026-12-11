@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 )
@@ -546,13 +545,13 @@ func (w *WebhookStore) SaveWebhookRoutine(ctx context.Context, agentID, routineI
 	if name == "" {
 		return WebhookRoutine{}, nil, ErrInvalid("name is required")
 	}
-	if utf8.RuneCountInString(name) > RecurringNameLimit {
+	if !utf16LenOK(name, RecurringNameLimit) {
 		return WebhookRoutine{}, nil, ErrInvalid("name is too long")
 	}
 	if instruction == "" {
 		return WebhookRoutine{}, nil, ErrInvalid("instruction is required")
 	}
-	if utf8.RuneCountInString(instruction) > OnceInstructionLimit {
+	if !utf16LenOK(instruction, OnceInstructionLimit) {
 		return WebhookRoutine{}, nil, ErrInvalid("instruction is too long")
 	}
 	if timezone == "" {

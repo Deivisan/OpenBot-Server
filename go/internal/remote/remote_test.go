@@ -680,6 +680,69 @@ func TestEventsOnlyPostAuth(t *testing.T) {
 	}
 }
 
+// TestEmitTurnEventInternalSignalsAndQuiet pins the wire boundary:
+// internal driver signals (agent_message_chunk per token,
+// turn/subagents/updated) exist in no contract event set and must
+// never be broadcast; a quiet completion reaches only peers that
+// claimed quiet-turn-v1 (as quiet-turn-completed with the Bun
+// optional-event origin form); the error retry offer is stripped
+// for peers without agent-turn-retry-v1.
+func TestEmitTurnEventInternalSignalsAndQuiet(t *testing.T) {
+	account := newFakeAccount("host-1", "session-1", "")
+	g, br := testGlue(t, account)
+	g.mu.Lock()
+	g.peers["peer-1"] = &peerState{
+		peerID: "peer-1", sessionID: "session-1", membershipID: "m1",
+		role: "owner", authenticated: true, nextSeq: 1,
+	}
+	g.mu.Unlock()
+
+	g.EmitTurnEvent(turns.Event{AgentID: "a1", Type: "agent_message_chunk", Text: "x"})
+	g.EmitTurnEvent(turns.Event{AgentID: "a1", Type: "turn/subagents/updated"})
+	if frames := br.sentFrames(webrtc.ChannelEvents); len(frames) != 0 {
+		t.Fatalf("internal signals broadcast: %v", frames)
+	}
+
+	quiet := turns.Event{AgentID: "a1", ThreadID: "t1", TurnID: "turn1",
+		Type: "turn-completed", Status: "completed", Quiet: true, Origin: "agent"}
+	g.EmitTurnEvent(quiet)
+	if frames := br.sentFrames(webrtc.ChannelEvents); len(frames) != 0 {
+		t.Fatalf("quiet completion sent to incapable peer: %v", frames)
+	}
+
+	g.mu.Lock()
+	g.peers["peer-1"].caps = []string{"quiet-turn-v1"}
+	g.mu.Unlock()
+	g.EmitTurnEvent(quiet)
+	frames := br.sentFrames(webrtc.ChannelEvents)
+	if len(frames) != 1 {
+		t.Fatalf("quiet completion frames = %v, want 1 quiet-turn-completed", frames)
+	}
+	payload, _ := frames[0]["payload"].(map[string]any)
+	if payload["type"] != "quiet-turn-completed" || payload["origin"] != "agent" {
+		t.Fatalf("quiet payload = %v, want quiet-turn-completed origin agent", payload)
+	}
+
+	// Retry offer: stripped without the claim, kept with it.
+	errEv := turns.Event{AgentID: "a1", Type: "error", Text: "boom", Code: "turn_failed",
+		Retry: map[string]any{"turnId": "turn1", "attempts": float64(1)}}
+	g.EmitTurnEvent(errEv)
+	frames = br.sentFrames(webrtc.ChannelEvents)
+	payload, _ = frames[len(frames)-1]["payload"].(map[string]any)
+	if _, present := payload["retry"]; present {
+		t.Fatalf("retry leaked to non-claiming peer: %v", payload)
+	}
+	g.mu.Lock()
+	g.peers["peer-1"].caps = append(g.peers["peer-1"].caps, "agent-turn-retry-v1")
+	g.mu.Unlock()
+	g.EmitTurnEvent(errEv)
+	frames = br.sentFrames(webrtc.ChannelEvents)
+	payload, _ = frames[len(frames)-1]["payload"].(map[string]any)
+	if _, present := payload["retry"]; !present {
+		t.Fatalf("retry stripped for claiming peer: %v", payload)
+	}
+}
+
 func TestSignalLifecycle(t *testing.T) {
 	account := newFakeAccount("host-1", "session-1", "")
 	// The run loop probes /health/ready before connecting; point the

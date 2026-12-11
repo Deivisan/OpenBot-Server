@@ -575,6 +575,25 @@ func (c conversationMetaSyncCollection) SyncRead(ctx context.Context, viewer Syn
 		"oldestAt":      untypedStringPtr(oldestAt),
 		"historyExtent": viewer.HasCapability(syncHistoryExtentCapability),
 	}
+	// Bun spreads the page readState into meta whenever present
+	// (sync-logs.ts): unread reconciliation from meta alone then
+	// works; absent stays absent (no thread / unresolved task).
+	if threadID != "" {
+		if state, ok, err := agentReadState(ctx, c.store, param); err == nil && ok {
+			var firstUnread, through any
+			if state.FirstUnreadMessageID != nil {
+				firstUnread = *state.FirstUnreadMessageID
+			}
+			if state.ThroughMessageID != nil {
+				through = *state.ThroughMessageID
+			}
+			meta["readState"] = map[string]any{
+				"unreadCount":          float64(state.UnreadCount),
+				"firstUnreadMessageId": firstUnread,
+				"throughMessageId":     through,
+			}
+		}
+	}
 	return []SyncEntry{{Key: SyncSnapshotKey, Value: meta}}, true, nil
 }
 
@@ -585,9 +604,11 @@ func syncRevisionInt64(rev uint64) int64 {
 	return int64(rev)
 }
 
-// syncMessageCount counts visible messages by paging oldest-first
+// syncMessageCount counts VISIBLE messages by paging oldest-first
 // (ListMessagesFrom is inclusive, so the boundary row repeats and is
-// skipped by key equality). oldestAt is the first row's createdAt.
+// skipped by key equality). Bun's meta counts the projected page
+// only (sync-logs.ts olderCount + page length), so thought/system/
+// welcome rows must not inflate the count or claim oldestAt.
 func syncMessageCount(ctx context.Context, store Store, threadID string) (int64, *string, error) {
 	var count int64
 	var oldestAt *string
@@ -605,11 +626,13 @@ func syncMessageCount(ctx context.Context, store Store, threadID string) (int64,
 			if from != nil && i == 0 && key.Compare(*from) == 0 {
 				continue
 			}
-			if oldestAt == nil {
-				created := row.CreatedAt
-				oldestAt = &created
+			if projectMessageRow(row) != nil {
+				if oldestAt == nil {
+					created := row.CreatedAt
+					oldestAt = &created
+				}
+				count++
 			}
-			count++
 			last := key
 			from = &last
 		}

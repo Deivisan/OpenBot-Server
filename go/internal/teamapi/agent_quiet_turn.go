@@ -58,10 +58,16 @@ func IsValidQuietTurnOrigin(origin string) bool {
 // NewQuietTurnCompleted builds a quiet-turn-completed event. An
 // origin outside the codec enum is dropped (omitted), mirroring the
 // Bun producer which only sets origin when it knows a valid one.
+// The internal wire rewrite maps agent origins to "bot" for base
+// turn events; the quiet optional-event form carries "agent", so
+// translate back before validating.
 func NewQuietTurnCompleted(agentID, threadID, turnID, status, origin string) QuietTurnCompletedEvent {
 	event := QuietTurnCompletedEvent{
 		Type: "quiet-turn-completed", AgentID: agentID,
 		ThreadID: threadID, TurnID: turnID, Status: status,
+	}
+	if origin == "bot" {
+		origin = "agent"
 	}
 	if IsValidQuietTurnOrigin(origin) {
 		value := origin

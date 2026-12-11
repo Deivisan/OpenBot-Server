@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 )
@@ -269,7 +268,7 @@ func (s *Store) SaveRoutine(ctx context.Context, agentID, routineID string, inpu
 	if name == "" {
 		return Routine{}, ErrInvalid("name is required")
 	}
-	if utf8.RuneCountInString(name) > RecurringNameLimit {
+	if !utf16LenOK(name, RecurringNameLimit) {
 		return Routine{}, ErrInvalid("name is too long")
 	}
 	instruction := pick(input.Instruction, "")
@@ -279,7 +278,7 @@ func (s *Store) SaveRoutine(ctx context.Context, agentID, routineID string, inpu
 	if instruction == "" {
 		return Routine{}, ErrInvalid("instruction is required")
 	}
-	if utf8.RuneCountInString(instruction) > RecurringInstructionLimit {
+	if !utf16LenOK(instruction, RecurringInstructionLimit) {
 		return Routine{}, ErrInvalid("instruction is too long")
 	}
 	timezone := pick(input.Timezone, "")
@@ -294,6 +293,13 @@ func (s *Store) SaveRoutine(ctx context.Context, agentID, routineID string, inpu
 		decoded, err := DecodeSchedule(input.Schedule)
 		if err != nil {
 			return Routine{}, ErrInvalid("schedule is invalid")
+		}
+		// Strict codec validation before anything is persisted:
+		// the store saves the map verbatim, and one malformed row
+		// (e.g. hourly without minute) poisons every later list
+		// read on the client. Mirrors the events save door.
+		if err := ValidateSchedule(decoded); err != nil {
+			return Routine{}, err
 		}
 		schedule = decoded
 	} else if existing != nil {

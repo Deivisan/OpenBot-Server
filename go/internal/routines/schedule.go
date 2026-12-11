@@ -331,8 +331,8 @@ func advancedCron(value map[string]any) (string, error) {
 func scheduleCron(schedule map[string]any) (string, error) {
 	switch ScheduleKind(schedule) {
 	case "hourly":
-		minute, _ := scheduleNumber(schedule, "minute")
-		if minute < 0 || minute > 59 {
+		minute, ok := scheduleNumber(schedule, "minute")
+		if !ok || minute < 0 || minute > 59 {
 			return "", fmt.Errorf("routines: schedule.minute is invalid")
 		}
 		return fmt.Sprintf("%d * * * *", minute), nil

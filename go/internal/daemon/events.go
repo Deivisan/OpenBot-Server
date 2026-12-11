@@ -374,6 +374,10 @@ func (d *Daemon) emitRemoteChatContent(enabled bool) {
 func (d *Daemon) emitChannelsChanged(channelID string, revision int64) {
 	d.syncChanged("channels.v1", nil)
 	d.syncChanged("channel-meta.v1:"+channelID, nil)
+	// The messages log must be marked dirty too (Bun
+	// team-api-server.ts channels-changed mapping): without it
+	// subscribed channel logs stay stale until resubscribe.
+	d.syncChangedLog("channel-messages.v1:" + channelID)
 	if d.remoteGlue != nil {
 		d.remoteGlue.EmitMap(map[string]any{
 			"type":      "channels-changed",

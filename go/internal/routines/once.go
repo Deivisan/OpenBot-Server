@@ -329,7 +329,7 @@ func requiredOnceText(supplied *string, key string, max int) (string, error) {
 	if text == "" {
 		return "", ErrInvalid("%s is required", key)
 	}
-	if len([]rune(text)) > max {
+	if !utf16LenOK(text, max) {
 		return "", ErrInvalid("%s is invalid", key)
 	}
 	return text, nil
@@ -369,7 +369,7 @@ func (s *Store) UpdateOnce(ctx context.Context, owner Owner, routineID string, i
 		if text == "" {
 			return "", ErrInvalid("%s is required", key)
 		}
-		if len([]rune(text)) > max {
+		if !utf16LenOK(text, max) {
 			return "", ErrInvalid("%s is invalid", key)
 		}
 		return text, nil

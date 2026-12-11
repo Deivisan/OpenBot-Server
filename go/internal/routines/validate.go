@@ -1,6 +1,7 @@
 package routines
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 	"unicode/utf16"
@@ -143,6 +144,229 @@ func AnySchedule(schedule map[string]any) (map[string]any, error) {
 		}
 	}
 	return nil, ErrInvalid("schedule.kind is invalid")
+}
+
+// ValidateSchedule strictly validates a decoded recurring schedule
+// document against the contract codec (variant, exact keys,
+// integral values in range, HH:MM times, bounded non-empty lists,
+// custom expression ≤255 UTF-16 units) — the same rules the events
+// save path enforces (teamapi validateEventsSchedule). The store
+// persists the schedule map verbatim, so anything laxer here lets
+// one malformed row poison every later list/canvas/recovery read
+// (the client projector yields the raw kind and its validator
+// throws on the whole list). `once` is rejected: it belongs to the
+// once surface, never the recurring store.
+func ValidateSchedule(schedule map[string]any) error {
+	if len(schedule) == 0 {
+		return ErrInvalid("schedule is invalid")
+	}
+	switch ScheduleKind(schedule) {
+	case "hourly":
+		if err := scheduleExactKeys(schedule, "kind", "minute"); err != nil {
+			return err
+		}
+		return scheduleIntField(schedule, "minute", 0, 59)
+	case "daily", "weekdays":
+		if err := scheduleExactKeys(schedule, "kind", "time"); err != nil {
+			return err
+		}
+		return scheduleTimeField(schedule, "time")
+	case "weekly":
+		if err := scheduleExactKeys(schedule, "kind", "weekday", "time"); err != nil {
+			return err
+		}
+		if err := scheduleIntField(schedule, "weekday", 0, 6); err != nil {
+			return err
+		}
+		return scheduleTimeField(schedule, "time")
+	case "monthly":
+		if err := scheduleExactKeys(schedule, "kind", "day", "time"); err != nil {
+			return err
+		}
+		if err := scheduleIntField(schedule, "day", 1, 31); err != nil {
+			return err
+		}
+		return scheduleTimeField(schedule, "time")
+	case "interval":
+		if err := scheduleExactKeys(schedule, "kind", "amount", "unit", "anchorAt"); err != nil {
+			return err
+		}
+		if err := scheduleIntField(schedule, "amount", 1, 100000); err != nil {
+			return err
+		}
+		if err := scheduleChoiceField(schedule, "unit", "minutes", "hours", "days"); err != nil {
+			return err
+		}
+		return scheduleTimestampField(schedule, "anchorAt")
+	case "advanced":
+		return validateAdvancedSchedule(schedule)
+	case "custom":
+		if err := scheduleExactKeys(schedule, "kind", "expression"); err != nil {
+			return err
+		}
+		return scheduleStringField(schedule, "expression", 255)
+	default:
+		return ErrInvalid("schedule.kind is invalid")
+	}
+}
+
+func validateAdvancedSchedule(schedule map[string]any) error {
+	if err := scheduleExactKeys(schedule, "kind", "months", "days", "time"); err != nil {
+		return err
+	}
+	if err := scheduleIntListField(schedule, "months", 1, 12, 12); err != nil {
+		return err
+	}
+	days, ok := schedule["days"].(map[string]any)
+	if !ok {
+		return ErrInvalid("schedule is invalid")
+	}
+	switch ScheduleKind(days) {
+	case "every-day":
+		if err := scheduleExactKeys(days, "kind"); err != nil {
+			return err
+		}
+	case "days-of-week":
+		if err := scheduleExactKeys(days, "kind", "days"); err != nil {
+			return err
+		}
+		if err := scheduleIntListField(days, "days", 0, 6, 7); err != nil {
+			return err
+		}
+	case "days-of-month":
+		if err := scheduleExactKeys(days, "kind", "days"); err != nil {
+			return err
+		}
+		if err := scheduleIntListField(days, "days", 1, 31, 31); err != nil {
+			return err
+		}
+	default:
+		return ErrInvalid("schedule is invalid")
+	}
+	times, ok := schedule["time"].(map[string]any)
+	if !ok {
+		return ErrInvalid("schedule is invalid")
+	}
+	switch ScheduleKind(times) {
+	case "at-time":
+		if err := scheduleExactKeys(times, "kind", "time"); err != nil {
+			return err
+		}
+		return scheduleTimeField(times, "time")
+	case "every":
+		if err := scheduleExactKeys(times, "kind", "amount", "unit"); err != nil {
+			return err
+		}
+		if err := scheduleIntField(times, "amount", 1, 100000); err != nil {
+			return err
+		}
+		return scheduleChoiceField(times, "unit", "minutes", "hours")
+	default:
+		return ErrInvalid("schedule is invalid")
+	}
+}
+
+func scheduleExactKeys(obj map[string]any, allowed ...string) error {
+	set := make(map[string]bool, len(allowed))
+	for _, key := range allowed {
+		set[key] = true
+	}
+	for key := range obj {
+		if !set[key] {
+			return ErrInvalid("schedule is invalid")
+		}
+	}
+	return nil
+}
+
+// scheduleIntValue reads one integral field: float64/json.Number/int
+// only, fractional or out-of-range values are invalid (the codec's
+// integerInRange). scheduleNumber silently truncates 30.5 to 30 —
+// the save path must not.
+func scheduleIntValue(value any, min, max int64) bool {
+	switch v := value.(type) {
+	case float64:
+		if v != float64(int64(v)) {
+			return false
+		}
+		return int64(v) >= min && int64(v) <= max
+	case int64:
+		return v >= min && v <= max
+	case int:
+		return int64(v) >= min && int64(v) <= max
+	case json.Number:
+		n, err := v.Int64()
+		return err == nil && n >= min && n <= max
+	default:
+		return false
+	}
+}
+
+func scheduleIntField(obj map[string]any, key string, min, max int64) error {
+	value, ok := obj[key]
+	if !ok || !scheduleIntValue(value, min, max) {
+		return ErrInvalid("schedule is invalid")
+	}
+	return nil
+}
+
+func scheduleIntListField(obj map[string]any, key string, min, max int64, maxLen int) error {
+	value, ok := obj[key]
+	if !ok {
+		return ErrInvalid("schedule is invalid")
+	}
+	items, ok := value.([]any)
+	if !ok || len(items) == 0 || len(items) > maxLen {
+		return ErrInvalid("schedule is invalid")
+	}
+	for _, item := range items {
+		if !scheduleIntValue(item, min, max) {
+			return ErrInvalid("schedule is invalid")
+		}
+	}
+	return nil
+}
+
+func scheduleTimeField(obj map[string]any, key string) error {
+	value, ok := obj[key].(string)
+	if !ok || !ValidTime(value) {
+		return ErrInvalid("schedule is invalid")
+	}
+	return nil
+}
+
+func scheduleStringField(obj map[string]any, key string, maxUTF16 int) error {
+	value, ok := obj[key].(string)
+	if !ok || value == "" || !utf16LenOK(value, maxUTF16) {
+		return ErrInvalid("schedule is invalid")
+	}
+	return nil
+}
+
+func scheduleChoiceField(obj map[string]any, key string, choices ...string) error {
+	value, ok := obj[key].(string)
+	if !ok {
+		return ErrInvalid("schedule is invalid")
+	}
+	for _, choice := range choices {
+		if value == choice {
+			return nil
+		}
+	}
+	return ErrInvalid("schedule is invalid")
+}
+
+func scheduleTimestampField(obj map[string]any, key string) error {
+	value, ok := obj[key].(string)
+	if !ok || value == "" || !utf16LenOK(value, 64) {
+		return ErrInvalid("schedule is invalid")
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02"} {
+		if _, err := time.Parse(layout, value); err == nil {
+			return nil
+		}
+	}
+	return ErrInvalid("schedule is invalid")
 }
 
 // ValidateLimitPolicy / ValidateMissedPolicy / ValidateRunIn check one

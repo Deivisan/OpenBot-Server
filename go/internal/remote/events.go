@@ -26,13 +26,38 @@ var debugFramesLog = os.Getenv("OPENBOT_HEADLESS_DEBUG_FRAMES") == "1"
 // emitter here. The daemon's turn driver feeds EmitTurnEvent and its
 // turn-failure hook feeds EmitMap.
 
-// EmitTurnEvent broadcasts one turn driver event, skipping quiet
-// routine runs (their chunks never reach the app).
+// agentTurnRetryCapability gates the error-frame retry offer
+// (Bun strips `retry` for peers that never claimed it).
+const agentTurnRetryCapability = "agent-turn-retry-v1"
+
+// EmitTurnEvent broadcasts one turn driver event to peers.
+// Internal-only driver signals never reach the wire:
+// `agent_message_chunk` (chunks travel as conversation-delta via
+// the delta tracker; the type exists in no contract event set)
+// and `turn/subagents/updated` (internal backend notification;
+// the app learns subagents from snapshots). Quiet routine runs
+// drop everything except their completion, which flows through
+// the projector chain: capable peers get the silent
+// quiet-turn-completed (quiet-turn-v1 is announced), incapable
+// peers get dropped by the projector — matching Bun.
 func (g *Glue) EmitTurnEvent(ev turns.Event) {
-	if ev.Quiet {
+	switch ev.Type {
+	case "agent_message_chunk", "turn/subagents/updated":
 		return
 	}
-	g.EmitMapForPeers(ev.Map(), ReasoningApplyProjectTurnEventForPeer)
+	if ev.Quiet && ev.Type != "turn-completed" {
+		return
+	}
+	g.EmitMapForPeers(ev.Map(), func(payload map[string]any, peer teamapi.PeerContext) map[string]any {
+		projected := ReasoningApplyProjectTurnEventForPeer(payload, peer)
+		if projected == nil {
+			return nil
+		}
+		if _, hasRetry := projected["retry"]; hasRetry && !teamapi.TurnsExtPeerHasCapability(peer, agentTurnRetryCapability) {
+			delete(projected, "retry")
+		}
+		return projected
+	})
 }
 
 // EmitMap broadcasts one event payload (already a wire map, e.g. a

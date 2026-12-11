@@ -208,10 +208,10 @@ func OnceFromRow(row map[string]any) (Routine, bool) {
 	}
 	routine := Routine{
 		ID:          id,
-		Name:        truncateRunes(rowString(row, "name"), OnceNameLimit),
-		Instruction: truncateRunes(rowString(row, "instruction"), OnceInstructionLimit),
+		Name:        truncateUTF16(rowString(row, "name"), OnceNameLimit),
+		Instruction: truncateUTF16(rowString(row, "instruction"), OnceInstructionLimit),
 		Active:      rowInt(row, "active") != 0,
-		Timezone:    truncateRunes(rowString(row, "timezone"), TimezoneLimit),
+		Timezone:    truncateUTF16(rowString(row, "timezone"), TimezoneLimit),
 		Trigger: Trigger{
 			ID:        triggerID,
 			RoutineID: id,
@@ -245,7 +245,7 @@ func truncatePtr(s *string, max int) *string {
 	if s == nil {
 		return nil
 	}
-	v := truncateRunes(*s, max)
+	v := truncateUTF16(*s, max)
 	return &v
 }
 
