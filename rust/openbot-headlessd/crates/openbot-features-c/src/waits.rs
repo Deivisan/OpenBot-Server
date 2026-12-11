@@ -232,45 +232,55 @@ mod tests {
         serde_json::from_str(&rpc[0].1).expect("rpc frame is JSON")
     }
 
+    /// Open the scratch DB (no `sqlite3` CLI: the binary is not a
+    /// declared dependency, so a host without it must not fail tests).
+    fn fixture_conn(dir: &Path) -> rusqlite::Connection {
+        rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db")
+    }
+
+    /// One scalar read off the scratch DB, as the text the old
+    /// `sqlite3` CLI call used to print (a bare `COUNT(*)` / `0` / `1`).
     fn db_query(dir: &Path, sql: &str) -> String {
-        let output = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .output()
-            .expect("sqlite3 query");
-        assert!(output.status.success(), "sqlite3 query failed: {sql}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        let value: rusqlite::types::Value = fixture_conn(dir)
+            .query_row(sql, [], |row| row.get(0))
+            .expect("fixture query");
+        match value {
+            rusqlite::types::Value::Integer(i) => i.to_string(),
+            rusqlite::types::Value::Real(f) => f.to_string(),
+            rusqlite::types::Value::Text(s) => s,
+            rusqlite::types::Value::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+            rusqlite::types::Value::Null => String::new(),
+        }
     }
 
     /// One agent row (the same projection `require_agent` reads). The
     /// waits table is intentionally absent: the first list/cancel must
     /// create it lazily.
     fn agent_fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
+        fixture_conn(dir)
+            .execute_batch(
                 "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
                  model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
                  agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
                  INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
                  '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);",
             )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "agent fixture");
+            .expect("seed agent fixture");
     }
 
     /// Registers one open wait row directly in the waits table (the
     /// shape the future producer will write) and asserts the insert.
     fn insert_wait(dir: &Path, wait_id: &str, created_at: &str) {
-        let out = db_query(
-            dir,
-            &format!(
+        fixture_conn(dir)
+            .execute_batch(&format!(
                 "INSERT INTO projection_agent_waits \
                  (wait_id, agent_id, request_delivery_id, request_text, note, routine_id, created_at) \
-                 VALUES ('{wait_id}','agent-1','delivery-1','build the thing','note of {wait_id}',NULL,'{created_at}');\
-                 SELECT COUNT(*) FROM projection_agent_waits WHERE wait_id = '{wait_id}';"
-            ),
+                 VALUES ('{wait_id}','agent-1','delivery-1','build the thing','note of {wait_id}',NULL,'{created_at}');"
+            ))
+            .expect("insert wait");
+        let out = db_query(
+            dir,
+            &format!("SELECT COUNT(*) FROM projection_agent_waits WHERE wait_id = '{wait_id}';"),
         );
         assert_eq!(out, "1", "insert wait {wait_id}");
     }
