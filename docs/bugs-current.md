@@ -502,6 +502,14 @@ Achados HIGH/MED corrigidos em `7b241c8` (sync/turn), `d277194`
   sem data race (campos lidos são write-once); tracker
   thread-safe (todowrite segue síncrono); extras staged-save
   (falha aparece na próxima chamada mutante).
+- **Re-verificados na onda (falso-positivo do audit, sem mudança)**:
+  notification-rules enforcement — o gate JÁ está ligado
+  (`push.Options.Rules` via `newPushNotificationRulesGate`,
+  consultado em `reachesLocked` e no send path); o comentário
+  de cabeçalho que dizia o contrário está defasado. WhatsApp
+  agent caps JÁ são gateadas por transporte live
+  (`len(announcedWA) > 0`); só extra/status anunciam por engine
+  existente (superfícies de leitura; sem driver de envio).
 - **Conhecidos, documentados, NÃO corrigidos (decisão explícita)**:
   (a) esquema de cursor `thread-journal` vs Bun `thread` + falta
   de queue-mark — divergência só afeta migração entre hosts;
