@@ -737,7 +737,24 @@ async fn dispatch_part1(
                     // retry-turn route. Announcing a capability that has no
                     // handler is worse than omitting it (the app shows a
                     // button that fails).
+                    //
+                    // Rule (round-2 announce audit): every entry here must
+                    // have a producer — a dispatch route (checked by
+                    // `scripts/check-capability-routes.py`), a live event,
+                    // or a host-side store the routes read — or a
+                    // justification comment next to it. A capability with
+                    // no route at all is a marker only when the comment
+                    // says why (protocol floor, contract marker); anything
+                    // else is unannounced until a producer exists. The
+                    // `compatibility_announces_audited_capabilities` test
+                    // pins the audited set below.
                     "capabilities": [
+                        // Protocol-floor markers (SS4.4), not routes: the
+                        // host itself requires them from peers
+                        // (`protocol_supported`) and advertises
+                        // `protocol.minimum = 9`. No handler exists by
+                        // design; the guard passes no-route capabilities
+                        // as markers.
                         "capability-baseline-v1",
                         "long-capability-lists-v1",
                         "media-attachments",
@@ -752,18 +769,33 @@ async fn dispatch_part1(
                         "agent-runtime-snapshots",
                         "attachment-preview-v1",
                         "sidebar-folders-v1",
+                        // sidebar-pins-v1: `GET/POST /v1/sidebar-pins` +
+                        // `/set`/`/seed` over the persisted UI-state mirror
+                        // (`openbot-rust-ui-state.json`).
                         "sidebar-pins-v1",
                         "agent-colors-v1",
                         "agent-hidden-v1",
                         "agent-notification-levels-v1",
                         "context-reset-v1",
                         "agent-memories-v1",
+                        // agent-routines-v1: routine CRUD routes plus the
+                        // 30 s scheduler tick that fires due triggers.
                         "agent-routines-v1",
+                        // storage-v1: usage/clear/delete-file routes over
+                        // real disk state (`storage.rs`).
                         "storage-v1",
                         "storage-disk-v1",
                         "storage-channel-v1",
                         "queue-edit-v1",
                         "agent-thread-queue-v1",
+                        // queue-hold-v1: the `restart-provider` /
+                        // `cancel-provider-restart` routes are the hold
+                        // source (in-memory store in `openbot_queue::hold`);
+                        // `queue_snapshot` projects it onto every queue
+                        // snapshot. Proven by
+                        // `provider_restart_hold_round_trip`. The `sign-in`
+                        // reason has no producer here (no provider auth
+                        // state) and stays unannounced.
                         "queue-hold-v1",
                         "model-steering-v1",
                         "agent-threads-v1",
@@ -782,6 +814,10 @@ async fn dispatch_part1(
                         "host-timezone-v1",
                         "agent-instructions-v1",
                         "background-processes-v1",
+                        // agent-background-work-v1: `backgroundWork` is
+                        // aggregated from live queue snapshots by
+                        // `snapshot_activity` and served in the runtime
+                        // snapshot (`runtime-snapshot-request`).
                         "agent-background-work-v1",
                         "agent-usage-limit-v1",
                         "agent-memory-limit-v1",
@@ -797,6 +833,10 @@ async fn dispatch_part1(
                         // (agent-backup-model-effort-v1) ships together.
                         "agent-backup-models-v1",
                         "agent-backup-model-effort-v1",
+                        // prompt-cache-ttl-v1 + prompt-cache-ttl-pi-v1: one
+                        // host-wide TTL setting (`cache-settings.json`);
+                        // the `-pi` capability is the same setting read by
+                        // the pi agent, not a second store.
                         "prompt-cache-ttl-v1",
                         "prompt-cache-ttl-pi-v1",
                         "context-compaction-sizes-v1",
@@ -829,6 +869,11 @@ async fn dispatch_part1(
                         "routines-once-v1",
                         "routine-flows-v1",
                         "routine-results-v1",
+                        // routine-quiet-answers-v1: quiet is decided per
+                        // run from the run record (`run_is_quiet`:
+                        // scheduled/script/webhook); a quiet run still
+                        // persists its answer but emits only
+                        // `quiet-turn-completed` (`send_chat`, quiet path).
                         "routine-quiet-answers-v1",
                         "pending-approval-v1",
                         "pending-prompts-v1",
@@ -840,9 +885,16 @@ async fn dispatch_part1(
                         "host-appearance-v1",
                         "host-personality-v1",
                         "host-admin-v1",
+                        // mcp-servers-v1 + mcp-many-servers-v1: list/save/
+                        // delete/toggle/test over the opencode config
+                        // (`mcp` map) plus a real MCP probe; `-many` is the
+                        // list limit (100), not a second store.
                         "mcp-servers-v1",
                         "mcp-many-servers-v1",
                         "host-turn-limits-v1",
+                        // host-turn-limits-events-v1: the
+                        // `host-turn-limits-changed` event, emitted by the
+                        // update route (`host_admin_settings.rs`).
                         "host-turn-limits-events-v1",
                         "host-agent-limit-v1",
                         "host-signal-home-v1",
@@ -864,18 +916,35 @@ async fn dispatch_part1(
                         "channel-folders-v1",
                         "agent-voices-v1",
                         "browser-profiles-v1",
+                        // browser-profiles-events-v1: the
+                        // `browser-profiles-changed` event, emitted on every
+                        // profile mutation (`browser_profiles.rs`).
                         "browser-profiles-events-v1",
                         "usage-credits-v1",
                         "email-drafts-v1",
+                        // email-templates-v1: real local store
+                        // (`email-templates` settings section).
                         "email-templates-v1",
                         "workflow-folders-v1",
                         "workflows-step-settings-v1",
                         "workflows-portable-v1",
                         "workflows-pause-v1",
                         "media-approval-credits-v1",
+                        // channel-chats-v1 / channel-delete-v1 /
+                        // channel-task-cancel-v1: the full channel page
+                        // (read/command/delete/memories/routines over the
+                        // projection tables) plus the scheduler wake that
+                        // runs queued channel tasks (`channels.rs`).
                         "channel-chats-v1",
                         "channel-delete-v1",
                         "channel-task-cancel-v1",
+                        // Deliberately NOT announced (no producer yet):
+                        // `context-compact-v1` (ACP exposes no compaction
+                        // state), `ui-blocks-v1` (needs agent tool calls,
+                        // which the ACP client does not capture),
+                        // `queue-window-v1` (no window trim; see the test
+                        // below). Do not announce any of them without a
+                        // producer and a test.
                     ],
                     // V10 `absent`: baseline capabilities this host never
                     // serves (host-admin design §5; Bun
@@ -7123,6 +7192,73 @@ mod tests {
                 .any(|capability| capability.as_str() == Some("queue-window-v1")),
             "queue-window-v1 must not be announced: {capabilities:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compatibility_announces_audited_capabilities() {
+        // Round-2 announce audit (base c7029b2): every capability in this
+        // list was verified to have a real producer (route, live event,
+        // host-side store) or to be a legitimate protocol-floor marker —
+        // see the justification comments on the array. If a capability is
+        // removed from the array, this test fails and the audit must be
+        // redone for it; if one is added, add its justification comment
+        // and its name here. The three producer-less capabilities stay
+        // out: `context-compact-v1`, `ui-blocks-v1`, `queue-window-v1`.
+        let dir = scratch("rpc-compat-audited");
+        let ctx = ctx_for(&dir);
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request("c-audit", "GET", "/v1/compatibility", Value::Null),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200);
+        let capabilities = frame["result"]["body"]["capabilities"]
+            .as_array()
+            .expect("capabilities array");
+        let announced = |name: &str| {
+            capabilities
+                .iter()
+                .any(|capability| capability.as_str() == Some(name))
+        };
+        for name in [
+            // Protocol-floor markers (no routes by design).
+            "capability-baseline-v1",
+            "long-capability-lists-v1",
+            // Producer-backed (route / event / store).
+            "sidebar-pins-v1",
+            "agent-routines-v1",
+            "storage-v1",
+            "queue-hold-v1",
+            "agent-background-work-v1",
+            "agent-backup-models-v1",
+            "agent-backup-model-effort-v1",
+            "prompt-cache-ttl-v1",
+            "prompt-cache-ttl-pi-v1",
+            "routine-quiet-answers-v1",
+            "channel-chats-v1",
+            "channel-delete-v1",
+            "channel-task-cancel-v1",
+            "email-templates-v1",
+            "mcp-servers-v1",
+            "mcp-many-servers-v1",
+            "host-turn-limits-events-v1",
+            "browser-profiles-events-v1",
+        ] {
+            assert!(
+                announced(name),
+                "{name} must stay announced: {capabilities:?}"
+            );
+        }
+        for name in ["context-compact-v1", "ui-blocks-v1", "queue-window-v1"] {
+            assert!(
+                !announced(name),
+                "{name} must stay unannounced (no producer): {capabilities:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
