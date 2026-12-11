@@ -2,6 +2,7 @@
 name = "openbot-features-a"
 version = "0.0.5"
 edition = "2021"
+rust-version.workspace = true
 description = "Headless host feature routes, chunk A (channels, providers, skills, routines, folders, tasks)."
 license = "MIT"
 

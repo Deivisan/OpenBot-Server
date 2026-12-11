@@ -2,6 +2,7 @@
 name = "openbot-headlessd"
 version = "0.0.5"
 edition = "2021"
+rust-version.workspace = true
 description = "OpenBot headless host, Rust implementation — same control socket and CLI contract as the Bun host"
 license = "MIT"
 

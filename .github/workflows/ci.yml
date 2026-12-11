@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [master]
+    branches: [master, rust, go]
   pull_request:
   # Manual runs on any branch (the device-binary job is the deploy path:
   # dispatch on the target branch, then `gh run download` the artifact).
@@ -97,10 +97,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # @master with no inputs installs the pin from /rust-toolchain.toml
+      # (channel, clippy, rustfmt, aarch64-unknown-linux-musl).
       - name: toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+        uses: dtolnay/rust-toolchain@master
 
       - name: cache
         id: cache
@@ -115,7 +115,7 @@ jobs:
       - name: build release (bins and examples)
         run: |
           start=$(date +%s)
-          cargo build --release --bins --examples
+          cargo build --locked --release --bins --examples
           secs=$(( $(date +%s) - start ))
           {
             echo "## rust host (x86_64)"
@@ -128,10 +128,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: clippy
-        run: cargo clippy --release --bins --examples -- -D warnings
+        run: cargo clippy --locked --release --bins --examples -- -D warnings
 
       - name: tests
-        run: cargo test --release
+        run: cargo test --locked --release
 
       - name: smoke (control socket contract, no agent needed)
         run: sh crates/openbot-headlessd/tests/smoke.sh
@@ -158,8 +158,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pin from /rust-toolchain.toml, plus the gnu target built below
+      # (the file pins musl for the device build; this job ships gnu).
       - name: toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
           targets: aarch64-unknown-linux-gnu
 
@@ -176,7 +178,7 @@ jobs:
       - name: build release aarch64 (device binary)
         run: |
           start=$(date +%s)
-          cargo build --release --target aarch64-unknown-linux-gnu --bin openbot-headlessd
+          cargo build --locked --release --target aarch64-unknown-linux-gnu --bin openbot-headlessd
           secs=$(( $(date +%s) - start ))
           bin=target/aarch64-unknown-linux-gnu/release/openbot-headlessd
           {

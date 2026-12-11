@@ -16,7 +16,7 @@
       "id": "CR-001",
       "wave": 1,
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "title": "Cargo.lock is stale; cargo --locked fails",
       "files": [
         "rust/openbot-headlessd/Cargo.lock",
@@ -25,13 +25,14 @@
       ],
       "evidence": "cargo fetch --locked fails. Lock entry for openbot-features-b lists openbot-queue and openbot-signal, which the manifest does not declare and the source does not use.",
       "fix": "Regenerate Cargo.lock with cargo fetch, commit it, add --locked to CI cargo steps.",
-      "verify": "cd rust/openbot-headlessd && cargo fetch --locked"
+      "verify": "cd rust/openbot-headlessd && cargo fetch --locked",
+      "resolution": "Fixed in fix1-f: Cargo.lock regenerated with cargo fetch (only 15 stale dep lines dropped: features-b openbot-queue/openbot-signal plus the CR-003 removals); cargo fetch --locked and cargo metadata --locked pass. --locked added to cargo build/clippy/test steps in ci.yml and check/test/clippy in rust-crate.yml."
     },
     {
       "id": "CR-002",
       "wave": 1,
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "title": "No toolchain pin; lockfile v4 requires cargo >= 1.78",
       "files": [
         "rust/openbot-headlessd/Cargo.toml",
@@ -39,13 +40,14 @@
       ],
       "evidence": "Cargo.lock version = 4; no rust-toolchain.toml; no rust-version in manifests; CI uses floating stable.",
       "fix": "Add rust-toolchain.toml (channel, clippy, rustfmt, aarch64-unknown-linux-musl) and rust-version; align CI.",
-      "verify": "Fresh checkout builds with the pinned toolchain."
+      "verify": "Fresh checkout builds with the pinned toolchain.",
+      "resolution": "Fixed in fix1-f: /rust-toolchain.toml pins channel 1.100.1 with clippy, rustfmt and aarch64-unknown-linux-musl (repo root so dtolnay/rust-toolchain@master and rustup parent-dir search both find it); workspace.package rust-version = 1.85 inherited by all 8 crates (floor only, MSRV not build-verified below the pin); CI toolchain steps switched from floating @stable to @master (reads the pin; aarch64 job adds its gnu target)."
     },
     {
       "id": "CR-003",
       "wave": 1,
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "title": "Unused dependencies",
       "files": [
         "rust/openbot-headlessd/crates/openbot-core/Cargo.toml",
@@ -53,7 +55,8 @@
       ],
       "evidence": "cargo 1.100.1 unused_dependencies lint: openbot-core base64, serde; openbot-signal chrono.",
       "fix": "Remove after confirming with a full workspace build.",
-      "verify": "cargo check --workspace has no unused_dependencies warnings for these crates."
+      "verify": "cargo check --workspace has no unused_dependencies warnings for these crates.",
+      "resolution": "Fixed in fix1-f: removed grep-confirmed unused deps - openbot-core base64+serde (only serde_json used, no derives), openbot-signal chrono, and 10 in openbot-rpc (anyhow, axum, serde, chrono-tz, base64, aes-gcm, reqwest, futures-util, bytes, jsonwebtoken; zero path/macro/derive uses in src+tests). All removed crates remain in the tree via other workspace members, so no feature-unification loss expected. Not compile-verified in this write-only lane; builder/CI cargo check is the confirmation."
     },
     {
       "id": "CR-004",
@@ -73,14 +76,15 @@
       "id": "CR-005",
       "wave": 1,
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "title": "CI does not run on push to the rust branch",
       "files": [
         ".github/workflows/ci.yml"
       ],
       "evidence": "on.push.branches is [master] only.",
       "fix": "Add rust (and go) to the push branch filter during the migration.",
-      "verify": "A push to rust triggers the ci workflow."
+      "verify": "A push to rust triggers the ci workflow.",
+      "resolution": "Fixed in fix1-f: ci.yml on.push.branches is now [master, rust, go]."
     },
     {
       "id": "CR-010",

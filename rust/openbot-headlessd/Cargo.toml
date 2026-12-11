@@ -2,6 +2,11 @@
 members = ["crates/*"]
 resolver = "2"
 
+[workspace.package]
+# Floor only; the exact toolchain is pinned in /rust-toolchain.toml.
+# Lockfile v4 alone needs cargo >= 1.78. MSRV not build-verified below the pin.
+rust-version = "1.85"
+
 [profile.release]
 # Kept lean on purpose: the release build OOM-killed GitHub's 7 GB runners
 # (exit 143) five times while compiling the single 69,205-line crate —

@@ -2,6 +2,7 @@
 name = "openbot-queue"
 version = "0.0.5"
 edition = "2021"
+rust-version.workspace = true
 description = "Queue and queue-store for the headless host."
 license = "MIT"
 

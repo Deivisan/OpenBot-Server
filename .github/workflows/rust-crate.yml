@@ -108,10 +108,9 @@ jobs:
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "building crate=$crate mode=$mode"
 
+      # @master with no inputs installs the pin from /rust-toolchain.toml.
       - name: toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+        uses: dtolnay/rust-toolchain@master
 
       - name: cache
         id: cache
@@ -127,7 +126,7 @@ jobs:
         if: steps.resolve.outputs.mode == 'check' && steps.resolve.outputs.crate != 'workspace-fmt-clippy' && steps.resolve.outputs.crate != 'openbot-rpc'
         run: |
           start=$(date +%s)
-          cargo check -p ${{ steps.resolve.outputs.crate }}
+          cargo check --locked -p ${{ steps.resolve.outputs.crate }}
           echo "check_seconds=$(( $(date +%s) - start ))"
 
       # openbot-rpc is the memory hog: one rustc, one codegen unit, so the
@@ -138,14 +137,14 @@ jobs:
           CARGO_PROFILE_DEV_CODEGEN_UNITS: "1"
         run: |
           start=$(date +%s)
-          cargo check -p openbot-rpc
+          cargo check --locked -p openbot-rpc
           echo "check_seconds=$(( $(date +%s) - start ))"
 
       - name: test
         if: steps.resolve.outputs.mode == 'test' && steps.resolve.outputs.crate != 'workspace-fmt-clippy' && steps.resolve.outputs.crate != 'openbot-rpc'
         run: |
           start=$(date +%s)
-          cargo test -p ${{ steps.resolve.outputs.crate }}
+          cargo test --locked -p ${{ steps.resolve.outputs.crate }}
           echo "test_seconds=$(( $(date +%s) - start ))"
 
       # Same OOM reasoning as the rpc check above: the test build compiles
@@ -156,7 +155,7 @@ jobs:
           CARGO_PROFILE_DEV_CODEGEN_UNITS: "1"
         run: |
           start=$(date +%s)
-          cargo test -p openbot-rpc
+          cargo test --locked -p openbot-rpc
           echo "test_seconds=$(( $(date +%s) - start ))"
 
       - name: fmt
@@ -165,4 +164,4 @@ jobs:
 
       - name: clippy
         if: steps.resolve.outputs.crate == 'workspace-fmt-clippy'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings

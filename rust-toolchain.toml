@@ -1,0 +1,11 @@
+# Pinned toolchain for the Rust host (rust/openbot-headlessd).
+# Lives at the repo root so CI (dtolnay/rust-toolchain@master, which reads
+# this file) and rustup (parent-dir search from rust/openbot-headlessd)
+# both find it. Cargo.lock is version 4, which needs cargo >= 1.78;
+# floating `stable` in CI hid lockfile/toolchain drift (CR-001/CR-002).
+# Bump deliberately, together with a lockfile regeneration.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["aarch64-unknown-linux-musl"]
+profile = "minimal"
