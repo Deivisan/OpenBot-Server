@@ -23,11 +23,13 @@
 //!     a fresh empty thread in when the current one goes, so the agent never
 //!     ends up thread-less or unusable.
 //! * `POST /v1/channels/context/clear`, `/v1/channels/context/compact` and
-//!   `/v1/channels/history/delete` are **404 `not_found`**. This host keeps
-//!   no channel store at all (same reason `/v1/channels/messages/delete` 404s
-//!   in `rpc`), so there is no channel context to clear or compact and no
-//!   channel history to delete. Answering 200 would claim work that never
-//!   happened.
+//!   `/v1/channels/history/delete` are **404 `not_found`**. The desktop
+//!   compact (`AgentService.compactChannelContext`) compacts each
+//!   member's per-(channel, agent) context-thread session; this host
+//!   keeps no such context threads (see `channels.rs`), so there is no
+//!   channel context to compact — and `compact-availability` therefore
+//!   answers `false` always (`channel_extras.rs`). Answering 200 here
+//!   would claim work that never happened.
 //!
 //! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! and the shared thread deletes.

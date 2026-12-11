@@ -34,13 +34,29 @@
 //!   capability is announced. Stored in the `agent-voices` section.
 //! * Channel compact availability (`channel-compact-availability-v1`)
 //!   — `POST /v1/channels/context/compact-availability`
-//!   (`{channelId}` -> `{available}`). Conscious divergence: the Bun
-//!   headless host does not serve this route at all (400, capability
-//!   not announced); here it answers 200 with the true value —
-//!   `available` only when the single ACP session is live, no turn is
-//!   running and some channel member is a known agent (the desktop
-//!   "some member can compact" mapped onto this host's one session
-//!   plus its turn mutex). Still **not** announced.
+//!   (`{channelId}` -> `{available: false}`, always). On the desktop
+//!   host this route (`routeChannelCompactAvailability` in
+//!   `src/main/team-api/route-chat-history.ts`, backed by
+//!   `AgentService.channelCompactAvailable`) answers true when some
+//!   channel member is a known agent whose provider compacts on
+//!   request, 404 for an unknown or invisible channel, and the paired
+//!   `POST /v1/channels/context/compact`
+//!   (`AgentService.compactChannelContext`) then reserves and requests
+//!   compaction on each member's per-(channel, agent) context-thread
+//!   provider session — 200 `{}` when at least one reservation lands,
+//!   409 when the channel is archived, busy, or no member session can
+//!   be reserved. This host cannot honour that promise: it keeps no
+//!   per-agent channel context threads (see `channels.rs`), channel
+//!   turns bypass `send_chat` and neither carry nor consume a handoff
+//!   packet, and there is one shared ACP session — reusing the agent
+//!   compact (`agent-context/compact`) would compact a member's main
+//!   thread and park the packet there, the wrong conversation. So
+//!   availability is honestly `false` until channel context threads
+//!   exist, the compact route stays 404 (`chat_history.rs`), and the
+//!   capability is **not** announced. Conscious divergences: the Bun
+//!   headless host does not serve this route at all (400), and an
+//!   unknown channel answers 200/`false` here instead of the
+//!   desktop's 404 — a probe that never promises anything.
 //!
 //! Module of the `openbot-features-b` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `is_identifier`, `truncate_utf16`,
@@ -527,78 +543,21 @@ pub async fn agent_voices_set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
 // Channel compact availability
 // ---------------------------------------------------------------------------
 
-/// `POST /v1/channels/context/compact-availability`: whether this
-/// channel could be compacted right now.
-///
-/// Conscious divergence: the Bun headless host does not serve this
-/// route (400, `channel-compact-availability-v1` not announced); here
-/// it answers 200 with the true value, and the capability stays
-/// unannounced. The desktop semantics — "some member can compact" —
-/// map onto this host's single ACP session plus its turn mutex:
-/// `available` only when the session is live, no turn is running and
-/// some `members[].agentId` of the channel is a known agent. An
-/// unknown channel (or unknown members, or any DB failure) is
-/// `{available: false}` with 200, never a 404.
-pub async fn compact_availability(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+/// `POST /v1/channels/context/compact-availability`: always
+/// `{available: false}` on this host (see the module header for the
+/// desktop semantics and the blocker — no per-(channel, agent)
+/// context threads for `channels/context/compact` to compact, so
+/// promising availability would be a false 200). The `channelId` is
+/// still validated like the codec identifier (400), but no channel,
+/// member, session or turn state can flip the answer, and an unknown
+/// channel is `false` too, never a 404.
+pub async fn compact_availability(_ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     require_object(body, "channel compact availability")?;
-    let channel_id = body
-        .get("channelId")
+    body.get("channelId")
         .and_then(Value::as_str)
         .filter(|id| is_identifier(id))
         .ok_or_else(|| invalid_request("channel compact availability channelId is required"))?;
-    Ok(json!({"available": compact_available(ctx, channel_id).await}))
-}
-
-/// The availability probe behind [`compact_availability`]: cheap gates
-/// first (live session, free turn), then the channel's members against
-/// the known agents. Every failure degrades to `false`.
-async fn compact_available(ctx: &Ctx, channel_id: &str) -> bool {
-    if !ctx.acp.session_ready() {
-        return false;
-    }
-    // Check-and-release: the guard is dropped at the end of this
-    // statement, never held across the DB reads below. The residual
-    // race (a turn starting right after the probe) is absorbed by the
-    // compact route's own 409.
-    if ctx.turn.try_lock().is_err() {
-        return false;
-    }
-    let existing = threads::existing_tables(ctx, &["projection_channels"]).await;
-    if !threads::has_table(&existing, "projection_channels") {
-        return false;
-    }
-    let Ok(rows) = sqlite_json_rows(
-        ctx,
-        &format!(
-            "SELECT channel_json FROM projection_channels WHERE channel_id = {} LIMIT 1;",
-            sql_lit(channel_id)
-        ),
-    )
-    .await
-    else {
-        return false;
-    };
-    let Some(channel) = rows
-        .first()
-        .and_then(|row| row.get("channel_json"))
-        .and_then(Value::as_str)
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-    else {
-        return false;
-    };
-    let Some(members) = channel.get("members").and_then(Value::as_array) else {
-        return false;
-    };
-    if members.is_empty() {
-        return false;
-    }
-    let Ok(agents) = load_agents(ctx).await else {
-        return false;
-    };
-    members
-        .iter()
-        .filter_map(|member| member.get("agentId").and_then(Value::as_str))
-        .any(|agent_id| agents.iter().any(|agent| agent.id == agent_id))
+    Ok(json!({"available": false}))
 }
 
 // ---------------------------------------------------------------------------
@@ -857,41 +816,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_availability_unknown_channel_is_false_and_empty_id_is_400() {
-        let dir = scratch("compact-availability-unknown");
+    async fn compact_availability_is_always_false_and_empty_id_is_400() {
+        let dir = scratch("compact-availability-false");
         compact_fixture(&dir);
         let ctx = ctx_for(&dir);
         ctx.acp.set_session_id_for_test("sess-1").await;
 
-        // Unknown channel: 200/false, never a 404.
-        let frame = compact_probe(&ctx, "ch-nope").await;
-        assert_eq!(result_body(&frame), &json!({"available": false}), "{frame}");
-
-        let frame = compact_probe(&ctx, "").await;
-        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
-        assert_eq!(frame["error"]["status"], 400, "{frame}");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn compact_availability_true_only_with_live_session_free_turn_and_member_agent() {
-        let dir = scratch("compact-availability-value");
-        compact_fixture(&dir);
-        let ctx = ctx_for(&dir);
-
-        // No live session yet: even the member channel is unavailable.
-        let frame = compact_probe(&ctx, "ch-agent").await;
-        assert_eq!(result_body(&frame), &json!({"available": false}), "{frame}");
-
-        ctx.acp.set_session_id_for_test("sess-1").await;
-
-        // Session live, turn free, member is a known agent: available.
-        let frame = compact_probe(&ctx, "ch-agent").await;
-        assert_eq!(result_body(&frame), &json!({"available": true}), "{frame}");
-
-        // No members, or only unknown members: unavailable.
-        for channel_id in ["ch-empty", "ch-ghost"] {
+        // Even the best case — live session, free turn, a known agent
+        // as member — is false: this host has no channel context
+        // threads for `channels/context/compact` to compact (it 404s),
+        // so availability must never promise it.
+        for channel_id in ["ch-agent", "ch-empty", "ch-ghost", "ch-nope"] {
             let frame = compact_probe(&ctx, channel_id).await;
             assert_eq!(
                 result_body(&frame),
@@ -900,14 +835,9 @@ mod tests {
             );
         }
 
-        // A running turn (the mutex held) closes the gate again.
-        let held_turn = ctx.turn.lock().await;
-        let frame = compact_probe(&ctx, "ch-agent").await;
-        assert_eq!(result_body(&frame), &json!({"available": false}), "{frame}");
-        drop(held_turn);
-
-        let frame = compact_probe(&ctx, "ch-agent").await;
-        assert_eq!(result_body(&frame), &json!({"available": true}), "{frame}");
+        let frame = compact_probe(&ctx, "").await;
+        assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+        assert_eq!(frame["error"]["status"], 400, "{frame}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

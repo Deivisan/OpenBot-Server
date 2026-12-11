@@ -186,8 +186,8 @@ use serde_json::{json, Value};
 // Channel extras: the attention queue (`attention-queue-v1`, announced),
 // notification rules (`notification-rules-v1`, served but not announced —
 // no push sender), agent voices (`agent-voices-v1`, announced) and
-// channel compact availability (served with the true value, not
-// announced; the compact route itself is `context-compact-v1`).
+// channel compact availability (always false — no channel context
+// threads to compact — and not announced).
 // See src/channel_extras.rs.
 // Workflows (`workflows-v1` + step-settings/portable/pause/media/github):
 // the graph store lives in the `workflows` settings section; CRUD,
@@ -2548,8 +2548,9 @@ async fn dispatch_part2(
         )),
         // chat-history-v1: the agent delete is real and runs over the thread
         // projections (src/chat_history.rs, reusing `threads::delete_thread`);
-        // the channel routes 404 because this host keeps no channel store, and
-        // a 200 would claim work that never happened.
+        // the channel routes 404 because this host keeps no per-agent
+        // channel context threads to clear/compact (see chat_history.rs),
+        // and a 200 would claim work that never happened.
         ("POST", ["v1", "agent-history", "delete"]) => Ok((
             http_result(200, chat_history::delete_agent_history(ctx, &body).await?),
             Vec::new(),
@@ -3179,8 +3180,8 @@ async fn dispatch_part3(
         // notification rules (`notification-rules-v1`, served but not
         // announced — no push sender), agent voices
         // (`agent-voices-v1`, announced) and channel compact
-        // availability (served with the true value, not announced;
-        // the compact route itself is `context-compact-v1`).
+        // availability (always false, not announced; the compact
+        // route itself 404s in `chat_history.rs`).
         // See src/channel_extras.rs.
         ("POST", ["v1", "attention-queue", "list"]) => Ok((
             http_result(200, channel_extras::attention_list(ctx, &body).await?),
