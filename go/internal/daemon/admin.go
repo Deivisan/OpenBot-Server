@@ -315,6 +315,26 @@ func (d *Daemon) AttachAdmin() error {
 	d.holdProvider = turns.NewQueueHoldProviderSource(turns.QueueHoldProviderDeps{
 		Sink:  queueFinal,
 		Wired: true,
+		// Sign-in needles (queue-hold-sign-in-v1): the provider
+		// auth signal this host exposes is the ACP wire error
+		// TEXT ("acp error <code>: <message>", acp/client.go).
+		// Wording sourced from the Bun opencode flavour
+		// classifier @5221b9a222: the typed gate is JSON-RPC
+		// code -32000 (auth required, acp-client.ts:2340) and
+		// the credentials-rejected detail regex
+		// (acp-flavor-opencode.ts:369). A clean-env Rodin ACP
+		// capture (2026-12-11) confirmed the free-limit error
+		// (-32603) does NOT match these needles. Transport
+		// needles still win in the classifier.
+		SignInNeedles: []string{
+			"acp error -32000",
+			"invalid api key",
+			"api key not valid",
+			"unauthorized",
+			"unauthorised",
+			"token refresh failed",
+			"authentication failed",
+		},
 	})
 	if announced := d.router.WithQueueHoldProvider(d.holdProvider); len(announced) > 0 {
 		d.logf("daemon: queue hold provider attached: %v", announced)
