@@ -96,6 +96,95 @@ pub async fn delete_agent_history(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     Ok(json!({}))
 }
 
+/// The original user prompt a turn retry must re-run, or `None` when
+/// there is nothing retryable.
+///
+/// Bun parity (`AgentService.retryTurn`): a retry is keyed by the
+/// failed turn and requeues that turn's *original user delivery*; when
+/// no failed delivery exists it fails with
+/// `error.agent.retryUnavailable` ("This turn cannot be retried now.").
+/// This helper is the selection half for the Rust host, whose
+/// `retry-turn` route lives in `rpc.rs` (outside this lane): the
+/// integrator must call this instead of scanning for the last
+/// user-or-agent message — after a successful reply that scan picks
+/// the agent's own response and re-sends it as the prompt.
+///
+/// Rules: only `author == "user"` messages with non-empty text are
+/// candidates, ever; when `turn_id` is given the candidate must carry
+/// that `turnId` (or be that message id), so a retry for an old failed
+/// turn cannot silently re-run a newer prompt; without `turn_id` the
+/// last user message wins. Returns `{text, messageId, turnId}`.
+pub fn retry_prompt(messages: &[Value], turn_id: Option<&str>) -> Option<Value> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| {
+            if message.get("author").and_then(Value::as_str) != Some("user") {
+                return false;
+            }
+            if message
+                .get("text")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty())
+            {
+                return false;
+            }
+            match turn_id {
+                None => true,
+                Some(turn_id) => {
+                    message.get("turnId").and_then(Value::as_str) == Some(turn_id)
+                        || message.get("id").and_then(Value::as_str) == Some(turn_id)
+                }
+            }
+        })
+        .map(|message| {
+            json!({
+                "text": message.get("text").and_then(Value::as_str).unwrap_or(""),
+                "messageId": message.get("id").cloned().unwrap_or(Value::Null),
+                "turnId": message.get("turnId").cloned().unwrap_or(Value::Null),
+            })
+        })
+}
+
+/// Idempotency claims for turn retries, keyed by `(agentId, turnId)`:
+/// the first claim wins, a duplicate retry for the same failed turn
+/// (double tap, client retry after a lost response) is refused instead
+/// of re-running the prompt twice. Bounded FIFO, in-memory like the
+/// channel `operationId` receipts. The `rpc.rs` integrator claims
+/// before dispatching `send_chat` and answers a refused claim with
+/// the Bun's retry-unavailable error; a claim is only recorded once
+/// `retry_prompt` found the original prompt.
+const RETRY_CLAIMS_LIMIT: usize = 1_000;
+
+static RETRY_CLAIMS: std::sync::OnceLock<
+    std::sync::Mutex<(
+        std::collections::HashSet<(String, String)>,
+        std::collections::VecDeque<(String, String)>,
+    )>,
+> = std::sync::OnceLock::new();
+
+/// Claims `(agent_id, turn_id)` for one retry dispatch. `true` for the
+/// first claim, `false` for every duplicate.
+pub fn claim_retry(agent_id: &str, turn_id: &str) -> bool {
+    let claims = RETRY_CLAIMS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let Ok(mut guard) = claims.lock() else {
+        return false;
+    };
+    let key = (agent_id.to_string(), turn_id.to_string());
+    if guard.0.contains(&key) {
+        return false;
+    }
+    guard.0.insert(key.clone());
+    guard.1.push_back(key);
+    while guard.0.len() > RETRY_CLAIMS_LIMIT {
+        let Some(oldest) = guard.1.pop_front() else {
+            break;
+        };
+        guard.0.remove(&oldest);
+    }
+    true
+}
+
 /// Channel history routes of the same codec: **always** 404. The `channelId`
 /// is validated first so a malformed body still 400s, but there is no channel
 /// store on this host, so no request can name a channel that exists here.
@@ -417,5 +506,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Retry never re-sends the agent's reply: only the original user
+    /// prompt of the named turn is selected, and a duplicate claim for
+    /// the same (agent, turn) is refused.
+    #[test]
+    fn retry_prompt_selects_the_original_user_message_only() {
+        let messages = vec![
+            json!({"id": "m-1", "author": "user", "text": "pergunta original", "turnId": "turn-1"}),
+            json!({"id": "m-2", "author": "agent", "text": "resposta do agente", "turnId": "turn-1"}),
+            json!({"id": "m-3", "author": "user", "text": "outra pergunta", "turnId": "turn-2"}),
+            json!({"id": "m-4", "author": "assistant", "text": "outra resposta", "turnId": "turn-2"}),
+        ];
+        let retry = retry_prompt(&messages, Some("turn-1")).expect("original prompt");
+        assert_eq!(retry["text"], "pergunta original");
+        assert_eq!(retry["messageId"], "m-1");
+        // No turn named: last user message, still never an agent reply.
+        let retry = retry_prompt(&messages, None).expect("last user prompt");
+        assert_eq!(retry["text"], "outra pergunta");
+        // Unknown turn / agent-only history: nothing retryable.
+        assert!(retry_prompt(&messages, Some("turn-404")).is_none());
+        assert!(retry_prompt(&messages[1..2], None).is_none());
+        assert!(retry_prompt(&[], None).is_none());
+
+        let agent = format!("agent-{}", new_uuid());
+        assert!(claim_retry(&agent, "turn-1"), "first claim wins");
+        assert!(!claim_retry(&agent, "turn-1"), "duplicate claim refused");
+        assert!(claim_retry(&agent, "turn-2"), "another turn may retry");
+        assert!(claim_retry("agent-other", "turn-1"), "claims are per agent");
     }
 }

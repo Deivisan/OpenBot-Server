@@ -285,4 +285,54 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Mailbox order and isolation: deliveries list in enqueue order
+    /// with 1-based positions, and another agent's queue never leaks
+    /// into the requested agent's listing.
+    #[tokio::test]
+    async fn deliveries_keep_enqueue_order_and_stay_per_agent() {
+        let dir = scratch("active-queues-order");
+        let ctx = ctx_for(&dir);
+        let agent = unique("agent-active-order");
+        let other = unique("agent-active-other");
+        for text in ["primeira", "segunda", "terceira"] {
+            openbot_queue::queue::enqueue(&agent, entry(text))
+                .await
+                .expect("enqueue");
+        }
+        openbot_queue::queue::enqueue(&other, entry("de outro agente"))
+            .await
+            .expect("enqueue other");
+
+        let frame = rpc_frame(
+            &ctx,
+            "/v1/agent-active-queues/list",
+            json!({"agentIds": [&agent]}),
+        )
+        .await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let queues = frame["result"]["body"]["queues"]
+            .as_array()
+            .expect("queues")
+            .clone();
+        assert_eq!(queues.len(), 1, "{frame}");
+        let deliveries = queues[0]["deliveries"].as_array().expect("deliveries");
+        let texts: Vec<&str> = deliveries
+            .iter()
+            .filter_map(|d| d["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["primeira", "segunda", "terceira"], "{frame}");
+        let positions: Vec<u64> = deliveries
+            .iter()
+            .filter_map(|d| d["position"].as_u64())
+            .collect();
+        assert_eq!(positions, [1, 2, 3], "{frame}");
+        assert!(
+            deliveries
+                .iter()
+                .all(|d| d["recipientAgentId"] == agent.as_str()),
+            "{frame}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -63,7 +63,17 @@
 //!   the Bun routes a channel turn through its mailbox and a context
 //!   thread per (channel, agent); this host runs the turn directly and the
 //!   task row is the source of truth. Agent replies are captured from the
-//!   prompt result, not from a context thread.
+//!   prompt result, not from a context thread. The mailbox here is the
+//!   task table itself: queued tasks drain in global insertion (rowid)
+//!   order, and a resume/reassign moves its row to the back of the line,
+//!   so a re-queued task never jumps ahead of work queued while it was
+//!   stopped and never runs twice. The prompt context is rebuilt per turn
+//!   from this channel's own messages only (see
+//!   [`channel_context_prompt`]) — never another channel's, never the
+//!   agent's main thread. Residual leak, outside this lane: the ACP
+//!   session itself is still the host-wide one (`ctx.acp.prompt`), so the
+//!   provider session history is shared; closing that needs a
+//!   per-(channel, agent) session API in `openbot-core`'s ACP client.
 //! * `send` fans out one task per recipient (every channel member, or the
 //!   single recipient when given), like the Bun. Replying to an agent
 //!   message resumes that agent's paused/failed task when one exists.
@@ -97,7 +107,7 @@ const WAKE_ROUTINE_LIMIT: usize = 4;
 /// The Bun's default expected result for a channel task.
 const TASK_EXPECTED_RESULT: &str = "Complete the requested work and report the result.";
 /// Error text for a stopped task (Bun `error.backend.channelTaskStopped`).
-const TASK_STOPPED: &str = "The task was stopped.";
+const TASK_STOPPED: &str = "Stopped. Continue or reassign this task.";
 
 /// DDL for the channel projections, copied from the Bun host's migrations
 /// 0018 (`CHANNEL_SCHEMA_SQL`) and 0019 (`CHANNEL_SETTINGS_SCHEMA_SQL`).
@@ -543,8 +553,8 @@ fn channel_wire(stored: &Value) -> Option<Value> {
 async fn require_channel(ctx: &Ctx, channel_id: &str) -> Result<Value, RpcError> {
     let stored = load_channel_json(ctx, channel_id)
         .await?
-        .ok_or_else(|| not_found("channel not found"))?;
-    channel_wire(&stored).ok_or_else(|| not_found("channel not found"))
+        .ok_or_else(|| not_found("Channel not found."))?;
+    channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))
 }
 
 /// Member agent ids of a channel wire object, in order.
@@ -663,6 +673,34 @@ fn save_task_sql(task: &Value) -> Result<String, RpcError> {
         .map_err(|_| RpcError::host_error("cannot serialise the task"))?;
     Ok(format!(
         "UPDATE projection_channel_tasks SET task_json = {} WHERE task_id = {} AND channel_id = {};\n",
+        sql_lit(&json),
+        sql_lit(id),
+        sql_lit(channel_id)
+    ))
+}
+
+/// Writes one task row *and* moves it to the back of the mailbox: the
+/// wake drains queued tasks by rowid, so a resumed/reassigned task must
+/// take a fresh rowid or it would jump ahead of tasks queued while it
+/// was stopped (its original insertion point). Updating `rowid` keeps
+/// the `task_id` identity (and any assignment rows referencing it)
+/// intact, unlike delete+insert. Each statement re-reads `MAX(rowid)`,
+/// so several re-queues in one script keep their relative order.
+fn requeue_task_sql(task: &Value) -> Result<String, RpcError> {
+    let id = task
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request("task id is required"))?;
+    let channel_id = task
+        .get("channelId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request("task channelId is required"))?;
+    let json = serde_json::to_string(task)
+        .map_err(|_| RpcError::host_error("cannot serialise the task"))?;
+    Ok(format!(
+        "UPDATE projection_channel_tasks SET task_json = {}, \
+         rowid = (SELECT COALESCE(MAX(rowid), 0) + 1 FROM projection_channel_tasks) \
+         WHERE task_id = {} AND channel_id = {};\n",
         sql_lit(&json),
         sql_lit(id),
         sql_lit(channel_id)
@@ -917,7 +955,7 @@ async fn command_save(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
     ensure_channel_tables(ctx).await?;
     let existing = load_channel_json(ctx, channel_id).await?;
     if existing.is_none() && update {
-        return Err(not_found("channel not found"));
+        return Err(not_found("Channel not found."));
     }
     let known = known_agent_ids(ctx).await;
     let existing_members: Vec<String> = existing
@@ -1014,7 +1052,7 @@ async fn command_save(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
     drop(_guard);
     notify_channel(ctx, channel_id, revision).await;
     // `stored` is the channel JSON; the wire object is what the route returns.
-    Ok(channel_wire(&stored).ok_or_else(|| not_found("channel not found"))?)
+    Ok(channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?)
 }
 
 /// `archive` / `restore`. Archive refuses while a task is running and
@@ -1025,7 +1063,7 @@ async fn command_archive(ctx: &Ctx, channel_id: &str, archive: bool) -> Result<V
     ensure_channel_tables(ctx).await?;
     let mut stored = load_channel_json(ctx, channel_id)
         .await?
-        .ok_or_else(|| not_found("channel not found"))?;
+        .ok_or_else(|| not_found("Channel not found."))?;
     let tasks = load_tasks(ctx, channel_id).await?;
     if archive
         && tasks
@@ -1071,7 +1109,7 @@ async fn command_archive(ctx: &Ctx, channel_id: &str, archive: bool) -> Result<V
     let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
     drop(_guard);
     notify_channel(ctx, channel_id, revision).await;
-    Ok(channel_wire(&stored).ok_or_else(|| not_found("channel not found"))?)
+    Ok(channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?)
 }
 
 /// `read`: advances the owner's read cursor to `throughSequence`
@@ -1085,7 +1123,7 @@ async fn command_read(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
     ensure_channel_tables(ctx).await?;
     let stored = load_channel_json(ctx, channel_id)
         .await?
-        .ok_or_else(|| not_found("channel not found"))?;
+        .ok_or_else(|| not_found("Channel not found."))?;
     let script = format!(
         "BEGIN IMMEDIATE;\nINSERT INTO projection_channel_reads(channel_id, member_id, through_sequence) \
          VALUES ({}, {}, {through}) \
@@ -1097,7 +1135,7 @@ async fn command_read(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
     let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
     drop(_guard);
     notify_channel(ctx, channel_id, revision).await;
-    Ok(channel_wire(&stored).ok_or_else(|| not_found("channel not found"))?)
+    Ok(channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?)
 }
 
 /// A new channel task, mirroring the Bun service's `newTask`: a root task
@@ -1237,16 +1275,15 @@ async fn create_channel_message(
     ensure_channel_tables(ctx).await?;
     let mut stored = load_channel_json(ctx, &channel_id)
         .await?
-        .ok_or_else(|| not_found("channel not found"))?;
+        .ok_or_else(|| not_found("Channel not found."))?;
     // The reply target must exist (Bun `channelReferenceUnavailable`).
-    let referenced = match &reply_to {
-        Some(id) => Some(
-            load_message(ctx, &channel_id, id)
-                .await?
-                .ok_or_else(|| invalid_request("the referenced message is not available"))?,
-        ),
-        None => None,
-    };
+    let referenced =
+        match &reply_to {
+            Some(id) => Some(load_message(ctx, &channel_id, id).await?.ok_or_else(|| {
+                invalid_request("The referenced channel message is unavailable.")
+            })?),
+            None => None,
+        };
     let all_tasks = load_tasks(ctx, &channel_id).await?;
     // Recipients: the override, else every member. Replying to an agent's
     // own message (not a task message) addresses that agent.
@@ -1418,7 +1455,7 @@ async fn create_channel_message(
             .iter()
             .any(|t| t.get("id").and_then(Value::as_str) == Some(id))
         {
-            script.push_str(&save_task_sql(task)?);
+            script.push_str(&requeue_task_sql(task)?);
         } else {
             script.push_str(&format!(
                 "INSERT INTO projection_channel_tasks(task_id, channel_id, task_json) VALUES ({}, {}, {});\n",
@@ -1522,11 +1559,15 @@ async fn command_send(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        return Err(invalid_request("the channel is archived"));
+        return Err(invalid_request(
+            "Restore this channel before sending messages or changing tasks.",
+        ));
     }
     if let Some(recipient) = &recipient {
         if !channel_members(&channel).iter().any(|id| id == recipient) {
-            return Err(invalid_request("the recipient is not a channel member"));
+            return Err(invalid_request(
+                "Select an available member of this channel.",
+            ));
         }
     }
     let (_message, _tasks, _run) = create_channel_message(
@@ -1564,21 +1605,21 @@ async fn command_task(
     ensure_channel_tables(ctx).await?;
     let stored = load_channel_json(ctx, channel_id)
         .await?
-        .ok_or_else(|| not_found("channel not found"))?;
+        .ok_or_else(|| not_found("Channel not found."))?;
     let tasks = load_tasks(ctx, channel_id).await?;
     let selected = tasks
         .iter()
         .find(|t| t.get("id").and_then(Value::as_str) == Some(task_id.as_str()))
-        .ok_or_else(|| not_found("the channel task was not found"))?
+        .ok_or_else(|| not_found("Channel task not found."))?
         .clone();
     if task_terminal(&selected) {
-        return Err(invalid_request("the channel task is already complete"));
+        return Err(invalid_request("This task is already complete."));
     }
     if kind == "cancel" || kind == "resume" {
         let state = selected.get("state").and_then(Value::as_str).unwrap_or("");
         if state != "paused" && state != "failed" {
             return Err(invalid_request(if kind == "cancel" {
-                "the channel task must be stopped before it can be cancelled"
+                "Only a stopped or failed channel task can be cancelled."
             } else {
                 "only a stopped or failed channel task can be resumed"
             }));
@@ -1586,11 +1627,13 @@ async fn command_task(
     }
     if kind == "reassign" {
         let Some(recipient) = &recipient else {
-            return Err(invalid_request("select an agent"));
+            return Err(invalid_request("Select an agent."));
         };
-        let wire = channel_wire(&stored).ok_or_else(|| not_found("channel not found"))?;
+        let wire = channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?;
         if !channel_members(&wire).iter().any(|id| id == recipient) {
-            return Err(invalid_request("the recipient is not a channel member"));
+            return Err(invalid_request(
+                "Select an available member of this channel.",
+            ));
         }
     }
     let branch = task_descendants(&tasks, &selected);
@@ -1666,7 +1709,13 @@ async fn command_task(
             }
             map.insert("revision".to_string(), json!(revision + 1));
         }
-        script.push_str(&save_task_sql(&task)?);
+        // A task returning to `queued` (resume/reassign) joins the back
+        // of the mailbox; stop/cancel keep their place.
+        if task.get("state").and_then(Value::as_str) == Some("queued") {
+            script.push_str(&requeue_task_sql(&task)?);
+        } else {
+            script.push_str(&save_task_sql(&task)?);
+        }
     }
     let mut stored = stored;
     let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
@@ -1691,7 +1740,7 @@ async fn command_task(
         let cancelled = ctx.acp.cancel().await;
         eprintln!("channels: stop cancelled the running turn cancelled={cancelled}");
     }
-    Ok(channel_wire(&stored).ok_or_else(|| not_found("channel not found"))?)
+    Ok(channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?)
 }
 
 /// `POST /v1/channels/delete`: removes the channel and every row it owns.
@@ -1702,7 +1751,7 @@ pub async fn delete_channel(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
     ensure_channel_tables(ctx).await?;
     let stored = load_channel_json(ctx, &channel_id)
         .await?
-        .ok_or_else(|| not_found("channel not found"))?;
+        .ok_or_else(|| not_found("Channel not found."))?;
     let _ = stored;
     let script = format!(
         "BEGIN IMMEDIATE;\n\
@@ -2370,6 +2419,126 @@ pub async fn list_routine_runs(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
     Ok(Value::Array(rows.iter().filter_map(run_wire).collect()))
 }
 
+/// Bounds for the rebuilt channel context: the last messages of this
+/// channel, capped so a long channel cannot blow the prompt budget.
+const CONTEXT_MESSAGE_LIMIT: usize = 20;
+const CONTEXT_CHAR_LIMIT: usize = 12_000;
+
+/// Builds the prompt for one channel turn from *this channel's own*
+/// messages only — the caller loads them scoped by `channel_id`, so no
+/// other channel's (or the agent's main thread's) text can enter.
+/// Messages after the request message, superseded agent replies (the
+/// ones a resume replaced) and deleted messages are excluded; the
+/// request message itself is the last transcript line, so a follow-up
+/// that resumed a stopped task reaches the agent even though the task
+/// `instruction` still holds the original request (the Bun delivers the
+/// new message through its mailbox the same way). The instruction is
+/// repeated last as the current request: a retry/resume therefore
+/// re-runs the original user request, never the agent's own reply as
+/// the prompt. With no prior transcript the instruction stands alone.
+fn channel_context_prompt(
+    channel_instructions: &str,
+    messages: &[Value],
+    request_message_id: &str,
+    instruction: &str,
+) -> String {
+    let request_sequence = messages
+        .iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(request_message_id))
+        .and_then(|m| m.get("sequence").and_then(Value::as_u64));
+    let mut lines: Vec<String> = Vec::new();
+    for message in messages {
+        if message.get("superseded").and_then(Value::as_bool) == Some(true)
+            || message.get("deleted").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        if let (Some(limit), Some(sequence)) = (
+            request_sequence,
+            message.get("sequence").and_then(Value::as_u64),
+        ) {
+            if sequence > limit {
+                continue;
+            }
+        }
+        let Some(text) = message
+            .pointer("/message/text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        else {
+            continue;
+        };
+        let author = message
+            .pointer("/author/name")
+            .and_then(Value::as_str)
+            .unwrap_or("member");
+        let kind = message
+            .pointer("/author/kind")
+            .and_then(Value::as_str)
+            .unwrap_or("member");
+        lines.push(format!("[{kind} {author}] {text}"));
+    }
+    if lines.len() > CONTEXT_MESSAGE_LIMIT {
+        lines = lines.split_off(lines.len() - CONTEXT_MESSAGE_LIMIT);
+    }
+    // Drop oldest lines until the transcript fits the char budget; the
+    // request line (last) is never dropped.
+    while lines.len() > 1
+        && lines.iter().map(|line| line.chars().count()).sum::<usize>() > CONTEXT_CHAR_LIMIT
+    {
+        lines.remove(0);
+    }
+    if lines.len() <= 1 && channel_instructions.trim().is_empty() {
+        return instruction.to_string();
+    }
+    let mut prompt = String::new();
+    if !channel_instructions.trim().is_empty() {
+        prompt.push_str("[Instruções do canal]\n");
+        prompt.push_str(channel_instructions.trim());
+        prompt.push_str("\n\n");
+    }
+    if !lines.is_empty() {
+        prompt.push_str("[Histórico deste canal]\n");
+        prompt.push_str(&lines.join("\n"));
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str("[Pedido atual]\n");
+    prompt.push_str(instruction);
+    prompt
+}
+
+/// Loads this channel's messages (only this channel's) for the context
+/// prompt, oldest first, bounded to a generous window the pure builder
+/// then trims. A missing table or read failure degrades to no context,
+/// never to another channel's messages.
+async fn load_channel_context_messages(ctx: &Ctx, channel_id: &str) -> Vec<Value> {
+    let tables = threads::existing_tables(ctx, &["projection_channel_messages"]).await;
+    if !threads::has_table(&tables, "projection_channel_messages") {
+        return Vec::new();
+    }
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT message_json FROM projection_channel_messages \
+             WHERE channel_id = {} ORDER BY sequence DESC LIMIT {};",
+            sql_lit(channel_id),
+            CONTEXT_MESSAGE_LIMIT * 4
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    let mut messages: Vec<Value> = rows
+        .iter()
+        .filter_map(|row| {
+            row.get("message_json")
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        })
+        .collect();
+    messages.reverse();
+    messages
+}
+
 /// Runs one channel turn through the ACP prompt with the owner agent's
 /// model, returning the agent's reply text. Mirrors the model switch in
 /// `send_chat`, but does NOT persist the message into the agent's own
@@ -2381,6 +2550,9 @@ pub async fn list_routine_runs(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
 async fn run_channel_turn(
     ctx: &Ctx,
     task_id: &str,
+    channel_id: &str,
+    request_message_id: &str,
+    expected_revision: u64,
     agent_id: &str,
     instruction: &str,
     attachment_draft_ids: &[String],
@@ -2388,21 +2560,25 @@ async fn run_channel_turn(
     // Registered before any pre-lock work with the flag unset; `stop`
     // may only cancel once `mark_owns_turn` flips it after the lock.
     let registration = ChannelTurnRegistration::register(task_id);
-    if let Some(model) = agent_model(ctx, agent_id).await {
-        let current = ctx
-            .acp
-            .models()
-            .get("currentModelId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if model != current {
-            let cwd = ctx.workdir.to_string_lossy().to_string();
-            if ctx.acp.set_model(&model, &cwd).await.is_err() {
-                eprintln!("channels: agent model switch failed for {agent_id}");
-            }
-        }
-    }
+    // Context scoped to this channel only (see `channel_context_prompt`).
+    let channel_instructions = load_channel_json(ctx, channel_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|stored| {
+            stored
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let context_messages = load_channel_context_messages(ctx, channel_id).await;
+    let instruction = channel_context_prompt(
+        &channel_instructions,
+        &context_messages,
+        request_message_id,
+        instruction,
+    );
     let mut listing = String::new();
     for id in attachment_draft_ids {
         let Some(staged) = ctx.files.attachment(id) else {
@@ -2425,13 +2601,38 @@ async fn run_channel_turn(
         ));
     }
     let prompt_text = if listing.is_empty() {
-        instruction.to_string()
+        instruction
     } else {
         format!("{instruction}\n\n[Anexos]\n{listing}")
     };
     let cwd = ctx.workdir.to_string_lossy().to_string();
     let _turn = ctx.turn.lock().await;
     registration.mark_owns_turn();
+    // Stopped (or stopped and resumed) while waiting behind another
+    // turn: do not run the prompt at all. Running it and discarding
+    // the reply would still spend the turn and leak its side effects;
+    // the revision check also keeps a resumed task's new run from
+    // being completed by this stale one.
+    match load_task(ctx, task_id).await {
+        Ok(Some(current))
+            if current.get("state").and_then(Value::as_str) == Some("running")
+                && current.get("revision").and_then(Value::as_u64) == Some(expected_revision) => {}
+        _ => return Err(TASK_STOPPED.to_string()),
+    }
+    // The model switch happens inside the turn lock: switching before
+    // it could change the model mid-turn for whoever holds the lock.
+    if let Some(model) = agent_model(ctx, agent_id).await {
+        let current = ctx
+            .acp
+            .models()
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if model != current && ctx.acp.set_model(&model, &cwd).await.is_err() {
+            eprintln!("channels: agent model switch failed for {agent_id}");
+        }
+    }
     ctx.acp
         .prompt(&prompt_text, &cwd, DEFAULT_TIMEOUT_S)
         .await
@@ -2446,7 +2647,12 @@ async fn run_channel_turn(
 /// discarded. Linked routine runs (by `requestMessageId`) complete the
 /// same way. One transaction for the message, the task, the runs and the
 /// channel revision bump.
-async fn complete_channel_task(ctx: &Ctx, task: &Value, outcome: &Result<String, String>) {
+async fn complete_channel_task(
+    ctx: &Ctx,
+    task: &Value,
+    expected_revision: u64,
+    outcome: &Result<String, String>,
+) {
     let task_id = task.get("id").and_then(Value::as_str).unwrap_or("");
     let channel_id = task.get("channelId").and_then(Value::as_str).unwrap_or("");
     let request_message_id = task
@@ -2460,7 +2666,14 @@ async fn complete_channel_task(ctx: &Ctx, task: &Value, outcome: &Result<String,
     let Ok(Some(current)) = load_task(ctx, task_id).await else {
         return;
     };
-    if current.get("state").and_then(Value::as_str) != Some("running") {
+    // Only the run that marked the task running at `expected_revision`
+    // may complete it. A stop+resume meanwhile bumped the revision (and
+    // may already have re-marked it running for the new run), so this
+    // stale outcome is discarded instead of completing the new run
+    // with the old reply or duplicating the agent message.
+    if current.get("state").and_then(Value::as_str) != Some("running")
+        || current.get("revision").and_then(Value::as_u64) != Some(expected_revision)
+    {
         return;
     }
     let mut task = current;
@@ -2702,11 +2915,14 @@ async fn run_queued_channel_tasks(ctx: &Ctx) {
     let rows = sqlite_json_rows(
         ctx,
         &format!(
-            "SELECT t.task_json FROM projection_channel_tasks t \
-             LEFT JOIN projection_channel_messages m \
-               ON m.channel_id = t.channel_id AND m.message_id = json_extract(t.task_json, '$.requestMessageId') \
-             WHERE json_extract(t.task_json, '$.state') = 'queued' \
-             ORDER BY COALESCE(m.sequence, 0), t.task_id LIMIT {};",
+            // Mailbox order is global insertion order (rowid): the
+            // per-channel message sequence would let a fresh channel's
+            // first task jump ahead of older work in a busy channel,
+            // and the task id is a random uuid. Resumed tasks take a
+            // fresh rowid (`requeue_task_sql`), joining the back.
+            "SELECT task_json FROM projection_channel_tasks \
+             WHERE json_extract(task_json, '$.state') = 'queued' \
+             ORDER BY rowid LIMIT {};",
             WAKE_TASK_LIMIT
         ),
     )
@@ -2722,6 +2938,16 @@ async fn run_queued_channel_tasks(ctx: &Ctx) {
         .collect();
     for task in tasks {
         let task_id = task.get("id").and_then(Value::as_str).unwrap_or("");
+        let channel_id = task
+            .get("channelId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let request_message_id = task
+            .get("requestMessageId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let owner = task
             .get("ownerAgentId")
             .and_then(Value::as_str)
@@ -2747,7 +2973,7 @@ async fn run_queued_channel_tasks(ctx: &Ctx) {
         }
         // Mark running first: a failing turn must not make the task run
         // again on the next tick.
-        let marked = {
+        let marked_revision = {
             let _guard = channel_write_lock().lock().await;
             let Ok(Some(mut current)) = load_task(ctx, task_id).await else {
                 continue;
@@ -2755,23 +2981,41 @@ async fn run_queued_channel_tasks(ctx: &Ctx) {
             if current.get("state").and_then(Value::as_str) != Some("queued") {
                 continue;
             }
-            let revision = current.get("revision").and_then(Value::as_u64).unwrap_or(0);
+            let revision = current.get("revision").and_then(Value::as_u64).unwrap_or(0) + 1;
             if let Some(map) = current.as_object_mut() {
                 map.insert("state".to_string(), json!("running"));
-                map.insert("revision".to_string(), json!(revision + 1));
+                map.insert("revision".to_string(), json!(revision));
             }
             let script = match save_task_sql(&current) {
                 Ok(sql) => format!("BEGIN IMMEDIATE;\n{sql}COMMIT;\n"),
                 Err(_) => continue,
             };
-            channel_exec(ctx, &script).await.is_ok()
+            channel_exec(ctx, &script).await.is_ok().then_some(revision)
         };
-        if !marked {
+        let Some(marked_revision) = marked_revision else {
             continue;
-        }
-        let outcome =
-            run_channel_turn(ctx, task_id, &owner, &instruction, &attachment_draft_ids).await;
-        complete_channel_task(ctx, &task, &outcome).await;
+        };
+        // Real activity: subscribers learn the task is running now,
+        // not only when it completes.
+        let channel_revision = load_channel_json(ctx, &channel_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|stored| stored.get("revision").and_then(Value::as_u64))
+            .unwrap_or(0);
+        notify_channel(ctx, &channel_id, channel_revision).await;
+        let outcome = run_channel_turn(
+            ctx,
+            task_id,
+            &channel_id,
+            &request_message_id,
+            marked_revision,
+            &owner,
+            &instruction,
+            &attachment_draft_ids,
+        )
+        .await;
+        complete_channel_task(ctx, &task, marked_revision, &outcome).await;
     }
 }
 
@@ -3603,6 +3847,190 @@ mod tests {
         let task = &result_body(&frame)["tasks"][0];
         assert_eq!(task["state"], "failed", "{task}");
         assert!(task["error"].is_string(), "{task}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ctx_message(id: &str, sequence: u64, kind: &str, name: &str, text: &str) -> Value {
+        json!({
+            "id": id, "channelId": "ch-1", "sequence": sequence,
+            "author": {"kind": kind, "id": name, "name": name},
+            "taskId": null, "superseded": false,
+            "message": {"id": id, "text": text, "author": "user",
+                        "createdAt": "2026-01-01T00:00:00Z", "status": "completed"},
+        })
+    }
+
+    /// Context is this channel's transcript up to the request, in
+    /// order; superseded replies and later messages never enter, and
+    /// the original instruction — not an agent reply — closes the
+    /// prompt as the current request.
+    #[test]
+    fn channel_context_prompt_is_scoped_ordered_and_ends_with_the_request() {
+        let mut superseded = ctx_message("m-3", 3, "agent", "agent-1", "resposta velha");
+        superseded["superseded"] = json!(true);
+        let messages = vec![
+            ctx_message("m-1", 1, "member", "owner", "primeiro pedido"),
+            ctx_message("m-2", 2, "agent", "agent-1", "resposta do agente"),
+            superseded,
+            ctx_message("m-4", 4, "member", "owner", "continua por favor"),
+            ctx_message("m-5", 5, "member", "owner", "mensagem futura"),
+        ];
+        let prompt = channel_context_prompt("Seja breve.", &messages, "m-4", "primeiro pedido");
+        assert!(
+            prompt.contains("[Instruções do canal]\nSeja breve."),
+            "{prompt}"
+        );
+        let first = prompt.find("primeiro pedido").expect("first");
+        let reply = prompt
+            .find("resposta do agente")
+            .expect("reply in transcript");
+        let follow = prompt
+            .find("continua por favor")
+            .expect("follow-up delivered");
+        assert!(first < reply && reply < follow, "{prompt}");
+        assert!(!prompt.contains("resposta velha"), "{prompt}");
+        assert!(!prompt.contains("mensagem futura"), "{prompt}");
+        assert!(
+            prompt.ends_with("[Pedido atual]\nprimeiro pedido"),
+            "retry re-runs the original request, never the agent reply: {prompt}"
+        );
+        // No prior transcript: the instruction stands alone.
+        let solo = vec![ctx_message("m-1", 1, "member", "owner", "oi")];
+        assert_eq!(channel_context_prompt("", &solo, "m-1", "oi"), "oi");
+    }
+
+    /// Mailbox order: a stopped-then-resumed task joins the back of
+    /// the line instead of jumping ahead of work queued meanwhile,
+    /// and stop/resume never duplicates the task.
+    #[tokio::test]
+    async fn resumed_task_joins_the_back_of_the_mailbox_without_duplicating() {
+        let dir = scratch("channels-mailbox-order");
+        seed_agents(&dir);
+        let ctx = ctx_for(&dir);
+        let channel_id = format!("ch-{}", new_uuid());
+        create_channel(&ctx, &channel_id).await;
+        let mut task_ids = Vec::new();
+        for text in ["primeira", "segunda"] {
+            rpc(
+                &ctx,
+                "POST",
+                "/v1/channels/commands",
+                json!({"type": "send", "operationId": new_uuid(), "channelId": channel_id, "text": text, "recipientAgentId": "agent-1", "replyToMessageId": null, "attachmentDraftIds": []}),
+            )
+            .await;
+            let frame = rpc(
+                &ctx,
+                "POST",
+                "/v1/channels/read",
+                json!({"channelId": channel_id}),
+            )
+            .await;
+            let tasks = result_body(&frame)["tasks"]
+                .as_array()
+                .expect("tasks")
+                .clone();
+            task_ids.push(
+                tasks
+                    .last()
+                    .and_then(|t| t["id"].as_str())
+                    .expect("task id")
+                    .to_string(),
+            );
+        }
+        for kind in ["stop", "resume"] {
+            let frame = rpc(
+                &ctx,
+                "POST",
+                "/v1/channels/commands",
+                json!({"type": kind, "operationId": new_uuid(), "channelId": channel_id, "taskId": task_ids[0], "recipientAgentId": null}),
+            )
+            .await;
+            assert_eq!(frame["result"]["status"], 200, "{kind}: {frame}");
+        }
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/channels/read",
+            json!({"channelId": channel_id}),
+        )
+        .await;
+        let tasks = result_body(&frame)["tasks"]
+            .as_array()
+            .expect("tasks")
+            .clone();
+        assert_eq!(tasks.len(), 2, "stop/resume duplicated a task: {tasks:?}");
+        assert_eq!(
+            tasks[0]["id"], task_ids[1],
+            "queued work keeps its place: {tasks:?}"
+        );
+        assert_eq!(
+            tasks[1]["id"], task_ids[0],
+            "resumed task goes to the back: {tasks:?}"
+        );
+        assert_eq!(tasks[1]["state"], "queued", "{tasks:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale run (stop+resume bumped the revision) cannot complete
+    /// the task or post its reply; the owning run completes exactly
+    /// once even if completion is attempted twice.
+    #[tokio::test]
+    async fn stale_run_cannot_complete_or_duplicate_the_reply() {
+        let dir = scratch("channels-stale-run");
+        seed_agents(&dir);
+        let ctx = ctx_for(&dir);
+        let channel_id = format!("ch-{}", new_uuid());
+        create_channel(&ctx, &channel_id).await;
+        rpc(
+            &ctx,
+            "POST",
+            "/v1/channels/commands",
+            json!({"type": "send", "operationId": new_uuid(), "channelId": channel_id, "text": "work", "recipientAgentId": "agent-1", "replyToMessageId": null, "attachmentDraftIds": []}),
+        )
+        .await;
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/channels/read",
+            json!({"channelId": channel_id}),
+        )
+        .await;
+        let mut task = result_body(&frame)["tasks"][0].clone();
+        // Simulate the wake marking it running at revision 7.
+        task["state"] = json!("running");
+        task["revision"] = json!(7);
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("db");
+        conn.execute(
+            "UPDATE projection_channel_tasks SET task_json = ?1 WHERE task_id = ?2",
+            rusqlite::params![task.to_string(), task["id"].as_str().expect("id")],
+        )
+        .expect("mark running");
+        drop(conn);
+        // Stale revision: discarded, nothing posted.
+        complete_channel_task(&ctx, &task, 6, &Ok("resposta velha".to_string())).await;
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/channels/read",
+            json!({"channelId": channel_id}),
+        )
+        .await;
+        let page = result_body(&frame).clone();
+        assert_eq!(page["tasks"][0]["state"], "running", "{page}");
+        assert_eq!(page["messages"].as_array().map(Vec::len), Some(1), "{page}");
+        // Owning revision completes once; a repeat posts nothing more.
+        complete_channel_task(&ctx, &task, 7, &Ok("resposta".to_string())).await;
+        complete_channel_task(&ctx, &task, 7, &Ok("resposta".to_string())).await;
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/channels/read",
+            json!({"channelId": channel_id}),
+        )
+        .await;
+        let page = result_body(&frame).clone();
+        assert_eq!(page["tasks"][0]["state"], "completed", "{page}");
+        assert_eq!(page["messages"].as_array().map(Vec::len), Some(2), "{page}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
