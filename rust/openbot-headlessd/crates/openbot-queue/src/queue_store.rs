@@ -12,6 +12,24 @@
 //! from `text`, `attachment_draft_ids` and `reply_to_message_id` when the
 //! row is read back, and a reloaded entry always waits again: the worker
 //! that owned a `running` entry did not survive the restart.
+//!
+//! Which file: `OPENBOT_HEADLESS_USER_DATA` (read by
+//! `openbot_core::user_data_dir`, outside `cfg(test)`) overrides the
+//! profile directory in every build — that is the supported way to
+//! point a test binary, a scratch host or a second instance at a
+//! throwaway profile. This crate's own tests inject a `ScratchDb`
+//! instead. Tests in OTHER crates link this crate without
+//! `cfg(test)`, so neither injection applies there: without the env
+//! override they would resolve the real user profile
+//! (`$HOME/.config/OpenBot/openbot.db`) and write queue rows into it.
+//! As a guard, a process whose executable lives under a cargo
+//! `deps/` directory (i.e. a `cargo test` binary) and has no env
+//! override is redirected to a per-process scratch profile under the
+//! temp dir, so cross-crate tests never write the real profile by
+//! default; they still share that scratch file within one test
+//! binary, so they must use unique agent ids or set the env override
+//! to a directory of their own. The production binary never lives
+//! under `deps/` and is unaffected.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -47,12 +65,42 @@ fn schema_ready() -> &'static Mutex<HashSet<PathBuf>> {
     READY.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// True when `exe` looks like a `cargo test` binary: cargo puts test
+/// executables in `<target>/<profile>/deps/`, while the shipped
+/// `openbot-headlessd` binary never lives there.
+fn is_test_binary(exe: &Path) -> bool {
+    exe.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "deps")
+}
+
+/// Resolves the mirror file for a non-`cfg(test)` build. The env
+/// override (`OPENBOT_HEADLESS_USER_DATA`, via `user_data_dir`) always
+/// wins; without it, a test binary (this crate linked as a dependency
+/// of another crate's tests) gets a per-process scratch profile
+/// instead of the real user profile, and production gets the real
+/// profile. See the module header.
+fn resolve_db_file(env_override: bool, exe: Option<&Path>) -> PathBuf {
+    if !env_override && exe.is_some_and(is_test_binary) {
+        let dir = std::env::temp_dir().join(format!(
+            "openbot-headlessd-queue-test-profile-{}",
+            std::process::id()
+        ));
+        // SQLite creates the file, not its parent directory.
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("openbot.db");
+    }
+    openbot_core::db_path(&openbot_core::user_data_dir())
+}
+
 /// The `openbot.db` the queue mirrors into in production. The `*_at`
 /// variants below take the path explicitly; the public wrappers resolve
 /// it here, so production callers keep the exact same signatures.
 #[cfg(not(test))]
 fn db_file() -> PathBuf {
-    openbot_core::db_path(&openbot_core::user_data_dir())
+    let env_override = std::env::var_os("OPENBOT_HEADLESS_USER_DATA")
+        .is_some_and(|value| !value.is_empty());
+    resolve_db_file(env_override, std::env::current_exe().ok().as_deref())
 }
 
 /// In tests the path comes from the calling test's [`ScratchDb`] guard —
@@ -86,6 +134,10 @@ thread_local! {
 #[cfg(test)]
 pub(crate) struct ScratchDb {
     dir: PathBuf,
+    /// Injection this guard replaced; restored on drop so guards may
+    /// nest (the inner guard's drop must not clear the outer one's
+    /// database — same contract as `queue::TestQueue`).
+    previous: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -93,14 +145,30 @@ impl ScratchDb {
     pub(crate) fn new() -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "openbot-headlessd-queue-test-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        TEST_DB_FILE.with(|slot| *slot.borrow_mut() = Some(dir.join("openbot.db")));
-        Self { dir }
+        // pid + sequence + wall-clock nanos, created with `create_dir`
+        // (never `create_dir_all` on a guessed name): a directory left
+        // behind by a crashed run — possibly holding its `openbot.db`
+        // — is never inherited; a collision just retries with a fresh
+        // name.
+        let dir = loop {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = std::env::temp_dir().join(format!(
+                "openbot-headlessd-queue-test-{}-{}-{nanos}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("ScratchDb: cannot create {}: {error}", candidate.display()),
+            }
+        };
+        let previous =
+            TEST_DB_FILE.with(|slot| slot.borrow_mut().replace(dir.join("openbot.db")));
+        Self { dir, previous }
     }
 
     /// The injected database file, for tests calling the `*_at`
@@ -113,7 +181,7 @@ impl ScratchDb {
 #[cfg(test)]
 impl Drop for ScratchDb {
     fn drop(&mut self) {
-        TEST_DB_FILE.with(|slot| *slot.borrow_mut() = None);
+        TEST_DB_FILE.with(|slot| *slot.borrow_mut() = self.previous.take());
         if let Ok(mut ready) = schema_ready().lock() {
             ready.remove(&self.path());
         }
@@ -290,6 +358,33 @@ pub(crate) async fn load_at(
     Ok(rows.iter().map(queued_from_row).collect())
 }
 
+/// Agent ids with at least one persisted delivery, sorted. Lets the
+/// queue hydrate agents it has never seen this process (a restart
+/// with pending deliveries but no per-agent access yet) instead of
+/// reporting an empty active list. A host with no database yet reads
+/// as empty, like [`load`].
+pub async fn agent_ids() -> Result<Vec<String>, SqliteError> {
+    agent_ids_at(&db_file()).await
+}
+
+pub(crate) async fn agent_ids_at(db: &Path) -> Result<Vec<String>, SqliteError> {
+    if !db.is_file() {
+        return Ok(Vec::new());
+    }
+    ensure_schema_at(db).await?;
+    let rows = run_read_at(
+        db,
+        "SELECT DISTINCT agent_id FROM projection_queue_deliveries ORDER BY agent_id ASC;"
+            .to_string(),
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| string_field(row, "agent_id"))
+        .filter(|id| !id.is_empty())
+        .collect())
+}
+
 /// Inserts one pending delivery. The stored position is greater than every
 /// position already stored for the agent, so a reload keeps insertion order
 /// even after finished deliveries left holes in the column.
@@ -462,5 +557,87 @@ mod tests {
         let rows = load_at(&first.path(), "agent").await.expect("load");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "d1");
+    }
+
+    /// Guards nest like `TestQueue`: dropping the inner guard restores
+    /// the outer guard's injection instead of clearing it, so the
+    /// outer test keeps writing to its own database afterwards. Each
+    /// guard also gets a fresh directory — never one a crashed run
+    /// left behind with its `openbot.db` inside.
+    #[tokio::test]
+    async fn nested_scratch_dbs_restore_the_outer_injection() {
+        let outer = ScratchDb::new();
+        assert!(!outer.path().exists(), "fresh scratch dir, no inherited db");
+        insert("agent", &entry("d-outer"))
+            .await
+            .expect("insert via outer injection");
+
+        let inner = ScratchDb::new();
+        assert_ne!(inner.path(), outer.path());
+        assert!(!inner.path().exists(), "fresh scratch dir, no inherited db");
+        assert!(
+            load("agent").await.expect("load inner").is_empty(),
+            "inner database must not see the outer one's rows"
+        );
+        insert("agent", &entry("d-inner"))
+            .await
+            .expect("insert via inner injection");
+        drop(inner);
+
+        // The outer injection is back: reads and writes hit the outer
+        // database again, not the dropped inner one and not a panic.
+        assert_eq!(db_file(), outer.path());
+        let rows = load("agent").await.expect("load outer after inner drop");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "d-outer");
+    }
+
+    /// Cross-crate test isolation: without the env override, a cargo
+    /// test binary (under `deps/`) resolves a scratch profile, never
+    /// the real user profile; the env override and the production
+    /// binary keep resolving through `user_data_dir`.
+    #[test]
+    fn test_binaries_without_env_override_never_resolve_the_real_profile() {
+        let test_exe = Path::new("/tmp/target/debug/deps/openbot_features_a-0123abcd");
+        let resolved = resolve_db_file(false, Some(test_exe));
+        assert!(
+            resolved.starts_with(std::env::temp_dir()),
+            "test binary must resolve under the temp dir: {}",
+            resolved.display()
+        );
+        assert_ne!(
+            resolved,
+            openbot_core::db_path(&openbot_core::user_data_dir()),
+            "test binary must not resolve the real profile"
+        );
+
+        // Env override wins even for a test binary, and a production
+        // path resolves exactly as before.
+        let via_env = openbot_core::db_path(&openbot_core::user_data_dir());
+        assert_eq!(resolve_db_file(true, Some(test_exe)), via_env);
+        let prod_exe = Path::new("/usr/local/bin/openbot-headlessd");
+        assert_eq!(resolve_db_file(false, Some(prod_exe)), via_env);
+        assert_eq!(resolve_db_file(false, None), via_env);
+    }
+
+    /// The DISTINCT scan behind `active_agents` hydration: every agent
+    /// with a persisted delivery, once, sorted; no file reads empty.
+    #[tokio::test]
+    async fn agent_ids_lists_each_persisted_agent_once() {
+        let db = ScratchDb::new();
+        assert!(agent_ids_at(&db.path()).await.expect("no file yet").is_empty());
+        insert_at(&db.path(), "agent-b", &entry("d1"))
+            .await
+            .expect("insert b");
+        insert_at(&db.path(), "agent-a", &entry("d2"))
+            .await
+            .expect("insert a");
+        insert_at(&db.path(), "agent-b", &entry("d3"))
+            .await
+            .expect("insert b again");
+        assert_eq!(
+            agent_ids_at(&db.path()).await.expect("agent ids"),
+            vec!["agent-a".to_string(), "agent-b".to_string()]
+        );
     }
 }

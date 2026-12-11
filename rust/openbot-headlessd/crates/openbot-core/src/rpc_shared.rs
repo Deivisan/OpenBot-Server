@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -204,10 +204,28 @@ pub fn query_get(query: &[(String, String)], key: &str) -> Option<String> {
 
 pub async fn send_chat(
     ctx: &Ctx,
+    request_id: &str,
+    agent_id: &str,
+    body: &Value,
+    quiet: bool,
+) -> Result<SentChat, RpcError> {
+    send_chat_marking_turn_acquired(ctx, request_id, agent_id, body, quiet, None).await
+}
+
+/// [`send_chat`] plus a flag set the moment this turn acquires the
+/// shared turn lock. The queue worker's deadline handler reads it to
+/// tell "still queued behind another agent's turn" (the shared ACP
+/// session belongs to that other turn; cancelling or killing it would
+/// sabotage it) from "this turn owns the session" (cancel/kill is the
+/// only way to stop its prompt). Set after the lock, before any prompt
+/// work, so a `false` read proves the prompt was never entered.
+pub async fn send_chat_marking_turn_acquired(
+    ctx: &Ctx,
     _request_id: &str,
     agent_id: &str,
     body: &Value,
     quiet: bool,
+    turn_acquired: Option<Arc<AtomicBool>>,
 ) -> Result<SentChat, RpcError> {
     let text_raw = body
         .get("text")
@@ -323,6 +341,9 @@ pub async fn send_chat(
 
     let cwd = ctx.workdir.to_string_lossy().to_string();
     let _turn = ctx.turn.lock().await;
+    if let Some(flag) = &turn_acquired {
+        flag.store(true, Ordering::SeqCst);
+    }
 
     // A pending compaction handoff prefixes this turn (the Bun
     // `inputForThread` shape: packet + current-message separator +

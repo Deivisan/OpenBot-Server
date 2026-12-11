@@ -81,26 +81,34 @@ fn stale_workers() -> &'static std::sync::Mutex<Vec<StaleWorker>> {
     STALE_WORKERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+/// Locks the stale-note list, recovering from poison. A panic while
+/// holding this lock (e.g. inside a worker `Drop` during unwinding)
+/// must not wedge every later note/reclaim: the list is plain data
+/// with no invariant a panic can break, and discarding a note would
+/// leave `worker_running` stuck true forever. Every access goes
+/// through here so one poisoned lock heals on first use.
+fn lock_stale() -> std::sync::MutexGuard<'static, Vec<StaleWorker>> {
+    stale_workers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Records that a worker died without running its async cleanup. Safe to
 /// call from `Drop` during panic unwinding: it only pushes onto a std
 /// mutex (no runtime, no await, no allocation panic path beyond the Vec).
 pub fn note_stale_worker(agent_id: &str, epoch: u64, delivery_id: Option<&str>) {
-    if let Ok(mut pending) = stale_workers().lock() {
-        pending.push(StaleWorker {
-            agent_id: scoped_key(agent_id).into_owned(),
-            epoch,
-            delivery_id: delivery_id.map(str::to_string),
-        });
-    }
+    lock_stale().push(StaleWorker {
+        agent_id: scoped_key(agent_id).into_owned(),
+        epoch,
+        delivery_id: delivery_id.map(str::to_string),
+    });
 }
 
 /// Applies every pending stale note for the queues currently held. Called
 /// with the queue lock already taken, so the reset is one critical section
 /// and cannot race a live worker of the same epoch.
 fn reclaim_stale(guard: &mut HashMap<String, QueueState>) {
-    let Ok(mut pending) = stale_workers().lock() else {
-        return;
-    };
+    let mut pending = lock_stale();
     // In tests, leave other tests' notes pending: applying them here
     // would still be a correct reclaim, but it would let one test
     // observe (and time) another test's cleanup. Production has no
@@ -135,6 +143,22 @@ fn reclaim_stale(guard: &mut HashMap<String, QueueState>) {
         // Invalidate the dead epoch so a duplicated note is a no-op.
         state.worker_epoch = state.worker_epoch.wrapping_add(1);
     }
+}
+
+/// Namespaces whose persisted agent list was already scanned by
+/// `active_agents` in this process (production: the single `None`
+/// namespace; tests: one entry per `TestQueue`). The scan hydrates
+/// agents with persisted deliveries that this process has not touched
+/// yet — after a restart they would otherwise be invisible to the
+/// active-queues listing until some per-agent access hydrated them.
+/// Once per namespace is enough: rows only appear later through
+/// `enqueue`, which creates the in-memory state itself.
+static ACTIVE_SCAN_DONE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<Option<String>>>,
+> = std::sync::OnceLock::new();
+
+fn active_scan_done() -> &'static std::sync::Mutex<std::collections::HashSet<Option<String>>> {
+    ACTIVE_SCAN_DONE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
 static QUEUES: std::sync::OnceLock<Mutex<HashMap<String, QueueState>>> = std::sync::OnceLock::new();
@@ -240,9 +264,7 @@ impl TestQueue {
 impl Drop for TestQueue {
     fn drop(&mut self) {
         TEST_QUEUE_NAMESPACE.with(|slot| *slot.borrow_mut() = self.previous.take());
-        if let Ok(mut pending) = stale_workers().lock() {
-            pending.retain(|note| !note.agent_id.starts_with(&self.namespace));
-        }
+        lock_stale().retain(|note| !note.agent_id.starts_with(&self.namespace));
         // Best-effort: `Drop` cannot await the queue lock, and a
         // parallel test may hold it across a hydration read. A failed
         // `try_lock` only leaves this guard's entries behind under a
@@ -289,8 +311,11 @@ async fn hydrated_state<'a>(
 #[cfg(test)]
 pub async fn forget_agent_for_test(agent_id: &str) {
     let key = scoped_key(agent_id);
-    if let Ok(mut pending) = stale_workers().lock() {
-        pending.retain(|note| note.agent_id != *key);
+    lock_stale().retain(|note| note.agent_id != *key);
+    // A simulated restart also forgets the active-agents scan, so the
+    // next listing re-discovers persisted agents from the mirror.
+    if let Ok(mut done) = active_scan_done().lock() {
+        done.remove(&test_namespace());
     }
     queues().lock().await.remove(&*key);
 }
@@ -349,18 +374,52 @@ pub fn snapshot_value(agent_id: &str, entries: &[QueuedMessage]) -> Value {
 }
 
 /// Current snapshot for one agent (empty deliveries for an unknown agent).
+/// Applies any pending stale-worker reclaim first, so a dead worker's
+/// `running` entry does not keep reporting `running` until the next
+/// claim happens to run.
 pub async fn snapshot(agent_id: &str) -> Value {
     let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
+    reclaim_stale(&mut guard);
     let state = hydrated_state(&mut guard, &key, agent_id).await;
     snapshot_value(agent_id, &state.entries)
 }
 
 /// Agent ids whose queue currently holds deliveries, in sorted order.
 /// Used by the `agent-active-queues-v1` listing when the request names
-/// no agents; empty queues are never returned.
+/// no agents; empty queues are never returned. The first listing in a
+/// process also hydrates every agent with persisted deliveries (see
+/// `ACTIVE_SCAN_DONE`), so a restart does not report `[]` while the
+/// mirror still holds pending work; a failed scan is retried on the
+/// next listing instead of being marked done.
 pub async fn active_agents() -> Vec<String> {
-    let guard = queues().lock().await;
+    let namespace = test_namespace();
+    let scan_needed = active_scan_done()
+        .lock()
+        .map(|done| !done.contains(&namespace))
+        .unwrap_or(true);
+    let persisted = if scan_needed {
+        match crate::queue_store::agent_ids().await {
+            Ok(ids) => Some(ids),
+            Err(_) => {
+                eprintln!("queue: active-agents scan failed; listing memory only");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut guard = queues().lock().await;
+    reclaim_stale(&mut guard);
+    if let Some(ids) = persisted {
+        for agent_id in &ids {
+            let key = scoped_key(agent_id);
+            hydrated_state(&mut guard, &key, agent_id).await;
+        }
+        if let Ok(mut done) = active_scan_done().lock() {
+            done.insert(namespace);
+        }
+    }
     let mut ids: Vec<String> = guard
         .iter()
         .filter(|(_, state)| !state.entries.is_empty())
@@ -1013,5 +1072,93 @@ mod tests {
         let outer = snapshot(&agent).await;
         assert_eq!(outer["deliveries"].as_array().expect("deliveries").len(), 1);
         assert_eq!(outer["deliveries"][0]["id"], "d1", "{outer}");
+    }
+
+    /// After a restart, a listing that names no agents must still find
+    /// the agents whose deliveries only exist in the mirror: the first
+    /// `active_agents` hydrates them instead of reporting `[]` until
+    /// some per-agent access happens to run.
+    #[tokio::test]
+    async fn active_agents_hydrates_persisted_agents_after_a_restart() {
+        let _db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
+        enqueue(&agent, entry("d1")).await;
+
+        forget_agent_for_test(&agent).await;
+        assert_eq!(
+            active_agents().await,
+            vec![agent.clone()],
+            "persisted agent must be listed without a per-agent access first"
+        );
+        // Hydrated, not just listed: the snapshot serves the delivery,
+        // and a second listing keeps reporting the agent.
+        assert_eq!(snapshot(&agent).await["deliveries"][0]["id"], "d1");
+        assert_eq!(active_agents().await, vec![agent.clone()]);
+
+        finish(&agent, "d1").await;
+        assert!(active_agents().await.is_empty());
+    }
+
+    /// Reclaim is not claim-only: a snapshot taken after a worker died
+    /// already reports its entry back as `queued` and frees the slot,
+    /// instead of showing `running` until the next claim.
+    #[tokio::test]
+    async fn snapshot_reclaims_a_dead_worker_without_a_claim() {
+        let _db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
+        enqueue(&agent, entry("d1")).await;
+        let epoch = claim_worker_epoch(&agent).await.expect("first claim");
+        assert!(mark_running(&agent, "d1").await);
+
+        note_stale_worker(&agent, epoch, Some("d1"));
+        assert_eq!(
+            snapshot(&agent).await["deliveries"][0]["status"],
+            "queued",
+            "snapshot must apply the stale reclaim"
+        );
+        // The note was consumed by the snapshot, so this claim only
+        // succeeds if the snapshot also freed the worker slot.
+        assert!(
+            claim_worker_epoch(&agent).await.is_some(),
+            "snapshot reclaim must free the worker slot"
+        );
+
+        finish(&agent, "d1").await;
+        release_worker(&agent).await;
+    }
+
+    /// A panic while holding the stale-note lock poisons it; notes and
+    /// reclaims after that must recover the list instead of discarding
+    /// the note and leaving `worker_running` stuck true.
+    #[tokio::test]
+    async fn a_poisoned_stale_lock_still_records_and_reclaims() {
+        let _db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
+        enqueue(&agent, entry("d1")).await;
+        let epoch = claim_worker_epoch(&agent).await.expect("first claim");
+        assert!(mark_running(&agent, "d1").await);
+
+        let poisoner = std::thread::spawn(|| {
+            let _held = lock_stale();
+            panic!("poison the stale-note lock");
+        });
+        assert!(poisoner.join().is_err(), "poisoner thread must panic");
+
+        note_stale_worker(&agent, epoch, Some("d1"));
+        assert_eq!(
+            snapshot(&agent).await["deliveries"][0]["status"],
+            "queued",
+            "note recorded after poison must still reclaim"
+        );
+        assert!(
+            claim_worker_epoch(&agent).await.is_some(),
+            "worker slot must not stay stuck after poison"
+        );
+
+        finish(&agent, "d1").await;
+        release_worker(&agent).await;
     }
 }

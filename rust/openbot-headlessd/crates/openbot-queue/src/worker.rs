@@ -6,10 +6,48 @@
 //! not depend on the queue, and not `openbot-rpc`: the feature crates
 //! call `ensure_queue_worker` / `queue_changed_frames` and cannot depend
 //! on the dispatcher crate).
+//!
+//! Deadline semantics (`run_queued_turn`): the ACP session is shared by
+//! every agent, so `cancel()` / `shutdown_now()` are global — they hit
+//! whoever currently owns the turn lock, not necessarily this entry. A
+//! turn that expires still queued on the lock (or in `send_chat`'s
+//! pre-lock work) is therefore aborted and awaited WITHOUT touching
+//! the ACP; only a turn that acquired the lock (flag set inside
+//! `send_chat_marking_turn_acquired`) is cancelled, then killed if it
+//! does not unwind within the grace.
+//!
+//! Residual race, precisely: the flag is read once at expiry and the
+//! abort is issued immediately after, with no await in between, but a
+//! multi-thread runtime can still run the turn task concurrently in
+//! that window. If it acquires the lock there, the abort lands at its
+//! next await point — before the prompt in practice, because model
+//! resolution and the user-message persist (both awaited) sit between
+//! the lock and `prompt` — yet a prompt dispatched in that window
+//! would be orphaned: we deliberately do not cancel after the abort,
+//! because by then the lock may already belong to the next turn and a
+//! cancel would sabotage it instead. Closing the window for good
+//! needs the deadline inside `send_chat` (core), not here.
+//!
+//! `spawn_blocking` resurrection, precisely: abort+await bounds the
+//! async turn task, but work already handed to `spawn_blocking`
+//! cannot be cancelled and runs to completion (bounded by the SQLite
+//! busy/lock timeouts). For the queue mirror that is safe: every
+//! `queue_store` write is awaited by its caller, and the worker
+//! awaits `finish` (the row delete) after a `TimedOut`, so no
+//! delivery row reappears behind the failure frame. Inside
+//! `send_chat`, however, the user-message persist is a
+//! `spawn_blocking` SQLite write: if the abort lands while it is in
+//! flight, the message row can still commit after `TimedOut` was
+//! reported, so the app may show the user message of a turn it was
+//! told failed. That write lives in `openbot-core`; suppressing it
+//! needs a generation check there, outside this crate.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use openbot_core::{
-    emit_event, event_frame, frame_turn_id, resolve_thread, send_chat, Ctx, RpcError, SentChat,
-    DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S,
+    emit_event, event_frame, frame_turn_id, resolve_thread, send_chat_marking_turn_acquired, Ctx,
+    RpcError, SentChat, DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S,
 };
 use openbot_signal::signal::Payload;
 use openbot_signal::text_frames::text_frames;
@@ -110,11 +148,33 @@ pub enum QueuedTurn {
     Finished(SentChat),
     /// The turn ran and failed; `send_chat` already emitted its own frames.
     Failed(RpcError),
-    /// The deadline expired and the turn did not unwind within the grace:
-    /// the agent child was killed and the turn task aborted and awaited,
-    /// so nothing of the turn runs after the caller sees this and the
-    /// failure frame is still ours to emit.
+    /// The deadline expired. If the turn owned the turn lock it was
+    /// cancelled and, when it did not unwind within the grace, the
+    /// agent child was killed; if it never acquired the lock it was
+    /// aborted without touching the shared ACP session. Either way the
+    /// turn task was aborted and awaited, so nothing of the turn runs
+    /// after the caller sees this and the failure frame is still ours
+    /// to emit.
     TimedOut,
+}
+
+/// What an expired deadline may do to the shared ACP session. Only a
+/// turn that acquired the turn lock owns the session; a turn still
+/// queued behind another agent's must never cancel or kill it.
+#[derive(Debug, PartialEq, Eq)]
+enum TimeoutAction {
+    /// Never acquired the lock: abort+await the task, touch no ACP.
+    AbortOnly,
+    /// Owns the lock/session: cancel, grace, then kill + abort+await.
+    CancelThenKill,
+}
+
+fn timeout_action(turn_acquired: bool) -> TimeoutAction {
+    if turn_acquired {
+        TimeoutAction::CancelThenKill
+    } else {
+        TimeoutAction::AbortOnly
+    }
 }
 
 pub async fn run_queued_turn(
@@ -124,11 +184,19 @@ pub async fn run_queued_turn(
     deadline_s: u64,
     grace_s: u64,
 ) -> QueuedTurn {
+    // Set inside `send_chat` the moment this turn acquires the shared
+    // turn lock; read at expiry to decide whether the ACP session is
+    // ours to cancel/kill (see the module header).
+    let turn_acquired = Arc::new(AtomicBool::new(false));
     let mut task = {
         let ctx = ctx.clone();
         let agent = agent.to_string();
         let body = body.clone();
-        tokio::spawn(async move { send_chat(&ctx, "", &agent, &body, false).await })
+        let turn_acquired = turn_acquired.clone();
+        tokio::spawn(async move {
+            send_chat_marking_turn_acquired(&ctx, "", &agent, &body, false, Some(turn_acquired))
+                .await
+        })
     };
     let deadline = std::time::Duration::from_secs(deadline_s);
     match tokio::time::timeout(deadline, &mut task).await {
@@ -138,6 +206,23 @@ pub async fn run_queued_turn(
         Ok(Ok(Err(error))) => QueuedTurn::Failed(error),
         Ok(Err(_join)) => QueuedTurn::Failed(RpcError::host_error("agent turn task failed")),
         Err(_) => {
+            if timeout_action(turn_acquired.load(Ordering::SeqCst)) == TimeoutAction::AbortOnly {
+                // Expired while still queued on the turn lock (or in
+                // pre-lock work): the shared ACP session belongs to
+                // another agent's turn, so cancel()/shutdown_now()
+                // would sabotage that turn, not this one. Abort and
+                // await directly — dropping the future releases
+                // nothing it never held, and awaiting proves the task
+                // cannot start the prompt once the lock frees. No
+                // await between the flag read above and this abort.
+                eprintln!(
+                    "rpc: queued turn timed out after {deadline_s}s before acquiring \
+                     the turn lock; aborting without touching the agent session"
+                );
+                task.abort();
+                let _ = task.await;
+                return QueuedTurn::TimedOut;
+            }
             eprintln!("rpc: queued turn timed out after {deadline_s}s; cancelling the agent turn");
             let _ = ctx.acp.cancel().await;
             let grace = std::time::Duration::from_secs(grace_s);
@@ -388,7 +473,102 @@ pub async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+
+    fn test_ctx(dir: &std::path::Path) -> Ctx {
+        Ctx {
+            acp: Arc::new(openbot_core::acp::Acp::new("/nonexistent-acp-agent".to_string())),
+            workdir: dir.to_path_buf(),
+            user_data: dir.to_path_buf(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(openbot_core::files::Store::new(dir)),
+        }
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "openbot-queue-worker-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// The deadline gate itself: only a turn that acquired the shared
+    /// turn lock may cancel/kill the shared ACP session. A turn still
+    /// queued behind another agent's gets abort-only, so its expiry
+    /// cannot sabotage the running turn.
+    #[test]
+    fn only_a_lock_owning_turn_may_cancel_the_shared_session() {
+        assert_eq!(timeout_action(false), TimeoutAction::AbortOnly);
+        assert_eq!(timeout_action(true), TimeoutAction::CancelThenKill);
+    }
+
+    /// Flag wiring, acquired case: with the lock free, `send_chat`
+    /// sets the flag (then fails on the nonexistent agent), so a
+    /// deadline expiring from here on would take the cancel/kill path.
+    #[tokio::test]
+    async fn acquiring_the_turn_lock_sets_the_flag() {
+        let dir = scratch_dir("acquired");
+        let ctx = test_ctx(&dir);
+        let flag = Arc::new(AtomicBool::new(false));
+        let result = send_chat_marking_turn_acquired(
+            &ctx,
+            "",
+            "agent-acquired",
+            &json!({ "text": "hi" }),
+            false,
+            Some(flag.clone()),
+        )
+        .await;
+        assert!(result.is_err(), "nonexistent agent must fail the turn");
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "flag must be set once the lock was acquired"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Flag wiring, queued case: while another turn holds the lock the
+    /// flag stays unset, so expiry takes the abort-only path and never
+    /// touches the other turn's ACP session.
+    #[tokio::test]
+    async fn waiting_on_the_turn_lock_leaves_the_flag_unset() {
+        let dir = scratch_dir("queued");
+        let ctx = test_ctx(&dir);
+        let held = ctx.turn.clone().lock_owned().await;
+        let flag = Arc::new(AtomicBool::new(false));
+        let task = {
+            let ctx = ctx.clone();
+            let flag = flag.clone();
+            tokio::spawn(async move {
+                send_chat_marking_turn_acquired(
+                    &ctx,
+                    "",
+                    "agent-queued",
+                    &json!({ "text": "hi" }),
+                    false,
+                    Some(flag),
+                )
+                .await
+            })
+        };
+        // Give the task time to reach the lock wait; wherever it is
+        // (pre-lock work or queued), the flag must still be unset.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "flag must stay unset while queued behind another turn"
+        );
+        task.abort();
+        let _ = task.await;
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A turn that expires while queued on the turn lock must be gone
     /// when `run_queued_turn` returns `TimedOut`, not detached: the
@@ -397,23 +577,8 @@ mod tests {
     /// would start the prompt as soon as the lock is released.
     #[tokio::test]
     async fn timed_out_queued_turn_leaves_no_task_running() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "openbot-queue-worker-timeout-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let ctx = Ctx {
-            acp: Arc::new(openbot_core::acp::Acp::new("/nonexistent-acp-agent".to_string())),
-            workdir: dir.clone(),
-            user_data: dir.clone(),
-            turn: Arc::new(tokio::sync::Mutex::new(())),
-            events: None,
-            files: Arc::new(openbot_core::files::Store::new(&dir)),
-        };
+        let dir = scratch_dir("timeout");
+        let ctx = test_ctx(&dir);
         // Hold the turn lock so the spawned turn can never start its
         // prompt; deadline and grace are both zero, so it expires while
         // still queued behind this guard.
