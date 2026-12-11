@@ -43,9 +43,17 @@
 //! preference. This host has no media engine — no turn can ever raise a
 //! media offer — so `read` truthfully answers `{media: null,
 //! hold: null}` for a known agent (404 otherwise) and `respond`/`hold`
-//! always answer 409; `muted` is a real stored preference (this host is
-//! single-user, so one flag, not one per member). The capability is
-//! **not** announced: the offer flow at its core can never fire here.
+//! always answer 409. `muted` is a real stored preference, but it has
+//! no store of its own: it shares the single source of truth with the
+//! media-approval-credits settings (`media_approval_credits.rs`),
+//! mirroring the Bun `creditAsksControl` — on this single-user host the
+//! only member is the owner, who is an admin, so `muted` writes
+//! `askWhenBlocked = !muted` and `muted/read` reads `!askWhenBlocked`
+//! (default `askWhenBlocked: true`, so `muted: false` on a fresh
+//! install). The Bun's separate per-member mute list
+//! (`CreditAsksMutedStore`) is irrelevant here and is not implemented.
+//! The capability is **not** announced: the offer flow at its core can
+//! never fire here.
 //!
 //! Routine check scripts (`routine-check-scripts-v1`,
 //! `POST /v1/routine-check-scripts[/remove]`) are answered over the real
@@ -581,10 +589,14 @@ pub async fn memory_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 // media-approval-choice-v1: /v1/agent-approvals/media/*
 // ---------------------------------------------------------------------------
 
-/// The `muted` preference lives in its own settings section (one flag:
-/// this host is single-user, so there is no per-member mute like the
-/// Bun's `CreditAsksControl`).
-const MEDIA_APPROVAL_MUTED_SECTION: &str = "media-approval-muted";
+/// The `muted` preference has no store of its own: it is the negation
+/// of `askWhenBlocked` in the `media-approval-credits` section (the
+/// same section `media_approval_credits.rs` reads and writes — one
+/// source of truth, mirroring the Bun `creditAsksControl`, where an
+/// admin's mute writes `askWhenBlocked = !muted`). This host is
+/// single-user, so the only member is the owner, who is an admin; the
+/// Bun's separate per-member mute list is not implemented.
+const MEDIA_APPROVAL_CREDITS_SECTION: &str = "media-approval-credits";
 
 /// The four credits-hold actions (`CREDITS_HOLD_ACTIONS` in
 /// `packages/contracts/src/ipc-media-approval.ts`).
@@ -681,17 +693,19 @@ pub async fn media_approval_hold(ctx: &Ctx, body: &Value) -> Result<Value, RpcEr
 }
 
 /// `POST /v1/agent-approvals/media/muted` `{muted: bool}`: store the
-/// preference. The Bun answers 204 empty; this handler returns `{}` and
-/// the dispatch arm maps it to 204.
+/// preference as `askWhenBlocked = !muted` in the
+/// `media-approval-credits` section (read-modify-write, so the other
+/// credits fields are preserved). The Bun answers 204 empty; this
+/// handler returns `{}` and the dispatch arm maps it to 204.
 pub async fn media_muted(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let muted = body
         .get("muted")
         .and_then(Value::as_bool)
         .ok_or_else(|| invalid_request("media approval muted is invalid"))?;
-    settings::mutate(ctx, MEDIA_APPROVAL_MUTED_SECTION, move |doc| {
+    settings::mutate(ctx, MEDIA_APPROVAL_CREDITS_SECTION, move |doc| {
         doc.as_object_mut()
             .expect("settings doc is an object")
-            .insert("muted".to_string(), json!(muted));
+            .insert("askWhenBlocked".to_string(), json!(!muted));
         Ok(())
     })
     .await?;
@@ -699,13 +713,14 @@ pub async fn media_muted(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 }
 
 /// `POST /v1/agent-approvals/media/muted/read`: `{muted}`; `false` on a
-/// fresh install (the Bun default: asks are not muted).
+/// fresh install (the Bun default: `askWhenBlocked` is `true`, so asks
+/// are not muted).
 pub async fn media_muted_read(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
-    let muted = settings::load(ctx, MEDIA_APPROVAL_MUTED_SECTION)
-        .get("muted")
+    let ask_when_blocked = settings::load(ctx, MEDIA_APPROVAL_CREDITS_SECTION)
+        .get("askWhenBlocked")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Ok(json!({"muted": muted}))
+        .unwrap_or(true);
+    Ok(json!({"muted": !ask_when_blocked}))
 }
 
 // ---------------------------------------------------------------------------
@@ -1504,11 +1519,14 @@ mod tests {
         let dir = scratch("agent-settings-media-muted");
         let ctx = ctx_for(&dir);
 
-        // Fresh install: not muted.
+        // Fresh install: not muted (`askWhenBlocked` defaults to true).
         let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
         assert_eq!(result_body(&frame), &json!({"muted": false}));
 
-        // Mute: the Bun answers 204 empty.
+        // Mute: the Bun answers 204 empty. The write lands in the
+        // shared `media-approval-credits` section as
+        // `askWhenBlocked: false` — and nowhere else (the old separate
+        // `media-approval-muted` section is gone).
         let frame = rpc(
             &ctx,
             "/v1/agent-approvals/media/muted",
@@ -1519,11 +1537,35 @@ mod tests {
         let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
         assert_eq!(result_body(&frame), &json!({"muted": true}));
         assert_eq!(
-            settings::load(&ctx, MEDIA_APPROVAL_MUTED_SECTION),
-            json!({"muted": true})
+            settings::load(&ctx, MEDIA_APPROVAL_CREDITS_SECTION)["askWhenBlocked"],
+            json!(false)
         );
+        assert_eq!(settings::load(&ctx, "media-approval-muted"), json!({}));
+        // The credits snapshot sees the same flag.
+        let frame = rpc(&ctx, "/v1/admin/host/media-approval-credits", json!({})).await;
+        assert_eq!(result_body(&frame)["askWhenBlocked"], json!(false));
 
-        // Unmute again.
+        // The shared flag works the other way too: unmuting through the
+        // credits update route unmutes `muted/read`.
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/host/media-approval-credits/update",
+            json!({"askWhenBlocked": true}),
+        )
+        .await;
+        assert_eq!(result_body(&frame)["askWhenBlocked"], json!(true));
+        let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
+        assert_eq!(result_body(&frame), &json!({"muted": false}));
+
+        // Unmute again through `muted`; the other credits fields are
+        // preserved by the read-modify-write.
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/host/media-approval-credits/update",
+            json!({"credits": 10}),
+        )
+        .await;
+        assert_eq!(result_body(&frame)["credits"], json!(10));
         let frame = rpc(
             &ctx,
             "/v1/agent-approvals/media/muted",
@@ -1531,6 +1573,10 @@ mod tests {
         )
         .await;
         assert_eq!(frame["result"]["status"], 204, "expected 204: {frame}");
+        let frame = rpc(&ctx, "/v1/admin/host/media-approval-credits", json!({})).await;
+        let body = result_body(&frame).clone();
+        assert_eq!(body["askWhenBlocked"], json!(true));
+        assert_eq!(body["credits"], json!(10));
         let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
         assert_eq!(result_body(&frame), &json!({"muted": false}));
 

@@ -206,8 +206,11 @@ use serde_json::{json, Value};
 // See src/media_approval_credits.rs.
 // Media approval choice (`media-approval-choice-v1`): `read` is the true
 // empty (`{media: null, hold: null}`), `respond`/`hold` are always 409,
-// `muted` is a real stored preference. Not announced — no media offer can
-// ever be pending without a media engine. See src/agent_settings.rs.
+// `muted`/`muted/read` share the credits section's `askWhenBlocked`
+// (`muted = !askWhenBlocked`, one source of truth — the separate
+// `media-approval-muted` section is gone). Not announced — no media
+// offer can ever be pending without a media engine.
+// See src/agent_settings.rs.
 // Routine check scripts (`routine-check-scripts-v1`): the list is the true
 // empty over the real routine store, remove answers `{routineId}` for a
 // routine that exists. Not announced — no check script can ever be set.
@@ -3734,10 +3737,11 @@ async fn dispatch_part4(
         // Media approval choice (`media-approval-choice-v1`): `read`
         // answers the true empty (`{media: null, hold: null}` — no media
         // offer can be pending without a media engine), `respond`/`hold`
-        // always answer 409, and `muted`/`muted/read` are a real stored
-        // preference. Deliberately not announced — the offer flow at the
-        // core of the capability can never fire on this host.
-        // See src/agent_settings.rs.
+        // always answer 409, and `muted`/`muted/read` are the negation
+        // of the credits section's `askWhenBlocked` (one source of
+        // truth, no separate section). Deliberately not announced — the
+        // offer flow at the core of the capability can never fire on
+        // this host. See src/agent_settings.rs.
         ("POST", ["v1", "agent-approvals", "media", "read"]) => Ok((
             http_result(200, agent_settings::media_approval_read(ctx, &body).await?),
             Vec::new(),

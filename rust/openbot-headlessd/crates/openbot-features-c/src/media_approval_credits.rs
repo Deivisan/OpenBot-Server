@@ -12,6 +12,13 @@
 //! `/^[a-z0-9][a-z0-9.-]{0,79}$/` (`isCreditMediaModelId`). Both routes
 //! work, so `media-approval-credits-v1` **is** announced.
 //!
+//! `askWhenBlocked` is also the single source of truth for the media
+//! approval `muted` preference (`agent_settings.rs`): `muted` writes
+//! `askWhenBlocked = !muted` and `muted/read` reads `!askWhenBlocked`,
+//! mirroring the Bun `creditAsksControl` for an admin (on this
+//! single-user host the only member is the owner, who is an admin, so
+//! the Bun's separate per-member mute list does not apply).
+//!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod media_approval_credits` in rpc.rs) so it can reuse the dispatch
 //! helpers (`Ctx`, `RpcError`, `invalid_request`).
@@ -179,6 +186,17 @@ mod tests {
         assert_eq!(body["credits"], json!(10));
         assert_eq!(body["imageModel"], json!("flux-1.schnell"));
         assert_eq!(body["agents"], json!(true));
+
+        // `askWhenBlocked` round-trips too: it is the shared backing
+        // store of the media approval `muted` preference (see the
+        // module header), so the update route must accept it.
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/host/media-approval-credits/update",
+            json!({"askWhenBlocked": false}),
+        )
+        .await;
+        assert_eq!(result_body(&frame)["askWhenBlocked"], json!(false));
 
         // Out-of-range credits and a bad model id are 400s.
         let frame = rpc(
