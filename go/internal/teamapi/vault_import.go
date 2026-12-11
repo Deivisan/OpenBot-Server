@@ -213,19 +213,12 @@ func importVaultCSV(v *vault.Vault, source string) (imported, skipped int, err e
 			strings.TrimSpace(row.password) == "" ||
 			utf16Len(website) > vault.TextLimit ||
 			utf16Len(row.username) > vault.TextLimit ||
-			utf16Len(row.password) > vault.PasswordLimit ||
-			// The Go core validates lengths in bytes (its
-			// checkText); a row inside the Bun UTF-16 limits
-			// but outside the byte limits would fail Save
-			// mid-import. Count it skipped like any invalid row.
-			len(website) > vault.TextLimit ||
-			len(row.username) > vault.TextLimit ||
-			len(row.password) > vault.PasswordLimit {
+			utf16Len(row.password) > vault.PasswordLimit {
 			skipped++
 			continue
 		}
 		notes := truncateUTF16(row.notes, vault.NotesLimit)
-		if len(notes) > vault.NotesLimit {
+		if utf16Len(notes) > vault.NotesLimit {
 			skipped++
 			continue
 		}
@@ -283,11 +276,14 @@ func importVaultCSV(v *vault.Vault, source string) (imported, skipped int, err e
 		}
 		state, err := v.Save(in)
 		if err != nil {
-			if errors.Is(err, vault.ErrLimit) {
+			if errors.Is(err, vault.ErrLimit) || errors.Is(err, vault.ErrValidation) {
 				// The Go core caps the store at ItemLimit
 				// items; Bun has no such cap in importCsv.
-				// Count the row skipped and keep going so
-				// later duplicate upgrades still apply.
+				// A core validation failure (its length
+				// checks) likewise counts the row skipped
+				// instead of aborting the import. Keep
+				// going so later duplicate upgrades still
+				// apply.
 				skipped++
 				continue
 			}

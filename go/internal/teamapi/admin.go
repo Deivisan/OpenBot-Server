@@ -828,7 +828,7 @@ func decodeVaultID(raw map[string]json.RawMessage) (string, error) {
 	if err := json.Unmarshal(raw["id"], &id); err != nil {
 		return "", errInvalid("id must be a string")
 	}
-	if id == "" || len(id) > 64 {
+	if id == "" || utf16Len(id) > 64 {
 		return "", errInvalid("id is invalid")
 	}
 	return id, nil
@@ -928,7 +928,7 @@ func decodeVaultNullableID(raw map[string]json.RawMessage) (*string, error) {
 	if err := json.Unmarshal(encoded, &id); err != nil {
 		return nil, errInvalid("id must be a string or null")
 	}
-	if id == "" || len(id) > 64 {
+	if id == "" || utf16Len(id) > 64 {
 		return nil, errInvalid("id is invalid")
 	}
 	return &id, nil
@@ -960,7 +960,7 @@ func decodeVaultAgents(raw map[string]json.RawMessage, version vaultVersion) ([]
 	seen := make(map[string]bool, len(agents))
 	out := make([]string, 0, len(agents))
 	for _, agent := range agents {
-		if agent == "" || len(agent) > vault.AgentIDLimit || seen[agent] {
+		if agent == "" || utf16Len(agent) > vault.AgentIDLimit || seen[agent] {
 			return nil, errInvalid("agents is invalid")
 		}
 		seen[agent] = true
@@ -1001,7 +1001,7 @@ func vaultNullableSecret(raw map[string]json.RawMessage, key string, limit int) 
 	if err := json.Unmarshal(encoded, &value); err != nil {
 		return nil, errInvalid(key + " must be a string or null")
 	}
-	if len(value) > limit {
+	if utf16Len(value) > limit {
 		return nil, errInvalid(key + " is too long")
 	}
 	return &value, nil
@@ -1108,7 +1108,7 @@ func decodeVaultCard(raw map[string]json.RawMessage, in *vault.SaveInput) error 
 			return errInvalid("fillSites exceeds the limit")
 		}
 		for _, site := range sites {
-			if len(site) > vault.TextLimit {
+			if utf16Len(site) > vault.TextLimit {
 				return errInvalid("fillSites entry is too long")
 			}
 		}
@@ -1132,7 +1132,7 @@ func decodeVaultNullableIDField(raw map[string]json.RawMessage, key string) (*st
 	if err := json.Unmarshal(encoded, &value); err != nil {
 		return nil, errInvalid(key + " must be a string or null")
 	}
-	if value == "" || len(value) > 64 {
+	if value == "" || utf16Len(value) > 64 {
 		return nil, errInvalid(key + " is invalid")
 	}
 	return &value, nil

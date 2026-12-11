@@ -218,5 +218,13 @@ func routes(store Store) []Route {
 		{Method: "POST", Pattern: "/v1/push-notifications/android-registration/remove", Capability: "push-notifications-android-v1"},
 		{Method: "POST", Pattern: "/v1/push-notifications/threads", Capability: "push-notification-threads-v1"},
 		{Method: "POST", Pattern: "/v1/push-notifications/voice-call", Capability: "push-notification-voice-call-v1"},
+		// Live-activity registration (handlers swapped in by
+		// WithLiveActivityCapabilities when the store attaches;
+		// until then the honest unsupported gate answers, never a
+		// bare 404 — Bun parity for the headless host).
+		{Method: "POST", Pattern: "/v1/live-activity/registration", Capability: "live-activity-push-v1"},
+		{Method: "POST", Pattern: "/v1/live-activity/registration/remove", Capability: "live-activity-push-v1"},
+		{Method: "POST", Pattern: "/v1/live-activity/android-registration", Capability: "live-activity-push-android-v1"},
+		{Method: "POST", Pattern: "/v1/live-activity/android-registration/remove", Capability: "live-activity-push-android-v1"},
 	}
 }

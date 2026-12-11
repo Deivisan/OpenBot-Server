@@ -202,7 +202,7 @@ const (
 	instanceBinaryRemoteTooLarge     = "A transfer file for a joined server must be under 100 MB. Turn off workspace files, or export fewer agents."
 	instanceBinaryPartInvalidText    = "Part of the transfer file did not arrive correctly. Try again."
 	instanceBinaryStageMaxBytes      = 100 * 1024 * 1024 // INSTANCE_TRANSFER_REMOTE_BYTES
-	instanceBinaryMaxIdentifierBytes = 128               // INPUT_LIMITS.identifier, as stringField bounds it
+	instanceBinaryMaxIdentifierUTF16 = 128               // INPUT_LIMITS.identifier (JS .length, UTF-16 units)
 )
 
 func instanceBinaryUnsupported() *teamapi.Error {
@@ -381,7 +381,7 @@ func instanceBinaryIDList(raw json.RawMessage) ([]string, *teamapi.Error) {
 	}
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if id == "" || len(id) > instanceBinaryMaxIdentifierBytes || seen[id] || !instanceBinaryIdentifier(id) {
+		if id == "" || utf16Len(id) > instanceBinaryMaxIdentifierUTF16 || seen[id] || !instanceBinaryIdentifier(id) {
 			return invalid()
 		}
 		seen[id] = true
@@ -426,7 +426,7 @@ func instanceBinaryStringField(body json.RawMessage, field string) (string, *tea
 	if err := json.Unmarshal(value, &s); err != nil || strings.TrimSpace(s) == "" {
 		return "", instanceBinaryInvalid(field + " is required.")
 	}
-	if len(s) > instanceBinaryMaxIdentifierBytes {
+	if utf16Len(s) > instanceBinaryMaxIdentifierUTF16 {
 		return "", instanceBinaryInvalid(field + " is too long.")
 	}
 	return s, nil
@@ -544,7 +544,7 @@ func (g *Glue) refInstanceTransferUploadChunk(peerID string, peer teamapi.PeerCo
 		return status, out, nil, nil
 	}
 	uploadID := query.Get("uploadId")
-	if uploadID == "" || len(uploadID) > instanceBinaryMaxIdentifierBytes {
+	if uploadID == "" || utf16Len(uploadID) > instanceBinaryMaxIdentifierUTF16 {
 		status, out := bridgeBinaryErrorResult(instanceBinaryInvalid("uploadId is required."))
 		return status, out, nil, nil
 	}

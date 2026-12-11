@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -101,6 +102,62 @@ func TestBuildConversationSnapshotShape(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "readState") {
 		t.Fatalf("JSON must not carry readState, got %s", raw)
+	}
+}
+
+// TestLoadConversationFrameGuardCountsBytes pins the ~1.2M frame
+// guard to bytes (the transport cap is byte-based): each message
+// below is 20_000 astral runes = 80_000 bytes. Fifteen messages
+// reach exactly 1_200_000 bytes, the 16th still passes the
+// at-loop-top `>` check and lands, then the guard stops the scan
+// — 16 messages, not the ~61 a rune count would admit.
+func TestLoadConversationFrameGuardCountsBytes(t *testing.T) {
+	text := strings.Repeat("\U0001F600", 20000)
+	rows := make([]MessageRow, 0, 100)
+	for i := 0; i < 100; i++ {
+		rows = append(rows, MessageRow{
+			MessageID:   fmt.Sprintf("m-%03d", i),
+			Author:      "assistant",
+			Status:      "completed",
+			CreatedAt:   "2026-12-10T23:05:00.000Z",
+			MessageJSON: `{"text":"` + text + `"}`,
+		})
+	}
+	store := &fakeSnapshotStore{rows: rows}
+	snap, err := BuildConversationSnapshot(context.Background(), store, "agent-1", "thread-1")
+	if err != nil {
+		t.Fatalf("BuildConversationSnapshot: %v", err)
+	}
+	messages, ok := snap["messages"].([]ConversationMessage)
+	if !ok {
+		t.Fatalf("messages = %T, want []ConversationMessage", snap["messages"])
+	}
+	if len(messages) != 16 {
+		t.Fatalf("messages len = %d, want 16 (byte-counted frame guard)", len(messages))
+	}
+}
+
+// TestProjectMessageRowCreatedAtUTF16Truncation pins the createdAt
+// bound (160) to UTF-16 units: 100 astral runes are 200 units, so
+// the projection keeps 80 runes (160 units), not all 100 runes a
+// rune-count truncation would keep.
+func TestProjectMessageRowCreatedAtUTF16Truncation(t *testing.T) {
+	row := MessageRow{
+		MessageID:   "m1",
+		Author:      "user",
+		Status:      "completed",
+		CreatedAt:   strings.Repeat("\U0001F600", 100),
+		MessageJSON: `{"text":"hi"}`,
+	}
+	msg := projectMessageRow(row)
+	if msg == nil {
+		t.Fatal("projectMessageRow = nil, want a message")
+	}
+	if got := utf16Len(msg.CreatedAt); got != 160 {
+		t.Fatalf("createdAt UTF-16 units = %d, want 160", got)
+	}
+	if got := len([]rune(msg.CreatedAt)); got != 80 {
+		t.Fatalf("createdAt runes = %d, want 80", got)
 	}
 }
 

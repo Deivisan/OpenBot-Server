@@ -330,7 +330,7 @@ func projectFeedbackFinalMemoryChangesRow(row MessageRow) (*ConversationMessage,
 	if createdAt == "" {
 		createdAt = "1970-01-01T00:00:00Z"
 	} else {
-		createdAt = truncateChars(createdAt, 160)
+		createdAt = truncateUTF16(createdAt, 160)
 	}
 	message := &ConversationMessage{
 		ID:        row.MessageID,

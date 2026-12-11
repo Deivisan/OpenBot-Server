@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/store"
 )
@@ -708,13 +709,13 @@ func validateSave(in SaveInput) error {
 		if err := checkText("username", in.Username); err != nil {
 			return err
 		}
-		if len(in.Notes) > NotesLimit {
+		if utf16Units(in.Notes) > NotesLimit {
 			return fmt.Errorf("%w: notes exceeds %d characters", ErrValidation, NotesLimit)
 		}
-		if in.Password != nil && len(*in.Password) > PasswordLimit {
+		if in.Password != nil && utf16Units(*in.Password) > PasswordLimit {
 			return fmt.Errorf("%w: password exceeds %d characters", ErrValidation, PasswordLimit)
 		}
-		if in.TwoStepKey != nil && len(*in.TwoStepKey) > TwoStepKeyLimit {
+		if in.TwoStepKey != nil && utf16Units(*in.TwoStepKey) > TwoStepKeyLimit {
 			return fmt.Errorf("%w: twoStepKey exceeds %d characters", ErrValidation, TwoStepKeyLimit)
 		}
 	case KindCard:
@@ -741,10 +742,10 @@ func validateSave(in SaveInput) error {
 		if in.Number != nil && *in.Number != "" && len(onlyDigits(*in.Number)) < 4 {
 			return fmt.Errorf("%w: number needs at least 4 digits for last4", ErrValidation)
 		}
-		if in.Number != nil && len(*in.Number) > CardNumberLimit {
+		if in.Number != nil && utf16Units(*in.Number) > CardNumberLimit {
 			return fmt.Errorf("%w: number exceeds %d characters", ErrValidation, CardNumberLimit)
 		}
-		if in.SecurityCode != nil && len(*in.SecurityCode) > CardSecurityCodeLimit {
+		if in.SecurityCode != nil && utf16Units(*in.SecurityCode) > CardSecurityCodeLimit {
 			return fmt.Errorf("%w: securityCode exceeds %d characters", ErrValidation, CardSecurityCodeLimit)
 		}
 	case KindContact:
@@ -771,18 +772,25 @@ func validateSave(in SaveInput) error {
 		if !apiKeyNamePattern.MatchString(in.Name) {
 			return fmt.Errorf("%w: name must match %s", ErrValidation, apiKeyNamePattern.String())
 		}
-		if len(in.Notes) > NotesLimit {
+		if utf16Units(in.Notes) > NotesLimit {
 			return fmt.Errorf("%w: notes exceeds %d characters", ErrValidation, NotesLimit)
 		}
-		if in.Key != nil && len(*in.Key) > APIKeyLimit {
+		if in.Key != nil && utf16Units(*in.Key) > APIKeyLimit {
 			return fmt.Errorf("%w: key exceeds %d characters", ErrValidation, APIKeyLimit)
 		}
 	}
 	return nil
 }
 
+// utf16Units counts JS .length units — the unit every vault wire
+// limit uses (ipc-vault.ts/vault-inputs.ts). Byte counting wrongly
+// rejected astral text whose UTF-16 length fits.
+func utf16Units(s string) int {
+	return len(utf16.Encode([]rune(s)))
+}
+
 func checkText(name, value string) error {
-	if len(value) > TextLimit {
+	if utf16Units(value) > TextLimit {
 		return fmt.Errorf("%w: %s exceeds %d characters", ErrValidation, name, TextLimit)
 	}
 	return nil
@@ -793,7 +801,7 @@ func validateAgents(agents []string) error {
 		return fmt.Errorf("%w: agents exceeds %d entries", ErrValidation, AgentScopeLimit)
 	}
 	for _, id := range agents {
-		if len(id) > AgentIDLimit {
+		if utf16Units(id) > AgentIDLimit {
 			return fmt.Errorf("%w: agent id exceeds %d characters", ErrValidation, AgentIDLimit)
 		}
 	}

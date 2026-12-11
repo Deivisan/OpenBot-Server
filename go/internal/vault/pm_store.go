@@ -164,7 +164,7 @@ func DecodeConnectMethod(raw json.RawMessage) (ConnectMethod, error) {
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return ConnectMethod{}, fmt.Errorf("%w: %v", ErrPMInvalidMethod, err)
 	}
-	if body.Kind == nil || *body.Kind == "" || len(*body.Kind) > PasswordManagersIDLimit {
+	if body.Kind == nil || *body.Kind == "" || utf16Units(*body.Kind) > PasswordManagersIDLimit {
 		return ConnectMethod{}, fmt.Errorf("%w: kind is required", ErrPMInvalidMethod)
 	}
 	m := ConnectMethod{Kind: *body.Kind}
@@ -175,7 +175,7 @@ func DecodeConnectMethod(raw json.RawMessage) (ConnectMethod, error) {
 		if body.Key == nil || *body.Key == "" {
 			return ConnectMethod{}, fmt.Errorf("%w: key is required", ErrPMInvalidMethod)
 		}
-		if len(*body.Key) > PasswordManagersKeyLimit {
+		if utf16Units(*body.Key) > PasswordManagersKeyLimit {
 			return ConnectMethod{}, fmt.Errorf("%w: key exceeds %d characters", ErrPMInvalidMethod, PasswordManagersKeyLimit)
 		}
 		m.Key = *body.Key
@@ -183,7 +183,7 @@ func DecodeConnectMethod(raw json.RawMessage) (ConnectMethod, error) {
 		if body.Password == nil || *body.Password == "" {
 			return ConnectMethod{}, fmt.Errorf("%w: password is required", ErrPMInvalidMethod)
 		}
-		if len(*body.Password) > PasswordManagersPasswordLimit {
+		if utf16Units(*body.Password) > PasswordManagersPasswordLimit {
 			return ConnectMethod{}, fmt.Errorf("%w: password exceeds %d characters", ErrPMInvalidMethod, PasswordManagersPasswordLimit)
 		}
 		m.Password = *body.Password
@@ -444,7 +444,7 @@ func (s *PasswordManagersService) orderSnapshot() []PasswordManagerID {
 // Methods/VaultNames are never nil on the wire.
 func WireStatus(st PasswordManagerStatus) PasswordManagerStatus {
 	out := st
-	if out.SignInURL != nil && len(*out.SignInURL) > PasswordManagersURLLimit {
+	if out.SignInURL != nil && utf16Units(*out.SignInURL) > PasswordManagersURLLimit {
 		out.SignInURL = nil
 	}
 	if out.Methods == nil {

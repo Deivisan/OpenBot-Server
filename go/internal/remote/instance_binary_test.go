@@ -625,3 +625,29 @@ func TestInstanceBinaryRealServiceRoundTrip(t *testing.T) {
 		t.Fatalf("export chunk part is not a manifest: %v", err)
 	}
 }
+
+// TestInstanceBinaryIdentifierUTF16Limit pins the 128 identifier
+// bound to UTF-16 units (the AdminDecoder identifier in
+// admin-wire.ts and INPUT_LIMITS.identifier both use JS `.length`):
+// 64 astral runes (128 units, 256 bytes) pass, 65 fail.
+func TestInstanceBinaryIdentifierUTF16Limit(t *testing.T) {
+	emoji := "\U0001F600"
+	listBody := func(id string) json.RawMessage {
+		return json.RawMessage(`["` + id + `"]`)
+	}
+	if _, err := instanceBinaryIDList(listBody(strings.Repeat(emoji, 64))); err != nil {
+		t.Errorf("instanceBinaryIDList at limit: %v", err)
+	}
+	if _, err := instanceBinaryIDList(listBody(strings.Repeat(emoji, 65))); err == nil {
+		t.Error("instanceBinaryIDList over limit: want error")
+	}
+	fieldBody := func(id string) json.RawMessage {
+		return json.RawMessage(`{"token":"` + id + `"}`)
+	}
+	if _, err := instanceBinaryStringField(fieldBody(strings.Repeat(emoji, 64)), "token"); err != nil {
+		t.Errorf("instanceBinaryStringField at limit: %v", err)
+	}
+	if _, err := instanceBinaryStringField(fieldBody(strings.Repeat(emoji, 65)), "token"); err == nil {
+		t.Error("instanceBinaryStringField over limit: want error")
+	}
+}

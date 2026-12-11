@@ -1792,11 +1792,11 @@ func RoutExtWithConversationMemoryChanges(projected, source map[string]any) (map
 		if err != nil {
 			return nil, err
 		}
-		if used+len(encoded) > routExtConversationWireBudget {
+		if used+utf16Len(string(encoded)) > routExtConversationWireBudget {
 			continue
 		}
 		lists[cand.id] = cand.changes
-		used += len(encoded)
+		used += utf16Len(string(encoded))
 	}
 	return routExtAttachByMessageID(projected, lists, "memoryChanges"), nil
 }
@@ -2000,7 +2000,7 @@ func RoutExtWithConversationVideoGeneration(projected, source map[string]any) (m
 		if err != nil {
 			return nil, err
 		}
-		if used+len(encoded) > routExtConversationWireBudget {
+		if used+utf16Len(string(encoded)) > routExtConversationWireBudget {
 			continue
 		}
 		var decoded any
@@ -2008,7 +2008,7 @@ func RoutExtWithConversationVideoGeneration(projected, source map[string]any) (m
 			return nil, err
 		}
 		values[cand.id] = decoded
-		used += len(encoded)
+		used += utf16Len(string(encoded))
 	}
 	return routExtAttachByMessageID(projected, values, "videoGeneration"), nil
 }

@@ -519,3 +519,68 @@ func TestAdminExtras(t *testing.T) {
 		t.Errorf("install-template status = %d, want 400", install.Status)
 	}
 }
+
+// TestVaultValidatorUTF16Limits pins the vault wire limits to JS
+// `.length` (UTF-16 units): astral runes count twice, so a string
+// whose byte length exceeds the limit but whose UTF-16 length fits
+// must pass (the Bun decoders in vault-inputs.ts / ipc-vault.ts
+// bound `.length`), and one unit over must fail.
+func TestVaultValidatorUTF16Limits(t *testing.T) {
+	emoji := "\U0001F600" // 2 UTF-16 units, 4 bytes
+	raw := func(key, value string) map[string]json.RawMessage {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return map[string]json.RawMessage{key: encoded}
+	}
+	// id fields: 64 UTF-16 units (256 bytes) pass, 66 units fail.
+	if _, err := decodeVaultID(raw("id", strings.Repeat(emoji, 32))); err != nil {
+		t.Errorf("decodeVaultID at limit: %v", err)
+	}
+	if _, err := decodeVaultID(raw("id", strings.Repeat(emoji, 33))); err == nil {
+		t.Error("decodeVaultID over limit: want error")
+	}
+	if _, err := decodeVaultNullableIDField(raw("billingContactId", strings.Repeat(emoji, 32)), "billingContactId"); err != nil {
+		t.Errorf("decodeVaultNullableIDField at limit: %v", err)
+	}
+	// Nullable secret (password limit 1024): 512 emoji pass.
+	if _, err := vaultNullableSecret(raw("password", strings.Repeat(emoji, 512)), "password", 1024); err != nil {
+		t.Errorf("vaultNullableSecret at limit: %v", err)
+	}
+	if _, err := vaultNullableSecret(raw("password", strings.Repeat(emoji, 513)), "password", 1024); err == nil {
+		t.Error("vaultNullableSecret over limit: want error")
+	}
+	// Agent scope ids: 128 UTF-16 units pass.
+	agentsRaw := func(ids ...string) map[string]json.RawMessage {
+		encoded, err := json.Marshal(ids)
+		if err != nil {
+			t.Fatalf("marshal agents: %v", err)
+		}
+		return map[string]json.RawMessage{"agents": encoded}
+	}
+	if _, err := decodeVaultAgents(agentsRaw(strings.Repeat(emoji, 64)), vaultV4); err != nil {
+		t.Errorf("decodeVaultAgents at limit: %v", err)
+	}
+	if _, err := decodeVaultAgents(agentsRaw(strings.Repeat(emoji, 65)), vaultV4); err == nil {
+		t.Error("decodeVaultAgents over limit: want error")
+	}
+	// fillSites entries: 512 UTF-16 units pass via the card decoder.
+	cardBody := func(site string) json.RawMessage {
+		body, err := json.Marshal(map[string]any{
+			"kind": "card", "id": nil, "label": "c", "nameOnCard": "D",
+			"expMonth": 12, "expYear": 2030, "billingContactId": nil,
+			"number": nil, "securityCode": nil, "fillSites": []string{site},
+		})
+		if err != nil {
+			t.Fatalf("marshal card: %v", err)
+		}
+		return body
+	}
+	if _, err := decodeVaultSave(cardBody(strings.Repeat(emoji, 256)), vaultV1); err != nil {
+		t.Errorf("fillSites at limit: %v", err)
+	}
+	if _, err := decodeVaultSave(cardBody(strings.Repeat(emoji, 257)), vaultV1); err == nil {
+		t.Error("fillSites over limit: want error")
+	}
+}

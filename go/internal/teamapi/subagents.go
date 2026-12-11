@@ -450,7 +450,7 @@ func WithConversationSubagents(projected, source any) (any, error) {
 		if err := json.Unmarshal(encoded, &decoded); err != nil {
 			return ErrInvalidConversationSubagents
 		}
-		candidates = append(candidates, candidate{id: id, subagents: decoded, size: len(encoded)})
+		candidates = append(candidates, candidate{id: id, subagents: decoded, size: utf16Len(string(encoded))})
 		return nil
 	}
 	if messages, ok := sourceRecord["messages"].([]any); ok {

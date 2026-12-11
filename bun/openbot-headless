@@ -284,6 +284,14 @@ cmd_start() {
   [ -n "${OPENBOT_HEADLESS_PUBLISH:-}" ] && host_env+=("OPENBOT_HEADLESS_PUBLISH=$OPENBOT_HEADLESS_PUBLISH")
   [ -n "${OPENBOT_HEADLESS_SIGNAL:-}" ] && host_env+=("OPENBOT_HEADLESS_SIGNAL=$OPENBOT_HEADLESS_SIGNAL")
   [ -n "${OPENBOT_HEADLESS_DEBUG_FRAMES:-}" ] && host_env+=("OPENBOT_HEADLESS_DEBUG_FRAMES=$OPENBOT_HEADLESS_DEBUG_FRAMES")
+  # Go host envs (auth API base, push relay override, voice model/language,
+  # reported version): forward when set so conf values reach the Go binary —
+  # read under these names there and nowhere else (audit 2026-12-11).
+  [ -n "${OPENBOT_AUTH_API_URL:-}" ] && host_env+=("OPENBOT_AUTH_API_URL=$OPENBOT_AUTH_API_URL")
+  [ -n "${OPENBOT_CENTRAL_RELAY_URL:-}" ] && host_env+=("OPENBOT_CENTRAL_RELAY_URL=$OPENBOT_CENTRAL_RELAY_URL")
+  [ -n "${OPENBOT_VOICE_MODEL_ID:-}" ] && host_env+=("OPENBOT_VOICE_MODEL_ID=$OPENBOT_VOICE_MODEL_ID")
+  [ -n "${OPENBOT_VOICE_LANGUAGE:-}" ] && host_env+=("OPENBOT_VOICE_LANGUAGE=$OPENBOT_VOICE_LANGUAGE")
+  [ -n "${OPENBOT_HEADLESS_VERSION:-}" ] && host_env+=("OPENBOT_HEADLESS_VERSION=$OPENBOT_HEADLESS_VERSION")
   # The Rust host skips the boot warm-up when this is 0 (tree stays ~1 MB until
   # the first turn); forward it so the conf value reaches the host.
   [ -n "${OPENBOT_HEADLESS_WARMUP:-}" ] && host_env+=("OPENBOT_HEADLESS_WARMUP=$OPENBOT_HEADLESS_WARMUP")

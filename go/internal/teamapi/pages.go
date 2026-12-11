@@ -158,7 +158,7 @@ func reverseRows(rows []MessageRow) []MessageRow {
 }
 
 // pageResult projects chronological rows into the conversation-page
-// answer: messages oldest-first with the ~1.2M char frame guard,
+// answer: messages oldest-first with the ~1.2M byte frame guard,
 // references (reply targets not on the page), pageInfo (hasOlder probe
 // on the oldest projected message) and the page read state.
 func pageResult(ctx context.Context, store Store, agentID, threadID string, revision uint64, activeTurnID *string, chrono []MessageRow) (Result, error) {
@@ -168,7 +168,8 @@ func pageResult(ctx context.Context, store Store, agentID, threadID string, revi
 		key     OrderKey
 	}
 	items := make([]projected, 0, len(chrono))
-	chars := 0
+	// Frame guard in bytes (transport cap is byte-based, 2 MiB).
+	textBytes := 0
 	for _, row := range chrono {
 		message := projectMessageRow(row)
 		if message == nil {
@@ -182,11 +183,11 @@ func pageResult(ctx context.Context, store Store, agentID, threadID string, revi
 		if parsed.ReplyTo != nil {
 			replyTo = *parsed.ReplyTo
 		}
-		chars += len([]rune(message.Text))
+		textBytes += len(message.Text)
 		items = append(items, projected{message: *message, replyTo: replyTo, key: row.OrderKey()})
 	}
-	for len(items) > 1 && chars > 1200000 {
-		chars -= len([]rune(items[0].message.Text))
+	for len(items) > 1 && textBytes > 1200000 {
+		textBytes -= len(items[0].message.Text)
 		items = items[1:]
 	}
 	messages := make([]ConversationMessage, 0, len(items))
@@ -314,19 +315,19 @@ func readOlder(store Store) Handler {
 			rows = rows[:limit]
 		}
 		// Same frame-size guard as the conversation snapshot: drop the
-		// oldest messages while the page text exceeds ~1.2M chars.
+		// oldest messages while the page text exceeds ~1.2M bytes.
 		projected := make([]ConversationMessage, 0, len(rows))
-		chars := 0
+		textBytes := 0
 		for _, row := range rows {
 			message := projectMessageRow(row)
 			if message == nil {
 				continue
 			}
-			chars += len([]rune(message.Text))
+			textBytes += len(message.Text)
 			projected = append(projected, *message)
 		}
-		for len(projected) > 1 && chars > 1200000 {
-			chars -= len([]rune(projected[0].Text))
+		for len(projected) > 1 && textBytes > 1200000 {
+			textBytes -= len(projected[0].Text)
 			projected = projected[1:]
 		}
 		// Oldest-first for the wire.

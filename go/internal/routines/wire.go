@@ -19,8 +19,8 @@ type Trigger struct {
 // recurring routines and absent for one-shots (the once wire carries no
 // owner: the client adds the owner it asked for). LimitPolicy,
 // MissedPolicy and RunIn are present only when the stored value is
-// non-empty. CreatedAt/UpdatedAt (and the trigger's timestamps) are null
-// when the row has none.
+// non-empty. CreatedAt/UpdatedAt (and the trigger's timestamps) are the
+// empty string when the row has none (contract requires strings).
 type Routine struct {
 	ID           string  `json:"id"`
 	AgentID      *string `json:"agentId,omitempty"`
@@ -242,10 +242,13 @@ func OnceFromRow(row map[string]any) (Routine, bool) {
 }
 
 func truncatePtr(s *string, max int) *string {
-	if s == nil {
-		return nil
+	// Contract timestamps are required strings (ipc-routines):
+	// a null here fails the client's whole-list decode, so an
+	// absent column coerces to "" rather than JSON null.
+	v := ""
+	if s != nil {
+		v = truncateUTF16(*s, max)
 	}
-	v := truncateUTF16(*s, max)
 	return &v
 }
 
