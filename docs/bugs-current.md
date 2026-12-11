@@ -339,10 +339,40 @@ arquivos e próximo passo.
 ### B5 — Teste flaky por fuso (BAIXA, não-runtime)
 - **Corrigido** em `796bed1` (teste usa `EndDate` = hoje UTC). Gate verde.
 
-### B8 — Checklist invisível mid-turn + tela sobe a cada update do plano (ALTA, ABERTO — pausado pelo dono 2026-12-11)
-- **PC follow-up (2026-12-11):** the host-side fixes and local protocol checks
-  are in [the server-mode review](go-server-mode-review-2026-12-11.md).
-  The physical-device checklist and scroll acceptance remain pending.
+### B8 — Checklist invisível mid-turn + tela sobe a cada update do plano (ALTA, RESOLVIDO no host 2026-12-11 — reteste físico do dono pendente)
+- **Resolução (host, 2 commits no aparelho, binário `3343b9f4…`)**:
+  1. PC (`9c6ced5`, branch `go`): o plano mid-turn sai como **upsert
+     de sync-log** (diff via journal Bun quando o DB tem o journal
+     v71 — o do aparelho tem; senão window reset), **sem**
+     `conversation-invalidated` mid-turn (o salto), dedupe por steps
+     estruturados (pending→inProgress não se perde mais), escrita
+     ordenada (todowrite síncrono na read-loop do ACP), sink de
+     `session/update == plan` nativo. Detalhe metodológico em
+     [go-server-mode-review-2026-12-11.md](go-server-mode-review-2026-12-11.md).
+  2. Aparelho (`30e97f4`): o peer sync do app 1.4.15 recebe o upsert
+     mas a cadeia sync-read/loadLatest dele **não aplica a linha
+     streaming ao vivo** (provado: wire correto em harness Go
+     reset+journal e em simulação Node com o sync-client +
+     conversation-store reais do fork; no device só aparecia no
+     completion). O `emitPlanConversation` agora entrega também
+     `conversation-page` a todo peer com `conversation-pagination`
+     (apply direto no store, sem loadLatest/settle); legacy sem
+     pagination recebe snapshot completo (shape do completion).
+     Regressão: `TestRemoteDaemonPlanStreamingSyncPeer` (journal,
+     janela parcial) + `TestRemoteDaemonPlanStreaming` (PC).
+- **Evidência VD pós-fix**: ring sem `conversation-invalidated`
+  mid-turn (só no completion); frames por flip = sync-changes +
+  sync-log-changes (~1,1KB) + conversation-page (~57KB) +
+  runtime-snapshot. Cartão **visível mid-turn com steps pendentes**
+  (shot N1: 4/5, omega pendente, turno ativo) e em 5/5 ainda
+  streaming (J4). Final correto sem salto (B8-end2/L1/P1).
+- **Ressalva app-side (não-host)**: com o **teclado aberto** durante
+  todo o turno, a view do chat no APK 1.4.15 não re-renderiza os
+  flips (todas as shots de teclado-aberto: sem cartão; teclado
+  fechado/reabrir o chat: cartão ao vivo). Vale presumivelmente
+  também pro host Bun — é comportamento da view do app, não do
+  protocolo. **Reteste físico do dono**: enviar o todowrite e
+  fechar o teclado pra assistir; confirmar zero salto.
 - **Sintoma (físico, dono, pós-fix B6, binário `e393a53d…`)**: pedir
   "Use todowrite pra criar uma lista de 5 tarefas e vá concluindo
   elas. É só um teste" → **a tela sobe toda vez que ele tenta

@@ -3,16 +3,24 @@
 **Leia primeiro este arquivo.** Detalhe dos bugs: [`bugs-current.md`](bugs-current.md).
 Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.md).
 
-## Estado (2026-12-11 ~06:45 -03) — PAUSADO pelo dono
-- **Pausa pedida pelo dono** após documentar o B8 (abaixo): não
-  continuar fixes até ele retomar. Infra/branches sincronizados
-  do remoto em 2026-12-11 (ver `bugs-current.md` §B8 e o relatório
-  da pausa na sessão).
-- **B8 ABERTO (ALTA)**: no físico, checklist todowrite segue
-  invisível mid-turn e a tela sobe a cada update do plano; no fim
-  aparece tudo de uma vez. Host emite tudo (DB ao vivo,
-  invalidated por mudança, página com a linha mid-turn — medido);
-  renderização mid-turn é o elo que falta (hipóteses no B8).
+## Estado (2026-12-11 ~09:45 -03) — retomado pelo dono; B8 resolvido no host
+- **B8 RESOLVIDO no host** (detalhe completo em `bugs-current.md` §B8):
+  commit do PC `9c6ced5` (pull do remoto: sync-log diff via journal
+  Bun + sem invalidated mid-turn + steps estruturados + plan
+  nativo ACP) testado como binário do Actions (`e6ccfb4f…`) —
+  salto sumiu, mas o cartão seguia invisível mid-turn; diagnóstico
+  provou o wire correto (harness Go reset+journal, simulação Node
+  com sync-client/store reais do fork) e o fix `30e97f4` entrega
+  também `conversation-page` aos peers sync com pagination
+  (apply direto, contorna a cadeia sync-read/loadLatest do APK
+  1.4.15). Binário no aparelho: **`3343b9f4…`** (Actions
+  `48768186245`, gate verde). VD: cartão visível mid-turn com
+  steps pendentes (N1 4/5) e em 5/5 streaming (J4), sem salto.
+  Ressalva: com teclado aberto a view do app não re-renderiza os
+  flips (comportamento do app, vale pro Bun também) — **reteste
+  físico do dono pendente** (enviar e fechar o teclado).
+- Branches: todas sincronizadas do remoto em 2026-12-11 (`go` à
+  frente com `9c6ced5`+`30e97f4`; demais nos tips).
 - Worktree: `~/Projetos/.wt/server-go` (branch `go`); commits da sessão:
   `1ec46b6` (ingress), `6f1282f`+`757855a` (B1/B2 completion), `e9780d8`
   (E3 logs gateados + E4 status vivo), `867a39b` (race voz), `f14d013`
@@ -21,7 +29,9 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
   (file-transfer E5), `7625aad`+`281da5f`+`6720b1d` (B6 plano ao vivo),
   `8b26a34` (B7 bolinha de não-lido). Fork: `sync/upstream-0.88` @
   `5bf596b5ad` verde e pushado (promoção = decisão do dono).
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `e393a53d…`**
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `3343b9f4…`**
+  (Actions `48768186245`; gate completo verde; backups `.bak-b8pc-20261211`
+  = `e6ccfb4f…` e `.bak-b8page-20261211` = `e393a53d…`)
   (gate `--fast` verde; B6/B7 retestados no virtual-display + uso
   físico; RAM ociosa assentada 33,9 MiB/9 threads).
 - **B6/B7 fechados no host** (ver `bugs-current.md` §CORRIGIDO):
