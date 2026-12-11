@@ -41,6 +41,12 @@ attributed route that does not match an arm of the same method and length
 Capabilities that have routes and are actually served but are not advertised
 are reported as informational only.
 
+The contracts live in the app fork, not in this repo, so `--protocol` must
+point at the fork's `packages/contracts/src` (the default only resolves when
+run from inside the fork).  A missing contracts directory, or one that yields
+zero attributed contract routes, fails loudly instead of passing vacuously on
+the hardcoded `EXTRA_ROUTES` alone.
+
 stdlib only; Python 3.
 """
 
@@ -946,6 +952,37 @@ def main(argv=None):
 
     if args.self_test:
         return self_test()
+
+    # Fail loud on absent input: without contracts every advertised
+    # capability degrades to a "host-only" NOTE and the gate PASSes having
+    # checked only the hardcoded EXTRA_ROUTES.  That vacuous PASS is worse
+    # than no gate, so refuse to run instead.
+    protocol_dir = Path(args.protocol)
+    if not protocol_dir.is_dir():
+        print(
+            "FAIL capability routes: protocol contracts directory not found: %s\n"
+            "The contracts live in the app fork, not in this repo; point "
+            "--protocol at the fork, e.g.:\n"
+            "  python3 scripts/check-capability-routes.py "
+            "--protocol <fork>/packages/contracts/src\n"
+            "or run the gate via: scripts/verify-headless.sh --fork <fork>"
+            % args.protocol,
+            file=sys.stderr,
+        )
+        return 2
+    contract_routes, _, _, _, _ = collect_contracts(protocol_dir)
+    if not any(contract_routes.values()):
+        print(
+            "FAIL capability routes: no contract routes loaded from %s\n"
+            "The directory exists but yielded zero attributed routes, so "
+            "there is nothing to check; refusing a vacuous PASS. Point "
+            "--protocol at the fork's contracts, e.g.:\n"
+            "  python3 scripts/check-capability-routes.py "
+            "--protocol <fork>/packages/contracts/src"
+            % args.protocol,
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         failures, notes, capabilities, routes = run_check(args.rpc, args.protocol)
