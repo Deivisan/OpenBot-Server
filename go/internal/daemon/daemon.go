@@ -729,6 +729,14 @@ func New(cfg Config) (*Daemon, error) {
 				d.turns.FlushAgentEventsFinalSnapshotThrottle()
 				agentEventsApplyWiring.EmitSnapshot(d.ctx)
 			}
+			// Bun parity (turn-lifecycle.ts:3927): the final
+			// `conversation` snapshot goes out BEFORE
+			// turn-completed so the app reconciles in place
+			// instead of reloading (bug B1). Quiet routine
+			// runs never emit live answers.
+			if ev.Type == "turn-completed" && !ev.Quiet && d.remoteGlue != nil && d.sqlStore != nil {
+				emitConversationOnCompletion(d.ctx, d.remoteGlue, d.sqlStore, ev.AgentID, ev.ThreadID, d.logf)
+			}
 			if d.remoteGlue != nil {
 				d.remoteGlue.EmitTurnEvent(ev)
 				return

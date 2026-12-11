@@ -133,11 +133,45 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 	return message
 }
 
+// ConversationSnapshotStore is the narrow READ surface the
+// conversation snapshot builders read (thread meta, message rows,
+// canonical task id, read state) — every method is already on the
+// big Store interface, so a Store value satisfies it directly.
+// *SQLStore satisfies it; tests fake just these four methods. The
+// revision reserve lives outside this interface (see
+// ReserveConversationDeltaRevision on *SQLStore): builders stay
+// read-only, callers reserve first when they need a fresh revision.
+type ConversationSnapshotStore interface {
+	ThreadMeta(ctx context.Context, agentID, threadID string) (uint64, *string, error)
+	ListMessages(ctx context.Context, threadID string, before *OrderKey, limit int) ([]MessageRow, error)
+	CanonicalTaskID(ctx context.Context, threadID, fallback string) (string, error)
+	ReadState(ctx context.Context, taskID, threadID string) (ReadState, error)
+}
+
+// BuildConversationSnapshot builds the Bun `emitConversation`
+// snapshot (`{type:"conversation",snapshot}` wire event, ipc
+// `ConversationSnapshot`): the same newest-100/oldest-first message
+// list as loadConversation, minus readState (event snapshots carry
+// none), with BOTH identity keys — `agentId` for the ipc shape and
+// `botId` for the v1 wire projection (Bun dual-key precedent in
+// turns.Event.Map). activeTurnId is whatever the store holds; at
+// turn completion the driver has already cleared it, so the final
+// snapshot the app reconciles from shows no active turn.
+func BuildConversationSnapshot(ctx context.Context, store ConversationSnapshotStore, agentID, threadID string) (map[string]any, error) {
+	snapshot, err := loadConversation(ctx, store, agentID, threadID)
+	if err != nil {
+		return nil, err
+	}
+	delete(snapshot, "readState")
+	snapshot["agentId"] = agentID
+	return snapshot, nil
+}
+
 // loadConversation builds the `agent-tasks-v1` read answer for a thread:
 // the newest 100 visible messages (at most ~1.2M chars), oldest-first,
 // plus the thread meta and the read state. It mirrors the Rust
 // `load_conversation_for_thread`.
-func loadConversation(ctx context.Context, store Store, agentID, threadID string) (map[string]any, error) {
+func loadConversation(ctx context.Context, store ConversationSnapshotStore, agentID, threadID string) (map[string]any, error) {
 	revision, activeTurnID, err := store.ThreadMeta(ctx, agentID, threadID)
 	if err != nil {
 		return nil, err
