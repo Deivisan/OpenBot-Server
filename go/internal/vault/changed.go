@@ -3,6 +3,7 @@ package vault
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 )
@@ -177,7 +178,11 @@ func (v *Vault) NotifyChanged() {
 	state := v.State()
 	for _, h := range hooks {
 		func(hook ChangedHook) {
-			defer func() { _ = recover() }()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					log.Printf("vault: changed hook panicked (listener dropped, state kept): %v", recovered)
+				}
+			}()
 			hook(state)
 		}(h.hook)
 	}

@@ -833,7 +833,9 @@ func (in *Ingress) handleMessage(data []byte) error {
 		if ans.Status != 200 && ans.Status != 400 && ans.Status != 401 && ans.Status != 404 && ans.Status != 503 {
 			ans.Status = 503
 		}
-		_ = in.send(slackDeliveryResultMessage(msg.SlackRequestID, ans))
+		if err := in.send(slackDeliveryResultMessage(msg.SlackRequestID, ans)); err != nil {
+			in.logfOrDefault("ingress: slack answer undeliverable (request %s, status %d): %v", msg.SlackRequestID, ans.Status, err)
+		}
 		return nil
 	case "discord-session":
 		in.mu.Lock()

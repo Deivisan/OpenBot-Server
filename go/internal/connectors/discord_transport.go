@@ -752,7 +752,9 @@ func (r *Registry) resolveDiscordApproval(ctx context.Context, conn *MessagingCo
 			allowed, _ := r.telegramApprovalAllowedUser(action.token, conn.WorkspaceID)
 			note := fmt.Sprintf(discordOnlyRequesterFmt, allowed)
 			go func() {
-				_ = driver.PostPrivate(ctx, action.replyHandle, note)
+				noteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer cancel()
+				_ = driver.PostPrivate(noteCtx, action.replyHandle, note)
 			}()
 		} else if action.messageID != "" {
 			// Unknown, spent, or foreign token: the card is no
@@ -796,7 +798,9 @@ func (r *Registry) resolveDiscordApproval(ctx context.Context, conn *MessagingCo
 		channelID = action.channelID
 	}
 	go func() {
-		_ = driver.Edit(ctx, channelID, messageID, text)
+		noteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_ = driver.Edit(noteCtx, channelID, messageID, text)
 	}()
 }
 

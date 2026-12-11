@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
@@ -200,14 +202,20 @@ func ingressRoutesMessage(requestID, telegramRoute string) []byte {
 	return data
 }
 
+// requestIDFallback is the process-unique counter for newRequestID
+// when the CSPRNG is unavailable (practically unreachable): the ids
+// only need process-local uniqueness for in-flight correlation.
+var requestIDFallback atomic.Uint64
+
 // newRequestID mints a 32-hex-char request id (Bun: randomUUID
-// without dashes).
+// without dashes). A CSPRNG failure falls back to a
+// timestamp+counter id instead of panicking the long-lived host.
 func newRequestID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(err)
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
 	}
-	return hex.EncodeToString(b[:])
+	return fmt.Sprintf("nocsprng-%d-%d", time.Now().UnixNano(), requestIDFallback.Add(1))
 }
 
 // serverMessage is one decoded Signal server message for the ingress

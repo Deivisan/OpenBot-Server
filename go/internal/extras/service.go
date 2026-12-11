@@ -488,5 +488,5 @@ func (s *Service) handleHermesDiscard(ctx context.Context, req Request) (any, er
 // and pins stamp it on changed snapshots. Tests pass their own
 // timestamps; this is only the handler default.
 func nowRFC3339() string {
-	return time.Now().UTC().Format(time.RFC3339)
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 }

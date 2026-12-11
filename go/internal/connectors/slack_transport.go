@@ -744,7 +744,13 @@ func (r *Registry) resolveSlackApproval(ctx context.Context, conn *MessagingConn
 			allowed, _ := r.telegramApprovalAllowedUser(action.token, conn.WorkspaceID)
 			note := fmt.Sprintf(slackOnlyRequesterFmt, allowed)
 			go func() {
-				_ = driver.PostPrivate(ctx, action.channelID, action.threadID, action.actorID, note)
+				// Detached context: the parent request may return
+				// (cancelling ctx) before the best-effort note
+				// sends; give it its own short timeout instead of
+				// silently never sending.
+				noteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer cancel()
+				_ = driver.PostPrivate(noteCtx, action.channelID, action.threadID, action.actorID, note)
 			}()
 		}
 		if r.Logf != nil {
@@ -783,7 +789,9 @@ func (r *Registry) resolveSlackApproval(ctx context.Context, conn *MessagingConn
 		channelID = action.channelID
 	}
 	go func() {
-		_ = driver.Edit(ctx, channelID, messageID, text)
+		noteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_ = driver.Edit(noteCtx, channelID, messageID, text)
 	}()
 }
 
