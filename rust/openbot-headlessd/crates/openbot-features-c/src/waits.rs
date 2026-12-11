@@ -13,10 +13,44 @@
 //! repeated cancel reads as "already woken") and the listing only
 //! returns rows with `woken_at IS NULL`, newest first.
 //!
-//! No producer exists yet: nothing in this host opens a wait (the Bun
-//! host's `openbot.await_event` tool + routine-run wake live there).
-//! The listing therefore stays honestly empty until a producer lands;
-//! rows are only ever created by that future producer.
+//! # Producer (missing)
+//!
+//! No producer exists yet, and none can be added as a route: in the Bun
+//! host a wait is opened only by the agent itself, through the
+//! `openbot.await_event` tool (`{note, routineId?}`; siblings
+//! `close_wait`/`list_waits`), declared in `openbot-tools.ts` and
+//! dispatched by the tool router to `AgentWaits.handleTool`. Opening
+//! needs the caller's turn (the request delivery and text are copied
+//! from the mailbox delivery of that turn), rejects execution
+//! threads, and requires the agent to own a routine; the wait then
+//! wakes on the next run of that routine (or of any routine when no
+//! `routineId` was given, or a script event naming its `waitId`),
+//! which stamps `woken_at`/`wake_delivery_id`, enqueues a
+//! continuation delivery in the request chat when needed, and injects
+//! the wait (note plus original request) into that run's prompt.
+//! Closing or cancelling deletes the row; a woken wait stays open
+//! until closed, so it can wake again on the next run. No expiry.
+//!
+//! This host has none of that surface: the ACP client starts sessions
+//! with `mcpServers: []` and contributes no dynamic-tool namespace,
+//! so the agent never sees `openbot.*` tools, and there is no tool
+//! router, no mailbox lookup by turn, no routine-run wake, and no
+//! woken-waits prompt injection. An HTTP "create wait" route would
+//! invent a surface the Bun host does not have, so the listing stays
+//! honestly empty until the agent-tool surface lands (the same
+//! blocker as the routine check-script setter).
+//!
+//! Conditional plan, once `openbot.*` tools reach the agent: port
+//! `await_event`/`close_wait`/`list_waits` with the Bun validation
+//! (note 1..=500, routine ownership, 20-open cap, execution-thread
+//! and already-continued guards), wake waits from the routine
+//! scheduler (named `waitId` from script events, otherwise the
+//! routine's waits), and inject the woken-waits prompt text into the
+//! waking delivery. That landing must also reconcile this store with
+//! the Bun semantics it currently only approximates: list every open
+//! row oldest first (woken rows included), and delete on
+//! cancel/close instead of stamping `woken_at` (an unknown wait is a
+//! 409 there, not this module's 404).
 //!
 //! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`sqlite_json_rows`, `sqlite_exec`, `sql_lit`, ...).
