@@ -48,8 +48,8 @@
 //! chat), appends the agent's reply as a channel message, and marks the
 //! task `completed` / `failed`. `stop` pauses the task and, when that
 //! task's turn is the one owning the shared turn lock (registered in
-//! `CHANNEL_TURNS`, flag set after `ctx.turn.lock()`), cancels it
-//! through `acp.cancel()`; a task still waiting behind another turn is
+//! `CHANNEL_TURNS`, flag set after the scoped gates), cancels
+//! that channel's scope through `cancel_scope`; a task still waiting behind another turn is
 //! only paused — cancelling would hit the other turn — and its wake
 //! discards the outcome because the task is no longer `running`.
 //! `resume` only re-queues `paused`/`failed` tasks (400 otherwise).
@@ -70,10 +70,10 @@
 //!   stopped and never runs twice. The prompt context is rebuilt per turn
 //!   from this channel's own messages only (see
 //!   [`channel_context_prompt`]) — never another channel's, never the
-//!   agent's main thread. Residual leak, outside this lane: the ACP
-//!   session itself is still the host-wide one (`ctx.acp.prompt`), so the
-//!   provider session history is shared; closing that needs a
-//!   per-(channel, agent) session API in `openbot-core`'s ACP client.
+//!   agent's main thread. The ACP session is scoped per
+//!   (owner agent, channel) (`prompt_scoped` on
+//!   `channel:<id>`), so provider session history is not shared with
+//!   the agent's chat or other channels.
 //! * `send` fans out one task per recipient (every channel member, or the
 //!   single recipient when given), like the Bun. Replying to an agent
 //!   message resumes that agent's paused/failed task when one exists.
@@ -365,16 +365,22 @@ impl OperationReceipts {
 
 /// In-flight channel turns, task id -> "this turn owns the shared turn
 /// lock". Registered by `run_channel_turn` before it waits on
-/// `ctx.turn`, flipped true only after the lock is acquired (the
-/// `turn_acquired` pattern of the queue worker), and removed on drop.
-/// `stop` consults it so `acp.cancel()` — process-wide, it hits
-/// whoever owns the session — is only sent when the stopped task is
+/// the scoped gates, flipped true only after they are acquired, and
+/// removed on drop. `stop` consults it so the scoped cancel is only
+/// sent when the stopped task is
 /// the turn actually running, never to cancel somebody else's turn
 /// queued ahead of it.
 static CHANNEL_TURNS: std::sync::OnceLock<ChannelTurns> = std::sync::OnceLock::new();
 
 type ChannelTurns =
     std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>;
+
+/// ACP session thread id for one channel: the channel turn's scope is
+/// `(owner agent, channel:<id>)`, distinct from the agent's own chat
+/// thread and from every other channel.
+fn channel_thread_id(channel_id: &str) -> String {
+    format!("channel:{channel_id}")
+}
 
 fn channel_turns() -> &'static ChannelTurns {
     CHANNEL_TURNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -397,8 +403,8 @@ impl ChannelTurnRegistration {
         }
     }
 
-    /// Call immediately after `ctx.turn.lock()` succeeds: from here
-    /// this task's prompt is the session a `stop` may cancel.
+    /// Call immediately after the scoped gates are acquired: from
+    /// here this task's prompt is the scope a `stop` may cancel.
     fn mark_owns_turn(&self) {
         self.owns_turn
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1672,11 +1678,19 @@ async fn command_task(
     };
     // Running tasks this stop pauses: after the write, the one owning
     // the turn lock (if any) gets its ACP turn cancelled.
-    let running_ids: Vec<String> = if kind == "stop" {
+    let running: Vec<(String, String)> = if kind == "stop" {
         affected
             .iter()
             .filter(|t| t.get("state").and_then(Value::as_str) == Some("running"))
-            .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
+            .filter_map(|t| {
+                Some((
+                    t.get("id").and_then(Value::as_str)?.to_string(),
+                    t.get("ownerAgentId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                ))
+            })
             .collect()
     } else {
         Vec::new()
@@ -1736,9 +1750,16 @@ async fn command_task(
     // between this check and the cancel landing, in which case the
     // cancel may reach the next turn — closing that needs an ownership
     // check inside the ACP cancel itself.
-    if running_ids.iter().any(|id| channel_turn_owns_lock(id)) {
-        let cancelled = ctx.acp.cancel().await;
-        eprintln!("channels: stop cancelled the running turn cancelled={cancelled}");
+    for (task_id, owner) in &running {
+        if channel_turn_owns_lock(task_id) {
+            // Cancel only this channel's scope for the owner agent;
+            // other channels and the agent's own chat keep running.
+            let cancelled = ctx
+                .acp
+                .cancel_scope(owner, Some(&channel_thread_id(channel_id)))
+                .await;
+            eprintln!("channels: stop cancelled the running turn cancelled={cancelled}");
+        }
     }
     Ok(channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?)
 }
@@ -2605,8 +2626,33 @@ async fn run_channel_turn(
     } else {
         format!("{instruction}\n\n[Anexos]\n{listing}")
     };
-    let cwd = ctx.workdir.to_string_lossy().to_string();
-    let _turn = ctx.turn.lock().await;
+    // The owner agent's real context (workspace, model/effort,
+    // fingerprint) keys this channel's ACP session scope.
+    let bot = load_agents(ctx)
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|row| row.id == agent_id))
+        .map(|row| row.bot);
+    let context = assemble_agent_context(ctx, agent_id, bot.as_ref())
+        .await
+        .map_err(|error| error.message.clone())?;
+    let thread_id = channel_thread_id(channel_id);
+    let scope = openbot_core::acp::SessionScope {
+        agent_id: agent_id.to_string(),
+        thread_id: thread_id.clone(),
+        cwd: context.cwd.to_string_lossy().to_string(),
+        context_fingerprint: context.fingerprint.clone(),
+    };
+    // Scoped gates, not a global lock: this channel serialises, the
+    // agent and host limits bound concurrency, other agents/channels
+    // run in parallel.
+    let _gates = acquire_turn_gates(
+        agent_id,
+        &thread_id,
+        context.task_limit,
+        host_turn_limit(ctx),
+    )
+    .await;
     registration.mark_owns_turn();
     // Stopped (or stopped and resumed) while waiting behind another
     // turn: do not run the prompt at all. Running it and discarding
@@ -2619,22 +2665,37 @@ async fn run_channel_turn(
                 && current.get("revision").and_then(Value::as_u64) == Some(expected_revision) => {}
         _ => return Err(TASK_STOPPED.to_string()),
     }
-    // The model switch happens inside the turn lock: switching before
-    // it could change the model mid-turn for whoever holds the lock.
-    if let Some(model) = agent_model(ctx, agent_id).await {
-        let current = ctx
-            .acp
-            .models()
-            .get("currentModelId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if model != current && ctx.acp.set_model(&model, &cwd).await.is_err() {
+    // The agent's own model/effort, applied to this channel's session
+    // scope only, inside the gates.
+    if let Some(model) = &context.model {
+        if ctx.acp.set_model_scoped(&scope, model).await.is_err() {
             eprintln!("channels: agent model switch failed for {agent_id}");
         }
     }
+    if let Some(effort) = &context.reasoning_effort {
+        let _ = ctx
+            .acp
+            .set_config_option_scoped(&scope, "thought_level", &json!(effort))
+            .await;
+    }
+    // Developer instructions ride the first prompt of a fresh scope,
+    // like the chat path; no hard timeout kills a long channel turn.
+    let session_live = ctx.acp.active_scopes().iter().any(|active| {
+        active.agent_id == scope.agent_id
+            && active.thread_id == scope.thread_id
+            && active.context_fingerprint == scope.context_fingerprint
+    });
+    let blocks = build_prompt_blocks(
+        if session_live {
+            None
+        } else {
+            Some(context.developer_instructions.as_str())
+        },
+        &prompt_text,
+        &[],
+    );
     ctx.acp
-        .prompt(&prompt_text, &cwd, DEFAULT_TIMEOUT_S)
+        .prompt_scoped(&scope, blocks, None)
         .await
         .map(|(reply, _stop)| reply)
         .map_err(|e| e.to_string())
@@ -2842,26 +2903,44 @@ async fn fire_due_channel_routines(ctx: &Ctx) {
             .unwrap_or("")
             .to_string();
         let schedule = trigger.get("schedule").cloned().unwrap_or(Value::Null);
-        let scheduled_for = trigger
+        let stored_next = trigger
             .get("nextRunAt")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        // Advance the trigger first, like the agent routines scheduler.
+        // Collapse every missed occurrence into the newest one and
+        // claim it atomically: the advance only lands while the
+        // trigger still holds the stored `next_run_at`, so a racing
+        // tick/manual fire cannot run the same occurrence twice.
+        // (Channel routines carry no missedPolicy column, so there is
+        // no skip/run-once settlement to apply here yet.)
+        let from = chrono::DateTime::parse_from_rfc3339(&stored_next)
+            .map(|value| value.with_timezone(&chrono::Utc))
+            .unwrap_or(now);
+        let (scheduled_for, advance) =
+            match openbot_core::routines::collapse_missed_occurrences(
+                &schedule, &timezone, from, now,
+            ) {
+                Ok((scheduled_for, next)) => (
+                    rfc3339_millis(scheduled_for),
+                    format!(
+                        "UPDATE projection_channel_routine_triggers SET next_run_at = {}, updated_at = {} WHERE trigger_id = {} AND next_run_at = {};",
+                        sql_lit(&rfc3339_millis(next)),
+                        sql_lit(&now_rfc3339_millis()),
+                        sql_lit(&trigger_id),
+                        sql_lit(&stored_next)
+                    ),
+                ),
+                Err(_) => (
+                    stored_next.clone(),
+                    format!(
+                        "UPDATE projection_channel_routines SET active = 0, updated_at = {} WHERE routine_id = {};",
+                        sql_lit(&now_rfc3339_millis()),
+                        sql_lit(routine_id)
+                    ),
+                ),
+            };
         let _guard = channel_write_lock().lock().await;
-        let advance = match openbot_core::routines::next_occurrence(&schedule, &timezone, now) {
-            Ok(next) => format!(
-                "UPDATE projection_channel_routine_triggers SET next_run_at = {}, updated_at = {} WHERE trigger_id = {};",
-                sql_lit(&rfc3339_millis(next)),
-                sql_lit(&now_rfc3339_millis()),
-                sql_lit(&trigger_id)
-            ),
-            Err(_) => format!(
-                "UPDATE projection_channel_routines SET active = 0, updated_at = {} WHERE routine_id = {};",
-                sql_lit(&now_rfc3339_millis()),
-                sql_lit(routine_id)
-            ),
-        };
         let advanced = channel_exec(ctx, &format!("BEGIN IMMEDIATE;\n{advance}\nCOMMIT;\n")).await;
         drop(_guard);
         if advanced.is_err() {
