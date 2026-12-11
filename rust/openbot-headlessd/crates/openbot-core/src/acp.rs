@@ -1,7 +1,40 @@
 //! ACP client: JSON-RPC 2.0 over newline-delimited stdio with the agent process.
 //!
 //! Same framing and methods the Bun host uses (`initialize`, `session/new`,
-//! `session/prompt`, `session/update` notifications). One turn at a time.
+//! `session/prompt`, `session/update` notifications), with the Bun pool
+//! shape: one ACP session per scope instead of one session for the whole
+//! host. A scope is an `(agent_id, thread_id)` pair whose identity also
+//! carries the `cwd` and a caller-supplied context fingerprint; changing
+//! either rotates that scope's session and no other.
+//!
+//! Concurrency model (explicit, no hidden global serialisation):
+//! * One agent process, multiplexed JSON-RPC: every request takes a fresh
+//!   request id and its own waiter, `session/update` chunks route by
+//!   `sessionId` to the turn that owns that session, and
+//!   `session/request_permission` routes by `sessionId` to that turn's
+//!   context. Prompts in different scopes run concurrently.
+//! * Prompts in the *same* scope serialise on that scope's turn lock
+//!   (tokio's mutex is FIFO, so same-scope waiters are served in arrival
+//!   order): ACP gives one session one prompt stream, and interleaving two
+//!   prompts on it would mix their chunks. There is no process-wide prompt
+//!   cap inside `Acp`; admission control belongs to the caller's queue.
+//! * The only process-wide lock on the hot path is the stdin frame lock,
+//!   held for the duration of one frame write so lines cannot interleave.
+//! * `cancel_scope` / `reset_scope` touch only the named scope(s): a
+//!   `session/cancel` notice for their session ids and their held
+//!   permission requests. The legacy unscoped wrappers (`prompt`, `cancel`,
+//!   `reset_session`, `cancel_all_pending`, `set_model`,
+//!   `set_config_option`, `ensure_session`) delegate to the default scope
+//!   `("", "")` and likewise cannot cancel or reset a named scope. The one
+//!   unavoidable exception is process death: EOF or a transport restart
+//!   fails every waiter on that process, because the process is gone.
+//!
+//! Timeout model: `prompt_scoped` takes `Option<Duration>`; `None` means
+//! no hard cap on the turn (activity/heartbeat updates are never killed by
+//! a read deadline — the reader has no deadline at all), and `Some(d)` is
+//! honoured only because the caller asked for it. Session establishment
+//! (`initialize`, `session/new`) keeps its own bounded waits so a wedged
+//! cold start cannot park a scope forever.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,31 +44,151 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, RwLock};
 
 type RpcResult = Result<Value, String>;
 
+/// Identity of one ACP session pool entry.
+///
+/// `agent_id` + `thread_id` are the pool key. `cwd` and
+/// `context_fingerprint` are part of the identity: presenting the same
+/// key with a different `cwd` or fingerprint invalidates (rotates) that
+/// scope's session — the next prompt starts a fresh ACP session — without
+/// touching any other scope. Callers fold whatever context must not leak
+/// across sessions (instructions revision, model/effort selection, folder
+/// set, ...) into `context_fingerprint`; `Acp` only compares it for
+/// equality, never interprets it. The legacy default scope is
+/// `agent_id == "" && thread_id == ""` with an empty fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SessionScope {
+    pub agent_id: String,
+    pub thread_id: String,
+    pub cwd: String,
+    pub context_fingerprint: String,
+}
+
+impl SessionScope {
+    fn key(&self) -> ScopeKey {
+        (self.agent_id.clone(), self.thread_id.clone())
+    }
+
+    fn is_default(&self) -> bool {
+        self.agent_id.is_empty() && self.thread_id.is_empty()
+    }
+}
+
+/// The legacy unscoped wrappers' scope.
+fn default_scope(cwd: &str) -> SessionScope {
+    SessionScope {
+        agent_id: String::new(),
+        thread_id: String::new(),
+        cwd: cwd.to_string(),
+        context_fingerprint: String::new(),
+    }
+}
+
+/// Pool key: `(agent_id, thread_id)`.
+type ScopeKey = (String, String);
+
+/// One pooled ACP session. The entry (and its locks) survives session
+/// rotation; `reset_scope` drops the whole entry from the pool.
+struct SessionEntry {
+    key: ScopeKey,
+    /// `(cwd, context_fingerprint)` the live session was created for.
+    identity: Mutex<(String, String)>,
+    session_id: Mutex<Option<String>>,
+    /// Serialises prompts on this scope (FIFO); other scopes never wait
+    /// on it.
+    turn_lock: AsyncMutex<()>,
+    /// Serialises `session/new` / identity rotation for this scope.
+    establish_lock: AsyncMutex<()>,
+    /// Per-session caches (the global `Inner` copies mirror the most
+    /// recently established/updated session for the legacy readers).
+    models: Mutex<Value>,
+    config_options: Mutex<Value>,
+    /// Live chunk sink registered for this scope (see
+    /// `Acp::set_chunk_sink_scoped`); captured by each turn at start.
+    chunk_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+}
+
+impl SessionEntry {
+    fn new(scope: &SessionScope) -> Self {
+        Self {
+            key: scope.key(),
+            identity: Mutex::new((scope.cwd.clone(), scope.context_fingerprint.clone())),
+            session_id: Mutex::new(None),
+            turn_lock: AsyncMutex::new(()),
+            establish_lock: AsyncMutex::new(()),
+            models: Mutex::new(json!([])),
+            config_options: Mutex::new(json!([])),
+            chunk_sink: Mutex::new(None),
+        }
+    }
+
+    fn session_id(&self) -> Option<String> {
+        self.session_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// One in-flight prompt turn: its own chunk collection, sink and
+/// permission attribution, keyed in `Inner::active_turns_by_session` by
+/// ACP session id so updates and permission requests route here and
+/// nowhere else.
+struct TurnState {
+    key: ScopeKey,
+    context: TurnContext,
+    chunks: Mutex<Vec<String>>,
+    sink: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+}
+
+/// The agent's stdin, boxed so tests can install a duplex fake transport
+/// instead of a real process.
+type BoxedWriter = Box<dyn AsyncWrite + Send + Unpin>;
+
 struct Inner {
     child: Mutex<Option<Child>>,
-    stdin: AsyncMutex<Option<ChildStdin>>,
+    stdin: AsyncMutex<Option<BoxedWriter>>,
+    /// Serialises spawn + `initialize` so concurrent first turns in
+    /// different scopes share one process and one handshake.
+    start_lock: AsyncMutex<()>,
+    /// `initialize` completed for the current process generation.
+    initialized: AtomicBool,
+    /// The current process generation is believed alive (stdin open, no
+    /// EOF/shutdown seen for it).
+    process_alive: AtomicBool,
+    /// Bumped on every spawn and shutdown; a reader task only cleans up
+    /// state while its generation is still current, so a stale EOF can
+    /// never clear a restarted process's sessions.
+    process_gen: AtomicU64,
+    /// Read side held by every scoped operation (prompt, set-model,
+    /// ensure-session); the idle reaper takes the write side with
+    /// `try_write`, so it can never stop the agent under an operation
+    /// that is starting, and an operation that arrives during a stop
+    /// simply cold-starts after it.
+    ops_gate: RwLock<()>,
     pending: Mutex<HashMap<u64, oneshot::Sender<RpcResult>>>,
-    chunks: Mutex<Vec<String>>,
     next_id: AtomicU64,
-    session: AsyncMutex<Option<String>>,
+    /// Session pool by `(agent_id, thread_id)`.
+    sessions: Mutex<HashMap<ScopeKey, Arc<SessionEntry>>>,
+    /// ACP session id -> pool key, for permission routing when no turn
+    /// is active on that session.
+    session_index: Mutex<HashMap<String, ScopeKey>>,
+    /// In-flight turns by ACP session id (chunk + permission routing).
+    active_turns_by_session: Mutex<HashMap<String, Arc<TurnState>>>,
+    /// Legacy global caches: mirror of the most recently
+    /// established/updated session, for `models()` / `config_options()`.
     models: Mutex<Value>,
-    /// Raw `configOptions` from the live session (`session/new` response,
-    /// refreshed by every `session/set_config_option` reply). The full ACP
-    /// list, model included; the session-settings snapshot filters it.
     config_options: Mutex<Value>,
     last_error: Mutex<Option<String>>,
-    /// Live assistant text, forwarded per chunk while a turn runs (remote
-    /// streaming). `None` means the text is only collected for the reply.
-    /// The `u64` is the install generation (see `chunk_sink_seq`): the
-    /// turn that installed the sink owns a `ChunkSinkGuard` carrying the
-    /// same generation, so its cleanup can tell its own sink apart from
-    /// one a later turn installed over it.
+    /// Legacy global live chunk sink, used only by default-scope turns.
+    /// Named scopes register their own sink per entry
+    /// (`set_chunk_sink_scoped`) so concurrent turns cannot cross streams.
+    /// The `u64` is the install generation (see `chunk_sink_seq`).
     ///
     /// TODO(CR-032): this channel is unbounded, so a stalled or slow
     /// consumer lets queued chunks grow memory without limit for the
@@ -44,42 +197,37 @@ struct Inner {
     /// `install_chunk_sink` / `set_chunk_sink` API and every caller in
     /// the other crates, so it cannot land in this file alone.
     chunk_sink: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
-    /// Monotonic install counter for `chunk_sink`; every install (guarded
-    /// or legacy) takes a fresh generation, never reused.
     chunk_sink_seq: AtomicU64,
     /// Agent -> client `session/request_permission` calls held for the
     /// user (see `PendingRequest`); a call that is not held is answered
     /// `cancelled`, never auto-allowed. Keyed by the JSON
     /// rendering of the ACP request id.
     held_requests: Mutex<HashMap<String, PendingRequest>>,
-    /// Monotonic sequence for held requests (list order + question ids).
     held_seq: AtomicU64,
-    /// The turn a permission request belongs to, set by the chat path while
-    /// a turn runs so the read loop can attribute requests.
-    turn_context: Mutex<Option<TurnContext>>,
+    /// Permission attribution registered per scope by the chat path
+    /// (`set_turn_context`); a scoped turn also synthesises its own
+    /// context when none was registered, so attribution never depends on
+    /// a single global slot another turn could overwrite.
+    turn_contexts: Mutex<HashMap<ScopeKey, TurnContext>>,
+    /// Legacy single-slot context (default-scope turns and test support):
+    /// `set_turn_context` fills it, `clear_turn_context` clears it and
+    /// the per-scope entry it named — never another scope's.
+    legacy_turn_context: Mutex<Option<TurnContext>>,
+    /// Monotonic turn sequence for synthesised turn ids.
+    turn_seq: AtomicU64,
     /// Last time a team-protocol frame announced the approval / prompt
     /// capability: a request only pends while a client that serves the UI
     /// was seen recently (otherwise the turn would block for nobody).
     approval_seen: Mutex<Option<std::time::Instant>>,
     prompts_seen: Mutex<Option<std::time::Instant>>,
-    /// Lifecycle knobs (see `parse_warmup_enabled` / `parse_idle_timeout`):
-    /// whether the agent is warmed at boot, and how long it may sit idle
-    /// before the reaper stops it (`None` = never stops on its own).
     warmup_enabled: bool,
     idle_timeout: Option<Duration>,
-    /// Last time a session was established or a turn ended. `None` until
-    /// the agent first runs; the idle reaper only stops a session that
-    /// has been idle for the whole timeout.
     last_activity: Mutex<Option<Instant>>,
-    /// Turns currently inside `prompt_once`. The idle reaper never stops
-    /// the agent while one is in flight.
+    /// Turns currently inside a scoped prompt. The idle reaper never
+    /// stops the agent while one is in flight.
     active_turns: AtomicUsize,
-    /// An `ensure_session` is in progress right now.
-    establishing: AtomicBool,
-    /// The agent process was spawned at least once since host start.
-    /// Distinguishes "warming up" from "warm-up off / shut down idle":
-    /// with warm-up on and no spawn yet the agent is still starting,
-    /// with warm-up off (or after an idle stop) it is idle.
+    /// `ensure_session` calls in progress right now.
+    establishing: AtomicUsize,
     ever_started: AtomicBool,
     /// Tool-less profile generation (Bun `profileGeneration`): a
     /// disposable second agent process whose
@@ -89,18 +237,9 @@ struct Inner {
     /// does not hold is likewise answered `cancelled` — no instance
     /// ever auto-allows.
     profile_generation: bool,
-    /// Extra environment for the agent spawn (the profile instance
-    /// carries `OPENCODE_CONFIG_CONTENT`; the main instance is empty).
     extra_env: Vec<(String, String)>,
-    /// Disposable working directory of the profile instance: the spawn
-    /// runs with it as `current_dir`, so nothing the agent resolves
-    /// relative to its process cwd can land in the host's directory.
-    /// `None` on the main instance (spawn cwd unchanged).
     profile_cwd: Option<PathBuf>,
 }
-
-/// One option of a held `session/request_permission` call.
-#[derive(Clone)]
 pub struct PendingOption {
     pub option_id: String,
     pub name: String,
@@ -138,6 +277,9 @@ pub struct PendingRequest {
     pub thread_id: String,
     pub turn_id: String,
     pub cwd: String,
+    /// ACP session the request was raised on (scope routing for
+    /// cancel/reset/turn-end cleanup).
+    pub session_id: String,
     /// Raw `toolCall.kind` (`execute`, `edit`, ...).
     pub tool_kind: String,
     pub title: Option<String>,
@@ -225,26 +367,27 @@ pub fn parse_idle_timeout(value: Option<&str>) -> Option<Duration> {
     parse_idle_timeout_s(value).map(Duration::from_secs)
 }
 
-/// Guards `establishing`: set while an `ensure_session` is in progress,
-/// cleared on drop (every exit path, success or failure).
+/// Guards `establishing`: counted while an `ensure_session` is in
+/// progress (concurrent scopes establish concurrently), decremented
+/// on drop (every exit path, success or failure).
 struct EstablishingGuard<'a> {
-    flag: &'a AtomicBool,
+    flag: &'a AtomicUsize,
 }
 
 impl<'a> EstablishingGuard<'a> {
-    fn new(flag: &'a AtomicBool) -> Self {
-        flag.store(true, Ordering::SeqCst);
+    fn new(flag: &'a AtomicUsize) -> Self {
+        flag.fetch_add(1, Ordering::SeqCst);
         Self { flag }
     }
 }
 
 impl Drop for EstablishingGuard<'_> {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
+        self.flag.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Guards `active_turns`: counted while a `prompt_once` is in flight so
+/// Guards `active_turns`: counted while a scoped prompt is in flight so
 /// the idle reaper never stops the agent under a running turn.
 struct TurnGuard<'a> {
     count: &'a AtomicUsize,
@@ -385,10 +528,16 @@ impl Acp {
             inner: Arc::new(Inner {
                 child: Mutex::new(None),
                 stdin: AsyncMutex::new(None),
+                start_lock: AsyncMutex::new(()),
+                initialized: AtomicBool::new(false),
+                process_alive: AtomicBool::new(false),
+                process_gen: AtomicU64::new(0),
+                ops_gate: RwLock::new(()),
                 pending: Mutex::new(HashMap::new()),
-                chunks: Mutex::new(Vec::new()),
                 next_id: AtomicU64::new(1),
-                session: AsyncMutex::new(None),
+                sessions: Mutex::new(HashMap::new()),
+                session_index: Mutex::new(HashMap::new()),
+                active_turns_by_session: Mutex::new(HashMap::new()),
                 models: Mutex::new(json!([])),
                 config_options: Mutex::new(json!([])),
                 last_error: Mutex::new(None),
@@ -396,14 +545,16 @@ impl Acp {
                 chunk_sink_seq: AtomicU64::new(0),
                 held_requests: Mutex::new(HashMap::new()),
                 held_seq: AtomicU64::new(0),
-                turn_context: Mutex::new(None),
+                turn_contexts: Mutex::new(HashMap::new()),
+                legacy_turn_context: Mutex::new(None),
+                turn_seq: AtomicU64::new(0),
                 approval_seen: Mutex::new(None),
                 prompts_seen: Mutex::new(None),
                 warmup_enabled,
                 idle_timeout,
                 last_activity: Mutex::new(None),
                 active_turns: AtomicUsize::new(0),
-                establishing: AtomicBool::new(false),
+                establishing: AtomicUsize::new(0),
                 ever_started: AtomicBool::new(false),
                 profile_generation,
                 extra_env,
@@ -412,9 +563,6 @@ impl Acp {
             command,
         }
     }
-
-    /// Whether the host warms the agent at boot (`OPENBOT_HEADLESS_WARMUP`,
-    /// default on).
     pub fn warmup_enabled(&self) -> bool {
         self.inner.warmup_enabled
     }
@@ -437,7 +585,7 @@ impl Acp {
         if self.last_error().is_some() {
             return "failed";
         }
-        if self.inner.establishing.load(Ordering::SeqCst) {
+        if self.inner.establishing.load(Ordering::SeqCst) > 0 {
             return "starting";
         }
         if self.inner.warmup_enabled && !self.inner.ever_started.load(Ordering::SeqCst) {
@@ -461,6 +609,12 @@ impl Acp {
     /// `stdin`) `ensure_session` / `reset_state` use, so no turn can
     /// start mid-stop. The next turn cold-starts the agent transparently
     /// through `ensure_session`.
+    /// Stop the agent when it has been idle for the whole configured
+    /// timeout. Returns true when it stopped something. Never fires
+    /// without a timeout, without a live session in any scope, while a
+    /// turn is in flight, or while a scoped operation holds the ops
+    /// gate. The next turn in any scope cold-starts the agent
+    /// transparently through `ensure_session_scoped`.
     pub async fn shutdown_if_idle(&self) -> bool {
         let Some(timeout) = self.inner.idle_timeout else {
             return false;
@@ -468,14 +622,10 @@ impl Acp {
         if self.inner.active_turns.load(Ordering::SeqCst) > 0 {
             return false;
         }
-        if self.inner.establishing.load(Ordering::SeqCst) {
+        if self.inner.establishing.load(Ordering::SeqCst) > 0 {
             return false;
         }
-        let mut session = self.inner.session.lock().await;
-        if session.is_none() {
-            return false;
-        }
-        if self.inner.active_turns.load(Ordering::SeqCst) > 0 {
+        if !self.session_ready() {
             return false;
         }
         let idle = self
@@ -488,12 +638,23 @@ impl Acp {
         if !idle {
             return false;
         }
-        // Session lock held from here: `ensure_session` cannot start a
-        // turn under us, and `reset_state` takes the locks in this same
-        // order, so this cannot deadlock against it.
+        // Write side, try-only: a scoped operation starting right now
+        // wins and the reaper retries on its next tick; an operation
+        // arriving while the stop runs waits on the read side and then
+        // cold-starts. No turn can start mid-stop.
+        let Ok(_gate) = self.inner.ops_gate.try_write() else {
+            return false;
+        };
+        if self.inner.active_turns.load(Ordering::SeqCst) > 0 || !self.session_ready() {
+            return false;
+        }
         self.shutdown_now();
-        *session = None;
-        *self.inner.stdin.lock().await = None;
+        // Best effort: a write wedged on the dead agent's stdin may
+        // still hold the lock; the broken pipe ends it, and
+        // `ensure_started` re-checks liveness before reusing the slot.
+        if let Ok(mut stdin) = self.inner.stdin.try_lock() {
+            *stdin = None;
+        }
         if let Ok(mut models) = self.inner.models.lock() {
             *models = json!([]);
         }
@@ -505,24 +666,83 @@ impl Acp {
         true
     }
 
-    /// Non-blocking: a warm-up holding the session lock reads as "not ready".
+    /// Whether any scope has an established ACP session. Legacy readers
+    /// used this for "the agent is up"; with the pool it stays true
+    /// while at least one scope's session lives, even if the default
+    /// scope was reset.
     pub fn session_ready(&self) -> bool {
         self.inner
-            .session
-            .try_lock()
-            .map(|g| g.is_some())
+            .sessions
+            .lock()
+            .map(|sessions| sessions.values().any(|entry| entry.session_id().is_some()))
             .unwrap_or(false)
     }
 
-    /// Installs the live chunk sink for one turn and returns the guard
-    /// that owns it: hold the guard until the turn ends, on every exit
-    /// path. Dropping it clears the sink if it is still this turn's (see
-    /// `ChunkSinkGuard`), so an aborted turn cannot leave its sink — and
-    /// the delta forwarder waiting on it — behind for the next turn to
-    /// trip over. The sink gets the same text that goes into the final
-    /// reply, one ACP chunk at a time. Replacing a sink drops the old
-    /// sender, ending the previous turn's forwarder.
-    #[must_use = "dropping the guard clears the sink; hold it for the whole turn"]
+    /// Scopes with an established ACP session, sorted by
+    /// `(agent_id, thread_id)`. The legacy default scope appears as
+    /// `("", "")` while its session lives. Scopes whose entry exists
+    /// but whose session is still being established (or was rotated
+    /// away) are not listed.
+    pub fn active_scopes(&self) -> Vec<SessionScope> {
+        let mut scopes: Vec<SessionScope> = self
+            .inner
+            .sessions
+            .lock()
+            .map(|sessions| {
+                sessions
+                    .values()
+                    .filter(|entry| entry.session_id().is_some())
+                    .map(|entry| {
+                        let (cwd, context_fingerprint) = entry
+                            .identity
+                            .lock()
+                            .map(|identity| identity.clone())
+                            .unwrap_or_default();
+                        SessionScope {
+                            agent_id: entry.key.0.clone(),
+                            thread_id: entry.key.1.clone(),
+                            cwd,
+                            context_fingerprint,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        scopes.sort_by(|a, b| (&a.agent_id, &a.thread_id).cmp(&(&b.agent_id, &b.thread_id)));
+        scopes
+    }
+
+    /// The pool entry for a scope, creating it on first use. The entry
+    /// is keyed by `(agent_id, thread_id)` only; `cwd`/fingerprint
+    /// identity is checked at session-establish time.
+    fn entry_for(&self, scope: &SessionScope) -> Arc<SessionEntry> {
+        let mut sessions = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            sessions
+                .entry(scope.key())
+                .or_insert_with(|| Arc::new(SessionEntry::new(scope))),
+        )
+    }
+
+    /// Whether `entry` is still the pool's entry for its key (a
+    /// `reset_scope` may have dropped it while an operation was in
+    /// flight; such an operation must retry on the fresh entry instead
+    /// of prompting on an orphaned session).
+    fn entry_is_current(&self, entry: &Arc<SessionEntry>) -> bool {
+        self.inner
+            .sessions
+            .lock()
+            .map(|sessions| {
+                sessions
+                    .get(&entry.key)
+                    .is_some_and(|current| Arc::ptr_eq(current, entry))
+            })
+            .unwrap_or(false)
+    }
     pub fn install_chunk_sink(
         &self,
         sink: tokio::sync::mpsc::UnboundedSender<String>,
@@ -584,21 +804,71 @@ impl Acp {
 
     /// Attribute the running turn's permission requests (called by the
     /// chat path before `prompt`, cleared after it returns).
+    /// Attribute a scope's permission requests (called by the chat path
+    /// before prompting, cleared after). Registered under the context's
+    /// own `(agent_id, thread_id)`, so concurrent turns in other scopes
+    /// keep their own attribution; also fills the legacy single slot
+    /// that default-scope turns and test support read.
     pub fn set_turn_context(&self, context: TurnContext) {
-        if let Ok(mut slot) = self.inner.turn_context.lock() {
+        if let Ok(mut contexts) = self.inner.turn_contexts.lock() {
+            contexts.insert(
+                (context.agent_id.clone(), context.thread_id.clone()),
+                context.clone(),
+            );
+        }
+        if let Ok(mut slot) = self.inner.legacy_turn_context.lock() {
             *slot = Some(context);
         }
     }
 
+    /// Clear the legacy context slot and the per-scope entry it named.
+    /// Other scopes' contexts are untouched. A scoped turn that never
+    /// registered a context synthesises one from its scope, so clearing
+    /// here can never leave a later scoped turn unattributed.
     pub fn clear_turn_context(&self) {
-        if let Ok(mut slot) = self.inner.turn_context.lock() {
-            *slot = None;
+        let cleared = self
+            .inner
+            .legacy_turn_context
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(context) = cleared {
+            if let Ok(mut contexts) = self.inner.turn_contexts.lock() {
+                let key = (context.agent_id, context.thread_id);
+                // Only remove the entry if it is still the one this
+                // clear named; a newer turn on the same scope may have
+                // registered its own since.
+                if contexts
+                    .get(&key)
+                    .is_some_and(|current| current.turn_id == context.turn_id)
+                {
+                    contexts.remove(&key);
+                }
+            }
         }
     }
 
-    /// Record the capabilities a team-protocol frame announced: a
-    /// permission request only pends while a client that serves the
-    /// approval UI was seen recently.
+    /// Register (or clear, with `None`) the live chunk sink for one
+    /// scope. The scope's next turn captures it at prompt start and
+    /// streams only that session's chunks to it; concurrent turns in
+    /// other scopes use their own sinks (or the legacy global sink for
+    /// the default scope). The caller owns cleanup: clear it when the
+    /// turn ends, exactly like the legacy `set_chunk_sink`.
+    pub fn set_chunk_sink_scoped(
+        &self,
+        scope: &SessionScope,
+        sink: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) {
+        let entry = self.entry_for(scope);
+        let replaced = {
+            let mut slot = entry
+                .chunk_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *slot, sink)
+        };
+        drop(replaced);
+    }
     pub fn note_client_capabilities(&self, caps: &[&str]) {
         let now = std::time::Instant::now();
         if caps.contains(&"pending-approval-v1") {
@@ -653,17 +923,20 @@ impl Acp {
     }
 
     /// Test support (see `register_pending` for why this is plain
-    /// `pub` rather than `#[cfg(test)]` or a cargo feature): pretend a
-    /// session is live, no agent process spawned. Production code
-    /// must not call it.
+    /// `pub` rather than `#[cfg(test)]` or a cargo feature): pretend
+    /// the default scope's session is live, no agent process spawned.
+    /// Production code must not call it.
     pub async fn set_session_id_for_test(&self, session_id: &str) {
-        *self.inner.session.lock().await = Some(session_id.to_string());
+        let entry = self.entry_for(&default_scope(""));
+        *entry
+            .session_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session_id.to_string());
+        if let Ok(mut index) = self.inner.session_index.lock() {
+            index.insert(session_id.to_string(), entry.key.clone());
+        }
+        self.note_activity();
     }
-
-    /// Answer a held approval: accept picks the first `allow_once` (else
-    /// `allow_always`), decline the first `reject_once` (else
-    /// `reject_always`); no matching option cancels. Unknown ids and
-    /// question entries are not approvals.
     pub async fn respond_to_approval(
         &self,
         request_id: &Value,
@@ -726,12 +999,34 @@ impl Acp {
         }
         Ok(())
     }
-
-    /// Release every held request as `cancelled` (turn end).
+    /// Release the default scope's held requests as `cancelled`
+    /// (legacy turn end). Named scopes' held requests are *not*
+    /// touched: a legacy caller finishing its turn must not cancel a
+    /// permission another scope's turn is waiting on. Scoped callers
+    /// use `cancel_pending_scope`; a scoped prompt also releases its
+    /// own scope's held requests when it ends.
     pub async fn cancel_all_pending(&self) {
-        cancel_all_pending_entries(&self.inner).await;
+        let default_session = self
+            .inner
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&default_scope("").key()).cloned())
+            .and_then(|entry| entry.session_id());
+        cancel_pending_matching(&self.inner, |entry| {
+            default_session.as_deref() == Some(entry.session_id.as_str())
+        })
+        .await;
     }
 
+    /// Release one scope's held requests as `cancelled`
+    /// (`thread_id: None` = every thread of the agent).
+    pub async fn cancel_pending_scope(&self, agent_id: &str, thread_id: Option<&str>) {
+        cancel_pending_matching(&self.inner, |entry| {
+            entry.agent_id == agent_id && thread_id.is_none_or(|thread| entry.thread_id == thread)
+        })
+        .await;
+    }
     pub fn models(&self) -> Value {
         self.inner
             .models
@@ -740,8 +1035,10 @@ impl Acp {
             .unwrap_or(json!([]))
     }
 
-    /// Raw `configOptions` array of the live session (`[]` when no session
-    /// was created yet). Feed it to [`session_settings_snapshot`].
+    /// Raw `configOptions` array of the most recently
+    /// established/updated session (`[]` when no session was created
+    /// yet). Legacy reader; scoped callers use `config_options_scoped`.
+    /// Feed it to [`session_settings_snapshot`].
     pub fn config_options(&self) -> Value {
         self.inner
             .config_options
@@ -750,21 +1047,100 @@ impl Acp {
             .unwrap_or_else(|_| json!([]))
     }
 
-    fn store_config_options(&self, created_or_reply: &Value) {
+    /// The scope's own cached model list (`[]` when that scope has no
+    /// established session yet). Does not create the scope.
+    pub fn models_scoped(&self, scope: &SessionScope) -> Value {
+        self.inner
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&scope.key()).cloned())
+            .and_then(|entry| entry.models.lock().ok().map(|models| models.clone()))
+            .unwrap_or_else(|| json!([]))
+    }
+
+    /// The scope's own raw `configOptions` array (`[]` when that scope
+    /// has no established session yet). Does not create the scope.
+    pub fn config_options_scoped(&self, scope: &SessionScope) -> Value {
+        self.inner
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&scope.key()).cloned())
+            .and_then(|entry| {
+                entry
+                    .config_options
+                    .lock()
+                    .ok()
+                    .map(|options| options.clone())
+            })
+            .unwrap_or_else(|| json!([]))
+    }
+
+    /// Refresh the per-entry and legacy-global config-option caches
+    /// from a `session/new` / `session/set_config_option` reply.
+    fn store_config_options_for(&self, entry: &SessionEntry, created_or_reply: &Value) {
         if let Some(opts) = created_or_reply
             .get("configOptions")
             .and_then(Value::as_array)
         {
+            if let Ok(mut slot) = entry.config_options.lock() {
+                *slot = Value::Array(opts.clone());
+            }
             if let Ok(mut slot) = self.inner.config_options.lock() {
                 *slot = Value::Array(opts.clone());
             }
         }
     }
 
+    /// Spawn the agent process if needed and complete the one
+    /// `initialize` handshake for this process generation. Concurrent
+    /// callers serialise on `start_lock` only for spawn+handshake;
+    /// session creation and prompts afterwards are multiplexed.
     pub async fn ensure_started(&self) -> anyhow::Result<()> {
-        if self.inner.stdin.lock().await.is_some() {
+        if self.inner.process_alive.load(Ordering::SeqCst)
+            && self.inner.initialized.load(Ordering::SeqCst)
+        {
             return Ok(());
         }
+        let _start = self.inner.start_lock.lock().await;
+        if self.inner.process_alive.load(Ordering::SeqCst)
+            && self.inner.initialized.load(Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        if !self.inner.process_alive.load(Ordering::SeqCst) {
+            self.spawn_process().await?;
+        }
+        if !self.inner.initialized.load(Ordering::SeqCst) {
+            match self
+                .request_timeout(
+                    "initialize",
+                    Self::initialize_params(),
+                    Some(Duration::from_secs(60)),
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.inner.initialized.store(true, Ordering::SeqCst);
+                }
+                Err(error) => {
+                    // A process that cannot handshake is not reusable:
+                    // kill it so the next attempt cold-starts instead of
+                    // queueing behind a wedged generation. Sessions on
+                    // it never existed (initialize precedes session/new
+                    // for a fresh process), so no scope loses context.
+                    self.shutdown_now();
+                    anyhow::bail!("initialize failed: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Spawn the child and its reader task. Caller holds `start_lock`
+    /// and has checked the previous generation is not alive.
+    async fn spawn_process(&self) -> anyhow::Result<()> {
         let mut command = Command::new(&self.command);
         command
             .arg("acp")
@@ -772,15 +1148,9 @@ impl Acp {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        // Profile generation only: spawn isolation. The disposable
-        // process runs inside its tmp cwd, inherited config pointers
-        // are stripped so a host-level `OPENCODE_CONFIG` /
-        // `OPENCODE_CONFIG_DIR` cannot redirect the tool-less profile
-        // at some other config, and only the profile's own
-        // `OPENCODE_CONFIG_CONTENT` (in `extra_env`) is set. On Unix
-        // it also leads its own process group, so shutdown can kill
-        // grandchildren without signalling the host's group. The main
-        // instance is spawned exactly as before.
+        // Profile generation only: spawn isolation (see
+        // `new_profile_generation`). The main instance is spawned
+        // exactly as before.
         if self.inner.profile_generation {
             if let Some(cwd) = &self.inner.profile_cwd {
                 command.current_dir(cwd);
@@ -800,100 +1170,49 @@ impl Acp {
         self.inner.ever_started.store(true, Ordering::SeqCst);
         let stdout = child.stdout.take().expect("stdout");
         let stdin = child.stdin.take().expect("stdin");
-        *self.inner.child.lock().unwrap() = Some(child);
-        *self.inner.stdin.lock().await = Some(stdin);
+        let generation = self.inner.process_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.initialized.store(false, Ordering::SeqCst);
+        *self
+            .inner
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(child);
+        *self.inner.stdin.lock().await = Some(Box::new(stdin));
+        self.inner.process_alive.store(true, Ordering::SeqCst);
 
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let Ok(msg) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-
-                // Agent -> client request: answer it. The JSON-RPC id spaces are
-                // independent, so an id that also exists in `pending` (a
-                // `session/prompt` in flight) must never be resolved here — doing
-                // that answered our own call with `{}` and left the agent waiting.
-                if let (Some(method), Some(id)) = (
-                    msg.get("method").and_then(Value::as_str),
-                    msg.get("id").cloned(),
-                ) {
-                    // A permission request may pend for the user when a
-                    // capable client was seen recently; the reply then
-                    // comes from the respond route, expiry, or turn end.
-                    // Anything else — no capable client, no live
-                    // session/turn, a malformed or duplicate request,
-                    // or profile generation (which never pends) — is
-                    // answered `cancelled` on the spot, never
-                    // auto-allowed: no tool runs without the user's
-                    // answer.
-                    if method == "session/request_permission"
-                        && !inner.profile_generation
-                        && register_pending_request(&inner, msg.get("params"), id.clone())
-                    {
-                        continue;
-                    }
-                    let reply = agent_request_reply(method, id);
-                    let inner = Arc::clone(&inner);
-                    let method = method.to_string();
-                    tokio::spawn(async move {
-                        if let Err(error) = write_message(&inner, &reply).await {
-                            eprintln!("acp: cannot answer {method}: {error}");
+            // No read deadline, ever: a long turn with heartbeat
+            // updates (or silence) is not killed by the reader. Only
+            // EOF / a read error ends this loop, and that fails every
+            // waiter on this generation instead of leaving it hung.
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
                         }
-                    });
-                    continue;
-                }
-                if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                    if method == "session/update" {
-                        let kind = msg
-                            .pointer("/params/update/sessionUpdate")
-                            .and_then(Value::as_str);
-                        // Thoughts and user echoes share the `content.text` shape; only
-                        // the assistant's own message belongs in the reply.
-                        if matches!(kind, None | Some("agent_message_chunk")) {
-                            if let Some(text) = msg
-                                .pointer("/params/update/content/text")
-                                .and_then(Value::as_str)
-                            {
-                                if let Ok(mut c) = inner.chunks.lock() {
-                                    c.push(text.to_string());
-                                }
-                                // Poison recovery like the guard: a
-                                // poisoned sink mutex must not stop
-                                // streaming for every later turn. The
-                                // sender is cloned under the lock and
-                                // used outside it.
-                                let sink = inner
-                                    .chunk_sink
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .as_ref()
-                                    .map(|(_, tx)| tx.clone());
-                                if let Some(tx) = sink {
-                                    let _ = tx.send(text.to_string());
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                    let tx = inner.pending.lock().ok().and_then(|mut p| p.remove(&id));
-                    if let Some(tx) = tx {
-                        let out = if let Some(err) = msg.get("error") {
-                            Err(err.to_string())
-                        } else {
-                            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+                            continue;
                         };
-                        let _ = tx.send(out);
+                        if let Some(reply) = handle_agent_message(&inner, &msg) {
+                            // Answer off the read loop: a wedged stdin
+                            // must not stop chunk/response routing for
+                            // every other scope.
+                            let inner = Arc::clone(&inner);
+                            tokio::spawn(async move {
+                                if let Err(error) = write_message(&inner, &reply).await {
+                                    eprintln!("acp: cannot answer agent request: {error}");
+                                }
+                            });
+                        }
                     }
+                    Ok(None) | Err(_) => break,
                 }
             }
+            handle_process_eof(&inner, generation);
         });
         Ok(())
     }
@@ -902,7 +1221,24 @@ impl Acp {
         write_message(&self.inner, msg).await
     }
 
+    /// Legacy request with a whole-second deadline. Scoped prompt
+    /// turns use `request_timeout` directly so `None` stays uncapped.
     pub async fn request(&self, method: &str, params: Value, timeout_s: u64) -> RpcResult {
+        self.request_timeout(method, params, Some(Duration::from_secs(timeout_s)))
+            .await
+    }
+
+    /// One multiplexed JSON-RPC request: fresh id, own waiter, routed
+    /// back by id however many scopes share the process. `timeout:
+    /// None` waits without a hard cap (the waiter still wakes on EOF,
+    /// shutdown, or the caller's future being dropped — dropping the
+    /// future removes the waiter instead of leaking it).
+    async fn request_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> RpcResult {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.inner
@@ -910,78 +1246,172 @@ impl Acp {
             .lock()
             .map_err(|e| e.to_string())?
             .insert(id, tx);
+        // Removes the waiter on every exit path (timeout, write
+        // failure, caller abort); a no-op once the reader took it.
+        let _waiter = PendingWaiterGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        };
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(e) = self.write(&msg).await {
             return Err(e.to_string());
         }
-        match tokio::time::timeout(std::time::Duration::from_secs(timeout_s), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("agent closed the connection".into()),
-            Err(_) => {
-                if let Ok(mut p) = self.inner.pending.lock() {
-                    p.remove(&id);
+        let received = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, rx).await {
+                Ok(received) => received,
+                Err(_) => {
+                    return Err(format!("{method} timed out after {limit:?}"));
                 }
-                Err(format!("{method} timed out after {timeout_s}s"))
-            }
+            },
+            None => rx.await,
+        };
+        match received {
+            Ok(result) => result,
+            Err(_) => Err("agent closed the connection".into()),
         }
     }
 
-    /// Drops the ACP session so the next prompt starts a fresh context
-    /// (`POST /v1/agent-context/clear`, the app's "new chat"). Held
-    /// permission requests are released as `cancelled` first: dropping the
-    /// session ends every turn on it, so no turn may stay blocked on an
-    /// answer that will never come.
-    pub async fn reset_session(&self) {
-        self.cancel_all_pending().await;
-        let mut guard = self.inner.session.lock().await;
-        *guard = None;
+    /// Drops one scope's ACP session so its next prompt starts a fresh
+    /// context. `thread_id: None` resets every thread of the agent.
+    /// Only the named scope(s) are affected: their held permission
+    /// requests are released as `cancelled`, a `session/cancel` notice
+    /// stops a turn still running on them, and the pool entry is
+    /// dropped (an in-flight prompt on it finishes as cancelled/error
+    /// and its cleanup cannot disturb the fresh entry a later prompt
+    /// creates). Other scopes keep their sessions, turns and held
+    /// requests.
+    pub async fn reset_scope(&self, agent_id: &str, thread_id: Option<&str>) {
+        let removed: Vec<Arc<SessionEntry>> = {
+            let mut sessions = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let keys: Vec<ScopeKey> = sessions
+                .keys()
+                .filter(|(agent, thread)| {
+                    agent == agent_id && thread_id.is_none_or(|wanted| thread == wanted)
+                })
+                .cloned()
+                .collect();
+            keys.iter().filter_map(|key| sessions.remove(key)).collect()
+        };
+        if let Ok(mut contexts) = self.inner.turn_contexts.lock() {
+            contexts.retain(|(agent, thread), _| {
+                !(agent == agent_id && thread_id.is_none_or(|wanted| thread == wanted))
+            });
+        }
+        if agent_id.is_empty() && thread_id.is_none_or(|thread| thread.is_empty()) {
+            if let Ok(mut slot) = self.inner.legacy_turn_context.lock() {
+                *slot = None;
+            }
+        }
+        let mut session_ids = Vec::new();
+        for entry in &removed {
+            if let Some(session_id) = entry.session_id() {
+                session_ids.push(session_id);
+            }
+        }
+        if let Ok(mut index) = self.inner.session_index.lock() {
+            for session_id in &session_ids {
+                index.remove(session_id);
+            }
+        }
+        for session_id in &session_ids {
+            self.send_session_cancel(session_id).await;
+        }
+        cancel_pending_matching(&self.inner, |entry| {
+            session_ids.iter().any(|id| id == &entry.session_id)
+                || (entry.agent_id == agent_id
+                    && thread_id.is_none_or(|thread| entry.thread_id == thread))
+        })
+        .await;
     }
 
-    /// Ask the agent to stop the running turn (`session/cancel` notification,
-    /// ACP v1). Returns false when no session is known yet or the notice could
-    /// not be written — the caller must not treat that as "turn stopped".
-    ///
-    /// Never queues behind a session being established: `ensure_session` holds
-    /// this lock while it may be waiting on the agent to start, and a deadline
-    /// handler that blocks here could never reach its kill path. No session
-    /// means no running turn to cancel.
+    /// Legacy reset: drops only the default scope's session
+    /// (`POST /v1/agent-context/clear`, the app's "new chat"). Named
+    /// scopes are not sabotaged; callers that own a named scope must
+    /// migrate to `reset_scope`.
+    pub async fn reset_session(&self) {
+        self.reset_scope("", Some("")).await;
+    }
+
+    /// Ask the agent to stop the running turn(s) of one scope
+    /// (`session/cancel` notification, ACP v1; `thread_id: None` =
+    /// every thread of the agent). Returns true when at least one
+    /// cancel notice was written; false when the scope has no known
+    /// session or the notice could not be written — the caller must
+    /// not treat false as "turn stopped". Other scopes' turns and held
+    /// requests are untouched.
+    pub async fn cancel_scope(&self, agent_id: &str, thread_id: Option<&str>) -> bool {
+        let entries: Vec<Arc<SessionEntry>> = self
+            .inner
+            .sessions
+            .lock()
+            .map(|sessions| {
+                sessions
+                    .values()
+                    .filter(|entry| {
+                        entry.key.0 == agent_id
+                            && thread_id.is_none_or(|thread| entry.key.1 == thread)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut sent_any = false;
+        let mut session_ids = Vec::new();
+        for entry in &entries {
+            if let Some(session_id) = entry.session_id() {
+                if self.send_session_cancel(&session_id).await {
+                    sent_any = true;
+                }
+                session_ids.push(session_id);
+            }
+        }
+        // A stopped turn must not leave its permission request
+        // hanging: the agent's blocked tool call gets `cancelled` so
+        // it can finish stopping. Only this scope's requests (matched
+        // by session, or by agent/thread for a held request whose
+        // session was already rotated away). The legacy default scope
+        // matches by session only, since its turns carry the real
+        // agent/thread in their context.
+        cancel_pending_matching(&self.inner, |entry| {
+            session_ids.iter().any(|id| id == &entry.session_id)
+                || (!agent_id.is_empty()
+                    && entry.agent_id == agent_id
+                    && thread_id.is_none_or(|thread| entry.thread_id == thread))
+        })
+        .await;
+        sent_any
+    }
+
+    /// Legacy cancel: stops only the default scope's turn. A named
+    /// scope's running turn is deliberately not reachable from here;
+    /// its owner must call `cancel_scope`.
     pub async fn cancel(&self) -> bool {
-        let session = match self.inner.session.try_lock() {
-            Ok(guard) => guard.clone(),
-            Err(_) => return false,
-        };
-        let Some(session) = session else {
-            return false;
-        };
+        self.cancel_scope("", Some("")).await
+    }
+
+    /// One bounded `session/cancel` write. Bounded because a wedged
+    /// agent that stopped reading stdin must not park the cancel/reset
+    /// path behind a full pipe; cancelling a write mid-line can leave
+    /// a partial frame, which only happens when the agent is already
+    /// not reading.
+    async fn send_session_cancel(&self, session_id: &str) -> bool {
         let notice = json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
-            "params": { "sessionId": session },
+            "params": { "sessionId": session_id },
         });
-        // Bounded write: a wedged agent that stopped reading stdin
-        // must not park the worker/reset path behind a full pipe.
-        // Cancelling a write mid-line can leave a partial frame in
-        // the pipe; that only happens when the agent is already not
-        // reading, and the caller's kill path is what follows.
-        let sent = match write_message_timeout(&self.inner, &notice, CANCEL_WRITE_TIMEOUT).await {
+        match write_message_timeout(&self.inner, &notice, CANCEL_WRITE_TIMEOUT).await {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("acp: session/cancel write failed: {e}");
                 false
             }
-        };
-        // A stopped turn must not leave a permission request hanging: the
-        // agent's blocked tool call gets `cancelled` so it can finish
-        // stopping.
-        self.cancel_all_pending().await;
-        sent
+        }
     }
-
-    /// Parameters for the ACP `initialize` request. The client advertises no
-    /// capabilities on purpose: the host answers `session/request_permission`
-    /// (held for the user, else `cancelled`) but implements no
-    /// `fs`/`terminal` client methods, so advertising them would make the
-    /// agent call methods that answer -32601 (method not found).
     fn initialize_params() -> Value {
         json!({
             "protocolVersion": 1,
@@ -997,24 +1427,109 @@ impl Acp {
         json!({ "cwd": cwd, "mcpServers": [] })
     }
 
+    /// Legacy ensure: the default scope's session for `cwd`. A `cwd`
+    /// change rotates the default session (cwd is part of the scope
+    /// identity); named scopes are unaffected.
     pub async fn ensure_session(&self, cwd: &str) -> anyhow::Result<String> {
-        let mut guard = self.inner.session.lock().await;
-        if let Some(id) = guard.as_ref() {
-            return Ok(id.clone());
+        let _gate = self.inner.ops_gate.read().await;
+        let scope = default_scope(cwd);
+        let (_, session_id) = self.ensure_session_scoped(&scope).await?;
+        Ok(session_id)
+    }
+
+    /// The scope's live ACP session, creating or rotating it as
+    /// needed. Concurrent scopes create their sessions concurrently
+    /// (multiplexed `session/new`); the same scope serialises on its
+    /// establish lock. Retries on a fresh pool entry when a
+    /// `reset_scope` dropped the entry mid-establish, cancelling the
+    /// orphaned session instead of prompting on it.
+    async fn ensure_session_scoped(
+        &self,
+        scope: &SessionScope,
+    ) -> anyhow::Result<(Arc<SessionEntry>, String)> {
+        loop {
+            let entry = self.entry_for(scope);
+            let session_id = self.establish_session(&entry, scope).await?;
+            if self.entry_is_current(&entry) {
+                return Ok((entry, session_id));
+            }
+            // Reset while establishing: this session belongs to no
+            // pool entry any more. Cancel it and retry fresh.
+            self.send_session_cancel(&session_id).await;
+            if let Ok(mut index) = self.inner.session_index.lock() {
+                index.remove(&session_id);
+            }
         }
-        // Held for the whole establish: `agent_state` reads it as
-        // "starting", and the idle reaper will not stop the agent under us.
+    }
+
+    /// Establish (or reuse/rotate) `entry`'s session for `scope`.
+    /// Caller does not hold the entry's turn lock; identity rotation
+    /// therefore only happens between turns for prompt callers (they
+    /// hold the turn lock), while a set-model/config caller may rotate
+    /// a session whose turn is running if it presents a new identity —
+    /// presenting a new fingerprint *is* the invalidation request.
+    async fn establish_session(
+        &self,
+        entry: &Arc<SessionEntry>,
+        scope: &SessionScope,
+    ) -> anyhow::Result<String> {
+        let _establish = entry.establish_lock.lock().await;
+        let identity_matches = entry
+            .identity
+            .lock()
+            .map(|identity| identity.0 == scope.cwd && identity.1 == scope.context_fingerprint)
+            .unwrap_or(false);
+        if !identity_matches {
+            // Identity changed: rotate this scope only. The old
+            // session is abandoned (cancelled best-effort) and its
+            // held requests released; no other scope is touched.
+            let old_session = entry
+                .session_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Ok(mut identity) = entry.identity.lock() {
+                *identity = (scope.cwd.clone(), scope.context_fingerprint.clone());
+            }
+            if let Ok(mut models) = entry.models.lock() {
+                *models = json!([]);
+            }
+            if let Ok(mut options) = entry.config_options.lock() {
+                *options = json!([]);
+            }
+            if let Some(old_session) = old_session {
+                if let Ok(mut index) = self.inner.session_index.lock() {
+                    index.remove(&old_session);
+                }
+                self.send_session_cancel(&old_session).await;
+                cancel_pending_matching(&self.inner, |held| held.session_id == old_session).await;
+            }
+        }
+        if let Some(session_id) = entry.session_id() {
+            if self.inner.process_alive.load(Ordering::SeqCst) {
+                return Ok(session_id);
+            }
+            // Process died under this session (EOF cleanup may not
+            // have run yet): the id is stale, fall through and
+            // re-establish on the new process.
+            *entry
+                .session_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            if let Ok(mut index) = self.inner.session_index.lock() {
+                index.remove(&session_id);
+            }
+        }
         let _establishing = EstablishingGuard::new(&self.inner.establishing);
         self.ensure_started().await?;
-        self.request("initialize", Self::initialize_params(), 60)
-            .await
-            .map_err(|e| anyhow::anyhow!("initialize failed: {e}"))?;
-
         let created = self
-            .request("session/new", Self::session_new_params(cwd), 120)
+            .request_timeout(
+                "session/new",
+                Self::session_new_params(&scope.cwd),
+                Some(Duration::from_secs(120)),
+            )
             .await
             .map_err(|e| anyhow::anyhow!("session/new failed: {e}"))?;
-
         let id = created
             .get("sessionId")
             .and_then(Value::as_str)
@@ -1023,54 +1538,49 @@ impl Acp {
         if id.is_empty() {
             anyhow::bail!("session/new returned no sessionId: {created}");
         }
-        // Keep the full config-option list: the session-settings routes read
-        // their snapshot from it and `set_config_option` refreshes it.
-        self.store_config_options(&created);
-        // The Bun host exposes `models`; the ACP agent we run reports the model
-        // list as the `model` config option instead. Normalise both shapes.
-        let mut models = created.get("models").cloned();
-        if models.is_none() {
-            if let Some(opts) = created.get("configOptions").and_then(Value::as_array) {
-                if let Some(model) = opts
-                    .iter()
-                    .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
-                {
-                    let available: Vec<Value> = model
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .map(|list| {
-                            list.iter()
-                                .filter_map(|o| {
-                                    let value = o.get("value")?.as_str()?;
-                                    let name =
-                                        o.get("name").and_then(Value::as_str).unwrap_or(value);
-                                    Some(json!({ "modelId": value, "name": name }))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let current = model.get("currentValue").cloned().unwrap_or(Value::Null);
-                    models =
-                        Some(json!({ "availableModels": available, "currentModelId": current }));
-                }
+        self.store_config_options_for(entry, &created);
+        // The Bun host exposes `models`; the ACP agent we run reports
+        // the model list as the `model` config option instead.
+        // Normalise both shapes.
+        if let Some(models) = normalise_models(&created) {
+            if let Ok(mut slot) = entry.models.lock() {
+                *slot = models.clone();
+            }
+            if let Ok(mut slot) = self.inner.models.lock() {
+                *slot = models;
             }
         }
-        if let Some(models) = models {
-            *self.inner.models.lock().unwrap() = models;
+        *entry
+            .session_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.clone());
+        if let Ok(mut index) = self.inner.session_index.lock() {
+            index.insert(id.clone(), entry.key.clone());
         }
-        *guard = Some(id.clone());
         self.set_error(None);
         self.note_activity();
         Ok(id)
     }
 
-    pub async fn set_model(&self, value: &str, cwd: &str) -> anyhow::Result<Value> {
-        let session = self.ensure_session(cwd).await?;
+    /// Set the model on the scope's session (`session/set_config_option`
+    /// with `configId: "model"`), creating the session first if needed.
+    /// Does not take the scope's turn lock: it may land while a turn is
+    /// running on that session, and whether it affects that turn is the
+    /// agent's semantics — callers that need next-turn-only semantics
+    /// set the model before prompting (or fold it into the scope's
+    /// context fingerprint, which rotates the session between turns).
+    pub async fn set_model_scoped(
+        &self,
+        scope: &SessionScope,
+        value: &str,
+    ) -> anyhow::Result<Value> {
+        let _gate = self.inner.ops_gate.read().await;
+        let (entry, session) = self.ensure_session_scoped(scope).await?;
         let result = self
-            .request(
+            .request_timeout(
                 "session/set_config_option",
                 json!({ "sessionId": session, "configId": "model", "value": value }),
-                60,
+                Some(Duration::from_secs(60)),
             )
             .await
             .map_err(|e| anyhow::anyhow!("set model failed: {e}"))?;
@@ -1083,148 +1593,406 @@ impl Acp {
         if !model_accepted(&result, value) {
             anyhow::bail!("set model not accepted: asked {value}, reply {result}");
         }
-        if let Ok(mut models) = self.inner.models.lock() {
-            if let Some(obj) = models.as_object_mut() {
-                obj.insert("currentModelId".into(), json!(value));
+        for slot in [&entry.models, &self.inner.models] {
+            if let Ok(mut models) = slot.lock() {
+                if let Some(obj) = models.as_object_mut() {
+                    obj.insert("currentModelId".into(), json!(value));
+                }
             }
         }
-        self.store_config_options(&result);
+        self.store_config_options_for(&entry, &result);
         Ok(result)
     }
 
-    /// Apply one session config option (`session/set_config_option`) and
-    /// refresh the cached raw list from the reply. Boolean options carry an
-    /// explicit `"type": "boolean"` marker, mirroring the Bun host.
-    pub async fn set_config_option(
+    /// Legacy set-model on the default scope.
+    pub async fn set_model(&self, value: &str, cwd: &str) -> anyhow::Result<Value> {
+        self.set_model_scoped(&default_scope(cwd), value).await
+    }
+
+    /// Apply one string session config option on the scope's session
+    /// and refresh the cached raw list from the reply. (Boolean
+    /// options keep the legacy `set_config_option` path, which carries
+    /// the explicit `"type": "boolean"` marker mirroring the Bun host.)
+    pub async fn set_config_option_scoped(
         &self,
+        scope: &SessionScope,
+        option_id: &str,
+        value: &Value,
+    ) -> anyhow::Result<Value> {
+        self.set_config_option_value(scope, option_id, value).await
+    }
+
+    async fn set_config_option_value(
+        &self,
+        scope: &SessionScope,
         config_id: &str,
         value: &Value,
-        cwd: &str,
     ) -> anyhow::Result<Value> {
-        let session = self.ensure_session(cwd).await?;
+        let _gate = self.inner.ops_gate.read().await;
+        let (entry, session) = self.ensure_session_scoped(scope).await?;
         let params = if value.is_boolean() {
             json!({ "sessionId": session, "configId": config_id, "value": value, "type": "boolean" })
         } else {
             json!({ "sessionId": session, "configId": config_id, "value": value })
         };
         let result = self
-            .request("session/set_config_option", params, 60)
+            .request_timeout(
+                "session/set_config_option",
+                params,
+                Some(Duration::from_secs(60)),
+            )
             .await
             .map_err(|e| anyhow::anyhow!("set_config_option {config_id} failed: {e}"))?;
-        self.store_config_options(&result);
+        self.store_config_options_for(&entry, &result);
         Ok(result)
     }
 
-    /// One prompt turn, with one restart-and-retry when the agent transport died
-    /// (a killed `opencode` leaves a broken pipe behind).
-    pub async fn prompt(
+    /// Legacy set-config-option on the default scope.
+    pub async fn set_config_option(
         &self,
-        text: &str,
+        config_id: &str,
+        value: &Value,
         cwd: &str,
-        timeout_s: u64,
+    ) -> anyhow::Result<Value> {
+        self.set_config_option_value(&default_scope(cwd), config_id, value)
+            .await
+    }
+
+    /// One scoped prompt turn. Concurrent turns in different scopes
+    /// multiplex on the one agent process; turns in the same scope
+    /// queue FIFO on that scope's turn lock.
+    ///
+    /// `prompt` accepts:
+    /// * a JSON string — converted to one `{type: "text", text}` block;
+    /// * an array of ACP content blocks, passed through verbatim
+    ///   (text, image `{type: "image", data, mimeType}`, resource, ...);
+    /// * a single content-block object — wrapped into a one-block array.
+    /// Anything else (number, bool, null, empty array) is an error
+    /// before anything is sent.
+    ///
+    /// `timeout: None` means no hard cap: the turn runs until the agent
+    /// answers, the scope is cancelled/reset, the process dies, or the
+    /// caller drops the future (which cancels the turn on its session).
+    /// `timeout: Some(d)` caps only this turn: on expiry the scope's
+    /// session is cancelled and invalidated (the next prompt on the
+    /// scope starts fresh, since the agent may still be winding the
+    /// cancelled turn down) and an error is returned; other scopes are
+    /// untouched and the process is not restarted.
+    ///
+    /// One restart-and-retry is kept for transport death (a killed
+    /// agent leaves a broken pipe), but only when restarting cannot
+    /// sabotage another scope: the process is already dead, or no
+    /// other scope has an active turn or an established session. Note
+    /// the inherited caveat: if the transport died after the agent ran
+    /// tools but before it answered, the retry re-sends the prompt.
+    pub async fn prompt_scoped(
+        &self,
+        scope: &SessionScope,
+        prompt: Value,
+        timeout: Option<Duration>,
     ) -> anyhow::Result<(String, String)> {
-        match self.prompt_once(text, cwd, timeout_s).await {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                let msg = e.to_string();
-                let transport = msg.contains("Broken pipe")
-                    || msg.contains("closed the connection")
-                    || msg.contains("agent not running")
-                    || msg.contains("initialize failed")
-                    || msg.contains("session/new failed");
-                if !transport {
-                    return Err(e);
+        let blocks = normalise_prompt_blocks(prompt)?;
+        let _gate = self.inner.ops_gate.read().await;
+        match self.prompt_scoped_once(scope, &blocks, timeout).await {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let message = error.to_string();
+                if !is_transport_failure(&message) {
+                    return Err(error);
                 }
-                eprintln!("agent transport failed ({msg}); restarting the agent and retrying once");
+                if !self.should_restart_for_retry(scope) {
+                    eprintln!(
+                        "agent transport failed ({message}); not restarting: other scopes are live"
+                    );
+                    return Err(error);
+                }
+                eprintln!(
+                    "agent transport failed ({message}); restarting the agent and retrying once"
+                );
                 self.reset_state().await;
-                self.prompt_once(text, cwd, timeout_s)
+                self.prompt_scoped_once(scope, &blocks, timeout)
                     .await
                     .map_err(|e2| anyhow::anyhow!("prompt failed after restart: {e2}"))
             }
         }
     }
 
-    async fn prompt_once(
+    /// Legacy prompt on the default scope, with an explicit
+    /// whole-second cap (the historical contract). New callers that
+    /// want no cap use `prompt_scoped(.., None)`.
+    pub async fn prompt(
         &self,
         text: &str,
         cwd: &str,
         timeout_s: u64,
     ) -> anyhow::Result<(String, String)> {
-        // Counted for the whole turn so the idle reaper never stops the
-        // agent under a running prompt (including the cold start above).
+        self.prompt_scoped(
+            &default_scope(cwd),
+            Value::String(text.to_string()),
+            Some(Duration::from_secs(timeout_s)),
+        )
+        .await
+    }
+
+    /// Whether a transport-failure retry may restart the process
+    /// without sabotaging another scope (see `prompt_scoped`).
+    fn should_restart_for_retry(&self, scope: &SessionScope) -> bool {
+        let other_active = self
+            .inner
+            .active_turns_by_session
+            .lock()
+            .map(|turns| turns.values().any(|turn| turn.key != scope.key()))
+            .unwrap_or(false);
+        let other_established = self
+            .inner
+            .sessions
+            .lock()
+            .map(|sessions| {
+                sessions
+                    .values()
+                    .any(|entry| entry.key != scope.key() && entry.session_id().is_some())
+            })
+            .unwrap_or(false);
+        restart_is_safe(
+            self.inner.process_alive.load(Ordering::SeqCst),
+            other_active,
+            other_established,
+        )
+    }
+
+    async fn prompt_scoped_once(
+        &self,
+        scope: &SessionScope,
+        blocks: &Value,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<(String, String)> {
+        // Counted for the whole turn so the idle reaper never stops
+        // the agent under a running prompt (including cold start).
         let _turn = TurnGuard::new(&self.inner.active_turns);
-        let session = self.ensure_session(cwd).await?;
-        if let Ok(mut c) = self.inner.chunks.lock() {
-            c.clear();
+        loop {
+            let entry = self.entry_for(scope);
+            // Same-scope FIFO; other scopes never wait here.
+            let _turn_lock = entry.turn_lock.lock().await;
+            if !self.entry_is_current(&entry) {
+                // Reset while queued: retry on the fresh entry.
+                continue;
+            }
+            let session = self.establish_session(&entry, scope).await?;
+            if !self.entry_is_current(&entry) {
+                self.send_session_cancel(&session).await;
+                if let Ok(mut index) = self.inner.session_index.lock() {
+                    index.remove(&session);
+                }
+                continue;
+            }
+            return self
+                .run_turn(scope, &entry, &session, blocks, timeout)
+                .await;
         }
-        let started = std::time::Instant::now();
+    }
+
+    /// The prompt request itself, with this turn's own chunk/sink/
+    /// context registration. Caller holds the scope's turn lock and
+    /// the ops gate.
+    async fn run_turn(
+        &self,
+        scope: &SessionScope,
+        entry: &Arc<SessionEntry>,
+        session: &str,
+        blocks: &Value,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<(String, String)> {
+        let context = self.resolve_turn_context(scope);
+        let sink = if scope.is_default() {
+            // Legacy turns stream through the global sink; a sink
+            // registered for the default scope explicitly wins.
+            entry
+                .chunk_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .or_else(|| {
+                    self.inner
+                        .chunk_sink
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_ref()
+                        .map(|(_, tx)| tx.clone())
+                })
+        } else {
+            entry
+                .chunk_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+        let turn = Arc::new(TurnState {
+            key: scope.key(),
+            context,
+            chunks: Mutex::new(Vec::new()),
+            sink,
+        });
+        {
+            let mut turns = self
+                .inner
+                .active_turns_by_session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if turns.contains_key(session) {
+                // Two scopes sharing one ACP session id would mix
+                // chunks and permissions; refuse instead of guessing.
+                anyhow::bail!("acp session {session} already has an active turn");
+            }
+            turns.insert(session.to_string(), Arc::clone(&turn));
+        }
+        // Unregisters the turn on every exit; if the future is dropped
+        // mid-turn (caller abort), it also cancels the turn on its
+        // session so the next same-scope prompt does not race a zombie.
+        let mut registration = TurnRegistrationGuard {
+            inner: Arc::clone(&self.inner),
+            session_id: session.to_string(),
+            turn: Arc::clone(&turn),
+            completed: false,
+        };
+        let started = Instant::now();
         let result = self
-            .request(
+            .request_timeout(
                 "session/prompt",
-                json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }),
-                timeout_s,
+                json!({ "sessionId": session, "prompt": blocks }),
+                timeout,
             )
             .await;
-        let reply = self
-            .inner
+        registration.completed = true;
+        drop(registration);
+        // The turn is over either way: release only this scope's held
+        // requests (a stray held call must not block the next turn),
+        // and restart the idle clock.
+        cancel_pending_matching(&self.inner, |held| held.session_id == session).await;
+        self.note_activity();
+        let reply = turn
             .chunks
             .lock()
-            .map(|c| c.join(""))
+            .map(|chunks| chunks.join(""))
             .unwrap_or_default();
-        // The turn is over either way: the agent was just active, so the
-        // idle clock restarts here, not at the next session establish.
-        self.note_activity();
         match result {
-            Ok(v) => {
-                let stop = v
+            Ok(value) => {
+                let stop = value
                     .get("stopReason")
                     .and_then(Value::as_str)
                     .unwrap_or("end_turn")
                     .to_string();
                 Ok((reply, stop))
             }
-            Err(e) => anyhow::bail!(
-                "prompt failed after {:.1}s: {e}",
-                started.elapsed().as_secs_f32()
-            ),
+            Err(error) => {
+                if error.contains("timed out") {
+                    // Explicit caller cap hit: cancel and invalidate
+                    // only this scope's session (see `prompt_scoped`).
+                    self.send_session_cancel(session).await;
+                    if entry.session_id().as_deref() == Some(session) {
+                        *entry
+                            .session_id
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                        if let Ok(mut index) = self.inner.session_index.lock() {
+                            index.remove(session);
+                        }
+                    }
+                }
+                anyhow::bail!(
+                    "prompt failed after {:.1}s: {error}",
+                    started.elapsed().as_secs_f32()
+                )
+            }
         }
     }
 
-    /// Take the child out and clear everything that refers to it.
-    /// Shared by `shutdown_now` / `shutdown_and_wait`.
-    fn take_child_for_shutdown(&self) -> Option<Child> {
-        // Take the child out of the std mutex before doing anything: a
-        // std::sync::MutexGuard is not Send and would make every caller's
-        // future non-Send (the handler then fails to satisfy axum's Handler).
+    /// Permission attribution for a turn: the context registered for
+    /// the scope (or the legacy slot for the default scope), else one
+    /// synthesised from the scope itself.
+    fn resolve_turn_context(&self, scope: &SessionScope) -> TurnContext {
+        if let Ok(contexts) = self.inner.turn_contexts.lock() {
+            if let Some(context) = contexts.get(&scope.key()) {
+                return context.clone();
+            }
+        }
+        if scope.is_default() {
+            if let Ok(slot) = self.inner.legacy_turn_context.lock() {
+                if let Some(context) = slot.as_ref() {
+                    return context.clone();
+                }
+            }
+        }
+        let seq = self.inner.turn_seq.fetch_add(1, Ordering::SeqCst);
+        TurnContext {
+            agent_id: scope.agent_id.clone(),
+            thread_id: scope.thread_id.clone(),
+            turn_id: format!("acp-turn-{seq}"),
+            cwd: scope.cwd.clone(),
+        }
+    }
+    /// Clear everything that refers to the current process generation
+    /// and take the child out. Dropping the pending senders wakes
+    /// every waiter with "agent closed the connection" instead of
+    /// leaving it hung; sessions, active-turn registrations and held
+    /// requests belong to the dead process and go with it.
+    /// `full` (shutdown) also drops the legacy chunk sink and turn
+    /// contexts; a transport restart keeps them so the retried turn
+    /// keeps streaming and its attribution.
+    fn take_child_for_shutdown(&self, full: bool) -> Option<Child> {
+        self.inner.process_alive.store(false, Ordering::SeqCst);
+        self.inner.initialized.store(false, Ordering::SeqCst);
+        // Invalidate the generation so the reader's EOF cleanup for
+        // the old process cannot clear a restarted one's state.
+        self.inner.process_gen.fetch_add(1, Ordering::SeqCst);
         let child = self
             .inner
             .child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Ok(mut p) = self.inner.pending.lock() {
-            p.clear();
+        if let Ok(mut pending) = self.inner.pending.lock() {
+            pending.clear();
         }
-        // The dead agent cannot answer anything: drop held requests and
-        // the turn they belonged to.
         if let Ok(mut held) = self.inner.held_requests.lock() {
             held.clear();
         }
-        if let Ok(mut turn) = self.inner.turn_context.lock() {
-            *turn = None;
+        if let Ok(mut turns) = self.inner.active_turns_by_session.lock() {
+            turns.clear();
+        }
+        if let Ok(mut sessions) = self.inner.sessions.lock() {
+            sessions.clear();
+        }
+        if let Ok(mut index) = self.inner.session_index.lock() {
+            index.clear();
+        }
+        if full {
+            if let Ok(mut contexts) = self.inner.turn_contexts.lock() {
+                contexts.clear();
+            }
+            if let Ok(mut slot) = self.inner.legacy_turn_context.lock() {
+                *slot = None;
+            }
+            let sink = self
+                .inner
+                .chunk_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            drop(sink);
         }
         child
     }
 
-    /// Kill the agent process. Deliberately synchronous: awaiting a mutable lock
-    /// here could sit behind a warm-up request for up to a minute and turn a
-    /// SIGTERM into a 20 s stop. start_kill only signals; the OS reaps the child.
+    /// Kill the agent process and close every scope. Deliberately
+    /// synchronous: awaiting a mutable lock here could sit behind a
+    /// warm-up request for up to a minute and turn a SIGTERM into a
+    /// 20 s stop. start_kill only signals; the OS reaps the child.
     /// A profile-generation child leads its own process group (see
-    /// `ensure_started`), so the group is killed too and no grandchild
+    /// `spawn_process`), so the group is killed too and no grandchild
     /// survives; the main agent shares the host's group and is only
     /// signalled itself, exactly as before.
     pub fn shutdown_now(&self) {
-        if let Some(mut child) = self.take_child_for_shutdown() {
+        if let Some(mut child) = self.take_child_for_shutdown(true) {
             if self.inner.profile_generation {
                 if let Some(pid) = child.id() {
                     kill_process_group(pid);
@@ -1243,7 +2011,7 @@ impl Acp {
     /// a second call finds no child and returns at once, which is
     /// what makes it safe for a drop guard to race the normal path.
     pub async fn shutdown_and_wait(&self) {
-        let Some(mut child) = self.take_child_for_shutdown() else {
+        let Some(mut child) = self.take_child_for_shutdown(true) else {
             return;
         };
         if self.inner.profile_generation {
@@ -1268,18 +2036,288 @@ impl Acp {
         }
     }
 
+    /// Transport restart: kill the process and clear its state, but
+    /// keep the legacy sink/contexts for the retried turn. Only called
+    /// when `should_restart_for_retry` proved no live scope can be
+    /// sabotaged (or the process is already dead).
     async fn reset_state(&self) {
-        // Lock order is `session` then `stdin` (then the child, inside
-        // `shutdown_now`): `ensure_session` and `shutdown_if_idle` take
-        // them in this same order, so a reset can never deadlock against
-        // a turn starting or an idle stop.
-        let mut session = self.inner.session.lock().await;
-        self.shutdown_now();
+        if let Some(mut child) = self.take_child_for_shutdown(false) {
+            if self.inner.profile_generation {
+                if let Some(pid) = child.id() {
+                    kill_process_group(pid);
+                }
+            }
+            let _ = child.start_kill();
+        }
+        // The stdin slot must be empty before the retry spawns; a
+        // wedged writer on the dead pipe errors out once the child is
+        // killed, so this wait is bounded by the pipe breaking.
         *self.inner.stdin.lock().await = None;
-        *session = None;
     }
 }
 
+/// Removes a request's waiter from `pending` on drop (timeout, write
+/// failure, caller abort). A no-op once the reader delivered the
+/// response and took the sender.
+struct PendingWaiterGuard {
+    inner: Arc<Inner>,
+    id: u64,
+}
+
+impl Drop for PendingWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.inner.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
+/// Unregisters an in-flight turn on drop. When the turn did not
+/// complete (the prompt future was aborted), it also cancels the turn
+/// on its session and releases its held requests, spawned off the
+/// drop so cleanup never blocks an unwind.
+struct TurnRegistrationGuard {
+    inner: Arc<Inner>,
+    session_id: String,
+    turn: Arc<TurnState>,
+    completed: bool,
+}
+
+impl Drop for TurnRegistrationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut turns) = self.inner.active_turns_by_session.lock() {
+            // Only remove our own registration (a newer turn on the
+            // same session id must not be unregistered by a stale
+            // guard).
+            if turns
+                .get(&self.session_id)
+                .is_some_and(|turn| Arc::ptr_eq(turn, &self.turn))
+            {
+                turns.remove(&self.session_id);
+            }
+        }
+        if !self.completed {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let inner = Arc::clone(&self.inner);
+                let session_id = self.session_id.clone();
+                handle.spawn(async move {
+                    let notice = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": session_id },
+                    });
+                    let _ = write_message_timeout(&inner, &notice, CANCEL_WRITE_TIMEOUT).await;
+                    cancel_pending_matching(&inner, |held| held.session_id == session_id).await;
+                });
+            }
+        }
+    }
+}
+
+/// Route one agent -> client message. Returns a reply frame the
+/// reader must write back (agent requests that were not held), or
+/// `None` for notifications, responses and held requests.
+///
+/// Routing is the multiplexing core: responses by JSON-RPC id,
+/// `session/update` chunks by `params.sessionId` to the owning turn,
+/// `session/request_permission` by `params.sessionId` to the owning
+/// turn's context. Nothing falls back to a global chunk bucket, so a
+/// chunk for an unknown/idle session is dropped rather than leaking
+/// into another scope's reply.
+fn handle_agent_message(inner: &Arc<Inner>, msg: &Value) -> Option<Value> {
+    // Agent -> client request. The JSON-RPC id spaces are independent,
+    // so an id that also exists in `pending` (a `session/prompt` in
+    // flight) must never be resolved here.
+    if let (Some(method), Some(id)) = (
+        msg.get("method").and_then(Value::as_str),
+        msg.get("id").cloned(),
+    ) {
+        if method == "session/request_permission"
+            && !inner.profile_generation
+            && register_pending_request(inner, msg.get("params"), id.clone())
+        {
+            return None;
+        }
+        return Some(agent_request_reply(method, id));
+    }
+    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+        if method == "session/update" {
+            handle_session_update(inner, msg);
+        }
+        return None;
+    }
+    if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+        let tx = inner.pending.lock().ok().and_then(|mut p| p.remove(&id));
+        if let Some(tx) = tx {
+            let out = if let Some(err) = msg.get("error") {
+                Err(err.to_string())
+            } else {
+                Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+            };
+            let _ = tx.send(out);
+        }
+    }
+    None
+}
+
+/// Collect one `session/update` into the owning turn (and its sink).
+/// Thoughts and user echoes share the `content.text` shape; only the
+/// assistant's own message belongs in the reply.
+fn handle_session_update(inner: &Arc<Inner>, msg: &Value) {
+    let Some(session_id) = msg.pointer("/params/sessionId").and_then(Value::as_str) else {
+        return;
+    };
+    let kind = msg
+        .pointer("/params/update/sessionUpdate")
+        .and_then(Value::as_str);
+    if !matches!(kind, None | Some("agent_message_chunk")) {
+        return;
+    }
+    let Some(text) = msg
+        .pointer("/params/update/content/text")
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let turn = inner
+        .active_turns_by_session
+        .lock()
+        .ok()
+        .and_then(|turns| turns.get(session_id).cloned());
+    let Some(turn) = turn else {
+        // No turn owns this session right now (late chunk after
+        // stopReason, background update): dropping it is what keeps
+        // it out of the next turn's — or another scope's — reply.
+        return;
+    };
+    if let Ok(mut chunks) = turn.chunks.lock() {
+        chunks.push(text.to_string());
+    }
+    if let Some(sink) = &turn.sink {
+        let _ = sink.send(text.to_string());
+    }
+    if let Ok(mut slot) = inner.last_activity.lock() {
+        *slot = Some(Instant::now());
+    }
+}
+
+/// The agent process ended (EOF / read error) for `generation`. Fail
+/// every waiter on that process, drop its sessions/turns/held
+/// requests, and mark it dead so the next operation cold-starts.
+/// A stale generation (already shut down or restarted) cleans up
+/// nothing: its state was already cleared by whoever superseded it.
+fn handle_process_eof(inner: &Arc<Inner>, generation: u64) {
+    // Claim the generation atomically: if a shutdown/restart already
+    // superseded it, this stale EOF must clear nothing; if we claim
+    // it, no racing shutdown can interleave a fresh process whose
+    // state we would then wipe.
+    if inner
+        .process_gen
+        .compare_exchange(
+            generation,
+            generation.wrapping_add(1),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    inner.process_alive.store(false, Ordering::SeqCst);
+    inner.initialized.store(false, Ordering::SeqCst);
+    if let Ok(mut pending) = inner.pending.lock() {
+        // Dropping the senders wakes each waiter with a closed-
+        // connection error; nobody is left hung on a dead process.
+        pending.clear();
+    }
+    if let Ok(mut held) = inner.held_requests.lock() {
+        held.clear();
+    }
+    if let Ok(mut turns) = inner.active_turns_by_session.lock() {
+        turns.clear();
+    }
+    if let Ok(mut sessions) = inner.sessions.lock() {
+        sessions.clear();
+    }
+    if let Ok(mut index) = inner.session_index.lock() {
+        index.clear();
+    }
+    // The child is gone or unreachable; drop the handle so shutdown
+    // paths do not signal a recycled pid. `kill_on_drop` covers a
+    // still-running wedged child whose stdout closed.
+    if let Ok(mut child) = inner.child.lock() {
+        *child = None;
+    }
+    eprintln!("acp: agent process ended; sessions cleared, next turn cold-starts it");
+}
+
+/// Normalise a `prompt_scoped` prompt value into ACP content blocks
+/// (see `prompt_scoped` for the accepted shapes).
+fn normalise_prompt_blocks(prompt: Value) -> anyhow::Result<Value> {
+    match prompt {
+        Value::String(text) => Ok(json!([{ "type": "text", "text": text }])),
+        Value::Array(blocks) => {
+            if blocks.is_empty() {
+                anyhow::bail!("prompt blocks must not be empty");
+            }
+            if blocks.iter().any(|block| !block.is_object()) {
+                anyhow::bail!("prompt blocks must be ACP content-block objects");
+            }
+            Ok(Value::Array(blocks))
+        }
+        Value::Object(block) => Ok(Value::Array(vec![Value::Object(block)])),
+        _ => anyhow::bail!(
+            "prompt must be a string, a content-block object, or an array of content blocks"
+        ),
+    }
+}
+
+/// Transport-death classification for the one restart-and-retry.
+fn is_transport_failure(message: &str) -> bool {
+    message.contains("Broken pipe")
+        || message.contains("closed the connection")
+        || message.contains("agent not running")
+        || message.contains("initialize failed")
+        || message.contains("session/new failed")
+}
+
+/// Restarting the process for one scope's retry is safe only when the
+/// process is already dead (every scope on it is already broken) or
+/// no other scope is live on it. Pure so the rule is unit-testable.
+fn restart_is_safe(
+    process_alive: bool,
+    other_active_turn: bool,
+    other_established_session: bool,
+) -> bool {
+    !process_alive || (!other_active_turn && !other_established_session)
+}
+
+/// Normalise the model list from a `session/new` reply: the Bun
+/// `models` shape verbatim, else the `model` config option.
+fn normalise_models(created: &Value) -> Option<Value> {
+    if let Some(models) = created.get("models") {
+        return Some(models.clone());
+    }
+    let opts = created.get("configOptions").and_then(Value::as_array)?;
+    let model = opts
+        .iter()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))?;
+    let available: Vec<Value> = model
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|o| {
+                    let value = o.get("value")?.as_str()?;
+                    let name = o.get("name").and_then(Value::as_str).unwrap_or(value);
+                    Some(json!({ "modelId": value, "name": name }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let current = model.get("currentValue").cloned().unwrap_or(Value::Null);
+    Some(json!({ "availableModels": available, "currentModelId": current }))
+}
 fn is_permission_option_kind(kind: &str) -> bool {
     PERMISSION_OPTION_KINDS.contains(&kind)
 }
@@ -1380,6 +2418,17 @@ fn hold_live(inner: &Inner, question: bool) -> bool {
 /// answering it now. Returns false when the call is not held — no live
 /// session, no running turn, no capable client, or a malformed or
 /// duplicate request — and the caller answers it `cancelled`.
+/// Hold a `session/request_permission` call for the user instead of
+/// answering it now. Returns false when the call is not held — no
+/// turn or registered context owns that session, no capable client,
+/// or a malformed or duplicate request — and the caller answers it
+/// `cancelled`.
+///
+/// Attribution routes by `sessionId`: the active turn on that session
+/// first, then the context registered for the session's scope, then
+/// (default scope only) the legacy context slot. A permission for one
+/// scope's session can therefore never be attributed to — or held
+/// hostage by — another scope's turn.
 fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Value) -> bool {
     let Some(params) = params else {
         return false;
@@ -1387,23 +2436,7 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
     let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
         return false;
     };
-    // Never block the read loop on the session lock: a locked or missing
-    // session means no turn is running, so do not hold (the caller
-    // answers `cancelled`).
-    let live = inner
-        .session
-        .try_lock()
-        .map(|guard| guard.as_deref() == Some(session_id))
-        .unwrap_or(false);
-    if !live {
-        return false;
-    }
-    let Some(context) = inner
-        .turn_context
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-    else {
+    let Some(context) = permission_context_for_session(inner, session_id) else {
         return false;
     };
     let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
@@ -1465,6 +2498,7 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
         thread_id: context.thread_id,
         turn_id: context.turn_id,
         cwd: context.cwd,
+        session_id: session_id.to_string(),
         tool_kind: tool_call
             .get("kind")
             .and_then(Value::as_str)
@@ -1527,11 +2561,51 @@ async fn expire_pending_entry(inner: &Arc<Inner>, key: &str) {
 /// Resolve every held request as `cancelled` (turn end, interrupt,
 /// session reset): no turn may stay blocked on an answer that will
 /// never come.
-async fn cancel_all_pending_entries(inner: &Arc<Inner>) {
+/// The turn context a permission request on `session_id` belongs to
+/// (see `register_pending_request` for the routing order). `None`
+/// means nobody owns that session: do not hold.
+fn permission_context_for_session(inner: &Inner, session_id: &str) -> Option<TurnContext> {
+    if let Ok(turns) = inner.active_turns_by_session.lock() {
+        if let Some(turn) = turns.get(session_id) {
+            return Some(turn.context.clone());
+        }
+    }
+    let key = inner
+        .session_index
+        .lock()
+        .ok()
+        .and_then(|index| index.get(session_id).cloned())?;
+    if let Ok(contexts) = inner.turn_contexts.lock() {
+        if let Some(context) = contexts.get(&key) {
+            return Some(context.clone());
+        }
+    }
+    if key.0.is_empty() && key.1.is_empty() {
+        if let Ok(slot) = inner.legacy_turn_context.lock() {
+            if let Some(context) = slot.as_ref() {
+                return Some(context.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve every held request matching `matches` as `cancelled`
+/// (turn end, scope cancel/reset): no turn may stay blocked on an
+/// answer that will never come, and no other scope's held request is
+/// touched.
+async fn cancel_pending_matching(inner: &Arc<Inner>, matches: impl Fn(&PendingRequest) -> bool) {
     let entries: Vec<PendingRequest> = inner
         .held_requests
         .lock()
-        .map(|mut held| held.drain().map(|(_, entry)| entry).collect())
+        .map(|mut held| {
+            let keys: Vec<String> = held
+                .iter()
+                .filter(|(_, entry)| matches(entry))
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.iter().filter_map(|key| held.remove(key)).collect()
+        })
         .unwrap_or_default();
     if entries.is_empty() {
         return;
@@ -1554,8 +2628,6 @@ async fn cancel_all_pending_entries(inner: &Arc<Inner>) {
         eprintln!("acp: pending cancel replies timed out (agent stdin wedged)");
     }
 }
-
-/// Bound on one cancel-path stdin write (see `Acp::cancel`).
 const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bound on reaping a SIGKILLed agent (see `Acp::shutdown_and_wait`).
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -2143,6 +3215,530 @@ mod tests {
             acp.respond_to_approval(&json!("nope"), "accept").await,
             Err(RespondError::Unknown)
         );
+    }
+
+    fn scope(agent: &str, thread: &str, cwd: &str, fingerprint: &str) -> SessionScope {
+        SessionScope {
+            agent_id: agent.to_string(),
+            thread_id: thread.to_string(),
+            cwd: cwd.to_string(),
+            context_fingerprint: fingerprint.to_string(),
+        }
+    }
+
+    /// Install a duplex fake transport as the agent's stdin and mark
+    /// the process alive+initialised, so scoped operations multiplex
+    /// over it without spawning a real agent. Returns the agent side:
+    /// frames the client writes can be read from it.
+    async fn install_fake_transport(acp: &Acp) -> tokio::io::DuplexStream {
+        let (client, agent) = tokio::io::duplex(64 * 1024);
+        *acp.inner.stdin.lock().await = Some(Box::new(client));
+        acp.inner.process_alive.store(true, Ordering::SeqCst);
+        acp.inner.initialized.store(true, Ordering::SeqCst);
+        acp.inner.ever_started.store(true, Ordering::SeqCst);
+        agent
+    }
+
+    /// Pretend `scope` already has a live ACP session.
+    fn seed_session(acp: &Acp, scope: &SessionScope, session_id: &str) {
+        let entry = acp.entry_for(scope);
+        *entry.identity.lock().unwrap() = (scope.cwd.clone(), scope.context_fingerprint.clone());
+        *entry.session_id.lock().unwrap() = Some(session_id.to_string());
+        acp.inner
+            .session_index
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), entry.key.clone());
+    }
+
+    async fn read_frame(agent: &mut tokio::io::DuplexStream) -> Value {
+        use tokio::io::AsyncReadExt;
+        let mut line = Vec::new();
+        loop {
+            let byte = agent.read_u8().await.expect("fake agent frame byte");
+            if byte == b'\n' {
+                break;
+            }
+            line.push(byte);
+        }
+        serde_json::from_slice(&line).expect("fake agent frame is JSON")
+    }
+
+    fn update_frame(session_id: &str, text: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": text }
+                }
+            }
+        })
+    }
+
+    fn permission_frame(session_id: &str, id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": { "toolCallId": format!("call-{id}"), "kind": "execute" },
+                "options": [
+                    { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "deny-1", "name": "Reject once", "kind": "reject_once" }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn prompt_blocks_accept_string_array_and_single_object() {
+        assert_eq!(
+            normalise_prompt_blocks(json!("oi")).unwrap(),
+            json!([{ "type": "text", "text": "oi" }])
+        );
+        let image = json!([{ "type": "image", "data": "AA==", "mimeType": "image/png" }]);
+        assert_eq!(normalise_prompt_blocks(image.clone()).unwrap(), image);
+        assert_eq!(
+            normalise_prompt_blocks(json!({ "type": "text", "text": "x" })).unwrap(),
+            json!([{ "type": "text", "text": "x" }])
+        );
+        assert!(normalise_prompt_blocks(json!([])).is_err());
+        assert!(normalise_prompt_blocks(json!(42)).is_err());
+        assert!(normalise_prompt_blocks(json!(null)).is_err());
+        assert!(normalise_prompt_blocks(json!(["text"])).is_err());
+    }
+
+    #[test]
+    fn restart_retry_never_sabotages_a_live_scope() {
+        // Process already dead: restarting breaks nobody new.
+        assert!(restart_is_safe(false, true, true));
+        // Alive and alone: restart is the historical behaviour.
+        assert!(restart_is_safe(true, false, false));
+        // Alive with another scope's turn or session: never restart.
+        assert!(!restart_is_safe(true, true, false));
+        assert!(!restart_is_safe(true, false, true));
+    }
+
+    #[tokio::test]
+    async fn reset_and_cancel_touch_only_the_named_scope() {
+        let acp = Acp::new_with_config("opencode".to_string(), false, None);
+        let mut agent = install_fake_transport(&acp).await;
+        seed_session(&acp, &scope("a", "t1", "/w", "f1"), "sess-a1");
+        seed_session(&acp, &scope("a", "t2", "/w", "f1"), "sess-a2");
+        seed_session(&acp, &scope("b", "t1", "/w", "f1"), "sess-b1");
+        seed_session(&acp, &default_scope("/w"), "sess-default");
+        assert_eq!(
+            acp.active_scopes()
+                .iter()
+                .map(|scope| (scope.agent_id.clone(), scope.thread_id.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("".to_string(), "".to_string()),
+                ("a".to_string(), "t1".to_string()),
+                ("a".to_string(), "t2".to_string()),
+                ("b".to_string(), "t1".to_string()),
+            ]
+        );
+
+        // Cancel one thread: exactly one notice, for its session.
+        assert!(acp.cancel_scope("a", Some("t1")).await);
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["method"], "session/cancel");
+        assert_eq!(frame["params"]["sessionId"], "sess-a1");
+        assert_eq!(acp.active_scopes().len(), 4, "cancel keeps sessions");
+
+        // Legacy cancel reaches only the default scope.
+        assert!(acp.cancel().await);
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["params"]["sessionId"], "sess-default");
+
+        // Reset one thread, then the rest of that agent: the other
+        // agent and the default scope survive both.
+        acp.reset_scope("a", Some("t1")).await;
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["params"]["sessionId"], "sess-a1");
+        assert_eq!(
+            acp.active_scopes()
+                .iter()
+                .map(|scope| (scope.agent_id.clone(), scope.thread_id.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("".to_string(), "".to_string()),
+                ("a".to_string(), "t2".to_string()),
+                ("b".to_string(), "t1".to_string()),
+            ]
+        );
+        acp.reset_scope("a", None).await;
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["params"]["sessionId"], "sess-a2");
+
+        // Legacy reset drops only the default scope.
+        acp.reset_session().await;
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["params"]["sessionId"], "sess-default");
+        assert_eq!(
+            acp.active_scopes()
+                .iter()
+                .map(|scope| (scope.agent_id.clone(), scope.thread_id.clone()))
+                .collect::<Vec<_>>(),
+            vec![("b".to_string(), "t1".to_string())]
+        );
+
+        // Unknown scope: no notice, honest false.
+        assert!(!acp.cancel_scope("nope", Some("t9")).await);
+    }
+
+    #[tokio::test]
+    async fn identity_change_rotates_only_that_scope() {
+        let acp = Arc::new(Acp::new_with_config("opencode".to_string(), false, None));
+        let mut agent = install_fake_transport(&acp).await;
+        seed_session(&acp, &scope("a", "t1", "/old", "f1"), "sess-a1");
+        seed_session(&acp, &scope("b", "t1", "/w", "f1"), "sess-b1");
+
+        // Same key, new cwd+fingerprint: rotate a/t1, leave b/t1 alone.
+        let prompt = {
+            let acp = Arc::clone(&acp);
+            tokio::spawn(async move {
+                acp.prompt_scoped(&scope("a", "t1", "/new", "f2"), json!("oi"), None)
+                    .await
+            })
+        };
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["method"], "session/cancel");
+        assert_eq!(frame["params"]["sessionId"], "sess-a1");
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["method"], "session/new");
+        assert_eq!(frame["params"]["cwd"], "/new");
+        let new_id = frame["id"].as_u64().expect("session/new id");
+        assert!(handle_agent_message(
+            &acp.inner,
+            &json!({
+                "jsonrpc": "2.0", "id": new_id,
+                "result": { "sessionId": "sess-a2", "configOptions": [] }
+            })
+        )
+        .is_none());
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["method"], "session/prompt");
+        assert_eq!(frame["params"]["sessionId"], "sess-a2");
+        let prompt_id = frame["id"].as_u64().expect("prompt id");
+        handle_agent_message(&acp.inner, &update_frame("sess-a2", "resposta"));
+        handle_agent_message(
+            &acp.inner,
+            &json!({
+                "jsonrpc": "2.0", "id": prompt_id,
+                "result": { "stopReason": "end_turn" }
+            }),
+        );
+        let (reply, stop) = prompt.await.expect("prompt task").expect("prompt ok");
+        assert_eq!(reply, "resposta");
+        assert_eq!(stop, "end_turn");
+        assert_eq!(
+            acp.active_scopes()
+                .iter()
+                .map(|scope| (scope.agent_id.clone(), scope.thread_id.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a".to_string(), "t1".to_string()),
+                ("b".to_string(), "t1".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_prompts_route_chunks_sinks_and_permissions() {
+        let acp = Arc::new(Acp::new_with_config("opencode".to_string(), false, None));
+        let mut agent = install_fake_transport(&acp).await;
+        let scope_a = scope("a", "t1", "/w", "f1");
+        let scope_b = scope("b", "t2", "/w", "f1");
+        seed_session(&acp, &scope_a, "sess-a");
+        seed_session(&acp, &scope_b, "sess-b");
+        acp.note_client_capabilities(&["pending-approval-v1", "pending-prompts-v1"]);
+        for (agent_id, thread_id) in [("a", "t1"), ("b", "t2")] {
+            acp.set_turn_context(TurnContext {
+                agent_id: agent_id.to_string(),
+                thread_id: thread_id.to_string(),
+                turn_id: format!("turn-{agent_id}"),
+                cwd: "/w".to_string(),
+            });
+        }
+        let (sink_a_tx, mut sink_a_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (sink_b_tx, mut sink_b_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        acp.set_chunk_sink_scoped(&scope_a, Some(sink_a_tx));
+        acp.set_chunk_sink_scoped(&scope_b, Some(sink_b_tx));
+
+        let prompt_a = {
+            let acp = Arc::clone(&acp);
+            let scope_a = scope_a.clone();
+            tokio::spawn(async move { acp.prompt_scoped(&scope_a, json!("A?"), None).await })
+        };
+        let prompt_b = {
+            let acp = Arc::clone(&acp);
+            let scope_b = scope_b.clone();
+            tokio::spawn(async move { acp.prompt_scoped(&scope_b, json!("B?"), None).await })
+        };
+        // Both prompt frames arrive before either is answered: no
+        // global serialisation inside Acp.
+        let first = read_frame(&mut agent).await;
+        let second = read_frame(&mut agent).await;
+        assert_eq!(first["method"], "session/prompt");
+        assert_eq!(second["method"], "session/prompt");
+        let mut prompt_ids = HashMap::new();
+        for frame in [&first, &second] {
+            prompt_ids.insert(
+                frame["params"]["sessionId"].as_str().unwrap().to_string(),
+                frame["id"].as_u64().unwrap(),
+            );
+        }
+        assert!(prompt_ids.contains_key("sess-a") && prompt_ids.contains_key("sess-b"));
+
+        // Interleaved chunks route by sessionId; thoughts and unknown
+        // sessions never land in a reply.
+        handle_agent_message(&acp.inner, &update_frame("sess-b", "B1"));
+        handle_agent_message(&acp.inner, &update_frame("sess-a", "A1"));
+        handle_agent_message(
+            &acp.inner,
+            &json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": { "sessionId": "sess-a", "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "thinking" } } }
+            }),
+        );
+        handle_agent_message(&acp.inner, &update_frame("sess-unknown", "lost"));
+        handle_agent_message(&acp.inner, &update_frame("sess-b", "B2"));
+
+        // Permission requests are held against their own turn.
+        assert!(handle_agent_message(&acp.inner, &permission_frame("sess-b", 900)).is_none());
+        assert!(handle_agent_message(&acp.inner, &permission_frame("sess-a", 901)).is_none());
+        let held = acp.pending_requests();
+        assert_eq!(held.len(), 2);
+        assert_eq!(
+            (
+                held[0].agent_id.as_str(),
+                held[0].thread_id.as_str(),
+                held[0].session_id.as_str()
+            ),
+            ("b", "t2", "sess-b")
+        );
+        assert_eq!(
+            (
+                held[1].agent_id.as_str(),
+                held[1].thread_id.as_str(),
+                held[1].session_id.as_str()
+            ),
+            ("a", "t1", "sess-a")
+        );
+
+        // Answer B's approval; A's stays held until its turn ends.
+        acp.respond_to_approval(&json!(900), "accept")
+            .await
+            .expect("respond ok");
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["id"], 900);
+        assert_eq!(frame["result"]["outcome"]["optionId"], "allow-1");
+        assert_eq!(acp.pending_requests().len(), 1);
+
+        // Responses in reverse order still reach the right waiter.
+        for session_id in ["sess-b", "sess-a"] {
+            handle_agent_message(
+                &acp.inner,
+                &json!({
+                    "jsonrpc": "2.0", "id": prompt_ids[session_id],
+                    "result": { "stopReason": "end_turn" }
+                }),
+            );
+        }
+        let (reply_a, _) = prompt_a.await.expect("task a").expect("prompt a");
+        let (reply_b, _) = prompt_b.await.expect("task b").expect("prompt b");
+        assert_eq!(reply_a, "A1");
+        assert_eq!(reply_b, "B1B2");
+        assert_eq!(sink_a_rx.try_recv().unwrap(), "A1");
+        assert!(sink_a_rx.try_recv().is_err());
+        assert_eq!(sink_b_rx.try_recv().unwrap(), "B1");
+        assert_eq!(sink_b_rx.try_recv().unwrap(), "B2");
+        // A's held request was released as cancelled at its turn end;
+        // nothing is left hanging.
+        assert!(acp.pending_requests().is_empty());
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["id"], 901);
+        assert_eq!(frame["result"]["outcome"]["outcome"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn same_scope_prompts_serialise_fifo() {
+        let acp = Arc::new(Acp::new_with_config("opencode".to_string(), false, None));
+        let mut agent = install_fake_transport(&acp).await;
+        let scope_a = scope("a", "t1", "/w", "f1");
+        seed_session(&acp, &scope_a, "sess-a");
+
+        let first = {
+            let acp = Arc::clone(&acp);
+            let scope_a = scope_a.clone();
+            tokio::spawn(async move { acp.prompt_scoped(&scope_a, json!("one"), None).await })
+        };
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["params"]["prompt"][0]["text"], "one");
+        let first_id = frame["id"].as_u64().unwrap();
+
+        let second = {
+            let acp = Arc::clone(&acp);
+            let scope_a = scope_a.clone();
+            tokio::spawn(async move { acp.prompt_scoped(&scope_a, json!("two"), None).await })
+        };
+        // The second prompt must not reach the agent while the first
+        // turn on the same session is still running.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), read_frame(&mut agent))
+                .await
+                .is_err(),
+            "same-scope prompt leaked past the turn lock"
+        );
+        handle_agent_message(&acp.inner, &update_frame("sess-a", "1"));
+        handle_agent_message(
+            &acp.inner,
+            &json!({ "jsonrpc": "2.0", "id": first_id, "result": { "stopReason": "end_turn" } }),
+        );
+        assert_eq!(first.await.expect("task").expect("prompt").0, "1");
+
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["params"]["prompt"][0]["text"], "two");
+        let second_id = frame["id"].as_u64().unwrap();
+        handle_agent_message(&acp.inner, &update_frame("sess-a", "2"));
+        handle_agent_message(
+            &acp.inner,
+            &json!({ "jsonrpc": "2.0", "id": second_id, "result": { "stopReason": "end_turn" } }),
+        );
+        assert_eq!(second.await.expect("task").expect("prompt").0, "2");
+    }
+
+    #[tokio::test]
+    async fn timeout_none_waits_and_some_caps_only_that_scope() {
+        let acp = Arc::new(Acp::new_with_config("opencode".to_string(), false, None));
+        let mut agent = install_fake_transport(&acp).await;
+        let scope_a = scope("a", "t1", "/w", "f1");
+        let scope_b = scope("b", "t1", "/w", "f1");
+        seed_session(&acp, &scope_a, "sess-a");
+        seed_session(&acp, &scope_b, "sess-b");
+
+        // None: no hard cap — still running well past a short wait,
+        // heartbeat chunks keep arriving, then it completes.
+        let prompt = {
+            let acp = Arc::clone(&acp);
+            let scope_a = scope_a.clone();
+            tokio::spawn(async move { acp.prompt_scoped(&scope_a, json!("slow"), None).await })
+        };
+        let frame = read_frame(&mut agent).await;
+        let prompt_id = frame["id"].as_u64().unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!prompt.is_finished(), "timeout None must not cap the turn");
+        handle_agent_message(&acp.inner, &update_frame("sess-a", "alive"));
+        handle_agent_message(
+            &acp.inner,
+            &json!({ "jsonrpc": "2.0", "id": prompt_id, "result": { "stopReason": "end_turn" } }),
+        );
+        assert_eq!(prompt.await.expect("task").expect("prompt").0, "alive");
+
+        // Some(d): only this scope is cancelled + invalidated; the
+        // other scope's session and the process stay up.
+        let error = acp
+            .prompt_scoped(&scope_a, json!("cap me"), Some(Duration::from_millis(50)))
+            .await
+            .expect_err("explicit cap must fire");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        // Drain the prompt frame and the cancel notice for sess-a.
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["method"], "session/prompt");
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["method"], "session/cancel");
+        assert_eq!(frame["params"]["sessionId"], "sess-a");
+        assert_eq!(
+            acp.active_scopes()
+                .iter()
+                .map(|scope| (scope.agent_id.clone(), scope.thread_id.clone()))
+                .collect::<Vec<_>>(),
+            vec![("b".to_string(), "t1".to_string())],
+            "timed-out scope invalidated, other scope untouched"
+        );
+        assert!(acp.inner.process_alive.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn eof_fails_waiters_and_stale_generation_clears_nothing() {
+        let acp = Arc::new(Acp::new_with_config("opencode".to_string(), false, None));
+        let mut agent = install_fake_transport(&acp).await;
+        seed_session(&acp, &scope("a", "t1", "/w", "f1"), "sess-a");
+        let generation = acp.inner.process_gen.load(Ordering::SeqCst);
+
+        let request = {
+            let acp = Arc::clone(&acp);
+            tokio::spawn(async move {
+                acp.request_timeout("session/prompt", json!({ "sessionId": "sess-a" }), None)
+                    .await
+            })
+        };
+        let _frame = read_frame(&mut agent).await;
+        handle_process_eof(&acp.inner, generation);
+        let error = request
+            .await
+            .expect("request task")
+            .expect_err("EOF must fail the waiter, not hang it");
+        assert!(error.contains("closed the connection"), "{error}");
+        assert!(acp.active_scopes().is_empty());
+        assert!(!acp.inner.process_alive.load(Ordering::SeqCst));
+
+        // A stale EOF for the dead generation must not clear state
+        // established after it.
+        seed_session(&acp, &scope("a", "t1", "/w", "f1"), "sess-a2");
+        handle_process_eof(&acp.inner, generation);
+        assert_eq!(
+            acp.active_scopes()
+                .iter()
+                .map(|scope| (scope.agent_id.clone(), scope.thread_id.clone()))
+                .collect::<Vec<_>>(),
+            vec![("a".to_string(), "t1".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_scope_releases_only_its_held_requests() {
+        let acp = Acp::new_with_config("opencode".to_string(), false, None);
+        let mut agent = install_fake_transport(&acp).await;
+        seed_session(&acp, &scope("a", "t1", "/w", "f1"), "sess-a");
+        seed_session(&acp, &scope("b", "t1", "/w", "f1"), "sess-b");
+        acp.note_client_capabilities(&["pending-approval-v1"]);
+        for agent_id in ["a", "b"] {
+            acp.set_turn_context(TurnContext {
+                agent_id: agent_id.to_string(),
+                thread_id: "t1".to_string(),
+                turn_id: format!("turn-{agent_id}"),
+                cwd: "/w".to_string(),
+            });
+        }
+        assert!(handle_agent_message(&acp.inner, &permission_frame("sess-a", 910)).is_none());
+        assert!(handle_agent_message(&acp.inner, &permission_frame("sess-b", 911)).is_none());
+        assert_eq!(acp.pending_requests().len(), 2);
+
+        assert!(acp.cancel_scope("a", Some("t1")).await);
+        // Cancel notice first, then A's held reply as cancelled.
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["method"], "session/cancel");
+        assert_eq!(frame["params"]["sessionId"], "sess-a");
+        let frame = read_frame(&mut agent).await;
+        assert_eq!(frame["id"], 910);
+        assert_eq!(frame["result"]["outcome"]["outcome"], "cancelled");
+        let held = acp.pending_requests();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].session_id, "sess-b");
+
+        // Legacy cancel_all_pending reaches only the default scope:
+        // B's held request survives it.
+        acp.cancel_all_pending().await;
+        assert_eq!(acp.pending_requests().len(), 1);
     }
 }
 
