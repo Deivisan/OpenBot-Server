@@ -20,9 +20,13 @@
 //! disposable second `opencode acp` process
 //! (`Acp::new_profile_generation`): tool-denying
 //! `OPENCODE_CONFIG_CONTENT`, every `session/request_permission`
-//! answered `cancelled`, fresh temporary cwd, the agent's model set
-//! before the prompt, 120 s timeout, process killed and tmp removed
-//! afterwards. At most 3 generations run at once (Bun
+//! answered `cancelled`, fresh temporary cwd (also the spawn's
+//! `current_dir`, with inherited `OPENCODE_CONFIG` /
+//! `OPENCODE_CONFIG_DIR` stripped), the agent's model set
+//! before the prompt, 120 s timeout, process group killed and reaped
+//! and tmp removed afterwards — on every path, including the ask
+//! future being dropped mid-generation (`GenerationGuard`). At most
+//! 3 generations run at once (Bun
 //! `ProfileClients`); a fourth answers the busy 409. Nothing is
 //! persisted: no projection row, no turn on the main session.
 //!
@@ -36,7 +40,7 @@
 //! helpers (`Ctx`, `RpcError`, `load_agents`, `sqlite_json_rows`).
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use openbot_core::acp::Acp;
@@ -385,33 +389,137 @@ async fn load_transcript(ctx: &Ctx, thread_id: &str) -> Result<Vec<ChatMessage>,
 }
 
 /// The process-wide generation slots (Bun `ProfileClients`, limit 3).
-fn generation_slots() -> &'static tokio::sync::Semaphore {
-    static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
-    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(GENERATION_LIMIT))
+/// An `Arc` so the permit can be owned (`try_acquire_owned`) and held
+/// by the `GenerationGuard` until cleanup finishes.
+fn generation_slots() -> Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    Arc::clone(
+        SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(GENERATION_LIMIT))),
+    )
+}
+
+/// RAII owner of one generation's lifecycle: the slot permit, and —
+/// once attached — the disposable process and its tmp cwd.
+///
+/// Created as soon as the permit is acquired, before any further
+/// await, and the process/cwd are attached before `generate`'s first
+/// await. Dropping the ask future at any point after that (client
+/// disconnect, handler abort, panic unwind) therefore still kills
+/// the process group, removes the tmp cwd and only then releases
+/// the permit: the cleanup runs in a spawned task that owns all
+/// three, so the slot is never handed to the next question while
+/// the previous process is still dying. Before anything is attached
+/// (validation failures) the drop just releases the permit, which
+/// is correct — there is no process yet.
+struct GenerationGuard {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    acp: Option<Acp>,
+    cwd: Option<PathBuf>,
+}
+
+impl GenerationGuard {
+    fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self {
+            permit: Some(permit),
+            acp: None,
+            cwd: None,
+        }
+    }
+
+    /// Hand the disposable process and its tmp cwd to the guard.
+    /// Called synchronously, before the generation's first await.
+    fn attach(&mut self, acp: Acp, cwd: PathBuf) {
+        self.acp = Some(acp);
+        self.cwd = Some(cwd);
+    }
+
+    /// Normal-path cleanup, awaited by `generate`: kill + reap the
+    /// process, then remove the tmp cwd. The permit stays with the
+    /// guard and is released when the caller drops it, after this
+    /// has finished. If this future itself is dropped mid-cleanup,
+    /// the guard still holds process+cwd and its `Drop` re-runs the
+    /// same cleanup (both steps are idempotent).
+    async fn cleanup(&mut self) {
+        if let Some(acp) = &self.acp {
+            acp.shutdown_and_wait().await;
+        }
+        if let Some(cwd) = &self.cwd {
+            let _ = std::fs::remove_dir_all(cwd);
+        }
+        self.acp = None;
+        self.cwd = None;
+    }
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        let (Some(acp), Some(cwd)) = (self.acp.take(), self.cwd.take()) else {
+            // Nothing spawned (or cleanup already ran): releasing
+            // the permit with the guard is the whole job.
+            return;
+        };
+        let permit = self.permit.take();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                // Own permit+process+cwd until the process is reaped
+                // and the tmp is gone; only then does the slot free.
+                handle.spawn(async move {
+                    acp.shutdown_and_wait().await;
+                    let _ = std::fs::remove_dir_all(&cwd);
+                    drop(permit);
+                });
+            }
+            Err(_) => {
+                // No runtime to reap in (drop during shutdown): at
+                // least signal the group and remove the tmp now.
+                acp.shutdown_now();
+                let _ = std::fs::remove_dir_all(&cwd);
+                drop(permit);
+            }
+        }
+    }
 }
 
 /// One tool-less generation on a disposable agent process. Every
-/// failure (spawn, session, model, prompt, timeout) collapses to the
-/// caller's 409, like the Bun `ProfileGenerationFailed` mapping; the
-/// process is killed and the tmp cwd removed on every path.
-async fn generate(ctx: &Ctx, model: &str, prompt: &str, timeout: Duration) -> Result<String, ()> {
+/// failure (spawn, session, model, prompt, timeout, empty or
+/// cancelled answer) collapses to the caller's 409, like the Bun
+/// `ProfileGenerationFailed` mapping; the process group is killed
+/// and reaped and the tmp cwd removed on every path, including this
+/// future being dropped (see `GenerationGuard`).
+async fn generate(
+    ctx: &Ctx,
+    model: &str,
+    prompt: &str,
+    timeout: Duration,
+    guard: &mut GenerationGuard,
+) -> Result<String, ()> {
     let cwd: PathBuf = std::env::temp_dir().join(format!("openbot-profile-{}", new_uuid()));
     std::fs::create_dir_all(&cwd).map_err(|_| ())?;
     let cwd_text = cwd.to_string_lossy().into_owned();
-    let acp = Acp::new_profile_generation(ctx.acp.command.clone());
+    // Attached before the first await: from here on, dropping this
+    // future cannot leak the process or the tmp dir.
+    guard.attach(
+        Acp::new_profile_generation(ctx.acp.command.clone(), cwd),
+        PathBuf::from(&cwd_text),
+    );
+    let acp = guard.acp.as_ref().expect("just attached");
     let run = async {
         acp.set_model(model, &cwd_text).await.map_err(|_| ())?;
-        let (answer, _stop) = acp
+        let (answer, stop) = acp
             .prompt(prompt, &cwd_text, timeout.as_secs().max(1))
             .await
             .map_err(|_| ())?;
+        // A cancelled turn or an empty answer is a failed generation,
+        // never a 200 with `answer: ""`.
+        if stop == "cancelled" || answer.trim().is_empty() {
+            return Err(());
+        }
         Ok::<String, ()>(answer)
     };
     // The 120 s cap covers cold start + model + prompt, like the Bun
     // `timeoutOrElse` around the whole toolless turn.
     let result = tokio::time::timeout(timeout, run).await.unwrap_or(Err(()));
-    acp.shutdown_now();
-    let _ = std::fs::remove_dir_all(&cwd);
+    guard.cleanup().await;
     result
 }
 
@@ -421,7 +529,7 @@ async fn generate(ctx: &Ctx, model: &str, prompt: &str, timeout: Duration) -> Re
 async fn ask_with(
     ctx: &Ctx,
     body: &Value,
-    slots: &tokio::sync::Semaphore,
+    slots: &Arc<tokio::sync::Semaphore>,
     timeout: Duration,
 ) -> Result<Value, RpcError> {
     let input = parse_input(body)?;
@@ -430,10 +538,13 @@ async fn ask_with(
         return Err(RpcError::new("agent_not_found", "Agent not found.", 404));
     };
     // Busy before model/task validation, like `askSideQuestion`; the
-    // permit is held through the generation.
-    let _permit = slots
-        .try_acquire()
+    // permit is held through the generation. The guard owns it from
+    // here on, before any further await, so dropping this future
+    // cannot free the slot under a still-running process.
+    let permit = Arc::clone(slots)
+        .try_acquire_owned()
         .map_err(|_| RpcError::new("conflict", BUSY_MESSAGE, 409))?;
+    let mut guard = GenerationGuard::new(permit);
     let bot = &agent.bot;
     let model = bot.get("model").and_then(Value::as_str).unwrap_or("");
     if model.is_empty() {
@@ -461,15 +572,18 @@ async fn ask_with(
         &input.earlier,
         &input.question,
     );
-    let answer = generate(ctx, model, &prompt, timeout)
+    let answer = generate(ctx, model, &prompt, timeout, &mut guard)
         .await
         .map_err(|_| RpcError::new("conflict", FAILED_MESSAGE, 409))?;
+    // Cleanup already ran inside `generate`; dropping the guard now
+    // releases the slot.
+    drop(guard);
     Ok(json!({ "answer": truncate_utf16(&answer, TEXT_LIMIT) }))
 }
 
 /// `POST /v1/side-questions/ask`: see the module header.
 pub async fn ask(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
-    ask_with(ctx, body, generation_slots(), GENERATION_TIMEOUT).await
+    ask_with(ctx, body, &generation_slots(), GENERATION_TIMEOUT).await
 }
 
 // ---------------------------------------------------------------------------
@@ -480,7 +594,6 @@ pub async fn ask(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -554,14 +667,17 @@ mod tests {
     }
 
     /// Inline fake ACP agent. `mode` is `answer` (asks permission,
-    /// records the outcome, replies) or `hang` (never answers the
-    /// prompt). Everything it sees is appended to `log`: spawn env,
-    /// session cwd, model set, prompt text, permission outcome.
+    /// records the outcome, replies), `hang` (never answers the
+    /// prompt), `grandchild` (spawns a `sleep` child, then hangs),
+    /// `empty` / `cancelled` (the two failed-answer shapes) or
+    /// `wrong-model` (set_config_option reports another model).
+    /// Everything it sees is appended to `log`: spawn env, process
+    /// cwd, session cwd, model set, prompt text, permission outcome.
     fn fake_agent(dir: &Path, mode: &str) -> (String, PathBuf) {
         let log = dir.join(format!("fake-{mode}.log"));
         let script = dir.join(format!("fake-agent-{mode}.py"));
         let source = format!(
-            r#"import json, os, sys, time
+            r#"import json, os, subprocess, sys, time
 LOG = {log:?}
 MODE = {mode:?}
 def note(text):
@@ -571,6 +687,8 @@ def emit(message):
     sys.stdout.write(json.dumps(message) + "\n")
     sys.stdout.flush()
 note("env=" + os.environ.get("OPENCODE_CONFIG_CONTENT", "<absent>"))
+note("config_env=" + os.environ.get("OPENCODE_CONFIG", "<absent>") + "," + os.environ.get("OPENCODE_CONFIG_DIR", "<absent>"))
+note("proc_cwd=" + os.getcwd())
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -584,11 +702,24 @@ for raw in sys.stdin:
         emit({{"jsonrpc": "2.0", "id": message["id"], "result": {{"sessionId": "fake-1", "configOptions": [{{"id": "model", "currentValue": "opencode/x", "options": [{{"value": "opencode/x", "name": "X"}}]}}]}}}})
     elif method == "session/set_config_option":
         note("model=" + str(message["params"].get("value")))
-        emit({{"jsonrpc": "2.0", "id": message["id"], "result": {{"configOptions": []}}}})
+        current = "other/model" if MODE == "wrong-model" else message["params"].get("value")
+        emit({{"jsonrpc": "2.0", "id": message["id"], "result": {{"configOptions": [{{"id": "model", "currentValue": current}}]}}}})
     elif method == "session/prompt":
         note("prompt=" + message["params"]["prompt"][0]["text"].replace("\n", "\\n"))
         if MODE == "hang":
             time.sleep(60)
+            continue
+        if MODE == "grandchild":
+            child = subprocess.Popen(["sleep", "60"])
+            note("grandchild=" + str(child.pid))
+            time.sleep(60)
+            continue
+        if MODE == "empty":
+            emit({{"jsonrpc": "2.0", "id": message["id"], "result": {{"stopReason": "end_turn"}}}})
+            continue
+        if MODE == "cancelled":
+            emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "fake-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "partial"}}}}}}}})
+            emit({{"jsonrpc": "2.0", "id": message["id"], "result": {{"stopReason": "cancelled"}}}})
             continue
         emit({{"jsonrpc": "2.0", "id": 999, "method": "session/request_permission", "params": {{"sessionId": "fake-1", "toolCall": {{"toolCallId": "t1", "kind": "execute"}}, "options": [{{"optionId": "allow-1", "name": "Allow", "kind": "allow_once"}}, {{"optionId": "reject-1", "name": "Reject", "kind": "reject_once"}}]}}}})
         reply = json.loads(sys.stdin.readline())
@@ -759,7 +890,7 @@ for raw in sys.stdin:
         let dir = scratch("side-question-404-busy");
         side_question_fixture(&dir);
         let ctx = ctx_for(&dir, "/nonexistent-acp-agent".to_string());
-        let slots = tokio::sync::Semaphore::new(GENERATION_LIMIT);
+        let slots = Arc::new(tokio::sync::Semaphore::new(GENERATION_LIMIT));
         let body = json!({"agentId": "agent-1", "question": "oi?", "earlier": []});
 
         let error = ask_with(
@@ -806,7 +937,7 @@ for raw in sys.stdin:
         side_question_fixture(&dir);
         let (command, log) = fake_agent(&dir, "answer");
         let ctx = ctx_for(&dir, command);
-        let slots = tokio::sync::Semaphore::new(GENERATION_LIMIT);
+        let slots = Arc::new(tokio::sync::Semaphore::new(GENERATION_LIMIT));
         let before = message_count(&dir);
 
         let answer = ask_with(
@@ -834,6 +965,22 @@ for raw in sys.stdin:
             "{log_text}"
         );
         assert!(log_text.contains("model=opencode/x"), "{log_text}");
+        // Spawn isolation: inherited config pointers stripped, and
+        // the process cwd is the disposable session cwd.
+        assert!(log_text.contains("config_env=<absent>,<absent>"), "{log_text}");
+        let proc_cwd = log_text
+            .lines()
+            .find_map(|line| line.strip_prefix("proc_cwd="))
+            .expect("proc cwd logged");
+        let session_cwd = log_text
+            .lines()
+            .find_map(|line| line.strip_prefix("cwd="))
+            .expect("cwd logged");
+        assert_eq!(
+            proc_cwd.rsplit('/').next(),
+            session_cwd.rsplit('/').next(),
+            "spawn cwd is the tmp cwd: {log_text}"
+        );
         assert!(log_text.contains("permission=cancelled"), "{log_text}");
         // Transcript in the prompt, commentary filtered out.
         assert!(log_text.contains("qual o plano?"), "{log_text}");
@@ -861,14 +1008,18 @@ for raw in sys.stdin:
         side_question_fixture(&dir);
         let (command, log) = fake_agent(&dir, "hang");
         let ctx = ctx_for(&dir, command);
-        let slots = tokio::sync::Semaphore::new(GENERATION_LIMIT);
+        let slots = Arc::new(tokio::sync::Semaphore::new(GENERATION_LIMIT));
 
         let started = std::time::Instant::now();
         let error = ask_with(
             &ctx,
             &json!({"agentId": "agent-1", "question": "oi?", "earlier": []}),
             &slots,
-            Duration::from_millis(750),
+            // 5 s, not sub-second: under load the python spawn alone
+            // can eat 750 ms before `session/new` is even logged, and
+            // the test then fails on the missing cwd line, not on
+            // the timeout behaviour it exists to prove.
+            Duration::from_secs(5),
         )
         .await
         .expect_err("timeout");
@@ -887,6 +1038,90 @@ for raw in sys.stdin:
             .expect("cwd logged");
         assert!(!Path::new(cwd).exists(), "tmp cwd removed: {cwd}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_cancelled_and_wrong_model_are_failed_409() {
+        let dir = scratch("side-question-failed-shapes");
+        side_question_fixture(&dir);
+        let slots = Arc::new(tokio::sync::Semaphore::new(GENERATION_LIMIT));
+        for mode in ["empty", "cancelled", "wrong-model"] {
+            let (command, _log) = fake_agent(&dir, mode);
+            let ctx = ctx_for(&dir, command);
+            let error = ask_with(
+                &ctx,
+                &json!({"agentId": "agent-1", "question": "oi?", "earlier": []}),
+                &slots,
+                GENERATION_TIMEOUT,
+            )
+            .await
+            .expect_err("failed generation shape");
+            assert_eq!(error.status, 409, "{mode}");
+            assert_eq!(error.message, FAILED_MESSAGE, "{mode}");
+        }
+        // Every failure released its slot after cleanup.
+        assert_eq!(slots.available_permits(), GENERATION_LIMIT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_ask_kills_the_group_removes_tmp_and_frees_the_slot_last() {
+        let dir = scratch("side-question-drop");
+        side_question_fixture(&dir);
+        let (command, log) = fake_agent(&dir, "grandchild");
+        let ctx = Arc::new(ctx_for(&dir, command));
+        let slots = Arc::new(tokio::sync::Semaphore::new(GENERATION_LIMIT));
+        let body = json!({"agentId": "agent-1", "question": "oi?", "earlier": []});
+        let task = {
+            let ctx = Arc::clone(&ctx);
+            let slots = Arc::clone(&slots);
+            tokio::spawn(async move {
+                ask_with(&ctx, &body, &slots, GENERATION_TIMEOUT).await
+            })
+        };
+        // Wait until the generation is really running (grandchild up).
+        let mut cwd = String::new();
+        let mut grandchild = String::new();
+        for _ in 0..500 {
+            if let Ok(text) = std::fs::read_to_string(&log) {
+                cwd = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("cwd="))
+                    .unwrap_or("")
+                    .to_string();
+                grandchild = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("grandchild="))
+                    .unwrap_or("")
+                    .to_string();
+                if !cwd.is_empty() && !grandchild.is_empty() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!cwd.is_empty() && !grandchild.is_empty(), "generation started");
+        assert_eq!(slots.available_permits(), GENERATION_LIMIT - 1);
+
+        // Drop the ask future mid-generation: the guard's cleanup
+        // must kill the whole group (grandchild included), remove
+        // the tmp cwd, and only then free the slot.
+        task.abort();
+        let _ = task.await;
+        let mut cleaned = false;
+        for _ in 0..500 {
+            if !Path::new(&cwd).exists()
+                && !Path::new(&format!("/proc/{grandchild}")).exists()
+                && slots.available_permits() == GENERATION_LIMIT
+            {
+                cleaned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(cleaned, "tmp {cwd} removed, grandchild {grandchild} dead, slot freed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -4,6 +4,7 @@
 //! `session/prompt`, `session/update` notifications). One turn at a time.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -81,6 +82,11 @@ struct Inner {
     /// Extra environment for the agent spawn (the profile instance
     /// carries `OPENCODE_CONFIG_CONTENT`; the main instance is empty).
     extra_env: Vec<(String, String)>,
+    /// Disposable working directory of the profile instance: the spawn
+    /// runs with it as `current_dir`, so nothing the agent resolves
+    /// relative to its process cwd can land in the host's directory.
+    /// `None` on the main instance (spawn cwd unchanged).
+    profile_cwd: Option<PathBuf>,
 }
 
 /// One option of a held `session/request_permission` call.
@@ -303,7 +309,7 @@ impl Acp {
         warmup_enabled: bool,
         idle_timeout: Option<Duration>,
     ) -> Self {
-        Self::build(command, warmup_enabled, idle_timeout, false, Vec::new())
+        Self::build(command, warmup_enabled, idle_timeout, false, Vec::new(), None)
     }
 
     /// Disposable tool-less instance for profile generation (side
@@ -314,6 +320,13 @@ impl Acp {
     /// by the read loop — see `agent_request_reply`). No warm-up, no
     /// idle reaper: the caller owns the whole lifecycle (spawn on
     /// first use, `shutdown_now` when done).
+    ///
+    /// The spawn is isolated from the host process: `current_dir` is
+    /// the disposable `cwd`, inherited `OPENCODE_CONFIG` /
+    /// `OPENCODE_CONFIG_DIR` pointers are removed (only the profile's
+    /// own `OPENCODE_CONFIG_CONTENT` is set), and on Unix the child
+    /// leads its own process group so shutdown can kill the whole
+    /// tree without touching the main agent's group.
     ///
     /// Risks, documented rather than hidden:
     /// * Whether opencode merges `OPENCODE_CONFIG_CONTENT` over the
@@ -326,7 +339,7 @@ impl Acp {
     ///   the only cleanup. Nothing is written to this host's
     ///   projection tables.
     /// * Cold start per question, exactly like the Bun profile client.
-    pub fn new_profile_generation(command: String) -> Self {
+    pub fn new_profile_generation(command: String, cwd: PathBuf) -> Self {
         Self::build(
             command,
             false,
@@ -336,6 +349,7 @@ impl Acp {
                 "OPENCODE_CONFIG_CONTENT".to_string(),
                 PROFILE_CONFIG_CONTENT.to_string(),
             )],
+            Some(cwd),
         )
     }
 
@@ -345,6 +359,7 @@ impl Acp {
         idle_timeout: Option<Duration>,
         profile_generation: bool,
         extra_env: Vec<(String, String)>,
+        profile_cwd: Option<PathBuf>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -372,6 +387,7 @@ impl Acp {
                 ever_started: AtomicBool::new(false),
                 profile_generation,
                 extra_env,
+                profile_cwd,
             }),
             command,
         }
@@ -514,13 +530,31 @@ impl Acp {
         &self,
         sink: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> u64 {
-        let generation = match sink {
-            Some(_) => self.inner.chunk_sink_seq.fetch_add(1, Ordering::SeqCst) + 1,
-            None => 0,
+        // Poison recovery, like `ChunkSinkGuard::drop`: a panic while
+        // some other path held this mutex must not silently stop every
+        // later install/clear from taking effect. The generation is
+        // taken inside the lock so install order and generation order
+        // can never disagree (two racing installs used to be able to
+        // store the older generation last, leaving the newer guard
+        // unable to clear a sink that was no longer its own).
+        let (generation, replaced) = {
+            let mut slot = self
+                .inner
+                .chunk_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let generation = match sink {
+                Some(_) => self.inner.chunk_sink_seq.fetch_add(1, Ordering::SeqCst) + 1,
+                None => 0,
+            };
+            let replaced = std::mem::replace(
+                &mut *slot,
+                sink.map(|sender| (generation, sender)),
+            );
+            (generation, replaced)
         };
-        if let Ok(mut slot) = self.inner.chunk_sink.lock() {
-            *slot = sink.map(|sender| (generation, sender));
-        }
+        // Drop the replaced sender outside the lock (see the guard).
+        drop(replaced);
         generation
     }
 
@@ -589,15 +623,25 @@ impl Acp {
             .filter(|entry| entry.agent_id == agent_id && !entry.is_question())
     }
 
-    /// Hold one permission request (same path the read loop uses; the
-    /// tests drive it directly since they have no live agent process).
-    #[cfg(test)]
+    /// Hold one permission request (same path the read loop uses).
+    ///
+    /// Test support, deliberately not `#[cfg(test)]`: the sibling
+    /// crates' tests (`openbot-features-b`/`-c`) drive it directly
+    /// since they have no live agent process, and `cfg(test)` on the
+    /// core only covers the core's own test build (E0599 over there).
+    /// A `test-support` cargo feature would work too, but it means
+    /// feature wiring in three `Cargo.toml`s plus dev-dependency
+    /// feature unification to guard two methods; the plain `pub` +
+    /// this note is the smaller, honest surface. Production code must
+    /// not call it — the read loop is the only real producer.
     pub fn register_pending(&self, params: &Value, id: Value) -> bool {
         register_pending_request(&self.inner, Some(params), id)
     }
 
-    /// Test-only: pretend a session is live (no agent process is spawned).
-    #[cfg(test)]
+    /// Test support (see `register_pending` for why this is plain
+    /// `pub` rather than `#[cfg(test)]` or a cargo feature): pretend a
+    /// session is live, no agent process spawned. Production code
+    /// must not call it.
     pub async fn set_session_id_for_test(&self, session_id: &str) {
         *self.inner.session.lock().await = Some(session_id.to_string());
     }
@@ -699,8 +743,25 @@ impl Acp {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        // Profile generation only: the tool-denying opencode config.
-        // The main instance carries no extra env.
+        // Profile generation only: spawn isolation. The disposable
+        // process runs inside its tmp cwd, inherited config pointers
+        // are stripped so a host-level `OPENCODE_CONFIG` /
+        // `OPENCODE_CONFIG_DIR` cannot redirect the tool-less profile
+        // at some other config, and only the profile's own
+        // `OPENCODE_CONFIG_CONTENT` (in `extra_env`) is set. On Unix
+        // it also leads its own process group, so shutdown can kill
+        // grandchildren without signalling the host's group. The main
+        // instance is spawned exactly as before.
+        if self.inner.profile_generation {
+            if let Some(cwd) = &self.inner.profile_cwd {
+                command.current_dir(cwd);
+            }
+            command
+                .env_remove("OPENCODE_CONFIG")
+                .env_remove("OPENCODE_CONFIG_DIR");
+            #[cfg(unix)]
+            command.process_group(0);
+        }
         for (key, value) in &self.inner.extra_env {
             command.env(key, value);
         }
@@ -777,10 +838,19 @@ impl Acp {
                                 if let Ok(mut c) = inner.chunks.lock() {
                                     c.push(text.to_string());
                                 }
-                                if let Ok(sink) = inner.chunk_sink.lock() {
-                                    if let Some((_, tx)) = sink.as_ref() {
-                                        let _ = tx.send(text.to_string());
-                                    }
+                                // Poison recovery like the guard: a
+                                // poisoned sink mutex must not stop
+                                // streaming for every later turn. The
+                                // sender is cloned under the lock and
+                                // used outside it.
+                                let sink = inner
+                                    .chunk_sink
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .as_ref()
+                                    .map(|(_, tx)| tx.clone());
+                                if let Some(tx) = sink {
+                                    let _ = tx.send(text.to_string());
                                 }
                             }
                         }
@@ -863,7 +933,13 @@ impl Acp {
             "method": "session/cancel",
             "params": { "sessionId": session },
         });
-        let sent = match self.write(&notice).await {
+        // Bounded write: a wedged agent that stopped reading stdin
+        // must not park the worker/reset path behind a full pipe.
+        // Cancelling a write mid-line can leave a partial frame in
+        // the pipe; that only happens when the agent is already not
+        // reading, and the caller's kill path is what follows.
+        let sent = match write_message_timeout(&self.inner, &notice, CANCEL_WRITE_TIMEOUT).await
+        {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("acp: session/cancel write failed: {e}");
@@ -974,6 +1050,15 @@ impl Acp {
             )
             .await
             .map_err(|e| anyhow::anyhow!("set model failed: {e}"))?;
+        // Acceptance check: when the reply's `configOptions` carry a
+        // `model` entry, its `currentValue` must be what was asked
+        // for — silently prompting on a different model than the
+        // agent's is worse than failing the turn. No model entry in
+        // the reply is no evidence either way and keeps the old
+        // behaviour.
+        if !model_accepted(&result, value) {
+            anyhow::bail!("set model not accepted: asked {value}, reply {result}");
+        }
         if let Ok(mut models) = self.inner.models.lock() {
             if let Some(obj) = models.as_object_mut() {
                 obj.insert("currentModelId".into(), json!(value));
@@ -1081,17 +1166,18 @@ impl Acp {
         }
     }
 
-    /// Kill the agent process. Deliberately synchronous: awaiting a mutable lock
-    /// here could sit behind a warm-up request for up to a minute and turn a
-    /// SIGTERM into a 20 s stop. start_kill only signals; the OS reaps the child.
-    pub fn shutdown_now(&self) {
+    /// Take the child out and clear everything that refers to it.
+    /// Shared by `shutdown_now` / `shutdown_and_wait`.
+    fn take_child_for_shutdown(&self) -> Option<Child> {
         // Take the child out of the std mutex before doing anything: a
         // std::sync::MutexGuard is not Send and would make every caller's
         // future non-Send (the handler then fails to satisfy axum's Handler).
-        let child = self.inner.child.lock().ok().and_then(|mut c| c.take());
-        if let Some(mut c) = child {
-            let _ = c.start_kill();
-        }
+        let child = self
+            .inner
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Ok(mut p) = self.inner.pending.lock() {
             p.clear();
         }
@@ -1102,6 +1188,59 @@ impl Acp {
         }
         if let Ok(mut turn) = self.inner.turn_context.lock() {
             *turn = None;
+        }
+        child
+    }
+
+    /// Kill the agent process. Deliberately synchronous: awaiting a mutable lock
+    /// here could sit behind a warm-up request for up to a minute and turn a
+    /// SIGTERM into a 20 s stop. start_kill only signals; the OS reaps the child.
+    /// A profile-generation child leads its own process group (see
+    /// `ensure_started`), so the group is killed too and no grandchild
+    /// survives; the main agent shares the host's group and is only
+    /// signalled itself, exactly as before.
+    pub fn shutdown_now(&self) {
+        if let Some(mut child) = self.take_child_for_shutdown() {
+            if self.inner.profile_generation {
+                if let Some(pid) = child.id() {
+                    kill_process_group(pid);
+                }
+            }
+            let _ = child.start_kill();
+        }
+    }
+
+    /// Kill the agent process and wait (bounded) for it to be reaped.
+    /// The disposable profile lifecycle uses this before removing its
+    /// tmp cwd and releasing its generation slot: `shutdown_now` only
+    /// signals, so the process — and anything it spawned into its
+    /// group — could still be writing into the tmp dir while it is
+    /// deleted and the slot handed to the next question. Idempotent:
+    /// a second call finds no child and returns at once, which is
+    /// what makes it safe for a drop guard to race the normal path.
+    pub async fn shutdown_and_wait(&self) {
+        let Some(mut child) = self.take_child_for_shutdown() else {
+            return;
+        };
+        if self.inner.profile_generation {
+            if let Some(pid) = child.id() {
+                kill_process_group(pid);
+            }
+        }
+        let _ = child.start_kill();
+        // SIGKILL cannot be caught, so the wait only stretches when
+        // the kernel is slow to reap; the bound keeps a pathological
+        // child from parking the cleanup (and the slot) forever.
+        if tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, child.wait())
+            .await
+            .is_err()
+        {
+            eprintln!("acp: agent did not exit within {SHUTDOWN_WAIT_TIMEOUT:?} of SIGKILL");
+        }
+        // Best effort: a write wedged on the dead agent's stdin may
+        // still hold the lock; the broken pipe ends it on its own.
+        if let Ok(mut stdin) = self.inner.stdin.try_lock() {
+            *stdin = None;
         }
     }
 
@@ -1373,10 +1512,83 @@ async fn cancel_all_pending_entries(inner: &Arc<Inner>) {
         return;
     }
     eprintln!("acp: pending cancelled n={}", entries.len());
-    for entry in entries {
-        if let Err(error) = write_message(inner, &pending_reply(&entry.id, None)).await {
-            eprintln!("acp: pending cancel reply failed: {error}");
+    // One deadline for the whole batch, not per entry: this runs on
+    // the cancel/reset path, where a wedged stdin must not stack a
+    // timeout per held request.
+    let replies = async {
+        for entry in entries {
+            if let Err(error) = write_message(inner, &pending_reply(&entry.id, None)).await {
+                eprintln!("acp: pending cancel reply failed: {error}");
+            }
         }
+    };
+    if tokio::time::timeout(CANCEL_WRITE_TIMEOUT, replies)
+        .await
+        .is_err()
+    {
+        eprintln!("acp: pending cancel replies timed out (agent stdin wedged)");
+    }
+}
+
+/// Bound on one cancel-path stdin write (see `Acp::cancel`).
+const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound on reaping a SIGKILLed agent (see `Acp::shutdown_and_wait`).
+const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// SIGKILL a whole process group by its leader's pid. Only ever
+/// called for the profile-generation child, which was spawned with
+/// `process_group(0)` and therefore leads group `pid`; never call
+/// this for the main agent, whose group is the host's own. No libc
+/// dependency in this crate, so the one syscall is declared directly.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: plain kill(2) with a negative pid (the process group);
+    // SIGKILL is 9 on every Unix. A group that already exited just
+    // answers ESRCH, which is fine here.
+    unsafe {
+        kill(-(pid as i32), 9);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+/// Whether a `session/set_config_option` reply evidences the model
+/// being accepted: a `model` entry in `configOptions` must report
+/// `currentValue == value`; no such entry is no evidence (accepted).
+fn model_accepted(result: &Value, value: &str) -> bool {
+    let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
+        return true;
+    };
+    match options
+        .iter()
+        .find(|option| option.get("id").and_then(Value::as_str) == Some("model"))
+    {
+        Some(model) => {
+            model.get("currentValue").and_then(Value::as_str) == Some(value)
+        }
+        None => true,
+    }
+}
+
+/// `write_message` with a deadline covering lock acquisition and the
+/// write itself (a wedged stdin holder blocks both).
+async fn write_message_timeout(
+    inner: &Inner,
+    msg: &Value,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    match tokio::time::timeout(timeout, write_message(inner, msg)).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "agent stdin write timed out after {timeout:?}"
+        )),
     }
 }
 
@@ -1617,7 +1829,10 @@ mod tests {
         // The profile constructor: flag on, deny config in the spawn
         // env, no warm-up, no idle reaper. The main constructors carry
         // neither the flag nor extra env.
-        let profile = Acp::new_profile_generation("opencode".to_string());
+        let profile = Acp::new_profile_generation(
+            "opencode".to_string(),
+            PathBuf::from("/tmp/openbot-profile-test"),
+        );
         assert!(profile.inner.profile_generation);
         assert!(!profile.warmup_enabled());
         assert_eq!(profile.idle_timeout(), None);
@@ -1634,9 +1849,14 @@ mod tests {
             parsed,
             json!({"permission": {"*": "deny", "bash": "ask", "read": "ask"}})
         );
+        assert_eq!(
+            profile.inner.profile_cwd,
+            Some(PathBuf::from("/tmp/openbot-profile-test"))
+        );
         let main = Acp::new_with_config("opencode".to_string(), true, None);
         assert!(!main.inner.profile_generation);
         assert!(main.inner.extra_env.is_empty());
+        assert_eq!(main.inner.profile_cwd, None);
     }
 
     #[tokio::test]
@@ -1668,7 +1888,7 @@ mod tests {
         acp.inner
             .chunk_sink
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(|(generation, _)| *generation)
     }
@@ -1757,6 +1977,86 @@ mod tests {
         acp.set_chunk_sink(None);
         assert_eq!(installed_sink_generation(&acp), None);
         assert!(matches!(legacy_rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn chunk_sink_install_and_guard_survive_a_poisoned_mutex() {
+        let acp = Acp::new_with_config("opencode".to_string(), false, None);
+        // Poison the mutex the way a panicking holder would.
+        let inner = Arc::clone(&acp.inner);
+        let poisoned = std::thread::spawn(move || {
+            let _slot = inner.chunk_sink.lock().unwrap();
+            panic!("poison the chunk sink");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(acp.inner.chunk_sink.is_poisoned());
+
+        // Install, generation assignment and guard cleanup all recover
+        // instead of silently no-opping on the poisoned lock.
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let guard = acp.install_chunk_sink(chunk_tx);
+        assert!(installed_sink_generation(&acp).is_some());
+        drop(guard);
+        assert_eq!(installed_sink_generation(&acp), None);
+        assert!(chunk_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn model_accepted_only_fails_on_contradicting_evidence() {
+        // No configOptions / no model entry: no evidence, accepted.
+        assert!(model_accepted(&json!({}), "opencode/x"));
+        assert!(model_accepted(&json!({"configOptions": []}), "opencode/x"));
+        assert!(model_accepted(
+            &json!({"configOptions": [{"id": "mode", "currentValue": "ask"}]}),
+            "opencode/x"
+        ));
+        // The model entry reporting the asked value: accepted.
+        assert!(model_accepted(
+            &json!({"configOptions": [{"id": "model", "currentValue": "opencode/x"}]}),
+            "opencode/x"
+        ));
+        // The model entry reporting something else: not accepted.
+        assert!(!model_accepted(
+            &json!({"configOptions": [{"id": "model", "currentValue": "other/y"}]}),
+            "opencode/x"
+        ));
+        assert!(!model_accepted(
+            &json!({"configOptions": [{"id": "model"}]}),
+            "opencode/x"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_path_write_times_out_on_a_wedged_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        // An agent that never reads stdin: a small notice fits the
+        // pipe buffer, so wedge it with a frame far larger than any
+        // pipe capacity and prove the deadline, not the agent, ends
+        // the write.
+        let dir = std::env::temp_dir().join(format!(
+            "openbot-acp-wedged-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let script = dir.join("wedged-agent");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("write fake");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake");
+        let acp = Acp::new_with_config(script.to_string_lossy().into_owned(), false, None);
+        acp.ensure_started().await.expect("spawn wedged agent");
+        let huge = json!({ "text": "x".repeat(4 * 1024 * 1024) });
+        let started = Instant::now();
+        let error = write_message_timeout(&acp.inner, &huge, Duration::from_millis(200))
+            .await
+            .expect_err("wedged stdin must time out");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        acp.shutdown_and_wait().await;
+        // Idempotent: the drop-guard race finds no child.
+        acp.shutdown_and_wait().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
