@@ -3,17 +3,26 @@
 **Leia primeiro este arquivo.** Detalhe dos bugs: [`bugs-current.md`](bugs-current.md).
 Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.md).
 
-## Estado (2026-12-11 ~01:50 -03)
+## Estado (2026-12-11 ~04:25 -03)
 - Worktree: `~/Projetos/.wt/server-go` (branch `go`); commits da sessão:
   `1ec46b6` (ingress), `6f1282f`+`757855a` (B1/B2 completion), `e9780d8`
   (E3 logs gateados + E4 status vivo), `867a39b` (race voz), `f14d013`
   (ports v0.88), `798553d` (swap credits-own), `8294bf4`
   (queue-hold-sign-in), `4da909e` (push relay URL), `d75054c`+`79b0069`
-  (file-transfer E5). Fork: `sync/upstream-0.88` @ `5bf596b5ad` verde
-  e pushado (promoção = decisão do dono).
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `9f416e4f…`**
-  (gate `--full` verde; B1/B2/E5 retestados no virtual-display;
-  RAM ociosa assentada 33,9 MiB/9 threads).
+  (file-transfer E5), `7625aad`+`281da5f`+`6720b1d` (B6 plano ao vivo),
+  `8b26a34` (B7 bolinha de não-lido). Fork: `sync/upstream-0.88` @
+  `5bf596b5ad` verde e pushado (promoção = decisão do dono).
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `5e7a5dfb…`**
+  (gate `--fast` verde; B6/B7 retestados no virtual-display + uso
+  físico; RAM ociosa assentada 33,9 MiB/9 threads).
+- **B6/B7 fechados no host** (ver `bugs-current.md` §CORRIGIDO):
+  plano todowrite atualiza in-place ao vivo (sync+invalidated,
+  estruturado+streaming, flip no finish) e a tela não sobe mais
+  no envio/final; bolinha de não-lido marca de verdade (threads
+  principais sem registry row eram puladas em silêncio). Cartão
+  do plano visível mid-turn no app instalado segue não confirmado
+  (página chega completa; ver ressalva no B6). APK/canais OK
+  (0 erros no support-log, canal HIGH+badge, perm granted).
   Backups em `/usr/local/bin/openbot-go-hostd.bak-*`.
 - **B1/B2 fechados no host** (ver `bugs-current.md` §CORRIGIDO/B1/B2).
   Virtual-display opera com a tela principal desligada (`ensure_awake`

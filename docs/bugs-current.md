@@ -1,12 +1,13 @@
 # Bugs atuais do host Go / app OpenBot — tracker para a próxima sessão
 
-Estado em **2026-12-11 ~01:10 -03**, após os fixes B1/B2 (V3), E3, E4 e o
-race de voz, com gate `--full` verde e reteste no virtual-display.
+Estado em **2026-12-11 ~04:25 -03**, após os fixes B6 (plano ao vivo +
+salto no envio/final) e B7 (bolinha de não-lido), com gate `--fast`
+verde e retestes no virtual-display + uso físico do dono.
 Corrigir **um a um, ponta a ponta**. Cada bug tem sintoma, evidência, hipótese,
 arquivos e próximo passo.
 
 ## Ambiente
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `9f416e4f…`**
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `5e7a5dfb…`**
   (logs de debug gateados por env — ver §Debug), branch `go`.
   Backups: `openbot-go-hostd.bak-ingressfix-20261210` (pré-ingress),
   `openbot-go-hostd.bak-e1fix-20261211` (pré-B1/B2).
@@ -94,6 +95,57 @@ arquivos e próximo passo.
   (`teamapi/crm_email.go`). Missing **signed-in em escopo** = só 3:
   `agent-error-link-v1`, `openbot-credits-events-v1`,
   `queue-hold-sign-in-v1` (o resto dos 14 é fora de escopo/ELECTRON).
+
+- **B6 — Plano invisível até concluir + tela sobe no envio/final**
+  (2026-12-11, commits `7625aad` + `281da5f` + `6720b1d`, binário
+  `5e7a5dfb…`): três causas somadas no caminho do todowrite.
+  (1) `persistPlanMessage` gravava a linha mas **não notificava**
+  o sync — o app só via o plano no refresh do completion, tudo
+  marcado de uma vez. (2) `UpsertPlanMessage` era DELETE+INSERT:
+  a linha ia pra cauda a cada update e o reload do completion
+  ganhava linha nova no meio da lista → âncora de scroll perdida
+  (tela sobe pro histórico ao enviar/finalizar, quase todo chat,
+  observado no NetHunTech). (3) O flush de sync sozinho não faz
+  o app recarregar a página mid-turn — paridade Bun exige o
+  evento de conversa a cada mudança (#applyPlan emite snapshot).
+  Correção: upsert **in-place** (preserva ordinal/created_at,
+  revisão estritamente crescente), notify de sync **só quando o
+  texto muda** (dedupe = signature gate do Bun), emissão de
+  `conversation-invalidated` via hook do daemon a cada mudança,
+  e a linha no formato exato do Bun: `plan` estruturado +
+  status `streaming` durante o turno → `completed/failed/
+  interrupted` no finish (antes do snapshot do completion).
+  Reteste VD (Dev, todowrite c/ sleep): DB atualiza in-place
+  item a item (seq 72669→72672), app busca a página a cada
+  mudança (`hasPlan=true` nas respostas, medido com log
+  temporário já removido), card 3/3 no fim **sem salto**.
+  Ressalva honesta: nos screenshots VD o cartão só é **visível**
+  no completion — a página chega completa mid-turn, então a
+  renderização atrasada é do app (SDK instalado), não do host;
+  se no físico ainda aparecer tudo de uma vez, é app-side.
+- **B7 — Bolinha de não-lido presa em todos os bots** (2026-12-11,
+  commit `8b26a34`): threads principais de agente **não têm** linha
+  em `projection_agent_threads` (só tópicos registram; 1 linha no
+  DB), e `markConversationRead` + `agentReadState` exigiam uma
+  task encontrada — sem task, **pulavam a marcação em silêncio**.
+  O cursor congelava na era Bun (08–09/dez) e o POST
+  `conversation/read` respondia 200 sem persistir. Some-se o
+  rollup `agent-threads/unread` contando a thread legada de
+  5.750 msgs do Comandante (não-registrada, não-atual). Correção
+  (paridade Bun: `listStates`/`markRead` chaveiam em
+  `agent.threadId`): fallback p/ thread id como rótulo de task,
+  `ListReadStates` com escopo = tasks registradas + thread atual,
+  `memberForThread` determinístico (latest). Prova no aparelho:
+  reads do NetHunter e do tópico Dev atualizaram no mesmo dia;
+  na lista, Dev/NetHunter sem badge e demais com contagem real
+  (3/2/1) até abrir uma vez — comportamento correto.
+- **APK/canais de notificação — OK** (2026-12-11, pedido do dono):
+  app `run.openbot.mobile` v1.4.15 (37), targetSdk 36,
+  `POST_NOTIFICATIONS` granted=true, canal
+  `openbot.sound.openbot.v2` importance 4 (HIGH) + badge,
+  notificações postando (16 records ativos acumulados = artefato
+  de VD/background), **0 erros** no support-log do app (só warns
+  de DNS STUN/TURN transitórios) e nada no logcat. Sem ação.
 
 ---
 
