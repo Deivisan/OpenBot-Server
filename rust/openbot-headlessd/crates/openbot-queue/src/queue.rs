@@ -655,8 +655,10 @@ fn apply_update(
 mod tests {
     use super::*;
 
-    /// Fresh agent id per test: the queue store is process-wide, so tests
-    /// must never share an agent or they would observe each other's slot.
+    /// Fresh agent id per test: the in-memory queue map is process-wide,
+    /// so tests must never share an agent or they would observe each
+    /// other's slot. The disk mirror needs no such isolation — each
+    /// test injects its own scratch database via `ScratchDb`.
     fn unique(tag: &str) -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -691,6 +693,7 @@ mod tests {
     /// for an edit the user already made.
     #[tokio::test]
     async fn an_open_edit_session_blocks_marking_the_entry_running() {
+        let _db = crate::queue_store::ScratchDb::new();
         let agent = unique("q-edit");
         enqueue(&agent, entry("d1")).await;
         assert!(edit_begin(&agent, "d1", "e1").await);
@@ -713,6 +716,7 @@ mod tests {
     /// epoch must not clear the slot of the worker that replaced it.
     #[tokio::test]
     async fn a_dead_worker_is_reclaimed_only_for_its_own_epoch() {
+        let _db = crate::queue_store::ScratchDb::new();
         let agent = unique("q-stale");
         enqueue(&agent, entry("d1")).await;
         let epoch = claim_worker_epoch(&agent).await.expect("first claim");
@@ -742,6 +746,7 @@ mod tests {
     /// and position the app already saw.
     #[tokio::test]
     async fn a_restart_rehydrates_the_pending_delivery() {
+        let _db = crate::queue_store::ScratchDb::new();
         let agent = unique("q-persist");
         let mut queued = entry("d-persist");
         queued.text = "persisted text".to_string();
@@ -772,6 +777,7 @@ mod tests {
     /// enqueued after that hole still reload in order.
     #[tokio::test]
     async fn finish_removes_the_persisted_row() {
+        let _db = crate::queue_store::ScratchDb::new();
         let agent = unique("q-persist-finish");
         enqueue(&agent, entry("d1")).await;
         enqueue(&agent, entry("d2")).await;
@@ -803,6 +809,7 @@ mod tests {
     /// one (null on the wire) and the reloaded line keeps its order.
     #[tokio::test]
     async fn an_entry_without_client_message_id_rehydrates_null_and_keeps_order() {
+        let _db = crate::queue_store::ScratchDb::new();
         let agent = unique("q-persist-order");
         let mut first = entry("d1");
         first.client_message_id = None;
