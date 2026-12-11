@@ -110,7 +110,7 @@ struct SessionEntry {
     config_options: Mutex<Value>,
     /// Live chunk sink registered for this scope (see
     /// `Acp::set_chunk_sink_scoped`); captured by each turn at start.
-    chunk_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    chunk_sink: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
 }
 
 impl SessionEntry {
@@ -416,6 +416,30 @@ impl Drop for TurnGuard<'_> {
 /// the channel and ends the turn's delta forwarder once it has drained
 /// what was buffered — the same shutdown the explicit
 /// `set_chunk_sink(None)` performs on the normal path.
+/// Scoped counterpart of [`ChunkSinkGuard`] (see
+/// `Acp::install_chunk_sink_scoped`).
+pub struct ScopedChunkSinkGuard {
+    entry: Arc<SessionEntry>,
+    generation: u64,
+}
+
+impl Drop for ScopedChunkSinkGuard {
+    fn drop(&mut self) {
+        let mut slot = self
+            .entry
+            .chunk_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let owned = matches!(
+            slot.as_ref(),
+            Some((generation, _)) if *generation == self.generation
+        );
+        let removed = if owned { slot.take() } else { None };
+        drop(slot);
+        drop(removed);
+    }
+}
+
 pub struct ChunkSinkGuard {
     inner: Arc<Inner>,
     generation: u64,
@@ -865,9 +889,39 @@ impl Acp {
                 .chunk_sink
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::replace(&mut *slot, sink)
+            let generation = match &sink {
+                Some(_) => self.inner.chunk_sink_seq.fetch_add(1, Ordering::SeqCst) + 1,
+                None => 0,
+            };
+            std::mem::replace(&mut *slot, sink.map(|sender| (generation, sender)))
         };
         drop(replaced);
+    }
+
+    /// Install one scope's chunk sink under a guard: dropping the guard
+    /// (normal end, error, abort, unwind) clears the sink, but only
+    /// while it is still this guard's generation, so cleanup of an
+    /// aborted turn can never clear a later same-scope turn's sink.
+    pub fn install_chunk_sink_scoped(
+        &self,
+        scope: &SessionScope,
+        sink: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> ScopedChunkSinkGuard {
+        let entry = self.entry_for(scope);
+        let replaced = {
+            let mut slot = entry
+                .chunk_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let generation = self.inner.chunk_sink_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let replaced = std::mem::replace(&mut *slot, Some((generation, sink)));
+            (generation, replaced)
+        };
+        drop(replaced.1);
+        ScopedChunkSinkGuard {
+            entry,
+            generation: replaced.0,
+        }
     }
     pub fn note_client_capabilities(&self, caps: &[&str]) {
         let now = std::time::Instant::now();
@@ -1810,7 +1864,8 @@ impl Acp {
                 .chunk_sink
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
+                .as_ref()
+                .map(|(_, tx)| tx.clone())
                 .or_else(|| {
                     self.inner
                         .chunk_sink
@@ -1824,7 +1879,8 @@ impl Acp {
                 .chunk_sink
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
+                .as_ref()
+                .map(|(_, tx)| tx.clone())
         };
         let turn = Arc::new(TurnState {
             key: scope.key(),

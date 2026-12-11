@@ -20,6 +20,12 @@ pub struct Ctx {
     pub acp: Arc<crate::acp::Acp>,
     pub workdir: PathBuf,
     pub user_data: PathBuf,
+    /// Legacy global turn mutex, kept only so existing `Ctx`
+    /// constructors keep compiling. Turn concurrency is governed by
+    /// the scoped gates (`acquire_turn_gates`); nothing in the chat
+    /// path takes this lock any more, and other callers must not use
+    /// it as a serializer (it would reintroduce the 1-turn-global
+    /// behaviour the scoped sessions removed).
     pub turn: Arc<tokio::sync::Mutex<()>>,
     /// Live events channel (the remote pump). When present, a chat turn
     /// streams `turn-started` + `conversation-delta` frames as the agent
@@ -36,9 +42,14 @@ pub const MAX_JSON_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 pub const MAX_TEXT_CHARS: usize = 100_000;
 
+/// Legacy default kept for callers that still name it. Chat turns no
+/// longer default to a hard timeout (the Bun host has none); see
+/// [`explicit_turn_timeout`].
 pub const DEFAULT_TIMEOUT_S: u64 = 180;
 
-pub const MAX_TIMEOUT_S: u64 = 600;
+/// Safety ceiling for an explicit per-request turn timeout: 24 h. A
+/// request may ask for less; nothing may hold a turn gate longer.
+pub const MAX_TIMEOUT_S: u64 = 24 * 60 * 60;
 
 pub async fn emit_event(
     tx: &tokio::sync::broadcast::Sender<(String, String)>,
@@ -202,6 +213,1078 @@ pub fn query_get(query: &[(String, String)], key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+// ---------------------------------------------------------------------------
+// Turn orchestration (fix2): scoped ACP sessions, Bun-faithful concurrency,
+// per-agent context, attachment blocks and turn activity.
+//
+// The Bun host runs one ACP session per thread with the agent's own
+// workspace as cwd and the agent's developer instructions prepended when
+// they change (`acp-client.ts` `prompt`/`promptBlocksEffect`,
+// `developer-instructions.ts`). Concurrency there is three nested limits,
+// not one global lock: a host-wide turn limit derived from RAM
+// (`packages/server-headless/src/main.ts` `turnLimit`: <=5 GiB -> 2,
+// <=10 GiB -> 8, otherwise 16, overridable by the stored host turn
+// limit), a per-agent task limit (`agentTaskLimit`: the agent's stored
+// `taskLimit` 1..=4, default 4), and one running turn per lane/thread
+// (the drain scheduler serialises each lane). This section mirrors that
+// shape with semaphores so turns of different agents/threads overlap and
+// only the same conversation serialises, preserving message order.
+// ---------------------------------------------------------------------------
+
+/// `INPUT_LIMITS.attachments` in the contracts: at most 10 files per
+/// message, enforced before anything is persisted.
+pub const MAX_ATTACHMENTS: usize = 10;
+/// `ATTACHMENT_LIMITS.fileBytes` / `totalBytes` in the contracts.
+pub const MAX_ATTACHMENT_FILE_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_ATTACHMENT_TOTAL_BYTES: u64 = 250 * 1024 * 1024;
+/// `ACP_PROMPT_MEDIA_BASE64_BYTES` in the Bun ACP client: inline media
+/// (image/audio base64) in one prompt is capped at 24 MiB of base64;
+/// anything past the cap degrades to a plain file reference, exactly
+/// like `promptBlocksEffect` falling back to `Attached local file: …`.
+pub const MAX_PROMPT_MEDIA_BASE64_BYTES: usize = 24 * 1024 * 1024;
+/// `ACP_PROMPT_AUDIO_BASE64_BYTES` in the Bun ACP client.
+pub const MAX_PROMPT_AUDIO_BASE64_BYTES: usize = 19 * 1024 * 1024;
+/// `AGENT_TASK_LIMIT_DEFAULT` / `AGENT_TASK_LIMIT_MAX` in the contracts.
+pub const DEFAULT_AGENT_TASK_LIMIT: usize = 4;
+pub const MAX_AGENT_TASK_LIMIT: usize = 4;
+/// Stored host turn limits are codec-bounded to 1..=128; `"unlimited"`
+/// is served by a semaphore of that size (no realistic host runs more
+/// concurrent ACP turns than the codec can even name).
+pub const MAX_HOST_TURN_LIMIT: usize = 128;
+
+/// Host-wide concurrent-turn limit for a machine with `total_ram_bytes`
+/// of RAM: the Bun headless host's `turnLimit()` tiers verbatim.
+pub fn turn_limit_for_total_ram(total_ram_bytes: u64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if total_ram_bytes <= 5 * GIB {
+        2
+    } else if total_ram_bytes <= 10 * GIB {
+        8
+    } else {
+        16
+    }
+}
+
+/// Total RAM from `/proc/meminfo` (`MemTotal`, KiB); `None` off Linux.
+fn total_ram_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Effective host-wide turn limit: the stored host turn limit
+/// (`host-turn-limits` settings section, written by the
+/// `host-turn-limits-v1` routes) wins over the RAM tier, mirroring the
+/// Bun `MemoryHold.turnLimit` (`chosen ?? automatic`).
+pub fn host_turn_limit(ctx: &Ctx) -> usize {
+    let doc = crate::settings::load(ctx, "host-turn-limits");
+    match doc.get("turnLimit") {
+        Some(Value::String(text)) if text == "unlimited" => MAX_HOST_TURN_LIMIT,
+        Some(value) => match value.as_u64() {
+            Some(limit) if (1..=MAX_HOST_TURN_LIMIT as u64).contains(&limit) => limit as usize,
+            _ => turn_limit_for_total_ram(total_ram_bytes().unwrap_or(0)),
+        },
+        None => turn_limit_for_total_ram(total_ram_bytes().unwrap_or(0)),
+    }
+}
+
+/// Per-agent concurrent-turn limit: the stored `taskLimit`
+/// (`settings/limits.json`, `agent-task-limit-v1`) clamped to the codec
+/// range, defaulting to [`DEFAULT_AGENT_TASK_LIMIT`].
+pub fn agent_task_limit(ctx: &Ctx, agent_id: &str) -> usize {
+    let doc = crate::settings::load(ctx, "limits");
+    doc.get("agents")
+        .and_then(|agents| agents.get(agent_id))
+        .and_then(|entry| entry.get("taskLimit"))
+        .and_then(Value::as_u64)
+        .filter(|limit| (1..=MAX_AGENT_TASK_LIMIT as u64).contains(limit))
+        .map(|limit| limit as usize)
+        .unwrap_or(DEFAULT_AGENT_TASK_LIMIT)
+}
+
+/// The three nested turn gates. One process-wide instance: the limits
+/// are host properties, and every `Ctx` in the process serves the same
+/// host. Semaphores are (re)sized lazily — a stored limit change takes
+/// effect for the next turn once no permit of the old size is held, so
+/// a resize never strands a running turn.
+struct TurnGates {
+    global: Option<(usize, Arc<tokio::sync::Semaphore>)>,
+    agents: HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>,
+    threads: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
+}
+
+fn turn_gates() -> &'static std::sync::Mutex<TurnGates> {
+    static GATES: std::sync::OnceLock<std::sync::Mutex<TurnGates>> = std::sync::OnceLock::new();
+    GATES.get_or_init(|| {
+        std::sync::Mutex::new(TurnGates {
+            global: None,
+            agents: HashMap::new(),
+            threads: HashMap::new(),
+        })
+    })
+}
+
+fn sized_semaphore(
+    slot: &mut Option<(usize, Arc<tokio::sync::Semaphore>)>,
+    limit: usize,
+) -> Arc<tokio::sync::Semaphore> {
+    let limit = limit.max(1);
+    if let Some((size, semaphore)) = slot.as_ref() {
+        // Same size, or permits of the old size are held: keep it for
+        // this turn; a resize lands when the gate drains.
+        if *size == limit || semaphore.available_permits() < *size {
+            return Arc::clone(semaphore);
+        }
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
+    *slot = Some((limit, Arc::clone(&semaphore)));
+    semaphore
+}
+
+/// Permits for one running turn, held for the whole prompt. Dropping
+/// releases the thread lane, the agent slot and the host slot.
+pub struct TurnGatePermits {
+    _thread: tokio::sync::OwnedMutexGuard<()>,
+    _agent: tokio::sync::OwnedSemaphorePermit,
+    _global: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Acquire the turn gates in lane -> agent -> host order (the same
+/// order everywhere, so no lock-ordering deadlock): the same thread
+/// serialises (message order in one conversation), one agent runs at
+/// most `agent_limit` turns, and the host at most `global_limit`.
+pub async fn acquire_turn_gates(
+    agent_id: &str,
+    thread_id: &str,
+    agent_limit: usize,
+    global_limit: usize,
+) -> TurnGatePermits {
+    let thread_gate = thread_lane_gate(agent_id, thread_id);
+    let (agent_gate, global_gate) = {
+        let mut gates = turn_gates()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut agent_slot = gates.agents.remove(agent_id);
+        let agent_gate = sized_semaphore(&mut agent_slot, agent_limit);
+        if let Some(slot) = agent_slot {
+            gates.agents.insert(agent_id.to_string(), slot);
+        }
+        let global_gate = sized_semaphore(&mut gates.global, global_limit);
+        (agent_gate, global_gate)
+    };
+    let thread = thread_gate.lock_owned().await;
+    // Semaphores here are never closed, so acquire cannot fail; the
+    // expect documents that invariant instead of inventing an error.
+    let agent = agent_gate
+        .acquire_owned()
+        .await
+        .expect("turn gate semaphore is never closed");
+    let global = global_gate
+        .acquire_owned()
+        .await
+        .expect("turn gate semaphore is never closed");
+    TurnGatePermits {
+        _thread: thread,
+        _agent: agent,
+        _global: global,
+    }
+}
+
+fn thread_lane_gate(agent_id: &str, thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut gates = turn_gates()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if gates.threads.len() > 1024 {
+        gates.threads.retain(|_, gate| Arc::strong_count(gate) > 1);
+    }
+    gates
+        .threads
+        .entry((agent_id.to_string(), thread_id.to_string()))
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Try to hold one thread lane without waiting (the compact path:
+/// render + scoped reset must not interleave with a turn starting on
+/// the same thread). `None` means a turn holds or awaits the lane.
+pub fn try_acquire_thread_lane(
+    agent_id: &str,
+    thread_id: &str,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    thread_lane_gate(agent_id, thread_id).try_lock_owned().ok()
+}
+
+/// Whether a turn is currently running (or queued) on this exact
+/// agent/thread lane. Used by the compact path to refuse with the Bun
+/// wait message instead of rotating a session mid-turn.
+pub fn thread_lane_busy(agent_id: &str, thread_id: &str) -> bool {
+    let gates = turn_gates()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates
+        .threads
+        .get(&(agent_id.to_string(), thread_id.to_string()))
+        .is_some_and(|gate| gate.try_lock().is_err())
+}
+
+/// Explicit per-request turn timeout. The Bun host has no hard turn
+/// ceiling, so the default is `None` (no timeout): only a timeout the
+/// request itself carries is honoured, clamped to the documented
+/// safety ceiling [`MAX_TIMEOUT_S`] so a wedged prompt cannot hold a
+/// gate forever on an explicit-but-absurd value.
+pub fn explicit_turn_timeout(body: &Value) -> Option<std::time::Duration> {
+    body.get("timeout_s")
+        .or_else(|| body.get("timeout"))
+        .or_else(|| body.get("timeoutSec"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .map(|value| std::time::Duration::from_secs(value.min(MAX_TIMEOUT_S)))
+}
+
+/// Everything one turn needs from the agent's own stores, assembled
+/// before the prompt: the real workspace (cwd), the developer
+/// instructions text, and the fingerprint that keys the ACP session —
+/// any change to instructions/memories/skills/folders/tools/model/
+/// limits produces a new fingerprint and therefore a fresh session,
+/// mirroring the Bun re-sending developer instructions when they
+/// change (here the session itself rotates, which is stricter).
+pub struct AgentTurnContext {
+    pub cwd: PathBuf,
+    pub developer_instructions: String,
+    pub fingerprint: String,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    /// Backup model choices (`{provider, model, reasoningEffort?}`) in
+    /// stored order, only when automatic failover is on.
+    pub backup_models: Vec<Value>,
+    pub task_limit: usize,
+    /// Stored preferences with no real consumer on this host yet,
+    /// named honestly instead of faked (see `assemble_agent_context`).
+    pub unattributed: Vec<&'static str>,
+}
+
+/// The agent's real workspace: the stored `workspacePath` when set,
+/// else `ctx.workdir/<agentId>` when that directory exists (the
+/// instructions routes' convention), else the host workdir. The result
+/// is canonicalised and must be an existing directory; the filesystem
+/// root and the user-data root itself are refused (host state is never
+/// an agent cwd), while a workspace *inside* user-data (the Bun
+/// `OpenBot/Agents/<id>` layout) is legitimate.
+pub fn resolve_agent_workspace(
+    ctx: &Ctx,
+    agent_id: &str,
+    bot: Option<&Value>,
+) -> Result<PathBuf, RpcError> {
+    let stored = bot
+        .and_then(|bot| bot.get("workspacePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let candidate = match stored {
+        Some(path) => expand_home(path),
+        None => {
+            let nested = ctx.workdir.join(agent_id);
+            if nested.is_dir() {
+                nested
+            } else {
+                ctx.workdir.clone()
+            }
+        }
+    };
+    if stored.is_some() && !candidate.exists() {
+        // The Bun agent store creates the workspace on demand.
+        let _ = std::fs::create_dir_all(&candidate);
+    }
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|_| RpcError::host_error("agent workspace unavailable"))?;
+    if !canonical.is_dir() || canonical.parent().is_none() {
+        return Err(RpcError::host_error("agent workspace unavailable"));
+    }
+    if let Ok(user_data) = std::fs::canonicalize(&ctx.user_data) {
+        if canonical == user_data {
+            return Err(RpcError::host_error("agent workspace unavailable"));
+        }
+    }
+    Ok(canonical)
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+/// The agent instruction file (`AGENTS.md`, else `CLAUDE.md`) inside
+/// the workspace, contained: a symlink escaping the workspace is not
+/// read. Capped at the codec's 32_000-char instruction budget.
+fn read_instruction_file(cwd: &Path) -> Option<(String, String)> {
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = cwd.join(name);
+        let Ok(canonical) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical.is_file() || !canonical.starts_with(cwd) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&canonical) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        return Some((name.to_string(), truncate_chars(&text, 32_000)));
+    }
+    None
+}
+
+/// Enabled skills for the workspace: lock-file entries
+/// (`.openbot/skills-lock.json`) whose `enabled` is not `false`, plus
+/// folder skills (`.opencode/skills`, `.agents/skills`,
+/// `.claude/skills`) — a folder skill whose slug the lock disables is
+/// excluded, which is the consumer the `set-enabled` route was
+/// missing. Names only, capped at `INPUT_LIMITS.agentSkills` (32).
+fn enabled_skills(cwd: &Path) -> Vec<String> {
+    let mut disabled: Vec<String> = Vec::new();
+    let mut enabled: Vec<String> = Vec::new();
+    let lock_path = cwd.join(".openbot/skills-lock.json");
+    if let Ok(text) = std::fs::read_to_string(&lock_path) {
+        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+            if let Some(skills) = doc.get("skills").and_then(Value::as_object) {
+                for (id, entry) in skills {
+                    let slug = entry
+                        .get("slug")
+                        .and_then(Value::as_str)
+                        .unwrap_or(id.as_str());
+                    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+                        disabled.push(slug.to_string());
+                    } else {
+                        enabled.push(slug.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for root in [".opencode/skills", ".agents/skills", ".claude/skills"] {
+        let Ok(entries) = std::fs::read_dir(cwd.join(root)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let slug = entry.file_name().to_string_lossy().to_string();
+            if entry.path().join("SKILL.md").is_file() && !disabled.contains(&slug) {
+                enabled.push(slug);
+            }
+        }
+    }
+    enabled.sort();
+    enabled.dedup();
+    enabled.truncate(32);
+    enabled
+}
+
+/// Stored extra folders + exclusions for the agent
+/// (`settings/agent-folders.json`, `agent-folders-v1`).
+fn agent_folders(ctx: &Ctx, agent_id: &str) -> (Vec<String>, Vec<String>) {
+    let doc = crate::settings::load(ctx, "agent-folders");
+    let entry = doc
+        .get("agents")
+        .and_then(Value::as_array)
+        .and_then(|agents| {
+            agents
+                .iter()
+                .find(|entry| entry.get("agentId").and_then(Value::as_str) == Some(agent_id))
+        });
+    let strings = |key: &str| -> Vec<String> {
+        entry
+            .and_then(|entry| entry.get(key))
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .take(32)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (strings("folders"), strings("excluded"))
+}
+
+/// MCP servers this agent may use, by id only (never config values):
+/// the `mcp-access` section maps server id -> `{agents, everyone}`;
+/// `agents: null` means everyone (the Bun default access), a list
+/// names the allowed agents, and `everyone: "none"` with no listing
+/// excludes the agent.
+fn mcp_servers_for_agent(ctx: &Ctx, agent_id: &str) -> Vec<String> {
+    let doc = crate::settings::load(ctx, "mcp-access");
+    let mut servers: Vec<String> = Vec::new();
+    if let Some(map) = doc.get("servers").and_then(Value::as_object) {
+        for (id, access) in map {
+            let listed = access
+                .get("agents")
+                .and_then(Value::as_array)
+                .is_some_and(|agents| agents.iter().any(|agent| agent.as_str() == Some(agent_id)));
+            let everyone = access
+                .get("everyone")
+                .and_then(Value::as_str)
+                .unwrap_or("use");
+            let agents_null = access.get("agents").is_none_or(Value::is_null);
+            if listed || (agents_null && everyone != "none") {
+                servers.push(id.clone());
+            }
+        }
+    }
+    servers.sort();
+    servers.truncate(100);
+    servers
+}
+
+/// Backup model order for automatic failover (`settings/
+/// backup-models.json`, `agent-backup-models-v1`): empty unless the
+/// stored setting exists with `automatic: true`.
+fn backup_models(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
+    let doc = crate::settings::load(ctx, "backup-models");
+    let Some(setting) = doc.get(agent_id) else {
+        return Vec::new();
+    };
+    if setting.get("automatic").and_then(Value::as_bool) != Some(true) {
+        return Vec::new();
+    }
+    setting
+        .get("order")
+        .and_then(Value::as_array)
+        .map(|order| order.iter().take(8).cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Whether a prompt failure looks like a provider usage/rate limit —
+/// the only failure class the Bun host fails over to a backup model
+/// for. Transport and other errors never re-prompt (the turn may have
+/// already run tools; re-sending would duplicate side effects).
+pub fn is_usage_limit_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("usage limit")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("quota")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+}
+
+/// SHA-256 hex of the canonical context material. The material itself
+/// (instructions, memories) never leaves the host; only the digest
+/// keys the ACP session.
+fn context_fingerprint(material: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(material.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Assemble the agent's turn context from the existing stores:
+/// workspace, instruction file, memories (bounded by the stored
+/// memory limit and the builtin-memory flag), enabled skills, folders,
+/// MCP access, model/effort, limits (task/fast-mode/access), backup
+/// models, plan-card preference and prompt-cache TTL.
+///
+/// Honest gaps, reported in `unattributed` instead of faked:
+/// * prompt-cache TTL (`prompt-cache-ttl-v1`) — the ACP/opencode
+///   session exposes no cache-TTL config option on this host; the
+///   value joins the fingerprint (changing it rotates the session)
+///   but is not applied to the provider. Candidate for unannouncing
+///   in the dispatcher lane.
+/// * fast mode / speed — no ACP config option id is known for it;
+///   when set, it is stated in the instructions and the fingerprint,
+///   not applied as a session option.
+pub async fn assemble_agent_context(
+    ctx: &Ctx,
+    agent_id: &str,
+    bot: Option<&Value>,
+) -> Result<AgentTurnContext, RpcError> {
+    let cwd = resolve_agent_workspace(ctx, agent_id, bot)?;
+    let bot_text = |key: &str| -> String {
+        bot.and_then(|bot| bot.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let name = bot_text("name");
+    let description = bot_text("description");
+    let model = {
+        let stored = bot_text("model");
+        if stored.is_empty() {
+            agent_model(ctx, agent_id).await
+        } else {
+            Some(stored)
+        }
+    };
+    let effort = {
+        let stored = bot_text("reasoningEffort");
+        if stored.is_empty() || stored == "medium" {
+            None
+        } else {
+            Some(stored)
+        }
+    };
+
+    let settings = crate::settings::load(ctx, "agent-settings");
+    let own = settings
+        .get("agents")
+        .and_then(|agents| agents.get(agent_id))
+        .and_then(|agent| agent.get("own"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let admin = settings
+        .get("agents")
+        .and_then(|agents| agents.get(agent_id))
+        .and_then(|agent| agent.get("admin"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let defaults = settings
+        .get("defaults")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let memory_enabled = own.get("memory").and_then(Value::as_bool) != Some(false);
+    let plan_quick_ack = own
+        .get("quickAcknowledgement")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            defaults
+                .get("quickAcknowledgement")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    let access = admin
+        .get("access")
+        .and_then(Value::as_str)
+        .filter(|value| *value == "full" || *value == "workspace")
+        .unwrap_or("full")
+        .to_string();
+
+    let limits = crate::settings::load(ctx, "limits");
+    let memory_limit = limits
+        .get("agents")
+        .and_then(|agents| agents.get(""))
+        .and_then(|entry| entry.get("memoryLimit"))
+        .and_then(Value::as_u64)
+        .filter(|limit| [64, 128, 256, 512].contains(limit))
+        .unwrap_or(256) as usize;
+    let limit_entry = limits
+        .get("agents")
+        .and_then(|agents| agents.get(agent_id))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let fast_mode = limit_entry.get("fastMode").and_then(Value::as_bool);
+    let ultrafast = limit_entry
+        .get("ultrafast")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let cache = crate::settings::load(ctx, "cache-settings");
+    let cache_ttl = cache
+        .get("promptCacheTtl")
+        .and_then(Value::as_str)
+        .filter(|ttl| matches!(*ttl, "5m" | "1h"))
+        .map(str::to_string);
+
+    let memories: Vec<String> = if memory_enabled {
+        load_memories(ctx, agent_id)
+            .await
+            .iter()
+            .filter_map(|memory| memory.get("text").and_then(Value::as_str))
+            .take(memory_limit)
+            .map(|text| truncate_chars(text, 500))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let skills = enabled_skills(&cwd);
+    let (folders, excluded) = agent_folders(ctx, agent_id);
+    let mcp_servers = mcp_servers_for_agent(ctx, agent_id);
+    let backups = backup_models(ctx, agent_id);
+    let instruction_file = read_instruction_file(&cwd);
+
+    let mut unattributed: Vec<&'static str> = Vec::new();
+    if cache_ttl.is_some() {
+        unattributed.push("prompt-cache-ttl");
+    }
+    if fast_mode == Some(true) || ultrafast {
+        unattributed.push("agent-fast-mode");
+    }
+
+    // Developer instructions, in the Bun's spirit: identity, workspace
+    // reach, the instruction file, memories, skills and tools. Only
+    // facts from the stores above; nothing invented.
+    let mut instructions = String::new();
+    if !name.is_empty() {
+        instructions.push_str(&format!("You are {name}, an OpenBot agent.\n"));
+    }
+    if !description.is_empty() {
+        instructions.push_str(&format!("{description}\n"));
+    }
+    instructions.push_str(&format!(
+        "Your working directory is {}.\n",
+        cwd.to_string_lossy()
+    ));
+    if access == "workspace" {
+        instructions.push_str(
+            "The user limited you to Workspace only: your file tools reach only your \
+             working directory, the shared directory, and the folders the user gave you. \
+             Do not try to get around that limit.\n",
+        );
+    }
+    if !folders.is_empty() {
+        instructions.push_str(&format!(
+            "Folders the user gave you access to: {}.\n",
+            folders.join(", ")
+        ));
+    }
+    if !excluded.is_empty() {
+        instructions.push_str(&format!(
+            "Folders excluded from your access: {}.\n",
+            excluded.join(", ")
+        ));
+    }
+    if !skills.is_empty() {
+        instructions.push_str(&format!(
+            "Enabled skills: {}. Use a skill when the task matches it.\n",
+            skills.join(", ")
+        ));
+    }
+    if !mcp_servers.is_empty() {
+        instructions.push_str(&format!(
+            "MCP servers available to you: {}.\n",
+            mcp_servers.join(", ")
+        ));
+    }
+    if plan_quick_ack {
+        instructions.push_str(
+            "Before starting work on a request, briefly acknowledge it and state your plan.\n",
+        );
+    }
+    if !memories.is_empty() {
+        instructions.push_str("What you remember about the user and past work:\n");
+        for memory in &memories {
+            instructions.push_str(&format!("- {memory}\n"));
+        }
+    }
+    if let Some((file_name, text)) = &instruction_file {
+        instructions.push_str(&format!(
+            "\nInstructions from {file_name} in your workspace:\n{text}\n"
+        ));
+    }
+    let developer_instructions = truncate_chars(&instructions, 64_000);
+
+    let material = json!({
+        "agentId": agent_id,
+        "cwd": cwd.to_string_lossy(),
+        "instructions": developer_instructions,
+        "model": model,
+        "effort": effort,
+        "access": access,
+        "skills": skills,
+        "folders": folders,
+        "excluded": excluded,
+        "mcpServers": mcp_servers,
+        "memoryEnabled": memory_enabled,
+        "memoryLimit": memory_limit,
+        "fastMode": fast_mode,
+        "ultrafast": ultrafast,
+        "cacheTtl": cache_ttl,
+        "planQuickAck": plan_quick_ack,
+        "backupModels": backups,
+    })
+    .to_string();
+
+    Ok(AgentTurnContext {
+        cwd,
+        developer_instructions,
+        fingerprint: context_fingerprint(&material),
+        model,
+        reasoning_effort: effort,
+        backup_models: backups,
+        task_limit: agent_task_limit(ctx, agent_id),
+        unattributed,
+    })
+}
+
+/// One attachment validated for the prompt: the persisted row plus the
+/// staged file facts the block builder needs.
+pub struct PromptAttachment {
+    pub row: AttachmentRow,
+    pub name: String,
+    pub mime: String,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// Validate the request's attachment drafts before anything is
+/// persisted: at most [`MAX_ATTACHMENTS`] (duplicates refused, like
+/// the Bun mailbox store), each draft resolvable, per-file and total
+/// byte caps from the contracts, and a sane name/mime. Errors carry
+/// the Bun messages (`Attach at most 10 files.`).
+pub fn validate_attachments(ctx: &Ctx, body: &Value) -> Result<Vec<PromptAttachment>, RpcError> {
+    let Some(ids) = body.get("attachmentDraftIds").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    if ids.len() > MAX_ATTACHMENTS {
+        return Err(RpcError::new(
+            "invalid_request",
+            &format!("Attach at most {MAX_ATTACHMENTS} files."),
+            400,
+        ));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut total: u64 = 0;
+    let mut attachments = Vec::new();
+    for id in ids {
+        let Some(id) = id.as_str().filter(|id| is_identifier(id)) else {
+            return Err(RpcError::new(
+                "invalid_request",
+                "attachment draft not found",
+                400,
+            ));
+        };
+        if seen.iter().any(|known| known == id) {
+            return Err(RpcError::new(
+                "invalid_request",
+                &format!("Attach at most {MAX_ATTACHMENTS} files."),
+                400,
+            ));
+        }
+        seen.push(id.to_string());
+        let Some(staged) = ctx.files.attachment(id) else {
+            return Err(RpcError::new(
+                "invalid_request",
+                "attachment draft not found",
+                400,
+            ));
+        };
+        let Some(summary) = ctx.files.summary(id) else {
+            return Err(RpcError::new(
+                "invalid_request",
+                "attachment draft is unreadable",
+                400,
+            ));
+        };
+        // The metadata size is a claim; the file on disk decides.
+        let size = std::fs::metadata(&staged.path)
+            .map(|meta| meta.len())
+            .unwrap_or(staged.size);
+        if size > MAX_ATTACHMENT_FILE_BYTES {
+            return Err(RpcError::new(
+                "invalid_request",
+                "attachment is too large",
+                400,
+            ));
+        }
+        total = total.saturating_add(size);
+        if total > MAX_ATTACHMENT_TOTAL_BYTES {
+            return Err(RpcError::new(
+                "invalid_request",
+                "attachments are too large",
+                400,
+            ));
+        }
+        let name = summary
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty() && name.chars().count() <= 255)
+            .unwrap_or("file")
+            .to_string();
+        let mime = summary
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .filter(|mime| !mime.is_empty() && mime.len() <= 255)
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        attachments.push(PromptAttachment {
+            row: AttachmentRow {
+                summary,
+                path: staged.path.to_string_lossy().to_string(),
+                sha256: crate::files::sha256_file(&staged.path).unwrap_or_default(),
+            },
+            name,
+            mime,
+            path: staged.path,
+            size,
+        });
+    }
+    Ok(attachments)
+}
+
+/// Standard base64 (no line breaks), hand-rolled: this crate carries
+/// no base64 dependency and ACP media blocks need exactly this.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Raster image mimes the ACP prompt inlines as `image` blocks (the
+/// same set the attachment summary previews as images).
+fn inline_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
+    )
+}
+
+/// Build the ACP prompt blocks for one turn, mirroring the Bun
+/// `promptBlocksEffect`: developer instructions first (only when
+/// `include_instructions`, i.e. a fresh session), then the user text,
+/// then attachments — images and audio inline as base64 media blocks
+/// within the Bun media caps, everything else (and any media past the
+/// cap) as a safe local-file reference the agent can read from disk.
+/// Attachment paths here are the contained draft paths from
+/// `files::Store::attachment`, never request-supplied paths.
+pub fn build_prompt_blocks(
+    developer_instructions: Option<&str>,
+    text: &str,
+    attachments: &[PromptAttachment],
+) -> Value {
+    let mut blocks: Vec<Value> = Vec::new();
+    if let Some(instructions) = developer_instructions.filter(|text| !text.trim().is_empty()) {
+        blocks.push(json!({
+            "type": "text",
+            "text": format!(
+                "<openbot-developer-instructions>\n{instructions}\n</openbot-developer-instructions>"
+            ),
+        }));
+    }
+    blocks.push(json!({ "type": "text", "text": text }));
+    let mut media_base64_bytes: usize = 0;
+    let mut audio_base64_bytes: usize = 0;
+    for attachment in attachments {
+        let path = attachment.path.to_string_lossy().to_string();
+        let reference = json!({
+            "type": "text",
+            "text": format!(
+                "Attached local file: {path} ({}; {})",
+                attachment.name, attachment.mime
+            ),
+        });
+        let is_image = inline_image_mime(&attachment.mime);
+        let is_audio = attachment.mime.starts_with("audio/");
+        if !is_image && !is_audio {
+            blocks.push(reference);
+            continue;
+        }
+        let base64_len = (attachment.size as usize).div_ceil(3) * 4;
+        let over_cap = media_base64_bytes.saturating_add(base64_len)
+            > MAX_PROMPT_MEDIA_BASE64_BYTES
+            || (is_audio
+                && audio_base64_bytes.saturating_add(base64_len) > MAX_PROMPT_AUDIO_BASE64_BYTES);
+        if over_cap {
+            blocks.push(reference);
+            continue;
+        }
+        match std::fs::read(&attachment.path) {
+            Ok(bytes) if bytes.len() as u64 == attachment.size => {
+                let data = base64_encode(&bytes);
+                media_base64_bytes += data.len();
+                if is_audio {
+                    audio_base64_bytes += data.len();
+                    blocks.push(json!({
+                        "type": "audio",
+                        "data": data,
+                        "mimeType": attachment.mime,
+                    }));
+                } else {
+                    blocks.push(json!({
+                        "type": "image",
+                        "data": data,
+                        "mimeType": attachment.mime,
+                        "uri": path,
+                    }));
+                }
+            }
+            _ => blocks.push(reference),
+        }
+    }
+    Value::Array(blocks)
+}
+
+/// Map one ACP `session/update` payload to the turn-activity event
+/// the app renders, stamped with the owning agent/thread/turn so
+/// concurrent turns never leak into each other. Tool calls, tool
+/// updates and plans are surfaced; message/thought chunks are the
+/// delta path's business and return `None` here. Content is bounded
+/// and reduced to titles/status — raw tool input/output (which can
+/// embed file contents and paths) is never forwarded.
+pub fn turn_activity_event(
+    agent_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    update: &Value,
+) -> Option<Value> {
+    let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
+    let base = |activity: Value| {
+        json!({
+            "type": "turn-activity",
+            "botId": agent_id,
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "activity": activity,
+        })
+    };
+    match kind {
+        "tool_call" | "tool_call_update" => {
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|title| truncate_chars(title, 256))
+                .unwrap_or_default();
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|status| {
+                    matches!(*status, "pending" | "in_progress" | "completed" | "failed")
+                })
+                .unwrap_or("in_progress");
+            Some(base(json!({
+                "kind": if kind == "tool_call" { "tool-call" } else { "tool-call-update" },
+                "toolCallId": update.get("toolCallId").and_then(Value::as_str).unwrap_or(""),
+                "title": title,
+                "status": status,
+            })))
+        }
+        "plan" => {
+            let entries: Vec<Value> = update
+                .get("entries")
+                .and_then(Value::as_array)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .take(64)
+                        .map(|entry| {
+                            json!({
+                                "content": entry
+                                    .get("content")
+                                    .and_then(Value::as_str)
+                                    .map(|text| truncate_chars(text, 512))
+                                    .unwrap_or_default(),
+                                "status": entry
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .filter(|status| {
+                                        matches!(
+                                            *status,
+                                            "pending" | "in_progress" | "completed"
+                                        )
+                                    })
+                                    .unwrap_or("pending"),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(base(json!({ "kind": "plan", "entries": entries })))
+        }
+        _ => None,
+    }
+}
+
+/// The prompt a retry re-runs: the last **user** message of the
+/// snapshot, verbatim. Assistant/agent messages are never eligible —
+/// re-sending the agent's own reply as a prompt (the old dispatcher
+/// behaviour) corrupts the conversation. `None` when the thread has
+/// no user message to retry.
+pub fn retry_prompt_text(snapshot: &Value) -> Option<String> {
+    snapshot
+        .get("messages")
+        .and_then(Value::as_array)?
+        .iter()
+        .rev()
+        .find(|message| message.get("author").and_then(Value::as_str) == Some("user"))
+        .and_then(|message| message.get("text"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string)
+}
+
+/// Interrupt only the named agent/thread scope (the dispatcher's
+/// `interrupt` route): resolves the agent's current thread when none
+/// is given and cancels that session scope, never another agent's
+/// turn. Returns whether a live scope was cancelled.
+pub async fn interrupt_agent_turn(
+    ctx: &Ctx,
+    agent_id: &str,
+    thread_id: Option<&str>,
+) -> Result<bool, RpcError> {
+    let thread_id = match thread_id.filter(|thread| !thread.is_empty()) {
+        Some(thread) => thread.to_string(),
+        None => resolve_thread(ctx, agent_id)
+            .await?
+            .filter(|thread| !thread.is_empty())
+            .unwrap_or_else(|| agent_id.to_string()),
+    };
+    Ok(ctx.acp.cancel_scope(agent_id, Some(&thread_id)).await)
+}
+
+/// Reset only the named agent/thread session scope (new chat /
+/// context clear): other agents and threads keep their sessions.
+pub async fn reset_agent_scope(
+    ctx: &Ctx,
+    agent_id: &str,
+    thread_id: Option<&str>,
+) -> Result<(), RpcError> {
+    let thread_id = match thread_id.filter(|thread| !thread.is_empty()) {
+        Some(thread) => thread.to_string(),
+        None => resolve_thread(ctx, agent_id)
+            .await?
+            .filter(|thread| !thread.is_empty())
+            .unwrap_or_else(|| agent_id.to_string()),
+    };
+    ctx.acp.reset_scope(agent_id, Some(&thread_id)).await;
+    Ok(())
+}
+
+/// The ACP session scope for one agent/thread, with the agent's real
+/// workspace and current context fingerprint.
+async fn scope_for(
+    ctx: &Ctx,
+    agent_id: &str,
+    thread_id: &str,
+) -> Result<crate::acp::SessionScope, RpcError> {
+    let bot = load_agents(ctx)
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|row| row.id == agent_id))
+        .map(|row| row.bot);
+    let context = assemble_agent_context(ctx, agent_id, bot.as_ref()).await?;
+    Ok(crate::acp::SessionScope {
+        agent_id: agent_id.to_string(),
+        thread_id: thread_id.to_string(),
+        cwd: context.cwd.to_string_lossy().to_string(),
+        context_fingerprint: context.fingerprint,
+    })
+}
+
 pub async fn send_chat(
     ctx: &Ctx,
     request_id: &str,
@@ -212,13 +1295,14 @@ pub async fn send_chat(
     send_chat_marking_turn_acquired(ctx, request_id, agent_id, body, quiet, None).await
 }
 
-/// [`send_chat`] plus a flag set the moment this turn acquires the
-/// shared turn lock. The queue worker's deadline handler reads it to
-/// tell "still queued behind another agent's turn" (the shared ACP
-/// session belongs to that other turn; cancelling or killing it would
-/// sabotage it) from "this turn owns the session" (cancel/kill is the
-/// only way to stop its prompt). Set after the lock, before any prompt
-/// work, so a `false` read proves the prompt was never entered.
+/// [`send_chat`] plus a flag set the moment this turn acquires its
+/// gates (thread lane + agent slot + host slot) and is about to enter
+/// the prompt. The queue worker's deadline handler reads it to tell
+/// "still queued" (cancelling would sabotage another turn) from "this
+/// turn owns its session scope". With scoped sessions the deadline
+/// handler must cancel only this scope (`interrupt_agent_turn`), and
+/// a queued turn must never be killed by a deadline at all: the Bun
+/// host has no hard turn ceiling (see [`explicit_turn_timeout`]).
 pub async fn send_chat_marking_turn_acquired(
     ctx: &Ctx,
     _request_id: &str,
@@ -240,72 +1324,33 @@ pub async fn send_chat_marking_turn_acquired(
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(RpcError::new("invalid_request", "text is too long", 400));
     }
-    // Attachment drafts: each id must resolve to a stored file. The summary
-    // is persisted with the message and the paths go to the agent as a text
-    // block (the ACP agent reads them from the local filesystem).
-    let mut attachments: Vec<AttachmentRow> = Vec::new();
-    if let Some(ids) = body.get("attachmentDraftIds").and_then(Value::as_array) {
-        for id in ids.iter().filter_map(Value::as_str) {
-            let Some(staged) = ctx.files.attachment(id) else {
-                return Err(RpcError::new(
-                    "invalid_request",
-                    "attachment draft not found",
-                    400,
-                ));
-            };
-            let Some(summary) = ctx.files.summary(id) else {
-                return Err(RpcError::new(
-                    "invalid_request",
-                    "attachment draft is unreadable",
-                    400,
-                ));
-            };
-            attachments.push(AttachmentRow {
-                summary,
-                path: staged.path.to_string_lossy().to_string(),
-                sha256: crate::files::sha256_file(&staged.path).unwrap_or_default(),
-            });
-        }
-    }
-    let prompt_text = if attachments.is_empty() {
-        text.clone()
-    } else {
-        let mut listing = String::new();
-        for attachment in &attachments {
-            let name = attachment
-                .summary
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("file");
-            let mime = attachment
-                .summary
-                .get("mimeType")
-                .and_then(Value::as_str)
-                .unwrap_or("application/octet-stream");
-            listing.push_str(&format!("- {name} ({mime}): {}\n", attachment.path));
-        }
-        format!("{text}\n\n[Anexos]\n{listing}")
-    };
-
-    let timeout_s = body
-        .get("timeout_s")
-        .or_else(|| body.get("timeout"))
-        .or_else(|| body.get("timeoutSec"))
-        .and_then(Value::as_u64)
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_TIMEOUT_S)
-        .min(MAX_TIMEOUT_S);
+    // Attachments are validated (count, duplicates, sizes, types)
+    // before anything is persisted or prompted.
+    let attachments = validate_attachments(ctx, body)?;
+    let attachment_rows: Vec<AttachmentRow> = attachments
+        .iter()
+        .map(|attachment| AttachmentRow {
+            summary: attachment.row.summary.clone(),
+            path: attachment.row.path.clone(),
+            sha256: attachment.row.sha256.clone(),
+        })
+        .collect();
+    let timeout = explicit_turn_timeout(body);
 
     // Resolve the agent/thread when the DB is readable. An unreadable DB
     // must not block chat (the local /v1/chat works without one), so only a
     // positively-known agent id is enforced.
     let mut resolved_agent = agent_id.to_string();
     let mut thread_id: Option<String> = None;
+    let mut bot: Option<Value> = None;
     match load_agents(ctx).await {
         Ok(rows) => {
             if !agent_id.is_empty() {
                 match rows.iter().find(|row| row.id == agent_id) {
-                    Some(row) => thread_id = row.thread_id.clone(),
+                    Some(row) => {
+                        thread_id = row.thread_id.clone();
+                        bot = Some(row.bot.clone());
+                    }
                     None => {
                         return Err(RpcError::new("agent_not_found", "agent not found", 404));
                     }
@@ -313,6 +1358,7 @@ pub async fn send_chat_marking_turn_acquired(
             } else if let Some(first) = rows.first() {
                 resolved_agent = first.id.clone();
                 thread_id = first.thread_id.clone();
+                bot = Some(first.bot.clone());
             }
         }
         Err(_) => {
@@ -325,6 +1371,24 @@ pub async fn send_chat_marking_turn_acquired(
     let thread_id = thread_id
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| resolved_agent.clone());
+
+    // The agent's own context: real workspace as cwd, developer
+    // instructions, model/limits/backup from its stores, and the
+    // fingerprint that keys its ACP session scope.
+    let context = assemble_agent_context(ctx, &resolved_agent, bot.as_ref()).await?;
+    if !context.unattributed.is_empty() {
+        eprintln!(
+            "rpc: agent context preferences without a consumer: {}",
+            context.unattributed.join(",")
+        );
+    }
+    let cwd = context.cwd.to_string_lossy().to_string();
+    let scope = crate::acp::SessionScope {
+        agent_id: resolved_agent.clone(),
+        thread_id: thread_id.clone(),
+        cwd: cwd.clone(),
+        context_fingerprint: context.fingerprint.clone(),
+    };
 
     // Ids mirror the Bun projection rows: the turn uuid is both the user
     // message id and the turn id; the assistant answer is `<turn>:assistant`.
@@ -339,8 +1403,16 @@ pub async fn send_chat_marking_turn_acquired(
         .map(str::to_string);
     let user_created_at = now_rfc3339_millis();
 
-    let cwd = ctx.workdir.to_string_lossy().to_string();
-    let _turn = ctx.turn.lock().await;
+    // Bun-faithful concurrency: same thread serialises, other threads
+    // and agents run in parallel up to the per-agent and host limits.
+    // No global turn mutex.
+    let _gates = acquire_turn_gates(
+        &resolved_agent,
+        &thread_id,
+        context.task_limit,
+        host_turn_limit(ctx),
+    )
+    .await;
     if let Some(flag) = &turn_acquired {
         flag.store(true, Ordering::SeqCst);
     }
@@ -348,39 +1420,48 @@ pub async fn send_chat_marking_turn_acquired(
     // A pending compaction handoff prefixes this turn (the Bun
     // `inputForThread` shape: packet + current-message separator +
     // text) — but only a turn on the thread the packet was rendered
-    // from: a task turn (which repoints the agent at the task thread
-    // before delegating here) must neither carry nor consume the main
-    // thread's packet. Peeked under the turn lock so a concurrent
-    // compact — which holds the same lock across render + session
-    // reset — either finished before this turn (packet seen, fresh
-    // session) or waits for it. The packet is consumed below only
-    // when the prompt ends in a successful, non-empty reply; a
-    // transport failure, a cancelled/refused turn or an empty reply
-    // keeps it for the retry, mirroring `deletePendingHandoff` /
-    // `unsentHandoff`.
+    // from. Peeked under the thread lane so a concurrent compact of
+    // this thread either finished before this turn or refuses as busy.
+    // The packet is consumed below only when the prompt ends in a
+    // successful, non-empty reply; a failure, a cancelled/refused turn
+    // or an empty reply keeps it for the retry.
     let pending_handoff = peek_pending_handoff(ctx, &resolved_agent, &thread_id);
     let prompt_text = match &pending_handoff {
-        Some(handoff) => format!("{handoff}{CURRENT_MESSAGE_SEPARATOR}{prompt_text}"),
-        None => prompt_text,
+        Some(handoff) => format!("{handoff}{CURRENT_MESSAGE_SEPARATOR}{text}"),
+        None => text.clone(),
     };
 
-    // The agent's own model wins over whatever the shared ACP session had
-    // (each agent keeps its model in projection_agents). Best-effort: a model
-    // switch failure must not block the turn.
-    if let Some(model) = agent_model(ctx, &resolved_agent).await {
-        let current = ctx
-            .acp
-            .models()
-            .get("currentModelId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if model != current {
-            match ctx.acp.set_model(&model, &cwd).await {
-                Ok(_) => eprintln!("rpc: agent model applied len={}", model.len()),
-                Err(_) => eprintln!("rpc: agent model switch failed"),
-            }
+    // Developer instructions ride the first prompt of a fresh session
+    // scope (new thread, or fingerprint changed => new session), like
+    // the Bun re-sending them when they change.
+    let session_live = ctx.acp.active_scopes().iter().any(|active| {
+        active.agent_id == scope.agent_id
+            && active.thread_id == scope.thread_id
+            && active.context_fingerprint == scope.context_fingerprint
+    });
+    let prompt_blocks = build_prompt_blocks(
+        if session_live {
+            None
+        } else {
+            Some(context.developer_instructions.as_str())
+        },
+        &prompt_text,
+        &attachments,
+    );
+
+    // The agent's own model/effort win over whatever the session had.
+    // Best-effort: a switch failure must not block the turn.
+    if let Some(model) = &context.model {
+        match ctx.acp.set_model_scoped(&scope, model).await {
+            Ok(_) => eprintln!("rpc: agent model applied len={}", model.len()),
+            Err(_) => eprintln!("rpc: agent model switch failed"),
         }
+    }
+    if let Some(effort) = &context.reasoning_effort {
+        let _ = ctx
+            .acp
+            .set_config_option_scoped(&scope, "thought_level", &json!(effort))
+            .await;
     }
 
     // Persist the user message BEFORE the prompt (single BEGIN IMMEDIATE
@@ -398,28 +1479,22 @@ pub async fn send_chat_marking_turn_acquired(
             &user_created_at,
             reply_to.as_deref(),
             prep.sender_member.as_ref(),
-            &attachments,
+            &attachment_rows,
         )
         .await;
     }
 
-    // Live streaming: turn-started plus one delta per agent chunk, emitted
-    // while the turn runs. Without a sink (local/test contexts) the reply is
-    // emitted as a single delta after the turn, as before.
+    // Live streaming: turn-started, an activity status, and one delta
+    // per agent chunk, all stamped with this turn's ids. The chunk
+    // sink is registered for this turn's scope only, so concurrent
+    // turns in other scopes stream through their own sinks and chunks
+    // never leak between turns. Dropping the guard clears only this
+    // turn's sink (generation-checked in the ACP pool).
     let base_seq = prep.base_seq;
-    // A quiet turn streams nothing live: no `turn-started`, no deltas.
-    // The reply is still collected from `prompt()` and persisted below.
-    // Held until this function returns or its future is dropped: if the
-    // turn is aborted between installing the sink and the explicit
-    // `set_chunk_sink(None)` below, dropping the guard still clears this
-    // turn's sink (and only this turn's), closing the channel so the
-    // delta forwarder ends instead of idling until the next turn.
-    let mut _chunk_sink_guard = None;
+    let mut chunk_sink_guard = None;
     let delta_task = if quiet {
         None
     } else if let Some(events) = ctx.events.clone() {
-        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        _chunk_sink_guard = Some(ctx.acp.install_chunk_sink(chunk_tx));
         let _ = emit_event(
             &events,
             json!({
@@ -430,58 +1505,111 @@ pub async fn send_chat_marking_turn_acquired(
             }),
         )
         .await;
-        let agent = resolved_agent.clone();
-        let thread = thread_id.clone();
-        let turn = turn_id.clone();
-        let message = assistant_message_id.clone();
-        let created = user_created_at.clone();
-        Some(tokio::spawn(async move {
-            let mut count: u64 = 0;
-            while let Some(chunk) = chunk_rx.recv().await {
-                if chunk.is_empty() {
-                    continue;
+        let _ = emit_event(
+            &events,
+            json!({
+                "type": "turn-activity",
+                "botId": resolved_agent,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "activity": { "kind": "status", "status": "running" },
+            }),
+        )
+        .await;
+        {
+            let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            chunk_sink_guard = Some(ctx.acp.install_chunk_sink_scoped(&scope, chunk_tx));
+            let agent = resolved_agent.clone();
+            let thread = thread_id.clone();
+            let turn = turn_id.clone();
+            let message = assistant_message_id.clone();
+            let created = user_created_at.clone();
+            Some(tokio::spawn(async move {
+                let mut count: u64 = 0;
+                while let Some(chunk) = chunk_rx.recv().await {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    count += 1;
+                    let payload = json!({
+                        "type": "conversation-delta",
+                        "botId": agent,
+                        "threadId": thread,
+                        "turnId": turn,
+                        "messageId": message,
+                        "delta": chunk,
+                        "createdAt": created,
+                        "revision": base_seq.saturating_add(2).saturating_add(count),
+                    });
+                    if !emit_event(&events, payload).await {
+                        break;
+                    }
                 }
-                count += 1;
-                let payload = json!({
-                    "type": "conversation-delta",
-                    "botId": agent,
-                    "threadId": thread,
-                    "turnId": turn,
-                    "messageId": message,
-                    "delta": chunk,
-                    "createdAt": created,
-                    "revision": base_seq.saturating_add(2).saturating_add(count),
-                });
-                if !emit_event(&events, payload).await {
-                    break;
-                }
-            }
-            count
-        }))
+                count
+            }))
+        }
     } else {
         None
     };
 
-    // Attribute this turn's permission requests: while the turn runs, a
-    // `session/request_permission` may pend for the user instead of
-    // auto-answering (see `acp::PendingRequest`).
-    ctx.acp.set_turn_context(crate::acp::TurnContext {
-        agent_id: resolved_agent.clone(),
-        thread_id: thread_id.clone(),
-        turn_id: turn_id.clone(),
-        cwd: cwd.clone(),
-    });
+    // One prompt on this turn's scope. On a provider usage-limit
+    // failure with automatic backup models configured, fail over in
+    // stored order, re-sending the original prompt blocks verbatim —
+    // never the agent's partial reply. Any other failure ends the turn.
+    let mut prompt_result = ctx
+        .acp
+        .prompt_scoped(&scope, prompt_blocks.clone(), timeout)
+        .await;
+    if let Err(error) = &prompt_result {
+        if is_usage_limit_failure(&error.to_string()) {
+            for choice in &context.backup_models {
+                let (Some(provider), Some(model)) = (
+                    choice.get("provider").and_then(Value::as_str),
+                    choice.get("model").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let backup_model = format!("{provider}/{model}");
+                eprintln!("rpc: usage limit; failing over to backup model");
+                if ctx
+                    .acp
+                    .set_model_scoped(&scope, &backup_model)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Some(effort) = choice.get("reasoningEffort").and_then(Value::as_str) {
+                    let _ = ctx
+                        .acp
+                        .set_config_option_scoped(&scope, "thought_level", &json!(effort))
+                        .await;
+                }
+                prompt_result = ctx
+                    .acp
+                    .prompt_scoped(&scope, prompt_blocks.clone(), timeout)
+                    .await;
+                match &prompt_result {
+                    Ok(_) => break,
+                    Err(error) if is_usage_limit_failure(&error.to_string()) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
 
-    let (reply, stop_reason) = match ctx.acp.prompt(&prompt_text, &cwd, timeout_s).await {
+    let (reply, stop_reason) = match prompt_result {
         Ok(pair) => pair,
         Err(_) => {
             // Deliberately generic: agent errors can embed paths/prompts.
             eprintln!("rpc: op=chat.send result=error");
-            ctx.acp.set_chunk_sink(None);
-            // The turn is over: release held permission requests so none
-            // stays blocked on an answer that will never come.
-            ctx.acp.cancel_all_pending().await;
-            ctx.acp.clear_turn_context();
+            // Dropping the guard clears only this turn's sink, and
+            // held permission requests are released for this scope
+            // only; concurrent turns keep theirs.
+            drop(chunk_sink_guard.take());
+            ctx.acp
+                .cancel_pending_scope(&scope.agent_id, Some(&scope.thread_id))
+                .await;
             if let Some(task) = delta_task {
                 let _ = task.await;
             }
@@ -532,19 +1660,13 @@ pub async fn send_chat_marking_turn_acquired(
     // The packet this turn carried is spent only when the turn
     // actually landed: a successful stop reason and a non-empty
     // reply. An `Ok` prompt that was cancelled, refused or answered
-    // empty keeps the packet, so the retry still carries the history
-    // instead of silently losing it (a failed prompt returns above
-    // and keeps it too).
+    // empty keeps the packet, so the retry still carries the history.
     if let Some(handoff) = &pending_handoff {
         if handoff_consumable(&stop_reason, &reply) {
             consume_pending_handoff(ctx, &resolved_agent, handoff);
         }
     }
-    ctx.acp.set_chunk_sink(None);
-    // The turn is over: release held permission requests so none stays
-    // blocked on an answer that will never come.
-    ctx.acp.cancel_all_pending().await;
-    ctx.acp.clear_turn_context();
+    drop(chunk_sink_guard.take());
     let streamed = match delta_task {
         Some(task) => task.await.unwrap_or(0),
         None => 0,
@@ -632,6 +1754,16 @@ pub async fn send_chat_marking_turn_acquired(
             .await;
         }
     } else {
+        push_event(
+            json!({
+                "type": "turn-activity",
+                "botId": resolved_agent,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "activity": { "kind": "status", "status": completed_status },
+            }),
+            &mut event_frames,
+        );
         push_event(
             json!({
                 "type": "turn-completed",
@@ -1389,10 +2521,10 @@ pub async fn rotate_thread(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
 // is prefixed to the first turn on the new session
 // (`drain-scheduler.ts`: `handoff + CURRENT_MESSAGE_SEPARATOR + text`),
 // then dropped once that turn is accepted (`deletePendingHandoff` /
-// `unsentHandoff`). This host mirrors that shape on its single shared ACP
-// session: `compact` renders the packet from `projection_thread_messages`,
-// parks it as the agent's pending handoff and drops the ACP session
-// (`Acp::reset_session`, the same rotation `agent-context/clear` uses);
+// `unsentHandoff`). This host mirrors that shape per agent/thread scope:
+// `compact` renders the packet from `projection_thread_messages`,
+// parks it as the agent's pending handoff and resets only that scope
+// (the scoped reset `agent-context/clear` uses);
 // the next `send_chat` turn on the thread the packet was rendered from
 // carries it as a prefix and consumes it only when that turn ends in a
 // successful, non-empty reply, so a transport failure, a cancelled or
@@ -1402,7 +2534,7 @@ pub async fn rotate_thread(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
 // public thread is NOT rotated: compaction keeps the conversation, only
 // the provider context restarts.
 //
-// The packet is parked disarmed and armed only after `reset_session`
+// The packet is parked disarmed and armed only after the scoped reset
 // completes, so a compact future cancelled between parking and reset
 // leaves an inert packet instead of one the next turn would prefix onto
 // the still-live old session (duplicated context, then consumed). The
@@ -2042,10 +3174,11 @@ async fn compact_agent_id(ctx: &Ctx, body: &Value) -> Result<String, RpcError> {
 }
 
 /// `POST /v1/agent-context/compact` `{agentId}` -> `{}`: rotate the
-/// shared ACP session behind a history handoff packet (see the section
-/// header). Refusals mirror the Bun service layer: a turn in flight is
-/// 409 wait, and no live session (or no thread to compact) is 409
-/// unavailable. The turn lock is held across render + reset so no turn
+/// agent/thread ACP session scope behind a history handoff packet (see
+/// the section header). Refusals mirror the Bun service layer: a turn
+/// in flight on this lane is 409 wait, and no live scope (or no thread
+/// to compact) is 409 unavailable. The thread lane is held across
+/// render + reset so no turn
 /// can start on the old session mid-rotation or slip in before the
 /// packet is parked. If this future is cancelled after the packet is
 /// parked but before the reset completes, the packet stays disarmed
@@ -2053,13 +3186,6 @@ async fn compact_agent_id(ctx: &Ctx, body: &Value) -> Result<String, RpcError> {
 /// the still-live old session.
 pub async fn compact_agent_context(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = compact_agent_id(ctx, body).await?;
-    let _turn = ctx
-        .turn
-        .try_lock()
-        .map_err(|_| compact_refused(COMPACT_WAIT_MESSAGE))?;
-    if !ctx.acp.session_ready() {
-        return Err(compact_refused(COMPACT_UNAVAILABLE_MESSAGE));
-    }
     let agents = load_agents(ctx).await?;
     let thread_id = agents
         .iter()
@@ -2069,6 +3195,19 @@ pub async fn compact_agent_context(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
     let Some(thread_id) = thread_id else {
         return Err(compact_refused(COMPACT_UNAVAILABLE_MESSAGE));
     };
+    // Only this agent/thread is refused or rotated: a turn running on
+    // this lane is the Bun wait case; other agents keep their sessions.
+    let Some(_lane) = try_acquire_thread_lane(&agent_id, &thread_id) else {
+        return Err(compact_refused(COMPACT_WAIT_MESSAGE));
+    };
+    let scope_live = ctx
+        .acp
+        .active_scopes()
+        .iter()
+        .any(|active| active.agent_id == agent_id && active.thread_id == thread_id);
+    if !scope_live {
+        return Err(compact_refused(COMPACT_UNAVAILABLE_MESSAGE));
+    }
     let names: HashMap<String, String> = agents
         .iter()
         .filter_map(|row| {
@@ -2084,14 +3223,14 @@ pub async fn compact_agent_context(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
             // the reset below has completed, so a cancellation in
             // between cannot leak the packet onto the old session.
             set_pending_handoff(ctx, &agent_id, &thread_id, &handoff);
-            ctx.acp.reset_session().await;
+            reset_agent_scope(ctx, &agent_id, Some(&thread_id)).await?;
             arm_pending_handoff(ctx, &agent_id, &handoff);
         }
         // Nothing to carry: the rotation still happens (the Bun rotates
         // with a null handoff), and any stale packet is dropped.
         None => {
             forget_pending_handoff(ctx, &agent_id);
-            ctx.acp.reset_session().await;
+            reset_agent_scope(ctx, &agent_id, Some(&thread_id)).await?;
         }
     }
     Ok(json!({}))
@@ -4538,6 +5677,261 @@ mod tests {
             .expect("async empty read");
         assert!(empty.is_empty());
         assert!(sqlite_json_rows(&ctx, "SELECT * FROM nope;").await.is_err());
+        drop_scratch(&dir);
+    }
+    // --- fix2 turn orchestration -------------------------------------------
+
+    #[test]
+    fn turn_limit_tiers_match_the_bun_headless_host() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(turn_limit_for_total_ram(0), 2);
+        assert_eq!(turn_limit_for_total_ram(5 * GIB), 2);
+        assert_eq!(turn_limit_for_total_ram(5 * GIB + 1), 8);
+        assert_eq!(turn_limit_for_total_ram(10 * GIB), 8);
+        assert_eq!(turn_limit_for_total_ram(10 * GIB + 1), 16);
+        assert_eq!(turn_limit_for_total_ram(64 * GIB), 16);
+    }
+
+    #[test]
+    fn explicit_timeout_only_and_clamped_to_the_ceiling() {
+        // No timeout in the request: no hard ceiling (B3).
+        assert_eq!(explicit_turn_timeout(&json!({ "text": "oi" })), None);
+        assert_eq!(
+            explicit_turn_timeout(&json!({ "timeout_s": 0 })),
+            None,
+            "zero is not an explicit timeout"
+        );
+        assert_eq!(
+            explicit_turn_timeout(&json!({ "timeout": 30 })),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            explicit_turn_timeout(&json!({ "timeoutSec": 999_999_999u64 })),
+            Some(std::time::Duration::from_secs(MAX_TIMEOUT_S)),
+            "absurd explicit values clamp to the documented ceiling"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_gates_serialise_one_thread_but_not_other_agents() {
+        // Same lane: the second acquire waits for the first to drop.
+        let first = acquire_turn_gates("gate-agent-a", "gate-thread-1", 4, 16).await;
+        assert!(thread_lane_busy("gate-agent-a", "gate-thread-1"));
+        let second = tokio::spawn(async {
+            acquire_turn_gates("gate-agent-a", "gate-thread-1", 4, 16).await
+        });
+        tokio::task::yield_now().await;
+        assert!(!second.is_finished(), "same thread must serialise");
+        // A different agent/thread proceeds in parallel.
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            acquire_turn_gates("gate-agent-b", "gate-thread-2", 4, 16),
+        )
+        .await
+        .expect("other agent is not blocked by the first turn");
+        drop(other);
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("lane frees after the first turn")
+            .expect("gate task");
+        drop(second);
+        assert!(!thread_lane_busy("gate-agent-a", "gate-thread-1"));
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(&[0xff, 0x00, 0xfe]), "/wD+");
+    }
+
+    fn prompt_attachment(dir: &Path, name: &str, mime: &str, bytes: &[u8]) -> PromptAttachment {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write attachment");
+        PromptAttachment {
+            row: AttachmentRow {
+                summary: json!({ "name": name, "mimeType": mime }),
+                path: path.to_string_lossy().to_string(),
+                sha256: String::new(),
+            },
+            name: name.to_string(),
+            mime: mime.to_string(),
+            path,
+            size: bytes.len() as u64,
+        }
+    }
+
+    #[test]
+    fn prompt_blocks_inline_images_and_reference_other_files() {
+        let dir = std::env::temp_dir().join(format!("openbot-turn-test-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let image = prompt_attachment(&dir, "foto.png", "image/png", b"png-bytes");
+        let doc = prompt_attachment(&dir, "nota.txt", "text/plain", b"ola");
+        let blocks = build_prompt_blocks(Some("Seja direto."), "olha isso", &[image, doc]);
+        let blocks = blocks.as_array().expect("blocks array");
+        assert_eq!(blocks.len(), 4);
+        assert!(blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("<openbot-developer-instructions>"));
+        assert_eq!(blocks[1]["text"], "olha isso");
+        assert_eq!(blocks[2]["type"], "image");
+        assert_eq!(blocks[2]["mimeType"], "image/png");
+        assert_eq!(blocks[2]["data"], base64_encode(b"png-bytes"));
+        assert_eq!(blocks[3]["type"], "text");
+        assert!(blocks[3]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Attached local file: "));
+        // Without instructions (live session) no instruction block.
+        let blocks = build_prompt_blocks(None, "oi", &[]);
+        assert_eq!(blocks.as_array().unwrap().len(), 1);
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn attachment_validation_enforces_the_ten_file_cap_before_persist() {
+        let dir = std::env::temp_dir().join(format!("openbot-turn-test-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let ctx = ctx_for(&dir);
+        let ids: Vec<Value> = (0..11).map(|i| json!(format!("draft-{i}"))).collect();
+        let error = validate_attachments(&ctx, &json!({ "attachmentDraftIds": ids }))
+            .err()
+            .expect("eleven attachments refuse");
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(error.message, "Attach at most 10 files.");
+        // Duplicates refuse with the same Bun message.
+        let error = validate_attachments(
+            &ctx,
+            &json!({ "attachmentDraftIds": ["draft-1", "draft-1"] }),
+        )
+        .err()
+        .expect("duplicate drafts refuse");
+        assert_eq!(error.message, "Attach at most 10 files.");
+        // No drafts is fine; unknown drafts are a 400, never a panic.
+        assert!(validate_attachments(&ctx, &json!({})).unwrap().is_empty());
+        assert!(validate_attachments(&ctx, &json!({ "attachmentDraftIds": ["nope"] })).is_err());
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn retry_prompt_is_the_last_user_message_never_the_agent_reply() {
+        let snapshot = json!({
+            "messages": [
+                { "author": "user", "text": "primeira pergunta" },
+                { "author": "assistant", "text": "resposta do agente" },
+                { "author": "user", "text": "pergunta que falhou" },
+                { "author": "agent", "text": "outra resposta" },
+            ]
+        });
+        assert_eq!(
+            retry_prompt_text(&snapshot).as_deref(),
+            Some("pergunta que falhou")
+        );
+        assert_eq!(
+            retry_prompt_text(&json!({ "messages": [
+                { "author": "assistant", "text": "só resposta" }
+            ] })),
+            None
+        );
+        assert_eq!(retry_prompt_text(&json!({})), None);
+    }
+
+    #[test]
+    fn usage_limit_failures_are_the_only_failover_class() {
+        assert!(is_usage_limit_failure("provider usage limit reached"));
+        assert!(is_usage_limit_failure("HTTP 429 Too Many Requests"));
+        assert!(is_usage_limit_failure("quota exceeded"));
+        assert!(!is_usage_limit_failure("Broken pipe"));
+        assert!(!is_usage_limit_failure("agent not running"));
+    }
+
+    #[test]
+    fn turn_activity_events_are_stamped_and_bounded() {
+        let event = turn_activity_event(
+            "agent-1",
+            "thread-1",
+            "turn-1",
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "title": "Ler arquivo",
+                "status": "in_progress",
+                "rawInput": { "path": "/segredo" },
+            }),
+        )
+        .expect("tool call activity");
+        assert_eq!(event["type"], "turn-activity");
+        assert_eq!(event["botId"], "agent-1");
+        assert_eq!(event["threadId"], "thread-1");
+        assert_eq!(event["turnId"], "turn-1");
+        assert_eq!(event["activity"]["kind"], "tool-call");
+        assert!(
+            !event.to_string().contains("/segredo"),
+            "raw tool input never leaks into activity events"
+        );
+        let plan = turn_activity_event(
+            "agent-1",
+            "thread-1",
+            "turn-1",
+            &json!({
+                "sessionUpdate": "plan",
+                "entries": [{ "content": "passo 1", "status": "pending" }],
+            }),
+        )
+        .expect("plan activity");
+        assert_eq!(plan["activity"]["entries"][0]["content"], "passo 1");
+        // Message chunks belong to the delta path, not activity.
+        assert!(turn_activity_event(
+            "agent-1",
+            "thread-1",
+            "turn-1",
+            &json!({ "sessionUpdate": "agent_message_chunk" }),
+        )
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_context_uses_the_real_workspace_and_fingerprint_changes() {
+        let dir = std::env::temp_dir().join(format!("openbot-turn-test-{}", new_uuid()));
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(workspace.join(".opencode/skills/minha-skill")).expect("workspace");
+        std::fs::write(
+            workspace.join(".opencode/skills/minha-skill/SKILL.md"),
+            "# skill",
+        )
+        .expect("skill file");
+        std::fs::write(workspace.join("AGENTS.md"), "Responda em pt-BR.").expect("agents md");
+        let ctx = ctx_for(&dir);
+        let bot = json!({
+            "name": "Agente Teste",
+            "workspacePath": workspace.to_string_lossy(),
+            "model": "opencode/modelo-x",
+        });
+        let context = assemble_agent_context(&ctx, "agent-1", Some(&bot))
+            .await
+            .expect("context");
+        assert_eq!(
+            context.cwd,
+            std::fs::canonicalize(&workspace).expect("canonical workspace")
+        );
+        assert!(context
+            .developer_instructions
+            .contains("Responda em pt-BR."));
+        assert!(context.developer_instructions.contains("minha-skill"));
+        assert_eq!(context.model.as_deref(), Some("opencode/modelo-x"));
+        assert_eq!(context.fingerprint.len(), 64);
+        // Changing the instruction file changes the fingerprint, so the
+        // next turn opens a fresh session scope.
+        std::fs::write(workspace.join("AGENTS.md"), "Outra instrução.").expect("rewrite");
+        let changed = assemble_agent_context(&ctx, "agent-1", Some(&bot))
+            .await
+            .expect("changed context");
+        assert_ne!(context.fingerprint, changed.fingerprint);
         drop_scratch(&dir);
     }
 }
