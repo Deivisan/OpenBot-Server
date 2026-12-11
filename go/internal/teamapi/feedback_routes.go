@@ -92,8 +92,8 @@ type FeedbackWithdrawSource interface {
 // attach) is 403, and a hold whose agent the peer cannot see is
 // 404 agent_not_found.
 var (
-	ErrPhoneFeedbackInactive    = errors.New("phone feedback request is no longer pending")
-	ErrPhoneFeedbackForbidden   = errors.New("phone feedback forbidden")
+	ErrPhoneFeedbackInactive    = errors.New("This approval is no longer active.")
+	ErrPhoneFeedbackForbidden   = errors.New("Only the OpenBot phone app can send this report, because it adds the phone's version and support log. Open this chat on the phone. If you see this message there, update the phone app.")
 	ErrPhoneFeedbackAgentHidden = errors.New("phone feedback agent not visible")
 )
 
@@ -186,7 +186,7 @@ func (s *feedbackRoutesService) withdraw(ctx context.Context, req Request) (Resu
 		return Result{}, errOwnerRequired()
 	}
 	if s.deps.Withdraw == nil {
-		return Result{}, errUnsupported("feedback withdraw unsupported")
+		return Result{}, errUnsupported("To remove this report, ask the agent to remove it.")
 	}
 	status, err := s.deps.Withdraw.WithdrawFeedback(ctx, agentID, messageID)
 	if err != nil {
@@ -262,7 +262,7 @@ func (s *feedbackRoutesService) sendPhoneFeedback(ctx context.Context, req Reque
 		return Result{}, err
 	}
 	if s.deps.Phone == nil {
-		return Result{}, errUnsupported("phone feedback unsupported")
+		return Result{}, errUnsupported("Sending a report from the phone app is not supported by this connection.")
 	}
 	if err := s.deps.Phone.SendPhoneFeedback(ctx, requestID, phone); err != nil {
 		switch {

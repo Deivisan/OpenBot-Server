@@ -54,5 +54,5 @@ func (p PeerContext) IsAdmin() bool {
 // errAdminRequired is the 403 for a remote peer that may not call an
 // admin route (Bun: 403 error.team.adminRequired).
 func errAdminRequired() *Error {
-	return &Error{Code: "admin_required", Message: "admin required", Status: 403}
+	return &Error{Code: "admin_required", Message: "Administrator access is required.", Status: 403}
 }

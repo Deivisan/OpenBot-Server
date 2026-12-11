@@ -174,7 +174,7 @@ func mapAgentMemoryErr(err error) error {
 	var limitErr *agentMemoryLimitError
 	switch {
 	case errors.Is(err, ErrAgentMemoryGone):
-		return errNotFound("memory not found")
+		return errNotFound("This memory no longer exists.")
 	case errors.As(err, &limitErr):
 		return errInvalid(limitErr.Error())
 	case errors.Is(err, ErrAgentMemoryTextRequired),
@@ -202,10 +202,10 @@ func decodeMemoryTextField(raw map[string]json.RawMessage) (string, error) {
 		return "", err
 	}
 	if strings.TrimSpace(value) == "" {
-		return "", errInvalid("text is required")
+		return "", errInvalid("Memory text is required.")
 	}
 	if utf16Len(value) > AgentMemoryTextMax {
-		return "", errInvalid("text is too long")
+		return "", errInvalid("Memory text is too long.")
 	}
 	return value, nil
 }
@@ -555,7 +555,7 @@ func (s *agentMemoriesService) baselineDelete(ctx context.Context, req Request) 
 		return Result{}, err
 	}
 	if !deleted {
-		return Result{}, errNotFound("memory not found")
+		return Result{}, errNotFound("This memory no longer exists.")
 	}
 	s.changed(agentID)
 	return Result{Status: http.StatusOK, Body: map[string]any{}}, nil

@@ -361,7 +361,7 @@ func TestAnalyticsExtRoutes(t *testing.T) {
 		wantCode   string
 		wantText   string
 	}{
-		{"agent unknown", "/v1/agents/nope/analytics", PeerContext{}, rangeQuery, 404, "agent_not_found", "agent not found"},
+		{"agent unknown", "/v1/agents/nope/analytics", PeerContext{}, rangeQuery, 404, "agent_not_found", "Agent not found."},
 		{"agent missing tz", "/v1/agents/a1/analytics", PeerContext{},
 			url.Values{"startDate": {"2026-12-07"}, "endDate": {"2026-12-09"}}, 400, "invalid_request", "Invalid analytics request."},
 		{"agent bad date", "/v1/agents/a1/analytics", PeerContext{},
@@ -373,7 +373,7 @@ func TestAnalyticsExtRoutes(t *testing.T) {
 		{"agent peer without cap", "/v1/agents/a1/analytics",
 			PeerContext{Capabilities: []string{"other"}}, rangeQuery, 400, "unsupported", analyticsExtAgentUnsupportedText},
 		{"host unknown agent", "/v1/analytics", PeerContext{},
-			url.Values{"startDate": {"2026-12-07"}, "endDate": {"2026-12-09"}, "timeZone": {"UTC"}, "agentId": {"nope"}}, 404, "agent_not_found", "agent not found"},
+			url.Values{"startDate": {"2026-12-07"}, "endDate": {"2026-12-09"}, "timeZone": {"UTC"}, "agentId": {"nope"}}, 404, "agent_not_found", "Agent not found."},
 		{"host empty agent filter", "/v1/analytics", PeerContext{},
 			url.Values{"startDate": {"2026-12-07"}, "endDate": {"2026-12-09"}, "timeZone": {"UTC"}, "agentId": {""}}, 400, "invalid_request", "Invalid analytics agent filter."},
 		{"host peer without cap", "/v1/analytics",

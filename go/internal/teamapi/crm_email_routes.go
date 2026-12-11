@@ -33,19 +33,19 @@ var emailErrorStatus = map[string]int{
 }
 
 var emailErrorMessages = map[string]string{
-	"auth":         "mail authentication failed",
-	"app-password": "mail app password required",
-	"oauth-only":   "mail provider requires OAuth sign-in",
-	"network":      "mail network error",
-	"tls":          "mail TLS error",
-	"timeout":      "mail timeout",
-	"server":       "mail server error",
-	"keywords":     "mail keywords are not supported by this server",
-	"duplicate":    "duplicate",
-	"limit":        "limit reached",
-	"missing":      "email not found",
-	"too-large":    "email too large",
-	"files-gone":   "email files are gone",
+	"auth":         "The mail server does not accept this user name and password.",
+	"app-password": "This provider needs an app password, not your normal password. Make an app password in your account settings and use it here.",
+	"oauth-only":   "This provider accepts only its own sign-in, not a password. OpenBot cannot connect to it yet.",
+	"network":      "OpenBot cannot connect to the mail server. Check the server name, the port and the internet connection.",
+	"tls":          "The mail server did not give a valid secure connection. Check the server name and the security setting.",
+	"timeout":      "The mail server did not answer in time. Try again.",
+	"server":       "The mail server refused the request. Try again later.",
+	"keywords":     "This mail server cannot keep tags on messages.",
+	"duplicate":    "This already exists.",
+	"limit":        "This server has the maximum number of mailboxes. Remove one before you add another.",
+	"missing":      "This no longer exists. Load the mail again.",
+	"too-large":    "The files are too large. Send fewer files or smaller files.",
+	"files-gone":   "The attached files are no longer on the server. Remove them and attach them again.",
 }
 
 // emailThrown maps a Bun EmailErrorCode to the wire error

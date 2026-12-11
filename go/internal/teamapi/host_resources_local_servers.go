@@ -99,7 +99,7 @@ func (r *Router) WithLocalServers(deps LocalServersDeps) []string {
 // errOwnerRequired is the 403 for a remote non-owner peer on an
 // owner-gated route (Bun requireOwner: error.team.ownerRequired).
 func errOwnerRequired() *Error {
-	return &Error{Code: "owner_required", Message: "owner required", Status: 403}
+	return &Error{Code: "owner_required", Message: "Only the owner of this server can do this.", Status: 403}
 }
 
 func localServersListHandler(deps LocalServersDeps) Handler {

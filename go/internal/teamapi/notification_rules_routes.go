@@ -113,7 +113,7 @@ type notificationRulesService struct {
 
 func (s *notificationRulesService) requireStore() error {
 	if s.store == nil {
-		return errUnsupported("notification rules unsupported")
+		return errUnsupported("This server cannot save your notification rules. Update OpenBot on the computer that runs it.")
 	}
 	return nil
 }
@@ -176,7 +176,7 @@ func (s *notificationRulesService) requireVisibleTarget(ctx context.Context, req
 		}
 	case "channel":
 		if !s.visibleChannels(memberID)[id] {
-			return errNotFound("channel not found")
+			return errNotFound("Channel not found.")
 		}
 	}
 	return nil

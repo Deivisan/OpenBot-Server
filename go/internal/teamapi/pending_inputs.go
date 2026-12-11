@@ -147,11 +147,15 @@ func (s *pendingInputsService) resolved(kind string, requestID json.RawMessage, 
 	}
 }
 
-// pendingPeerGate mirrors the Bun capability gate for the two
-// pending routes (route-pending-approval.ts / route-pending-prompts.ts):
+// pendingPeerGate mirrors the Bun capability gate for the pending
+// routes (route-pending-approval.ts / route-pending-prompts.ts, plus
+// the feedback and attention-queue callers that share this helper):
 // a peer that sent a capability list without the route's capability
-// gets the honest 400. A nil list (local socket, tests) passes — the
-// voice-transcription precedent.
+// gets the honest 400 with that route's Bun text
+// (error.team.pendingApprovalUnsupported / pendingPromptsUnsupported /
+// backend.feedbackWithdrawRemoteUnsupported / team.phoneFeedbackUnsupported /
+// team.attentionQueueUnsupported). A nil list (local socket, tests)
+// passes — the voice-transcription precedent.
 func pendingPeerGate(req Request, capability string) error {
 	if !req.Peer.IsRemote() {
 		return nil
@@ -161,7 +165,18 @@ func pendingPeerGate(req Request, capability string) error {
 			return nil
 		}
 	}
-	return errUnsupported("pending inputs unsupported for this peer")
+	switch capability {
+	case PendingApprovalCapability:
+		return errUnsupported("Reading a whole approval is not supported by this connection.")
+	case FeedbackWithdrawCapability:
+		return errUnsupported("To remove this report, ask the agent to remove it.")
+	case PhoneFeedbackCapability:
+		return errUnsupported("Sending a report from the phone app is not supported by this connection.")
+	case AttentionQueueCapability:
+		return errUnsupported("Reading the list of things that need you is not supported by this connection.")
+	default: // PendingPromptsCapability (and any future caller of this gate)
+		return errUnsupported("Reading the open questions is not supported by this connection.")
+	}
 }
 
 // errPendingInactive is the 409 for a respond/read that names no live
@@ -339,7 +354,7 @@ func (s *pendingInputsService) readApproval(ctx context.Context, req Request) (R
 	}
 	hold := s.findPending(requestID)
 	if hold == nil || hold.AgentID != agentID || hold.IsQuestion() {
-		return Result{}, errPendingInactive("approval is no longer pending")
+		return Result{}, errPendingInactive("This approval is no longer active.")
 	}
 	return Result{Status: http.StatusOK, Body: map[string]any{
 		"approval": WirePendingApproval(hold),
@@ -447,7 +462,7 @@ func (s *pendingInputsService) respondPrompt(ctx context.Context, req Request) (
 	}
 	if err := s.src.RespondToPrompt(requestID, answers); err != nil {
 		if errors.Is(err, acp.ErrUnknownHeld) {
-			return Result{}, errPendingInactive("prompt is no longer pending")
+			return Result{}, errPendingInactive("This prompt is no longer active.")
 		}
 		return Result{}, err
 	}
@@ -486,7 +501,7 @@ func (s *pendingInputsService) respondApproval(ctx context.Context, req Request)
 	}
 	if err := s.src.RespondToApproval(requestID, decision); err != nil {
 		if errors.Is(err, acp.ErrUnknownHeld) {
-			return Result{}, errPendingInactive("approval is no longer pending")
+			return Result{}, errPendingInactive("This approval is no longer active.")
 		}
 		return Result{}, err
 	}

@@ -50,7 +50,7 @@ func errNotFound(message string) *Error {
 }
 
 func errAgentNotFound() *Error {
-	return &Error{Code: "agent_not_found", Message: "agent not found", Status: 404}
+	return &Error{Code: "agent_not_found", Message: "Agent not found.", Status: 404}
 }
 
 func errUnsupported(message string) *Error {

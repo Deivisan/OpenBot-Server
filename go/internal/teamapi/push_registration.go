@@ -72,8 +72,10 @@ func pushPeer(req Request) (PeerContext, error) {
 
 // pushCapabilityGate mirrors the Bun gate: the peer must have declared
 // the route capability in its per-request claimed capabilities, else
-// 400 pushNotificationsUnsupported. The phone claims the current
-// capability list for the negotiated protocol on every request
+// 400 with the route's Bun text (error.team.pushNotificationsUnsupported
+// for the registration routes, error.team.liveActivityUnsupported for
+// the live-activity routes that reuse this gate). The phone claims the
+// current capability list for the negotiated protocol on every request
 // (teamCapabilitiesForProtocol), so a peer that can call the route
 // declares it.
 func pushCapabilityGate(peer PeerContext, capability string) error {
@@ -82,7 +84,10 @@ func pushCapabilityGate(peer PeerContext, capability string) error {
 			return nil
 		}
 	}
-	return errUnsupported("push notifications unsupported for this peer")
+	if capability == LiveActivityPushCapabilityIOS || capability == LiveActivityPushCapabilityAndroid {
+		return errUnsupported("This host cannot update the Live Activity of a phone.")
+	}
+	return errUnsupported("This host cannot send notifications to a phone.")
 }
 
 var pushRegistrationFieldsIOS = []string{
