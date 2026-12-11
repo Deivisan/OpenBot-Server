@@ -22,9 +22,14 @@
 //! two reads (`sign-ins` list, `sign-out`) answer the honest empty
 //! sign-ins list — nothing is signed in, by construction.
 //!
-//! Secrets travel the contract's way: MCP `env`/`headers` values come
-//! back in list/save responses (the app is the config editor), so they
-//! are never written to logs. The probe never logs the config.
+//! Secrets never travel back to the app: `env`/`headers` values are
+//! masked to `""` in every list/save/delete/toggle response (the same
+//! posture as provider settings, where a sensitive value reads back
+//! empty), and they are never written to logs. The probe never logs
+//! the config. A save that sends a masked (`""`) value for a key that
+//! already has a stored value keeps the stored secret, so editing a
+//! server from the masked list cannot wipe its credentials; sending a
+//! non-empty value replaces it, and removing the pair deletes it.
 //!
 //! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `utf16_len_ok`).
@@ -46,6 +51,11 @@ const MCP_MAX_SERVERS: usize = 100;
 /// (often `npx`) get longer to start than HTTP ones.
 const PROBE_STDIO_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap on one HTTP probe reply body. A `tools/list` reply is JSON text;
+/// anything past this is a broken or hostile server, and reading it
+/// unbounded would let it exhaust the host's memory.
+const PROBE_HTTP_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Contract bounds (`mcp-v1.ts`): every config field is required and
 /// length-checked in UTF-16 units (the wire uses JS `.length`).
@@ -220,13 +230,92 @@ fn validate_config(value: &Value) -> Result<Value, RpcError> {
     }))
 }
 
+/// Pair-list fields whose values may carry secrets (`env` values and
+/// `headers` values such as `Authorization`). The contract shape has no
+/// per-pair `sensitive` flag, so every value in these fields is masked
+/// on the way out — there is no safe way to tell a secret from a plain
+/// value here.
+const SECRET_PAIR_FIELDS: [&str; 2] = ["env", "headers"];
+
+/// One stored config as the app may see it: same shape, but every
+/// `env`/`headers` value blanked. Keys stay visible so the editor can
+/// show what is configured without showing the secret itself.
+fn masked_config(server: &Value) -> Value {
+    let mut masked = server.clone();
+    for field in SECRET_PAIR_FIELDS {
+        if let Some(pairs) = masked.get_mut(field).and_then(Value::as_array_mut) {
+            for pair in pairs {
+                if let Some(obj) = pair.as_object_mut() {
+                    if obj.contains_key("value") {
+                        obj.insert("value".to_string(), Value::String(String::new()));
+                    }
+                }
+            }
+        }
+    }
+    masked
+}
+
+/// Fill masked (`""`) `env`/`headers` values in an incoming save from
+/// the stored config, key by key, so a round-trip through the masked
+/// list preserves secrets instead of wiping them. A non-empty incoming
+/// value always wins (that is how a secret is rotated).
+fn preserve_masked_values(incoming: &mut Value, stored: &Value) {
+    for field in SECRET_PAIR_FIELDS {
+        let stored_pairs: Vec<(String, String)> = stored
+            .get(field)
+            .and_then(Value::as_array)
+            .map(|pairs| {
+                pairs
+                    .iter()
+                    .filter_map(|pair| {
+                        let key = pair.get("key").and_then(Value::as_str)?;
+                        let value = pair.get("value").and_then(Value::as_str)?;
+                        if value.is_empty() {
+                            None
+                        } else {
+                            Some((key.to_string(), value.to_string()))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if stored_pairs.is_empty() {
+            continue;
+        }
+        if let Some(pairs) = incoming.get_mut(field).and_then(Value::as_array_mut) {
+            for pair in pairs {
+                let Some(obj) = pair.as_object_mut() else {
+                    continue;
+                };
+                let is_masked = obj
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .is_some_and(str::is_empty);
+                if !is_masked {
+                    continue;
+                }
+                if let Some(key) = obj.get("key").and_then(Value::as_str) {
+                    if let Some((_, value)) = stored_pairs
+                        .iter()
+                        .find(|(stored_key, _)| stored_key == key)
+                    {
+                        obj.insert("value".to_string(), Value::String(value.clone()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The stored configs as the contract's bare array, sorted by id
 /// (`mcp_server_ids` is sorted) and capped at the advertised limit.
+/// Secret pair values are masked (see `masked_config`).
 fn configs_array(config: &opencode_config::OpencodeConfig) -> Value {
     let mut configs = Vec::new();
     for id in config.mcp_server_ids() {
         if let Some(server) = config.mcp_server(id) {
-            configs.push(server.clone());
+            configs.push(masked_config(server));
         }
         if configs.len() >= MCP_MAX_SERVERS {
             break;
@@ -262,6 +351,12 @@ pub async fn save(_ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let saved = opencode_config::mutate_default(|doc| {
         if doc.mcp_server(&id).is_none() && doc.mcp_server_ids().len() >= MCP_MAX_SERVERS {
             return Err(opencode_config::ConfigError::TooMany);
+        }
+        // The list the app edited from is masked: an empty pair value
+        // means "keep the stored secret", never "wipe it".
+        let mut config = config;
+        if let Some(stored) = doc.mcp_server(&id).cloned() {
+            preserve_masked_values(&mut config, &stored);
         }
         doc.set_mcp_server(&id, config);
         Ok(())
@@ -592,10 +687,16 @@ async fn probe_http(config: &Value) -> Result<u64, String> {
             }
         }
     }
+    // Redirects are never followed: the configured headers may carry an
+    // `Authorization` secret, and a redirect (above all cross-origin)
+    // must not replay it to another host. A 3xx reply is an honest
+    // probe error instead (see `post_json_rpc`).
     let client = reqwest::Client::builder()
         .timeout(PROBE_HTTP_TIMEOUT)
+        .connect_timeout(PROBE_HTTP_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("mcp test: cannot build http client: {e}"))?;
+        .map_err(|e| format!("mcp test: cannot build http client: {}", e.without_url()))?;
     let init_reply = post_json_rpc(&client, url, &headers, initialize_request(1), None).await?;
     if init_reply.get("error").is_some() {
         return Err(format!(
@@ -655,16 +756,26 @@ async fn post_json_rpc(
     let response = request
         .send()
         .await
-        .map_err(|e| format!("mcp test: http request failed: {e}"))?;
+        .map_err(|e| format!("mcp test: http request failed: {}", e.without_url()))?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "mcp test: http redirect refused (HTTP {})",
+            status.as_u16()
+        ));
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "mcp test: http reply failed (HTTP {})",
+            status.as_u16()
+        ));
+    }
     let session_id = response
         .headers()
         .get("Mcp-Session-Id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("mcp test: cannot read http reply: {e}"))?;
+    let text = read_body_capped(response, PROBE_HTTP_MAX_BODY_BYTES).await?;
     let mut reply: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(_) => {
@@ -677,6 +788,32 @@ async fn post_json_rpc(
         }
     }
     Ok(reply)
+}
+
+/// Read a probe reply body with a hard size cap, streaming chunk by
+/// chunk so an oversized (or endless) body is refused as soon as it
+/// passes `cap` instead of being buffered whole first.
+async fn read_body_capped(mut response: reqwest::Response, cap: usize) -> Result<String, String> {
+    if let Some(len) = response.content_length() {
+        if len > cap as u64 {
+            return Err("mcp test: http reply too large".to_string());
+        }
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| format!("mcp test: cannot read http reply: {}", e.without_url()))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len().saturating_add(chunk.len()) > cap {
+            return Err("mcp test: http reply too large".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Extract the last JSON-RPC message from an SSE body (`data: {...}`
@@ -1017,6 +1154,162 @@ sleep 0.2
         assert!(body["error"].is_string(), "{frame}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_masks_secret_values_and_masked_save_preserves_them() {
+        let dir = scratch("mcp-servers-mask");
+        let file = dir.join("opencode.json");
+        let _guard = ConfigEnvGuard::point_at(&file);
+        let ctx = ctx_for(&dir);
+
+        let mut config = valid_config("srv-secret");
+        config["env"] = json!([{"key": "API_KEY", "value": "env-secret-value"}]);
+        config["headers"] =
+            json!([{"key": "Authorization", "value": "Bearer header-secret-value"}]);
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/mcp-servers/save",
+            json!({"config": config}),
+        )
+        .await;
+        let body = result_body(&frame).clone();
+        // Save and list answers carry keys, never the secret values.
+        assert_eq!(body[0]["env"][0]["key"], json!("API_KEY"), "{frame}");
+        assert_eq!(body[0]["env"][0]["value"], json!(""), "{frame}");
+        assert_eq!(body[0]["headers"][0]["value"], json!(""), "{frame}");
+        let frame = rpc(&ctx, "GET", "/v1/mcp-servers", json!(null)).await;
+        let listed = result_body(&frame).clone();
+        assert_eq!(listed[0]["env"][0]["value"], json!(""), "{frame}");
+        assert_eq!(listed[0]["headers"][0]["value"], json!(""), "{frame}");
+        assert!(
+            !frame.to_string().contains("secret-value"),
+            "no secret may travel in the list reply: {frame}"
+        );
+
+        // Saving back the masked list (e.g. after a rename in the
+        // editor) must keep the stored secrets, not wipe them.
+        let mut edited = listed[0].clone();
+        edited["name"] = json!("renamed server");
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/mcp-servers/save",
+            json!({"config": edited}),
+        )
+        .await;
+        assert_eq!(
+            result_body(&frame)[0]["name"],
+            json!("renamed server"),
+            "{frame}"
+        );
+        let text = std::fs::read_to_string(&file).expect("config file exists");
+        assert!(text.contains("env-secret-value"), "env secret kept: {text}");
+        assert!(
+            text.contains("header-secret-value"),
+            "header secret kept: {text}"
+        );
+
+        // A non-empty value still rotates the secret.
+        let mut rotated = listed[0].clone();
+        rotated["env"] = json!([{"key": "API_KEY", "value": "rotated-value"}]);
+        let frame = rpc(
+            &ctx,
+            "POST",
+            "/v1/mcp-servers/save",
+            json!({"config": rotated}),
+        )
+        .await;
+        assert_eq!(
+            result_body(&frame)[0]["env"][0]["value"],
+            json!(""),
+            "{frame}"
+        );
+        let text = std::fs::read_to_string(&file).expect("config file exists");
+        assert!(
+            text.contains("rotated-value"),
+            "rotated secret stored: {text}"
+        );
+        assert!(
+            !text.contains("env-secret-value"),
+            "old secret replaced: {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One raw HTTP reply from a loopback listener; returns the bound
+    /// port and a handle yielding how many requests arrived.
+    fn one_shot_http_server(reply: &'static str) -> (u16, tokio::task::JoinHandle<usize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+            let mut requests = 0usize;
+            // Serve until a short idle window passes with no new
+            // connection, so a wrongly-followed redirect is counted.
+            loop {
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(400), listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    break;
+                };
+                requests += 1;
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+            requests
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn http_probe_refuses_redirects_and_caps_the_body() {
+        // A 302 must not be followed (the Authorization header would be
+        // replayed to the redirect target): one request, honest error.
+        let (port, server) = one_shot_http_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let mut config = valid_config("redir");
+        config["transport"] = json!("http");
+        config["url"] = json!(format!("http://127.0.0.1:{port}/mcp"));
+        config["headers"] = json!([{"key": "Authorization", "value": "Bearer probe-secret"}]);
+        let error = probe_http(&config)
+            .await
+            .expect_err("redirect must be refused");
+        assert!(error.contains("redirect refused"), "{error}");
+        assert!(!error.contains("probe-secret"), "{error}");
+        assert_eq!(server.await.expect("server task"), 1);
+
+        // An oversized body is refused by the cap, not buffered whole.
+        let big = "x".repeat(4096);
+        let reply: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}",
+                big.len()
+            )
+            .into_boxed_str(),
+        );
+        let (port, server) = one_shot_http_server(reply);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/mcp"))
+            .send()
+            .await
+            .expect("request");
+        let error = read_body_capped(response, 1024)
+            .await
+            .expect_err("oversized body must be refused");
+        assert!(error.contains("too large"), "{error}");
+        assert_eq!(server.await.expect("server task"), 1);
     }
 
     #[tokio::test]

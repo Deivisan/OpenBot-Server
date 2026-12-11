@@ -50,13 +50,26 @@ fn body_id(body: &Value, key: &str) -> Result<String, RpcError> {
 }
 
 /// The agent working directory for `agentId`: the single host workdir,
-/// or its `<agentId>` subdirectory when one exists.
+/// or its `<agentId>` subdirectory when one exists. A subdirectory that
+/// is a symlink escaping the workdir is refused outright (not silently
+/// replaced by the workdir, which would read/write another agent's
+/// file): containment is checked on canonical paths, so `resolve_within`
+/// below cannot be fooled by a canonicalised-outside `dir`.
 fn agent_workdir(ctx: &Ctx, agent_id: &str) -> Result<PathBuf, RpcError> {
     let nested = ctx.workdir.join(agent_id);
-    if nested.is_dir() {
+    if !nested.is_dir() {
+        return Ok(ctx.workdir.clone());
+    }
+    let canon_workdir = std::fs::canonicalize(&ctx.workdir)
+        .map_err(|_| RpcError::host_error("agent workdir unavailable"))?;
+    let canon_nested = std::fs::canonicalize(&nested)
+        .map_err(|_| RpcError::host_error("agent workdir unavailable"))?;
+    if canon_nested.starts_with(&canon_workdir) {
         Ok(nested)
     } else {
-        Ok(ctx.workdir.clone())
+        Err(invalid_request(
+            "instruction file escapes the agent workdir",
+        ))
     }
 }
 
@@ -363,6 +376,47 @@ mod tests {
         assert_eq!(error.code, "invalid_request");
         let untouched = std::fs::read_to_string(&secret).expect("outside file");
         assert_eq!(untouched, "secret");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn symlinked_agent_subdir_escaping_the_workdir_is_refused() {
+        let dir = scratch("subdir-escape");
+        let ctx = ctx_for(&dir);
+        let outside = scratch("subdir-outside");
+        std::fs::write(outside.join("AGENTS.md"), "outside secret").expect("seed outside");
+        // `<workdir>/agent-1` is a symlink to a directory outside the
+        // workdir: neither read nor save may follow it.
+        std::os::unix::fs::symlink(&outside, dir.join("agent-1")).expect("symlink subdir");
+        let error = err_or_panic(
+            read_instructions(&ctx, &json!({"agentId": "agent-1"})),
+            "escaping agent subdir must be refused on read",
+        );
+        assert_eq!(error.code, "invalid_request");
+        let error = err_or_panic(
+            save_instructions(
+                &ctx,
+                &json!({"agentId": "agent-1", "text": "pwned", "expected": "outside secret"}),
+            ),
+            "escaping agent subdir must be refused on save",
+        );
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("AGENTS.md")).expect("outside file"),
+            "outside secret",
+            "the outside file must be untouched"
+        );
+
+        // A real subdirectory inside the workdir still works.
+        std::fs::remove_file(dir.join("agent-1")).expect("remove symlink");
+        std::fs::create_dir_all(dir.join("agent-1")).expect("create real subdir");
+        std::fs::write(dir.join("agent-1/AGENTS.md"), "inside").expect("seed inside");
+        let reply = ok_or_panic(
+            read_instructions(&ctx, &json!({"agentId": "agent-1"})),
+            "real subdir read",
+        );
+        assert_eq!(reply["text"], "inside");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
     }

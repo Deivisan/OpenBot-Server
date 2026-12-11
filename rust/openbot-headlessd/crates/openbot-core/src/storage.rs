@@ -671,23 +671,58 @@ pub async fn disk(ctx: &Ctx) -> Value {
 }
 
 /// Removes the *contents* of one host-owned dir (`file-transfers` staging
-/// or `logs`), keeping the dir itself. Symlinks are unlinked, never
-/// followed; anything outside `root` is unreachable from here by
-/// construction (`read_dir` children only).
-fn clear_dir(root: &Path) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
+/// or `logs`), keeping the dir itself. The root itself must be a real
+/// directory: a symlinked root (or a non-directory) is refused, never
+/// followed, so a planted `logs -> /somewhere/else` link cannot turn a
+/// clear into deleting the link target's contents. Child symlinks are
+/// unlinked, never followed (`remove_dir_all` on a real child dir also
+/// unlinks symlinks inside it instead of following them). A missing root
+/// is nothing to clear; any removal failure is reported, not hidden
+/// behind a success reply.
+fn clear_dir(root: &Path) -> Result<(), StorageError> {
+    let md = match fs::symlink_metadata(root) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(StorageError::host_error(
+                "cannot inspect the storage directory",
+            ))
+        }
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(md) = fs::symlink_metadata(&path) else {
+    if md.file_type().is_symlink() || !md.is_dir() {
+        eprintln!(
+            "storage: refusing to clear {}: not a real directory (symlink or file)",
+            root.display()
+        );
+        return Err(StorageError::host_error(
+            "storage directory is a symlink; refusing to clear it",
+        ));
+    }
+    let entries = fs::read_dir(root)
+        .map_err(|_| StorageError::host_error("cannot read the storage directory"))?;
+    let mut failed = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            failed = true;
             continue;
         };
-        if md.file_type().is_symlink() || !md.is_dir() {
-            let _ = fs::remove_file(&path);
-        } else {
-            let _ = fs::remove_dir_all(&path);
+        let path = entry.path();
+        let removed = match fs::symlink_metadata(&path) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => fs::remove_dir_all(&path),
+            Ok(_) => fs::remove_file(&path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        if removed.is_err() {
+            failed = true;
         }
+    }
+    if failed {
+        Err(StorageError::host_error(
+            "some storage entries could not be removed",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -706,9 +741,7 @@ pub fn clear(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
     } else {
         base.join("logs")
     };
-    if root.is_dir() {
-        clear_dir(&root);
-    }
+    clear_dir(&root)?;
     Ok(json!({}))
 }
 
@@ -730,3 +763,83 @@ pub fn delete_file(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
 // NOTE: HTTP-surface tests moved to openbot-rpc (src/core_http_tests.rs)
 // in the crate split: openbot-core cannot dev-depend on openbot-rpc
 // (dev-dep cycle duplicates the core types under test).
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn scratch(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", crate::new_uuid()));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    /// `StorageError` has no `Debug`, so `expect` cannot be used on
+    /// these results directly.
+    fn ok(result: Result<Value, StorageError>, what: &str) {
+        if let Err(error) = result {
+            panic!("{what}: {} {}", error.code, error.message);
+        }
+    }
+
+    fn ctx_for(dir: &Path) -> Ctx {
+        Ctx {
+            acp: Arc::new(crate::acp::Acp::new("/nonexistent-acp-agent".to_string())),
+            workdir: dir.to_path_buf(),
+            user_data: dir.to_path_buf(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(crate::files::Store::new(dir)),
+        }
+    }
+
+    #[test]
+    fn clear_refuses_a_symlinked_root_and_keeps_the_target() {
+        let dir = scratch("storage-clear-root-link");
+        let outside = scratch("storage-clear-outside");
+        fs::write(outside.join("keep.txt"), "keep").expect("seed outside");
+        // A planted `logs` symlink pointing outside user_data.
+        std::os::unix::fs::symlink(&outside, dir.join("logs")).expect("plant symlink");
+        let ctx = ctx_for(&dir);
+        let result = clear(&ctx, &json!({"category": "logs"}));
+        assert!(result.is_err(), "symlinked root must be refused");
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).expect("outside file"),
+            "keep",
+            "the symlink target must be untouched"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn clear_unlinks_child_symlinks_without_following_them() {
+        let dir = scratch("storage-clear-child-link");
+        let outside = scratch("storage-clear-child-outside");
+        fs::write(outside.join("keep.txt"), "keep").expect("seed outside");
+        let logs = dir.join("logs");
+        fs::create_dir_all(logs.join("sub")).expect("create logs");
+        fs::write(logs.join("a.log"), "a").expect("seed log");
+        fs::write(logs.join("sub/b.log"), "b").expect("seed nested log");
+        std::os::unix::fs::symlink(&outside, logs.join("escape")).expect("plant child symlink");
+        std::os::unix::fs::symlink(&outside, logs.join("sub/escape")).expect("plant nested link");
+        let ctx = ctx_for(&dir);
+        ok(clear(&ctx, &json!({"category": "logs"})), "clear real dir");
+        assert!(logs.is_dir(), "the root itself stays");
+        assert_eq!(fs::read_dir(&logs).expect("read logs").count(), 0);
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).expect("outside file"),
+            "keep",
+            "child symlink targets must be untouched"
+        );
+        // Clearing again (now empty) and clearing a missing dir both pass.
+        ok(clear(&ctx, &json!({"category": "logs"})), "clear empty dir");
+        ok(
+            clear(&ctx, &json!({"category": "caches"})),
+            "clear missing dir",
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+}
