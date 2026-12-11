@@ -642,11 +642,18 @@ func TestAgentAccessRoundTripRevisionAndMine(t *testing.T) {
 		t.Fatalf("member snapshot = %+v, want everyone/roles omitted for non-admin", memberView)
 	}
 
-	// Stale revision: 400, nothing changes.
+	// Stale revision: Bun 409 conflict with the exact EN
+	// agentAccessStale text, nothing changes.
 	res = dispatchJSON(t, router, "POST", "/v1/agent-access/set",
 		`{"revision":0,"everyone":{},"roles":[]}`)
-	if res.Status != 400 {
-		t.Fatalf("stale revision set status = %d, want 400", res.Status)
+	if res.Status != 409 {
+		t.Fatalf("stale revision set status = %d, want 409", res.Status)
+	}
+	if code := convErrCode(t, res); code != "conflict" {
+		t.Fatalf("stale revision set code = %q, want conflict (%v)", code, res.Body)
+	}
+	if raw, _ := json.Marshal(res.Body); !strings.Contains(string(raw), "Someone changed the roles. Open them again and make your change.") {
+		t.Fatalf("stale revision set body = %s, want agentAccessStale EN text", raw)
 	}
 	if after := readAccess(t, router); after.Revision == nil || *after.Revision != 1 {
 		t.Fatalf("revision after stale set = %v, want still 1", after.Revision)

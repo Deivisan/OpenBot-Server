@@ -39,16 +39,16 @@ func TestResolveSharedFile(t *testing.T) {
 		t.Fatalf("prefixed resolve: %v", err)
 	}
 	// Outside the shared root refuses.
-	if _, _, _, err := ResolveSharedFile(shared, filepath.Join(root, "secret.txt")); err == nil || !strings.Contains(err.Error(), "sharedFileOutside") {
-		t.Fatalf("outside err = %v, want sharedFileOutside", err)
+	if _, _, _, err := ResolveSharedFile(shared, filepath.Join(root, "secret.txt")); err == nil || !strings.Contains(err.Error(), "Shared file must be inside the shared directory.") {
+		t.Fatalf("outside err = %v, want sharedFileOutside EN text", err)
 	}
-	// Missing carries the member-missing key the app fallback matches.
-	if _, _, _, err := ResolveSharedFile(shared, "nope.txt"); err == nil || !strings.Contains(err.Error(), "workspacePathMissingForMember") {
-		t.Fatalf("missing err = %v, want workspacePathMissingForMember", err)
+	// Missing carries the member-missing EN text the app fallback matches.
+	if _, _, _, err := ResolveSharedFile(shared, "nope.txt"); err == nil || !strings.Contains(err.Error(), "Nothing exists at nope.txt in the agent workspace.") {
+		t.Fatalf("missing err = %v, want workspacePathMissingForMember EN text", err)
 	}
-	// Directory refuses as folder.
-	if _, _, _, err := ResolveSharedFile(shared, "dir"); err == nil || !strings.Contains(err.Error(), "sharedPathIsFolder") {
-		t.Fatalf("dir err = %v, want sharedPathIsFolder", err)
+	// Directory refuses as folder (Bun shared parity: pathIsFolder text).
+	if _, _, _, err := ResolveSharedFile(shared, "dir"); err == nil || !strings.Contains(err.Error(), "This link points to a folder, not a file. Ask the agent for a link to a file in the folder.") {
+		t.Fatalf("dir err = %v, want pathIsFolder EN text", err)
 	}
 }
 
@@ -97,10 +97,10 @@ func TestResolveWorkspaceFile(t *testing.T) {
 		{"agents prefix", "~/OpenBot/Agents/a1/file.txt", false, "", "file.txt"},
 		{"abs inside", filepath.Join(ws, "file.txt"), false, "", "file.txt"},
 		{"location suffix", "file.txt:12", false, "", "file.txt"},
-		{"missing", "nope.txt", false, "workspacePathMissingForMember", ""},
-		{"outside sandboxed", filepath.Join(root, "outside.txt"), false, "workspacePathMissingForMember", ""},
+		{"missing", "nope.txt", false, "Nothing exists at nope.txt in the agent workspace.", ""},
+		{"outside sandboxed", filepath.Join(root, "outside.txt"), false, "Nothing exists at " + filepath.Join(root, "outside.txt") + " in the agent workspace.", ""},
 		{"outside admin", filepath.Join(root, "outside.txt"), true, "", "outside.txt"},
-		{"folder", "folder", false, "pathIsFolder", ""},
+		{"folder", "folder", false, "This link points to a folder, not a file. Ask the agent for a link to a file in the folder.", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,7 +112,7 @@ func TestResolveWorkspaceFile(t *testing.T) {
 				var apiErr *Error
 				if errors.As(err, &apiErr) {
 					wantStatus := 404
-					if strings.Contains(tc.wantErr, "pathIsFolder") {
+					if strings.Contains(tc.wantErr, "points to a folder") {
 						wantStatus = 400
 					}
 					if apiErr.Status != wantStatus {

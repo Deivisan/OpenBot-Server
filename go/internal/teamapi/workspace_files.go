@@ -3,6 +3,7 @@ package teamapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,13 +20,14 @@ import (
 // without them the tap answers host/404/not_found "route not
 // found" (device bug E5, 2026-12-11).
 //
-// Refusal messages carry the Bun sourceText KEYS
-// (error.backend.workspacePathMissingForMember, …pathIsFolder,
-// …workspacePathNotFile): the app's fallback/warning predicates
-// match those keys inside the host error message
-// (chat-file-actions.tsx FOLDER_REFUSALS / MISSING_FILE_REFUSALS),
-// so the Go errors must embed the literal keys. Statuses mirror
-// Bun REFUSED_STATUS: missing/outside 404, not-file 400.
+// Refusal messages carry the exact EN texts the Bun sourceText
+// resolutions produce (en/error/backend.ts): the app matches EN
+// TEMPLATE TEXTS via matchingSourceKeys (anchored regexes built
+// from those templates), so literal "error.backend.*" keys never
+// match — the Go errors must embed the resolved English texts
+// (the app's fallback/warning predicates in chat-file-actions.tsx
+// FOLDER_REFUSALS / MISSING_FILE_REFUSALS key on them). Statuses
+// mirror Bun REFUSED_STATUS: missing/outside 404, not-file 400.
 
 // WorkspaceFileMaxBytes is ATTACHMENT_LIMITS.fileBytes (100 MiB).
 const WorkspaceFileMaxBytes = 100 * 1024 * 1024
@@ -122,23 +124,28 @@ func realpathWithLocationRetry(candidate string) (string, error) {
 	return filepath.EvalSymlinks(without)
 }
 
-func workspaceMissingError() *Error {
-	// The member message is what Bun's rethrow puts on the wire
-	// for every missing/outside refusal; the app fallback keys on
-	// this literal source key.
-	return &Error{Code: "not_found", Message: "error.backend.workspacePathMissingForMember", Status: http.StatusNotFound}
+// workspaceMissingError is the EN resolution of
+// error.backend.workspacePathMissingForMember ("Nothing exists at
+// {path} in the agent workspace.") with the caller's inputPath
+// substituted. The member message is what Bun's rethrow puts on
+// the wire for every missing/outside refusal; the app fallback
+// keys on this text. Shared-file misses deliberately reuse it
+// (documented deviation from Bun's shared resolver): the member
+// text is what enables the app's attachment fallback.
+func workspaceMissingError(inputPath string) *Error {
+	return &Error{Code: "not_found", Message: fmt.Sprintf("Nothing exists at %s in the agent workspace.", inputPath), Status: http.StatusNotFound}
 }
 
 func workspaceNotFileError() *Error {
-	return &Error{Code: "invalid_request", Message: "error.backend.workspacePathNotFile", Status: http.StatusBadRequest}
+	return &Error{Code: "invalid_request", Message: "Workspace path is not a file.", Status: http.StatusBadRequest}
 }
 
-func workspaceFolderError(shared bool) *Error {
-	key := "error.backend.pathIsFolder"
-	if shared {
-		key = "error.backend.sharedPathIsFolder"
-	}
-	return &Error{Code: "invalid_request", Message: key, Status: http.StatusBadRequest}
+// workspaceFolderError is the EN resolution of
+// error.backend.pathIsFolder. Bun parity: the shared resolver
+// refuses folders with this same text (not sharedPathIsFolder),
+// so workspace and shared share one folder refusal.
+func workspaceFolderError() *Error {
+	return &Error{Code: "invalid_request", Message: "This link points to a folder, not a file. Ask the agent for a link to a file in the folder.", Status: http.StatusBadRequest}
 }
 
 // ResolveSharedFile resolves inputPath inside sharedRoot (Bun
@@ -152,22 +159,22 @@ func ResolveSharedFile(sharedRoot, inputPath string) (path, name string, size in
 	resolved, rerr := realpathWithLocationRetry(candidate)
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
-			return "", "", 0, workspaceMissingError()
+			return "", "", 0, workspaceMissingError(inputPath)
 		}
 		return "", "", 0, &Error{Code: "internal", Message: rerr.Error(), Status: http.StatusInternalServerError}
 	}
 	if !withinRoot(root, resolved) {
-		return "", "", 0, &Error{Code: "not_found", Message: "error.backend.sharedFileOutside", Status: http.StatusNotFound}
+		return "", "", 0, &Error{Code: "not_found", Message: "Shared file must be inside the shared directory.", Status: http.StatusNotFound}
 	}
 	info, serr := os.Stat(resolved)
 	if serr != nil {
 		return "", "", 0, &Error{Code: "internal", Message: serr.Error(), Status: http.StatusInternalServerError}
 	}
 	if info.IsDir() {
-		return "", "", 0, workspaceFolderError(true)
+		return "", "", 0, workspaceFolderError()
 	}
 	if !info.Mode().IsRegular() {
-		return "", "", 0, &Error{Code: "invalid_request", Message: "error.backend.sharedPathNotFile", Status: http.StatusBadRequest}
+		return "", "", 0, &Error{Code: "invalid_request", Message: "Shared path is not a file.", Status: http.StatusBadRequest}
 	}
 	return resolved, filepath.Base(resolved), info.Size(), nil
 }
@@ -215,19 +222,19 @@ func ResolveWorkspaceFile(workspaceRoot, agentID, inputPath string, exactPath, a
 	}
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
-			return "", "", 0, workspaceMissingError()
+			return "", "", 0, workspaceMissingError(inputPath)
 		}
 		return "", "", 0, &Error{Code: "internal", Message: rerr.Error(), Status: http.StatusInternalServerError}
 	}
 	if !allowOutside && !withinRoot(root, resolved) && !fromFallback {
-		return "", "", 0, workspaceMissingError()
+		return "", "", 0, workspaceMissingError(inputPath)
 	}
 	info, serr := os.Stat(resolved)
 	if serr != nil {
 		return "", "", 0, &Error{Code: "internal", Message: serr.Error(), Status: http.StatusInternalServerError}
 	}
 	if info.IsDir() {
-		return "", "", 0, workspaceFolderError(false)
+		return "", "", 0, workspaceFolderError()
 	}
 	if !info.Mode().IsRegular() {
 		return "", "", 0, workspaceNotFileError()

@@ -9,7 +9,7 @@
 //     Read is a member route; the snapshot's everyone/roles halves
 //     ride only for admin peers (or the local socket) — a plain
 //     member reads revision+mine. Set is Admin and optimistic: a
-//     stale revision answers 400 and changes nothing.
+//     stale revision answers 409 and changes nothing.
 //   - agent-defaults-v1: POST /v1/admin/agents/defaults {} -> the
 //     overview, .../update (partial) -> overview, .../choice
 //     {agentIds, setting, choice} -> overview. Admin-only.
@@ -1004,8 +1004,9 @@ func decodeAccessRolesField(encoded json.RawMessage) ([]AgentAccessRole, error) 
 
 // accessSet serves POST /v1/agent-access/set
 // {revision, everyone, roles} -> the fresh snapshot. The revision
-// is optimistic concurrency: a stale body answers 400 and changes
-// nothing; a successful set stores revision+1.
+// is optimistic concurrency: a stale body answers 409 with the
+// EN agentAccessStale text and changes nothing; a successful set
+// stores revision+1.
 func (s *agentAccessDefaultsService) accessSet(ctx context.Context, req Request) (Result, error) {
 	if s.access == nil {
 		return Result{}, errAgentAccessDefaultsUnsupported()
@@ -1028,7 +1029,11 @@ func (s *agentAccessDefaultsService) accessSet(ctx context.Context, req Request)
 	}
 	state := s.access.Load()
 	if *revision != state.Revision {
-		return Result{}, errInvalid("Invalid agent access change.")
+		// Bun route-agent-access.ts:40: AgentAccessStale throws
+		// HttpError(409, sourceText("error.team.agentAccessStale")).
+		// Bun's HttpError carries no code field (status+message
+		// only), so the Go 409 convention applies: code "conflict".
+		return Result{}, &Error{Code: "conflict", Message: "Someone changed the roles. Open them again and make your change.", Status: http.StatusConflict}
 	}
 	next := AgentAccessState{Revision: state.Revision + 1, Everyone: everyone, Roles: roles}
 	if err := s.access.Save(next); err != nil {

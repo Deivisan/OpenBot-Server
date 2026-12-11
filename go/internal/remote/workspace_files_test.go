@@ -127,9 +127,9 @@ func TestRefWorkspaceFileGates(t *testing.T) {
 	if st != 404 || !strings.Contains(strings.TrimSpace(strings.Repeat("", 0))+jsonString(body), "agent_not_found") {
 		t.Fatalf("unknown agent status=%d body=%v", st, body)
 	}
-	// Missing file → 404 carrying the member-missing key (app fallback).
+	// Missing file → 404 carrying the member-missing EN text (app fallback).
 	st, body, _, _ = g.refWorkspaceFile("peer-1", member, workspaceQuery("botId", "a1", "path", "nope.txt"))
-	if st != 404 || !strings.Contains(jsonString(body), "workspacePathMissingForMember") {
+	if st != 404 || !strings.Contains(jsonString(body), "Nothing exists at nope.txt in the agent workspace.") {
 		t.Fatalf("missing file status=%d body=%v", st, body)
 	}
 	// Outside workspace: member sandboxed 404, owner (admin) served.
