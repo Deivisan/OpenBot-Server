@@ -187,6 +187,9 @@ func (r *Router) WithFeedbackFinalCapabilities(deps FeedbackFinalDeps) []string 
 			mediaTailMediaApprovalRoutes[2]: svc.routExtMediaHold,
 			mediaTailMediaApprovalRoutes[3]: svc.routExtMediaMutedSet,
 			mediaTailMediaApprovalRoutes[4]: svc.routExtMediaMutedRead,
+			// credits-hold-own-v1 (v0.88): same registry-backed
+			// swap; the route itself is registered by WithRoutExt.
+			"/v1/agent-approvals/media/hold/own": svc.routExtMediaHoldOwn,
 		}
 		for i := range r.routes {
 			if handler, ok := handlers[r.routes[i].Pattern]; ok && r.routes[i].Method == "POST" {
@@ -195,6 +198,11 @@ func (r *Router) WithFeedbackFinalCapabilities(deps FeedbackFinalDeps) []string 
 		}
 		r.setAnnouncedLocked(RoutExtMediaApprovalChoiceCapability)
 		addAnnounced(RoutExtMediaApprovalChoiceCapability)
+		r.ensureCapabilityDefLocked(RoutExtCreditsHoldOwnCapability, []RouteRef{
+			{Method: "POST", Path: "/v1/agent-approvals/media/hold/own"},
+		})
+		r.setAnnouncedLocked(RoutExtCreditsHoldOwnCapability)
+		addAnnounced(RoutExtCreditsHoldOwnCapability)
 	}
 
 	return announced
