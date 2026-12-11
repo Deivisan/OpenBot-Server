@@ -175,7 +175,7 @@ pub async fn cancel(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     // commit, so `changes()` still reports this script's UPDATE.
     let changed = match sqlite_exec_with_tail(ctx, &script, "SELECT changes() AS changed;").await {
         Ok(changed) => changed,
-        Err(()) => {
+        Err(_) => {
             eprintln!("rpc: agent wait cancel failed");
             return Err(RpcError::host_error("cannot cancel the wait"));
         }

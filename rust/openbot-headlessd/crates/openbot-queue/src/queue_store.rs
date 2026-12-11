@@ -76,7 +76,7 @@ async fn run_read(query: String) -> Result<Vec<Value>, ()> {
     )
     .await;
     // `joined` nests three levels: timeout `Elapsed`, the blocking
-    // task's `JoinError`, then the helper's `Result<Vec<Value>, ()>`.
+    // task's `JoinError`, then the helper's `Result<Vec<Value>, SqliteError>`.
     match joined {
         Ok(Ok(Ok(rows))) => Ok(rows),
         _ => {

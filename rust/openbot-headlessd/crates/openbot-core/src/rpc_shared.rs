@@ -625,17 +625,24 @@ pub struct CachedDb {
     ino: u64,
 }
 
+/// Opaque failure of the persistent-SQLite helpers below. Every failure
+/// here is deliberately untyped: callers only log generically or report
+/// "database unavailable". A named type (rather than `()`) keeps clippy's
+/// `result_unit_err` quiet.
+#[derive(Debug)]
+pub struct SqliteError;
+
 pub fn db_connection(
     db: &Path,
     readonly: bool,
-) -> Result<Arc<std::sync::Mutex<rusqlite::Connection>>, ()> {
+) -> Result<Arc<std::sync::Mutex<rusqlite::Connection>>, SqliteError> {
     use std::os::unix::fs::MetadataExt;
     if readonly && !db.is_file() {
-        return Err(());
+        return Err(SqliteError);
     }
     let cache =
         DB_CONNECTIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut guard = cache.lock().map_err(|_| ())?;
+    let mut guard = cache.lock().map_err(|_| SqliteError)?;
     if let Some(cached) = guard.get(db) {
         if let Ok(meta) = std::fs::metadata(db) {
             if cached.dev == meta.dev() && cached.ino == meta.ino() {
@@ -643,13 +650,13 @@ pub fn db_connection(
             }
         }
     }
-    let conn = rusqlite::Connection::open(db).map_err(|_| ())?;
+    let conn = rusqlite::Connection::open(db).map_err(|_| SqliteError)?;
     // The 5 s busy timeout the per-query CLI process used to get via
     // `-cmd ".timeout 5000"` (device-bugs-2026-12-08): set on the
     // persistent connection instead, so a contended write waits the lock
     // out instead of failing on the spot.
     conn.busy_timeout(std::time::Duration::from_millis(5000))
-        .map_err(|_| ())?;
+        .map_err(|_| SqliteError)?;
     let (dev, ino) = std::fs::metadata(db)
         .map(|meta| (meta.dev(), meta.ino()))
         .unwrap_or((0, 0));
@@ -685,16 +692,16 @@ pub fn rusqlite_value_to_json(value: rusqlite::types::Value) -> Value {
 fn lock_db_connection(
     conn: &Arc<std::sync::Mutex<rusqlite::Connection>>,
     timeout: std::time::Duration,
-) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, ()> {
+) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, SqliteError> {
     let start = std::time::Instant::now();
     loop {
         match conn.try_lock() {
             Ok(guard) => return Ok(guard),
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(()),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(SqliteError),
             Err(std::sync::TryLockError::WouldBlock) => {
                 if start.elapsed() >= timeout {
                     eprintln!("rpc: sqlite lock timeout");
-                    return Err(());
+                    return Err(SqliteError);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -710,21 +717,21 @@ pub fn sqlite_query_rows_sync(
     db: &Path,
     query: &str,
     timeout: std::time::Duration,
-) -> Result<Vec<Value>, ()> {
+) -> Result<Vec<Value>, SqliteError> {
     let conn = db_connection(db, true)?;
     let guard = lock_db_connection(&conn, timeout)?;
-    let mut stmt = guard.prepare(query).map_err(|_| ())?;
+    let mut stmt = guard.prepare(query).map_err(|_| SqliteError)?;
     let columns: Vec<String> = stmt
         .column_names()
         .iter()
         .map(|name| name.to_string())
         .collect();
-    let mut rows = stmt.query([]).map_err(|_| ())?;
+    let mut rows = stmt.query([]).map_err(|_| SqliteError)?;
     let mut out: Vec<Value> = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| ())? {
+    while let Some(row) = rows.next().map_err(|_| SqliteError)? {
         let mut obj = serde_json::Map::new();
         for (i, name) in columns.iter().enumerate() {
-            let cell: rusqlite::types::Value = row.get(i).map_err(|_| ())?;
+            let cell: rusqlite::types::Value = row.get(i).map_err(|_| SqliteError)?;
             obj.insert(name.clone(), rusqlite_value_to_json(cell));
         }
         out.push(Value::Object(obj));
@@ -740,12 +747,12 @@ pub fn sqlite_exec_script_sync(
     db: &Path,
     script: &str,
     timeout: std::time::Duration,
-) -> Result<(), ()> {
+) -> Result<(), SqliteError> {
     let conn = db_connection(db, false)?;
     let guard = lock_db_connection(&conn, timeout)?;
     if guard.execute_batch(script).is_err() {
         let _ = guard.execute_batch("ROLLBACK;");
-        return Err(());
+        return Err(SqliteError);
     }
     Ok(())
 }
@@ -762,18 +769,18 @@ pub fn sqlite_exec_script_with_tail_sync(
     script: &str,
     tail_query: &str,
     timeout: std::time::Duration,
-) -> Result<Option<Value>, ()> {
+) -> Result<Option<Value>, SqliteError> {
     let conn = db_connection(db, false)?;
     let guard = lock_db_connection(&conn, timeout)?;
     if guard.execute_batch(script).is_err() {
         let _ = guard.execute_batch("ROLLBACK;");
-        return Err(());
+        return Err(SqliteError);
     }
-    let mut stmt = guard.prepare(tail_query).map_err(|_| ())?;
-    let mut rows = stmt.query([]).map_err(|_| ())?;
-    match rows.next().map_err(|_| ())? {
+    let mut stmt = guard.prepare(tail_query).map_err(|_| SqliteError)?;
+    let mut rows = stmt.query([]).map_err(|_| SqliteError)?;
+    match rows.next().map_err(|_| SqliteError)? {
         Some(row) => {
-            let cell: rusqlite::types::Value = row.get(0).map_err(|_| ())?;
+            let cell: rusqlite::types::Value = row.get(0).map_err(|_| SqliteError)?;
             Ok(Some(rusqlite_value_to_json(cell)))
         }
         None => Ok(None),
@@ -792,7 +799,7 @@ pub async fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcE
     .await;
     match joined {
         Ok(Ok(Ok(rows))) => Ok(rows),
-        Ok(Ok(Err(()))) => {
+        Ok(Ok(Err(SqliteError))) => {
             eprintln!("rpc: sqlite query failed");
             Err(RpcError::host_error("database unavailable"))
         }
@@ -811,7 +818,7 @@ pub fn sql_lit(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-pub async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<(), ()> {
+pub async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<(), SqliteError> {
     let db = db_path(&ctx.user_data);
     let owned = script.to_string();
     let joined = tokio::time::timeout(
@@ -822,10 +829,10 @@ pub async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<(), ()> {
     )
     .await;
     // `joined` nests three levels: timeout `Elapsed`, the blocking
-    // task's `JoinError`, then the helper's `Result<(), ()>`.
+    // task's `JoinError`, then the helper's `Result<(), SqliteError>`.
     match joined {
         Ok(Ok(result)) => result,
-        _ => Err(()),
+        _ => Err(SqliteError),
     }
 }
 
@@ -837,7 +844,7 @@ pub async fn sqlite_exec_with_tail(
     ctx: &Ctx,
     script: &str,
     tail_query: &str,
-) -> Result<Option<Value>, ()> {
+) -> Result<Option<Value>, SqliteError> {
     let db = db_path(&ctx.user_data);
     let owned_script = script.to_string();
     let owned_tail = tail_query.to_string();
@@ -851,7 +858,7 @@ pub async fn sqlite_exec_with_tail(
     // Same three-level nesting as `sqlite_exec` (see above).
     match joined {
         Ok(Ok(result)) => result,
-        _ => Err(()),
+        _ => Err(SqliteError),
     }
 }
 
@@ -2502,7 +2509,6 @@ pub fn attachment_rows_sql(
 /// delivery, createdAt, status, reactions, reaction, turnId`; item_type
 /// NULL, status completed, delivery completed). Best-effort: failures are
 /// logged generically and reported as `false`, never blocking chat.
-#[allow(clippy::too_many_arguments)]
 /// One `projection_attachments` row per attachment, linked to the message and
 /// carrying the row's `last_event_sequence` — the same shape the desktop app
 // Flat signature mirrors the persist payload; a wrapper struct adds no clarity.

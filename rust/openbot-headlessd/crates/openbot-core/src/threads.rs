@@ -694,7 +694,7 @@ pub async fn mark_thread_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
     // resets on the next modifying statement on the connection).
     let changed = match sqlite_exec_with_tail(ctx, &script, "SELECT changes() AS changed;").await {
         Ok(changed) => changed,
-        Err(()) => {
+        Err(_) => {
             eprintln!("rpc: thread read write failed");
             return Err(RpcError::host_error("cannot mark the thread read"));
         }
