@@ -70,6 +70,24 @@
 //!   creates agents, routines, memories and files from an uploaded
 //!   archive, which is a trust decision, not just missing code.
 //!
+//! Export/summary hardening (round-3 review FX-C): a symlinked skill
+//! root must canonicalize inside the workspace and the avatar must
+//! canonicalize inside `avatars/agents/<validated-id>/` under
+//! userData, so neither can pull `settings`/`opencode.json` (or any
+//! other host file) into the package; every exported file is then
+//! opened `O_NOFOLLOW` (Unix) and size-checked on the open
+//! descriptor, closing the walk-to-read symlink/FIFO swap. Database
+//! errors in counts, routines or memories fail the request instead
+//! of answering an incomplete 200, as does a file that vanished or
+//! changed size since the walk. The manifest is kept importable:
+//! `provider` must be in the closed Bun list (anything else is a 400
+//! naming the agent — silently remapping it to `opencode` would
+//! import the agent onto a different provider than configured),
+//! `model` must be non-empty, an out-of-enum `reasoningEffort`
+//! exports as `medium`, routine schedules must pass the Bun
+//! `isRoutineSchedule`, and `avatarHue` (summary and manifest alike)
+//! is restricted to `AVATAR_HUES`, anything else exporting as null.
+//!
 //! None of the three capabilities (`instance-transfer-v1`,
 //! `instance-transfer-chunks-v1`, `instance-transfer-full-copy-v1`) is
 //! announced, and none may be until the whole flow exists: announcing
@@ -78,7 +96,7 @@
 //! of `notification-rules-v1`. The unserved routes keep the dispatch
 //! fallback (400 `unsupported_operation`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use openbot_core::*;
@@ -108,8 +126,8 @@ const MAX_COUNT: u64 = 9_007_199_254_740_991;
 /// summary. The body is never read, like the Bun route.
 pub async fn summary(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
     let agents = load_agents(ctx).await?;
-    let routines = counts_by_agent(ctx, "projection_agent_routines").await;
-    let memories = counts_by_agent(ctx, "projection_agent_memories").await;
+    let routines = counts_by_agent(ctx, "projection_agent_routines").await?;
+    let memories = counts_by_agent(ctx, "projection_agent_memories").await?;
     let mut out = Vec::with_capacity(agents.len());
     for agent in &agents {
         let bot = &agent.bot;
@@ -147,8 +165,10 @@ fn count(value: u64) -> u64 {
     value.min(MAX_COUNT)
 }
 
-/// `avatarHue` is `nullable(count)` in the codec; anything that is not
-/// a non-negative safe integer (integral floats included, as in JS)
+/// `avatarHue` is `nullable(count)` in the codec, but the manifest
+/// schema only accepts `AVATAR_HUES`; summary and export share the
+/// restriction so the two never disagree. Anything else — a hue
+/// outside the enum, a fractional or non-numeric stored value —
 /// degrades to null instead of failing the whole summary.
 /// `load_agents` passes the stored value through raw.
 fn valid_hue(value: Option<&Value>) -> Value {
@@ -164,21 +184,22 @@ fn valid_hue(value: Option<&Value>) -> Value {
         }
     });
     match hue {
-        Some(n) if n <= MAX_COUNT => json!(n),
+        Some(n) if AVATAR_HUES.contains(&n) => json!(n),
         _ => Value::Null,
     }
 }
 
-/// `COUNT(*) GROUP BY agent_id` over a projection table, degrading to
-/// no counts when the table does not exist yet (the `load_memories`
-/// `unwrap_or_default` precedent). `table` is always a literal here.
-async fn counts_by_agent(ctx: &Ctx, table: &str) -> HashMap<String, u64> {
+/// `COUNT(*) GROUP BY agent_id` over a projection table. A database
+/// error (missing table included) propagates: answering zero counts
+/// would be an incomplete 200 the client cannot tell from truth, and
+/// `load_agents` already fails the same way when its table is gone.
+/// `table` is always a literal here.
+async fn counts_by_agent(ctx: &Ctx, table: &str) -> Result<HashMap<String, u64>, RpcError> {
     let rows = sqlite_json_rows(
         ctx,
         &format!("SELECT agent_id, COUNT(*) AS n FROM {table} GROUP BY agent_id;"),
     )
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut counts = HashMap::new();
     for row in &rows {
         let Some(agent_id) = row.get("agent_id").and_then(Value::as_str) else {
@@ -191,7 +212,7 @@ async fn counts_by_agent(ctx: &Ctx, table: &str) -> HashMap<String, u64> {
             .unwrap_or(0);
         counts.insert(agent_id.to_string(), n);
     }
-    counts
+    Ok(counts)
 }
 
 /// `(fileCount, fileBytes)` for a workspace: the Bun `workspaceFiles`
@@ -201,7 +222,9 @@ fn workspace_files(root: &Path) -> (u64, u64) {
     match walk(root, true) {
         Some(files) => (
             files.len() as u64,
-            files.iter().map(|file| file.size).sum(),
+            files
+                .iter()
+                .fold(0u64, |total, file| total.saturating_add(file.size)),
         ),
         None => (0, 0),
     }
@@ -291,18 +314,29 @@ fn is_workspace_skipped(relative: &str) -> bool {
 
 /// `isUnsafeArchivePath` (`skill-package.ts`): empty/`.`/`..` parts,
 /// `.git` or `node_modules` anywhere, a `.env*` file, a
-/// `private…key` file, or an archive extension.
+/// `private…key` file, or an archive extension — plus, beyond the
+/// Bun, the credential-shaped names a workspace or skill folder must
+/// never carry into a package (`settings.json`, `auth.json`,
+/// `opencode.json`, any `*.pem`, `id_rsa*`) and any backslash in
+/// the path, which a Windows importer would read as a separator
+/// (zip-slip).
 fn is_unsafe_archive_path(relative: &str) -> bool {
     let parts: Vec<&str> = relative.split('/').collect();
     let file = parts.last().copied().unwrap_or("").to_lowercase();
     relative.is_empty()
         || relative.starts_with('/')
+        || relative.contains('\\')
         || parts
             .iter()
             .any(|part| part.is_empty() || *part == "." || *part == "..")
         || parts.contains(&".git")
         || parts.contains(&"node_modules")
         || file.starts_with(".env")
+        || file == "settings.json"
+        || file == "auth.json"
+        || file == "opencode.json"
+        || file.ends_with(".pem")
+        || file.starts_with("id_rsa")
         || is_private_key_name(&file)
         || [".zip", ".tar", ".tgz", ".gz", ".7z", ".rar"]
             .iter()
@@ -315,6 +349,94 @@ fn is_private_key_name(file: &str) -> bool {
         Some(at) => file[at + "private".len()..].contains("key"),
         None => false,
     }
+}
+
+/// `O_NOFOLLOW` for the target Unix. No `libc` dependency in this
+/// crate, so the values are spelled out: Linux/Android
+/// `0400000` (octal), macOS/iOS `0x0100`. Other Unixes get 0 — the
+/// canonical-prefix and descriptor-size checks still apply, only
+/// the final-component symlink refusal is lost there.
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    0x0100
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
+    0o400_000
+} else {
+    0
+};
+
+/// `O_NONBLOCK`, so opening a FIFO swapped in since the walk cannot
+/// block the export; the descriptor check below then refuses it.
+/// Linux/Android `04000` (octal), macOS/iOS `0x0004`, else 0.
+#[cfg(unix)]
+const O_NONBLOCK: i32 = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    0x0004
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
+    0o4_000
+} else {
+    0
+};
+
+/// Open a file for export without following a final-component
+/// symlink. Non-Unix fallback (documented): a plain open — the
+/// descriptor type/size checks in the callers still run, but a
+/// symlink swapped in after the walk would be followed there. The
+/// host targets Unix (Android/Linux), where `O_NOFOLLOW` applies.
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+/// Read an export entry from disk, refusing anything that is not
+/// exactly the regular file the walk measured: a vanished file, a
+/// symlink/FIFO/device swapped in since the walk, or a size that
+/// changed (checked on the open descriptor, and again on the bytes
+/// actually read, bounded at `expected + 1`) all fail the export
+/// instead of shipping a package whose manifest references bytes
+/// that are not there — or are no longer the counted ones.
+fn read_entry_file(path: &Path, expected: u64) -> Result<Vec<u8>, RpcError> {
+    use std::io::Read;
+    let unreadable = || invalid_request("A file in the export could not be read.");
+    let file = open_no_follow(path).map_err(|_| unreadable())?;
+    let info = file.metadata().map_err(|_| unreadable())?;
+    if !info.is_file() || info.len() != expected {
+        return Err(unreadable());
+    }
+    let mut data = Vec::with_capacity(expected.min(1024 * 1024) as usize);
+    file.take(expected.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|_| unreadable())?;
+    if data.len() as u64 != expected {
+        return Err(unreadable());
+    }
+    Ok(data)
+}
+
+/// Read a small host file (`skills-lock.json`) with the same
+/// no-follow discipline and a hard size cap, checked on the open
+/// descriptor. `None` on any failure; the caller folds that to its
+/// documented default.
+fn read_file_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = open_no_follow(path).ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.len() > cap {
+        return None;
+    }
+    let mut data = Vec::with_capacity(info.len() as usize);
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > cap {
+        return None;
+    }
+    Some(data)
 }
 
 /// The Bun `skillFolders` count for the summary. Any hard error
@@ -333,7 +455,19 @@ fn skill_count(workspace: &Path) -> u64 {
 /// `skills/<child>/` inside the pack). Sorted by slug, like the Bun.
 /// `None` is a hard walk error: the summary folds it to empty, the
 /// export propagates it.
+///
+/// Beyond the Bun: the skill root is canonicalized and must stay
+/// inside the canonical workspace. A symlinked skill root pointing
+/// outside (at userData, say, where `settings`/`opencode.json`
+/// live) is skipped, never walked — `fs::metadata` following the
+/// link is exactly the escape this closes. A link to another folder
+/// inside the workspace still counts, walked by its canonical path.
 fn skill_folders(workspace: &Path) -> Option<Vec<(String, Vec<WalkFile>)>> {
+    let canonical_workspace = match std::fs::canonicalize(workspace) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
     let mut skills: Vec<(String, Vec<WalkFile>)> = Vec::new();
     for folder in MANAGED_SKILL_FOLDERS {
         let root = workspace.join(folder);
@@ -350,14 +484,21 @@ fn skill_folders(workspace: &Path) -> Option<Vec<(String, Vec<WalkFile>)>> {
             }
             // `stat`, not `lstat`: the Bun check follows a symlinked
             // skill directory (the walk inside it still does not
-            // follow symlinks).
+            // follow symlinks) — but only while the canonical root
+            // stays inside the workspace (see the fn doc).
             match std::fs::metadata(entry.path()) {
                 Ok(info) if info.is_dir() => {}
                 Ok(_) => continue,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return None,
             }
-            let files = walk(&entry.path(), false)?;
+            let canonical_root = match std::fs::canonicalize(entry.path()) {
+                Ok(path) if path.starts_with(&canonical_workspace) => path,
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let files = walk(&canonical_root, false)?;
             let managed = files.iter().any(|file| file.name == OWNERSHIP_MARKER);
             let has_skill_md = files.iter().any(|file| file.name == "SKILL.md");
             if managed || !has_skill_md {
@@ -392,16 +533,30 @@ fn skill_folders(workspace: &Path) -> Option<Vec<(String, Vec<WalkFile>)>> {
     Some(skills)
 }
 
+/// Read ceiling for `skills-lock.json`: a pack index, never a data
+/// file. Anything larger is not a lock this host wrote.
+const MAX_SKILLS_LOCK_BYTES: u64 = 1024 * 1024;
+
 /// `(pack slug, child folders)` from `.openbot/skills-lock.json`.
 /// Any failure — missing, unparsable, wrong version, malformed entry —
 /// means no packs, like the Bun `orElseSucceed(() => new Map())`.
 /// Only the fields the merge reads are validated (`slug`, `folders`
 /// with the `<slug>-` prefix); the full Bun `isLockEntry` shape is not
 /// re-checked, which only matters for a lock this host never wrote.
+/// The read is capped and no-follow, and the canonical lock must
+/// stay under the workspace's own `.openbot`, so a symlinked lock
+/// (or `.openbot`) cannot point the parser at a host file.
 fn read_pack_folders(workspace: &Path) -> Vec<(String, Vec<String>)> {
-    let Some(lock) = std::fs::read_to_string(workspace.join(".openbot/skills-lock.json"))
+    let path = workspace.join(".openbot/skills-lock.json");
+    let contained = std::fs::canonicalize(workspace)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .zip(std::fs::canonicalize(&path).ok())
+        .is_some_and(|(root, lock)| lock.starts_with(root.join(".openbot")));
+    if !contained {
+        return Vec::new();
+    }
+    let Some(lock) = read_file_capped(&path, MAX_SKILLS_LOCK_BYTES)
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     else {
         return Vec::new();
     };
@@ -464,6 +619,40 @@ const MAX_EXPORT_MEMORIES: usize = 512;
 /// (`AVATAR_HUES`); anything else exports as null instead of making
 /// the agent undecodable on import.
 const AVATAR_HUES: [u64; 10] = [0, 30, 55, 100, 150, 185, 215, 245, 280, 320];
+
+/// The closed provider list the manifest schema accepts
+/// (`AGENT_PROVIDERS` in `packages/contracts/src/agent-providers.ts`,
+/// guarded by `isAgentProvider`). A stored provider outside it —
+/// `openai`, a foreign/custom provider id — cannot be represented,
+/// so the export refuses with a 400 naming the agent instead of
+/// silently remapping it to `opencode` (module header).
+const AGENT_PROVIDERS: [&str; 18] = [
+    "codex",
+    "claude",
+    "grok",
+    "opencode",
+    "antigravity",
+    "cursor",
+    "cline",
+    "pi",
+    "muse",
+    "inception",
+    "deepseek",
+    "openrouter",
+    "hermes",
+    "acp",
+    "kimi",
+    "devin",
+    "copilot",
+    "mistral",
+];
+
+/// The `reasoningEffort` enum the manifest schema accepts
+/// (`AGENT_REASONING_EFFORTS`, guarded by `isReasoningEffort`);
+/// anything else exports as `medium`, the `load_agents` default.
+const REASONING_EFFORTS: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 
 /// The parsed v1 export request (`parseExportInstanceInput`).
 struct ExportInput {
@@ -552,10 +741,11 @@ fn is_agent_import_key(value: &str) -> bool {
 }
 
 /// One archive entry waiting to be written: manifest bytes held in
-/// memory, everything else read from its path at write time (a file
-/// that vanished since the walk is skipped, the Bun `gone` count —
-/// its warning has no channel in the v1 file response, so it is
-/// dropped with the entry).
+/// memory, everything else read from its path at write time. A file
+/// that vanished or changed since the walk fails the export (the
+/// Bun `gone` skip would ship a manifest referencing entries that
+/// are not in the archive, with no warning channel in the v1 file
+/// response to say so).
 enum EntrySource {
     Bytes(Vec<u8>),
     File(PathBuf),
@@ -657,7 +847,17 @@ async fn build_export(
         };
         selected.push(agent);
     }
-    let raw_agents = raw_agent_json(ctx, &input.agent_ids).await;
+    let raw_agents = raw_agent_json(ctx, &input.agent_ids).await?;
+
+    // Import keys: a real id that is a valid key keeps it, and those
+    // keys are reserved up front so a fallback `agent-<n>` for an
+    // invalid id can never collide with a selected agent's real key
+    // (or with an earlier fallback).
+    let mut used_keys: HashSet<String> = selected
+        .iter()
+        .map(|agent| agent.id.clone())
+        .filter(|id| is_agent_import_key(id))
+        .collect();
 
     let mut entries: Vec<PendingEntry> = Vec::new();
     let mut manifest_agents: Vec<Value> = Vec::with_capacity(selected.len());
@@ -665,11 +865,46 @@ async fn build_export(
         let key = if is_agent_import_key(&agent.id) {
             agent.id.clone()
         } else {
-            format!("agent-{}", index + 1)
+            let mut n = index + 1;
+            loop {
+                let candidate = format!("agent-{n}");
+                if used_keys.insert(candidate.clone()) {
+                    break candidate;
+                }
+                n += 1;
+            }
         };
         let prefix = format!("agents/{key}/");
         let bot = &agent.bot;
         let text = |field: &str| bot.get(field).and_then(Value::as_str).unwrap_or("");
+
+        // Manifest importability, checked before any file work: the
+        // provider must be in the closed schema list and the model
+        // non-empty (`name(256)`), or the whole agent would be
+        // undecodable on import. Both refuse with a 400 naming the
+        // agent; an out-of-enum reasoning effort is the one field
+        // with a safe default (`medium`).
+        let provider = text("provider");
+        if !AGENT_PROVIDERS.contains(&provider) {
+            return Err(invalid_request(&format!(
+                "Agent {} uses provider \"{provider}\", which the transfer \
+                 manifest cannot represent. Change the agent's provider or \
+                 export without it.",
+                agent.id
+            )));
+        }
+        let model = truncate_utf16(text("model"), 256);
+        if model.is_empty() {
+            return Err(invalid_request(&format!(
+                "Agent {} has no model, which the transfer manifest \
+                 requires. Set a model or export without it.",
+                agent.id
+            )));
+        }
+        let reasoning_effort = match text("reasoningEffort") {
+            effort if REASONING_EFFORTS.contains(&effort) => effort,
+            _ => "medium",
+        };
 
         // Avatar: only the agent's own file under
         // `<userData>/avatars/agents/<id>/`, when the stored URL
@@ -690,7 +925,12 @@ async fn build_export(
         // at the Bun limit. An empty workspace path walks nothing —
         // never the process cwd, the summary rule.
         let workspace = text("workspacePath");
-        let root = Path::new(workspace);
+        // Walk the canonical workspace so entry paths are already
+        // symlink-resolved at the root; a missing workspace keeps
+        // the lexical path and walks empty, as before.
+        let root_buf = std::fs::canonicalize(workspace)
+            .unwrap_or_else(|_| PathBuf::from(workspace));
+        let root = root_buf.as_path();
         let mut skill_paths: Vec<String> = Vec::new();
         if !workspace.is_empty() {
             let folders = skill_folders(root).ok_or_else(|| {
@@ -731,18 +971,10 @@ async fn build_export(
             }
         }
 
-        let (routines, one_time) = export_routines(ctx, &agent.id).await;
-        let memories: Vec<Value> = load_memories(ctx, &agent.id)
-            .await
-            .iter()
-            .filter_map(|memory| memory.get("text").and_then(Value::as_str))
-            // The manifest memory text is 1..=500; a stored text
-            // outside that would make the whole agent undecodable
-            // on import, so it is left out instead.
-            .filter(|text| !text.is_empty() && utf16_len_ok(text, 500))
-            .take(MAX_EXPORT_MEMORIES)
-            .map(|text| json!({ "text": text }))
-            .collect();
+        // Database errors fail the export: routines or memories
+        // silently missing would be an incomplete 200.
+        let (routines, one_time) = export_routines(ctx, &agent.id).await?;
+        let memories = export_memories(ctx, &agent.id).await?;
 
         let mut manifest_agent = json!({
             "key": key,
@@ -752,9 +984,9 @@ async fn build_export(
             "avatarSeed": truncate_utf16(text("avatarSeed"), 128),
             "avatarHue": export_hue(bot.get("avatarHue")),
             "avatar": avatar,
-            "provider": text("provider"),
-            "model": truncate_utf16(text("model"), 256),
-            "reasoningEffort": text("reasoningEffort"),
+            "provider": provider,
+            "model": model,
+            "reasoningEffort": reasoning_effort,
             "notifications": bot
                 .get("notifications")
                 .and_then(Value::as_bool)
@@ -837,13 +1069,17 @@ async fn build_export(
     );
 
     // The Bun pre-check (entry count and counted bytes), with the
-    // manifest and avatar bytes counted too.
-    let counted: u64 = entries.iter().map(|entry| entry.size).sum();
-    if entries.len() > EXPORT_LIMIT_FILES || counted > limit {
+    // manifest and avatar bytes counted too. Checked addition: an
+    // overflowing total is over the ceiling, never a wrapped small
+    // number that slips past it.
+    let counted = entries
+        .iter()
+        .try_fold(0u64, |total, entry| total.checked_add(entry.size));
+    if entries.len() > EXPORT_LIMIT_FILES || counted.map_or(true, |total| total > limit) {
         return Err(export_too_large());
     }
 
-    let file = std::fs::File::create(path)
+    let file = create_transfer_file(path)
         .map_err(|_| RpcError::host_error("cannot create the transfer file"))?;
     let mut writer = crate::zip_store::ZipWriter::new(std::io::BufWriter::new(file));
     let written = write_entries(&mut writer, &entries);
@@ -866,25 +1102,39 @@ async fn build_export(
     }
 }
 
-/// Stream the pending entries into the archive. A file that vanished
-/// since the walk is skipped (the Bun `gone`); any other read or
-/// write failure aborts the export.
+/// Create the temporary archive owner-only (`0600` on Unix) and
+/// exclusively: the path is a fresh UUID in the temp dir, so an
+/// existing file there is never truncated or followed. The archive
+/// carries the agent's files; it must not be world-readable while
+/// it waits to stream. Non-Unix fallback: plain exclusive create.
+fn create_transfer_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Stream the pending entries into the archive. Every entry must
+/// still be exactly what was counted — a vanished, swapped or
+/// resized file aborts the export before the 200, instead of
+/// shipping a manifest that references missing entries.
 fn write_entries<W: std::io::Write>(
     writer: &mut crate::zip_store::ZipWriter<W>,
     entries: &[PendingEntry],
 ) -> Result<(), RpcError> {
     for entry in entries {
         let data: Vec<u8> = match &entry.source {
-            EntrySource::Bytes(bytes) => bytes.clone(),
-            EntrySource::File(path) => match std::fs::read(path) {
-                Ok(data) => data,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    return Err(invalid_request(
-                        "A file in the export could not be read.",
-                    ));
+            EntrySource::Bytes(bytes) => {
+                if bytes.len() as u64 != entry.size {
+                    return Err(RpcError::host_error("cannot write the transfer file"));
                 }
-            },
+                bytes.clone()
+            }
+            EntrySource::File(path) => read_entry_file(path, entry.size)?,
         };
         writer
             .add(&crate::zip_store::ZipEntry {
@@ -897,18 +1147,19 @@ fn write_entries<W: std::io::Write>(
     Ok(())
 }
 
-/// The manifest `avatarHue`: one of `AVATAR_HUES` or null.
+/// The manifest `avatarHue`: one of `AVATAR_HUES` or null — the
+/// same restriction the summary applies (`valid_hue`).
 fn export_hue(value: Option<&Value>) -> Value {
-    match valid_hue(value).as_u64() {
-        Some(hue) if AVATAR_HUES.contains(&hue) => json!(hue),
-        _ => Value::Null,
-    }
+    valid_hue(value)
 }
 
 /// The stored agent JSON per selected id, for the optional fields
-/// the projection drops. A missing table or row just means no
-/// optional fields, never a failed export.
-async fn raw_agent_json(ctx: &Ctx, agent_ids: &[String]) -> HashMap<String, Value> {
+/// the projection drops. A missing row just means no optional
+/// fields; a database error fails the export like the other reads.
+async fn raw_agent_json(
+    ctx: &Ctx,
+    agent_ids: &[String],
+) -> Result<HashMap<String, Value>, RpcError> {
     let list = agent_ids
         .iter()
         .map(|id| sql_lit(id))
@@ -921,8 +1172,7 @@ async fn raw_agent_json(ctx: &Ctx, agent_ids: &[String]) -> HashMap<String, Valu
              WHERE agent_id IN ({list});"
         ),
     )
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut raw = HashMap::new();
     for row in &rows {
         let (Some(id), Some(parsed)) = (
@@ -935,17 +1185,20 @@ async fn raw_agent_json(ctx: &Ctx, agent_ids: &[String]) -> HashMap<String, Valu
         };
         raw.insert(id.to_string(), parsed);
     }
-    raw
+    Ok(raw)
 }
 
 /// `(recurring, one-time)` manifest routines for one agent, the Bun
 /// `transferRoutine` split on `schedule.kind === "once"`. Read raw
 /// from the projections (the wire projection drops one-shots and
-/// requires a trigger row; the export needs both kinds). A missing
-/// table degrades to no routines, the summary precedent; a row that
-/// cannot form a valid manifest routine (missing text, unparsable
-/// schedule) is left out instead of invalidating the agent.
-async fn export_routines(ctx: &Ctx, agent_id: &str) -> (Vec<Value>, Vec<Value>) {
+/// requires a trigger row; the export needs both kinds). A database
+/// error fails the export; a row that cannot form a valid manifest
+/// routine (missing text, a schedule `isRoutineSchedule` refuses)
+/// is left out instead of invalidating the agent.
+async fn export_routines(
+    ctx: &Ctx,
+    agent_id: &str,
+) -> Result<(Vec<Value>, Vec<Value>), RpcError> {
     let rows = sqlite_json_rows(
         ctx,
         &format!(
@@ -957,8 +1210,7 @@ async fn export_routines(ctx: &Ctx, agent_id: &str) -> (Vec<Value>, Vec<Value>) 
             sql_lit(agent_id)
         ),
     )
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut routines = Vec::new();
     let mut one_time = Vec::new();
     for row in &rows {
@@ -971,7 +1223,7 @@ async fn export_routines(ctx: &Ctx, agent_id: &str) -> (Vec<Value>, Vec<Value>) 
             text("timezone").filter(|timezone| utf16_len_ok(timezone, 64)),
             text("schedule_json")
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .filter(Value::is_object),
+                .filter(is_routine_schedule),
         ) else {
             continue;
         };
@@ -1002,7 +1254,235 @@ async fn export_routines(ctx: &Ctx, agent_id: &str) -> (Vec<Value>, Vec<Value>) 
             routines.push(routine);
         }
     }
-    (routines, one_time)
+    Ok((routines, one_time))
+}
+
+/// Manifest memories for one agent: the `load_memories` query and
+/// order, but a database error fails the export instead of
+/// degrading to no memories. The manifest memory text is 1..=500;
+/// a stored text outside that would make the whole agent
+/// undecodable on import, so it is left out instead.
+async fn export_memories(ctx: &Ctx, agent_id: &str) -> Result<Vec<Value>, RpcError> {
+    let rows = sqlite_json_rows(
+        ctx,
+        &format!(
+            "SELECT memory_id, text, origin, source_turn_id, created_at, updated_at, site \
+             FROM projection_agent_memories WHERE agent_id = {} \
+             ORDER BY updated_at DESC, memory_id DESC LIMIT 1024;",
+            sql_lit(agent_id)
+        ),
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.get("text").and_then(Value::as_str))
+        .filter(|text| !text.is_empty() && utf16_len_ok(text, 500))
+        .take(MAX_EXPORT_MEMORIES)
+        .map(|text| json!({ "text": text }))
+        .collect())
+}
+
+/// The Bun `isRoutineSchedule` (`ipc-routines.ts`), kind by kind.
+/// Extra fields are ignored, like the Bun guard. `anchorAt` uses
+/// `Date.parse` there; here an RFC 3339 timestamp (what this host
+/// stores) or a bare valid date is accepted, which covers the
+/// stored shapes without inventing a JS date parser.
+fn is_routine_schedule(value: &Value) -> bool {
+    let Some(kind) = value.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    let int = |field: &str, min: i64, max: i64| {
+        value.get(field).is_some_and(|field| {
+            field
+                .as_i64()
+                .or_else(|| {
+                    field
+                        .as_f64()
+                        .filter(|f| f.fract() == 0.0)
+                        .map(|f| f as i64)
+                })
+                .is_some_and(|n| (min..=max).contains(&n))
+        })
+    };
+    let time = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(is_routine_time)
+    };
+    match kind {
+        "hourly" => int("minute", 0, 59),
+        "daily" | "weekdays" => time("time"),
+        "weekly" => int("weekday", 0, 6) && time("time"),
+        "monthly" => int("day", 1, 31) && time("time"),
+        "interval" => {
+            int("amount", 1, 100_000)
+                && matches!(
+                    value.get("unit").and_then(Value::as_str),
+                    Some("minutes" | "hours" | "days")
+                )
+                && value
+                    .get("anchorAt")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_parseable_date)
+        }
+        "advanced" => {
+            value
+                .get("months")
+                .and_then(Value::as_array)
+                .is_some_and(|months| {
+                    !months.is_empty()
+                        && months.iter().all(|month| {
+                            month
+                                .as_i64()
+                                .or_else(|| {
+                                    month
+                                        .as_f64()
+                                        .filter(|f| f.fract() == 0.0)
+                                        .map(|f| f as i64)
+                                })
+                                .is_some_and(|n| (1..=12).contains(&n))
+                        })
+                })
+                && value.get("days").is_some_and(is_routine_day_selection)
+                && value.get("time").is_some_and(is_routine_time_selection)
+        }
+        "custom" => value
+            .get("expression")
+            .and_then(Value::as_str)
+            .is_some_and(|expression| {
+                !expression.is_empty() && utf16_len_ok(expression, 255)
+            }),
+        "once" => {
+            value
+                .get("date")
+                .and_then(Value::as_str)
+                .is_some_and(is_routine_date)
+                && time("time")
+        }
+        _ => false,
+    }
+}
+
+/// The Bun `isRoutineTime`: `HH:MM`, 00:00–23:59, zero-padded.
+fn is_routine_time(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 5
+        && bytes[2] == b':'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(at, byte)| at == 2 || byte.is_ascii_digit())
+        && value[..2].parse::<u32>().is_ok_and(|hour| hour <= 23)
+        && value[3..].parse::<u32>().is_ok_and(|minute| minute <= 59)
+}
+
+/// The Bun `isRoutineDate`: a real `YYYY-MM-DD` calendar date
+/// (2026-02-30 is not one).
+fn is_routine_date(value: &str) -> bool {
+    let mut parts = value.split('-');
+    let (Some(year), Some(month), Some(day), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        year.parse::<i64>(),
+        month.parse::<u32>(),
+        day.parse::<u32>(),
+    ) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days_in_month).contains(&day)
+}
+
+/// `Date.parse` approximation for `anchorAt` (see
+/// `is_routine_schedule`): RFC 3339, or a bare valid date.
+fn is_parseable_date(value: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(value).is_ok() || is_routine_date(value)
+}
+
+/// The Bun `isRoutineDaySelection`.
+fn is_routine_day_selection(value: &Value) -> bool {
+    match value.get("kind").and_then(Value::as_str) {
+        Some("every-day") => true,
+        Some(kind @ ("days-of-week" | "days-of-month")) => {
+            let (min, max) = if kind == "days-of-week" {
+                (0, 6)
+            } else {
+                (1, 31)
+            };
+            value
+                .get("days")
+                .and_then(Value::as_array)
+                .is_some_and(|days| {
+                    !days.is_empty()
+                        && days.iter().all(|day| {
+                            day.as_i64()
+                                .or_else(|| {
+                                    day.as_f64()
+                                        .filter(|f| f.fract() == 0.0)
+                                        .map(|f| f as i64)
+                                })
+                                .is_some_and(|n| (min..=max).contains(&n))
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The Bun `isRoutineTimeSelection`.
+fn is_routine_time_selection(value: &Value) -> bool {
+    match value.get("kind").and_then(Value::as_str) {
+        Some("at-time") => value
+            .get("time")
+            .and_then(Value::as_str)
+            .is_some_and(is_routine_time),
+        Some("every") => {
+            value
+                .get("amount")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    value
+                        .get("amount")
+                        .and_then(Value::as_f64)
+                        .filter(|f| f.fract() == 0.0)
+                        .map(|f| f as i64)
+                })
+                .is_some_and(|n| (1..=100_000).contains(&n))
+                && matches!(
+                    value.get("unit").and_then(Value::as_str),
+                    Some("minutes" | "hours")
+                )
+        }
+        _ => false,
+    }
+}
+
+/// An agent id that is safe as one path component under
+/// `avatars/agents/`: bounded `[A-Za-z0-9._-]`, never `.`/`..` and
+/// never dot-led. The raw id is never joined into a path unchecked —
+/// an id carrying `../` would walk out of the avatar tree into the
+/// rest of userData.
+fn is_safe_avatar_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 /// The agent's avatar file, when the stored `avatarUrl` names one
@@ -1012,7 +1492,18 @@ async fn export_routines(ctx: &Ctx, agent_id: &str) -> (Vec<Value>, Vec<Value>) 
 /// convention and userData handling as the duplicate route. Returns
 /// `(extension, path, size)`; anything else is no avatar, never an
 /// error and never another userData file.
+///
+/// Containment: the id must be a safe single component
+/// (`is_safe_avatar_id`), the file itself must not be a symlink
+/// (`symlink_metadata`), and its canonical path must stay under
+/// `<canonical userData>/avatars/agents/<id>/` — a symlinked
+/// `avatars`/`agents`/`<id>` directory pointing elsewhere in (or
+/// out of) userData resolves outside that prefix and is refused.
+/// The canonical path is what gets read, `O_NOFOLLOW`, at write time.
 fn resolve_avatar(ctx: &Ctx, agent: &AgentRow) -> Option<(&'static str, PathBuf, u64)> {
+    if !is_safe_avatar_id(&agent.id) {
+        return None;
+    }
     let url = agent.bot.get("avatarUrl").and_then(Value::as_str)?;
     let rest = url.strip_prefix("openbot-avatar://agent/")?;
     let (id_part, query) = rest.split_once('?')?;
@@ -1049,11 +1540,22 @@ fn resolve_avatar(ctx: &Ctx, agent: &AgentRow) -> Option<(&'static str, PathBuf,
         .join("agents")
         .join(&agent.id)
         .join(format!("{version}.{extension}"));
-    let info = std::fs::metadata(&path).ok()?;
+    // `lstat`, not `stat`: a symlinked avatar file is no avatar,
+    // even when its target is a regular file.
+    let info = std::fs::symlink_metadata(&path).ok()?;
     if !info.is_file() {
         return None;
     }
-    Some((extension, path, info.len()))
+    let canonical_dir = std::fs::canonicalize(&dir).ok()?;
+    let canonical_path = std::fs::canonicalize(&path).ok()?;
+    let avatar_root = canonical_dir
+        .join("avatars")
+        .join("agents")
+        .join(&agent.id);
+    if !canonical_path.starts_with(&avatar_root) {
+        return None;
+    }
+    Some((extension, canonical_path, info.len()))
 }
 
 /// A UUID v4: 8-4-4-4-12 hex, version nibble `4`, variant
@@ -1094,7 +1596,6 @@ fn is_uuid_v4(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use openbot_core::acp::Acp;
     use std::sync::Arc;
 
@@ -1166,7 +1667,7 @@ mod tests {
             "name": "Alpha",
             "title": "First agent",
             "avatarSeed": "seed-1",
-            "avatarHue": 210,
+            "avatarHue": 215,
             "avatarUrl": "https://example.invalid/avatar.png",
             "workspacePath": workspace.to_string_lossy(),
         });
@@ -1214,6 +1715,14 @@ mod tests {
         write(&root.join(".env"), "hidden");
         write(&root.join("archive.zip"), "hidden");
         write(&root.join("my-private-key.pem"), "hidden");
+        // Credential-shaped names and a backslash (zip-slip on
+        // Windows) never enter the package either.
+        write(&root.join("settings.json"), "hidden");
+        write(&root.join("sub/auth.json"), "hidden");
+        write(&root.join("cert.pem"), "hidden");
+        write(&root.join("id_rsa"), "hidden");
+        write(&root.join("id_rsa.pub"), "hidden");
+        write(&root.join("back\\slash.txt"), "hidden");
         // Skills: alpha counts (deduplicated across both folders),
         // delta counts, beta has no SKILL.md, gamma is managed.
         write(&root.join(".agents/skills/alpha/SKILL.md"), "# alpha");
@@ -1284,7 +1793,7 @@ mod tests {
                 "name": "Alpha",
                 "title": "First agent",
                 "avatarSeed": "seed-1",
-                "avatarHue": 210,
+                "avatarHue": 215,
                 "skillCount": 2,
                 "routineCount": 2,
                 "memoryCount": 3,
@@ -1317,8 +1826,9 @@ mod tests {
     #[tokio::test]
     async fn summary_degrades_without_projection_tables_or_workspace() {
         let dir = scratch("instance-transfer-degraded");
-        // Only the agents table: routines/memories degrade to 0, and
-        // a workspace path that does not exist counts as empty.
+        // Empty routines/memories tables count as 0, and a workspace
+        // path that does not exist counts as empty. (Missing tables
+        // are a database error now, covered separately.)
         let agent = json!({
             "id": "agent-1",
             "name": "Alpha",
@@ -1331,6 +1841,8 @@ mod tests {
                 "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, \
                  thread_id TEXT, model TEXT, updated_at TEXT, agent_json TEXT, \
                  sort_order INTEGER); \
+                 CREATE TABLE projection_agent_routines (routine_id TEXT, agent_id TEXT); \
+                 CREATE TABLE projection_agent_memories (memory_id TEXT, agent_id TEXT); \
                  INSERT INTO projection_agents VALUES \
                    ('agent-1','t-1','m','2026-01-05T10:00:00.000Z',{},1);",
                 sql_lit(&agent.to_string()),
@@ -1520,7 +2032,7 @@ mod tests {
                     NULL,NULL,NULL); \
                  INSERT INTO projection_routine_triggers VALUES \
                    ('r-1','{{\"kind\":\"daily\",\"time\":\"09:00\"}}'), \
-                   ('r-2','{{\"kind\":\"once\",\"at\":\"2026-12-20T12:00:00.000Z\"}}'); \
+                   ('r-2','{{\"kind\":\"once\",\"date\":\"2026-12-20\",\"time\":\"12:00\"}}'); \
                  INSERT INTO projection_agent_memories VALUES \
                    ('m-1','agent-1','Likes coffee','manual',NULL,\
                     '2026-01-05T10:00:00.000Z','2026-01-05T10:00:00.000Z',NULL), \
@@ -1539,6 +2051,16 @@ mod tests {
     ) -> Result<Vec<(String, Vec<u8>)>, RpcError> {
         let path = dir.join(format!("export-{}.zip", new_uuid()));
         let size = build_export(ctx, &body, limit, &path).await?;
+        // The temporary archive is owner-only while it exists.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("archive metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "transfer file mode");
+        }
         let bytes = std::fs::read(&path).expect("archive written");
         assert_eq!(size as usize, bytes.len());
         let _ = std::fs::remove_file(&path);
@@ -1657,7 +2179,7 @@ mod tests {
                 "instruction": "Remind me",
                 "active": false,
                 "timezone": "America/Fortaleza",
-                "schedule": {"kind": "once", "at": "2026-12-20T12:00:00.000Z"},
+                "schedule": {"kind": "once", "date": "2026-12-20", "time": "12:00"},
             }])
         );
         let mut memories: Vec<&str> = agent["memories"]
@@ -1887,6 +2409,477 @@ mod tests {
         assert_eq!(frame["error"]["status"], 400, "{frame}");
         assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Seed the agents table plus `extra_ddl` (the routines /
+    /// triggers / memories tables, or a deliberate subset of them
+    /// for the database-error test).
+    fn seed_agents(dir: &Path, agents: &[Value], extra_ddl: &str) {
+        let mut sql = format!(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, \
+             thread_id TEXT, model TEXT, updated_at TEXT, agent_json TEXT, \
+             sort_order INTEGER); {extra_ddl}"
+        );
+        for (index, agent) in agents.iter().enumerate() {
+            sql.push_str(&format!(
+                "INSERT INTO projection_agents VALUES ({},'t',{},\
+                 '2026-01-05T10:00:00.000Z',{},{index});",
+                sql_lit(agent["id"].as_str().expect("agent id")),
+                sql_lit(agent["model"].as_str().unwrap_or("")),
+                sql_lit(&agent.to_string()),
+            ));
+        }
+        sqlite(dir, &sql);
+    }
+
+    const EXPORT_TABLES: &str = "CREATE TABLE projection_agent_routines \
+        (routine_id TEXT, agent_id TEXT, name TEXT, instruction TEXT, \
+         active INTEGER, timezone TEXT, limit_policy TEXT, \
+         missed_policy TEXT, run_in TEXT); \
+        CREATE TABLE projection_routine_triggers (routine_id TEXT, \
+         schedule_json TEXT); \
+        CREATE TABLE projection_agent_memories (memory_id TEXT, \
+         agent_id TEXT, text TEXT, origin TEXT, source_turn_id TEXT, \
+         created_at TEXT, updated_at TEXT, site TEXT);";
+
+    fn exportable_agent(id: &str, workspace: &Path) -> Value {
+        json!({
+            "id": id,
+            "name": "Agent",
+            "provider": "opencode",
+            "model": "some/model",
+            "reasoningEffort": "high",
+            "workspacePath": workspace.to_string_lossy(),
+        })
+    }
+
+    fn export_body(agent_ids: Value) -> Value {
+        json!({
+            "agentIds": agent_ids,
+            "includeFiles": true,
+            "includeSettings": false,
+        })
+    }
+
+    #[test]
+    fn hue_is_restricted_to_the_enum_and_unsafe_names_are_refused() {
+        assert_eq!(valid_hue(Some(&json!(215))), json!(215));
+        assert_eq!(valid_hue(Some(&json!(215.0))), json!(215));
+        assert_eq!(valid_hue(Some(&json!(210))), Value::Null, "outside AVATAR_HUES");
+        assert_eq!(valid_hue(Some(&json!(0))), json!(0));
+        assert_eq!(valid_hue(Some(&json!("215"))), Value::Null);
+        assert_eq!(valid_hue(None), Value::Null);
+
+        for unsafe_name in [
+            "settings.json",
+            "sub/Auth.JSON",
+            "opencode.json",
+            "cert.PEM",
+            "id_rsa",
+            "id_rsa_backup",
+            "a\\b.txt",
+            "sub\\settings.json",
+        ] {
+            assert!(is_unsafe_archive_path(unsafe_name), "{unsafe_name}");
+        }
+        for safe_name in ["notes.txt", "sub/settings.json.bak", "auth.json.md"] {
+            assert!(!is_unsafe_archive_path(safe_name), "{safe_name}");
+        }
+    }
+
+    #[test]
+    fn routine_schedule_validation_matches_the_bun_guard() {
+        for valid in [
+            json!({"kind": "hourly", "minute": 0}),
+            json!({"kind": "daily", "time": "09:00"}),
+            json!({"kind": "weekdays", "time": "23:59"}),
+            json!({"kind": "weekly", "weekday": 6, "time": "09:00"}),
+            json!({"kind": "monthly", "day": 31, "time": "09:00"}),
+            json!({"kind": "interval", "amount": 60, "unit": "minutes",
+                   "anchorAt": "2030-01-01T00:00:00Z"}),
+            json!({"kind": "advanced", "months": [1, 12],
+                   "days": {"kind": "days-of-week", "days": [1, 5]},
+                   "time": {"kind": "every", "amount": 2, "unit": "hours"}}),
+            json!({"kind": "advanced", "months": [6],
+                   "days": {"kind": "every-day"},
+                   "time": {"kind": "at-time", "time": "08:30"}}),
+            json!({"kind": "custom", "expression": "0 9 * * 1"}),
+            json!({"kind": "once", "date": "2024-02-29", "time": "12:00"}),
+        ] {
+            assert!(is_routine_schedule(&valid), "{valid}");
+        }
+        for invalid in [
+            json!({"kind": "hourly", "minute": 60}),
+            json!({"kind": "daily", "time": "24:00"}),
+            json!({"kind": "daily", "time": "9:00"}),
+            json!({"kind": "weekly", "weekday": 7, "time": "09:00"}),
+            json!({"kind": "monthly", "day": 0, "time": "09:00"}),
+            json!({"kind": "interval", "amount": 0, "unit": "minutes",
+                   "anchorAt": "2030-01-01T00:00:00Z"}),
+            json!({"kind": "interval", "amount": 60, "unit": "weeks",
+                   "anchorAt": "2030-01-01T00:00:00Z"}),
+            json!({"kind": "interval", "amount": 60, "unit": "minutes",
+                   "anchorAt": "not a date"}),
+            json!({"kind": "advanced", "months": [],
+                   "days": {"kind": "every-day"},
+                   "time": {"kind": "at-time", "time": "08:30"}}),
+            json!({"kind": "advanced", "months": [1],
+                   "days": {"kind": "days-of-week", "days": [7]},
+                   "time": {"kind": "at-time", "time": "08:30"}}),
+            json!({"kind": "advanced", "months": [1],
+                   "days": {"kind": "every-day"},
+                   "time": {"kind": "every", "amount": 2, "unit": "days"}}),
+            json!({"kind": "custom", "expression": ""}),
+            json!({"kind": "custom", "expression": "x".repeat(256)}),
+            json!({"kind": "once", "date": "2026-02-29", "time": "12:00"}),
+            // The pre-guard fixture shape: no `date`/`time`, no import.
+            json!({"kind": "once", "at": "2026-12-20T12:00:00.000Z"}),
+            json!({"kind": "bogus", "time": "09:00"}),
+            json!("daily"),
+        ] {
+            assert!(!is_routine_schedule(&invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn write_entries_refuses_vanished_resized_and_symlinked_files() {
+        let dir = scratch("instance-transfer-write-entries");
+        let real = dir.join("a.txt");
+        write(&real, "abc");
+        let entry = |path: PathBuf, size: u64| PendingEntry {
+            name: "agents/a/workspace/a.txt".to_string(),
+            size,
+            executable: Some(false),
+            source: EntrySource::File(path),
+        };
+        let attempt = |entries: &[PendingEntry]| {
+            let mut out = Vec::new();
+            let mut writer = crate::zip_store::ZipWriter::new(&mut out);
+            write_entries(&mut writer, entries)
+        };
+
+        assert!(attempt(&[entry(real.clone(), 3)]).is_ok(), "exact file");
+        assert!(attempt(&[entry(real.clone(), 2)]).is_err(), "resized");
+        assert!(
+            attempt(&[entry(dir.join("gone.txt"), 3)]).is_err(),
+            "vanished since the walk is an error, not a skip"
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            assert!(
+                attempt(&[entry(link, 3)]).is_err(),
+                "O_NOFOLLOW refuses the swapped-in symlink"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_skill_root_outside_the_workspace_is_never_exported() {
+        let dir = scratch("instance-transfer-skill-symlink");
+        let workspace = dir.join("workspace-1");
+        write(&workspace.join(".agents/skills/alpha/SKILL.md"), "# alpha");
+        // A skill root symlinked at host state outside the workspace:
+        // following it would export the settings/opencode config.
+        let outside = dir.join("user-data");
+        write(&outside.join("SKILL.md"), "# evil");
+        write(&outside.join("opencode.json"), "{\"secret\":true}");
+        write(&outside.join("settings.json"), "{\"secret\":true}");
+        std::fs::create_dir_all(workspace.join(".agents/skills")).expect("skills dir");
+        std::os::unix::fs::symlink(&outside, workspace.join(".agents/skills/evil"))
+            .expect("symlink skill root");
+        seed_agents(&dir, &[exportable_agent("agent-1", &workspace)], EXPORT_TABLES);
+        let ctx = ctx_for(&dir);
+
+        let frame = rpc(&ctx, "POST", "/v1/instance-transfer/summary", json!({})).await;
+        let agents = result_body(&frame)["agents"].as_array().expect("agents");
+        assert_eq!(agents[0]["skillCount"], 1, "evil does not count: {agents:?}");
+
+        let entries = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
+            .await
+            .expect("export builds");
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(
+            names.contains(&"agents/agent-1/skills/alpha/SKILL.md"),
+            "{names:?}"
+        );
+        for (name, data) in &entries {
+            assert!(!name.contains("evil"), "{name} leaks the symlinked skill");
+            assert!(
+                !String::from_utf8_lossy(data).contains("secret"),
+                "{name} leaks host state"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_avatar_and_traversal_id_yield_no_avatar() {
+        let dir = scratch("instance-transfer-avatar-symlink");
+        let workspace = dir.join("workspace-1");
+        export_fixture(&dir, &workspace);
+        // Replace the avatar file with a symlink at the settings.
+        let version = "123e4567-e89b-42d3-a456-426614174000";
+        let avatar = dir.join(format!("avatars/agents/agent-1/{version}.png"));
+        std::fs::remove_file(&avatar).expect("remove avatar");
+        std::os::unix::fs::symlink(dir.join("settings.json"), &avatar)
+            .expect("symlink avatar");
+        let ctx = ctx_for(&dir);
+
+        let entries = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
+            .await
+            .expect("export builds");
+        assert!(
+            entries.iter().all(|(name, _)| !name.contains("avatar")),
+            "no avatar entry: {entries:?}"
+        );
+        assert_eq!(manifest_of(&entries)["agents"][0]["avatar"], Value::Null);
+        for (name, data) in &entries {
+            assert!(
+                !String::from_utf8_lossy(data).contains("secret"),
+                "{name} leaks the settings through the avatar symlink"
+            );
+        }
+
+        // A traversal id is never joined into the avatar path, even
+        // when the file it would reach exists.
+        write(&dir.join(format!("avatars/agent-1/{version}.png")), "PNGDATA");
+        let traversal = AgentRow {
+            id: "../agent-1".to_string(),
+            thread_id: None,
+            bot: json!({
+                "avatarUrl": format!(
+                    "openbot-avatar://agent/../agent-1?v={version}&type=image/png"
+                ),
+            }),
+        };
+        assert!(resolve_avatar(&ctx, &traversal).is_none());
+        assert!(!is_safe_avatar_id("../agent-1"));
+        assert!(!is_safe_avatar_id("a/b"));
+        assert!(!is_safe_avatar_id(".."));
+        assert!(is_safe_avatar_id("agent-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn provider_model_and_reasoning_are_validated_for_the_manifest() {
+        // Provider outside the closed list: 400 naming the agent,
+        // never a silent remap to opencode.
+        let dir = scratch("instance-transfer-provider");
+        let mut agent = exportable_agent("agent-1", Path::new(""));
+        agent["provider"] = json!("openai");
+        agent["model"] = json!("gpt-x");
+        seed_agents(&dir, &[agent], EXPORT_TABLES);
+        let ctx = ctx_for(&dir);
+        let err = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
+            .await
+            .expect_err("openai is not a manifest provider");
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("agent-1"), "{}", err.message);
+        assert!(err.message.contains("openai"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Empty model: the manifest `name(256)` refuses it too.
+        let dir = scratch("instance-transfer-model");
+        let mut agent = exportable_agent("agent-1", Path::new(""));
+        agent["model"] = json!("");
+        seed_agents(&dir, &[agent], EXPORT_TABLES);
+        let ctx = ctx_for(&dir);
+        let err = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
+            .await
+            .expect_err("empty model refused");
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("agent-1"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Out-of-enum reasoning effort exports as medium.
+        let dir = scratch("instance-transfer-reasoning");
+        let mut agent = exportable_agent("agent-1", Path::new(""));
+        agent["reasoningEffort"] = json!("turbo");
+        seed_agents(&dir, &[agent], EXPORT_TABLES);
+        let ctx = ctx_for(&dir);
+        let entries = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
+            .await
+            .expect("export builds");
+        let manifest = manifest_of(&entries);
+        assert_eq!(manifest["agents"][0]["provider"], "opencode");
+        assert_eq!(manifest["agents"][0]["reasoningEffort"], "medium");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fallback_import_key_never_collides_with_a_real_key() {
+        let dir = scratch("instance-transfer-key-collision");
+        // The invalid id comes first: its naive fallback `agent-1`
+        // is the second agent's real key.
+        seed_agents(
+            &dir,
+            &[
+                exportable_agent("Bad Agent!", Path::new("")),
+                exportable_agent("agent-1", Path::new("")),
+            ],
+            EXPORT_TABLES,
+        );
+        let ctx = ctx_for(&dir);
+        let entries = build(
+            &ctx,
+            &dir,
+            export_body(json!(["Bad Agent!", "agent-1"])),
+            EXPORT_LIMIT_BYTES,
+        )
+        .await
+        .expect("export builds");
+        let manifest = manifest_of(&entries);
+        let keys: Vec<&str> = manifest["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .map(|agent| agent["key"].as_str().expect("key"))
+            .collect();
+        assert_eq!(keys, ["agent-2", "agent-1"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn database_errors_fail_summary_and_export_instead_of_degrading() {
+        // Summary counts: no routines/memories tables is an error,
+        // not zero counts.
+        let dir = scratch("instance-transfer-db-summary");
+        seed_agents(&dir, &[exportable_agent("agent-1", Path::new(""))], "");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(&ctx, "POST", "/v1/instance-transfer/summary", json!({})).await;
+        assert_eq!(frame["error"]["status"], 500, "{frame}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Export routines: memories present, routines/triggers gone.
+        let dir = scratch("instance-transfer-db-routines");
+        seed_agents(
+            &dir,
+            &[exportable_agent("agent-1", Path::new(""))],
+            "CREATE TABLE projection_agent_memories (memory_id TEXT, \
+             agent_id TEXT, text TEXT, origin TEXT, source_turn_id TEXT, \
+             created_at TEXT, updated_at TEXT, site TEXT);",
+        );
+        let ctx = ctx_for(&dir);
+        let err = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
+            .await
+            .expect_err("missing routines table fails the export");
+        assert_eq!(err.status, 500);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Export memories: routines present, memories gone.
+        let dir = scratch("instance-transfer-db-memories");
+        seed_agents(
+            &dir,
+            &[exportable_agent("agent-1", Path::new(""))],
+            "CREATE TABLE projection_agent_routines (routine_id TEXT, \
+             agent_id TEXT, name TEXT, instruction TEXT, active INTEGER, \
+             timezone TEXT, limit_policy TEXT, missed_policy TEXT, \
+             run_in TEXT); \
+             CREATE TABLE projection_routine_triggers (routine_id TEXT, \
+             schedule_json TEXT);",
+        );
+        let ctx = ctx_for(&dir);
+        let err = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
+            .await
+            .expect_err("missing memories table fails the export");
+        assert_eq!(err.status, 500);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_schedule_routines_are_left_out_of_the_manifest() {
+        let dir = scratch("instance-transfer-schedule");
+        seed_agents(&dir, &[exportable_agent("agent-1", Path::new(""))], EXPORT_TABLES);
+        sqlite(
+            &dir,
+            "INSERT INTO projection_agent_routines VALUES \
+               ('r-bad','agent-1','Bad','Do it',1,'UTC',NULL,NULL,NULL), \
+               ('r-good','agent-1','Good','Do it',1,'UTC',NULL,NULL,NULL), \
+               ('r-once','agent-1','Once','Do it',1,'UTC',NULL,NULL,NULL); \
+             INSERT INTO projection_routine_triggers VALUES \
+               ('r-bad','{\"kind\":\"daily\",\"time\":\"25:00\"}'), \
+               ('r-good','{\"kind\":\"hourly\",\"minute\":30}'), \
+               ('r-once','{\"kind\":\"once\",\"at\":\"2026-12-20T12:00:00.000Z\"}');",
+        );
+        let ctx = ctx_for(&dir);
+        let entries = build(&ctx, &dir, export_body(json!(["agent-1"])), EXPORT_LIMIT_BYTES)
+            .await
+            .expect("export builds");
+        let manifest = manifest_of(&entries);
+        let routines = manifest["agents"][0]["routines"]
+            .as_array()
+            .expect("routines");
+        assert_eq!(routines.len(), 1, "{routines:?}");
+        assert_eq!(routines[0]["key"], "r-good");
+        assert!(
+            manifest["agents"][0].get("oneTimeRoutines").is_none(),
+            "the invalid once routine is dropped: {manifest}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_or_oversized_skills_lock_means_no_packs() {
+        let lock = json!({
+            "version": 1,
+            "skills": {"pack": {"slug": "pack", "folders": ["pack-child"]}},
+        })
+        .to_string();
+        let skills = |workspace: &Path| {
+            write(&workspace.join(".agents/skills/pack/SKILL.md"), "# pack");
+            write(
+                &workspace.join(".agents/skills/pack-child/SKILL.md"),
+                "# child",
+            );
+            write(&workspace.join(".agents/skills/solo/SKILL.md"), "# solo");
+        };
+
+        // Symlinked lock pointing outside the workspace: no merge,
+        // pack + pack-child + solo all count on their own.
+        let dir = scratch("instance-transfer-lock-symlink");
+        let workspace = dir.join("workspace-1");
+        skills(&workspace);
+        write(&dir.join("outside-lock.json"), &lock);
+        std::fs::create_dir_all(workspace.join(".openbot")).expect(".openbot dir");
+        std::os::unix::fs::symlink(
+            dir.join("outside-lock.json"),
+            workspace.join(".openbot/skills-lock.json"),
+        )
+        .expect("symlink lock");
+        store_fixture(&dir, &workspace);
+        let ctx = ctx_for(&dir);
+        let frame = rpc(&ctx, "POST", "/v1/instance-transfer/summary", json!({})).await;
+        let agents = result_body(&frame)["agents"].as_array().expect("agents");
+        assert_eq!(agents[0]["skillCount"], 3, "{agents:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Oversized lock: over the read cap, no merge either.
+        let dir = scratch("instance-transfer-lock-oversized");
+        let workspace = dir.join("workspace-1");
+        skills(&workspace);
+        let padded = format!(
+            "{{\"version\":1,\"skills\":{{\"pack\":{{\"slug\":\"pack\",\
+             \"folders\":[\"pack-child\"]}}}},\"pad\":\"{}\"}}",
+            "x".repeat(1_100_000)
+        );
+        write(&workspace.join(".openbot/skills-lock.json"), &padded);
+        store_fixture(&dir, &workspace);
+        let ctx = ctx_for(&dir);
+        let frame = rpc(&ctx, "POST", "/v1/instance-transfer/summary", json!({})).await;
+        let agents = result_body(&frame)["agents"].as_array().expect("agents");
+        assert_eq!(agents[0]["skillCount"], 3, "{agents:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
