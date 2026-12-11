@@ -160,7 +160,10 @@ func (g *Glue) refWorkspaceFile(peerID string, peer teamapi.PeerContext, query u
 		return status, body, nil, nil
 	}
 	admin := peer.IsAdmin()
-	path, name, size, err := teamapi.ResolveWorkspaceFile(root, agentID, workspacePath, query.Get("exact") == "1", admin)
+	// Fallback root = the host workDir: the ACP agent's cwd is
+	// the workDir root, so agent-written files land there, not
+	// only under Agents/<id> (device evidence 2026-12-11).
+	path, name, size, err := teamapi.ResolveWorkspaceFile(root, agentID, workspacePath, query.Get("exact") == "1", admin, g.workDir)
 	if err != nil {
 		status, body := bridgeBinaryErrorResult(err)
 		return status, body, nil, nil

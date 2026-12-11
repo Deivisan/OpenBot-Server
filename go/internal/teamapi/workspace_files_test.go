@@ -52,6 +52,29 @@ func TestResolveSharedFile(t *testing.T) {
 	}
 }
 
+func TestResolveWorkspaceFileFallbackRoot(t *testing.T) {
+	// Device evidence (2026-12-11): the ACP agent writes into the
+	// host workDir root (its cwd), not Agents/<id>; a relative
+	// chip path must fall back to the workDir root.
+	root := t.TempDir()
+	ws := filepath.Join(root, "Agents", "a1")
+	writeWorkspaceTestFile(t, filepath.Join(root, "cwd-file.txt"), "cwd")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, name, _, err := ResolveWorkspaceFile(ws, "a1", "cwd-file.txt", false, false, root); err != nil || name != "cwd-file.txt" {
+		t.Fatalf("fallback resolve = %q err=%v, want cwd-file.txt", name, err)
+	}
+	// Without the fallback root the same input refuses missing.
+	if _, _, _, err := ResolveWorkspaceFile(ws, "a1", "cwd-file.txt", false, false); err == nil {
+		t.Fatal("without fallback roots, want missing refusal")
+	}
+	// exact=1 disables the fallback search.
+	if _, _, _, err := ResolveWorkspaceFile(ws, "a1", "cwd-file.txt", true, false, root); err == nil {
+		t.Fatal("exactPath must disable the fallback retry")
+	}
+}
+
 func TestResolveWorkspaceFile(t *testing.T) {
 	root := t.TempDir()
 	ws := filepath.Join(root, "Agents", "a1")

@@ -179,21 +179,47 @@ func ResolveSharedFile(sharedRoot, inputPath string) (path, name string, size in
 // only disables the outside-workspace search fallback, which this
 // host does not implement (no file-history/work-folder producer
 // is wired into the route), so it is accepted and ignored beyond
-// documentation.
-func ResolveWorkspaceFile(workspaceRoot, agentID, inputPath string, exactPath, allowOutside bool) (path, name string, size int64, err error) {
+// documentation. fallbackRoots are retried for RELATIVE inputs
+// that miss inside the workspace (the ACP agent's cwd is the host
+// workDir root, and answer files land there — same two-candidate
+// scoping as turns.resolveAnswerPath); a fallback hit must sit
+// inside the fallback root itself.
+func ResolveWorkspaceFile(workspaceRoot, agentID, inputPath string, exactPath, allowOutside bool, fallbackRoots ...string) (path, name string, size int64, err error) {
 	root, rerr := filepath.EvalSymlinks(workspaceRoot)
 	if rerr != nil {
 		root = filepath.Clean(workspaceRoot)
 	}
 	candidate := workspacePathFromInput(workspaceRoot, agentID, inputPath)
 	resolved, rerr := realpathWithLocationRetry(candidate)
+	fromFallback := false
+	if rerr != nil && os.IsNotExist(rerr) && !exactPath && !filepath.IsAbs(inputPath) && !strings.HasPrefix(inputPath, "~/") {
+		// Relative miss: retry under each fallback root (Bun's
+		// findOutsideWorkspace analog for the workDir cwd).
+		rel := filepath.FromSlash(strings.ReplaceAll(decodeWorkspacePath(strings.TrimSpace(inputPath)), "\\", "/"))
+		for _, fb := range fallbackRoots {
+			if fb == "" {
+				continue
+			}
+			if alt, aerr := realpathWithLocationRetry(filepath.Join(fb, rel)); aerr == nil {
+				fbRoot, ferr := filepath.EvalSymlinks(fb)
+				if ferr != nil {
+					fbRoot = filepath.Clean(fb)
+				}
+				if withinRoot(fbRoot, alt) || allowOutside {
+					resolved, rerr = alt, nil
+					fromFallback = true
+				}
+				break
+			}
+		}
+	}
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
 			return "", "", 0, workspaceMissingError()
 		}
 		return "", "", 0, &Error{Code: "internal", Message: rerr.Error(), Status: http.StatusInternalServerError}
 	}
-	if !allowOutside && !withinRoot(root, resolved) {
+	if !allowOutside && !withinRoot(root, resolved) && !fromFallback {
 		return "", "", 0, workspaceMissingError()
 	}
 	info, serr := os.Stat(resolved)
