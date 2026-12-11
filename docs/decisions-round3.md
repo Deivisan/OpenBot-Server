@@ -1,0 +1,170 @@
+# Decision log — rodada 3 do port Rust (Fase 1: raciocínio e decisão)
+
+- Repo: `Deivisan/OpenBot-Server`, branch `rust`, HEAD `61f2ed8` (base das decisões).
+- Data: 2026-12-11. Decidido pelo coordenador da rodada 3 com delegação do Deivi
+  ("decida as coisas corretamente").
+- Método: 5 lanes de pesquisa só-leitura contra o original Bun (`bun/`, fork
+  `Deivisan/openbot`, pin `7ca17a9b41`) e os docs do repo (AGENTS.md,
+  docs/measured.md, docs/rust-remote-protocol.md, docs/architecture.md).
+- Princípio: host honesto — 400 onde falta implementação real; nunca 200 falso
+  nem dado inventado. Nada especulativo: sem evidência, o item vai para
+  "pergunta ao Deivi" em vez de ser decidido no escuro.
+
+## A. As 48 rotas em 15 capabilities zero-served
+
+Verificado pela lane A com o guard existente: 15 capabilities, 48 rotas, 0 servidas.
+O Bun headless constrói o `TeamApiServer` real mas sem `nearWallet`,
+`instanceTransfer`, `admin` e `watchRelay` (`main.ts:249-258`); capabilities não
+listadas em `#servedCapabilities` são servidas por padrão.
+
+### A1–A5. Portar com implementação real (5 capabilities, 9 rotas)
+
+| Decisão | Capability | Rotas | Justificativa |
+|---|---|---|---|
+| R3-A1 | `browsing-memory-v1` | 2 | Só get/set de preferência `{enabled}` (Bun: store JSON em userData, default `false`). O Rust já tem o padrão settings-por-seção. |
+| R3-A2 | `memory-review-v1` | 2 | Get/set de `{interval, choices}`; o scheduler que consome o intervalo vive no AgentService do Bun, não na rota. |
+| R3-A3 | `claude-user-setup-v1` | 2 | Get/set de `{enabled}`, default `false`; o fluxo de setup é do cliente desktop, não da rota. |
+| R3-A4 | `shared-tables-v1` | 2 | `list → []` e `delete → 409` **é** o comportamento verdadeiro do Bun sem produtor de tabelas — estado vazio verdadeiro, não dado inventado. Listas não vazias exigiriam implementar tabelas compartilhadas (novo produtor). |
+| R3-A5 | `feedback-withdraw-v1` | 1 | O Bun headless serve de verdade; lógica: agente desconhecido → 404, mensagem sem card → `{status:"notFound"}`. O host Rust nunca arquiva feedback, então `notFound` com o shape exato é a resposta verdadeira. O ramo `withdrawn` fica fora (exige remetente de feedback — decisão do Deivi + credencial/serviço que o host não tem). |
+
+Anunciar as 5 após implementar. Caveat registrado pela lane: braços de estado-vazio
+verdadeiro seguem o precedente de `vault list` e `agent-fast-mode /models`.
+
+### A6–A9. Portar como 400 honesto, sem anunciar (4 capabilities, 20 rotas)
+
+| Decisão | Capability | Rotas | Justificativa | O que desbloqueia |
+|---|---|---|---|---|
+| R3-A6 | `near-wallet-v1` | 16 | Carteira NEAR Intents: SDK + gateway com partner key + passkey + estado cifrado. Nada disso existe no host; o Bun headless também responde 400. | Integração NEAR Intents + decisão do Deivi + segredos que o host não tem. |
+| R3-A7 | `context-compact-v1` | 2 | Exige compactador sobre sessão de provider (409 com turno ativo). O host não tem compactador (`compact-availability` sempre false). **Maior divergência de paridade deste lote: o Bun headless serve de verdade.** | Implementar compactação + semântica de recusa — decisão de mecanismo do Deivi. |
+| R3-A8 | `host-key-rotation-v1` | 1 | `rotate` exige `admin.hostKey`; sem keystore (HA-5: sem keystore, 400 honesto e nunca anunciar). | Decisão do keystore pelo Deivi + onde guardar a chave nova; rotação invalida pareamento Signal. |
+| R3-A9 | `browser-secret-handoff` | 1 | Responde a pedido de segredo pendente do navegador; sem engine de navegador, nunca há pedido pendente (mesmo fundamento do `respond-and-save`, já 400). | Motor de navegador com fluxo de pedido de segredo — fora do escopo do host. |
+
+Braços explícitos no padrão de `secrets.rs` (400, body não inspecionado), com teste
+unitário. **Nota de métrica:** braços honest-400 inflam a contagem "rotas atendidas"
+(o AGENTS.md já alerta que ela conta honest-400 como atendida) — registrar o número
+separado por decisão, não misturar com rotas que funcionam de verdade.
+
+### A10–A15. Fora do escopo (6 capabilities, 19 rotas)
+
+| Decisão | Capability | Rotas | Justificativa | O que desbloqueia |
+|---|---|---|---|---|
+| R3-A10 | `instance-transfer-v1` | 5 | Migração da instância inteira; `apply` = restore destrutivo. HA-10: projeto separado, `apply` só com decisão do dono; sem backup de `openbot.db` antes de upgrade. | Decisão do dono sobre o `apply` + estratégia de backup; `summary`/`export` (só leitura) podem vir antes, como projeto separado. |
+| R3-A11 | `instance-transfer-chunks-v1` | 7 | Mesmo projeto (chunks de 8 MB, sha256). | Idem. |
+| R3-A12 | `instance-transfer-full-copy-v1` | 2 | Mesmo projeto (cópia total com digest). | Idem. |
+| R3-A13 | `telegram` | 3 | **Camada errada:** `/v1/telegram/*` é servido pelo relay `remote/api`, não pela Team API. Sem bot tokens, webhook ou ingress no host. | Produtor canal Telegram + decidir onde vive o receptor de webhook (relay vs host). |
+| R3-A14 | `watch-relay` | 1 | **Camada errada:** servido pelo relay; o lado do host são comandos de relógio sobre Signal, subsistema inexistente no Rust. | Subsistema watch sobre Signal + roteamento pelo relay. |
+| R3-A15 | `watch-relay-v1` | 1 | `GET /v1/watch/setup` devolve `{hostId, watchKey}` de subsistema inexistente; gerar keypair só para responder seria promessa falsa. | Decisão do Deivi de implementar o subsistema watch (keypair — tangencia o keystore — + snapshot/comandos + relay). |
+
+Nenhum braço a adicionar: o fallback (`rpc.rs:4585`, `unsupported_operation` 400)
+já responde honestamente.
+
+## B. Fidelidade
+
+### R3-B1 (D1) — Conectores: 400, como o Bun headless. Reverter o 200 vazio da L4.
+
+Confirmado no Bun: o guard é idêntico em todos os arquivos de rota de conectores,
+sempre antes de `readJson` — 400 `error.team.connectorsUnsupported` quando a
+dependência não existe, inclusive para reads. No headless a dependência não existe
+(`main.ts` passa só 6 options; o construtor não cria defaults). O 200 vazio da L4
+imita o host errado: no desktop a dependência existe mesmo com zero conectores, e
+os reads devolvem o shape vazio real; no headless o subsistema não existe. O host
+Rust também não tem subsistema de conectores. Manter reads em 200 e writes em 400
+é uma divisão sem correspondente no Bun. Não há anúncio, então o 400 não quebra UI
+(o cliente gateia por capability). Reads passam a 400 `connectorsUnsupported`,
+checado antes de ler o body (nunca ler token/credencial do body rejeitado).
+
+**Pergunta aberta (não decidível aqui):** o app mobile retenta sondas
+`admin/connectors/*` em 400 a ponto de o 200 vazio ser necessário para "manter o
+burst quieto"? A lane não encontrou referência a `admin/connectors` no mobile nem
+re-verificou a medição citada no patch da L4. Se o 400 gerar retry agressivo no app
+real, isso é argumento para um carve-out documentado — divergência deliberada do
+Bun, não paridade — e precisa de evidência do comportamento do app (teste no
+aparelho, com o Deivi).
+
+### R3-B2 (D2) — Side question via ACP: manter o 400 honesto + não anunciar. Não portar via ACP.
+
+O Bun headless anuncia e serve de verdade (`side-question-v1` sem gate; gera texto
+sem tools via profile client direto do provider, sem persistir na conversa). O host
+Rust não tem produtor: o único provider é o opencode via ACP, `prompt()` usa a
+sessão única compartilhada, sem modo tool-less nem sessão descartável. Portar por
+cima de `prompt()` seria infiel em três pontos (polui o histórico, teria tools, sem
+profile client direto). Registrar como lacuna de fidelidade conhecida.
+
+**Pergunta ao Deivi, se quiser o port real:** o side question deve ser portado com
+um cliente direto de provider (como o Bun), ou aceita-se um turno ACP numa sessão
+descartável — e, nesse caso, o opencode ACP tem algum modo comprovado de desabilitar
+tools e descartar a sessão, ou turno descartável com tools habilitadas e sem
+persistência no thread é aceitável?
+
+### R3-B3 (D8) — Anúncios: manter a regra "anunciar exatamente o que tem produtor".
+
+Nada de anunciar por paridade com o Bun headless. Medido no pin: o Bun headless
+anuncia 144 (protocolo 10) e o Rust 140, mas a interseção é de só 49 — divergências
+legítimas nos dois sentidos (Rust anuncia 91 que o headless não tem; o headless
+anuncia 95 que o Rust não tem, quase todas sem produtor no Rust). O `/v1/compatibility`
+do Rust continuará diferente do Bun headless — e deve continuar. Guard
+`scripts/check-capability-routes.py` + teste pinado continuam como gate.
+
+**Exceção a verificar na Fase 2:** `agent-routines-v1` é anunciada pelo Rust mas não
+existe no registro do Bun — verificar se é nome legítimo ou erro de digitação.
+
+## C. Funcionalidades
+
+| Decisão | Item | Decisão | Justificativa |
+|---|---|---|---|
+| R3-C1 | D5 e-mail `preferences.enabled` | **Manter como está — nada a fazer** | A flag já é uma seção local real (`email: {enabled}`, default `false`, lida/gravada via settings). Ligar a flag não liga nada — honesto. O Bun headless nem liga o serviço (400 `serverTooOld` para tudo de `email-v1`); o Rust é aqui *mais* capaz que o headless. Registrar a divergência consciente em `docs/measured.md` (Rust 200 em `settings`/`set-settings` onde o headless dá 400). |
+| R3-C2 | D9 routine check scripts | **Adiar** | Portar de verdade é grande: modelo de workspace por agente → spawn com timeout → confinamento → setter via routine tools/ACP → gancho no scheduler. Nada disso existe; valor baixo (opt-in, por rotina, raro); o estado atual já é honesto e não anunciado. |
+| R3-C3 | D10 media `muted` | **Portar com implementação real — pequeno** | Unificar numa única fonte de verdade: `muted` escreve `media-approval-credits.askWhenBlocked = !muted` e `muted/read` lê `!askWhenBlocked`; eliminar a seção separada `media-approval-muted` (ou mantê-la como espelho — preferir eliminar). Manter a capability **não anunciada** (`read`/`respond`/`hold` continuam 409/`{media:null,hold:null}`). No host single-user a lista por membro é irrelevante (só o dono, que é admin). |
+| R3-C4 | D11 DM store | **Fora do escopo** | Exige modelo de membros/identidade multiusuário que não existe (host single-user — não há outro membro com quem trocar DM) + 3 tabelas de projeção + event sourcing + 5 rotas. Sem membros, qualquer DM seria dado inventado. Manter o 400 honesto na `page` + `unsupported_operation` nas demais. Desbloqueador: identidade multi-membro. |
+| R3-C5 | D14 literais de erro → i18n | **Fora do escopo — manter os literais em inglês** | O texto no fio do Bun já é inglês (`sourceText` retorna a string-fonte; a localização acontece no cliente) e o backend do Bun **casa erros pelo texto em inglês**. Traduzir quebraria o matching do app e divergiria do texto de fio. Portar os catálogos seria grande, com benefício zero visível. Registrar a justificativa em `docs/measured.md` ou no header de `rpc_shared.rs`: literais em inglês são paridade de fio, não dívida. |
+
+## D. Segurança e tipos
+
+| Decisão | Item | Decisão | Justificativa |
+|---|---|---|---|
+| R3-D1 | S2 segurança — ROLLBACK no tail | **Corrigir agora — pequeno** | Erro no tail não faz ROLLBACK (`rpc_shared.rs:766-790`). Risco latente hoje (callers atuais usam `BEGIN…COMMIT` explícitos), mas a invariante é implícita: um futuro caller com `BEGIN` sem `COMMIT` deixaria a conexão persistente compartilhada em transação aberta. Fix: mesmo ROLLBACK em todos os retornos de erro do tail (ou um único ponto de saída com rollback se `!is_autocommit()`). Teste: caso tail-com-falha (não coberto hoje). |
+| R3-D2 | S3 segurança — timeout-com-abandono | **Corrigir agora — pequeno** | `tokio::time::timeout` descarta o `JoinHandle` sem cancelar a task bloqueante, que segura o `Mutex<Connection>`: travamento em cascata + phantom commit (write aplica depois da falha reportada). Fix: remover o timeout externo dos três wrappers e confiar no lock timeout interno + `busy_timeout` — paridade com o Bun (que não tem timeout de query nem abandono; o chamador aguarda). Alternativa descartada: canal de ator dedicado (esforço médio, muda arquitetura). |
+| R3-D3 | S2 tipos — arm duplicado `POST /v1/browser-secrets/respond-and-save` | **Corrigir agora — trivial (1 linha)** | O arm da part2 (`rpc.rs:1949`) vence sempre; o da part4 (`rpc.rs:4266`, o correto — pertence à capability `browser-secret-vault-v1`, tem módulo dedicado e teste que afirma a mensagem da part4) é inalcançável. Fix: remover a linha da cadeia da part2. A rota continua 400; só a mensagem muda para a esperada pelo teste. |
+| R3-D4 | S3 tipos — `Result<(),()>` em `queue_store.rs` | **Corrigir agora — pequeno (<1 h)** | 8 assinaturas apagam a causa do erro. Trocar por `Result<_, SqliteError>` (tipo nomeado do core, já existente); callers usam `.is_err()`/`?`/`.expect()`, compatível. Sem mudança de comportamento — só diagnóstico. |
+
+## E. Testes (S4–S6) e docs (S1–S4)
+
+**Decisão de escopo (coordenador):** as definições exatas de S1–S4 e S4–S6 são
+**irrecuperáveis a partir dos arquivos** — o relatório final da rodada 2 não existe
+em nenhum arquivo acessível (verificado pela lane: `missions/openbot-rust-100/`,
+repo inteiro, `~/workspace`). Em vez de inventar, adota-se a lista de defeitos
+verificáveis levantada pela lane como escopo operativo da Fase 2:
+
+| Decisão | Item | Decisão |
+|---|---|---|
+| R3-E1 | Docs D1 — `docs/measured.md` sem a recontagem | **Corrigir agora.** Adicionar seção "Rust host completeness (2026-12-11)" com tabela + método + nota de que honest-400/empty-shape contam como "served" (não é cobertura útil). |
+| R3-E2 | Docs D2 — seção "Honest shapes" inexistente | **Corrigir agora.** Criar a seção em `docs/rust-remote-protocol.md` (ou `docs/limitations.md`): os 4 shapes (real, empty-shape, honest 400, honest 404) + regra "só anuncia o que tem rota". |
+| R3-E3 | Docs D3 — `docs/limitations.md:25-28` contradiz a rodada 2 | **Corrigir agora.** Reescrever: o que é honest-shape servido vs o que continua ausente (ex.: push sender, voice engine). |
+| R3-E4 | Docs D4 — `rust/openbot-headlessd/README.md:33` ("51 capabilities… 294 v1 codecs") | **Corrigir agora.** Qualificar a linha histórica (o denominador 294 não se reproduz; o certo: 195 codecs v1 com rotas atribuídas). |
+| R3-E5 | Docs D5 — tabela "Round 2 surfaces" (`rust-remote-protocol.md:815-825`) | **Verificar e corrigir se preciso.** Recontar a linha host/misc e o total 126 com o método do guard; reconciliar "25" do commit `0bd0ea3` vs "24" da tabela. |
+| R3-E6 | Testes T1 — export de workflow nunca executado (caveat F2) | **Executar, não reescrever** — incluir na primeira bateria da Fase 3 (`cargo test -p openbot-features-b workflows`). Se falhar, vira bug real. |
+| R3-E7 | Testes T3 — demais testes da rodada 2 nunca executados | **Executar** — a Fase 3 roda ao menos `cargo test` por crate alterada antes de qualquer decisão de "adiar/descartar" item de teste. |
+| R3-E8 | Testes — nenhum teste falta no código | **Não criar trabalho de teste novo** até a suíte existente ser executada (zero `todo!`/`unimplemented!`/`#[ignore]` em `crates/`). |
+
+## F. F6c — CLI `sqlite3` restante
+
+| Decisão | Item | Decisão |
+|---|---|---|
+| R3-F1 | 7 ocorrências em `openbot-rpc` (`core_http_tests.rs` 6, `limits.rs` 1) | **Entra nesta rodada.** Todas em `#[cfg(test)]`, mecânicas, padrão rusqlite já em uso no mesmo crate. Esforço pequeno (~1–2 h + bateria do crate). |
+| R3-F2 | 31 spawns restantes em `mod tests` de `openbot-features-a/b/c` | **Fora desta rodada — item explícito de rodada futura.** Mesmo padrão; esforço adicional estimado em ~2–3 h. Não ampliar o escopo agora. |
+
+## Perguntas ao Deivi (não decidíveis por nós)
+
+1. D1: o app retenta sondas `admin/connectors/*` em 400 a ponto de o 200 vazio ser necessário? (Só evidência de comportamento do app resolve; teste no aparelho.)
+2. D2: side question deve ser portado com cliente direto de provider, ou aceita-se turno ACP descartável — e o opencode ACP tem modo comprovado de desabilitar tools/descartar sessão?
+3. Keystore/rotação de chave (A8): o dono quer keystore? Onde guardar a chave nova? (Rotação invalida o pareamento Signal.)
+4. Instance transfer (A10–A12): o dono quer o `apply`? Com qual estratégia de backup antes de restore?
+5. Wallet NEAR (A6), watch (A14–A15), Telegram (A13): alguma dessas entra no roadmap do host, ou ficam fora por decisão de produto?
+6. Context-compact (A7): qual mecanismo de compactação o host deve ter?
+
+## Contagem por decisão (48 rotas)
+
+- Portar real: 9 rotas (5 capabilities).
+- 400 honesto explícito: 20 rotas (4 capabilities).
+- Fora do escopo: 19 rotas (6 capabilities).
+- Total: 48 rotas, 15 capabilities, 0 indecidíveis.
