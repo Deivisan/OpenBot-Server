@@ -3,41 +3,31 @@
 **Leia primeiro este arquivo.** Detalhe dos bugs: [`bugs-current.md`](bugs-current.md).
 Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.md).
 
-## Estado (2026-12-11 ~14:30 -03) — onda de auditoria + B9
+## Estado (2026-12-11 ~18:00 -03) — handoff p/ IA de análise profunda (sem novos fixes)
+- **Missão da próxima IA**: analisar o código inteiro e resolver o
+  **B8 (checklist só aparece no fim)** + outros bugs que notar.
+  Ponto de partida: `bugs-current.md` §B8 (verificado, hipóteses
+  ordenadas a/b/c) + §Onda (deferidos a–h com motivo) + método VD em
+  [`virtual-display.md`](virtual-display.md). Não mexer no aparelho
+  além de leitura, salvo o dono pedir.
 - **Onda de auditoria 2026-12-11 FECHADA** (4 frentes paralelas;
   detalhe em `bugs-current.md` §Onda): `7b241c8` (sync/turn),
   `d277194` (wire), `ff19599` (textos EN), `db8bd56`+`2e1ab54`
   (higiene), `ef6e468` (teste e2e do stamp de rotina). Gate `--full`
-  verde, régua intacta (255/p9 91.9%/p10 91.3%). Push `ef6e468`,
-  Actions `48835846988` verde, binário **`bba1e2e7…`** deployado e
+  verde, régua intacta (255/p9 91.9%/p10 91.3%). Actions
+  `48835846988` verde, binário **`bba1e2e7…`** deployado e
   validado no aparelho (turno sanity `90076e19`: envio ✓ resposta
   ✓ cauda estável, sem salto). Deferidos com motivo no tracker.
 - **B9 (rotina no chat principal)**: fix `da84413` + refinamentos da
   onda. Validar no device: próxima rotina agendada deve renderizar
   só a linha de marcador (sem a bolha da instrução).
-- **Checklist (B8 follow-up do dono)**: turno 16e6ab77 entregou 6
-  `conversation-page` ao vivo sem invalidated mid-turn (ring
-  seq367–439) — host correto; resíduo é view do app (teclado
-  aberto congela). Dono: fechar o teclado ao assistir.
-- **B8 RESOLVIDO no host** (detalhe completo em `bugs-current.md` §B8):
-- **B8 RESOLVIDO no host** (detalhe completo em `bugs-current.md` §B8):
-  commit do PC `9c6ced5` (pull do remoto: sync-log diff via journal
-  Bun + sem invalidated mid-turn + steps estruturados + plan
-  nativo ACP) testado como binário do Actions (`e6ccfb4f…`) —
-  salto sumiu, mas o cartão seguia invisível mid-turn; diagnóstico
-  provou o wire correto (harness Go reset+journal, simulação Node
-  com sync-client/store reais do fork) e o fix `30e97f4` entrega
-  também `conversation-page` aos peers sync com pagination
-  (apply direto, contorna a cadeia sync-read/loadLatest do APK
-  1.4.15). Binário no aparelho: **`3343b9f4…`** (Actions
-  `48768186245`, gate verde). VD: cartão visível mid-turn com
-  steps pendentes (N1 4/5) e em 5/5 streaming (J4), sem salto.
-  Ressalva: com teclado aberto a view do app não re-renderiza os
-  flips (comportamento do app, vale pro Bun também) — **reteste
-  físico do dono pendente** (enviar e fechar o teclado).
-- Branches: todas sincronizadas do remoto em 2026-12-11 (`go` à
-  frente com `9c6ced5`+`30e97f4`; demais nos tips).
-- Worktree: `~/Projetos/.wt/server-go` (branch `go`); commits da sessão:
+- **B8 VERIFICADO (sem fix; causa no app)**: dono confirmou —
+  sem salto, mas a lista só aparece no fim. Host entrega 6
+  `conversation-page` ao vivo por turno (ring seq367–439, turno
+  16e6ab77); resíduo é view do app (teclado aberto congela).
+  Detalhe em `bugs-current.md` §B8.
+- Worktree: `~/Projetos/.wt/server-go` (branch `go`, em `fc1cbda`;
+  demais branches não tocadas nesta sessão); commits da sessão:
   `1ec46b6` (ingress), `6f1282f`+`757855a` (B1/B2 completion), `e9780d8`
   (E3 logs gateados + E4 status vivo), `867a39b` (race voz), `f14d013`
   (ports v0.88), `798553d` (swap credits-own), `8294bf4`
@@ -45,8 +35,9 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
   (file-transfer E5), `7625aad`+`281da5f`+`6720b1d` (B6 plano ao vivo),
   `8b26a34` (B7 bolinha de não-lido). Fork: `sync/upstream-0.88` @
   `5bf596b5ad` verde e pushado (promoção = decisão do dono).
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `3343b9f4…`**
-  (Actions `48768186245`; gate completo verde; backups `.bak-b8pc-20261211`
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `bba1e2e7…`**
+  (Actions `48835846988`; gate completo verde; backup atual
+  `.bak-auditwave-20261211`, anteriores `.bak-b8pc-20261211`
   = `e6ccfb4f…` e `.bak-b8page-20261211` = `e393a53d…`)
   (gate `--fast` verde; B6/B7 retestados no virtual-display + uso
   físico; RAM ociosa assentada 33,9 MiB/9 threads).

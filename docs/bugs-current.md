@@ -339,7 +339,37 @@ arquivos e próximo passo.
 ### B5 — Teste flaky por fuso (BAIXA, não-runtime)
 - **Corrigido** em `796bed1` (teste usa `EndDate` = hoje UTC). Gate verde.
 
-### B8 — Checklist invisível mid-turn + tela sobe a cada update do plano (ALTA, RESOLVIDO no host 2026-12-11 — reteste físico do dono pendente)
+### B8 — Checklist só aparece depois do fim do turno (ALTA, VERIFICADO 2026-12-11 — causa no app; SEM FIX, handoff p/ próxima IA)
+- **Sintoma confirmado (físico, dono, 2026-12-11, binário `bba1e2e7…`)**:
+  a tela **não sobe mais** (parte do salto resolvida), mas a lista de
+  tarefas **só aparece depois que o agente conclui o turno** — o
+  modelo cria a tabela e fecha todos os itens de uma vez na tela,
+  sem concluir um por um ao vivo.
+- **Verificação final — host entrega ao vivo (não é o host)**:
+  turno 16e6ab77 emitiu **6 `conversation-page` mid-turn, zero
+  `conversation-invalidated` no meio** (ring seq367–439);
+  `sync-log-changes` ~1,1KB por flip + `runtime-snapshot`. No DB só
+  resta o estado final (`completed`, todos `[x]`) — esperado: o
+  upsert é in-place por desenho, não há histórico no banco.
+  Regressão e2e `TestRemoteDaemonPlanStreamingSyncPeer` verde.
+  Conclusão: o app recebe tudo ao vivo e só renderiza no fim.
+- **Correlação mais forte (VD, shots N1/J4 vs K/M)**: com o
+  **teclado aberto** durante todo o turno a view congela (nenhum
+  flip renderiza); com o teclado **fechado** o cartão aparece ao
+  vivo (N1: 4/5 com omega pendente, turno ativo; J4: 5/5 ainda
+  `streaming`). Método em [`virtual-display.md`](virtual-display.md).
+- **Hipóteses restantes p/ a próxima IA** (ordenadas):
+  (a) o cartão ao vivo depende de `planSteps` do runtime-snapshot
+  (thinking-row), não da página — checar se `planSteps` chegam
+  populados mid-turn e se o peer reclama `agent-plan-steps-v1`;
+  (b) paridade fina com o Bun: conferir se o Bun emite
+  `conversation-delta` p/ a mensagem do plano além do snapshot;
+  (c) freeze da view com teclado aberto é app-side puro (APK
+  1.4.15) — sem sinal de teclado no protocolo, não há workaround
+  host confiável; confirmar no Bun e registrar como bug do app.
+  (Hipótese antiga do `applyPage` perdendo âncora por invalidated
+  mid-turn está SUPERADA: não há mais invalidated mid-turn.)
+- **Evidência histórica (pré-`9c6ced5`, mantida p/ contexto)**:
 - **Resolução (host, 2 commits no aparelho, binário `3343b9f4…`)**:
   1. PC (`9c6ced5`, branch `go`): o plano mid-turn sai como **upsert
      de sync-log** (diff via journal Bun quando o DB tem o journal
@@ -366,13 +396,14 @@ arquivos e próximo passo.
   runtime-snapshot. Cartão **visível mid-turn com steps pendentes**
   (shot N1: 4/5, omega pendente, turno ativo) e em 5/5 ainda
   streaming (J4). Final correto sem salto (B8-end2/L1/P1).
-- **Ressalva app-side (não-host)**: com o **teclado aberto** durante
-  todo o turno, a view do chat no APK 1.4.15 não re-renderiza os
-  flips (todas as shots de teclado-aberto: sem cartão; teclado
+- **Ressalva app-side (não-host, CONFIRMADA pelo dono 2026-12-11)**:
+  salto não ocorre mais; com o **teclado aberto** durante todo o
+  turno, a view do chat no APK 1.4.15 não re-renderiza os flips
+  (todas as shots de teclado-aberto: sem cartão; teclado
   fechado/reabrir o chat: cartão ao vivo). Vale presumivelmente
   também pro host Bun — é comportamento da view do app, não do
-  protocolo. **Reteste físico do dono**: enviar o todowrite e
-  fechar o teclado pra assistir; confirmar zero salto.
+  protocolo. Sem fix host pendente; próxima IA decide se registra
+  como bug do app após confirmar no Bun.
 - **Sintoma (físico, dono, pós-fix B6, binário `e393a53d…`)**: pedir
   "Use todowrite pra criar uma lista de 5 tarefas e vá concluindo
   elas. É só um teste" → **a tela sobe toda vez que ele tenta
