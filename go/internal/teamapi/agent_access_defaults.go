@@ -839,8 +839,7 @@ func IsValidAgentModelInputKind(kind string) bool {
 func sanitizeAgentModelInputs(entries []AgentModelInputEntry) []AgentModelInputEntry {
 	out := make([]AgentModelInputEntry, 0, len(entries))
 	for _, entry := range entries {
-		if strings.TrimSpace(entry.Provider) == "" || utf16Len(entry.Provider) > agentWireIdentifierMaxUTF16 ||
-			!validIdentifier(entry.Provider) {
+		if strings.TrimSpace(entry.Provider) == "" || !isProviderRef(entry.Provider) {
 			continue
 		}
 		if strings.TrimSpace(entry.ID) == "" || utf16Len(entry.ID) > AgentModelInputsMaxUTF16 {

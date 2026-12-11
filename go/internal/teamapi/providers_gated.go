@@ -409,7 +409,7 @@ func sanitizeProviderModelSources(entries []ProviderModelSourceEntry) []Provider
 	out := make([]ProviderModelSourceEntry, 0, len(entries))
 	seen := make(map[string]bool, len(entries))
 	for _, entry := range entries {
-		if !validIdentifier(entry.Provider) || utf16Len(entry.Provider) > 128 {
+		if !isProviderRef(entry.Provider) {
 			continue
 		}
 		if seen[entry.Provider] {

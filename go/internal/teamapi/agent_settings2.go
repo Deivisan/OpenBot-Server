@@ -806,7 +806,7 @@ func sanitizeAgentFastModels(models []AgentFastModel, includeUltrafast bool, exc
 		if excludeClaude && model.Provider == "claude" {
 			continue
 		}
-		if !validIdentifier(model.Provider) || utf16Len(model.Provider) > agentWireIdentifierMaxUTF16 {
+		if !isProviderRef(model.Provider) {
 			continue
 		}
 		if !IsValidUsageModel(model.ID) {
