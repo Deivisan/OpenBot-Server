@@ -566,6 +566,55 @@ func (s *SQLStore) InsertMessageWithAttachments(ctx context.Context, threadID, m
 	return nil
 }
 
+// InsertRoutinePromptMessage persists one routine turn's user prompt
+// with the Bun routine shape (drain-scheduler.ts): itemType "routine"
+// plus the routine identity payload, so the app renders a compact
+// routine marker row instead of a full user bubble in the main chat.
+// The ref must come from ValidRoutinePromptRef; an invalid ref is an
+// error (the caller falls back to the plain user insert).
+func (s *SQLStore) InsertRoutinePromptMessage(ctx context.Context, threadID, messageID, turnID, text string, ref RoutinePromptRef) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	if _, ok := ValidRoutinePromptRef(ref.RoutineID, ref.RunID, ref.Name, ref.ScheduledFor); !ok {
+		return &Error{Code: "invalid", Message: "routine prompt ref invalid", Status: 400}
+	}
+	rows, err := s.db.Query(ctx,
+		"SELECT COALESCE(MAX(ordinal),0) AS m FROM projection_thread_messages WHERE thread_id = ?", threadID)
+	if err != nil {
+		return err
+	}
+	var ordinal int64 = 1
+	if len(rows) > 0 {
+		ordinal = rowInt(rows[0], "m") + 1
+	}
+	now := nowRFC3339Millis()
+	msg := map[string]any{
+		"id": messageID, "turnId": turnID, "author": "user", "text": text,
+		"createdAt": now, "status": "completed", "itemType": RoutinePromptItemType,
+		"routine": map[string]any{
+			"routineId": ref.RoutineID, "runId": ref.RunID,
+			"name": ref.Name, "scheduledFor": ref.ScheduledFor,
+		},
+		"reactions": []any{}, "reaction": nil,
+	}
+	msgJSON, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	seq := s.nextThreadEventSequence(ctx, threadID)
+	if _, err := s.db.Exec(ctx,
+		`INSERT INTO projection_thread_messages
+		 (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, group_start, group_first, group_id, turn_rank, last_event_sequence)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		threadID, messageID, turnID, "user", "completed", RoutinePromptItemType, now, ordinal, string(msgJSON),
+		now, 1, "turn:"+turnID, 0, seq); err != nil {
+		return err
+	}
+	s.stampThreadEventSequence(ctx, threadID, seq)
+	return nil
+}
+
 // --- thread resolution ----------------------------------------------------
 
 func (s *SQLStore) ResolveTaskThread(ctx context.Context, agentID, taskID string) (string, error) {

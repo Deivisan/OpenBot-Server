@@ -334,7 +334,13 @@ type ConversationMessage struct {
 	// (itemType "memory-changes", memory-changes-v1): the validated
 	// per-turn memory outcomes the stamp was written with.
 	MemoryChanges []RoutExtConversationMemoryChange `json:"memoryChanges,omitempty"`
-	Subagents     []ConversationSubagent            `json:"subagents,omitempty"`
+	// Routine carries the routine identity on a routine turn's user
+	// prompt (itemType "routine", Bun drain-scheduler parity): the
+	// app renders a compact routine marker row and skips the user
+	// bubble. Absent on every non-routine message; an invalid stored
+	// payload omits the key (plain-bubble fallback).
+	Routine   *ConversationRoutinePayload `json:"routine,omitempty"`
+	Subagents []ConversationSubagent      `json:"subagents,omitempty"`
 }
 
 // ReadState is one thread's read state (`ConversationReadState`).

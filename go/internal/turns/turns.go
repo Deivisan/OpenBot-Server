@@ -249,6 +249,15 @@ type RunOptions struct {
 	// ReplyToMessageID, when non-empty, is persisted as
 	// replyToMessageId on the user message (agent-thread-replies-v1).
 	ReplyToMessageID string
+	// RoutinePrompt, when non-nil, stamps the routine turn's user
+	// prompt with the Bun routine shape (itemType "routine" plus the
+	// routine identity payload) instead of a plain user message, so
+	// the app renders a compact routine marker row rather than the
+	// full instruction as a user bubble in the main chat (routine
+	// prompt leak fix). Set by Driver.Execute from the run context;
+	// every other path leaves it nil. A ref the store rejects falls
+	// back to the plain user insert.
+	RoutinePrompt *teamapi.RoutinePromptRef
 }
 
 // Attachment is one resolved draft for a turn prompt: the staged file
@@ -685,6 +694,9 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 			d.notifySyncMessageAppended(agentID)
 			d.RecordAgentEventsFinalUserMessage(ctx, rec, turnID, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
 		}
+	} else if d.persistRoutinePromptMessage(ctx, agentID, threadID, turnID, text, opts, rec) {
+		// Routine prompt stamped (or plain fallback inside on store
+		// seam miss); notify/record already handled.
 	} else if err := d.store.InsertMessage(ctx, threadID, turnID, turnID, "user", "completed", "", text); err != nil {
 		d.log("turns: insert user message agent=%s turn=%s: %v", agentID, turnID, err)
 	} else {
@@ -693,6 +705,39 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 	}
 	go d.runTurn(turnCtx, rec, text, opts, mu)
 	return turnID, nil
+}
+
+// persistRoutinePromptMessage persists a routine turn's user prompt
+// with the Bun routine shape when opts carries a RoutinePrompt and
+// the store implements the seam; it reports whether it handled the
+// insert (successfully or via the plain fallback on a store that
+// lacks the seam). Non-routine turns return false so the caller takes
+// the plain path. A store error is logged and still counts as
+// handled: falling back to a second plain insert would duplicate the
+// prompt row.
+func (d *Driver) persistRoutinePromptMessage(ctx context.Context, agentID, threadID, turnID, text string, opts RunOptions, rec *turnRecord) bool {
+	if opts.RoutinePrompt == nil {
+		return false
+	}
+	writer, ok := d.store.(interface {
+		InsertRoutinePromptMessage(ctx context.Context, threadID, messageID, turnID, text string, ref teamapi.RoutinePromptRef) error
+	})
+	if !ok {
+		if err := d.store.InsertMessage(ctx, threadID, turnID, turnID, "user", "completed", "", text); err != nil {
+			d.log("turns: insert user message agent=%s turn=%s: %v", agentID, turnID, err)
+		} else {
+			d.notifySyncMessageAppended(agentID)
+			d.RecordAgentEventsFinalUserMessage(ctx, rec, turnID, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+		}
+		return true
+	}
+	if err := writer.InsertRoutinePromptMessage(ctx, threadID, turnID, turnID, text, *opts.RoutinePrompt); err != nil {
+		d.log("turns: insert routine prompt agent=%s turn=%s: %v", agentID, turnID, err)
+		return true
+	}
+	d.notifySyncMessageAppended(agentID)
+	d.RecordAgentEventsFinalUserMessage(ctx, rec, turnID, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+	return true
 }
 
 // runTurn executes one turn: model, turn context, prompt, assistant
@@ -2119,7 +2164,17 @@ func (d *Driver) Execute(ctx context.Context, run routines.RunContext) error {
 	if instruction == "" {
 		return errors.New("turns: routine has no instruction")
 	}
-	_, err := d.RunOnceAgent(ctx, agentID, instruction, RunOptions{Quiet: run.Quiet, Routine: true, Origin: OriginRoutine})
+	opts := RunOptions{Quiet: run.Quiet, Routine: true, Origin: OriginRoutine}
+	// Stamp the routine identity on the persisted user prompt (Bun
+	// drain-scheduler parity): without it the instruction renders as
+	// a full user bubble in the main chat; with it the app shows a
+	// compact routine marker row instead.
+	if ref, ok := teamapi.ValidRoutinePromptRef(run.Routine.ID, run.RunID, run.Routine.Name, run.ScheduledFor); ok {
+		opts.RoutinePrompt = &ref
+	} else {
+		d.log("turns: routine prompt ref invalid agent=%s routine=%s run=%s", agentID, run.Routine.ID, run.RunID)
+	}
+	_, err := d.RunOnceAgent(ctx, agentID, instruction, opts)
 	return err
 }
 

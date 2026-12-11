@@ -35,6 +35,11 @@ type RunContext struct {
 	// live notification event (the Rust host's routine_quiet rule: a
 	// scheduled run is quiet, a manual test is not).
 	Quiet bool
+	// ScheduledFor is the run's scheduled timestamp (RFC3339 millis):
+	// part of the routine identity stamped on the persisted prompt
+	// (Bun drain-scheduler payload shape). Empty is tolerated by the
+	// prompt validator's bounds but scheduled fires always set it.
+	ScheduledFor string
 }
 
 // Executor runs one routine's instruction as a normal agent turn. The
@@ -235,11 +240,12 @@ func (sch *Scheduler) execute(ctx context.Context, routine Routine, kind string,
 	}
 	sch.MarkersWireStampRun(ctx, routine, runID, "running")
 	err = sch.exec.Execute(ctx, RunContext{
-		Routine: routine,
-		RunID:   runID,
-		Kind:    kind,
-		Source:  source,
-		Quiet:   quiet,
+		Routine:      routine,
+		RunID:        runID,
+		Kind:         kind,
+		Source:       source,
+		Quiet:        quiet,
+		ScheduledFor: scheduledFor,
 	})
 	if err != nil {
 		msg := err.Error()

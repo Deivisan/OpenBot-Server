@@ -395,7 +395,8 @@ func (w *WebhookStore) TestRoutine(ctx context.Context, owner Owner, routineID s
 		RunIn:        routine.RunIn,
 	}
 	source := "test"
-	runID, err := w.store.InsertRun(ctx, runRoutine, "manual", &source, nowRFC3339Millis())
+	scheduledFor := nowRFC3339Millis()
+	runID, err := w.store.InsertRun(ctx, runRoutine, "manual", &source, scheduledFor)
 	if err != nil {
 		return err
 	}
@@ -403,11 +404,12 @@ func (w *WebhookStore) TestRoutine(ctx context.Context, owner Owner, routineID s
 		return err
 	}
 	if err := w.exec.Execute(ctx, RunContext{
-		Routine: runRoutine,
-		RunID:   runID,
-		Kind:    "manual",
-		Source:  &source,
-		Quiet:   false,
+		Routine:      runRoutine,
+		RunID:        runID,
+		Kind:         "manual",
+		Source:       &source,
+		Quiet:        false,
+		ScheduledFor: scheduledFor,
 	}); err != nil {
 		msg := err.Error()
 		_ = w.store.FinishRun(ctx, runID, "failed", &msg)

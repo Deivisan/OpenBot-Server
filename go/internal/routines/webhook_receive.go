@@ -323,11 +323,12 @@ func (w *WebhookStore) ReceiveWebhook(ctx context.Context, owner Owner, routineI
 		return WebhookReceiveResult{Kind: "started", RunID: &runID}, nil
 	}
 	if err := w.exec.Execute(ctx, RunContext{
-		Routine: runRoutine,
-		RunID:   runID,
-		Kind:    "manual",
-		Source:  &source,
-		Quiet:   false,
+		Routine:      runRoutine,
+		RunID:        runID,
+		Kind:         "manual",
+		Source:       &source,
+		Quiet:        false,
+		ScheduledFor: scheduledFor,
 	}); err != nil {
 		msg := err.Error()
 		_ = w.store.FinishRun(ctx, runID, "failed", &msg)

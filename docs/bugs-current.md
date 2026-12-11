@@ -402,6 +402,35 @@ arquivos e próximo passo.
 - **Não regredir**: B6 (DB in-place + fim sem salto no VD) vale;
   não reintroduzir DELETE+INSERT nem flood de sync por update.
 
+### B9 — Prompts de rotina aparecendo no chat principal (ALTA, FIX NO HOST — validar no device)
+- **Sintoma (físico, dono, 2026-12-11)**: instruções de rotinas
+  agendadas ("Manutenção diária dos clones git…", "Resumo diário
+  dos grupos…") aparecem como bolhas de usuário no chat principal
+  do agente, como se o dono tivesse pedido aquilo.
+- **Causa**: `Driver.Execute` roda a instrução via `RunOnceAgent` →
+  `beginTurn`, que persistia a prompt **sempre** como user message
+  plana (`itemType ""`, sem payload). O Bun carimba a mesma linha
+  com `itemType "routine"` + identidade
+  `{routineId,runId,name,scheduledFor}` (drain-scheduler.ts) e o
+  app então mostra só uma linha compacta de marcador (`if
+  (message.routine) continue` pula a bolha em chat-messages.ts);
+  sem o payload, cai no caminho de bolha normal. O resto do host
+  já esperava o shape Bun (analytics `turns_ext.go` exclui
+  `item_type='routine'`).
+- **Fix**: `RunOptions.RoutinePrompt` + `InsertRoutinePromptMessage`
+  (coluna `item_type='routine'`, JSON com o payload validado) +
+  `RunContext.ScheduledFor` (scheduler, webhook e manual-test passam
+  o mesmo valor do InsertRun) + projeção `routine` em
+  `ConversationMessage` (chave omitida se inválida → fallback bolha
+  plana, nunca drop). Testes: `TestValidRoutinePromptRef`,
+  `TestRoutinePayloadProjection`,
+  `TestInsertRoutinePromptMessageRoundTrip`,
+  `TestPersistRoutinePromptMessage{Stamped,PlainWithoutRef}`.
+- **Validar no device**: aguardar/disparar uma rotina agendada e
+  conferir que o chat principal mostra só a linha de marcador de
+  rotina (sem o texto da instrução como bolha), e que a resposta
+  quiet segue oculta como antes.
+
 ### Reboot — PROVADO (2026-12-10)
 - Aparelho reiniciou ~14:08 -03; log do host registra
   `2026-12-10 14:08:12 start:` no mesmo minuto do boot (KSU → Go

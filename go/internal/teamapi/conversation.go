@@ -77,6 +77,7 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		Attachments      []json.RawMessage `json:"attachments"`
 		Delivery         json.RawMessage   `json:"delivery"`
 		Reactions        []json.RawMessage `json:"reactions"`
+		Routine          json.RawMessage   `json:"routine"`
 	}
 	if row.MessageJSON != "" {
 		_ = json.Unmarshal([]byte(row.MessageJSON), &parsed)
@@ -137,11 +138,11 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		turnID := row.TurnID
 		message.TurnID = &turnID
 	}
-	// Only the routine-quiet marker and commentary project their
-	// itemType (final_answer and the other item types stay hidden,
-	// as today). Commentary must carry it: the app keys the
-	// thinking block on itemType "commentary".
-	if parsed.ItemType == RoutExtRoutineQuietAnswerItemType || parsed.ItemType == "commentary" || parsed.ItemType == ConversationPlanItemType {
+	// Only the routine-quiet marker, the routine prompt marker and
+	// commentary project their itemType (final_answer and the other
+	// item types stay hidden, as today). Commentary must carry it:
+	// the app keys the thinking block on itemType "commentary".
+	if parsed.ItemType == RoutExtRoutineQuietAnswerItemType || parsed.ItemType == "commentary" || parsed.ItemType == ConversationPlanItemType || parsed.ItemType == RoutinePromptItemType {
 		message.ItemType = parsed.ItemType
 	}
 	if parsed.ItemType == ConversationPlanItemType {
@@ -169,6 +170,7 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 	message.Attachments = conversationAttachments(parsed.Attachments)
 	message.Delivery = conversationDelivery(parsed.Delivery)
 	message.Reactions = conversationReactions(parsed.Reactions)
+	message.Routine = routinePayloadFromMessageJSON(parsed.Routine)
 	return message
 }
 
