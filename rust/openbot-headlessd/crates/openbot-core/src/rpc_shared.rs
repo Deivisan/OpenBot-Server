@@ -374,11 +374,17 @@ pub async fn send_chat(
     let base_seq = prep.base_seq;
     // A quiet turn streams nothing live: no `turn-started`, no deltas.
     // The reply is still collected from `prompt()` and persisted below.
+    // Held until this function returns or its future is dropped: if the
+    // turn is aborted between installing the sink and the explicit
+    // `set_chunk_sink(None)` below, dropping the guard still clears this
+    // turn's sink (and only this turn's), closing the channel so the
+    // delta forwarder ends instead of idling until the next turn.
+    let mut _chunk_sink_guard = None;
     let delta_task = if quiet {
         None
     } else if let Some(events) = ctx.events.clone() {
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        ctx.acp.set_chunk_sink(Some(chunk_tx));
+        _chunk_sink_guard = Some(ctx.acp.install_chunk_sink(chunk_tx));
         let _ = emit_event(
             &events,
             json!({

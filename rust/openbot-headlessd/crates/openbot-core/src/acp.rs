@@ -31,7 +31,14 @@ struct Inner {
     last_error: Mutex<Option<String>>,
     /// Live assistant text, forwarded per chunk while a turn runs (remote
     /// streaming). `None` means the text is only collected for the reply.
-    chunk_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// The `u64` is the install generation (see `chunk_sink_seq`): the
+    /// turn that installed the sink owns a `ChunkSinkGuard` carrying the
+    /// same generation, so its cleanup can tell its own sink apart from
+    /// one a later turn installed over it.
+    chunk_sink: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
+    /// Monotonic install counter for `chunk_sink`; every install (guarded
+    /// or legacy) takes a fresh generation, never reused.
+    chunk_sink_seq: AtomicU64,
     /// Agent -> client `session/request_permission` calls held for the user
     /// instead of auto-answered (see `PendingRequest`). Keyed by the JSON
     /// rendering of the ACP request id.
@@ -222,6 +229,43 @@ impl Drop for TurnGuard<'_> {
     }
 }
 
+/// Owns one installed chunk sink (see `Acp::install_chunk_sink`): the
+/// installing turn holds it for the whole turn, and dropping it — normal
+/// return, error return, abort of the turn future, panic unwind — clears
+/// the sink, but only while the installed sink is still this guard's
+/// generation. A sink a later turn installed over it is left untouched:
+/// without the generation check, cleanup after an abort could not tell
+/// whose sink it was clearing. Clearing drops the sender, which closes
+/// the channel and ends the turn's delta forwarder once it has drained
+/// what was buffered — the same shutdown the explicit
+/// `set_chunk_sink(None)` performs on the normal path.
+pub struct ChunkSinkGuard {
+    inner: Arc<Inner>,
+    generation: u64,
+}
+
+impl Drop for ChunkSinkGuard {
+    fn drop(&mut self) {
+        // Recover from poisoning instead of leaking the sink: this runs
+        // on abort/unwind paths too, where failing to clear is exactly
+        // the leak the guard exists to prevent.
+        let mut slot = self
+            .inner
+            .chunk_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let owned = matches!(
+            slot.as_ref(),
+            Some((generation, _)) if *generation == self.generation
+        );
+        let removed = if owned { slot.take() } else { None };
+        drop(slot);
+        // Drop the sender outside the lock: closing the channel wakes
+        // the forwarder, which has no business contending for this mutex.
+        drop(removed);
+    }
+}
+
 impl Acp {
     /// Lifecycle config from the environment (`OPENBOT_HEADLESS_WARMUP`,
     /// `OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S`).
@@ -256,6 +300,7 @@ impl Acp {
                 config_options: Mutex::new(json!([])),
                 last_error: Mutex::new(None),
                 chunk_sink: Mutex::new(None),
+                chunk_sink_seq: AtomicU64::new(0),
                 held_requests: Mutex::new(HashMap::new()),
                 held_seq: AtomicU64::new(0),
                 turn_context: Mutex::new(None),
@@ -373,12 +418,50 @@ impl Acp {
             .unwrap_or(false)
     }
 
-    /// Installs (or clears, with `None`) the live chunk sink. The sink gets the
-    /// same text that goes into the final reply, one ACP chunk at a time.
-    pub fn set_chunk_sink(&self, sink: Option<tokio::sync::mpsc::UnboundedSender<String>>) {
-        if let Ok(mut guard) = self.inner.chunk_sink.lock() {
-            *guard = sink;
+    /// Installs the live chunk sink for one turn and returns the guard
+    /// that owns it: hold the guard until the turn ends, on every exit
+    /// path. Dropping it clears the sink if it is still this turn's (see
+    /// `ChunkSinkGuard`), so an aborted turn cannot leave its sink — and
+    /// the delta forwarder waiting on it — behind for the next turn to
+    /// trip over. The sink gets the same text that goes into the final
+    /// reply, one ACP chunk at a time. Replacing a sink drops the old
+    /// sender, ending the previous turn's forwarder.
+    #[must_use = "dropping the guard clears the sink; hold it for the whole turn"]
+    pub fn install_chunk_sink(
+        &self,
+        sink: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> ChunkSinkGuard {
+        let generation = self.replace_chunk_sink(Some(sink));
+        ChunkSinkGuard {
+            inner: Arc::clone(&self.inner),
+            generation,
         }
+    }
+
+    /// Installs (or clears, with `None`) the live chunk sink without a
+    /// guard: the caller owns the cleanup and must clear it explicitly.
+    /// Prefer `install_chunk_sink` wherever the sink belongs to a turn
+    /// future that can be aborted. An install here still takes a fresh
+    /// generation, so a stale guard from an earlier turn can never clear
+    /// this sink by mistake.
+    pub fn set_chunk_sink(&self, sink: Option<tokio::sync::mpsc::UnboundedSender<String>>) {
+        self.replace_chunk_sink(sink);
+    }
+
+    /// Swaps the chunk sink, returning the generation assigned to the new
+    /// sink (`0` when clearing; generations start at 1 and never repeat).
+    fn replace_chunk_sink(
+        &self,
+        sink: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> u64 {
+        let generation = match sink {
+            Some(_) => self.inner.chunk_sink_seq.fetch_add(1, Ordering::SeqCst) + 1,
+            None => 0,
+        };
+        if let Ok(mut slot) = self.inner.chunk_sink.lock() {
+            *slot = sink.map(|sender| (generation, sender));
+        }
+        generation
     }
 
     pub fn set_error(&self, message: Option<String>) {
@@ -620,7 +703,7 @@ impl Acp {
                                     c.push(text.to_string());
                                 }
                                 if let Ok(sink) = inner.chunk_sink.lock() {
-                                    if let Some(tx) = sink.as_ref() {
+                                    if let Some((_, tx)) = sink.as_ref() {
                                         let _ = tx.send(text.to_string());
                                     }
                                 }
@@ -1428,6 +1511,102 @@ mod tests {
         let _turn = TurnGuard::new(&busy.inner.active_turns);
         assert!(!busy.shutdown_if_idle().await);
         assert!(busy.session_ready());
+    }
+
+    /// The generation currently installed, if any.
+    fn installed_sink_generation(acp: &Acp) -> Option<u64> {
+        acp.inner
+            .chunk_sink
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(generation, _)| *generation)
+    }
+
+    #[tokio::test]
+    async fn chunk_sink_guard_drop_clears_its_sink_and_ends_the_forwarder() {
+        let acp = Acp::new_with_config("opencode".to_string(), false, None);
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let guard = acp.install_chunk_sink(chunk_tx);
+        assert!(installed_sink_generation(&acp).is_some());
+
+        // The delta forwarder shape from the chat path: drain until the
+        // channel closes.
+        let forwarder = tokio::spawn(async move {
+            let mut count = 0_u64;
+            while chunk_rx.recv().await.is_some() {
+                count += 1;
+            }
+            count
+        });
+
+        // No explicit `set_chunk_sink(None)`: this is the abort path,
+        // where only the guard's drop runs.
+        drop(guard);
+        assert_eq!(installed_sink_generation(&acp), None);
+        let drained = tokio::time::timeout(Duration::from_secs(5), forwarder)
+            .await
+            .expect("forwarder ends once the guard clears the sink")
+            .expect("forwarder task does not panic");
+        assert_eq!(drained, 0);
+    }
+
+    #[tokio::test]
+    async fn chunk_sink_guard_drop_never_clears_a_newer_turns_sink() {
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let acp = Acp::new_with_config("opencode".to_string(), false, None);
+        let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let first_guard = acp.install_chunk_sink(first_tx);
+        let first_generation = installed_sink_generation(&acp).expect("first sink installed");
+
+        // The next turn installs over the first sink: replacing it drops
+        // the first sender, so the first forwarder's channel closes.
+        let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let second_guard = acp.install_chunk_sink(second_tx);
+        let second_generation = installed_sink_generation(&acp).expect("second sink installed");
+        assert_ne!(first_generation, second_generation);
+        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Disconnected)));
+
+        // The aborted first turn's guard drops late: it must not clear
+        // the second turn's sink.
+        drop(first_guard);
+        assert_eq!(installed_sink_generation(&acp), Some(second_generation));
+        assert!(matches!(second_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // The owning guard still clears its own sink.
+        drop(second_guard);
+        assert_eq!(installed_sink_generation(&acp), None);
+        assert!(matches!(second_rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn explicit_clear_then_guard_drop_leaves_the_next_sink_alone() {
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let acp = Acp::new_with_config("opencode".to_string(), false, None);
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let guard = acp.install_chunk_sink(chunk_tx);
+
+        // Normal path: the explicit clear closes the channel, exactly as
+        // before the guard existed.
+        acp.set_chunk_sink(None);
+        assert_eq!(installed_sink_generation(&acp), None);
+        assert!(matches!(chunk_rx.try_recv(), Err(TryRecvError::Disconnected)));
+
+        // A later (legacy, unguarded) install takes a fresh generation,
+        // so the first turn's guard dropping at function exit cannot
+        // clear it.
+        let (legacy_tx, mut legacy_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        acp.set_chunk_sink(Some(legacy_tx));
+        assert!(installed_sink_generation(&acp).is_some());
+        drop(guard);
+        assert!(installed_sink_generation(&acp).is_some());
+        assert!(matches!(legacy_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        acp.set_chunk_sink(None);
+        assert_eq!(installed_sink_generation(&acp), None);
+        assert!(matches!(legacy_rx.try_recv(), Err(TryRecvError::Disconnected)));
     }
 }
 
