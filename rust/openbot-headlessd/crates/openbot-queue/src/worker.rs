@@ -110,8 +110,10 @@ pub enum QueuedTurn {
     Finished(SentChat),
     /// The turn ran and failed; `send_chat` already emitted its own frames.
     Failed(RpcError),
-    /// The deadline expired. The turn was cancelled and awaited, never
-    /// dropped mid-prompt, so the failure frame is still ours to emit.
+    /// The deadline expired and the turn did not unwind within the grace:
+    /// the agent child was killed and the turn task aborted and awaited,
+    /// so nothing of the turn runs after the caller sees this and the
+    /// failure frame is still ours to emit.
     TimedOut,
 }
 
@@ -148,6 +150,28 @@ pub async fn run_queued_turn(
                 Ok(Err(_)) | Err(_) => {
                     eprintln!("rpc: cancelled turn did not unwind; killing the agent child");
                     ctx.acp.shutdown_now();
+                    // Never return with the turn task detached: dropping
+                    // the handle would leave it holding (or queued for)
+                    // the turn lock, and once `shutdown_now` clears the
+                    // pending prompt, `send_chat`'s transport retry would
+                    // restart the agent and re-run the prompt behind the
+                    // caller's back. Awaiting the task unbounded is not
+                    // an option either: it may be queued on the turn lock
+                    // behind another turn, which `shutdown_now` does not
+                    // release, so that wait could hang forever — and a
+                    // task inside `prompt` would run that same retry
+                    // first. Abort it and await the abort instead.
+                    // Dropping the `send_chat` future at an await point
+                    // is safe here: the agent child is already killed
+                    // and its pending/held requests and turn context
+                    // cleared above, every guard the future holds (the
+                    // turn lock included) is released by the drop, and a
+                    // SQLite write already handed to `spawn_blocking` is
+                    // one bounded transaction that commits whole or
+                    // rolls back. In the `Ok(Err(_))` case the task is
+                    // already finished and both calls are no-ops.
+                    task.abort();
+                    let _ = task.await;
                     QueuedTurn::TimedOut
                 }
             }
@@ -359,4 +383,57 @@ pub async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A turn that expires while queued on the turn lock must be gone
+    /// when `run_queued_turn` returns `TimedOut`, not detached: the
+    /// spawned task owns a clone of the `Ctx` (hence of the `acp` Arc),
+    /// so a surviving task would keep the strong count above 1 and
+    /// would start the prompt as soon as the lock is released.
+    #[tokio::test]
+    async fn timed_out_queued_turn_leaves_no_task_running() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "openbot-queue-worker-timeout-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let ctx = Ctx {
+            acp: Arc::new(openbot_core::acp::Acp::new("/nonexistent-acp-agent".to_string())),
+            workdir: dir.clone(),
+            user_data: dir.clone(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(openbot_core::files::Store::new(&dir)),
+        };
+        // Hold the turn lock so the spawned turn can never start its
+        // prompt; deadline and grace are both zero, so it expires while
+        // still queued behind this guard.
+        let held = ctx.turn.clone().lock_owned().await;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_queued_turn(&ctx, "agent-timeout", &json!({ "text": "hi" }), 0, 0),
+        )
+        .await
+        .expect("the deadline path must not hang");
+        assert!(
+            matches!(outcome, QueuedTurn::TimedOut),
+            "an expired deadline must be reported"
+        );
+        assert_eq!(
+            Arc::strong_count(&ctx.acp),
+            1,
+            "the turn task must not outlive the TimedOut report"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
