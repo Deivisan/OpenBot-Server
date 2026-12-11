@@ -26,10 +26,9 @@
 //! `ProfileClients`); a fourth answers the busy 409. Nothing is
 //! persisted: no projection row, no turn on the main session.
 //!
-//! The capability is **not** announced yet — serving the route and
-//! announcing it are separate steps, and the announcement flip is a
-//! later lane. Risks are documented on
-//! `Acp::new_profile_generation` (config merge not yet evidenced on
+//! Both capabilities are announced (`side-question-v1` and
+//! `side-question-threads-v1`, the `taskId` thread selection). Risks
+//! are documented on `Acp::new_profile_generation` (config merge not yet evidenced on
 //! this host, disposable session may persist in opencode storage,
 //! cold start per question).
 //!
@@ -468,8 +467,7 @@ async fn ask_with(
     Ok(json!({ "answer": truncate_utf16(&answer, TEXT_LIMIT) }))
 }
 
-/// `POST /v1/side-questions/ask`: see the module header. The
-/// capability is not announced yet; the route itself is real.
+/// `POST /v1/side-questions/ask`: see the module header.
 pub async fn ask(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     ask_with(ctx, body, generation_slots(), GENERATION_TIMEOUT).await
 }

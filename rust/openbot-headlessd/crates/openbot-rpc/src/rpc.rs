@@ -174,17 +174,20 @@ use serde_json::{json, Value};
 // deliberately not announced — this host has no push sender or registration
 // store. See src/push_notifications.rs.
 // Live voice and transcription (`live-voice-v1`, `live-voice-account-v1`,
-// `voice-transcription-v1`) plus the side question (`side-question-v1`):
-// honest 400s (no voice engine, no audio path, no tool-less text
-// generation) plus the always-null live-voice account; none announced.
-// See src/live_voice.rs.
+// `voice-transcription-v1`): honest 400s (no voice engine, no audio
+// path) plus the always-null live-voice account; none announced.
+// See src/live_voice.rs. The side question (`side-question-v1` +
+// `side-question-threads-v1`) is real — a disposable tool-less agent
+// process answers out-of-band, `taskId` selects that task's thread —
+// and announced. See src/side_question.rs.
 // Channel folders (`channel-folders-v1`): read/add/remove/browse over the
 // `channel-folders` settings section plus a directory browser; announced.
 // See src/channel_folders.rs.
 // Channel extras: the attention queue (`attention-queue-v1`, announced),
 // notification rules (`notification-rules-v1`, served but not announced —
 // no push sender), agent voices (`agent-voices-v1`, announced) and
-// channel compact availability (served, always false, not announced).
+// channel compact availability (served with the true value, not
+// announced; the compact route itself is `context-compact-v1`).
 // See src/channel_extras.rs.
 // Workflows (`workflows-v1` + step-settings/portable/pause/media/github):
 // the graph store lives in the `workflows` settings section; CRUD,
@@ -899,7 +902,6 @@ async fn dispatch_part1(
                         "agent-session-settings-v1",
                         "agent-folders-v1",
                         "agent-thread-requests-v1",
-                        "agent-waits-v1",
                         "agent-thread-replies-v1",
                         "agent-thread-files-v1",
                         "thread-message-search-v1",
@@ -998,10 +1000,15 @@ async fn dispatch_part1(
                         "channel-task-cancel-v1",
                         // Deliberately NOT announced (no producer yet):
                         // `ui-blocks-v1` (needs agent tool calls, which
-                        // the ACP client does not capture) and
+                        // the ACP client does not capture),
                         // `queue-window-v1` (no window trim; see the
-                        // test below). Do not announce either without
-                        // a producer and a test.
+                        // test below) and `agent-waits-v1` (list/cancel
+                        // are served, but a wait is opened only by the
+                        // agent's `openbot.await_event` tool and this
+                        // host exposes no agent tools — no MCP tool
+                        // surface reaches the agent; see waits.rs).
+                        // Do not announce any of them without a
+                        // producer and a test.
                         // Remote chat content (`remote-chat-content-v1`):
                         // the `{enabled}` snapshot is a real settings
                         // section. See src/host_admin.rs.
@@ -1040,6 +1047,15 @@ async fn dispatch_part1(
                         "local-providers-v2",
                         "local-providers-v3",
                         "open-providers-v1",
+                        // Side question (`side-question-v1` +
+                        // `side-question-threads-v1`): the one ask
+                        // route is real — a disposable tool-less
+                        // agent process answers out-of-band from the
+                        // agent thread's transcript, and `taskId`
+                        // selects that task's thread instead (the
+                        // `-threads` half). See src/side_question.rs.
+                        "side-question-v1",
+                        "side-question-threads-v1",
                     ],
                     // V10 `absent`: baseline capabilities this host never
                     // serves (host-admin design §5; Bun
@@ -2286,9 +2302,11 @@ async fn dispatch_part2(
             http_result(200, thread_requests::list(ctx, &body).await?),
             Vec::new(),
         )),
-        // Agent waits (agent-waits-v1): open waits of an agent. No
-        // producer lands waits yet, so the listing is honestly empty;
-        // cancel stamps woken_at (unknown/already woken waits 404).
+        // Agent waits (agent-waits-v1, served but not announced): open
+        // waits of an agent. No producer lands waits yet — opening one
+        // is the agent's `openbot.await_event` tool, which this host
+        // does not expose — so the listing is honestly empty; cancel
+        // stamps woken_at (unknown/already woken waits 404).
         ("POST", ["v1", "agent-waits", "list"]) => {
             Ok((http_result(200, waits::list(ctx, &body).await?), Vec::new()))
         }
@@ -3130,9 +3148,10 @@ async fn dispatch_part3(
             http_result(200, live_voice::transcribe(ctx, &body).await?),
             Vec::new(),
         )),
-        // Side question (`side-question-v1`): real tool-less generation
-        // on a disposable agent process; not announced yet (the flip is
-        // a later lane). See src/side_question.rs.
+        // Side question (`side-question-v1` +
+        // `side-question-threads-v1`, announced): real tool-less
+        // generation on a disposable agent process; `taskId` selects
+        // that task's thread. See src/side_question.rs.
         ("POST", ["v1", "side-questions", "ask"]) => Ok((
             http_result(200, side_question::ask(ctx, &body).await?),
             Vec::new(),
@@ -3160,7 +3179,8 @@ async fn dispatch_part3(
         // notification rules (`notification-rules-v1`, served but not
         // announced — no push sender), agent voices
         // (`agent-voices-v1`, announced) and channel compact
-        // availability (served, always false, not announced).
+        // availability (served with the true value, not announced;
+        // the compact route itself is `context-compact-v1`).
         // See src/channel_extras.rs.
         ("POST", ["v1", "attention-queue", "list"]) => Ok((
             http_result(200, channel_extras::attention_list(ctx, &body).await?),
@@ -8340,7 +8360,12 @@ mod tests {
         // honest-400 ones (`near-wallet-v1`, `host-key-rotation-v1`,
         // `browser-secret-handoff`). `context-compact-v1` joined the
         // announced list with the host-side handoff rotation
-        // (145 -> 146).
+        // (145 -> 146). The side-question flip then announced
+        // `side-question-v1` + `side-question-threads-v1` (real
+        // tool-less generation, `taskId` thread selection) and
+        // un-announced `agent-waits-v1` (served, but its producer is
+        // the agent's `openbot.await_event` tool, which this host
+        // does not expose): 146 + 2 - 1 = 147.
         // Round 3 added five producer-backed capabilities (R3-A1–R3-A5):
         // `browsing-memory-v1`, `memory-review-v1`,
         // `claude-user-setup-v1`, `shared-tables-v1`,
@@ -8370,8 +8395,8 @@ mod tests {
         // deliberately added or removed — update it with the audit.
         assert_eq!(
             capabilities.len(),
-            146,
-            "capability count changed (was 146): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
+            147,
+            "capability count changed (was 147): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
         );
         for name in [
             // Protocol-floor markers (no routes by design).
@@ -8400,6 +8425,8 @@ mod tests {
             "shared-tables-v1",
             "feedback-withdraw-v1",
             "context-compact-v1",
+            "side-question-v1",
+            "side-question-threads-v1",
             // Provider bootstrap: the frozen v5–v8 protocol files
             // attribute three served routes to each.
             "local-providers",
@@ -8419,6 +8446,9 @@ mod tests {
         for name in [
             "ui-blocks-v1",
             "queue-window-v1",
+            // Served but producer-less: waits open only through the
+            // agent tool this host does not expose (see waits.rs).
+            "agent-waits-v1",
             // Round-3 honest-400 capabilities (R3-A6, R3-A8, R3-A9).
             "near-wallet-v1",
             "host-key-rotation-v1",

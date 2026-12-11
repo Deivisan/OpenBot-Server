@@ -32,8 +32,8 @@
 //!   to transcribe: an honest 400. The capability is **not** announced.
 //! * Side question — `POST /v1/side-questions/ask` lives in
 //!   `side_question.rs`: a disposable tool-less `opencode acp` process
-//!   answers it out-of-band. `side-question-v1` is still **not**
-//!   announced.
+//!   answers it out-of-band. `side-question-v1` and
+//!   `side-question-threads-v1` are announced.
 //!
 //! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`).

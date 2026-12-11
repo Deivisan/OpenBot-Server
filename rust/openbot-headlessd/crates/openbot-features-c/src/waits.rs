@@ -1,4 +1,5 @@
-//! Agent waits surface — `agent-waits-v1` (list, cancel). Wire shapes
+//! Agent waits surface — `agent-waits-v1` (list, cancel), served but
+//! **not** announced (no producer; see below). Wire shapes
 //! follow the codecs in
 //! `packages/contracts/src/team-protocol/agent-waits-v1.ts` and
 //! `packages/contracts/src/ipc-agent-waits.ts`: `AgentWaitsSnapshot`

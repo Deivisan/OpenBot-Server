@@ -2270,7 +2270,9 @@ async fn harness_crud_extras(
         ),
     );
 
-    // Waits: no producer lands waits yet, so an empty list is legitimate.
+    // Waits: served but not announced — no producer lands waits yet
+    // (opening one is the agent's `openbot.await_event` tool, which
+    // this host does not expose), so an empty list is legitimate.
     let waits = xreq(
         rpc,
         rx,
@@ -2932,12 +2934,28 @@ async fn harness_crud_extras(
             key: "",
             extra: None,
         },
+        // Side question is real and announced, but a valid ask cannot
+        // be probed end-to-end in this harness: generation spawns a
+        // disposable copy of the ACP command, which here is the
+        // remote-e2e fake-agent wrapper with FAKE_AGENT_HANG=1 — its
+        // prompt is held until cancel, so the ask would sit in the
+        // 120 s generation timeout, past this sim's 60 s rpc_frame
+        // deadline. An unknown `taskId` instead exercises the real
+        // route and its thread resolution (`side-question-threads-v1`)
+        // and answers the Bun 409 thread-not-found before any
+        // generation starts; generation itself is covered by the
+        // fake-agent unit tests in side_question.rs.
         RouteCheck {
             name: "extras-side-question-ask",
             method: "POST",
             path: "/v1/side-questions/ask".into(),
-            body: json!({"agentId": agent_id, "question": "oi?", "earlier": []}),
-            status: 400,
+            body: json!({
+                "agentId": agent_id,
+                "question": "oi?",
+                "earlier": [],
+                "taskId": "no-such-task",
+            }),
+            status: 409,
             key: "",
             extra: None,
         },
