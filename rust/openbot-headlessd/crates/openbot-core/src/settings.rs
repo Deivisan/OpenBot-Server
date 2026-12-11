@@ -45,6 +45,24 @@ pub fn load(ctx: &Ctx, section: &str) -> Value {
     }
 }
 
+/// Strict load for callers that must fail closed: a missing file is
+/// `Ok({})` (the section was never written), but a file that exists
+/// and cannot be read, does not parse, or is not an object is `Err`.
+/// `load` collapses all of those to `{}`, which is right for polling
+/// routes and wrong for a secret scan that must not degrade silently.
+/// The error is content-free: no file text ever leaves this function.
+pub fn load_strict(ctx: &Ctx, section: &str) -> Result<Value, ()> {
+    let text = match std::fs::read_to_string(section_path(ctx, section)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(_) => return Err(()),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) if value.is_object() => Ok(value),
+        _ => Err(()),
+    }
+}
+
 /// Per-section async lock registry (one lock per section name, process-wide).
 /// The registry mutex is only held long enough to clone the section's `Arc`.
 fn section_lock(section: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -191,6 +209,24 @@ mod tests {
         }
         std::fs::write(section_path(&ctx, "agent-settings"), b"{ not json").unwrap();
         assert_eq!(load(&ctx, "agent-settings"), json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_strict_distinguishes_missing_from_corrupt() {
+        let dir = scratch("settings-strict");
+        let ctx = ctx_for(&dir);
+        // Missing: never written, an empty section.
+        assert_eq!(load_strict(&ctx, "strict"), Ok(json!({})));
+        save(&ctx, "strict", &json!({"keep": true}))
+            .map_err(|e| e.code)
+            .unwrap();
+        assert_eq!(load_strict(&ctx, "strict"), Ok(json!({"keep": true})));
+        // Present but corrupt or non-object: an error, never `{}`.
+        std::fs::write(section_path(&ctx, "strict"), b"{ not json").unwrap();
+        assert_eq!(load_strict(&ctx, "strict"), Err(()));
+        std::fs::write(section_path(&ctx, "strict"), b"[1, 2]").unwrap();
+        assert_eq!(load_strict(&ctx, "strict"), Err(()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
