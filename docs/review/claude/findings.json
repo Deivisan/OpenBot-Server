@@ -185,14 +185,15 @@
       "id": "CR-021",
       "wave": 3,
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "title": "JWKS fetched on every ticket verification; no https or issuer enforcement",
       "files": [
         "rust/openbot-headlessd/crates/openbot-signal/src/signal.rs"
       ],
       "evidence": "Fresh GET of /.well-known/jwks.json per verification; auth_api_url may be http; Validation sets aud but not iss.",
       "fix": "Cache by kid with TTL, require https except loopback, set expected issuer.",
-      "verify": "Unit tests: one fetch for N verifications; non-loopback http rejected."
+      "verify": "Unit tests: one fetch for N verifications; non-loopback http rejected.",
+      "resolution": "Process-wide JWKS cache keyed by (api_url, kid), 600s TTL, 30s minimum fetch gap per origin (bogus-kid amplification fails closed); auth api url must be https except loopback; expected issuer enforced via Validation::set_issuer when OPENBOT_AUTH_ISSUER is configured. Unit tests cover cache/TTL/gap, https-vs-loopback and issuer wiring."
     },
     {
       "id": "CR-022",

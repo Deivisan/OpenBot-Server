@@ -15,10 +15,15 @@
 //! channel binary chunk path needs an interface change.
 //!
 //! The `rpc` channel carries the Ed25519 auth handshake (§3.3 of
-//! `docs/rust-remote-protocol.md`) before any RPC frame is released to the app:
+//! `docs/rust-remote-protocol.md`) before any frame is released to the app:
 //! ticket claims are cross-checked against the Signal `peer-ready`, the client's
-//! proof of possession is verified, and only after `auth-complete` are
-//! rpc/events frames delivered (outgoing rpc/events are queued until then).
+//! proof of possession is verified, and only after `auth-complete` are frames
+//! on any channel (rpc/events/files/desktop) delivered in either direction.
+//! Data channels bound by a peer that has not authenticated yet are held in
+//! quarantine: they are not registered for outbound delivery (so an
+//! unauthenticated peer can never displace an authenticated peer's channels
+//! or receive app traffic) and inbound frames on them are dropped. They are
+//! promoted into the outbound registry when the peer authenticates.
 //!
 //! Logging: only `[signal]`-prefixed lines with message types, states and sizes.
 //! Never payloads, the ticket, SDP bodies or ICE candidate strings.
@@ -78,6 +83,22 @@ impl Payload {
     }
 }
 
+/// Peer lifecycle events surfaced to the caller (see [`run_with_events`]).
+/// Keyed by the Signal session id, which is stable across a resumed
+/// `peer-ready` re-attach, so callers can keep a set of authenticated
+/// sessions and derive "connected" from authentication itself instead of
+/// from the first app message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignalEvent {
+    /// A peer completed the auth handshake (`auth-complete` verified).
+    Authenticated { session_id: String },
+    /// A previously authenticated peer is gone: its connection closed, the
+    /// session ended, auth failed after authentication, or a renegotiation
+    /// with a new DTLS fingerprint forced re-auth. Emitted at most once per
+    /// `Authenticated`; unauthenticated peers never produce it.
+    PeerClosed { session_id: String },
+}
+
 /// App-facing transport endpoints handed to [`run`].
 pub struct Transport {
     /// Payloads received from the phone: `(channel, payload)`.
@@ -117,25 +138,61 @@ fn channel_kind(label: &str) -> Option<&'static str> {
     }
 }
 
+/// Bounded-channel capacities (CR-032). Overflow policy is explicit per
+/// channel: `signal_tx`/`internal_tx`/events drop the newest frame and log
+/// (producers are sync callbacks that must never block the WebRTC stack);
+/// the websocket reader instead awaits, applying backpressure to the socket.
+const SIGNAL_TX_CAPACITY: usize = 256;
+const READER_TX_CAPACITY: usize = 64;
+const INTERNAL_TX_CAPACITY: usize = 128;
+
 #[derive(Clone)]
 struct Shared {
-    signal_tx: mpsc::UnboundedSender<String>,
+    signal_tx: mpsc::Sender<String>,
     to_app: mpsc::Sender<(String, Payload)>,
-    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+    internal_tx: mpsc::Sender<InternalEvent>,
+    /// Caller-facing lifecycle events (`run_with_events`); `None` for `run`.
+    events_tx: Option<mpsc::Sender<SignalEvent>>,
     auth_host_id: String,
     auth_secret_pem: String,
     auth_api_url: String,
-    /// Live data channels by kind (last bound wins; the app surface has no
-    /// connection id, so outbound text goes to the most recent peer).
+    /// Outbound data channels by kind. Only channels of *authenticated*
+    /// peers are ever registered here (last authenticated peer wins; the
+    /// app surface has no connection id, so outbound traffic goes to the
+    /// most recent authenticated peer). Pre-auth binds are quarantined in
+    /// the connection's own map and promoted on authentication.
     channels: Arc<Mutex<HashMap<String, Arc<RTCDataChannel>>>>,
 }
 
 enum InternalEvent {
+    /// A channel entered the outbound registry (authenticated peer only).
     ChannelBound(String),
     ChannelOpen(String),
     ChannelClosed(String),
     ConnectionGone(String),
-    Authenticated,
+    /// Session id of the peer that just authenticated.
+    Authenticated(String),
+    /// Session id of an authenticated peer that is gone / must re-auth.
+    PeerClosed(String),
+}
+
+/// Queue an internal event without ever blocking a WebRTC callback. A full
+/// queue drops the event and logs its kind (never a payload).
+fn send_internal(shared: &Shared, event: InternalEvent) {
+    if shared.internal_tx.try_send(event).is_err() {
+        eprintln!("[signal] internal event dropped (queue full or closed)");
+    }
+}
+
+/// Queue a caller-facing lifecycle event; same drop-newest policy as
+/// [`send_internal`]. Callers should size the channel generously (events
+/// are per-peer, not per-frame).
+fn send_event(shared: &Shared, event: SignalEvent) {
+    if let Some(tx) = &shared.events_tx {
+        if tx.try_send(event).is_err() {
+            eprintln!("[signal] lifecycle event dropped (queue full or closed)");
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -175,6 +232,10 @@ struct ConnState {
     local_fp: Mutex<Option<String>>,
     remote_fp: Mutex<Option<String>>,
     auth: Mutex<AuthInner>,
+    /// True while this peer counts as authenticated for lifecycle events:
+    /// set on `auth-complete`, cleared when `PeerClosed` is emitted, so the
+    /// event fires at most once per authentication.
+    counted_authenticated: AtomicBool,
     answer_sent: AtomicBool,
     remote_set: AtomicBool,
     /// Local candidates gathered before the answer went out (the peer cannot
@@ -190,8 +251,30 @@ struct LoopState {
     ice_servers: Vec<RTCIceServer>,
     bound_kinds: HashSet<String>,
     ever_bound: bool,
-    authenticated: bool,
+    /// Sessions of peers that completed auth and have not closed since.
+    /// Outbound traffic is gated on this being non-empty *and* on the
+    /// outbound registry, which only ever holds authenticated channels.
+    authenticated_sessions: HashSet<String>,
     event_reset_pending: bool,
+}
+
+impl LoopState {
+    fn authenticated(&self) -> bool {
+        !self.authenticated_sessions.is_empty()
+    }
+}
+
+/// Whether app traffic on `kind` must be held because no peer has
+/// authenticated yet. Applies to every channel kind: files/desktop carry
+/// the same user data as rpc/events and get the same gate.
+fn outbound_gated(authenticated: bool, kind: &str) -> bool {
+    !authenticated && CHANNEL_KINDS.contains(&kind)
+}
+
+/// Whether a freshly bound channel may enter the outbound registry now.
+/// Anything short of a completed handshake stays quarantined.
+fn bind_promotes(phase: AuthPhase) -> bool {
+    phase == AuthPhase::Authenticated
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +458,12 @@ fn parse_ice_servers(value: &Value) -> Vec<RTCIceServer> {
 }
 
 fn send_signal(shared: &Shared, value: Value) {
-    let _ = shared.signal_tx.send(value.to_string());
+    // Drop-newest on overflow: producers include sync ICE callbacks that
+    // must not block, and a stalled Signal socket is torn down by the
+    // reader/ready-deadline path anyway.
+    if shared.signal_tx.try_send(value.to_string()).is_err() {
+        eprintln!("[signal] signal frame dropped (queue full or closed)");
+    }
 }
 
 /// DTLS fingerprint from an SDP: the `a=fingerprint:sha-256` value, upper-cased,
@@ -416,9 +504,149 @@ fn random_b64url_32() -> Option<String> {
     Some(URL_SAFE_NO_PAD.encode(buf))
 }
 
-/// Decode a JWT payload without verifying its signature (the Signal server
-/// already authenticated the client; possession of the client key is proven
-/// by the auth-init signature). Returns the claims JSON value.
+/// How long a fetched JWKS key stays usable, and the minimum gap between
+/// JWKS fetches for one API origin. The gap bounds fetch amplification from
+/// tickets carrying bogus `kid`s: an unknown kid right after a fetch fails
+/// closed instead of refetching, and a legitimately rotated key is picked
+/// up on the next attempt after the gap.
+const JWKS_CACHE_TTL: Duration = Duration::from_secs(600);
+const JWKS_MIN_FETCH_GAP: Duration = Duration::from_secs(30);
+
+/// Process-wide JWKS cache, keyed by `(api_url, kid)`. Process-wide (not
+/// per-`run`) so Signal reconnect cycles do not refetch either.
+#[derive(Default)]
+struct JwksCache {
+    keys: HashMap<(String, String), (String, String, Instant)>,
+    last_fetch: HashMap<String, Instant>,
+}
+
+impl JwksCache {
+    fn lookup(&self, api: &str, kid: &str, now: Instant) -> Option<(String, String)> {
+        let (x, y, fetched_at) = self.keys.get(&(api.to_string(), kid.to_string()))?;
+        if now.duration_since(*fetched_at) < JWKS_CACHE_TTL {
+            Some((x.clone(), y.clone()))
+        } else {
+            None
+        }
+    }
+
+    fn may_fetch(&self, api: &str, now: Instant) -> bool {
+        match self.last_fetch.get(api) {
+            Some(at) => now.duration_since(*at) >= JWKS_MIN_FETCH_GAP,
+            None => true,
+        }
+    }
+
+    fn store(&mut self, api: &str, jwks: &Value, now: Instant) {
+        self.last_fetch.insert(api.to_string(), now);
+        // Prune expired entries so bogus kids cannot grow the cache.
+        self.keys
+            .retain(|_, (_, _, at)| now.duration_since(*at) < JWKS_CACHE_TTL);
+        if let Some(keys) = jwks.get("keys").and_then(Value::as_array) {
+            for key in keys {
+                if let (Some(kid), Some(x), Some(y)) = (
+                    key.get("kid").and_then(Value::as_str),
+                    key.get("x").and_then(Value::as_str),
+                    key.get("y").and_then(Value::as_str),
+                ) {
+                    self.keys.insert(
+                        (api.to_string(), kid.to_string()),
+                        (x.to_string(), y.to_string(), now),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn jwks_cache() -> &'static std::sync::Mutex<JwksCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<JwksCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(JwksCache::default()))
+}
+
+/// The auth API origin must be https, except for loopback (local fake
+/// account/signal in tests). A plain-http origin would let a network
+/// attacker serve its own JWKS and forge tickets.
+fn auth_api_url_allowed(api: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(api) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => match url.host_str() {
+            Some("localhost") => true,
+            // host_str keeps IPv6 brackets; strip them before parsing.
+            Some(host) => host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Expected ticket issuer, when configured via `OPENBOT_AUTH_ISSUER`.
+/// Unset means "not configured": the audience and the cross-checked claims
+/// still bind the ticket, but no `iss` requirement is invented for a value
+/// this host cannot know.
+fn expected_issuer() -> Option<String> {
+    std::env::var("OPENBOT_AUTH_ISSUER")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn ticket_validation(issuer: Option<&str>) -> jsonwebtoken::Validation {
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
+    validation.set_audience(&["openbot-remote"]);
+    if let Some(issuer) = issuer {
+        validation.set_issuer(&[issuer]);
+    }
+    validation
+}
+
+async fn jwks_key(api: &str, kid: &str) -> Option<(String, String)> {
+    let now = Instant::now();
+    {
+        let mut cache = jwks_cache().lock().ok()?;
+        if let Some(key) = cache.lookup(api, kid, now) {
+            return Some(key);
+        }
+        if !cache.may_fetch(api, now) {
+            eprintln!("[signal] jwks fetch suppressed (recent fetch, unknown kid)");
+            return None;
+        }
+        // Reserve the fetch slot before awaiting, so concurrent bogus-kid
+        // tickets cannot stampede the JWKS endpoint; a failed fetch also
+        // counts, failing closed until the gap passes.
+        cache.last_fetch.insert(api.to_string(), now);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let jwks: Value = client
+        .get(format!("{api}/.well-known/jwks.json"))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let mut cache = jwks_cache().lock().ok()?;
+    cache.store(api, &jwks, Instant::now());
+    cache.lookup(api, kid, Instant::now())
+}
+
+/// Verify a client ticket JWT against the auth API's JWKS (ES256, audience
+/// `openbot-remote`, plus the configured issuer when set) and return its
+/// claims. Possession of the client key is proven separately by the
+/// auth-init signature.
 async fn verify_ticket_jwt(shared: &Shared, ticket: &str) -> Option<Value> {
     let mut parts = ticket.split('.');
     let header_b64 = parts.next()?;
@@ -434,30 +662,13 @@ async fn verify_ticket_jwt(shared: &Shared, ticket: &str) -> Option<Value> {
     }
     let kid = header.get("kid").and_then(Value::as_str)?.to_string();
     let api = shared.auth_api_url.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .ok()?;
-    let jwks: Value = client
-        .get(format!("{api}/.well-known/jwks.json"))
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    let key = jwks
-        .get("keys")?
-        .as_array()?
-        .iter()
-        .find(|k| k.get("kid").and_then(Value::as_str) == Some(kid.as_str()))?;
-    let x = key.get("x").and_then(Value::as_str)?;
-    let y = key.get("y").and_then(Value::as_str)?;
-    let decoding_key = jsonwebtoken::DecodingKey::from_ec_components(x, y).ok()?;
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
-    validation.set_audience(&["openbot-remote"]);
+    if !auth_api_url_allowed(api) {
+        eprintln!("[signal] auth api url refused (https required, loopback excepted)");
+        return None;
+    }
+    let (x, y) = jwks_key(api, &kid).await?;
+    let decoding_key = jsonwebtoken::DecodingKey::from_ec_components(&x, &y).ok()?;
+    let validation = ticket_validation(expected_issuer().as_deref());
     let data = jsonwebtoken::decode::<Value>(ticket, &decoding_key, &validation).ok()?;
     Some(data.claims)
 }
@@ -652,7 +863,10 @@ async fn close_and_forget(
     connections: &Arc<Mutex<HashMap<String, Arc<ConnState>>>>,
     ls: &mut LoopState,
 ) {
-    ls.authenticated = false;
+    // LoopState drops the session when it processes PeerClosed; the
+    // outbound registry entry is removed by close_connection below, so no
+    // frame can reach this peer in between.
+    emit_peer_closed(state, shared);
     let kinds: Vec<String> = state.channels.lock().await.keys().cloned().collect();
     close_connection(state, shared).await;
     let current_id = state.id.lock().await.clone();
@@ -759,6 +973,7 @@ async fn get_or_create_connection(
         local_fp: Mutex::new(None),
         remote_fp: Mutex::new(None),
         auth: Mutex::new(AuthInner::new()),
+        counted_authenticated: AtomicBool::new(false),
         answer_sent: AtomicBool::new(false),
         remote_set: AtomicBool::new(false),
         pending_local: Mutex::new(Vec::new()),
@@ -819,7 +1034,12 @@ async fn get_or_create_connection(
                         RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
                     ) {
                         let current_id = state.id.lock().await.clone();
-                        let _ = internal_tx.send(InternalEvent::ConnectionGone(current_id));
+                        if internal_tx
+                            .try_send(InternalEvent::ConnectionGone(current_id))
+                            .is_err()
+                        {
+                            eprintln!("[signal] internal event dropped (queue full or closed)");
+                        }
                     }
                 })
             }));
@@ -858,6 +1078,75 @@ async fn deliver_to_app(shared: &Shared, kind: &str, payload: Payload) {
     }
 }
 
+/// Lifecycle-event key for a peer: the Signal session id (stable across a
+/// resumed re-attach). Authentication requires a session id, so the
+/// connection-id fallback is only for peers that never got that far.
+async fn event_session_id(state: &Arc<ConnState>) -> String {
+    match &state.session_id {
+        Some(session_id) if !session_id.is_empty() => session_id.clone(),
+        _ => state.id.lock().await.clone(),
+    }
+}
+
+/// Emit `PeerClosed` (internal + caller-facing) if this peer currently
+/// counts as authenticated. The flag swap makes it fire at most once per
+/// authentication, whichever teardown path gets here first.
+fn emit_peer_closed(state: &Arc<ConnState>, shared: &Shared) {
+    if !state.counted_authenticated.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    // Session id is immutable after creation; only the fallback needs the
+    // async id lock, and an authenticated peer always has a session id.
+    let session_id = state
+        .session_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    send_internal(shared, InternalEvent::PeerClosed(session_id.clone()));
+    send_event(shared, SignalEvent::PeerClosed { session_id });
+}
+
+/// Promote this peer's quarantined channels into the outbound registry.
+/// Called once authentication completes; channels bound afterwards promote
+/// themselves in `bind_channel`.
+async fn promote_channels(state: &Arc<ConnState>, shared: &Shared) {
+    let channels: Vec<(String, Arc<RTCDataChannel>)> = state
+        .channels
+        .lock()
+        .await
+        .iter()
+        .map(|(kind, dc)| (kind.clone(), Arc::clone(dc)))
+        .collect();
+    for (kind, dc) in channels {
+        shared.channels.lock().await.insert(kind.clone(), dc);
+        send_internal(shared, InternalEvent::ChannelBound(kind));
+    }
+}
+
+/// Remove this peer's channels from the outbound registry (only entries
+/// still pointing at this peer's channels; a newer authenticated peer's
+/// registration is left alone). Used when a peer stops being authenticated
+/// without its connection closing first (auth failure, re-auth).
+async fn demote_channels(state: &Arc<ConnState>, shared: &Shared) {
+    let channels: Vec<(String, Arc<RTCDataChannel>)> = state
+        .channels
+        .lock()
+        .await
+        .iter()
+        .map(|(kind, dc)| (kind.clone(), Arc::clone(dc)))
+        .collect();
+    let mut global = shared.channels.lock().await;
+    for (kind, dc) in channels {
+        let is_current = global
+            .get(&kind)
+            .map(|cur| Arc::ptr_eq(cur, &dc))
+            .unwrap_or(false);
+        if is_current {
+            global.remove(&kind);
+        }
+    }
+}
+
 /// Auth failure closes only this peer connection — the TS host does the same
 /// (`#closeAfterFailure` → `#failProtocol(peerId)` → `disconnectPeer`), so one
 /// aborted handshake never tears down the Signal socket (and its fresh-ticket
@@ -866,10 +1155,12 @@ async fn deliver_to_app(shared: &Shared, kind: &str, payload: Payload) {
 async fn auth_fail(state: &Arc<ConnState>, shared: &Shared, reason: &'static str) {
     eprintln!("[signal] authentication failed reason={reason}");
     state.auth.lock().await.phase = AuthPhase::Failed;
+    // A peer that fails after authenticating must stop receiving app
+    // traffic immediately, not when teardown gets around to it.
+    demote_channels(state, shared).await;
+    emit_peer_closed(state, shared);
     let current_id = state.id.lock().await.clone();
-    let _ = shared
-        .internal_tx
-        .send(InternalEvent::ConnectionGone(current_id));
+    send_internal(shared, InternalEvent::ConnectionGone(current_id));
 }
 
 async fn process_auth_init(
@@ -1062,7 +1353,14 @@ async fn process_auth_complete(
         auth_fail(&state, &shared, "send-failed").await;
         return;
     }
-    let _ = shared.internal_tx.send(InternalEvent::Authenticated);
+    // Only now may this peer's channels carry app traffic: promote the
+    // quarantined binds, then announce authentication so the loop flushes
+    // queued outbound frames onto the promoted channels.
+    promote_channels(&state, &shared).await;
+    state.counted_authenticated.store(true, Ordering::SeqCst);
+    let session_id = event_session_id(&state).await;
+    send_internal(&shared, InternalEvent::Authenticated(session_id.clone()));
+    send_event(&shared, SignalEvent::Authenticated { session_id });
     eprintln!("[signal] authentication type=auth-confirmed sent");
 }
 
@@ -1147,7 +1445,13 @@ async fn route_text(
                 );
             }
         }
-        _ => deliver_to_app(&shared, &kind, Payload::Text(text)).await,
+        // Unknown kinds cannot be bound (channel_kind filters labels), but
+        // fail closed rather than deliver if one ever slips through.
+        _ => eprintln!(
+            "[signal] frame dropped unknown kind={} len={}",
+            kind,
+            text.len()
+        ),
     }
 }
 
@@ -1227,20 +1531,32 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
     };
     let kind = kind.to_string();
 
+    // Register in the connection's own map first, then decide promotion
+    // under the auth lock: if auth completes concurrently, either this
+    // bind sees Authenticated and promotes itself, or the insert already
+    // happened before the phase flip and promote_channels picks it up.
     state
         .channels
         .lock()
         .await
         .insert(kind.clone(), Arc::clone(&dc));
-    shared
-        .channels
-        .lock()
-        .await
-        .insert(kind.clone(), Arc::clone(&dc));
-    let _ = shared
-        .internal_tx
-        .send(InternalEvent::ChannelBound(kind.clone()));
-    eprintln!("[signal] data channel bound kind={kind}");
+    let phase = state.auth.lock().await.phase;
+    if bind_promotes(phase) {
+        shared
+            .channels
+            .lock()
+            .await
+            .insert(kind.clone(), Arc::clone(&dc));
+        send_internal(&shared, InternalEvent::ChannelBound(kind.clone()));
+        eprintln!("[signal] data channel bound kind={kind}");
+    } else {
+        // Pre-auth bind refused for app traffic: the channel stays open
+        // only so the rpc handshake (and the client's pre-opened
+        // events/files/desktop channels) survive until authentication;
+        // inbound frames are dropped by the route_* gates and nothing
+        // outbound can reach it while it is out of the registry.
+        eprintln!("[signal] pre-auth data channel held kind={kind}");
+    }
 
     {
         let internal_tx = shared.internal_tx.clone();
@@ -1249,7 +1565,12 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
             let internal_tx = internal_tx.clone();
             let kind = kind.clone();
             Box::pin(async move {
-                let _ = internal_tx.send(InternalEvent::ChannelOpen(kind));
+                if internal_tx
+                    .try_send(InternalEvent::ChannelOpen(kind))
+                    .is_err()
+                {
+                    eprintln!("[signal] internal event dropped (queue full or closed)");
+                }
             })
         }));
     }
@@ -1285,15 +1606,13 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
                         global.remove(&kind);
                     }
                 }
-                let _ = shared.internal_tx.send(InternalEvent::ChannelClosed(kind));
+                send_internal(&shared, InternalEvent::ChannelClosed(kind));
                 // Bun parity: a current channel closing tears down the whole
                 // connection (the peer connection is rebuilt on the next
                 // peer-ready). Closing our own channels during teardown does
                 // not reach here: they are already out of `state.channels`.
                 let current_id = state.id.lock().await.clone();
-                let _ = shared
-                    .internal_tx
-                    .send(InternalEvent::ConnectionGone(current_id));
+                send_internal(&shared, InternalEvent::ConnectionGone(current_id));
             })
         }));
     }
@@ -1529,14 +1848,14 @@ async fn handle_signal(
             // this same connection (there is no `incoming` frame to resend).
             if resumed {
                 if let Some(sid) = session_id.as_deref() {
-                    if let Some((state, displaced)) =
+                    if let Some((_state, displaced)) =
                         rekey_connection_by_session(connections, sid, &connection_id).await
                     {
                         if let Some(stale) = displaced {
                             close_and_forget(&stale, shared, connections, ls).await;
                         }
-                        ls.authenticated =
-                            state.auth.lock().await.phase == AuthPhase::Authenticated;
+                        // Authenticated sessions are keyed by session id,
+                        // which a resume keeps, so loop state is unchanged.
                         eprintln!("[signal] signal type=peer-ready resumed=1");
                         return false;
                     }
@@ -1594,13 +1913,16 @@ async fn handle_signal(
             {
                 Ok(state) => {
                     // Renegotiation under a new DTLS fingerprint invalidates the
-                    // authenticated session (spec §5.6): force re-auth.
-                    if ls.authenticated {
+                    // authenticated session (spec §5.6): force re-auth. The
+                    // check is per-connection: another peer being
+                    // authenticated says nothing about this one.
+                    if state.auth.lock().await.phase == AuthPhase::Authenticated {
                         let new_fp = sdp_fingerprint(&sdp);
                         let old_fp = state.remote_fp.lock().await.clone();
                         if new_fp.is_some() && old_fp.is_some() && new_fp != old_fp {
-                            ls.authenticated = false;
                             state.auth.lock().await.phase = AuthPhase::AwaitingInit;
+                            demote_channels(&state, shared).await;
+                            emit_peer_closed(&state, shared);
                             eprintln!(
                                 "[signal] renegotiation with new fingerprint; re-auth required"
                             );
@@ -1968,6 +2290,30 @@ pub async fn run(
     auth: AuthContext,
     io: Transport,
 ) -> Result<()> {
+    run_inner(signal_url, ticket, auth, io, None).await
+}
+
+/// Like [`run`], plus peer lifecycle events on `events`: `Authenticated`
+/// when a peer completes the handshake, `PeerClosed` when an authenticated
+/// peer goes away. Lets the caller derive its connected state from
+/// authentication instead of from the first app message.
+pub async fn run_with_events(
+    signal_url: String,
+    ticket: String,
+    auth: AuthContext,
+    io: Transport,
+    events: mpsc::Sender<SignalEvent>,
+) -> Result<()> {
+    run_inner(signal_url, ticket, auth, io, Some(events)).await
+}
+
+async fn run_inner(
+    signal_url: String,
+    ticket: String,
+    auth: AuthContext,
+    io: Transport,
+    events_tx: Option<mpsc::Sender<SignalEvent>>,
+) -> Result<()> {
     let Transport {
         to_app,
         mut from_app,
@@ -1998,7 +2344,7 @@ pub async fn run(
         .map_err(|_| anyhow!("signal hello send failed"))?;
     eprintln!("[signal] connected type=hello");
 
-    let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<String>();
+    let (signal_tx, mut signal_rx) = mpsc::channel::<String>(SIGNAL_TX_CAPACITY);
     let writer = tokio::spawn(async move {
         while let Some(text) = signal_rx.recv().await {
             if ws_tx.send(Message::Text(text)).await.is_err() {
@@ -2011,23 +2357,26 @@ pub async fn run(
     // is cancel-unsafe for tungstenite (a dropped Next future can lose the
     // peer's FIN and wedge the stream in CLOSE-WAIT). The reader owns the
     // stream half and forwards into a cancel-safe mpsc instead.
-    let (reader_tx, mut reader_rx) = mpsc::unbounded_channel::<
+    // Bounded with await-send: a stalled loop backpressures the websocket
+    // instead of buffering Signal frames without limit.
+    let (reader_tx, mut reader_rx) = mpsc::channel::<
         std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
-    >();
+    >(READER_TX_CAPACITY);
     let reader = tokio::spawn(async move {
         while let Some(msg) = ws_rx.next().await {
             let done = msg.is_err();
-            if reader_tx.send(msg).is_err() || done {
+            if reader_tx.send(msg).await.is_err() || done {
                 break;
             }
         }
     });
 
-    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+    let (internal_tx, mut internal_rx) = mpsc::channel::<InternalEvent>(INTERNAL_TX_CAPACITY);
     let shared = Shared {
         signal_tx,
         to_app,
         internal_tx,
+        events_tx,
         auth_host_id,
         auth_secret_pem,
         auth_api_url,
@@ -2040,7 +2389,7 @@ pub async fn run(
         ice_servers: fallback_ice_servers(),
         bound_kinds: HashSet::new(),
         ever_bound: false,
-        authenticated: false,
+        authenticated_sessions: HashSet::new(),
         event_reset_pending: true,
     };
     let mut pending: VecDeque<(String, String)> = VecDeque::new();
@@ -2114,7 +2463,10 @@ pub async fn run(
                     eprintln!("[signal] app message unknown kind len={len}");
                     continue;
                 }
-                let gated = !ls.authenticated && matches!(kind.as_str(), "rpc" | "events");
+                // Every kind is gated pre-auth, files/desktop included;
+                // the registry lookup below is the second line of defence
+                // (it only holds authenticated peers' channels).
+                let gated = outbound_gated(ls.authenticated(), &kind);
                 let dc = if gated {
                     None
                 } else {
@@ -2154,8 +2506,9 @@ pub async fn run(
                 }
                 let text = match payload {
                     Payload::Text(text) => text,
-                    // Binary frames only exist after auth (channels open), so
-                    // a failed send is final: the client retries the transfer.
+                    // Binary frames are never queued: pre-auth they are
+                    // dropped here, post-auth a failed send is final and
+                    // the client retries the transfer.
                     Payload::Binary(_) => {
                         if !handled {
                             eprintln!("[signal] binary frame dropped kind={kind} len={len}");
@@ -2196,26 +2549,33 @@ pub async fn run(
                     break 'outer;
                 };
                 match ev {
-                    InternalEvent::Authenticated => {
-                        ls.authenticated = true;
-                        flush_pending(&shared, &mut pending, &mut pending_bytes, "rpc", &mut ls.event_reset_pending).await;
-                        flush_pending(&shared, &mut pending, &mut pending_bytes, "events", &mut ls.event_reset_pending).await;
+                    InternalEvent::Authenticated(session_id) => {
+                        ls.authenticated_sessions.insert(session_id);
+                        for kind in CHANNEL_KINDS {
+                            flush_pending(&shared, &mut pending, &mut pending_bytes, kind, &mut ls.event_reset_pending).await;
+                        }
+                    }
+                    InternalEvent::PeerClosed(session_id) => {
+                        ls.authenticated_sessions.remove(&session_id);
+                        if !ls.authenticated() {
+                            // Queued rpc responses belong to the dead peer;
+                            // never deliver them to the next one.
+                            drop_pending_kind(&mut pending, &mut pending_bytes, "rpc");
+                            ls.event_reset_pending = true;
+                        }
                     }
                     InternalEvent::ChannelBound(kind) => {
+                        // Only authenticated peers' channels are promoted,
+                        // so a bind never resets authentication state; an
+                        // unauthenticated peer cannot disturb a live one.
                         ls.ever_bound = true;
-                        if kind == "rpc" {
-                            // A newly bound rpc channel is a new peer connection:
-                            // nothing may be delivered to it until it authenticates,
-                            // even if the previous peer did.
-                            ls.authenticated = false;
-                        }
                         ls.bound_kinds.insert(kind);
                     }
                     InternalEvent::ChannelOpen(kind) => {
                         // Pre-auth flush poisons the handshake: the client decodes
                         // every pre-auth rpc frame as an auth frame and fails the
                         // peer. Queued frames go out on Authenticated instead.
-                        if ls.authenticated {
+                        if ls.authenticated() {
                             flush_pending(&shared, &mut pending, &mut pending_bytes, &kind, &mut ls.event_reset_pending).await;
                         }
                     }
@@ -2231,8 +2591,9 @@ pub async fn run(
                         if let Some(state) = take_connection(&connections, &id).await {
                             close_and_forget(&state, &shared, &connections, &mut ls).await;
                         }
-                        drop_pending_kind(&mut pending, &mut pending_bytes, "rpc");
-                        ls.event_reset_pending = true;
+                        // Rpc-pending purge and event resync happen on
+                        // PeerClosed, so an unauthenticated peer dying
+                        // cannot disturb an authenticated session.
                     }
                 }
             }
@@ -2257,7 +2618,7 @@ pub async fn run(
                         "version": 1,
                         "connectionId": null,
                     });
-                    let _ = shared.signal_tx.send(probe.to_string());
+                    send_signal(&shared, probe);
                     eprintln!("[signal] turn-refresh probe sent");
                 }
             }
@@ -2561,20 +2922,27 @@ mod tests {
         assert!(!signal_error_is_terminal("rate_limited"));
         assert!(!signal_error_is_terminal("unknown"));
     }
-    async fn test_shared() -> (Shared, mpsc::Receiver<(String, Payload)>) {
-        let (signal_tx, _signal_rx) = mpsc::unbounded_channel::<String>();
+    async fn test_shared() -> (
+        Shared,
+        mpsc::Receiver<(String, Payload)>,
+        mpsc::Receiver<InternalEvent>,
+        mpsc::Receiver<SignalEvent>,
+    ) {
+        let (signal_tx, _signal_rx) = mpsc::channel::<String>(SIGNAL_TX_CAPACITY);
         let (to_app, to_app_rx) = mpsc::channel(4);
-        let (internal_tx, _internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+        let (internal_tx, internal_rx) = mpsc::channel::<InternalEvent>(INTERNAL_TX_CAPACITY);
+        let (events_tx, events_rx) = mpsc::channel::<SignalEvent>(16);
         let shared = Shared {
             signal_tx,
             to_app,
             internal_tx,
+            events_tx: Some(events_tx),
             auth_host_id: "host-1".to_string(),
             auth_secret_pem: String::new(),
             auth_api_url: String::new(),
             channels: Arc::new(Mutex::new(HashMap::new())),
         };
-        (shared, to_app_rx)
+        (shared, to_app_rx, internal_rx, events_rx)
     }
 
     async fn registry_with_connection(
@@ -2608,7 +2976,7 @@ mod tests {
 
     #[tokio::test]
     async fn resumed_peer_ready_rekeys_connection_by_session() {
-        let (shared, _to_app_rx) = test_shared().await;
+        let (shared, _to_app_rx, _internal_rx, _events_rx) = test_shared().await;
         let (_api, connections, original) =
             registry_with_connection(&shared, "conn-old", "sess-1").await;
         assert_eq!(connections.lock().await.len(), 1);
@@ -2629,7 +2997,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_ready_without_resume_creates_a_new_connection() {
-        let (shared, _to_app_rx) = test_shared().await;
+        let (shared, _to_app_rx, _internal_rx, _events_rx) = test_shared().await;
         let (api, connections, first) = registry_with_connection(&shared, "conn-1", "sess-1").await;
 
         // Non-resumed `peer-ready` for a new attach: the branch closes the
@@ -2656,7 +3024,7 @@ mod tests {
 
     #[tokio::test]
     async fn rekey_without_live_session_is_a_noop() {
-        let (shared, _to_app_rx) = test_shared().await;
+        let (shared, _to_app_rx, _internal_rx, _events_rx) = test_shared().await;
         let (_api, connections, _state) =
             registry_with_connection(&shared, "conn-1", "sess-1").await;
         assert!(
@@ -2696,5 +3064,159 @@ mod tests {
         let redacted = redact_secrets(r#"{"name":"openbot","count":3}"#);
         assert!(redacted.contains("\"name\":\"openbot\""));
         assert!(redacted.contains("\"count\":3"));
+    }
+
+    #[test]
+    fn pre_auth_gate_covers_every_channel_kind() {
+        for kind in CHANNEL_KINDS {
+            assert!(outbound_gated(false, kind), "{kind} must be gated pre-auth");
+            assert!(!outbound_gated(true, kind), "{kind} flows after auth");
+        }
+        assert!(!outbound_gated(false, "unknown"));
+        // Only a completed handshake promotes a bind into the registry.
+        assert!(!bind_promotes(AuthPhase::AwaitingInit));
+        assert!(!bind_promotes(AuthPhase::AwaitingComplete));
+        assert!(!bind_promotes(AuthPhase::Failed));
+        assert!(bind_promotes(AuthPhase::Authenticated));
+    }
+
+    #[tokio::test]
+    async fn pre_auth_frames_on_files_and_desktop_are_dropped() {
+        let (shared, mut to_app_rx, _internal_rx, _events_rx) = test_shared().await;
+        let (_api, _connections, state) =
+            registry_with_connection(&shared, "conn-1", "sess-1").await;
+        // state is AwaitingInit: nothing may reach the app, any kind.
+        for kind in ["events", "files", "desktop"] {
+            route_binary(
+                kind.to_string(),
+                vec![1, 2, 3],
+                Arc::clone(&state),
+                shared.clone(),
+            )
+            .await;
+        }
+        assert!(to_app_rx.try_recv().is_err(), "pre-auth binary delivered");
+        // After authentication the same frames flow.
+        state.auth.lock().await.phase = AuthPhase::Authenticated;
+        route_binary(
+            "files".to_string(),
+            vec![1, 2, 3],
+            Arc::clone(&state),
+            shared.clone(),
+        )
+        .await;
+        match to_app_rx.try_recv() {
+            Ok((kind, Payload::Binary(bytes))) => {
+                assert_eq!(kind, "files");
+                assert_eq!(bytes, vec![1, 2, 3]);
+            }
+            other => panic!("expected files binary, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_closed_fires_once_and_only_after_authentication() {
+        let (shared, _to_app_rx, mut internal_rx, mut events_rx) = test_shared().await;
+        let (_api, _connections, state) =
+            registry_with_connection(&shared, "conn-1", "sess-1").await;
+        // Unauthenticated peer: no event, however it dies.
+        emit_peer_closed(&state, &shared);
+        assert!(events_rx.try_recv().is_err());
+        assert!(internal_rx.try_recv().is_err());
+        // Authenticated peer: exactly one PeerClosed, keyed by session.
+        state.counted_authenticated.store(true, Ordering::SeqCst);
+        emit_peer_closed(&state, &shared);
+        emit_peer_closed(&state, &shared);
+        match events_rx.try_recv() {
+            Ok(SignalEvent::PeerClosed { session_id }) => assert_eq!(session_id, "sess-1"),
+            other => panic!("expected PeerClosed, got {other:?}"),
+        }
+        assert!(events_rx.try_recv().is_err(), "duplicate PeerClosed");
+        assert!(matches!(
+            internal_rx.try_recv(),
+            Ok(InternalEvent::PeerClosed(ref id)) if id == "sess-1"
+        ));
+    }
+
+    #[test]
+    fn auth_api_url_requires_https_except_loopback() {
+        assert!(auth_api_url_allowed("https://api.openbot.run"));
+        assert!(auth_api_url_allowed("http://127.0.0.1:8791"));
+        assert!(auth_api_url_allowed("http://localhost:8791"));
+        assert!(auth_api_url_allowed("http://[::1]:8791"));
+        assert!(!auth_api_url_allowed("http://api.openbot.run"));
+        assert!(!auth_api_url_allowed("http://192.168.1.10:8791"));
+        assert!(!auth_api_url_allowed("http://localhost.evil.example"));
+        assert!(!auth_api_url_allowed("ftp://127.0.0.1"));
+        assert!(!auth_api_url_allowed("not a url"));
+        assert!(!auth_api_url_allowed(""));
+    }
+
+    #[test]
+    fn jwks_cache_is_per_kid_with_ttl_and_fetch_gap() {
+        let api = "https://api.example";
+        let jwks = json!({"keys": [
+            {"kid": "k1", "x": "x1", "y": "y1"},
+            {"kid": "k2", "x": "x2", "y": "y2"},
+            {"kid": "broken"},
+        ]});
+        let t0 = Instant::now();
+        let mut cache = JwksCache::default();
+        assert!(cache.may_fetch(api, t0), "first fetch allowed");
+        cache.store(api, &jwks, t0);
+        // N verifications, one fetch: hits served from cache, per kid.
+        for _ in 0..5 {
+            assert_eq!(
+                cache.lookup(api, "k1", t0),
+                Some(("x1".to_string(), "y1".to_string()))
+            );
+        }
+        assert_eq!(
+            cache.lookup(api, "k2", t0),
+            Some(("x2".to_string(), "y2".to_string()))
+        );
+        assert_eq!(cache.lookup(api, "unknown", t0), None);
+        assert_eq!(cache.lookup("https://other.example", "k1", t0), None);
+        // Bogus-kid refetch suppressed inside the gap, allowed after it.
+        assert!(!cache.may_fetch(api, t0 + Duration::from_secs(1)));
+        assert!(cache.may_fetch(api, t0 + JWKS_MIN_FETCH_GAP));
+        // Entries expire at the TTL.
+        assert!(cache
+            .lookup(api, "k1", t0 + JWKS_CACHE_TTL - Duration::from_secs(1))
+            .is_some());
+        assert_eq!(cache.lookup(api, "k1", t0 + JWKS_CACHE_TTL), None);
+    }
+
+    #[test]
+    fn ticket_validation_sets_issuer_only_when_configured() {
+        let plain = ticket_validation(None);
+        assert!(plain.iss.is_none());
+        let with_issuer = ticket_validation(Some("https://api.openbot.run"));
+        assert!(with_issuer
+            .iss
+            .as_ref()
+            .is_some_and(|iss| iss.contains("https://api.openbot.run")));
+    }
+
+    #[test]
+    fn bounded_signal_queue_drops_newest_instead_of_growing() {
+        let (signal_tx, mut signal_rx) = mpsc::channel::<String>(1);
+        let (to_app, _to_app_rx) = mpsc::channel(1);
+        let (internal_tx, _internal_rx) = mpsc::channel::<InternalEvent>(1);
+        let shared = Shared {
+            signal_tx,
+            to_app,
+            internal_tx,
+            events_tx: None,
+            auth_host_id: String::new(),
+            auth_secret_pem: String::new(),
+            auth_api_url: String::new(),
+            channels: Arc::new(Mutex::new(HashMap::new())),
+        };
+        send_signal(&shared, json!({"type": "answer"}));
+        // Queue full: dropped + logged, never blocks, never grows.
+        send_signal(&shared, json!({"type": "ice-candidate"}));
+        assert!(signal_rx.try_recv().is_ok());
+        assert!(signal_rx.try_recv().is_err(), "overflow frame was queued");
     }
 }
