@@ -26,7 +26,9 @@
 //! no listening port is opened here):
 //! * `GET  /v1/compatibility`   -> `{appVersion, protocol:{minimum,maximum}, capabilities, absent}`
 //! * `GET  /v1/agents`          -> bot summaries from `projection_agents` (rusqlite, read-only)
-//! * `GET  /v1/agents/status`   -> minimal v1 agent-status object
+//! * `GET  /v1/agents/status`   -> v1 agent-status object derived from the
+//!   live ACP scopes (`Acp::active_scopes`), the per-agent queues and the
+//!   persisted agent rows (no hardcoded phase/providers)
 //! * `GET  /v1/agents/<id>/conversation` -> last messages projected from
 //!   `projection_thread_messages` (v1 message keys; see load_conversation)
 //! * `GET  /v1/agents/<id>/conversation-page?before=&around=&limit=` ->
@@ -35,11 +37,14 @@
 //! * `POST /v1/conversation-files/search` `{query, cursor, limit?}` ->
 //!   files of the agent chat messages whose name contains the query,
 //!   newest first, from the real attachment projection
-//! * `POST /v1/agents/<id>/messages` `{text, ...}` -> persists the user
-//!   message, runs `Acp::prompt`, persists the assistant answer, then
-//!   answers 202 with the queued-receipt body `{messageId, deliveries}`
-//!   only (Bun `route-agent-conversation`); the reply text reaches the
-//!   client via the persisted page + events frames, not the receipt
+//! * `POST /v1/agents/<id>/messages` `{text, ...}` -> validates the
+//!   payload/attachments synchronously, enqueues the delivery on the
+//!   agent's queue and answers 202 with the queued-receipt body
+//!   `{messageId, deliveries}` at once (Bun `route-agent-conversation` +
+//!   `sendQueuedMessage`); the per-agent queue worker owns the turn in
+//!   the background (persist + events, failure as `error`/`turn-completed`
+//!   frames), so the reply reaches the client via the persisted page +
+//!   events frames, never the receipt
 //! * `GET  /v1/health|/v1/status` -> trivial ok (headlessd-style aliases)
 //! * UI-state snapshots (POST reads + set subroutes, mirrored in
 //!   `openbot-rust-ui-state.json`): `POST /v1/sidebar-folders[/actions]`,
@@ -73,10 +78,11 @@
 //! * The `events` payloads are the wire key sets (`botId`, converted to
 //!   `agentId` by the client); the negotiated-version event encoders may
 //!   add/rename fields.
-//! * `POST .../messages` here runs the turn synchronously but answers like
-//!   the queued Bun API (202 + receipt); persistence failures are logged
-//!   (generic code only) and never block the chat turn, so a missing DB
-//!   degrades to events-only delivery instead of an error.
+//! * `POST .../messages` always queues (B5): there is no synchronous
+//!   fast-path turn any more. A retry with the same `requestId`+payload
+//!   replays the cached 202 (idempotency, SS4.1) and a retry carrying the
+//!   same `clientMessageId` while the delivery is still queued/running
+//!   returns the existing receipt — neither duplicates the turn.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -880,6 +886,10 @@ async fn dispatch_part1(
                         "agent-hidden-v1",
                         "agent-notification-levels-v1",
                         "context-reset-v1",
+                        // agent-memories-v1 stays announced (B4 audit):
+                        // the CRUD/selection surface is real and rendered
+                        // by the app, and the turn path consumes the
+                        // selected memories as agent context.
                         "agent-memories-v1",
                         // agent-routines-v1: host-only marker coined by
                         // the Rust host — no such capability exists in the
@@ -939,6 +949,10 @@ async fn dispatch_part1(
                         "agent-queue-task-v1",
                         "machine-resources-v1",
                         "host-timezone-v1",
+                        // agent-instructions-v1 stays announced (B4
+                        // audit): saves write the real AGENTS.md/CLAUDE.md
+                        // in the agent's workspace, which the agent
+                        // process reads from its scoped cwd.
                         "agent-instructions-v1",
                         "background-processes-v1",
                         // agent-background-work-v1: `backgroundWork` is
@@ -946,29 +960,35 @@ async fn dispatch_part1(
                         // `snapshot_activity` and served in the runtime
                         // snapshot (`runtime-snapshot-request`).
                         "agent-background-work-v1",
+                        // `agent-usage-limit-v1` stays announced: its
+                        // switch route really moves the agent's model
+                        // (scoped, see limits.rs) and clears the stored
+                        // hold. The other limit capabilities are NOT
+                        // announced (B4 audit): memory/task limits and
+                        // fast-mode/speed are persisted settings with no
+                        // enforcement consumer on this host (no memory
+                        // cap, no task concurrency gate, no fast service
+                        // tier in the ACP model list), so announcing them
+                        // would show a toggle that does nothing. Routes
+                        // stay served (limits.rs).
                         "agent-usage-limit-v1",
-                        "agent-memory-limit-v1",
-                        "agent-task-limit-v1",
-                        "agent-fast-mode-v1",
-                        "agent-speed-v1",
                         "agent-admin-v1",
                         "agent-host-settings-v1",
                         "agent-defaults-v1",
-                        // Backup model order (agent-backup-models-v1): the
-                        // optional per-choice `reasoningEffort` is part of
-                        // the same route, so the effort capability
-                        // (agent-backup-model-effort-v1) ships together.
-                        "agent-backup-models-v1",
-                        "agent-backup-model-effort-v1",
-                        // prompt-cache-ttl-v1 + prompt-cache-ttl-pi-v1: one
-                        // host-wide TTL setting (`cache-settings.json`);
-                        // the `-pi` capability is the same setting read by
-                        // the pi agent, not a second store.
-                        "prompt-cache-ttl-v1",
-                        "prompt-cache-ttl-pi-v1",
-                        "context-compaction-sizes-v1",
-                        "claude-compact-window-v1",
-                        "cache-expiry-compaction-v1",
+                        // `agent-backup-models-v1` +
+                        // `agent-backup-model-effort-v1` deliberately NOT
+                        // announced (B4 audit): the fallback order is
+                        // persisted, but no turn path retries on a backup
+                        // model, so the setting has no consumer. Routes
+                        // stay served (backup_models.rs).
+                        // `prompt-cache-ttl-v1`/`-pi`, the compaction-size
+                        // trio (`context-compaction-sizes-v1`,
+                        // `claude-compact-window-v1`,
+                        // `cache-expiry-compaction-v1`) likewise NOT
+                        // announced (B4 audit): host settings in
+                        // `cache-settings.json` that neither the ACP
+                        // session nor the compact path reads. Routes stay
+                        // served (cache_settings.rs).
                         "agent-session-settings-v1",
                         // `agent-folders-v1` deliberately NOT announced
                         // (fix-1 audit): the routes stay served, but the
@@ -987,9 +1007,18 @@ async fn dispatch_part1(
                         "chat-history-v1",
                         "agent-active-queues-v1",
                         "agent-activity",
-                        "agent-plan-card-v1",
+                        // `agent-plan-card-v1` deliberately NOT announced
+                        // (B4 audit): the quick-acknowledgement preference
+                        // is persisted, but no turn emits a plan card /
+                        // acknowledgement for it to gate. Routes stay
+                        // served (plan_card.rs).
                         "agent-new-chat-v1",
-                        "agent-builtin-memory-v1",
+                        // `agent-builtin-memory-v1` deliberately NOT
+                        // announced (B4 audit): the flag is persisted, but
+                        // nothing reads it — agent memories themselves
+                        // stay announced (`agent-memories-v1`, real CRUD
+                        // the app renders, injected by the turn path).
+                        // Routes stay served (agent_settings.rs).
                         "routine-recovery-v1",
                         "routine-flow-stop-v1",
                         "routine-run-command-v1",
@@ -1025,7 +1054,10 @@ async fn dispatch_part1(
                         // `host-turn-limits-changed` event, emitted by the
                         // update route (`host_admin_settings.rs`).
                         "host-turn-limits-events-v1",
-                        "host-agent-limit-v1",
+                        // `host-agent-limit-v1` deliberately NOT announced
+                        // (B4 audit): the cap is persisted, but agent
+                        // creation never consults it. Routes stay served
+                        // (host_admin_settings.rs).
                         "host-signal-home-v1",
                         "host-update-early-access-v1",
                         "host-release-v1",
@@ -1036,6 +1068,11 @@ async fn dispatch_part1(
                         "skills-admin-v1",
                         "skill-library-v1",
                         "skill-learning-v1",
+                        // Folder capabilities that stay announced (B4
+                        // audit) are the app's own organisation surfaces
+                        // (sidebar/library/channel/workflow folders): the
+                        // persisted tree IS the feature the app renders.
+                        // `agent-folders-v1` stays un-announced (fix-1).
                         "library-folders-v1",
                         "github-skills-v1",
                         "mcp-access-v1",
@@ -1090,14 +1127,16 @@ async fn dispatch_part1(
                         // (src/host_admin.rs), but the capability is
                         // not advertised until verified end to end.
                         // Round-3 real capabilities (R3-A1–R3-A5): the
-                        // `{enabled}` / `{interval, choices}` snapshots
-                        // are real settings sections, `shared-tables`
-                        // list is the true empty with delete always 409,
-                        // and `feedback-withdraw` answers the exact
-                        // notFound contract shape for a known agent.
-                        // See src/round3_real_caps.rs.
-                        "browsing-memory-v1",
-                        "memory-review-v1",
+                        // `{interval, choices}` snapshot is a real
+                        // settings section, `shared-tables` list is the
+                        // true empty with delete always 409, and
+                        // `feedback-withdraw` answers the exact notFound
+                        // contract shape for a known agent. See
+                        // src/round3_real_caps.rs. `browsing-memory-v1`
+                        // and `memory-review-v1` were un-announced by the
+                        // B4 audit: `{enabled}` settings sections with no
+                        // browsing/memory-review consumer on this host
+                        // (routes stay served).
                         "claude-user-setup-v1",
                         "shared-tables-v1",
                         "feedback-withdraw-v1",
@@ -1244,29 +1283,11 @@ async fn dispatch_part1(
             Err(agent_transfer::unavailable_update())
         }
         ("GET", ["v1", "agents", "status"]) => {
-            // Minimal v1 agent-status shape (SS4.2). `fullAccess` is asserted
-            // true because the ACP agent here runs with the host's full
-            // local privileges; browser/computer use do not exist headless.
-            let ready = ctx.acp.session_ready();
-            Ok((
-                http_result(
-                    200,
-                    json!({
-                        "phase": if ready { "ready" } else { "starting" },
-                        "cliVersion": Value::Null,
-                        "auth": {"kind": "unknown"},
-                        "providers": [],
-                        "capabilities": {
-                            "chat": if ready { "ready" } else { "setup-required" },
-                            "browser": "unavailable",
-                            "computerUse": "unavailable",
-                        },
-                        "message": Value::Null,
-                        "fullAccess": true,
-                    }),
-                ),
-                Vec::new(),
-            ))
+            // Real v1 agent-status (Bun `AgentStatus` shape,
+            // ipc-agent-status.ts): phase/providers/chat are derived
+            // from the live ACP scopes, the per-agent queues and the
+            // persisted agent rows — see `agents_status`.
+            Ok((http_result(200, agents_status(ctx).await), Vec::new()))
         }
         ("GET", ["v1", "agents", agent_id, "conversation"]) => {
             let snapshot = load_conversation(ctx, agent_id).await?;
@@ -1284,71 +1305,33 @@ async fn dispatch_part1(
             Vec::new(),
         )),
         ("POST", ["v1", "agents", agent_id, "messages"]) => {
-            // Fast path unchanged: an idle agent with a free turn lock runs
-            // synchronously and answers after the turn, as before. When a
-            // turn is already running (or this agent still has queued work,
-            // e.g. an entry held by an edit session), the message joins the
-            // agent's queue instead of blocking: the caller gets the same
-            // 202 receipt shape with status "queued" at once, a
-            // `queue-changed` event announces the new snapshot, and the
-            // per-agent worker drains the queue in order through the same
-            // `send_chat` path.
-            let idle = !openbot_queue::queue::is_busy(agent_id).await
-                && matches!(ctx.turn.try_lock(), Ok(_guard));
-            if idle {
-                let sent = send_chat(ctx, request_id, agent_id, &body, false).await?;
-                // Bun `route-agent-conversation` answers 202 with the queued
-                // receipt only: `{messageId, deliveries:[{id, recipientBotId,
-                // status, position}]}` (wire keys, client converts
-                // `recipientBotId`). No reply/text extras — the persisted page
-                // and the events frames carry the answer.
-                let result_body = json!({
-                    "messageId": sent.message_id,
-                    "deliveries": [{
-                        "id": sent.delivery_id,
-                        "recipientBotId": sent.agent_id,
-                        "recipientAgentId": sent.agent_id.clone(),
-                        "status": "completed",
-                        "position": 1,
-                    }],
-                });
-                Ok((
-                    http_result(202, result_body),
-                    text_frames(sent.event_frames),
-                ))
-            } else {
-                // A queued post for an agent that does not exist would 202 and
-                // then die inside the worker; reject it here.
-                if !agent_exists(ctx, agent_id).await? {
-                    return Err(RpcError::new("not_found", "agent not found", 404));
-                }
-                let entry = build_queued_entry(ctx, agent_id, &body)?;
-                // A mirror failure is a 500, not a queued receipt for a
-                // delivery a restart would drop (enqueue rolled it back).
-                let position = openbot_queue::queue::enqueue(agent_id, entry.clone())
-                    .await
-                    .map_err(|_| RpcError::host_error("cannot queue the message"))?;
-                ensure_queue_worker(ctx, agent_id).await;
-                let frames = queue_changed_frames(ctx, agent_id).await;
-                let result_body = json!({
-                    "messageId": entry.message_id,
-                    "deliveries": [{
-                        "id": entry.id,
-                        "recipientBotId": agent_id,
-                        "recipientAgentId": agent_id,
-                        "status": "queued",
-                        "position": position,
-                    }],
-                });
-                Ok((http_result(202, result_body), frames))
-            }
+            // B5: always the queued Bun API. Validation (agent exists,
+            // text bound, attachment drafts resolve, attachment cap)
+            // happens synchronously in `queue_message`; the 202 receipt
+            // answers at once and the per-agent queue worker owns the
+            // turn in the background (persist, streamed/final events,
+            // failure as `error` + `turn-completed` frames). No
+            // synchronous fast-path turn, so a slow agent never holds
+            // the RPC response hostage.
+            let (receipt, frames) = queue_message(ctx, agent_id, &body).await?;
+            Ok((http_result(202, receipt), frames))
         }
-        ("POST", ["v1", "agents", _agent_id, "interrupt"]) => {
-            // `session/cancel` to the agent. The client ignores this body
-            // (`ignoreResponse`), so a plain ok is enough; `cancelled=false`
-            // means no session was warm (nothing to stop).
-            let cancelled = ctx.acp.cancel().await;
-            eprintln!("rpc: interrupt cancelled={cancelled}");
+        ("POST", ["v1", "agents", agent_id, "interrupt"]) => {
+            // Scoped cancel (B2): only this agent's session — and, when
+            // the body names a `threadId`, only that thread's — is
+            // cancelled; another agent's turn is never touched. The Bun
+            // body is `{turnId}` (route-agent-queue.ts) and an unknown
+            // agent is a 404 (`requireListedAgent`); `turnId` is accepted
+            // and ignored, `threadId` selects the scope. The client
+            // ignores this body (`ignoreResponse`), so the historical
+            // `{ok, cancelled}` shape stays (`cancelled=false` = no live
+            // session in that scope, nothing to stop).
+            if !agent_exists(ctx, agent_id).await? {
+                return Err(RpcError::new("agent_not_found", "agent not found", 404));
+            }
+            let thread_id = body_thread_id(&body)?;
+            let cancelled = ctx.acp.cancel_scope(agent_id, thread_id.as_deref()).await;
+            eprintln!("rpc: interrupt agent={agent_id} cancelled={cancelled}");
             Ok((
                 http_result(200, json!({"ok": true, "cancelled": cancelled})),
                 Vec::new(),
@@ -1389,6 +1372,11 @@ async fn dispatch_part1(
                                     body.get("reasoningEffort").and_then(Value::as_str),
                                 )
                                 .await;
+                                // Apply to this agent/thread's session only;
+                                // the persisted row above is the fallback the
+                                // retry turn itself reads.
+                                let scope = agent_scope(ctx, agent_id, None).await;
+                                let _ = ctx.acp.set_model_scoped(&scope, model).await;
                             }
                         }
                     }
@@ -1430,9 +1418,14 @@ async fn dispatch_part1(
                 format!("{provider}/{model}")
             };
             update_agent_runtime(ctx, agent_id, provider, &combined, effort).await?;
-            // Keep the live ACP session in step with the picker.
-            let cwd = ctx.workdir.to_string_lossy().to_string();
-            let _ = ctx.acp.set_model(&combined, &cwd).await;
+            // Keep this agent/thread's live ACP session in step with the
+            // picker — scoped, so another agent's session keeps its own
+            // model. Best-effort: the persisted row is what the next
+            // turn reads, a live-apply failure must not fail the picker.
+            let scope = agent_scope(ctx, agent_id, body_thread_id(&body)?.as_deref()).await;
+            if let Err(error) = ctx.acp.set_model_scoped(&scope, &combined).await {
+                eprintln!("rpc: pending-runtime model not applied live: {error}");
+            }
             Ok((http_result(200, json!({})), Vec::new()))
         }
         // Read state: the app marks a conversation read/unread and expects the
@@ -1578,25 +1571,32 @@ async fn dispatch_part1(
                 .and_then(Value::as_str)
                 .filter(|id| is_identifier(id))
                 .ok_or_else(|| invalid_request("agentId is required"))?;
-            // The same turn lock compact takes, held across rotate +
-            // forget + reset: without it a clear landing mid-turn
-            // rotates the thread and drops the session under the
-            // running prompt, and a packet parked by a concurrent
-            // compact can leak into (or vanish from) the new chat.
-            // Refused at once while a turn runs (409), like compact,
-            // never queued behind it.
-            let _turn = ctx.turn.try_lock().map_err(|_| {
-                RpcError::new(
+            // Scoped guard (B2): only THIS agent's queued/running work
+            // blocks the clear — another agent's turn no longer does
+            // (the old global turn lock refused for everyone). A queued
+            // delivery must not land in the fresh thread, so refuse at
+            // once (409, like compact), never queue behind it.
+            if openbot_queue::queue::is_busy(agent_id).await {
+                return Err(RpcError::new(
                     "conflict",
                     "Wait for the active turn and queue to finish before starting a new chat.",
                     409,
-                )
-            })?;
+                ));
+            }
+            // The scope being discarded: the body's `threadId` when it
+            // names one, else the agent's current thread (captured
+            // before the rotation repoints the agent).
+            let thread_id = match body_thread_id(&body)? {
+                Some(thread_id) => Some(thread_id),
+                None => agent_thread_id(ctx, agent_id).await,
+            };
             rotate_thread(ctx, agent_id).await?;
             // A packet parked by an earlier compact belongs to the
             // discarded thread; it must not leak into the new chat.
             forget_pending_handoff(ctx, agent_id);
-            ctx.acp.reset_session().await;
+            // Drop only this agent/thread's ACP session; every other
+            // agent keeps its context (B1/B2).
+            let _ = ctx.acp.reset_scope(agent_id, thread_id.as_deref()).await;
             Ok((http_result(200, json!({})), Vec::new()))
         }
         // Reactions: one emoji per message (`emoji: null` clears it).
@@ -5260,6 +5260,342 @@ async fn agent_thread_id(ctx: &Ctx, agent_id: &str) -> Option<String> {
     .map(str::to_string)
 }
 
+// ---- scoped sessions, queued messages, agent status (B2/B5) -----------------
+//
+// The dispatcher never touches a global ACP session: interrupt/reset go
+// through `cancel_scope`/`reset_scope(agent_id, thread)`, model/config
+// through `set_model_scoped`/`set_config_option_scoped(&SessionScope, ..)`
+// and status reads `active_scopes()`. `agent_scope` below is the one
+// place that builds a `SessionScope` for a dispatcher route.
+
+/// The optional `threadId` of a request body: absent/null -> `None`, a
+/// valid identifier -> `Some`, anything else is a 400 (a malformed scope
+/// must never silently widen to "every thread of the agent").
+fn body_thread_id(body: &Value) -> Result<Option<String>, RpcError> {
+    match body.get("threadId") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(thread_id)) if is_identifier(thread_id) => Ok(Some(thread_id.clone())),
+        Some(_) => Err(invalid_request("threadId is invalid")),
+    }
+}
+
+/// Stable dispatcher-side context fingerprint for a scope with no live
+/// session yet: FNV-1a (64-bit, same hash family as `payload_hash`) over
+/// the identity inputs the dispatcher can see — agent, thread, workspace
+/// cwd and persisted model — hex-encoded. It is deterministic across
+/// restarts for the same inputs and changes when any of them changes.
+///
+/// When a live session already exists for the agent/thread, `agent_scope`
+/// reuses that scope verbatim (including the turn path's own fingerprint,
+/// which may fold in memories/instructions the dispatcher does not read),
+/// so a model/config apply always lands on the session the turn is
+/// actually using. The synthesised fingerprint only seeds a scope that
+/// has no session yet; the persisted agent row remains the source of
+/// truth the next turn reads.
+fn scope_fingerprint(agent_id: &str, thread_id: &str, cwd: &str, model: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [agent_id, thread_id, cwd, model] {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // Field separator so ("ab", "c") and ("a", "bc") differ.
+        hash ^= 0x1f;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// The `SessionScope` for one agent (and thread, when the caller names
+/// one): the live scope from `active_scopes()` when a session exists for
+/// that agent/thread, otherwise a scope synthesised from the persisted
+/// agent row — its current thread, its `workspacePath` as cwd (the host
+/// workdir when the row carries none) and `scope_fingerprint` over the
+/// row's model. Unknown agents still get a well-formed scope (callers
+/// that must 404 check `agent_exists` first); nothing here spawns or
+/// touches a session.
+pub(crate) async fn agent_scope(
+    ctx: &Ctx,
+    agent_id: &str,
+    thread_override: Option<&str>,
+) -> openbot_core::acp::SessionScope {
+    let rows = load_agents(ctx).await.unwrap_or_default();
+    let row = rows.iter().find(|row| row.id == agent_id);
+    let thread_id = thread_override
+        .map(str::to_string)
+        .or_else(|| row.and_then(|row| row.thread_id.clone()))
+        .filter(|thread_id| !thread_id.is_empty())
+        .unwrap_or_else(|| agent_id.to_string());
+    // A live session wins verbatim: its fingerprint/cwd are the turn
+    // path's, and applying model/config to a look-alike scope would
+    // miss the session that is actually running.
+    if let Some(live) = ctx
+        .acp
+        .active_scopes()
+        .into_iter()
+        .find(|scope| scope.agent_id == agent_id && scope.thread_id == thread_id)
+    {
+        return openbot_core::acp::SessionScope {
+            agent_id: live.agent_id,
+            thread_id: live.thread_id,
+            cwd: live.cwd,
+            context_fingerprint: live.context_fingerprint,
+        };
+    }
+    let workspace = row
+        .and_then(|row| row.bot.get("workspacePath"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty());
+    let cwd = workspace
+        .map(str::to_string)
+        .unwrap_or_else(|| ctx.workdir.to_string_lossy().to_string());
+    let model = row
+        .and_then(|row| row.bot.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    openbot_core::acp::SessionScope {
+        context_fingerprint: scope_fingerprint(agent_id, &thread_id, &cwd, model),
+        agent_id: agent_id.to_string(),
+        thread_id,
+        cwd,
+    }
+}
+
+/// Synchronous payload validation for a queued message post, before the
+/// 202: the parts `build_queued_entry` would otherwise silently drop
+/// (non-string attachment ids, an over-cap attachment list, malformed
+/// reply/client ids) are a 400 here, exactly like the Bun codecs
+/// (`stringArray` + `INPUT_LIMITS.attachments = 10`). Text bounds and
+/// attachment-draft resolution stay in `build_queued_entry`.
+fn validate_message_body(body: &Value) -> Result<(), RpcError> {
+    if !body.is_object() {
+        return Err(invalid_request("message body must be an object"));
+    }
+    match body.get("attachmentDraftIds") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(ids)) => {
+            if ids.len() > 10 {
+                return Err(invalid_request("too many attachments"));
+            }
+            if ids
+                .iter()
+                .any(|id| id.as_str().filter(|id| is_identifier(id)).is_none())
+            {
+                return Err(invalid_request("attachmentDraftIds is invalid"));
+            }
+        }
+        Some(_) => return Err(invalid_request("attachmentDraftIds is invalid")),
+    }
+    // Bun `isIdentifier` is a bounded string (<= 128 UTF-16 units, no
+    // charset restriction) — mirror that, not the stricter wire
+    // identifier, so a client id the Bun host accepts is not a 400 here.
+    for key in ["replyToMessageId", "clientMessageId"] {
+        match body.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(id)) if is_wire_identifier(id) => {}
+            Some(_) => return Err(invalid_request("message id is invalid")),
+        }
+    }
+    Ok(())
+}
+
+/// Queue one chat message for an agent and build its 202 receipt (B5).
+///
+/// Order is the contract: validate synchronously (unknown agent 404,
+/// payload/attachments 400) so nothing invalid is ever receipted, then
+/// enqueue (a mirror failure is a 500, not a receipt for a delivery a
+/// restart would drop), start the per-agent worker if needed, and
+/// answer `queued` at once. The worker owns the turn from there —
+/// persistence, streamed/final events, and the failure frames when the
+/// turn dies — so a posterior error surfaces as an event/state, never
+/// as a vanished message.
+///
+/// Idempotency: the RPC layer already replays a same-`requestId` retry
+/// from its cache; a retry under a new request id but the same
+/// `clientMessageId` finds the still-queued/running delivery here and
+/// returns its existing receipt instead of enqueueing a second turn.
+async fn queue_message(
+    ctx: &Ctx,
+    agent_id: &str,
+    body: &Value,
+) -> Result<(Value, Vec<(String, openbot_signal::signal::Payload)>), RpcError> {
+    validate_message_body(body)?;
+    if !agent_exists(ctx, agent_id).await? {
+        return Err(RpcError::new("agent_not_found", "agent not found", 404));
+    }
+    if let Some(client_message_id) = body
+        .get("clientMessageId")
+        .and_then(Value::as_str)
+        .filter(|id| is_wire_identifier(id))
+    {
+        let snapshot = queue_snapshot(agent_id).await;
+        if let Some(delivery) = snapshot
+            .get("deliveries")
+            .and_then(Value::as_array)
+            .and_then(|deliveries| {
+                deliveries.iter().find(|delivery| {
+                    delivery.get("clientMessageId").and_then(Value::as_str)
+                        == Some(client_message_id)
+                })
+            })
+        {
+            let receipt = json!({
+                "messageId": delivery.get("messageId").cloned().unwrap_or(Value::Null),
+                "deliveries": [{
+                    "id": delivery.get("id").cloned().unwrap_or(Value::Null),
+                    "recipientBotId": agent_id,
+                    "recipientAgentId": agent_id,
+                    "status": delivery.get("status").cloned().unwrap_or_else(|| json!("queued")),
+                    "position": delivery.get("position").cloned().unwrap_or(Value::Null),
+                }],
+            });
+            return Ok((receipt, Vec::new()));
+        }
+    }
+    let entry = build_queued_entry(ctx, agent_id, body)?;
+    let position = openbot_queue::queue::enqueue(agent_id, entry.clone())
+        .await
+        .map_err(|_| RpcError::host_error("cannot queue the message"))?;
+    ensure_queue_worker(ctx, agent_id).await;
+    let frames = queue_changed_frames(ctx, agent_id).await;
+    // Bun `QueuedMessageReceipt`: `{messageId, deliveries:[{id,
+    // recipientAgentId, status, position}]}` (`recipientBotId` rides
+    // along as the wire key the client converts, like every other
+    // delivery object this host emits).
+    let receipt = json!({
+        "messageId": entry.message_id,
+        "deliveries": [{
+            "id": entry.id,
+            "recipientBotId": agent_id,
+            "recipientAgentId": agent_id,
+            "status": "queued",
+            "position": position,
+        }],
+    });
+    Ok((receipt, frames))
+}
+
+/// `AgentStatus.phase` from the live facts (Bun `AGENT_PHASES`):
+/// a live scope or a running delivery is `ready`; queued work with no
+/// session yet is `starting` (the worker is about to cold-start it); a
+/// failed cold start with nothing live is `blocked`; otherwise the ACP
+/// lifecycle state speaks (`ready`/`starting`/`idle`).
+fn status_phase(
+    agent_state: &str,
+    live_scopes: usize,
+    running: usize,
+    queued: usize,
+) -> &'static str {
+    if live_scopes > 0 || running > 0 {
+        return "ready";
+    }
+    if queued > 0 {
+        return "starting";
+    }
+    match agent_state {
+        "ready" => "ready",
+        "starting" => "starting",
+        "failed" => "blocked",
+        _ => "idle",
+    }
+}
+
+/// `GET /v1/agents/status` body (Bun `AgentStatus`, ipc-agent-status.ts),
+/// derived — never hardcoded — from three real sources: the live ACP
+/// scopes (`active_scopes`), the per-agent queues (queued/running
+/// deliveries) and the persisted agent rows (the provider roster).
+/// `auth` stays `{kind: "unknown"}` and `cliVersion` null because this
+/// host has no provider-auth state or CLI version to report — inventing
+/// either would be the hardcoded status this replaces. `fullAccess` is
+/// the contract literal `true` (the ACP agent runs with the host's full
+/// local privileges); browser/computer use do not exist headless.
+async fn agents_status(ctx: &Ctx) -> Value {
+    let scopes = ctx.acp.active_scopes();
+    let rows = load_agents(ctx).await.unwrap_or_default();
+    let mut running = 0usize;
+    let mut queued = 0usize;
+    // Only roster agents count: a queue left behind by a deleted agent
+    // must not flip the host phase.
+    for agent_id in openbot_queue::queue::active_agents()
+        .await
+        .into_iter()
+        .filter(|agent_id| rows.iter().any(|row| &row.id == agent_id))
+    {
+        let snapshot = queue_snapshot(&agent_id).await;
+        if let Some(deliveries) = snapshot.get("deliveries").and_then(Value::as_array) {
+            for delivery in deliveries {
+                match delivery.get("status").and_then(Value::as_str) {
+                    Some("running") => running += 1,
+                    Some("queued") => queued += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let agent_state = ctx.acp.agent_state();
+    let phase = status_phase(agent_state, scopes.len(), running, queued);
+    // Provider roster from the persisted rows, first-seen order; a
+    // provider is `available` when one of its agents holds a live
+    // scope (or the ACP session is ready), `error` after a failed cold
+    // start, `checking` while starting, else `not-started` — the Bun
+    // `AgentProviderState` vocabulary.
+    let mut providers: Vec<Value> = Vec::new();
+    for row in &rows {
+        let provider = row
+            .bot
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|provider| !provider.is_empty())
+            .unwrap_or("opencode");
+        if providers
+            .iter()
+            .any(|entry| entry.get("id").and_then(Value::as_str) == Some(provider))
+        {
+            continue;
+        }
+        let provider_live = scopes.iter().any(|scope| {
+            rows.iter().any(|candidate| {
+                candidate.id == scope.agent_id
+                    && candidate.bot.get("provider").and_then(Value::as_str) == Some(provider)
+            })
+        });
+        let state = if provider_live || agent_state == "ready" {
+            "available"
+        } else if agent_state == "failed" {
+            "error"
+        } else if agent_state == "starting" || queued > 0 {
+            "checking"
+        } else {
+            "not-started"
+        };
+        providers.push(json!({
+            "id": truncate_chars(provider, 64),
+            "state": state,
+            "version": Value::Null,
+            "message": Value::Null,
+        }));
+    }
+    json!({
+        "phase": phase,
+        "cliVersion": Value::Null,
+        "auth": {"kind": "unknown"},
+        "providers": providers,
+        "capabilities": {
+            // Chat is available whenever a turn can run or cold-start;
+            // only a blocked (failed) agent needs setup first.
+            "chat": if phase == "blocked" { "setup-required" } else { "ready" },
+            "browser": "unavailable",
+            "computerUse": "unavailable",
+        },
+        "message": if phase == "blocked" {
+            json!("agent failed to start")
+        } else {
+            Value::Null
+        },
+        "fullAccess": true,
+    })
+}
+
 /// `{agentId, pins}` — the shape of `PinnedMessagesSnapshot`.
 async fn pinned_snapshot(ctx: &Ctx, agent_id: &str) -> Value {
     let mut pins = Vec::new();
@@ -6980,8 +7316,14 @@ async fn set_session_setting(
     mine.insert(setting_id.to_string(), value.clone());
     all.insert(agent_id.to_string(), Value::Object(mine));
     save_session_setting_overrides(ctx, &all)?;
-    let cwd = ctx.workdir.to_string_lossy().to_string();
-    if let Err(error) = ctx.acp.set_config_option(setting_id, value, &cwd).await {
+    // Apply to this agent/thread's session only (scoped config), never
+    // to whatever session another agent is using.
+    let scope = agent_scope(ctx, agent_id, None).await;
+    if let Err(error) = ctx
+        .acp
+        .set_config_option_scoped(&scope, setting_id, value)
+        .await
+    {
         eprintln!("rpc: session setting {setting_id} not applied live: {error}");
     }
     Ok(())
@@ -8622,6 +8964,14 @@ mod tests {
         // `browsing-memory-v1`, `memory-review-v1`,
         // `claude-user-setup-v1`, `shared-tables-v1`,
         // `feedback-withdraw-v1` (140 -> 145).
+        // The B4 audit (fix-2) then un-announced sixteen capabilities
+        // whose settings persist but have no consumer on this host —
+        // backup models (+effort), prompt-cache TTL (+pi), the
+        // compaction-size trio, plan-card, builtin/browsing/review
+        // memory flags, memory/task/fast-mode/speed limits and the
+        // host agent limit: 144 - 16 = 128. Their routes stay served;
+        // memories/instructions/UI folders/usage-limit stay announced
+        // (real consumers — see the array comments).
         let dir = scratch("rpc-compat-audited");
         let ctx = ctx_for(&dir);
         let frame = only_rpc_frame(
@@ -8647,8 +8997,8 @@ mod tests {
         // deliberately added or removed — update it with the audit.
         assert_eq!(
             capabilities.len(),
-            144,
-            "capability count changed (was 144): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
+            128,
+            "capability count changed (was 128): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
         );
         for name in [
             // Protocol-floor markers (no routes by design).
@@ -8660,18 +9010,21 @@ mod tests {
             "storage-v1",
             "queue-hold-v1",
             "agent-background-work-v1",
-            "agent-backup-models-v1",
-            "agent-backup-model-effort-v1",
-            "prompt-cache-ttl-v1",
-            "prompt-cache-ttl-pi-v1",
+            // B4 survivors with real consumers: memories (CRUD the app
+            // renders + turn context), instructions (workspace files
+            // the agent reads), usage-limit (switch moves the model).
+            "agent-memories-v1",
+            "agent-instructions-v1",
+            "agent-usage-limit-v1",
+            "library-folders-v1",
+            "channel-folders-v1",
+            "workflow-folders-v1",
             "routine-quiet-answers-v1",
             "channel-chats-v1",
             "channel-delete-v1",
             "channel-task-cancel-v1",
             "email-templates-v1",
             "email-signature-cards-v1",
-            "browsing-memory-v1",
-            "memory-review-v1",
             "claude-user-setup-v1",
             "shared-tables-v1",
             "feedback-withdraw-v1",
@@ -8710,6 +9063,25 @@ mod tests {
             "near-wallet-v1",
             "host-key-rotation-v1",
             "browser-secret-handoff",
+            // B4 un-announced (settings persist, no consumer; routes
+            // stay served): backup models, cache TTL/compaction sizes,
+            // plan-card, memory flags, unenforced limits.
+            "agent-backup-models-v1",
+            "agent-backup-model-effort-v1",
+            "prompt-cache-ttl-v1",
+            "prompt-cache-ttl-pi-v1",
+            "context-compaction-sizes-v1",
+            "claude-compact-window-v1",
+            "cache-expiry-compaction-v1",
+            "agent-plan-card-v1",
+            "agent-builtin-memory-v1",
+            "browsing-memory-v1",
+            "memory-review-v1",
+            "agent-memory-limit-v1",
+            "agent-task-limit-v1",
+            "agent-fast-mode-v1",
+            "agent-speed-v1",
+            "host-agent-limit-v1",
         ] {
             assert!(
                 !announced(name),
@@ -9747,12 +10119,45 @@ mod tests {
     #[tokio::test]
     async fn new_chat_refuses_while_a_turn_is_running() {
         let dir = scratch("rpc-clear-busy");
-        agent_fixture_db(&dir);
+        // Unique agent id: the queue is process-wide, and a queued
+        // delivery under a shared fixture id would block parallel
+        // tests clearing that same fixture agent.
+        let agent = format!("agent-clear-busy-{}", new_uuid());
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(&format!(
+            "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+             title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_threads VALUES ('t-busy','{agent}','Busy',NULL,\
+             '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0);\
+             INSERT INTO projection_agents VALUES ('{agent}','t-busy','opencode/x',\
+             '2026-01-01T00:00:00.000Z',0,'{{\"id\":\"{agent}\",\"threadId\":\"t-busy\"}}',0);"
+        ))
+        .expect("seed clear-busy fixture");
+        drop(conn);
         let ctx = ctx_for(&dir);
-        // Holding the turn lock is a turn in flight: clear must refuse
-        // at once (409, like compact) instead of rotating the thread
-        // and dropping the session under the running prompt.
+        // A queued delivery for THIS agent blocks the clear (409, like
+        // compact): rotating the thread would land the queued message
+        // in the fresh chat. Holding the turn lock parks the queue
+        // worker so the delivery stays queued deterministically.
         let _held_turn = ctx.turn.lock().await;
+        let posted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &format!("clear-busy-post-{}", new_uuid()),
+                    "POST",
+                    &format!("/v1/agents/{agent}/messages"),
+                    json!({"text": "ainda na fila"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(posted["result"]["status"], 202, "{posted}");
         let cleared = only_rpc_frame(
             &handle_text(
                 &ctx,
@@ -9765,7 +10170,7 @@ mod tests {
                     "payload": {
                         "method": "POST",
                         "path": "/v1/agent-context/clear",
-                        "body": {"agentId": "agent-old"},
+                        "body": {"agentId": agent},
                         "capabilities": ["capability-baseline-v1"],
                     },
                 })
@@ -9775,7 +10180,7 @@ mod tests {
         );
         assert_eq!(cleared["error"]["status"], 409, "{cleared}");
         assert_eq!(cleared["error"]["code"], "conflict", "{cleared}");
-        // Nothing rotated while the turn held the lock.
+        // Nothing rotated while the agent had queued work.
         let out = db_query(&dir, "SELECT COUNT(*) FROM projection_threads;");
         assert_eq!(out, "1");
         let _ = std::fs::remove_dir_all(&dir);
@@ -9820,6 +10225,23 @@ mod tests {
              '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z','2026-01-04T00:00:00.000Z',0,NULL,NULL,NULL,NULL);"
         ))
         .expect("seed compact fixture");
+    }
+
+    /// Poll until the agent's queue is empty (the background worker
+    /// finished the turn) — `POST .../messages` answers 202 queued at
+    /// once now (B5), so turn effects are observed after the drain.
+    async fn wait_queue_drained(agent_id: &str) {
+        for _ in 0..200 {
+            let snapshot = queue_snapshot(agent_id).await;
+            if snapshot["deliveries"]
+                .as_array()
+                .is_none_or(|deliveries| deliveries.is_empty())
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("queue for {agent_id} did not drain");
     }
 
     /// One compact-family round-trip with a fresh requestId (the
@@ -10007,9 +10429,15 @@ mod tests {
         let ctx = ctx_with_fake_agent(&dir);
         let messages_path = format!("/v1/agents/{agent}/messages");
 
-        // First turn establishes the ACP session.
+        // First turn establishes the ACP session (queued, then drained
+        // by the background worker).
         let frame = compact_frame(&ctx, &messages_path, json!({"text": "primeira pergunta"})).await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
+        assert_eq!(
+            frame["result"]["body"]["deliveries"][0]["status"], "queued",
+            "{frame}"
+        );
+        wait_queue_drained(&agent).await;
         assert!(ctx.acp.session_ready(), "session established by the turn");
 
         // Compact: 200 `{}`, the session is dropped (rotation), the
@@ -10038,6 +10466,7 @@ mod tests {
         // user's text — and only that turn.
         let frame = compact_frame(&ctx, &messages_path, json!({"text": "segunda pergunta"})).await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
+        wait_queue_drained(&agent).await;
         let prompts = fake_agent_prompts(&dir);
         assert_eq!(prompts.len(), 2, "{prompts:?}");
         assert_eq!(prompts[0], "primeira pergunta");
@@ -10065,6 +10494,7 @@ mod tests {
         );
         let frame = compact_frame(&ctx, &messages_path, json!({"text": "terceira pergunta"})).await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
+        wait_queue_drained(&agent).await;
         let prompts = fake_agent_prompts(&dir);
         assert_eq!(prompts.len(), 3, "{prompts:?}");
         assert_eq!(prompts[2], "terceira pergunta");
@@ -10082,6 +10512,7 @@ mod tests {
         // Establish the session, then compact to park a packet.
         let frame = compact_frame(&ctx, &messages_path, json!({"text": "oi"})).await;
         assert_eq!(frame["result"]["status"], 202, "{frame}");
+        wait_queue_drained(&agent).await;
         let frame =
             compact_frame(&ctx, "/v1/agent-context/compact", json!({"agentId": agent})).await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
@@ -12818,6 +13249,362 @@ mod tests {
             .expect("Agents dir")
             .collect();
         assert_eq!(workspaces.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Seed one agent row (unique id per test: the queue and the
+    /// idempotency cache are process-wide).
+    fn seed_dispatch_agent(dir: &Path, agent: &str) {
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(&format!(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('{agent}', 't-{agent}', 'opencode/x', NULL, 0, \
+             '{{\"id\":\"{agent}\",\"provider\":\"opencode\",\"model\":\"opencode/x\",\
+             \"threadId\":\"t-{agent}\",\"workspacePath\":\"/tmp/ws-{agent}\"}}', 0);"
+        ))
+        .expect("seed dispatch agent fixture");
+    }
+
+    #[tokio::test]
+    async fn message_post_answers_queued_immediately_without_running_the_turn() {
+        // B5: even with the agent idle, the post validates, enqueues and
+        // answers 202 `queued` at once; the turn belongs to the
+        // background worker. Holding the turn lock parks that worker,
+        // so "the turn has not run" is deterministic, not a race.
+        let dir = scratch("rpc-queued-immediate");
+        let agent = format!("agent-{}", new_uuid());
+        seed_dispatch_agent(&dir, &agent);
+        let ctx = ctx_for(&dir);
+        let _held_turn = ctx.turn.lock().await;
+        let request_id = format!("queued-{}", new_uuid());
+        let body = json!({"text": "oi, fila", "clientMessageId": "client-queued-1"});
+        let path = format!("/v1/agents/{agent}/messages");
+
+        let posted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&request_id, "POST", &path, body.clone()),
+            )
+            .await,
+        );
+        assert_eq!(posted["result"]["status"], 202, "{posted}");
+        let receipt = &posted["result"]["body"];
+        assert_eq!(receipt["deliveries"][0]["status"], "queued", "{posted}");
+        assert_eq!(receipt["deliveries"][0]["position"], 1, "{posted}");
+        assert_eq!(receipt["deliveries"][0]["recipientAgentId"], agent);
+        let delivery_id = receipt["deliveries"][0]["id"]
+            .as_str()
+            .expect("delivery id")
+            .to_string();
+        // The delivery is really queued (owner: the agent's queue) and
+        // no session/turn was started by the post itself.
+        let snapshot = queue_snapshot(&agent).await;
+        assert_eq!(snapshot["deliveries"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["deliveries"][0]["id"], delivery_id);
+        assert!(!ctx.acp.session_ready(), "post must not run the turn");
+
+        // Retry, same requestId+payload: the cached 202 replays, no
+        // second delivery (idempotency).
+        let replayed = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&request_id, "POST", &path, body.clone()),
+            )
+            .await,
+        );
+        assert_eq!(replayed["result"]["body"], *receipt, "{replayed}");
+        // Retry under a new requestId, same clientMessageId: the
+        // existing receipt comes back, still one delivery.
+        let retried = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(&format!("queued-retry-{}", new_uuid()), "POST", &path, body),
+            )
+            .await,
+        );
+        assert_eq!(retried["result"]["status"], 202, "{retried}");
+        assert_eq!(
+            retried["result"]["body"]["deliveries"][0]["id"], delivery_id,
+            "{retried}"
+        );
+        let snapshot = queue_snapshot(&agent).await;
+        assert_eq!(
+            snapshot["deliveries"].as_array().unwrap().len(),
+            1,
+            "retries must not duplicate the turn: {snapshot}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn message_post_validates_synchronously_before_the_202() {
+        // Invalid payloads are refused before queueing — never a 202
+        // for a message that would die inside the worker.
+        let dir = scratch("rpc-queued-validate");
+        let agent = format!("agent-{}", new_uuid());
+        seed_dispatch_agent(&dir, &agent);
+        let ctx = ctx_for(&dir);
+        let path = format!("/v1/agents/{agent}/messages");
+        for (label, body, status, code) in [
+            ("empty", json!({"text": "  "}), 400, "invalid_request"),
+            (
+                "draft",
+                json!({"text": "oi", "attachmentDraftIds": ["no-such-draft"]}),
+                400,
+                "invalid_request",
+            ),
+            (
+                "cap",
+                json!({
+                    "text": "oi",
+                    "attachmentDraftIds": (0..11).map(|i| format!("d{i}")).collect::<Vec<_>>(),
+                }),
+                400,
+                "invalid_request",
+            ),
+            (
+                "shape",
+                json!({"text": "oi", "attachmentDraftIds": [42]}),
+                400,
+                "invalid_request",
+            ),
+        ] {
+            let frame = only_rpc_frame(
+                &handle_text(
+                    &ctx,
+                    "rpc",
+                    &http_request(
+                        &format!("validate-{label}-{}", new_uuid()),
+                        "POST",
+                        &path,
+                        body,
+                    ),
+                )
+                .await,
+            );
+            assert_eq!(frame["error"]["status"], status, "{label}: {frame}");
+            assert_eq!(frame["error"]["code"], code, "{label}: {frame}");
+        }
+        // Unknown agent: 404, nothing queued under the ghost id.
+        let ghost = format!("agent-ghost-{}", new_uuid());
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &format!("validate-ghost-{}", new_uuid()),
+                    "POST",
+                    &format!("/v1/agents/{ghost}/messages"),
+                    json!({"text": "oi"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+        assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
+        let snapshot = queue_snapshot(&agent).await;
+        assert!(
+            snapshot["deliveries"].as_array().unwrap().is_empty(),
+            "invalid posts queue nothing: {snapshot}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_thread_id_never_widens_a_malformed_scope() {
+        assert_eq!(body_thread_id(&json!({})).unwrap(), None);
+        assert_eq!(body_thread_id(&Value::Null).unwrap(), None);
+        assert_eq!(
+            body_thread_id(&json!({"threadId": "t-1"})).unwrap(),
+            Some("t-1".to_string())
+        );
+        // A malformed threadId is a 400, never "cancel every thread".
+        for body in [
+            json!({"threadId": ""}),
+            json!({"threadId": 42}),
+            json!({"threadId": "bad id"}),
+        ] {
+            let err = body_thread_id(&body).unwrap_err();
+            assert_eq!(err.status, 400, "{body}");
+            assert_eq!(err.code, "invalid_request", "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_targets_only_the_named_agent_scope() {
+        // B2: interrupt resolves the named agent (404 for a ghost, like
+        // the Bun `requireListedAgent`), validates the optional thread
+        // scope, and cancels through `cancel_scope` — with no live
+        // session it honestly reports `cancelled=false` instead of
+        // touching whatever session another agent holds.
+        let dir = scratch("rpc-interrupt-scope");
+        let agent = format!("agent-{}", new_uuid());
+        seed_dispatch_agent(&dir, &agent);
+        let ctx = ctx_for(&dir);
+        let path = format!("/v1/agents/{agent}/interrupt");
+
+        let frame = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &format!("interrupt-{}", new_uuid()),
+                    "POST",
+                    &path,
+                    json!({"turnId": "turn-1", "threadId": format!("t-{agent}")}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        assert_eq!(frame["result"]["body"]["ok"], true, "{frame}");
+        assert_eq!(frame["result"]["body"]["cancelled"], false, "{frame}");
+
+        let bad_thread = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &format!("interrupt-bad-{}", new_uuid()),
+                    "POST",
+                    &path,
+                    json!({"threadId": "bad id"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(bad_thread["error"]["status"], 400, "{bad_thread}");
+
+        let ghost = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &format!("interrupt-ghost-{}", new_uuid()),
+                    "POST",
+                    &format!("/v1/agents/agent-ghost-{}/interrupt", new_uuid()),
+                    json!({"turnId": "turn-1"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(ghost["error"]["status"], 404, "{ghost}");
+        assert_eq!(ghost["error"]["code"], "agent_not_found", "{ghost}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_phase_derives_from_live_facts() {
+        assert_eq!(status_phase("idle", 1, 0, 0), "ready");
+        assert_eq!(status_phase("idle", 0, 1, 0), "ready");
+        assert_eq!(status_phase("idle", 0, 0, 2), "starting");
+        assert_eq!(status_phase("failed", 0, 0, 0), "blocked");
+        assert_eq!(status_phase("starting", 0, 0, 0), "starting");
+        assert_eq!(status_phase("ready", 0, 0, 0), "ready");
+        assert_eq!(status_phase("idle", 0, 0, 0), "idle");
+    }
+
+    #[tokio::test]
+    async fn agents_status_reflects_rows_queue_and_scopes() {
+        // Real status: the provider roster comes from the persisted
+        // agent row, the phase from the queue/scopes — a queued
+        // delivery flips idle -> starting with no session live.
+        let dir = scratch("rpc-agents-status");
+        let agent = format!("agent-{}", new_uuid());
+        seed_dispatch_agent(&dir, &agent);
+        // Warm-up off so the lifecycle state is deterministically idle.
+        let ctx = Ctx {
+            acp: Arc::new(Acp::new_with_config(
+                "/nonexistent-acp-agent".to_string(),
+                false,
+                None,
+            )),
+            workdir: dir.clone(),
+            user_data: dir.clone(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(openbot_core::files::Store::new(&dir)),
+        };
+        let status = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &format!("status-{}", new_uuid()),
+                    "GET",
+                    "/v1/agents/status",
+                    Value::Null,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(status["result"]["status"], 200, "{status}");
+        let body = &status["result"]["body"];
+        assert_eq!(body["phase"], "idle", "{status}");
+        assert_eq!(body["capabilities"]["chat"], "ready", "{status}");
+        assert_eq!(body["capabilities"]["browser"], "unavailable");
+        assert_eq!(body["fullAccess"], true);
+        assert_eq!(body["providers"][0]["id"], "opencode", "{status}");
+        assert_eq!(body["providers"][0]["state"], "not-started", "{status}");
+
+        // Queue work for the agent (worker parked on the held lock):
+        // phase and provider state move with the queue, not a constant.
+        let _held_turn = ctx.turn.lock().await;
+        let posted = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &format!("status-post-{}", new_uuid()),
+                    "POST",
+                    &format!("/v1/agents/{agent}/messages"),
+                    json!({"text": "acorda"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(posted["result"]["status"], 202, "{posted}");
+        let status = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    &format!("status-queued-{}", new_uuid()),
+                    "GET",
+                    "/v1/agents/status",
+                    Value::Null,
+                ),
+            )
+            .await,
+        );
+        let body = &status["result"]["body"];
+        assert_eq!(body["phase"], "starting", "{status}");
+        assert_eq!(body["providers"][0]["state"], "checking", "{status}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_scope_uses_the_persisted_workspace_and_stable_fingerprint() {
+        let dir = scratch("rpc-agent-scope");
+        let agent = format!("agent-{}", new_uuid());
+        seed_dispatch_agent(&dir, &agent);
+        let ctx = ctx_for(&dir);
+        let scope = agent_scope(&ctx, &agent, None).await;
+        assert_eq!(scope.agent_id, agent);
+        assert_eq!(scope.thread_id, format!("t-{agent}"));
+        assert_eq!(scope.cwd, format!("/tmp/ws-{agent}"));
+        assert_eq!(scope.context_fingerprint.len(), 16);
+        // Deterministic for the same inputs; a named thread scopes to it.
+        let again = agent_scope(&ctx, &agent, None).await;
+        assert_eq!(again.context_fingerprint, scope.context_fingerprint);
+        let other_thread = agent_scope(&ctx, &agent, Some("t-other")).await;
+        assert_eq!(other_thread.thread_id, "t-other");
+        assert_ne!(other_thread.context_fingerprint, scope.context_fingerprint);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

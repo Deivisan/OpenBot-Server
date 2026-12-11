@@ -20,6 +20,13 @@
 //! snapshot and the switch route only moves the agent's model (clearing any
 //! stored hold), mirroring the Bun `leaveUsageLimit` move.
 //!
+//! Announcement honesty (B4 audit): only `agent-usage-limit-v1` is
+//! announced — its switch route really moves the agent's model. The
+//! memory/task/fast-mode/speed settings persisted here have no
+//! enforcement consumer on this host yet, so their capabilities are
+//! deliberately NOT announced in `/v1/compatibility` (routes stay
+//! served); announcing them would show a toggle that does nothing.
+//!
 //! `agent-speed-v1`'s `/v1/agent-speed/models` route already lived in
 //! `rpc.rs` before this module; only its settings pair is added here, reusing
 //! the same stored `fastMode`/`ultrafast` pair the fast-mode routes edit
@@ -448,8 +455,13 @@ pub async fn usage_limit_switch(ctx: &Ctx, body: &Value) -> Result<Value, RpcErr
         format!("{provider}/{model}")
     };
     update_agent_runtime(ctx, &agent_id, provider, &combined, Some(effort)).await?;
-    let cwd = ctx.workdir.to_string_lossy().to_string();
-    let _ = ctx.acp.set_model(&combined, &cwd).await;
+    // Apply to this agent/thread's live session only (scoped model);
+    // the persisted row above is what the next turn reads, so a
+    // live-apply failure must not fail the switch.
+    let scope = crate::rpc::agent_scope(ctx, &agent_id, None).await;
+    if let Err(error) = ctx.acp.set_model_scoped(&scope, &combined).await {
+        eprintln!("limits: usage-limit model not applied live: {error}");
+    }
     // Moving models leaves the usage limit behind (Bun: `leaveUsageLimit`).
     let mut limits = load_limits(&ctx.user_data);
     if let Some(entry) = agent_entry_mut(&mut limits, &agent_id).as_object_mut() {
