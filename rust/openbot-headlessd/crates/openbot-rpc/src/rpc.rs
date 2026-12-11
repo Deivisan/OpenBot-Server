@@ -12528,7 +12528,7 @@ mod tests {
         let held = ctx.turn.clone().lock_owned().await;
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            run_queued_turn(&ctx, "agent-deadline", &json!({"text": "hi"}), 0, 0),
+            run_queued_turn(&ctx, "agent-deadline", &json!({"text": "hi"}), Some(0), 0),
         )
         .await
         .expect("the deadline path must not hang");

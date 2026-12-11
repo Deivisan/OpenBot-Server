@@ -279,7 +279,7 @@ pub async fn stop(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .unwrap_or_default();
     let meta = load_thread_meta(ctx, &agent_id, thread_id).await;
     if meta.active_turn_id.is_some() {
-        let cancelled = ctx.acp.cancel().await;
+        let cancelled = ctx.acp.cancel_scope(&agent_id, Some(thread_id)).await;
         eprintln!("rpc: task stop cancelled={cancelled}");
     }
     Ok(json!({}))
@@ -360,8 +360,16 @@ async fn dispatch_task_message(
     agent_id: &str,
     message_body: &Value,
 ) -> Result<(Value, Vec<(String, openbot_signal::signal::Payload)>), RpcError> {
+    // Idle means nothing queued for this agent and no turn running on
+    // its current thread lane; other agents' turns never block this
+    // one (scoped sessions + gates in `send_chat`).
+    let thread_id = resolve_thread(ctx, agent_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| agent_id.to_string());
     let idle =
-        !openbot_queue::queue::is_busy(agent_id).await && matches!(ctx.turn.try_lock(), Ok(_guard));
+        !openbot_queue::queue::is_busy(agent_id).await && !thread_lane_busy(agent_id, &thread_id);
     if idle {
         let sent = send_chat(ctx, "", agent_id, message_body, false).await?;
         let receipt = json!({

@@ -135,7 +135,7 @@ pub async fn stop(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let rows = sqlite_json_rows(
         ctx,
         &format!(
-            "SELECT run_id, routine_id, status FROM projection_routine_runs \
+            "SELECT run_id, routine_id, agent_id, status FROM projection_routine_runs \
              WHERE run_id = {run} LIMIT 1;",
             run = sql_lit(&run_id),
         ),
@@ -153,7 +153,10 @@ pub async fn stop(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .is_some_and(|status| ACTIVE_RUN_STATUSES.contains(&status));
     if active {
-        let cancelled = ctx.acp.cancel().await;
+        // Cancel only this routine's agent (all its threads: the run
+        // row does not name one), never another agent's turn.
+        let agent_id = row.get("agent_id").and_then(Value::as_str).unwrap_or("");
+        let cancelled = ctx.acp.cancel_scope(agent_id, None).await;
         eprintln!("rpc: routine run stop cancelled={cancelled}");
     }
     Ok(json!({}))

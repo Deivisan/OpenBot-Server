@@ -7,54 +7,15 @@
 //! call `ensure_queue_worker` / `queue_changed_frames` and cannot depend
 //! on the dispatcher crate).
 //!
-//! Deadline semantics (`run_queued_turn`): the ACP session is shared by
-//! every agent, so `cancel()` / `shutdown_now()` are global — they hit
-//! whoever currently owns the turn lock, not necessarily this entry. A
-//! turn that expires still queued on the lock (or in `send_chat`'s
-//! pre-lock work) is therefore aborted and awaited WITHOUT touching
-//! the ACP; only a turn that acquired the lock (flag set inside
-//! `send_chat_marking_turn_acquired`) is cancelled, then killed if it
-//! does not unwind within the grace. A turn task that has already
-//! finished — returned or panicked — by the time the deadline expires
-//! is harvested as-is and the ACP is not touched either: its lock is
-//! already released, so a global cancel/kill could only hit the next
-//! turn. The same check is repeated after the cancel grace expires,
-//! immediately before the synchronous `shutdown_now()`, and a join
-//! error (panic) inside the grace is harvested, never killed over.
-//!
-//! Residual race (queued path), precisely: the flag is read once at
-//! expiry and the abort is issued immediately after, with no await in
-//! between, but a multi-thread runtime can still run the turn task
-//! concurrently in that window. If it acquires the lock there, the
-//! abort lands at its next await point — before the prompt in
-//! practice, because model resolution and the user-message persist
-//! (both awaited) sit between the lock and `prompt` — yet a prompt
-//! dispatched in that window would be orphaned: we deliberately do
-//! not cancel after the abort, because by then the lock may already
-//! belong to the next turn and a cancel would sabotage it instead.
-//! Closing the window for good needs the deadline inside `send_chat`
-//! (core), not here.
-//!
-//! Residual race (lock-owning path), precisely: `is_finished` is
-//! checked before `cancel()` and again after the grace, but
-//! check-then-act is not atomic against the task completing on
-//! another thread. The task can finish just after the check, release
-//! the lock, and the next turn can acquire it and dispatch its prompt
-//! before the cancel notice lands — `cancel().await` spans the stdin
-//! write plus the pending-request replies, so that window is as wide
-//! as the write. (Abandoning the cancel future when the task finishes
-//! mid-write is not an option: a partial `session/cancel` line left
-//! in the agent's stdin would corrupt the next frame.) The kill
-//! window is far narrower — no await sits between the post-grace
-//! `is_finished` recheck and the synchronous `shutdown_now()` — but
-//! it is the same shape, and "task alive" is itself only an
-//! approximation of "task owns the lock": between `send_chat`
-//! dropping its turn guard and the task being marked finished, the
-//! next turn may already hold the lock while `is_finished` still
-//! reads false. So a cancel/kill can still, rarely, land on the next
-//! turn. Closing this for good needs an ownership/generation check
-//! inside the ACP `cancel`/`shutdown_now` themselves (core), or the
-//! deadline inside `send_chat`; neither is reachable from this crate.
+//! Deadline semantics (`run_queued_turn`): there is no host-side turn
+//! ceiling. Only an explicit per-turn timeout in the queued body
+//! creates a worker deadline (doubled, so the prompt's own timeout
+//! and one transport retry can unwind first); without one the turn
+//! runs to completion however long it takes. On expiry the cancel is
+//! scoped to this agent/thread (`cancel_scope`) and the agent process
+//! is never killed — other scopes share it. A turn that expires
+//! before acquiring its gates is aborted without touching the ACP,
+//! and a task already finished at expiry is harvested as-is.
 //!
 //! `spawn_blocking` resurrection, precisely: abort+await bounds the
 //! async turn task, but work already handed to `spawn_blocking`
@@ -75,7 +36,7 @@ use std::sync::Arc;
 
 use openbot_core::{
     emit_event, event_frame, frame_turn_id, resolve_thread, send_chat_marking_turn_acquired, Ctx,
-    RpcError, SentChat, DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S,
+    RpcError, SentChat, MAX_TIMEOUT_S,
 };
 use openbot_signal::signal::Payload;
 use openbot_signal::text_frames::text_frames;
@@ -118,16 +79,18 @@ impl Drop for QueueWorkerGuard {
     }
 }
 
-pub fn queued_turn_timeout_s(body: &Value) -> u64 {
-    let per_turn = body
-        .get("timeout_s")
+/// Worker deadline for one queued turn: only an explicit per-turn
+/// timeout in the body creates one (doubled, so the prompt's own
+/// timeout plus a transport retry can unwind first). Without an
+/// explicit timeout there is no deadline at all — a long or queued
+/// turn is never killed by a host-side ceiling.
+pub fn queued_turn_timeout_s(body: &Value) -> Option<u64> {
+    body.get("timeout_s")
         .or_else(|| body.get("timeout"))
         .or_else(|| body.get("timeoutSec"))
         .and_then(Value::as_u64)
         .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_TIMEOUT_S)
-        .min(MAX_TIMEOUT_S);
-    per_turn.saturating_mul(2)
+        .map(|value| value.min(MAX_TIMEOUT_S).saturating_mul(2))
 }
 
 pub fn drain_reported_turn_id(
@@ -248,7 +211,7 @@ pub async fn run_queued_turn(
     ctx: &Ctx,
     agent: &str,
     body: &Value,
-    deadline_s: u64,
+    deadline_s: Option<u64>,
     grace_s: u64,
 ) -> QueuedTurn {
     // Set inside `send_chat` the moment this turn acquires the shared
@@ -265,8 +228,24 @@ pub async fn run_queued_turn(
                 .await
         })
     };
+    let Some(deadline_s) = deadline_s else {
+        // No explicit timeout: no deadline, the turn runs to its own
+        // completion however long it takes.
+        return harvest(task.await);
+    };
+    // Expiry cancels only this agent/thread scope, never another
+    // agent's turn on the shared process.
+    let thread_id = body
+        .get("threadId")
+        .and_then(Value::as_str)
+        .filter(|thread| !thread.is_empty())
+        .map(str::to_string);
+    let thread_id = match thread_id {
+        Some(thread) => Some(thread),
+        None => resolve_thread(ctx, agent).await.ok().flatten(),
+    };
     let acp_cancel = ctx.acp.clone();
-    let acp_shutdown = ctx.acp.clone();
+    let agent_owned = agent.to_string();
     run_turn_task(
         task,
         &turn_acquired,
@@ -274,11 +253,17 @@ pub async fn run_queued_turn(
         std::time::Duration::from_secs(grace_s),
         move || {
             let acp = acp_cancel.clone();
+            let agent = agent_owned.clone();
+            let thread = thread_id.clone();
             async move {
-                let _ = acp.cancel().await;
+                let _ = acp.cancel_scope(&agent, thread.as_deref()).await;
             }
         },
-        move || acp_shutdown.shutdown_now(),
+        // No process kill: other scopes share the agent process. The
+        // scoped cancel above plus aborting this turn task is the
+        // whole teardown; dropping the prompt future cancels its
+        // session turn in the ACP pool.
+        || {},
     )
     .await
 }
@@ -490,14 +475,10 @@ pub async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
                 std::mem::forget(guard);
                 break;
             };
-            // Wait for the turn lock before marking the entry running so
-            // the snapshot never shows `running` for a turn still queued
-            // behind another agent's. `send_chat` re-acquires the same
-            // lock itself; the brief release here is safe because new
-            // posts see the busy queue and enqueue behind this worker.
-            {
-                let _turn_guard = ctx.turn.lock().await;
-            }
+            // No global turn lock to wait on: `send_chat`'s scoped
+            // gates serialise this agent/thread and bound host-wide
+            // concurrency, so the entry is claimed as soon as the
+            // worker picks it up.
             if !crate::queue::mark_running(&agent, &entry.id).await {
                 continue;
             }

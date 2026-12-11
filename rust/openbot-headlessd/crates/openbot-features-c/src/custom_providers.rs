@@ -502,13 +502,19 @@ async fn restart_after_save(ctx: &Ctx) -> &'static str {
     if !ctx.acp.session_ready() {
         return "not-running";
     }
-    match ctx.turn.try_lock() {
-        Ok(_guard) => {
-            ctx.acp.reset_session().await;
-            "restarted"
-        }
-        Err(_) => "skipped-busy",
+    if ctx.acp.has_active_turns() {
+        return "skipped-busy";
     }
+    // A provider config change affects every session: reset each
+    // scoped session (plus the legacy default scope) so the next
+    // turn on any agent/thread picks the new config up.
+    for scope in ctx.acp.active_scopes() {
+        ctx.acp
+            .reset_scope(&scope.agent_id, Some(&scope.thread_id))
+            .await;
+    }
+    ctx.acp.reset_session().await;
+    "restarted"
 }
 
 /// Codec-shaped answer: the custom providers for one variant, as a bare

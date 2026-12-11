@@ -694,6 +694,15 @@ impl Acp {
     /// used this for "the agent is up"; with the pool it stays true
     /// while at least one scope's session lives, even if the default
     /// scope was reset.
+    /// Whether any scoped turn is prompting right now (any scope).
+    pub fn has_active_turns(&self) -> bool {
+        self.inner
+            .active_turns_by_session
+            .lock()
+            .map(|turns| !turns.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn session_ready(&self) -> bool {
         self.inner
             .sessions
