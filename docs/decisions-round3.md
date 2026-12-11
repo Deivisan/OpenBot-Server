@@ -301,3 +301,123 @@ R3-B2 and R3-B5 (no code change), R3-C2/C4/C5 (deferred / out of scope),
 R3-F2 (explicit future-round item), R3-E6–E8 (test execution, Fase 3).
 R3-E4/E5 (crate-README stale figure, round-2 surfaces table check) are
 addressed by the FX9 docs patch, not by a code commit.
+
+## Adendo (2026-12-11) — leva de código 100%
+
+Este adendo registra as decisões e os fatos da leva de código 100% da
+rodada 3. Ele não reescreve as decisões originais acima: onde uma premissa
+anterior caiu, o adendo diz isso explicitamente e vale a partir daqui.
+
+### R3-A16 — Mudança de diretriz: código 100% sem compilar aqui
+
+Diretriz do dono em 2026-12-11: parar de iterar CI e terminar o código.
+A compilação por partes via CI deixa de ser bloqueador; o código é
+escrito 100% sem compilar neste ambiente, e a compilação passa a ser
+feita pelo dono no PC, guiada pelo handoff em `docs/compile-handoff.md`.
+Consequência prática: correções que só a compilação revela ficam para a
+passada no PC, e nenhuma lane desta leva deve gastar ciclo esperando CI
+verde para avançar a escrita.
+
+### R3-A17 — Context-compact e side-question: premissas de R3-A7/R3-B2 caíram
+
+As premissas que mantinham `context-compact-v1` em 400 honesto (R3-A7) e
+o side-question fora do port (R3-B2) não se sustentam:
+
+- **Context-compact** é um handoff host-side: rotacionar a sessão e
+  semear a nova com o histórico renderizado a partir do banco, com
+  orçamento de 32k caracteres. Não exige compactador sobre sessão de
+  provider. A rota `compact-task` responde sempre 409 para o opencode.
+- **Side-question** é um segundo processo `opencode acp` descartável,
+  tool-less, com permission deny e cancel ao fim. Não polui a sessão
+  compartilhada nem persiste na conversa.
+
+Ambos são implementáveis de verdade com o que o host já tem; deixam de
+ser lacuna de fidelidade conhecida e entram como implementação real.
+
+### R3-A18 — Instance-transfer: summary e export v1 servidos, sem anunciar; import continua fora
+
+Revisão parcial de R3-A10–R3-A12, só na parte de leitura:
+
+- `summary` é servido, mas **não anunciado**, com contagens reais do
+  banco — nada de número inventado.
+- `export` v1 é servido sem settings: `includeSettings: true` responde
+  400 por request (a recusa é da requisição, não da capability),
+  `shared` e `userData` ficam fora do pacote, há teto de 100 MiB e a
+  capability continua sem anúncio.
+- `import`, `apply`, chunks e full-copy continuam fora. O `apply` é um
+  merge aditivo e irreversível de settings/shared: só entra com decisão
+  explícita do dono, como já dizia R3-A10.
+
+### R3-A19 — Segredos no export de workflow: coleta na hora do export
+
+Em vez de um registry global de segredos, a coleta acontece no momento
+do export, varrendo as fontes onde segredo pode estar salvo: apiKeys,
+headers, MCP, environment de provider e proxy. Se qualquer segredo
+salvo aparecer no pacote, o export é recusado. Resíduo conhecido e
+aceito por ora: o machine token vive em memória e não é coberto por
+essa coleta.
+
+### R3-A20 — Correções de robustez da leva
+
+- Worker: abort + await em vez de timeout-com-abandono — a task
+  detachada ressuscitava o agente depois da falha reportada (mesma
+  família de R3-D2/W10, agora no worker).
+- Mutex envenenado: recupera o guard com rollback, em vez de propagar
+  o veneno para os próximos chamadores.
+- Chunk-sink com guard por geração: chunk de geração velha não escreve
+  no sink da geração atual.
+- Migração preguiçosa da seção legada `media-approval-muted` para a
+  fonte única de R3-C3, na primeira leitura, sem passo de migração
+  separado.
+- Isolamento dos testes de QUEUES por namespace, para um teste não
+  enxergar fila de outro.
+- Guard de capabilities fail-loud sem `--protocol`: sem o protocolo,
+  o guard falha alto em vez de passar em silêncio.
+- Os 31 spawns da CLI `sqlite3` que restavam em testes (item R3-F2,
+  antes fora da rodada) foram convertidos para rusqlite.
+- Texto falso de `#[path]` removido de 55 arquivos, onde o atributo
+  citado em comentário não correspondia ao código.
+
+### R3-A21 — D9 routine-check mantido fora: sem produtor/setter
+
+O routine-check (R3-C2) continua fora, agora com o bloqueador nomeado:
+não há produtor nem setter no host. O único setter é a routine tool do
+agente, e o host não expõe tools do agente via MCP — o `session/new`
+sobe com `mcpServers: []`. O desbloqueador é expor as tools do agente
+via MCP. É o mesmo bloqueador do produtor de agent-waits:
+`await_event`, `close_wait` e `list_waits` são tools do agente no Bun,
+e sem esse canal o host não tem quem produza os waits.
+
+### R3-A22 — Superfícies honest-400 restantes, explicitadas
+
+O que continua 400 honesto e sem anúncio, cada um pelo seu motivo:
+
+- `near-wallet-v1` (R3-A6): exige SDK, partner key e passkey.
+- `host-key-rotation-v1` (R3-A8): sem keystore; e a rotação invalida o
+  pareamento Signal.
+- `browser-secret-handoff` (R3-A9): sem engine de navegador, nunca há
+  pedido pendente.
+- `telegram` e `watch` (R3-A13–R3-A15): camada relay, não Team API.
+- Conectores: 400 como o Bun headless (R3-B1/D1), checado antes de ler
+  o body.
+- Demais superfícies sem produtor ou sem segredo: registradas nos
+  headers dos respectivos módulos, que são a fonte do motivo de cada
+  uma.
+
+Nenhuma dessas superfícies é anunciada: vale a regra de R3-B3, anunciar
+exatamente o que tem produtor.
+
+### R3-A23 — Perguntas abertas ao dono
+
+1. Keystore e rotação de chave (R3-A8/R3-A22): o dono quer keystore?
+   Onde guardar a chave nova, sabendo que a rotação invalida o
+   pareamento Signal?
+2. Import de instance-transfer (R3-A18): o `apply` entra? Com qual
+   estratégia de backup antes do merge irreversível?
+3. Wallet, watch e telegram entram no roadmap do host, ou ficam fora
+   por decisão de produto?
+4. Tools do agente via MCP (R3-A21): expor esse canal desbloqueia o
+   routine-check e o produtor de agent-waits — vale o investimento?
+5. `rust-crate.yml`: push-markers ou dispatch na branch default?
+6. D1 (R3-B1): carve-out dos conectores só com evidência de retry
+   agressivo no aparelho; sem evidência, o 400 fica.
