@@ -158,3 +158,14 @@ func TestEmitConversationOnCompletionGuards(t *testing.T) {
 		t.Fatalf("calls=%d logs=%v, want 0 calls and 1 log", len(emitter.calls), logs)
 	}
 }
+func TestPlanConversationSkipsPeersWithCompleteSyncUpdate(t *testing.T) {
+	meta := &teamapi.SyncChangesMessage{Collection: teamapi.SyncConversationMetaName("agent-1"), Synced: true}
+	log := &teamapi.SyncLogChangesMessage{Log: teamapi.SyncAgentMessagesLogName("agent-1"), Synced: true}
+	recipients := conversationSyncRecipients(map[string][]teamapi.SyncServerMessage{
+		"both": {meta, log}, "meta-only": {meta}, "log-only": {log},
+		"unrelated": {meta, &teamapi.SyncLogChangesMessage{Log: teamapi.SyncAgentMessagesLogName("agent-2"), Synced: true}},
+	}, "agent-1")
+	if len(recipients) != 1 || !recipients["both"] {
+		t.Fatalf("sync recipients = %v, want only the complete subscription", recipients)
+	}
+}

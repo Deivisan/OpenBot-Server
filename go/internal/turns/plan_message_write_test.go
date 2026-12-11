@@ -6,20 +6,16 @@ import (
 	"testing"
 )
 
-// TestPersistPlanMessageNotifiesPerChange pins the live-visibility
-// contract (device bug 2026-12-11): a changed checklist upserts and
-// fires ONE sync notify so peers reload the page mid-turn and watch
-// items flip one by one; an identical re-write (Rodin repeats pending
-// updates) is deduped — no upsert, no notify. The dedupe entry is
-// dropped when the turn finishes.
+// Structured progress can change without changing the checklist
+// text. Identical provider repeats must not republish the plan.
 func TestPersistPlanMessageNotifiesPerChange(t *testing.T) {
 	s := testStore(t)
 	d, _ := newTestDriver(t, s, "")
 	notifies := 0
 	d.AttachSyncMessageAppendedHook(func(agentID string) { notifies++ })
-	invalidated := 0
-	d.AttachPlanInvalidatedHook(func(agentID, threadID string) {
-		invalidated++
+	published := 0
+	d.AttachPlanChangedHook(func(agentID, threadID string) {
+		published++
 		if agentID != "a1" || threadID != "th-plan-live" {
 			t.Fatalf("hook args = %q %q, want a1 th-plan-live", agentID, threadID)
 		}
@@ -28,26 +24,26 @@ func TestPersistPlanMessageNotifiesPerChange(t *testing.T) {
 
 	stepsOpen := []AgentEventsPlanStep{
 		{Text: "Preparar", Status: "completed"},
-		{Text: "Executar", Status: "inProgress"},
+		{Text: "Executar", Status: "pending"},
 	}
 	d.persistPlanMessage(rec, stepsOpen)
 	d.persistPlanMessage(rec, stepsOpen) // identical: deduped
-	if notifies != 1 {
-		t.Fatalf("notifies after duplicate writes = %d, want 1", notifies)
+	if published != 1 || notifies != 0 {
+		t.Fatalf("after duplicate writes: %d publications, %d generic notifies, want 1 and 0", published, notifies)
 	}
-	if invalidated != 1 {
-		t.Fatalf("plan-invalidated hooks after duplicate writes = %d, want 1", invalidated)
+	stepsOpen[1].Status = "inProgress" // same text, different live highlight
+	d.persistPlanMessage(rec, stepsOpen)
+	row, err := s.MessageRow(context.Background(), rec.threadID, rec.id+":plan")
+	if err != nil || row == nil || !strings.Contains(row.MessageJSON, `"status":"inProgress"`) {
+		t.Fatalf("active step was not persisted: row=%+v err=%v", row, err)
 	}
 	stepsDone := []AgentEventsPlanStep{
 		{Text: "Preparar", Status: "completed"},
 		{Text: "Executar", Status: "completed"},
 	}
 	d.persistPlanMessage(rec, stepsDone)
-	if notifies != 2 {
-		t.Fatalf("notifies after change = %d, want 2", notifies)
-	}
-	if invalidated != 2 {
-		t.Fatalf("plan-invalidated hooks after change = %d, want 2", invalidated)
+	if published != 3 || notifies != 0 {
+		t.Fatalf("after status changes: %d publications, %d generic notifies, want 3 and 0", published, notifies)
 	}
 	rows, err := s.ListMessages(context.Background(), "th-plan-live", nil, 10)
 	if err != nil {
@@ -78,8 +74,8 @@ func TestPersistPlanMessageNotifiesPerChange(t *testing.T) {
 		}
 	}
 	d.persistPlanMessage(rec, stepsDone)
-	if notifies != 3 {
-		t.Fatalf("notifies after finish+rewrite = %d, want 3", notifies)
+	if published != 4 || notifies != 0 {
+		t.Fatalf("after finish+rewrite: %d publications, %d generic notifies, want 4 and 0", published, notifies)
 	}
 }
 

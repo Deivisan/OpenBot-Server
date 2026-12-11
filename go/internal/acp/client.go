@@ -101,6 +101,7 @@ type Client struct {
 	lastErr      *string
 	sink         func(string)
 	thoughtSink  func(string)
+	planSink     func([]PlanEntry)
 	toolCallSink func(ToolCallUpdate)
 	// lastPromptUsage is the decoded session/prompt answer map of
 	// the last prompt (usage/cost/stopReason), cleared at the start
@@ -189,6 +190,19 @@ func (c *Client) SetThoughtSink(sink func(string)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.thoughtSink = sink
+}
+
+// PlanEntry is one step from an ACP session/update plan notification.
+type PlanEntry struct {
+	Content string `json:"content"`
+	Status  string `json:"status"`
+}
+
+// SetPlanSink attaches the current turn's sink for native ACP plan updates.
+func (c *Client) SetPlanSink(sink func([]PlanEntry)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.planSink = sink
 }
 
 // SetError records the last agent error (nil clears it).
@@ -514,7 +528,8 @@ func (c *Client) dispatch(msg wireMessage) {
 func (c *Client) handleSessionUpdate(params json.RawMessage) {
 	var update struct {
 		Update struct {
-			SessionUpdate string `json:"sessionUpdate"`
+			SessionUpdate string          `json:"sessionUpdate"`
+			Entries       json.RawMessage `json:"entries"`
 			Content       struct {
 				Text string `json:"text"`
 			} `json:"content"`
@@ -524,6 +539,26 @@ func (c *Client) handleSessionUpdate(params json.RawMessage) {
 		return
 	}
 	kind := update.Update.SessionUpdate
+	if kind == "plan" {
+		c.mu.Lock()
+		sink := c.planSink
+		c.mu.Unlock()
+		if sink != nil {
+			var rawEntries []json.RawMessage
+			if err := json.Unmarshal(update.Update.Entries, &rawEntries); err != nil {
+				return
+			}
+			entries := make([]PlanEntry, 0, len(rawEntries))
+			for _, raw := range rawEntries {
+				var entry PlanEntry
+				if json.Unmarshal(raw, &entry) == nil && entry.Content != "" {
+					entries = append(entries, entry)
+				}
+			}
+			sink(entries)
+		}
+		return
+	}
 	if upd, ok := ParseToolCallUpdate(params); ok {
 		c.forwardToolCallUpdate(upd)
 	}

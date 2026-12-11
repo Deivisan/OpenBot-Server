@@ -84,6 +84,12 @@ func (g *Glue) EmitMap(payload map[string]any) {
 // queue-changed fan-out uses it for the hold/welcome projections
 // (teamapi.WireQueueChangedForPeer / WireQueueEventWelcomeForPeer).
 func (g *Glue) EmitMapForPeers(payload map[string]any, project func(map[string]any, teamapi.PeerContext) map[string]any) {
+	g.EmitMapForPeersExcept(payload, nil, project)
+}
+
+// EmitMapForPeersExcept omits connections that already received the update
+// over a subscription. The exclusion keys are transport peer IDs.
+func (g *Glue) EmitMapForPeersExcept(payload map[string]any, skip map[string]bool, project func(map[string]any, teamapi.PeerContext) map[string]any) {
 	type target struct {
 		id   string
 		peer teamapi.PeerContext
@@ -91,7 +97,7 @@ func (g *Glue) EmitMapForPeers(payload map[string]any, project func(map[string]a
 	g.mu.Lock()
 	targets := make([]target, 0, len(g.peers))
 	for id, p := range g.peers {
-		if !p.authenticated {
+		if !p.authenticated || skip[id] {
 			continue
 		}
 		targets = append(targets, target{id, teamapi.PeerContext{

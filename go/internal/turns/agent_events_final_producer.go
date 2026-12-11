@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,11 +41,8 @@ import (
 //     (acp.ToolCallUpdate.RawOutput), so the producer is real today:
 //     AgentEventsFinalPlanFromToolUpdate is the port, fed by
 //     ObserveAgentEventsFinalToolCall into the tracker's existing
-//     SetPlan slot (agent_events.go). The sessionUpdate=="plan"
-//     entry form (acp-client.ts:4169) is NOT surfaced by this host's
-//     ACP client (handleSessionUpdate only forwards tool calls), so
-//     only the todowrite form feeds plans here — documented, not
-//     fabricated.
+//     SetPlan slot (agent_events.go). Native ACP session/update plan
+//     notifications feed the same path.
 //   - Active/failed/subagent turns and queue work are read straight
 //     from driver state (the Bun snapshot sources ConversationRuntime
 //     .loadedSnapshot.activeTurnId, TurnLifecycle.failedTurns /
@@ -102,7 +100,7 @@ func AgentEventsFinalPlanFromToolUpdate(upd acp.ToolCallUpdate) ([]AgentEventsPl
 	if !ok {
 		return nil, false
 	}
-	steps := make([]AgentEventsPlanStep, 0, len(todos))
+	steps := make([]AgentEventsPlanStep, 0, min(len(todos), 100))
 	for _, entry := range todos {
 		record, isRecord := entry.(map[string]any)
 		if !isRecord {
@@ -115,11 +113,7 @@ func AgentEventsFinalPlanFromToolUpdate(upd acp.ToolCallUpdate) ([]AgentEventsPl
 		if !isString {
 			continue
 		}
-		steps = append(steps, AgentEventsPlanStep{
-			ID:     itoa(len(steps)),
-			Text:   content,
-			Status: agentEventsFinalPlanStatus(record["status"]),
-		})
+		steps = appendAgentEventsPlanStep(steps, content, record["status"])
 	}
 	if len(steps) == 0 {
 		return nil, false
@@ -161,16 +155,17 @@ func agentEventsFinalPlanStatus(value any) string {
 	}
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+func appendAgentEventsPlanStep(steps []AgentEventsPlanStep, content string, status any) []AgentEventsPlanStep {
+	if len(steps) >= 100 {
+		return steps
 	}
-	digits := []byte{}
-	for n > 0 {
-		digits = append([]byte{byte('0' + n%10)}, digits...)
-		n /= 10
+	text := uiBlockTruncateUTF16(strings.Join(strings.Fields(content), " "), 2000)
+	if text == "" {
+		return steps
 	}
-	return string(digits)
+	return append(steps, AgentEventsPlanStep{
+		ID: strconv.Itoa(len(steps)), Text: text, Status: agentEventsFinalPlanStatus(status),
+	})
 }
 
 // ObserveFinalPlanTool folds one ACP update into the tracker plan
@@ -186,6 +181,10 @@ func (t *AgentEventsTracker) ObserveFinalPlanTool(agentID, threadID, turnID stri
 	if !ok {
 		return false
 	}
+	return t.observeFinalPlan(agentID, threadID, turnID, steps)
+}
+
+func (t *AgentEventsTracker) observeFinalPlan(agentID, threadID, turnID string, steps []AgentEventsPlanStep) bool {
 	beforeCurrent, beforeTotal, beforeOK := t.finalPlanStepOf(agentID, turnID)
 	t.SetPlan(agentID, threadID, turnID, steps)
 	afterCurrent, afterTotal, afterOK := AgentEventsConversationPlanStep(steps)
@@ -206,16 +205,16 @@ func (t *AgentEventsTracker) finalPlanStepOf(agentID, turnID string) (int, int, 
 // --- Driver final state (sync.Map slot, the agent_events precedent) --
 
 type agentEventsFinalState struct {
-	mu                  sync.Mutex
-	snapshotHook        func()
-	snapshotThrottle    *SnapshotThrottler
-	planLive            bool
-	recorder            teamapi.AgentEventsFinalUsageRecorder
-	failedTurns         map[string]string        // agentID -> latest failed turnID
-	planTexts           map[string]planTextEntry // turnID -> last persisted plan text+steps (persistPlanMessage dedupe)
-	planInvalidatedHook func(agentID, threadID string)
-	lastStatus          string // last finished non-quiet turn status
-	lastTurnID          string // last finished non-quiet turn id
+	mu               sync.Mutex
+	snapshotHook     func()
+	snapshotThrottle *SnapshotThrottler
+	planLive         bool
+	recorder         teamapi.AgentEventsFinalUsageRecorder
+	failedTurns      map[string]string        // agentID -> latest failed turnID
+	planTexts        map[string]planTextEntry // turnID -> last persisted plan text+steps (persistPlanMessage dedupe)
+	planChangedHook  func(agentID, threadID string)
+	lastStatus       string // last finished non-quiet turn status
+	lastTurnID       string // last finished non-quiet turn id
 	// Agent probe latch for /v1/status (Rust semantics:
 	// session_ready / last_error): ready sticks once any turn
 	// client establishes a session; failed only latches while
@@ -348,23 +347,35 @@ func (d *Driver) ObserveAgentEventsFinalToolCall(rec *turnRecord, upd acp.ToolCa
 		return
 	}
 	d.ObserveAgentEventsToolCall(rec, upd)
+	if steps, ok := AgentEventsFinalPlanFromToolUpdate(upd); ok {
+		d.observeConversationPlan(rec, steps)
+	}
+}
+
+func (d *Driver) observeConversationPlan(rec *turnRecord, steps []AgentEventsPlanStep) {
+	if len(steps) == 0 {
+		return
+	}
+	rec.mu.Lock()
+	finished := rec.finished
+	rec.mu.Unlock()
+	if finished {
+		return
+	}
 	tracker, _ := d.agentEventsSnapshot()
 	if tracker == nil {
 		return
 	}
-	if tracker.ObserveFinalPlanTool(rec.agentID, rec.threadID, rec.id, upd) && !rec.quiet {
+	// Publish the conversation change before broadcasting derived step
+	// progress, as the Bun turn lifecycle does.
+	d.persistPlanMessage(rec, steps)
+	if tracker.observeFinalPlan(rec.agentID, rec.threadID, rec.id, steps) && !rec.quiet {
 		if hook := d.agentEventsFinalSnapshotHook(); hook != nil {
 			cur, tot, _ := tracker.finalPlanStepOf(rec.agentID, rec.id)
 			if d.snapshotThrottle().ShouldEmit(cur, tot) {
 				hook()
 			}
 		}
-	}
-	// Persist the task list as a conversation message too (the chat
-	// plan card), not just the runtime-snapshot planSteps count.
-	steps, isPlan := AgentEventsFinalPlanFromToolUpdate(upd)
-	if isPlan {
-		d.persistPlanMessage(rec, steps)
 	}
 }
 
@@ -373,9 +384,9 @@ func (d *Driver) ObserveAgentEventsFinalToolCall(rec *turnRecord, upd acp.ToolCa
 // own-lane outcome records the turn, any other outcome clears the
 // agent's entry; quiet turns never touch it. The coordinator calls
 // it from finishTurn (one line), next to the result write.
-func (d *Driver) NoteAgentEventsFinalTurnFinished(rec *turnRecord, status string) {
+func (d *Driver) NoteAgentEventsFinalTurnFinished(rec *turnRecord, status string) bool {
 	if d == nil || rec == nil || rec.quiet {
-		return
+		return false
 	}
 	st := d.agentEventsFinalState()
 	st.mu.Lock()
@@ -396,9 +407,7 @@ func (d *Driver) NoteAgentEventsFinalTurnFinished(rec *turnRecord, status string
 	st.lastStatus = string(status)
 	st.lastTurnID = rec.id
 	st.mu.Unlock()
-	if hasPlan {
-		d.completePlanMessage(rec, planEntry, status)
-	}
+	return hasPlan && d.completePlanMessage(rec, planEntry, status)
 }
 
 // LastAgentEventsFinalTurn reports the last finished non-quiet turn

@@ -216,7 +216,8 @@ type TurnResult struct {
 	// StopReason is the ACP stop reason ("" when the turn failed).
 	StopReason string
 	// Err is non-nil when the turn failed.
-	Err error
+	Err          error
+	answerStored bool
 }
 
 // RunOptions tunes one turn. Zero values mean the defaults: not quiet,
@@ -702,6 +703,7 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		rec.cancel() // release the turn deadline timer promptly
 		rec.client.CancelAllPending()
 		rec.client.ClearTurnContext()
+		rec.client.SetPlanSink(nil)
 		if rec.contextTurn != nil {
 			rec.contextTurn.Release()
 		} else {
@@ -772,6 +774,13 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		d.flushThought(rec)
 		toolSink(upd)
 	})
+	client.SetPlanSink(func(entries []acp.PlanEntry) {
+		steps := make([]AgentEventsPlanStep, 0, min(len(entries), 100))
+		for _, entry := range entries {
+			steps = appendAgentEventsPlanStep(steps, entry.Content, entry.Status)
+		}
+		d.observeConversationPlan(rec, steps)
+	})
 	client.SetTurnContext(acp.TurnContext{AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Cwd: d.workDir})
 	// Promote a queued pending-runtime switch (the model picker's
 	// save path) before resolving the turn model, so the switch the
@@ -830,20 +839,15 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 	} else if reply == "" && stopReason != "end_turn" {
 		status = StatusFailed
 	}
+	result := TurnResult{Status: status, Text: reply, StopReason: stopReason}
 	if status == StatusCompleted && reply != "" {
 		// Close any open commentary segment before the answer is
 		// persisted, so the thinking rows precede the reply.
 		d.flushThought(rec)
 		// Bun order (#completeTurn clears activeTurnId before the
 		// final persist): clear the active-turn projection BEFORE
-		// inserting + notifying, so the sync-log reload the notify
-		// triggers fetches the FINAL page (activeTurnId null) in
-		// one pass at the insert revision. Clearing only in
-		// finishTurn made that reload fetch a stale-active page
-		// (bug B2 stuck "thinking") and the completion
-		// invalidated then forced a second reload that lost the
-		// scroll anchor (bug B1). finishTurn clears again below
-		// (idempotent; covers failed/interrupted paths).
+		// inserting the response. finishTurn publishes the answer
+		// and the terminal plan with the cleared active turn.
 		if d.store != nil {
 			_ = d.store.SetActiveTurn(context.Background(), rec.threadID, nil)
 		}
@@ -858,17 +862,16 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 			if err := d.store.InsertMessageWithAttachments(ctx, rec.threadID, ConversationDeltaAssistantMessageID(rec.id), rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply, summaries); err != nil {
 				d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 			} else {
-				d.notifySyncMessageAppended(rec.agentID)
+				result.answerStored = true
 				d.RecordAgentEventsFinalAssistantMessage(ctx, rec)
 			}
 		} else if err := d.store.InsertMessage(ctx, rec.threadID, ConversationDeltaAssistantMessageID(rec.id), rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply); err != nil {
 			d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		} else {
-			d.notifySyncMessageAppended(rec.agentID)
+			result.answerStored = true
 			d.RecordAgentEventsFinalAssistantMessage(ctx, rec)
 		}
 	}
-	result := TurnResult{Status: status, Text: reply, StopReason: stopReason}
 	if status == StatusFailed {
 		result.Err = errors.New("turns: turn ended without a reply")
 	}
@@ -887,7 +890,7 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	rec.mu.Lock()
 	rec.finished = true
 	rec.mu.Unlock()
-	d.NoteAgentEventsFinalTurnFinished(rec, result.Status)
+	planStored := d.NoteAgentEventsFinalTurnFinished(rec, result.Status)
 	d.flushMemoryChanges(rec, result)
 	// Clear the active-turn projection BEFORE emitting
 	// turn-completed: the daemon emits a runtime-snapshot from this
@@ -895,6 +898,9 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	// keeps the app's thinking sheet alive after the final answer.
 	if d.store != nil {
 		_ = d.store.SetActiveTurn(context.Background(), rec.threadID, nil)
+	}
+	if result.answerStored || planStored {
+		d.notifySyncMessageAppended(rec.agentID)
 	}
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,

@@ -340,6 +340,9 @@ arquivos e próximo passo.
 - **Corrigido** em `796bed1` (teste usa `EndDate` = hoje UTC). Gate verde.
 
 ### B8 — Checklist invisível mid-turn + tela sobe a cada update do plano (ALTA, ABERTO — pausado pelo dono 2026-12-11)
+- **PC follow-up (2026-12-11):** the host-side fixes and local protocol checks
+  are in [the server-mode review](go-server-mode-review-2026-12-11.md).
+  The physical-device checklist and scroll acceptance remain pending.
 - **Sintoma (físico, dono, pós-fix B6, binário `e393a53d…`)**: pedir
   "Use todowrite pra criar uma lista de 5 tarefas e vá concluindo
   elas. É só um teste" → **a tela sobe toda vez que ele tenta

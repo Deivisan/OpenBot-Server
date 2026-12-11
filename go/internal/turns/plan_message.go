@@ -2,14 +2,14 @@ package turns
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
 
 // planTextEntry is the last persisted plan snapshot for one turn:
-// the checklist text (dedupe key) plus the steps (replayed at turn
-// finish to flip the row to its terminal completed status).
+// the checklist text and structured steps, replayed at turn finish.
 type planTextEntry struct {
 	text  string
 	steps []AgentEventsPlanStep
@@ -27,19 +27,16 @@ func agentEventsPlanSteps(steps []AgentEventsPlanStep) []teamapi.ConversationPla
 
 // completePlanMessage flips the turn's plan row from "streaming" to
 // its terminal status at turn finish (Bun #applyPlan parity: the
-// row renders live mid-turn as streaming, completed after). Runs
-// inside NoteAgentEventsFinalTurnFinished before the dedupe entry
-// drops; the completion snapshot the daemon emits right after
-// already carries the flipped row, so no extra notify is needed.
-func (d *Driver) completePlanMessage(rec *turnRecord, entry planTextEntry, turnStatus string) {
+// row renders live mid-turn as streaming, completed after).
+func (d *Driver) completePlanMessage(rec *turnRecord, entry planTextEntry, turnStatus string) bool {
 	if d == nil || d.store == nil || rec == nil || rec.quiet {
-		return
+		return false
 	}
 	writer, ok := d.store.(interface {
 		UpsertPlanMessage(ctx context.Context, threadID, messageID, turnID, text string, steps []teamapi.ConversationPlanStep, status string) error
 	})
 	if !ok {
-		return
+		return false
 	}
 	status := "completed"
 	switch turnStatus {
@@ -50,7 +47,9 @@ func (d *Driver) completePlanMessage(rec *turnRecord, entry planTextEntry, turnS
 	}
 	if err := writer.UpsertPlanMessage(context.Background(), rec.threadID, rec.id+":plan", rec.id, entry.text, agentEventsPlanSteps(entry.steps), status); err != nil {
 		d.log("turns: complete plan agent=%s turn=%s: %v", rec.agentID, rec.id, err)
+		return false
 	}
+	return true
 }
 
 // AgentEventsConversationPlanText mirrors conversationPlanText
@@ -80,16 +79,8 @@ func AgentEventsConversationPlanText(steps []AgentEventsPlanStep) string {
 // store method so the Store interface (and its fakes) stay unchanged;
 // a store without it is a no-op (e.g. minimal test doubles).
 //
-// Live visibility (device bug 2026-12-11): the app only learns about
-// the row through the sync flush, so a successful upsert must
-// notifySyncMessageAppended or peers see the plan for the first time
-// at turn-completed — every item already checked, all at once.
-// Identical re-writes (Rodin emits many pending updates with the same
-// todos) are deduped by text, mirroring Bun's conversation-signature
-// gate, so the flush fires once per actual checklist change and items
-// flip one by one. The in-place upsert keeps the row at a fixed
-// position, so the page reload the notify triggers preserves the
-// app's scroll anchor instead of jumping to the top.
+// Compare structured steps too: pending and inProgress render to the
+// same checklist text, but the app highlights the active step.
 func (d *Driver) persistPlanMessage(rec *turnRecord, steps []AgentEventsPlanStep) {
 	if d == nil || d.store == nil || rec == nil || rec.quiet {
 		return
@@ -111,7 +102,7 @@ func (d *Driver) persistPlanMessage(rec *turnRecord, steps []AgentEventsPlanStep
 	}
 	prev, seen := st.planTexts[rec.id]
 	st.mu.Unlock()
-	if seen && prev.text == text {
+	if seen && prev.text == text && slices.Equal(prev.steps, steps) {
 		return
 	}
 	messageID := rec.id + ":plan"
@@ -122,32 +113,24 @@ func (d *Driver) persistPlanMessage(rec *turnRecord, steps []AgentEventsPlanStep
 		return
 	}
 	st.mu.Lock()
-	st.planTexts[rec.id] = planTextEntry{text: text, steps: steps}
-	hook := st.planInvalidatedHook
+	st.planTexts[rec.id] = planTextEntry{text: text, steps: slices.Clone(steps)}
+	hook := st.planChangedHook
 	st.mu.Unlock()
-	d.notifySyncMessageAppended(rec.agentID)
-	// The sync flush alone does not make peers reload the page
-	// mid-turn (device-verified 2026-12-11: no conversation-page
-	// fetch between user insert and completion). Bun publishes
-	// the plan change as a conversation event — the daemon hook
-	// emits the runtime-snapshot projection
-	// (conversation-invalidated at the new revision, full
-	// snapshot for legacy peers) so the app reloads the page and
-	// the card flips item by item during the turn.
 	if hook != nil {
 		hook(rec.agentID, rec.threadID)
+	} else {
+		d.notifySyncMessageAppended(rec.agentID)
 	}
 }
 
-// AttachPlanInvalidatedHook registers the conversation-emission
-// hook fired after a plan upsert+notify (the daemon passes an
-// emitConversationOnCompletion-shaped emitter). Nil detaches.
-func (d *Driver) AttachPlanInvalidatedHook(hook func(agentID, threadID string)) {
+// AttachPlanChangedHook registers the publisher for a persisted plan
+// change. With no publisher, the standard message sync hook is used.
+func (d *Driver) AttachPlanChangedHook(hook func(agentID, threadID string)) {
 	if d == nil {
 		return
 	}
 	st := d.agentEventsFinalState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.planInvalidatedHook = hook
+	st.planChangedHook = hook
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/extras"
 	"github.com/Deivisan/OpenBot-Server/go/internal/routines"
@@ -37,7 +38,7 @@ import (
 //     count; the Go store has no COUNT seam — see below)
 //   - channel-meta.v1 scoped (ChannelStore.Page minus messages)
 //   - agent-messages.v1 log (latest/older over ListMessages;
-//     since always resets — no change journal in the Go store)
+//     changes from a Bun migration 0071 journal when present)
 //   - channel-messages.v1 log (latest/older over ChannelStore.Page;
 //     since always resets, same reason)
 //
@@ -821,26 +822,99 @@ func (l agentMessagesSyncLog) SyncLogLatest(ctx context.Context, viewer SyncView
 	if err != nil || !ok {
 		return SyncLogWindow{}, ok, err
 	}
-	rows, references, olderCursor, err := l.window(ctx, threadID, nil, limit)
+	// Read the cursor first. An intervening write can then be repeated
+	// in the next diff, but cannot be skipped.
+	cursor, err := l.cursor(ctx, viewer, param, threadID)
 	if err != nil {
 		return SyncLogWindow{}, false, err
 	}
-	cursor, err := l.cursor(ctx, viewer, param, threadID)
+	if s, through, err := l.journalHead(ctx); err != nil {
+		return SyncLogWindow{}, false, err
+	} else if s != nil {
+		cursor = syncChangeCursor(through, syncCursorTag(viewer, "thread-journal", threadID))
+	}
+	rows, references, olderCursor, err := l.window(ctx, threadID, nil, limit)
 	if err != nil {
 		return SyncLogWindow{}, false, err
 	}
 	return SyncLogWindow{Rows: rows, Cursor: cursor, OlderCursor: olderCursor, References: references}, true, nil
 }
 
-func (l agentMessagesSyncLog) SyncLogSince(ctx context.Context, viewer SyncViewer, param string, _ string) (SyncLogDiff, bool, error) {
-	// The Go store keeps no sync_message_changes journal, so a diff
-	// from a cursor cannot be computed: always reset (the hub
-	// re-sends the latest window). Readability is still enforced.
-	_, ok, err := l.readable(ctx, viewer, param)
+func (l agentMessagesSyncLog) SyncLogSince(ctx context.Context, viewer SyncViewer, param, cursor string) (SyncLogDiff, bool, error) {
+	threadID, ok, err := l.readable(ctx, viewer, param)
 	if err != nil || !ok {
 		return SyncLogDiff{}, ok, err
 	}
-	return SyncLogDiff{Reset: true}, true, nil
+	s, through, err := l.journalHead(ctx)
+	if err != nil {
+		return SyncLogDiff{}, false, err
+	}
+	tag := syncCursorTag(viewer, "thread-journal", threadID)
+	rawAfter, cursorTag, valid := strings.Cut(cursor, ".")
+	after, parseErr := strconv.ParseInt(rawAfter, 10, 64)
+	if s == nil || !valid || cursorTag != tag || parseErr != nil || after < 0 || after > through {
+		return SyncLogDiff{Reset: true}, true, nil
+	}
+	const maxChanges = 1000 // Bun MAX_SYNC_LOG_CHANGES.
+	changes, err := s.db.Query(ctx, `
+		SELECT c.message_id AS changed_id, m.message_id, m.turn_id, m.author, m.status, m.created_at,
+			m.ordinal, m.group_start, m.group_first, m.group_id, m.turn_rank, m.message_json
+		FROM sync_message_changes c
+		LEFT JOIN projection_thread_messages m
+			ON c.deleted = 0 AND m.thread_id = c.owner_id AND m.message_id = c.message_id
+		WHERE c.scope = 'thread' AND c.owner_id = ? AND c.sequence > ? AND c.sequence <= ?
+		ORDER BY c.sequence LIMIT ?`, threadID, after, through, maxChanges+1)
+	if err != nil {
+		return SyncLogDiff{}, false, err
+	}
+	if len(changes) > maxChanges {
+		return SyncLogDiff{Reset: true}, true, nil
+	}
+	changedRows := make([]MessageRow, 0, len(changes))
+	for _, change := range changes {
+		if change["message_id"] != nil {
+			changedRows = append(changedRows, parseMessageRow(change))
+		}
+	}
+	rows, refs, err := l.page(ctx, threadID, changedRows)
+	if err != nil {
+		return SyncLogDiff{}, false, err
+	}
+	upserted := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		upserted[row.Key] = true
+	}
+	deletes := []string{}
+	for _, change := range changes {
+		id := rowString(change, "changed_id")
+		if !upserted[id] {
+			deletes = append(deletes, id)
+		}
+	}
+	return SyncLogDiff{Rows: rows, Deletes: deletes, Cursor: syncChangeCursor(through, tag), References: refs}, true, nil
+}
+
+// journalHead uses the pinned Bun journal when its write triggers exist.
+// Older databases keep the reset path and require no schema change.
+func (l agentMessagesSyncLog) journalHead(ctx context.Context) (*SQLStore, int64, error) {
+	s, ok := l.store.(*SQLStore)
+	if !ok {
+		return nil, 0, nil
+	}
+	objects, err := s.db.Query(ctx, `
+		SELECT name FROM sqlite_master
+		WHERE (type = 'table' AND name = 'sync_message_changes') OR
+		      (type = 'trigger' AND name IN ('sync_thread_message_insert',
+		         'sync_thread_message_update', 'sync_thread_message_delete'))`)
+	if err != nil || len(objects) != 4 {
+		return nil, 0, err
+	}
+	var through int64
+	if err := s.db.SQL.QueryRowContext(ctx,
+		"SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'sync_message_changes'), 0)").Scan(&through); err != nil {
+		return nil, 0, err
+	}
+	return s, through, nil
 }
 
 func (l agentMessagesSyncLog) SyncLogOlder(ctx context.Context, viewer SyncViewer, param string, before string, limit int) (SyncLogPageData, bool, error) {

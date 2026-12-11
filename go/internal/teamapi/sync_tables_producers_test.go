@@ -180,6 +180,92 @@ func TestSyncAgentMessagesLogRoundTrip(t *testing.T) {
 	if !ok || !page.Done || len(page.Rows) != 1 || page.Rows[0].Key != "m1" {
 		t.Fatalf("older page = %+v, want done [m1]", msgs[0])
 	}
+	// Legacy stores reset on change. Keep the requested window size
+	// so a reset cannot silently move a client's history boundary.
+	msgs = hub.ChangedLog(context.Background(), "agent-messages.v1:a1")[client]
+	if len(msgs) != 1 {
+		t.Fatalf("legacy refresh frames = %v", msgs)
+	}
+	changes = msgs[0].(*SyncLogChangesMessage)
+	if !changes.Reset || len(changes.Rows) != 1 || changes.Rows[0].Key != "m2" {
+		t.Fatalf("legacy refresh = %+v, want the subscribed one-row window", changes)
+	}
+}
+
+func TestSyncAgentPlanUpdatesKeepHistoryWindow(t *testing.T) {
+	s, db := sqlStoreFixture(t)
+	ctx := context.Background()
+	// The relevant thread journal objects from Bun migration 0071.
+	_, err := db.Exec(ctx, `
+		CREATE TABLE sync_message_changes (sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+			scope TEXT NOT NULL, owner_id TEXT NOT NULL, message_id TEXT NOT NULL, deleted INTEGER NOT NULL,
+			UNIQUE (scope, owner_id, message_id));
+		CREATE TRIGGER sync_thread_message_insert AFTER INSERT ON projection_thread_messages BEGIN
+			INSERT INTO sync_message_changes (scope, owner_id, message_id, deleted)
+				VALUES ('thread', new.thread_id, new.message_id, 0);
+		END;
+		CREATE TRIGGER sync_thread_message_update AFTER UPDATE ON projection_thread_messages BEGIN
+			DELETE FROM sync_message_changes WHERE scope='thread' AND owner_id=old.thread_id AND message_id=old.message_id;
+			INSERT INTO sync_message_changes (scope, owner_id, message_id, deleted)
+				VALUES ('thread', new.thread_id, new.message_id, 0);
+		END;
+		CREATE TRIGGER sync_thread_message_delete AFTER DELETE ON projection_thread_messages BEGIN
+			DELETE FROM sync_message_changes WHERE scope='thread' AND owner_id=old.thread_id AND message_id=old.message_id;
+			INSERT INTO sync_message_changes (scope, owner_id, message_id, deleted)
+				VALUES ('thread', old.thread_id, old.message_id, 1);
+		END;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const logName = "agent-messages.v1:a1"
+	hub, client := syncProducerHub(t, SyncHubDeps{Store: s}, SyncViewer{MemberID: "m1"})
+	latest := syncSubscribe(t, hub, client, SyncClientMessage{Type: "sync-log-subscribe", Log: logName, Limit: 1})
+	initial := latest[0].(*SyncLogChangesMessage)
+	if !initial.Reset || initial.OlderCursor == nil || *initial.OlderCursor != "m3" {
+		t.Fatalf("initial window = %+v", initial)
+	}
+
+	const planID = "plan-turn:plan"
+	turnID := "plan-turn"
+	if err := s.SetActiveTurn(ctx, "th1", &turnID); err != nil {
+		t.Fatal(err)
+	}
+	var order string
+	for _, status := range []string{"pending", "inProgress", "completed"} {
+		steps := []ConversationPlanStep{{ID: "0", Text: "Prepare", Status: "completed"}, {ID: "1", Text: "Run", Status: status}}
+		if err := s.UpsertPlanMessage(ctx, "th1", planID, turnID, "- [x] Prepare\n- [ ] Run", steps, "streaming"); err != nil {
+			t.Fatal(err)
+		}
+		frames := hub.ChangedLog(ctx, logName)[client]
+		if len(frames) != 1 {
+			t.Fatalf("%s frames = %v, want one log diff", status, frames)
+		}
+		frame, ok := frames[0].(*SyncLogChangesMessage)
+		if !ok || frame.Reset || !frame.Synced || len(frame.Rows) != 1 || frame.Rows[0].Key != planID {
+			t.Fatalf("%s frame = %+v, want an upsert of only %s without reset", status, frames[0], planID)
+		}
+		row := frame.Rows[0]
+		msg := row.Value.(ConversationMessage)
+		if msg.Status != "streaming" || msg.ItemType != "plan" || msg.Plan == nil || msg.Plan.Steps[1].Status != status {
+			t.Fatalf("%s live plan = %+v", status, msg)
+		}
+		if order != "" && row.Order != order {
+			t.Fatalf("plan row moved from %q to %q", order, row.Order)
+		}
+		order = row.Order
+	}
+
+	if _, err := db.Exec(ctx, "DELETE FROM projection_thread_messages WHERE thread_id=? AND message_id=?", "th1", planID); err != nil {
+		t.Fatal(err)
+	}
+	frames := hub.ChangedLog(ctx, logName)[client]
+	if len(frames) != 1 {
+		t.Fatalf("deletion frames = %v, want one log diff", frames)
+	}
+	deleted := frames[0].(*SyncLogChangesMessage)
+	if deleted.Reset || len(deleted.Rows) != 0 || len(deleted.Deletes) != 1 || deleted.Deletes[0] != planID {
+		t.Fatalf("deletion frame = %+v, want one tombstone", deleted)
+	}
 }
 
 func TestSyncProducersHiddenAndLevelsGates(t *testing.T) {

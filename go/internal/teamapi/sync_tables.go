@@ -58,11 +58,8 @@ import (
 //     throwing out of the message handler (sync-hub.ts #subscribe);
 //     the transport decides what a failed subscribe means (Bun's
 //     WebSocket handler closes/errors the connection).
-//   - Log `since` diffs need the sync_message_changes journal the
-//     Bun host keeps beside projection_thread_messages; the Go store
-//     has no such journal (and no sequence column), so the built-in
-//     log producers always answer "reset" and the hub re-sends the
-//     latest window — correct, just chatty. See the producers file.
+//   - Agent log diffs use the Bun message journal where available.
+//     Older schemas and channel logs still use bounded window resets.
 //
 // Conflict rule (the whole protocol): there is none on the server.
 // The server owns each collection; a client advertises the versions
@@ -851,6 +848,7 @@ type syncLogSub struct {
 	name   string
 	param  string
 	cursor *string
+	limit  int
 }
 
 type syncClientState struct {
@@ -1144,7 +1142,7 @@ func (h *SyncHub) subscribeLog(ctx context.Context, c *syncClientState, msg Sync
 	if !valid || !found || target.Param == nil {
 		return []SyncServerMessage{&SyncUnavailableMessage{Type: "sync-unavailable", Collection: name}}
 	}
-	sub := &syncLogSub{name: name, param: *target.Param}
+	sub := &syncLogSub{name: name, param: *target.Param, limit: msg.Limit}
 	c.logs[name] = sub
 	if msg.After == nil {
 		return h.logLatest(ctx, c, sub, producer, msg.Limit)
@@ -1235,7 +1233,7 @@ func (h *SyncHub) advanceLog(ctx context.Context, c *syncClientState, sub *syncL
 		return h.unavailable(c, sub.name)
 	}
 	if diff.Reset {
-		return h.logLatest(ctx, c, sub, producer, syncLimitLogRows)
+		return h.logLatest(ctx, c, sub, producer, sub.limit)
 	}
 	if diff.Cursor == cursor && len(diff.Rows) == 0 && len(diff.Deletes) == 0 {
 		return nil
@@ -1558,6 +1556,17 @@ func (h *SyncHub) ChangedLog(ctx context.Context, name string) map[string][]Sync
 	if !h.markLog(name) {
 		return nil
 	}
+	return h.Flush(ctx)
+}
+
+// ChangedConversation refreshes the log and its metadata together so
+// a plan change can be delivered without a separate invalidation.
+func (h *SyncHub) ChangedConversation(ctx context.Context, agentID string) map[string][]SyncServerMessage {
+	if agentID == "" {
+		return nil
+	}
+	h.markCollection(SyncConversationMetaName(agentID), nil)
+	h.markLog(SyncAgentMessagesLogName(agentID))
 	return h.Flush(ctx)
 }
 

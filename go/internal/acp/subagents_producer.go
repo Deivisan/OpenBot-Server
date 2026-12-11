@@ -130,13 +130,18 @@ func (c *Client) SetToolCallSink(sink func(ToolCallUpdate)) {
 }
 
 // forwardToolCallUpdate dispatches one parsed update to the
-// installed sink in a goroutine, mirroring the OnPending hook so the
-// read loop never waits on it. Without a sink the update is dropped.
+// installed sink. Other tool updates may invoke independent work.
+// A todowrite update is a replacement of the entire plan and must
+// finish before the next update or the prompt reply is handled.
 func (c *Client) forwardToolCallUpdate(upd ToolCallUpdate) {
 	c.mu.Lock()
 	sink := c.toolCallSink
 	c.mu.Unlock()
 	if sink == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(upd.Name), "todowrite") {
+		sink(upd)
 		return
 	}
 	go sink(upd)

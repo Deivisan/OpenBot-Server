@@ -102,6 +102,24 @@ func runStubACP() {
 			if mode == "hang" {
 				continue
 			}
+			if mode == "plan" {
+				todos := []map[string]string{
+					{"content": "Prepare", "status": "pending"},
+					{"content": "Run", "status": "pending"},
+				}
+				update := func(body map[string]any) {
+					write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": body}})
+				}
+				call := map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "todo", "name": "todowrite",
+					"status": "in_progress", "rawInput": map[string]any{"todos": todos}}
+				update(call)
+				update(call)
+				todos[0]["status"] = "in_progress"
+				update(map[string]any{"sessionUpdate": "plan", "entries": todos})
+				todos[0]["status"] = "completed"
+				todos[1]["status"] = "in_progress"
+				update(map[string]any{"sessionUpdate": "plan", "entries": todos})
+			}
 			// Echo the prompt text as two chunks (streaming), so the
 			// chat marker (the message text) comes back in the reply.
 			text := stubPromptText(msg)

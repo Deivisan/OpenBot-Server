@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"net/http"
+	"slices"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
@@ -108,4 +110,55 @@ func emitConversationOnCompletion(
 		},
 	)
 	return true
+}
+
+// emitPlanConversation delivers a persisted plan via one path per peer.
+// Sync subscribers receive an upsert with the existing message ID and
+// order. The page event covers clients that load chat by RPC and is
+// applied directly by the mobile conversation store.
+func (d *Daemon) emitPlanConversation(agentID, threadID string) {
+	if d.remoteGlue == nil {
+		return
+	}
+	synced := map[string]bool{}
+	if d.syncHub != nil {
+		frames := d.syncHub.ChangedConversation(d.ctx, agentID)
+		d.remoteGlue.EmitSyncMap(frames)
+		synced = conversationSyncRecipients(frames, agentID)
+	}
+	d.remoteGlue.EmitMapForPeersExcept(nil, synced, func(_ map[string]any, peer teamapi.PeerContext) map[string]any {
+		result := d.router.DispatchQuery(d.ctx, http.MethodGet, "/v1/agents/"+agentID+"/conversation-page", peer, nil, nil)
+		return planConversationEvent(result, threadID, peer)
+	})
+}
+
+func conversationSyncRecipients(frames map[string][]teamapi.SyncServerMessage, agentID string) map[string]bool {
+	recipients := make(map[string]bool)
+	metaName, logName := teamapi.SyncConversationMetaName(agentID), teamapi.SyncAgentMessagesLogName(agentID)
+	for peerID, messages := range frames {
+		var meta, log bool
+		for _, msg := range messages {
+			switch msg := msg.(type) {
+			case *teamapi.SyncChangesMessage:
+				meta = meta || msg.Collection == metaName && msg.Synced
+			case *teamapi.SyncLogChangesMessage:
+				log = log || msg.Log == logName && msg.Synced
+			}
+		}
+		if meta && log {
+			recipients[peerID] = true
+		}
+	}
+	return recipients
+}
+
+func planConversationEvent(result teamapi.Result, threadID string, peer teamapi.PeerContext) map[string]any {
+	page, ok := result.Body.(map[string]any)
+	if result.Status != http.StatusOK || !ok || page["threadId"] != threadID {
+		return nil
+	}
+	if slices.Contains(peer.Capabilities, teamapi.ConversationPaginationCapability) {
+		return map[string]any{"type": "conversation-page", "page": page}
+	}
+	return map[string]any{"type": "conversation", "snapshot": page}
 }
