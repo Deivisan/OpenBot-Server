@@ -7,7 +7,7 @@ Corrigir **um a um, ponta a ponta**. Cada bug tem sintoma, evidência, hipótese
 arquivos e próximo passo.
 
 ## Ambiente
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `f42499c0…`**
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `e393a53d…`**
   (logs de debug gateados por env — ver §Debug), branch `go`.
   Backups: `openbot-go-hostd.bak-ingressfix-20261210` (pré-ingress),
   `openbot-go-hostd.bak-e1fix-20261211` (pré-B1/B2).
@@ -140,19 +140,37 @@ arquivos e próximo passo.
   na lista, Dev/NetHunter sem badge e demais com contagem real
   (3/2/1) até abrir uma vez — comportamento correto.
 - **Auditoria de padrão (aspas/vírgula/travessão/literal)** (2026-12-11,
-  commit `870735c`, binário `f42499c0…`): varredura nas classes dos
-  bugs já encontrados — chave `botId`×`agentId` (confirmado `botId`
-  no contrato v2 p/ `conversation-invalidated`), literais de status
-  (`in_progress`→`inProgress` clampado no produtor), enums de task
-  (`running|queued|idle|closed` conferem), SQL (parametrizado +
-  `escapeLike`, tabelas de lista fixa), split por vírgula (config
-  própria com trim/tolerância). Achado real: **limites de título/
-  settings contavam runes** onde o contrato conta unidades UTF-16
-  (`string(120)`; título de 61 emoji = 122 unidades passava e
-  estourava o bound do app) — corrigido p/ `utf16Len`/
-  `truncateUTF16` em `decodeThreadTitle`, settings (256/4096) e nas
-  projeções de título (task/branch). ASCII inalterado; teste
-  61-emoji rejeita / 60-emoji aceita.
+  commits `870735c`, `02994f9`, `1188b36`, `086a76f`, `165c7d8`,
+  `1c561f8`, `615b254`; binário `e393a53d…`): onda de 5 frentes
+  (eventos remotos, sync, rotinas/canais, limites UTF-16,
+  erros/anúncios) + fixes do coordenador. Achados corrigidos:
+  **frames fora do contrato** (`agent_message_chunk` por token e
+  `turn/subagents/updated` iam pro ar; agora dropados na fronteira
+  remota — chunks seguem via conversation-delta); **quiet-turn**
+  nunca emitia apesar de anunciada (projetor morto + origin
+  `bot`→`agent` restaurado) e **retry** vazava p/ peer sem claim;
+  **schedule frouxo** no save recursivo envenenava a lista inteira
+  (validador estrito espelhando o codec + `hourly` sem minute
+  rejeitado); **once/recurring em runes** → UTF-16;
+  **`channel-messages.v1` nunca sujava** (log vivo stale);
+  **meta sem readState** e contagem com linhas invisíveis;
+  **mensagens sem reply/attachments/delivery/sender/reactions/
+  source** na projeção (bubbles texto-puro); **erros com prosa
+  inventada/literais `error.backend.*`** — o app casa o **texto EN
+  da template** (`matchingSourceKeys`), nunca a chave: workspace/
+  shared refusals, gates pending/push, roles, memory, channel,
+  `Agent not found.`, access-stale 409, mapa email completo —
+  todos com os textos exatos do catálogo EN; **limites UTF-16**
+  em pins (texto/título), erro de task, registry (msg/nome),
+  vault (validators + core + import-skip), identifiers do
+  instance-transfer, budgets 1M em unidades (não bytes) e guard
+  de frame em bytes (cap 2MiB do transporte); **rotas
+  live-activity** registradas (400 honesto vs 404) e **envs do Go**
+  repassadas pelo controller. Verificado limpo: `botId` no
+  contrato v2, literais de status, enums de task, SQL
+  parametrizado + `escapeLike`, split por vírgula, markers de
+  rotina (triple-filter do `once`), cursores/envelopes sync.
+  Gate `--full` verde pós-onda; turno VD de sanidade limpo.
 - **APK/canais de notificação — OK** (2026-12-11, pedido do dono):
   app `run.openbot.mobile` v1.4.15 (37), targetSdk 36,
   `POST_NOTIFICATIONS` granted=true, canal
