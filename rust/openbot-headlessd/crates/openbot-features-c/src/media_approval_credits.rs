@@ -19,9 +19,10 @@
 //! single-user host the only member is the owner, who is an admin, so
 //! the Bun's separate per-member mute list does not apply).
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod media_approval_credits` in rpc.rs) so it can reuse the dispatch
-//! helpers (`Ctx`, `RpcError`, `invalid_request`).
+//! Declared in `openbot-features-c` (`lib.rs:27`) and imported into
+//! `rpc` with `use openbot_features_c::media_approval_credits`
+//! (`rpc.rs:137`), so it can reuse the dispatch helpers (`Ctx`,
+//! `RpcError`, `invalid_request`).
 
 use openbot_core::settings;
 use openbot_core::*;

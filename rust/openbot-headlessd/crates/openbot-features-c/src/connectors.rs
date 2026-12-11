@@ -148,8 +148,9 @@ mod tests {
     /// GitHub repositories and the Discord access/roles reads. One entry
     /// per route. The body is never inspected: a well-formed body and a
     /// malformed one get the same 400.
-    /// (`messaging/overview` is NOT here: it is served by `admin_lists`,
-    /// not this module, and still answers its 200 empty shape.)
+    /// (`messaging/overview` is NOT here: it is served by `admin_lists`
+    /// and answers the same honest 400 (see
+    /// `messaging_overview_answers_honest_400`).)
     const READ_CASES: [&str; 13] = [
         "/v1/admin/connectors/whatsapp/link/state",
         "/v1/admin/connectors/github/status",

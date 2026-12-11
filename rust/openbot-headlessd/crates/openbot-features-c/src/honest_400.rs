@@ -28,9 +28,9 @@
 //! `secrets.rs` / `custom_agents.rs`). None of these capabilities is
 //! announced.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod honest_400` in rpc.rs) so it can reuse the dispatch helpers
-//! (`RpcError`, `invalid_request`).
+//! Declared in `openbot-features-c` (`lib.rs:19`) and imported into
+//! `rpc` with `use openbot_features_c::honest_400` (`rpc.rs:129`), so
+//! it can reuse the dispatch helpers (`RpcError`, `invalid_request`).
 
 use openbot_core::*;
 #[cfg(test)]

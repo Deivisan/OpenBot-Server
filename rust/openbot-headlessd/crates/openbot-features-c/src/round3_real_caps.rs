@@ -42,9 +42,10 @@
 //! `claude-user-setup-v1.ts`, `shared-tables-v1.ts`,
 //! `feedback-withdraw-v1.ts`.
 //!
-//! Declared as a submodule of `rpc` (see the `#[path]` on the
-//! `mod round3_real_caps` in rpc.rs) so it can reuse the dispatch helpers
-//! (`Ctx`, `RpcError`, `invalid_request`, `agent_exists`).
+//! Declared in `openbot-features-c` (`lib.rs:35`) and imported into
+//! `rpc` with `use openbot_features_c::round3_real_caps` (`rpc.rs:145`),
+//! so it can reuse the dispatch helpers (`Ctx`, `RpcError`,
+//! `invalid_request`, `agent_exists`).
 
 use openbot_core::settings;
 use openbot_core::*;

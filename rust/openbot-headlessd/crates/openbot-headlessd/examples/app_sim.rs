@@ -6786,7 +6786,7 @@ async fn harness_crud_extras(
             extra: None,
         },
         RouteCheck {
-            name: "extras-media-approval-muted",
+            name: "extras-media-approval-muted-askwhenblocked",
             method: "POST",
             path: "/v1/agent-approvals/media/muted".into(),
             body: json!({"muted": false}),
@@ -6795,7 +6795,7 @@ async fn harness_crud_extras(
             extra: None,
         },
         RouteCheck {
-            name: "extras-media-approval-muted-read",
+            name: "extras-media-approval-muted-read-askwhenblocked",
             method: "POST",
             path: "/v1/agent-approvals/media/muted/read".into(),
             body: json!({}),
