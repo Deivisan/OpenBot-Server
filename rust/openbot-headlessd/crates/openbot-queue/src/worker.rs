@@ -14,19 +14,47 @@
 //! pre-lock work) is therefore aborted and awaited WITHOUT touching
 //! the ACP; only a turn that acquired the lock (flag set inside
 //! `send_chat_marking_turn_acquired`) is cancelled, then killed if it
-//! does not unwind within the grace.
+//! does not unwind within the grace. A turn task that has already
+//! finished — returned or panicked — by the time the deadline expires
+//! is harvested as-is and the ACP is not touched either: its lock is
+//! already released, so a global cancel/kill could only hit the next
+//! turn. The same check is repeated after the cancel grace expires,
+//! immediately before the synchronous `shutdown_now()`, and a join
+//! error (panic) inside the grace is harvested, never killed over.
 //!
-//! Residual race, precisely: the flag is read once at expiry and the
-//! abort is issued immediately after, with no await in between, but a
-//! multi-thread runtime can still run the turn task concurrently in
-//! that window. If it acquires the lock there, the abort lands at its
-//! next await point — before the prompt in practice, because model
-//! resolution and the user-message persist (both awaited) sit between
-//! the lock and `prompt` — yet a prompt dispatched in that window
-//! would be orphaned: we deliberately do not cancel after the abort,
-//! because by then the lock may already belong to the next turn and a
-//! cancel would sabotage it instead. Closing the window for good
-//! needs the deadline inside `send_chat` (core), not here.
+//! Residual race (queued path), precisely: the flag is read once at
+//! expiry and the abort is issued immediately after, with no await in
+//! between, but a multi-thread runtime can still run the turn task
+//! concurrently in that window. If it acquires the lock there, the
+//! abort lands at its next await point — before the prompt in
+//! practice, because model resolution and the user-message persist
+//! (both awaited) sit between the lock and `prompt` — yet a prompt
+//! dispatched in that window would be orphaned: we deliberately do
+//! not cancel after the abort, because by then the lock may already
+//! belong to the next turn and a cancel would sabotage it instead.
+//! Closing the window for good needs the deadline inside `send_chat`
+//! (core), not here.
+//!
+//! Residual race (lock-owning path), precisely: `is_finished` is
+//! checked before `cancel()` and again after the grace, but
+//! check-then-act is not atomic against the task completing on
+//! another thread. The task can finish just after the check, release
+//! the lock, and the next turn can acquire it and dispatch its prompt
+//! before the cancel notice lands — `cancel().await` spans the stdin
+//! write plus the pending-request replies, so that window is as wide
+//! as the write. (Abandoning the cancel future when the task finishes
+//! mid-write is not an option: a partial `session/cancel` line left
+//! in the agent's stdin would corrupt the next frame.) The kill
+//! window is far narrower — no await sits between the post-grace
+//! `is_finished` recheck and the synchronous `shutdown_now()` — but
+//! it is the same shape, and "task alive" is itself only an
+//! approximation of "task owns the lock": between `send_chat`
+//! dropping its turn guard and the task being marked finished, the
+//! next turn may already hold the lock while `is_finished` still
+//! reads false. So a cancel/kill can still, rarely, land on the next
+//! turn. Closing this for good needs an ownership/generation check
+//! inside the ACP `cancel`/`shutdown_now` themselves (core), or the
+//! deadline inside `send_chat`; neither is reachable from this crate.
 //!
 //! `spawn_blocking` resurrection, precisely: abort+await bounds the
 //! async turn task, but work already handed to `spawn_blocking`
@@ -148,32 +176,71 @@ pub enum QueuedTurn {
     Finished(SentChat),
     /// The turn ran and failed; `send_chat` already emitted its own frames.
     Failed(RpcError),
-    /// The deadline expired. If the turn owned the turn lock it was
-    /// cancelled and, when it did not unwind within the grace, the
-    /// agent child was killed; if it never acquired the lock it was
-    /// aborted without touching the shared ACP session. Either way the
-    /// turn task was aborted and awaited, so nothing of the turn runs
-    /// after the caller sees this and the failure frame is still ours
-    /// to emit.
+    /// The deadline expired and the turn task had to be stopped: if it
+    /// owned the turn lock it was cancelled and, when it did not
+    /// unwind within the grace, the agent child was killed; if it
+    /// never acquired the lock it was aborted without touching the
+    /// shared ACP session. Either way the turn task was aborted and
+    /// awaited, so nothing of the turn runs after the caller sees
+    /// this and the failure frame is still ours to emit. A task that
+    /// finished on its own at/after expiry (including a panic inside
+    /// the grace) is NOT reported this way — it is harvested as
+    /// `Finished`/`Failed` and the ACP is left alone.
     TimedOut,
 }
 
 /// What an expired deadline may do to the shared ACP session. Only a
 /// turn that acquired the turn lock owns the session; a turn still
-/// queued behind another agent's must never cancel or kill it.
+/// queued behind another agent's must never cancel or kill it, and a
+/// turn that already finished no longer owns anything to cancel.
 #[derive(Debug, PartialEq, Eq)]
-enum TimeoutAction {
+enum ExpiryAction {
+    /// Task already finished (returned or panicked): harvest its
+    /// result, touch no ACP — the lock is already released, so a
+    /// global cancel/kill could only hit the next turn.
+    HarvestFinished,
     /// Never acquired the lock: abort+await the task, touch no ACP.
     AbortOnly,
     /// Owns the lock/session: cancel, grace, then kill + abort+await.
     CancelThenKill,
 }
 
-fn timeout_action(turn_acquired: bool) -> TimeoutAction {
-    if turn_acquired {
-        TimeoutAction::CancelThenKill
+fn expiry_action(turn_acquired: bool, task_finished: bool) -> ExpiryAction {
+    if task_finished {
+        ExpiryAction::HarvestFinished
+    } else if turn_acquired {
+        ExpiryAction::CancelThenKill
     } else {
-        TimeoutAction::AbortOnly
+        ExpiryAction::AbortOnly
+    }
+}
+
+/// What an expired cancel grace may do. The grace timeout firing only
+/// proves the task was unfinished at that instant; it may have
+/// finished (releasing the lock to the next turn) before the kill.
+#[derive(Debug, PartialEq, Eq)]
+enum GraceExpiredAction {
+    /// Finished after the grace fired: harvest, do not kill.
+    HarvestFinished,
+    /// Still running past the grace: kill + abort+await.
+    Kill,
+}
+
+fn grace_expired_action(task_finished: bool) -> GraceExpiredAction {
+    if task_finished {
+        GraceExpiredAction::HarvestFinished
+    } else {
+        GraceExpiredAction::Kill
+    }
+}
+
+/// Map a completed turn task to its outcome. A join error means the
+/// task panicked or was aborted, so nothing else will report for it.
+fn harvest(join: Result<Result<SentChat, RpcError>, tokio::task::JoinError>) -> QueuedTurn {
+    match join {
+        Ok(Ok(sent)) => QueuedTurn::Finished(sent),
+        Ok(Err(error)) => QueuedTurn::Failed(error),
+        Err(_join) => QueuedTurn::Failed(RpcError::host_error("agent turn task failed")),
     }
 }
 
@@ -188,7 +255,7 @@ pub async fn run_queued_turn(
     // turn lock; read at expiry to decide whether the ACP session is
     // ours to cancel/kill (see the module header).
     let turn_acquired = Arc::new(AtomicBool::new(false));
-    let mut task = {
+    let task = {
         let ctx = ctx.clone();
         let agent = agent.to_string();
         let body = body.clone();
@@ -198,15 +265,54 @@ pub async fn run_queued_turn(
                 .await
         })
     };
-    let deadline = std::time::Duration::from_secs(deadline_s);
+    let acp_cancel = ctx.acp.clone();
+    let acp_shutdown = ctx.acp.clone();
+    run_turn_task(
+        task,
+        &turn_acquired,
+        std::time::Duration::from_secs(deadline_s),
+        std::time::Duration::from_secs(grace_s),
+        move || {
+            let acp = acp_cancel.clone();
+            async move {
+                let _ = acp.cancel().await;
+            }
+        },
+        move || acp_shutdown.shutdown_now(),
+    )
+    .await
+}
+
+/// Deadline/grace state machine over a spawned turn task, with the
+/// global ACP actions injected so tests can prove a finished task is
+/// never cancelled/killed over. `cancel`/`shutdown` hit whoever owns
+/// the shared session, so each is gated on the task still running
+/// (see the module header for the residual check-then-act window).
+async fn run_turn_task<C, CFut, S>(
+    mut task: tokio::task::JoinHandle<Result<SentChat, RpcError>>,
+    turn_acquired: &AtomicBool,
+    deadline: std::time::Duration,
+    grace: std::time::Duration,
+    cancel: C,
+    shutdown: S,
+) -> QueuedTurn
+where
+    C: FnOnce() -> CFut,
+    CFut: std::future::Future<Output = ()>,
+    S: FnOnce(),
+{
+    let deadline_s = deadline.as_secs();
     match tokio::time::timeout(deadline, &mut task).await {
-        // The join itself failed: the turn task panicked or was aborted, so
-        // nothing else will report for it.
-        Ok(Ok(Ok(sent))) => QueuedTurn::Finished(sent),
-        Ok(Ok(Err(error))) => QueuedTurn::Failed(error),
-        Ok(Err(_join)) => QueuedTurn::Failed(RpcError::host_error("agent turn task failed")),
-        Err(_) => {
-            if timeout_action(turn_acquired.load(Ordering::SeqCst)) == TimeoutAction::AbortOnly {
+        Ok(join) => harvest(join),
+        Err(_) => match expiry_action(turn_acquired.load(Ordering::SeqCst), task.is_finished()) {
+            ExpiryAction::HarvestFinished => {
+                // Finished (or panicked) at expiry, before the cancel:
+                // the lock is already released and may belong to the
+                // next turn, so touching the ACP could only sabotage
+                // that turn. Awaiting a finished task cannot hang.
+                harvest(task.await)
+            }
+            ExpiryAction::AbortOnly => {
                 // Expired while still queued on the turn lock (or in
                 // pre-lock work): the shared ACP session belongs to
                 // another agent's turn, so cancel()/shutdown_now()
@@ -221,46 +327,68 @@ pub async fn run_queued_turn(
                 );
                 task.abort();
                 let _ = task.await;
-                return QueuedTurn::TimedOut;
+                QueuedTurn::TimedOut
             }
-            eprintln!("rpc: queued turn timed out after {deadline_s}s; cancelling the agent turn");
-            let _ = ctx.acp.cancel().await;
-            let grace = std::time::Duration::from_secs(grace_s);
-            match tokio::time::timeout(grace, &mut task).await {
-                // The turn finished while cancelling: report what it did. An
-                // error here already emitted its own frames, so it goes
-                // through the deduping `Failed` arm.
-                Ok(Ok(Ok(sent))) => QueuedTurn::Finished(sent),
-                Ok(Ok(Err(error))) => QueuedTurn::Failed(error),
-                Ok(Err(_)) | Err(_) => {
-                    eprintln!("rpc: cancelled turn did not unwind; killing the agent child");
-                    ctx.acp.shutdown_now();
-                    // Never return with the turn task detached: dropping
-                    // the handle would leave it holding (or queued for)
-                    // the turn lock, and once `shutdown_now` clears the
-                    // pending prompt, `send_chat`'s transport retry would
-                    // restart the agent and re-run the prompt behind the
-                    // caller's back. Awaiting the task unbounded is not
-                    // an option either: it may be queued on the turn lock
-                    // behind another turn, which `shutdown_now` does not
-                    // release, so that wait could hang forever — and a
-                    // task inside `prompt` would run that same retry
-                    // first. Abort it and await the abort instead.
-                    // Dropping the `send_chat` future at an await point
-                    // is safe here: the agent child is already killed
-                    // and its pending/held requests and turn context
-                    // cleared above, every guard the future holds (the
-                    // turn lock included) is released by the drop, and a
-                    // SQLite write already handed to `spawn_blocking` is
-                    // one bounded transaction that commits whole or
-                    // rolls back. In the `Ok(Err(_))` case the task is
-                    // already finished and both calls are no-ops.
-                    task.abort();
-                    let _ = task.await;
-                    QueuedTurn::TimedOut
+            ExpiryAction::CancelThenKill => {
+                eprintln!(
+                    "rpc: queued turn timed out after {deadline_s}s; cancelling the agent turn"
+                );
+                cancel().await;
+                match tokio::time::timeout(grace, &mut task).await {
+                    // The turn finished while cancelling: report what
+                    // it did. An error here already emitted its own
+                    // frames, so it goes through the deduping
+                    // `Failed` arm; a panic (join error) is likewise
+                    // harvested — the task is done and its lock
+                    // released, so killing now could only hit the
+                    // next turn's child.
+                    Ok(join) => harvest(join),
+                    Err(_) => match grace_expired_action(task.is_finished()) {
+                        GraceExpiredAction::HarvestFinished => {
+                            // Finished after the grace fired but before
+                            // the kill: same reasoning as above, do
+                            // not touch the ACP.
+                            harvest(task.await)
+                        }
+                        GraceExpiredAction::Kill => {
+                            eprintln!(
+                                "rpc: cancelled turn did not unwind; killing the agent child"
+                            );
+                            // No await between the `is_finished`
+                            // recheck above and this synchronous kill.
+                            shutdown();
+                            // Never return with the turn task detached:
+                            // dropping the handle would leave it
+                            // holding (or queued for) the turn lock,
+                            // and once `shutdown_now` clears the
+                            // pending prompt, `send_chat`'s transport
+                            // retry would restart the agent and re-run
+                            // the prompt behind the caller's back.
+                            // Awaiting the task unbounded is not an
+                            // option either: it may be queued on the
+                            // turn lock behind another turn, which
+                            // `shutdown_now` does not release, so that
+                            // wait could hang forever — and a task
+                            // inside `prompt` would run that same retry
+                            // first. Abort it and await the abort
+                            // instead. Dropping the `send_chat` future
+                            // at an await point is safe here: the agent
+                            // child is already killed and its
+                            // pending/held requests and turn context
+                            // cleared above, every guard the future
+                            // holds (the turn lock included) is released
+                            // by the drop, and a SQLite write already
+                            // handed to `spawn_blocking` is one bounded
+                            // transaction that commits whole or rolls
+                            // back.
+                            task.abort();
+                            let _ = task.await;
+                            QueuedTurn::TimedOut
+                        }
+                    },
                 }
             }
-        }
+        },
     }
 }
 
@@ -472,6 +600,8 @@ pub async fn ensure_queue_worker(ctx: &Ctx, agent_id: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     fn test_ctx(dir: &std::path::Path) -> Ctx {
@@ -498,14 +628,189 @@ mod tests {
         dir
     }
 
-    /// The deadline gate itself: only a turn that acquired the shared
-    /// turn lock may cancel/kill the shared ACP session. A turn still
-    /// queued behind another agent's gets abort-only, so its expiry
-    /// cannot sabotage the running turn.
+    /// The deadline gate itself: only a still-running turn that
+    /// acquired the shared turn lock may cancel/kill the shared ACP
+    /// session. A turn still queued behind another agent's gets
+    /// abort-only, and a turn that already finished at expiry is
+    /// harvested — in both cases expiry cannot sabotage another turn.
+    /// Same for the grace: finished after it fires means no kill.
     #[test]
-    fn only_a_lock_owning_turn_may_cancel_the_shared_session() {
-        assert_eq!(timeout_action(false), TimeoutAction::AbortOnly);
-        assert_eq!(timeout_action(true), TimeoutAction::CancelThenKill);
+    fn only_a_live_lock_owning_turn_may_cancel_the_shared_session() {
+        assert_eq!(expiry_action(false, false), ExpiryAction::AbortOnly);
+        assert_eq!(expiry_action(true, false), ExpiryAction::CancelThenKill);
+        assert_eq!(expiry_action(true, true), ExpiryAction::HarvestFinished);
+        assert_eq!(expiry_action(false, true), ExpiryAction::HarvestFinished);
+        assert_eq!(grace_expired_action(true), GraceExpiredAction::HarvestFinished);
+        assert_eq!(grace_expired_action(false), GraceExpiredAction::Kill);
+    }
+
+    fn sent_chat() -> SentChat {
+        SentChat {
+            message_id: "turn-1".to_string(),
+            delivery_id: "delivery-1".to_string(),
+            agent_id: "agent-1".to_string(),
+            event_frames: Vec::new(),
+        }
+    }
+
+    /// Run the deadline machine with spied ACP actions. `on_cancel`,
+    /// when given, is notified from inside the fake cancel so a test
+    /// task can finish/panic during the grace deterministically.
+    async fn run_spied(
+        task: tokio::task::JoinHandle<Result<SentChat, RpcError>>,
+        turn_acquired: bool,
+        deadline_ms: u64,
+        grace_ms: u64,
+        on_cancel: Option<Arc<tokio::sync::Notify>>,
+    ) -> (QueuedTurn, usize, usize) {
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let flag = AtomicBool::new(turn_acquired);
+        let outcome = run_turn_task(
+            task,
+            &flag,
+            std::time::Duration::from_millis(deadline_ms),
+            std::time::Duration::from_millis(grace_ms),
+            {
+                let cancels = cancels.clone();
+                move || {
+                    let cancels = cancels.clone();
+                    async move {
+                        cancels.fetch_add(1, Ordering::SeqCst);
+                        if let Some(notify) = &on_cancel {
+                            notify.notify_one();
+                        }
+                    }
+                }
+            },
+            {
+                let shutdowns = shutdowns.clone();
+                move || {
+                    shutdowns.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        )
+        .await;
+        (
+            outcome,
+            cancels.load(Ordering::SeqCst),
+            shutdowns.load(Ordering::SeqCst),
+        )
+    }
+
+    async fn wait_finished<T>(task: &tokio::task::JoinHandle<T>) {
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A lock-owning task that already finished when the deadline
+    /// expires is harvested; the global cancel/kill never fire, so
+    /// they cannot land on the next turn that took the lock.
+    #[tokio::test]
+    async fn task_finished_at_expiry_is_harvested_without_touching_acp() {
+        let task = tokio::spawn(async { Ok(sent_chat()) });
+        wait_finished(&task).await;
+        let (outcome, cancels, shutdowns) = run_spied(task, true, 0, 0, None).await;
+        assert!(matches!(outcome, QueuedTurn::Finished(_)));
+        assert_eq!((cancels, shutdowns), (0, 0));
+    }
+
+    /// Same when the task panicked before expiry: harvested as a
+    /// failure, ACP untouched.
+    #[tokio::test]
+    async fn task_panicked_at_expiry_is_harvested_without_touching_acp() {
+        let task: tokio::task::JoinHandle<Result<SentChat, RpcError>> =
+            tokio::spawn(async { panic!("turn blew up") });
+        wait_finished(&task).await;
+        let (outcome, cancels, shutdowns) = run_spied(task, true, 0, 0, None).await;
+        match outcome {
+            QueuedTurn::Failed(error) => assert_eq!(error.code, "host_error"),
+            _ => panic!("a panicked task must be harvested as Failed"),
+        }
+        assert_eq!((cancels, shutdowns), (0, 0));
+    }
+
+    /// Grace with a turn error: the task unwinds with `Err` after the
+    /// cancel, so it is harvested as `Failed` and never killed over.
+    #[tokio::test]
+    async fn grace_error_is_harvested_without_shutdown() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let task = {
+            let release = release.clone();
+            tokio::spawn(async move {
+                release.notified().await;
+                Err(RpcError::new("turn_failed", "cancelled", 500))
+            })
+        };
+        let (outcome, cancels, shutdowns) = run_spied(task, true, 10, 5_000, Some(release)).await;
+        match outcome {
+            QueuedTurn::Failed(error) => assert_eq!(error.code, "turn_failed"),
+            _ => panic!("a grace error must be harvested as Failed"),
+        }
+        assert_eq!((cancels, shutdowns), (1, 0));
+    }
+
+    /// Grace with a panic (join error): previously this fell into the
+    /// unconditional `shutdown_now()` arm and could kill the next
+    /// turn's child; now it is harvested and the ACP is left alone.
+    #[tokio::test]
+    async fn grace_panic_is_harvested_without_shutdown() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let task: tokio::task::JoinHandle<Result<SentChat, RpcError>> = {
+            let release = release.clone();
+            tokio::spawn(async move {
+                release.notified().await;
+                panic!("turn blew up while cancelling")
+            })
+        };
+        let (outcome, cancels, shutdowns) = run_spied(task, true, 10, 5_000, Some(release)).await;
+        match outcome {
+            QueuedTurn::Failed(error) => assert_eq!(error.code, "host_error"),
+            _ => panic!("a grace panic must be harvested as Failed"),
+        }
+        assert_eq!((cancels, shutdowns), (1, 0));
+    }
+
+    /// The kill still happens when the task genuinely does not unwind
+    /// within the grace, and the task is aborted+awaited, not detached.
+    #[tokio::test]
+    async fn grace_timeout_still_kills_and_aborts_a_live_task() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task = {
+            let dropped = dropped.clone();
+            tokio::spawn(async move {
+                let _guard = DropFlag(dropped);
+                std::future::pending::<()>().await;
+                Ok(sent_chat())
+            })
+        };
+        let (outcome, cancels, shutdowns) = run_spied(task, true, 10, 10, None).await;
+        assert!(matches!(outcome, QueuedTurn::TimedOut));
+        assert_eq!((cancels, shutdowns), (1, 1));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the killed task must be aborted and awaited"
+        );
+    }
+
+    /// A still-queued turn expiring stays abort-only under the spies:
+    /// no cancel, no shutdown.
+    #[tokio::test]
+    async fn queued_expiry_touches_no_acp() {
+        let task = tokio::spawn(async {
+            std::future::pending::<()>().await;
+            Ok(sent_chat())
+        });
+        let (outcome, cancels, shutdowns) = run_spied(task, false, 10, 10, None).await;
+        assert!(matches!(outcome, QueuedTurn::TimedOut));
+        assert_eq!((cancels, shutdowns), (0, 0));
     }
 
     /// Flag wiring, acquired case: with the lock free, `send_chat`
