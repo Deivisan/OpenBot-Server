@@ -89,7 +89,7 @@ A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode 
 
 Só números medidos — nenhuma porcentagem de uso diário / todas as telas é mais
 publicada (ver [Números superados](#números-superados)). Medido em 2026-12-11
-no HEAD `5a19c06`, contra o fork pinado (`Deivisan/openbot` @ `7ca17a9b41`,
+no HEAD `179a9cd`, contra o fork pinado (`Deivisan/openbot` @ `7ca17a9b41`,
 2026-12-07; `docs/REPOS.md`).
 
 Método: o array `capabilities` é contado direto em

@@ -122,7 +122,7 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
 - Rust — **145 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código,
-  **confirmado por recontagem em 2026-12-11** no HEAD `5a19c06`: 145 entradas únicas
+  **confirmado por recontagem em 2026-12-11** no HEAD `179a9cd`: 145 entradas únicas
   no array de `GET /v1/compatibility`, sem duplicata); 132 são nomes terminados em
   `-v1` e 13 não têm o sufixo `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`,
   `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`,
@@ -164,7 +164,7 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **Completude medida (2026-12-08)**: rotas presentes 526/749 (70,2%), codecs v1
   totalmente despachados 146/294 (49,7%) e cobertura útil estimada em ~50–55%
   descontando os ~140–150 pares honest-400.
-  **Recontagem (2026-12-11, HEAD `5a19c06`, fork pinado `7ca17a9b41`)**: 506 match
+  **Recontagem (2026-12-11, HEAD `179a9cd`, fork pinado `7ca17a9b41`)**: 506 match
   arms em `dispatch_part1`–`4` → 713 pares (método, path-template), 713
   distintos; rotas de contrato atendidas **568/587 distintas (96,8%)** (611/630,
   97,0%, contando os arquivos multi-capability); codecs v1

@@ -795,6 +795,9 @@ GET or POST, mutations are the `/set`, `/actions`, `/seed`, `/server` subroutes)
 | `agents/{task-limit,session-settings}` and `host/agent-memory-limit` | per-agent limits and the ACP `configOptions` snapshot/set/reset |
 | `host/{prompt-cache-ttl,cache-expiry-compaction,context-compaction-sizes,claude-compact-window,model-visibility}` (+ `/update`, `/listing`) | cache and compaction windows, model visibility |
 | `host/{timezone,machine/alerts}` `/update`, `background-processes/{list,stop}` | host timezone, alerts, and the host's own descendants |
+| `host/{browsing-memory,memory-review,claude-user-setup}` (+ `/update`) | the round-3 real capabilities (R3-A1–R3-A3): settings-backed 200s with the stored preference (or its true default); `claude-user-setup/update` rejects a non-boolean `enabled` with 400. Deliberate divergence from the Bun headless host, which answers 400 (no `admin` producer) — parity with the desktop / `AgentService` instead |
+| `admin/shared-tables/{list,delete}` | the round-3 real capability (R3-A4): `list` answers the true empty (`[]`, no shared-tables producer) and `delete` always answers 409 (`shared_data_unavailable`) |
+| `POST /v1/feedback/withdraw` (not under `/v1/admin/…`, listed here with the round-3 real capabilities) | the round-3 real capability (R3-A5): `{status:"notFound"}` with the exact contract shape for a known agent — the Rust host never archives feedback, so `notFound` is the true answer; unknown or hidden agent → 404 |
 
 **Storage**
 
@@ -892,6 +895,16 @@ round-2 sign-in-relay `/mcp/` routes. Round 2 added 126 arms in total —
 connectors, sign-in relay/OAuth, import/export/transfer, workflows media/CRM/
 email and host/misc/provider — see the table above. The 2026-12-10 counts stay
 as the measurement at that HEAD.)
+
+(Corrected 2026-12-11 at HEAD `179a9cd`, round 3: host admin 53 → **60** — same
+counting as above, distinct (method, path) pairs under `/v1/admin/host/*`.
+Round 3 added 6 host routes (`browsing-memory` + `/update`, `memory-review` +
+`/update`, `claude-user-setup` + `/update` — the R3-A1–R3-A3 real capabilities,
+see the "Admin settings" table above) and `POST /v1/admin/host/key/rotate`
+(honest 400, R3-A8). Providers admin (83), MCP (18) and skills (7) are
+unchanged from round 2 — no route of those families was added or removed in
+round 3. The 2026-12-10 and round-2 counts stay as the measurements at those
+HEADs.)
 
 ---
 

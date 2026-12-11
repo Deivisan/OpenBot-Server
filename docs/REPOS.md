@@ -48,6 +48,13 @@ aparecer no diff. `--max-behind N` transforma o atraso em falha; o workflow
 [`.github/workflows/host-sync.yml`](../.github/workflows/host-sync.yml) roda isso todo dia
 às 06:00 UTC com orçamento de 500 commits.
 
+**Nota (2026-12-11):** o checkout real do fork em uso está 16 commits à frente do
+pin (`785382c9`, branch `headless-server-mode-0850`), mas os contratos são
+idênticos — `git diff 7ca17a9b41 785382c9 -- packages/contracts/src` sai vazio —
+então as medições feitas contra o pin continuam válidas. O pin **não** muda: ele
+é a base das medições; o checkout à frente só registra que o fork andou sem tocar
+os contratos.
+
 O logo do resultado: `ahead=12, behind=0, overlay=18 arquivos, foreign=0`.
 
 ## Se você procurar "openbot" no GitHub

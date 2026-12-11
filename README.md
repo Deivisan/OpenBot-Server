@@ -89,7 +89,7 @@ overlay rule is checked by `scripts/check-host-sync.sh` — it may only add file
 
 Measured numbers only — no daily-use / every-screen percentage is published
 anymore (see [Superseded figures](#superseded-figures)). Measured 2026-12-11
-at HEAD `5a19c06` against the pinned fork (`Deivisan/openbot` @ `7ca17a9b41`,
+at HEAD `179a9cd` against the pinned fork (`Deivisan/openbot` @ `7ca17a9b41`,
 2026-12-07; `docs/REPOS.md`).
 
 Method: the `capabilities` array is counted directly in

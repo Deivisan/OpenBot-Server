@@ -6,7 +6,7 @@ queue), the gate is green, and the host advertises **145 capabilities** in
 `GET /v1/compatibility` (`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`),
 serving **568 of 587** distinct contract routes (**96.8%**) and fully dispatching
 **191 of 195** v1 codecs with attributed routes (**97.9%**) — measured 2026-12-11 at
-HEAD `5a19c06` against the pinned fork @ `7ca17a9b41` (method in
+HEAD `179a9cd` against the pinned fork @ `7ca17a9b41` (method in
 [`README.md`](README.md#completion)). No daily-use / every-screen percentage is
 published anymore: the old "~90% / ~75%" had no reproducible measurement (see
 [`README.md`](README.md#superseded-figures)).
@@ -158,7 +158,7 @@ HA-8, routes-400-fix). Round 2 delivered the bulk of the in-progress families
 (connectors, sign-in relay/OAuth, import/export/transfer, workflows media/CRM/email,
 host/misc/provider — 126 new dispatch arms); what is left unserved is 19 routes in 6
 capabilities with zero routes served, all unadvertised (measured 2026-12-11 at HEAD
-`5a19c06`, same guard method as `README.md`).
+`179a9cd`, same guard method as `README.md`).
 
 ## P2 — providers and host admin — REVERSED (2026-12-08, Rust 100%)
 

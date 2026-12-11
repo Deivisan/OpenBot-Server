@@ -135,7 +135,7 @@ untouched — this is the 201 MB the host process was costing.
 
 ## Rust host completeness (2026-12-11)
 
-Recount at HEAD `5a19c06`, fork pinned at `7ca17a9b41`, with the guard's own
+Recount at HEAD `179a9cd`, fork pinned at `7ca17a9b41`, with the guard's own
 method (`scripts/check-capability-routes.py` applied to `dispatch_part1`–`4`
 in `crates/openbot-rpc/src/rpc.rs`; the guard counts distinct (method,
 path-template) pairs and attributes contract routes to capabilities from

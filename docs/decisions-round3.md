@@ -234,6 +234,18 @@ round-3 decisions.
 | W9 | `POST /v1/admin/connectors/messaging/overview` answers the honest 400 `connectorsUnsupported` instead of 200 `{connections: []}` (commit `755d439`); same commit fixed the `vault.rs` test to assert the error frame (`error.status` / `error.code` / `error.message`), not a `result` frame — an `Err(RpcError)` arm answers a top-level error frame. | R3-B1 complement (see above). |
 | W10 | Timeout-with-abandonment removed from `queue_store.rs` (commit `5a19c06`): no outer `tokio::time::timeout` around the blocking SQLite tasks in `run_read` / the write path — the task always runs to completion and the caller relies on the lock timeout + `busy_timeout` instead of abandoning a write that could commit unseen. | Complement of R3-D2 (S3 security — timeout-with-abandonment). |
 
+## H. Fase 2 — itens implementados sem registro explícito (landed, not previously in this log)
+
+Three fixes landed in phase 2 whose principle is in this log but whose
+implementation itself was never recorded. They are logged here so the log
+covers what actually shipped.
+
+| Item | What landed | Basis |
+|---|---|---|
+| H1 | Rollback when a script leaves a transaction open (commit `bd81dfa`, test in `179a9cd`): `sqlite_exec_script_sync` and `sqlite_exec_script_with_tail_sync` now treat a script that `BEGIN`s without `COMMIT` as a caller error — roll back and return `Err` — even when the script and the tail both succeed. R3-D1 only required the rollback on error paths; a successful script that never committed left the shared persistent connection inside an open transaction for the next writer. | Extension of R3-D1 (S2 security — ROLLBACK no tail). |
+| H2 | Codec-id validation in feedback withdraw (commit `7526bdb`): `agentId`/`messageId` are now validated by `is_codec_id` — any non-empty string up to 128 UTF-16 units, no charset restriction, following the Bun codec — instead of the global `is_identifier`, which is stricter (it guards path construction in `files.rs`, where widening it would be a traversal risk). Same commit: hidden agents answer the same 404 as unknown agents (the Bun route treats both the same way), and integral floats such as `20.0` count as their integer (`as_safe_u64`, Bun `Number.isSafeInteger` semantics). | Principle is R3-A5 (`feedback-withdraw-v1`); the validation itself was not explicit in the log. |
+| H3 | `POST /v1/admin/host/media-approval-credits/update` rejects a non-boolean `agents` or `askWhenBlocked` with 400 `invalid_request` (commit `caa7ca9`, test `media_approval_credits_rejects_non_boolean_flags`). Before, `.and_then(Value::as_bool)` silently swallowed e.g. `{"askWhenBlocked": "yes"}` and answered 200 with the flag unchanged — while `media_muted` rejects a non-boolean `muted`, and `muted` is just `!askWhenBlocked`, so the two spellings of one flag could not disagree. | Principle is R3-B4 (non-boolean `enabled` is a 400); B4 decides only `claude-user-setup`. |
+
 ## Perguntas ao Deivi (não decidíveis por nós)
 
 1. D1: o app retenta sondas `admin/connectors/*` em 400 a ponto de o 200 vazio ser necessário? (Só evidência de comportamento do app resolve; teste no aparelho.)
@@ -254,3 +266,38 @@ round-3 decisions.
 - 400 honesto explícito: 20 rotas (4 capabilities).
 - Fora do escopo: 19 rotas (6 capabilities).
 - Total: 48 rotas, 15 capabilities, 0 indecidíveis.
+
+## Apêndice — Commits da rodada 3
+
+The W1–W8/FX1–FX7 lane labels were never recorded in the repo, so this table
+maps the round-3 commits directly to the decisions they implement. Range:
+`61f2ed8..179a9cd` (base `61f2ed8` is the round-2 final-report HEAD; 20 commits).
+
+| Commit | What | Decision(s) |
+|---|---|---|
+| `33f4cbe` | Decision log round 3 (48 routes, fidelity, security, types, tests, docs) | This log (Fase 1). |
+| `564b75a` | Serve 5 real capabilities (browsing-memory, memory-review, claude-user-setup, shared-tables, feedback-withdraw) | R3-A1–R3-A5 (+ F-R1 correction basis). |
+| `00250d2` | Honest 400 for wallet/compact/key-rotation/handoff, connector reads, dedupe respond-and-save | R3-A6–R3-A9, R3-B1, R3-D3. |
+| `6c80928` | Unify `muted` with `askWhenBlocked` | R3-C3. |
+| `539d34d` | Rollback on tail failure, drop abandoning timeout | R3-D1, R3-D2. |
+| `2ed0c21` | Name sqlite error type in `queue_store.rs` | R3-D4. |
+| `82df5ac` | Measured recount, honest shapes, limitations | R3-E1, R3-E2, R3-E3. |
+| `ee50ddb` | Seed fixtures via rusqlite, drop sqlite3 CLI | R3-F1. |
+| `fc42887` | Document `agent-routines-v1` as host-only marker | R3-B3. |
+| `755d439` | Messaging overview answers honest 400, fix vault test assertion shape | W9 (R3-B1 complement; see §G). |
+| `5a19c06` | Drop abandoning timeout in `queue_store.rs` | W10 (complement of R3-D2; see §G). |
+| `bd81dfa` | Rollback when script leaves transaction open | Extension of R3-D1 (see §H, H1). Note: this commit also added a stray `scripts/__pycache__/check-capability-routes.cpython-312.pyc`, removed by `bc1518d`. |
+| `bc1518d` | Drop stray `__pycache__` artifact from fx3 commit | Cleanup of `bd81dfa`; no decision. |
+| `caa7ca9` | Reject non-boolean `askWhenBlocked` and `agents` | Extension of R3-B4 (see §H, H3). |
+| `7526bdb` | Codec-id validation and hidden-agent 404 for feedback withdraw | Extension of R3-A5 (see §H, H2). |
+| `bf2af36` | Fix stale comments and check names | Docs hygiene on round-3 code; no decision. |
+| `14823dd` | Assert update values in RouteChecks | Test follow-up of R3-A1–R3-A3 (e2e asserts the written `enabled`/`interval` round-trip); no new decision. |
+| `cc54dcd` | Refresh status numbers to round 3 recount | R3-E1 (numbers at the round-3 recount). |
+| `7c7967e` | Record round 3 divergences and W9/W10 in decision log | R3-C1 (divergences in `measured.md`), §G (W9/W10). |
+| `179a9cd` | Cover rollback when script leaves transaction open | Test for `bd81dfa`; extension of R3-D1 (see §H, H1). |
+
+Decisions with no commit (by design or deferred): R3-A10–A15 (out of scope),
+R3-B2 and R3-B5 (no code change), R3-C2/C4/C5 (deferred / out of scope),
+R3-F2 (explicit future-round item), R3-E6–E8 (test execution, Fase 3).
+R3-E4/E5 (crate-README stale figure, round-2 surfaces table check) are
+addressed by the FX9 docs patch, not by a code commit.

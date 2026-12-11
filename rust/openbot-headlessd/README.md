@@ -21,7 +21,7 @@ Measured against the Bun host on the same machine and workload (see
 
 ## Status (2026-12-11)
 
-Measured 2026-12-11 at HEAD `5a19c06` (fork pinned @ `7ca17a9b41`): **145
+Measured 2026-12-11 at HEAD `179a9cd` (fork pinned @ `7ca17a9b41`): **145
 capabilities advertised** in `GET /v1/compatibility`, **568 of 587** distinct
 contract routes served (96.8%), **191 of 195** v1 codecs fully dispatched
 (97.9%). No daily-use / every-screen percentage is published anymore — the old
@@ -88,9 +88,9 @@ yet" below for the gaps that matter to the app.
 **Compatibility / probe**
 
 - `GET /v1/compatibility` → `{appVersion, protocol:{minimum:9, maximum:10},
-  capabilities, absent:[]}`. The advertised set is exactly the 51 capabilities whose
-  every route is implemented and covered by a test; the list lives in `src/rpc.rs` and
-  is the source of truth (attachments, turn retry, thread pages/reads/branches/archive,
+  capabilities, absent:[]}`. The advertised set is the **145 capabilities** in the Status
+  section above; the list lives in `src/rpc.rs` and is the source of truth
+  (attachments, turn retry, thread pages/reads/branches/archive,
   tasks, queue, models and steering, sidebar state, memories, routines, pins, message
   delete, context reset, storage, machine metrics, agent/host settings). Peers below
   protocol 9 get `client_update_required` (426).
@@ -232,7 +232,7 @@ set, sha256 verified)
 
 **Other served routes** (mostly honest stubs, not full surfaces)
 
-- `GET /v1/channels` → `projection_channels` rows with zero counters.
+- `GET /v1/channels` → `projection_channels` rows with real counters from the channel projections (unread after the read cursor, running tasks, latest-message preview).
 - `GET /v1/browser/tabs` → `[]` (no browser headless).
 - `GET /v1/remote-screen/capabilities` → `{ready:false, displays:[], …}`.
 - `GET|POST /v1/admin/host/update/status` → an up-to-date / remote-updates-
@@ -457,39 +457,53 @@ Everything below is served by the host itself, no Bun process involved:
 
 Found in review, not blocking (none of these loses a message or exposes data):
 
-- the settings stores (`session-settings.json`, `agent-settings.json`, `limits.json`,
-  backup models, host config) load, mutate and save without a per-file lock, so two
-  concurrent `set` calls can lose one write. The fix belongs in `settings.rs` as a
-  serialised `mutate`, not as a lock in every route.
-- `delete_thread` removes the rows this host writes (messages, pins, reads, attachments,
-  thread, agent-thread); tables the agent may also write (`projection_turns`,
-  `projection_thread_activities`, `projection_thread_read_baselines`,
-  `projection_provider_sessions`) are not cleaned, because the `sqlite3` CLI runs
-  without `PRAGMA foreign_keys=ON` and there is no cascade.
-- the message queue is in memory: a host restart drops pending deliveries, and the app
-  re-renders the queue as empty. Nothing is silently retried after a restart.
+- settings writes are serialised per section: `settings::mutate`
+  (`openbot-core/src/settings.rs:69`) takes the section lock for the whole
+  load → mutate → save, so two concurrent `set` calls cannot lose one
+  write (test `mutate_serialises_concurrent_increments`).
+- `delete_thread` removes the rows this host writes (messages, pins, reads,
+  attachments, thread, agent-thread) and the agent-written child tables
+  (`projection_turns`, `projection_thread_activities`,
+  `projection_thread_read_baselines`, `projection_provider_sessions`, plus the
+  legacy `projection_read_baselines` spelling when present) —
+  `AGENT_WRITTEN_THREAD_TABLES` (`openbot-core/src/threads.rs:338`), deleted
+  explicitly because the persistent connection runs without
+  `PRAGMA foreign_keys=ON` and there is no cascade.
+- the message queue persists: pending deliveries are mirrored in
+  `projection_queue_deliveries` (`openbot-queue/src/queue_store.rs`), so a
+  host restart resumes what the app already saw as queued instead of
+  dropping it. Nothing is silently retried after a restart without a queue
+  entry.
 - a cancelled queued turn gives the agent 10 s to unwind before the child is killed; a
   prompt wedged beyond that loses its turn (the app shows the retry card).
 
 ## What it does not do yet
 
 The prioritised queue, with the routes and the effort behind each item, lives in
-[`ROADMAP.md`](../../ROADMAP.md). In short:
+[`ROADMAP.md`](../../ROADMAP.md). The 2026-12-07 gaps below all landed in the
+2026-12-08 Rust 100% migration and rounds 2–3; what is left is at the end:
 
-- **Providers, MCP and skills admin** (45 codecs): provider accounts (code-login
-  excluded by decision), pools, defaults and detection, MCP servers/sign-in, skills and
-  library folders, plugins, `sync`, `subagents`. These screens stay hidden because the
-  capabilities are not advertised.
-- **Host admin** (30 codecs): restart, update/release, appearance, personality, turn
-  limits, voice model, key rotation, signal home, workspace directory, provider/model
-  input limits, `chat-history`/`history-extent`, `events-v1` counter.
-- **Task and thread extras** (6): thread replies, start/send with files, cross-agent
-  thread requests, waits, per-task UI blocks.
-- **Routine extras** (12): flows, results, run-command/run-place, pause reasons,
-  quiet answers, recovery, `routines-once`.
-- **Channels, connectors, push, browser, live voice, remote desktop** — out of scope by
-  decision: a headless phone host has no renderer, no browser profile and no messaging
-  channel of its own. The capabilities are absent, so the app hides those screens.
+- **Providers, MCP and skills admin** — served: 83 provider-admin pairs under
+  `/v1/admin/providers/*`, 18 MCP pairs, 7 skills pairs (distinct (method, path)
+  pairs, guard method). Code-login, MCP sign-in OAuth and runtime downloads stay
+  honest 400s — they need a browser or a download the headless host has none of —
+  and `providers-v1..v8` stay unannounced because they bundle code-login.
+- **Host admin** — served: 60 pairs under `/v1/admin/host` (53 in round 2, +6
+  round-3 host routes and `key/rotate`). Restart is served but not announced;
+  update start/cancel answer an honest refusal because remote updates are disabled.
+- **Task and thread extras** — served: agent tasks (`list`/`read`/`start`/`send`/
+  `stop`/`close`/`reopen`/`from-queued-message`), thread replies, start/send with
+  files, cross-agent thread requests, waits.
+- **Routine extras** — served: routine CRUD/runs/test, `routines-once`, flows,
+  results, run-command/run-place, pause reasons, quiet answers (decided per run),
+  recovery.
+- **Channels, connectors, push, browser, live voice, remote desktop** — served as
+  honest stubs, not absent: channels over the real projections, connectors as
+  honest 400/empty shapes, push as empty shapes, browser tabs `[]`, live voice via
+  the provider-account routes, remote screen reporting `ready:false`.
+- **Instance transfer, Telegram, watch relay** — not served and not announced: 19
+  distinct contract routes in 6 capabilities with zero routes served (measured
+  2026-12-11, same guard method; see `ROADMAP.md`).
 - **Direct member-to-member routes** (`/v1/direct/*`, `/v1/identity`, `/v1/me`) — a
   single-user host has no members.
 - **Wire adapters for protocol 4–8**: peers below protocol 9 get
@@ -501,7 +515,9 @@ host with a nonexistent agent, checks the socket contract and asserts a fast SIG
 streaming chat → attachment → interrupt) against a fake account/Signal gateway
 (`examples/fake_account_signal.rs`) and the app simulator (`examples/app_sim.rs`); see
 `docs/rust-remote-protocol.md` §7. `scripts/verify-headless.sh` runs every PC gate in one
-command (144 unit tests, smoke, ACP with a fake agent, remote e2e).
+command (504 unit tests — `#[test]`/`#[tokio::test]` markers under
+`rust/openbot-headlessd/crates/*/src`, counted 2026-12-11 at HEAD `179a9cd` — smoke, ACP
+with a fake agent, remote e2e).
 
 ## Design notes
 
