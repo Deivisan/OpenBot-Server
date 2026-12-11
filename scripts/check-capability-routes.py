@@ -714,12 +714,15 @@ async fn dispatch_part2(method: &str, seg: &[&str]) -> Result<(), ()> {
 }
 async fn dispatch_part3(method: &str, seg: &[&str]) -> Result<(), ()> {
     match (method, seg) {
-        ("POST", ["v1", "regex", item]) => Ok(()),
         _ => Err(()),
     }
 }
 async fn dispatch_part4(method: &str, seg: &[&str]) -> Result<(), ()> {
     match (method, seg) {
+        // Multi-method unit, mirroring real round-2 part4 arms such as
+        // ("GET" | "POST", ["v1", "server", "safe-mode"]) and
+        // ("GET" | "POST", ["v1", "sidebar-layout"]): one arm, two pairs.
+        ("GET" | "POST", ["v1", "regex", item]) => Ok(()),
         _ => Err(()),
     }
 }
@@ -872,14 +875,19 @@ def self_test():
 
         # Regression: dispatch_http only delegates (rpc.rs split).  Arms must
         # be collected from dispatch_part1..4, and an arm that lives only in
-        # dispatch_http must not count as served.
+        # dispatch_http must not count as served.  The part4 arm is a
+        # multi-method unit, so it contributes two pairs; if parse_served_arms
+        # ever stops reading dispatch_part4, the count drops to 2 and this
+        # fails (part4 is where round-2 routes live, e.g. sidebar-layout,
+        # safe-mode, dashboard, events).
         parted_arms = parse_served_arms(PARTED_RPC)
         report(
             ("GET", ["v1", "served"]) in parted_arms
             and ("POST", ["v1", "served", "item"]) in parted_arms
+            and ("GET", ["v1", "regex", None]) in parted_arms
             and ("POST", ["v1", "regex", None]) in parted_arms
-            and len(parted_arms) == 3,
-            "parse_served_arms collects arms from dispatch_part1..3",
+            and len(parted_arms) == 4,
+            "parse_served_arms collects arms from dispatch_part1..4",
             " got %r" % (parted_arms,),
         )
         report(
