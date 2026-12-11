@@ -642,7 +642,12 @@ pub fn db_connection(
     }
     let cache =
         DB_CONNECTIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut guard = cache.lock().map_err(|_| SqliteError)?;
+    // Recover from poisoning instead of failing forever: the cache is
+    // just a map of `Arc`s, so a panic while holding it cannot leave a
+    // half-built entry behind — at worst the entry is missing and the
+    // connection is reopened below. (Same reasoning as
+    // `lock_db_connection` for the connection itself.)
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(cached) = guard.get(db) {
         if let Ok(meta) = std::fs::metadata(db) {
             if cached.dev == meta.dev() && cached.ino == meta.ino() {
@@ -691,6 +696,19 @@ pub fn rusqlite_value_to_json(value: rusqlite::types::Value) -> Value {
 /// `timeout` for it. The wait itself is the bound — no outer timeout
 /// abandons the blocking task, so a caller always learns the true
 /// outcome of its query.
+///
+/// A poisoned lock is recovered, not treated as fatal: the cache hands
+/// out the same `Arc` for the process lifetime, so failing on poison
+/// would kill the database until restart over one panicked caller.
+/// Recovery is safe here because the guarded value is a SQLite
+/// connection, which survives a caller panic intact — statements are
+/// finalized as they drop during unwinding, and no Rust-side invariant
+/// spans the lock. The one piece of state our callers can leak is an
+/// open transaction, so recovery rolls it back before handing the
+/// guard out; if that rollback fails, the caller gets an error instead
+/// of a connection still inside someone else's transaction. (Std never
+/// clears the poison flag, so every later lock takes this same path
+/// and re-checks — cheap, and it keeps the guarantee.)
 fn lock_db_connection(
     conn: &Arc<std::sync::Mutex<rusqlite::Connection>>,
     timeout: std::time::Duration,
@@ -699,7 +717,17 @@ fn lock_db_connection(
     loop {
         match conn.try_lock() {
             Ok(guard) => return Ok(guard),
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(SqliteError),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let guard = poisoned.into_inner();
+                if !guard.is_autocommit() {
+                    let _ = guard.execute_batch("ROLLBACK;");
+                    if !guard.is_autocommit() {
+                        eprintln!("rpc: sqlite rollback after poisoned lock failed");
+                        return Err(SqliteError);
+                    }
+                }
+                return Ok(guard);
+            }
             Err(std::sync::TryLockError::WouldBlock) => {
                 if start.elapsed() >= timeout {
                     eprintln!("rpc: sqlite lock timeout");
@@ -710,6 +738,18 @@ fn lock_db_connection(
         }
     }
 }
+
+// Query execution itself is deliberately unbounded (decision R3-D2,
+// parity with the Bun host, which has no query timeout and never
+// abandons a query — the caller waits). The only limits are the lock
+// wait above (5 s read / 10 s write) and the connection's 5 s
+// `busy_timeout`, which bounds waiting on *another* connection's lock,
+// not running the statement. Trade-off, accepted: a stuck query holds
+// the connection mutex for as long as it runs, so later callers fail
+// on the lock wait until it finishes. Do not "fix" this with an outer
+// timeout or a progress handler — abandoning the blocking task would
+// keep the mutex held anyway and could commit a write the caller was
+// told had failed.
 
 /// One read-only query against the persistent connection for `db`, with
 /// rows decoded straight into JSON values (no process spawn, no
@@ -822,10 +862,10 @@ fn run_script_with_tail(
 pub async fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcError> {
     let db = db_path(&ctx.user_data);
     let owned_query = query.to_string();
-    // No outer timeout: the blocking task always runs to completion —
-    // bounded by the lock wait inside `sqlite_query_rows_sync` plus the
-    // connection's busy timeout — so a slow query reports its true
-    // result instead of abandoning a write that later commits unseen.
+    // No outer timeout: the blocking task always runs to completion,
+    // so a slow query reports its true result instead of abandoning a
+    // write that later commits unseen (see the unbounded-execution
+    // note on `sqlite_query_rows_sync`).
     let joined = tokio::task::spawn_blocking(move || {
         sqlite_query_rows_sync(&db, &owned_query, SQLITE_READ_TIMEOUT)
     })
@@ -3266,6 +3306,58 @@ mod tests {
             SQLITE_WRITE_TIMEOUT,
         )
         .expect("connection usable after rollback of failed script");
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn poisoned_connection_lock_recovers_instead_of_failing_forever() {
+        let (dir, db) = scratch_db(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
+             INSERT INTO t VALUES (1, 'a');",
+        );
+        // Poison the cached connection's mutex: panic while holding it.
+        // The cache hands out the same `Arc` for the process lifetime,
+        // so this must not kill every later query until restart.
+        let conn = db_connection(&db, false).expect("connection");
+        let poisoner = Arc::clone(&conn);
+        let panicked = std::thread::spawn(move || {
+            let _guard = poisoner.lock().expect("lock before panic");
+            panic!("poison the connection mutex");
+        })
+        .join();
+        assert!(panicked.is_err(), "poisoning thread panicked");
+        assert!(conn.is_poisoned(), "mutex is poisoned");
+        let rows = sqlite_query_rows_sync(&db, "SELECT v FROM t WHERE id = 1;", SQLITE_READ_TIMEOUT)
+            .expect("query after poison");
+        assert_eq!(rows, vec![json!({"v": "a"})]);
+
+        // Poison again, this time mid-transaction: recovery must roll
+        // the abandoned transaction back, not leak it to the next
+        // caller. (The poison flag is still set from the first panic,
+        // so the thread recovers the guard the same way production
+        // code does before opening its transaction.)
+        let poisoner = Arc::clone(&conn);
+        let panicked = std::thread::spawn(move || {
+            let guard = poisoner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'b');")
+                .expect("open transaction before panic");
+            assert!(!guard.is_autocommit());
+            panic!("poison mid-transaction");
+        })
+        .join();
+        assert!(panicked.is_err(), "poisoning thread panicked");
+        let rows = sqlite_query_rows_sync(&db, "SELECT COUNT(*) AS n FROM t;", SQLITE_READ_TIMEOUT)
+            .expect("query after mid-transaction poison");
+        assert_eq!(rows[0]["n"], json!(1), "abandoned insert rolled back");
+        // A fresh BEGIN must succeed: the connection is out of the
+        // abandoned transaction, not still inside it.
+        sqlite_exec_script_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (3, 'c'); COMMIT;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .expect("write after poison recovery");
         drop_scratch(&dir);
     }
 
