@@ -211,8 +211,8 @@ type agentEventsFinalState struct {
 	snapshotThrottle    *SnapshotThrottler
 	planLive            bool
 	recorder            teamapi.AgentEventsFinalUsageRecorder
-	failedTurns         map[string]string // agentID -> latest failed turnID
-	planTexts           map[string]string // turnID -> last persisted plan text (persistPlanMessage dedupe)
+	failedTurns         map[string]string        // agentID -> latest failed turnID
+	planTexts           map[string]planTextEntry // turnID -> last persisted plan text+steps (persistPlanMessage dedupe)
 	planInvalidatedHook func(agentID, threadID string)
 	lastStatus          string // last finished non-quiet turn status
 	lastTurnID          string // last finished non-quiet turn id
@@ -379,7 +379,6 @@ func (d *Driver) NoteAgentEventsFinalTurnFinished(rec *turnRecord, status string
 	}
 	st := d.agentEventsFinalState()
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if st.failedTurns == nil {
 		st.failedTurns = make(map[string]string)
 	}
@@ -388,11 +387,18 @@ func (d *Driver) NoteAgentEventsFinalTurnFinished(rec *turnRecord, status string
 	} else {
 		delete(st.failedTurns, rec.agentID)
 	}
+	var planEntry planTextEntry
+	hasPlan := false
 	if st.planTexts != nil {
+		planEntry, hasPlan = st.planTexts[rec.id]
 		delete(st.planTexts, rec.id)
 	}
 	st.lastStatus = string(status)
 	st.lastTurnID = rec.id
+	st.mu.Unlock()
+	if hasPlan {
+		d.completePlanMessage(rec, planEntry, status)
+	}
 }
 
 // LastAgentEventsFinalTurn reports the last finished non-quiet turn

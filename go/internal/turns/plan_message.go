@@ -3,7 +3,55 @@ package turns
 import (
 	"context"
 	"strings"
+
+	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 )
+
+// planTextEntry is the last persisted plan snapshot for one turn:
+// the checklist text (dedupe key) plus the steps (replayed at turn
+// finish to flip the row to its terminal completed status).
+type planTextEntry struct {
+	text  string
+	steps []AgentEventsPlanStep
+}
+
+// agentEventsPlanSteps converts tracker steps to the teamapi wire
+// steps the store stamps as the structured message.plan.
+func agentEventsPlanSteps(steps []AgentEventsPlanStep) []teamapi.ConversationPlanStep {
+	out := make([]teamapi.ConversationPlanStep, 0, len(steps))
+	for _, s := range steps {
+		out = append(out, teamapi.ConversationPlanStep{ID: s.ID, Text: s.Text, Status: s.Status})
+	}
+	return out
+}
+
+// completePlanMessage flips the turn's plan row from "streaming" to
+// its terminal status at turn finish (Bun #applyPlan parity: the
+// row renders live mid-turn as streaming, completed after). Runs
+// inside NoteAgentEventsFinalTurnFinished before the dedupe entry
+// drops; the completion snapshot the daemon emits right after
+// already carries the flipped row, so no extra notify is needed.
+func (d *Driver) completePlanMessage(rec *turnRecord, entry planTextEntry, turnStatus string) {
+	if d == nil || d.store == nil || rec == nil || rec.quiet {
+		return
+	}
+	writer, ok := d.store.(interface {
+		UpsertPlanMessage(ctx context.Context, threadID, messageID, turnID, text string, steps []teamapi.ConversationPlanStep, status string) error
+	})
+	if !ok {
+		return
+	}
+	status := "completed"
+	switch turnStatus {
+	case StatusFailed:
+		status = "failed"
+	case StatusInterrupted:
+		status = "interrupted"
+	}
+	if err := writer.UpsertPlanMessage(context.Background(), rec.threadID, rec.id+":plan", rec.id, entry.text, agentEventsPlanSteps(entry.steps), status); err != nil {
+		d.log("turns: complete plan agent=%s turn=%s: %v", rec.agentID, rec.id, err)
+	}
+}
 
 // AgentEventsConversationPlanText mirrors conversationPlanText
 // (ipc-conversation-plan.ts): one checklist line per step, `[x]` for a
@@ -51,7 +99,7 @@ func (d *Driver) persistPlanMessage(rec *turnRecord, steps []AgentEventsPlanStep
 		return
 	}
 	writer, ok := d.store.(interface {
-		UpsertPlanMessage(ctx context.Context, threadID, messageID, turnID, text string) error
+		UpsertPlanMessage(ctx context.Context, threadID, messageID, turnID, text string, steps []teamapi.ConversationPlanStep, status string) error
 	})
 	if !ok {
 		return
@@ -59,20 +107,22 @@ func (d *Driver) persistPlanMessage(rec *turnRecord, steps []AgentEventsPlanStep
 	st := d.agentEventsFinalState()
 	st.mu.Lock()
 	if st.planTexts == nil {
-		st.planTexts = map[string]string{}
+		st.planTexts = map[string]planTextEntry{}
 	}
 	prev, seen := st.planTexts[rec.id]
 	st.mu.Unlock()
-	if seen && prev == text {
+	if seen && prev.text == text {
 		return
 	}
 	messageID := rec.id + ":plan"
-	if err := writer.UpsertPlanMessage(context.Background(), rec.threadID, messageID, rec.id, text); err != nil {
+	// Bun #applyPlan shape: structured plan + status "streaming"
+	// while the turn runs (completePlanMessage flips it at finish).
+	if err := writer.UpsertPlanMessage(context.Background(), rec.threadID, messageID, rec.id, text, agentEventsPlanSteps(steps), "streaming"); err != nil {
 		d.log("turns: upsert plan agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		return
 	}
 	st.mu.Lock()
-	st.planTexts[rec.id] = text
+	st.planTexts[rec.id] = planTextEntry{text: text, steps: steps}
 	hook := st.planInvalidatedHook
 	st.mu.Unlock()
 	d.notifySyncMessageAppended(rec.agentID)

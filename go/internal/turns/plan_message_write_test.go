@@ -65,8 +65,18 @@ func TestPersistPlanMessageNotifiesPerChange(t *testing.T) {
 	if !found {
 		t.Fatalf("plan row missing after writes: %v", rows)
 	}
-	// Turn finish drops the dedupe entry: the same text writes again.
+	// Turn finish flips the row streaming -> completed and drops
+	// the dedupe entry: the same text writes (streaming) again.
 	d.NoteAgentEventsFinalTurnFinished(rec, StatusCompleted)
+	rows, err = s.ListMessages(context.Background(), "th-plan-live", nil, 10)
+	if err != nil {
+		t.Fatalf("list after finish: %v", err)
+	}
+	for _, row := range rows {
+		if row.MessageID == "turn-plan-live:plan" && row.Status != "completed" {
+			t.Fatalf("plan status after finish = %q, want completed flip", row.Status)
+		}
+	}
 	d.persistPlanMessage(rec, stepsDone)
 	if notifies != 3 {
 		t.Fatalf("notifies after finish+rewrite = %d, want 3", notifies)

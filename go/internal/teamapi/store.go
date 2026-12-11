@@ -258,6 +258,26 @@ func (r MessageRow) OrderKey() OrderKey {
 // createdAt, author, status, and turnId when present. Thought rows,
 // messages without text and authors outside user/assistant/agent are
 // never projected.
+// ConversationPlanStep mirrors ConversationPlanStep
+// (ipc-conversation-plan.ts): one todowrite item with its clamped
+// status (pending|inProgress|completed).
+type ConversationPlanStep struct {
+	ID         string `json:"id"`
+	Text       string `json:"text"`
+	ActiveText string `json:"activeText,omitempty"`
+	Status     string `json:"status"`
+}
+
+// ConversationPlan mirrors ConversationPlan (ipc-conversation-plan.ts):
+// the structured plan the Bun host stamps on the plan message
+// (message.plan). The app prefers it over parsing the checklist
+// text, and keys the in-progress step's spinner on status
+// "streaming" + an inProgress step.
+type ConversationPlan struct {
+	Explanation *string                `json:"explanation"`
+	Steps       []ConversationPlanStep `json:"steps"`
+}
+
 type ConversationMessage struct {
 	ID        string  `json:"id"`
 	Text      string  `json:"text"`
@@ -266,6 +286,9 @@ type ConversationMessage struct {
 	Status    string  `json:"status"`
 	TurnID    *string `json:"turnId,omitempty"`
 	ItemType  string  `json:"itemType,omitempty"`
+	// Plan carries the structured todowrite plan on plan rows
+	// (itemType "plan"), mirroring Bun's message.plan.
+	Plan *ConversationPlan `json:"plan,omitempty"`
 	// MemoryChanges rides only the memory-changes stamp row
 	// (itemType "memory-changes", memory-changes-v1): the validated
 	// per-turn memory outcomes the stamp was written with.

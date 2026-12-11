@@ -129,6 +129,9 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 	if parsed.ItemType == RoutExtRoutineQuietAnswerItemType || parsed.ItemType == "commentary" || parsed.ItemType == ConversationPlanItemType {
 		message.ItemType = parsed.ItemType
 	}
+	if parsed.ItemType == ConversationPlanItemType {
+		message.Plan = planFromMessageJSON(row.MessageJSON)
+	}
 	message.Subagents = SubagentsFromMessageJSON(row.MessageJSON)
 	return message
 }
