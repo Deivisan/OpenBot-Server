@@ -216,8 +216,7 @@ type TurnResult struct {
 	// StopReason is the ACP stop reason ("" when the turn failed).
 	StopReason string
 	// Err is non-nil when the turn failed.
-	Err          error
-	answerStored bool
+	Err error
 }
 
 // RunOptions tunes one turn. Zero values mean the defaults: not quiet,
@@ -919,13 +918,11 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 			if err := d.store.InsertMessageWithAttachments(ctx, rec.threadID, ConversationDeltaAssistantMessageID(rec.id), rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply, summaries); err != nil {
 				d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 			} else {
-				result.answerStored = true
 				d.RecordAgentEventsFinalAssistantMessage(ctx, rec)
 			}
 		} else if err := d.store.InsertMessage(ctx, rec.threadID, ConversationDeltaAssistantMessageID(rec.id), rec.id, "assistant", "completed", turnsExtAssistantItemType(rec.quiet, rec.routine), reply); err != nil {
 			d.log("turns: insert assistant message agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		} else {
-			result.answerStored = true
 			d.RecordAgentEventsFinalAssistantMessage(ctx, rec)
 		}
 	}
@@ -962,8 +959,6 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	// plus the streaming plan forever (Bun always emits the settled
 	// snapshot before turn-completed). The flush is sync-log
 	// convergence, not a live event, so quiet turns stay quiet.
-	// (answerStored/planStored now only document what changed; the
-	// flush no longer depends on them.)
 	d.notifySyncMessageAppended(rec.agentID)
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,
