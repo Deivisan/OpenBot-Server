@@ -26,17 +26,23 @@ Routes are method-aware.  `adminRoute(...)` codecs are POST; helpers with a
 method can be inferred, any method is accepted and a NOTE is printed rather
 than failing the check.
 
-`EXTRA_ROUTES` below documents legacy routes that live outside the codec map
-(e.g. `DELETE /v1/agents/{id}/memories` in the team API).  A `{name}` segment in
-the template is dynamic.  Missing legacy routes are reported as NOTE: they are
-tracked here so an audit cannot miss them, but they do not change the gate's
-fail count for this HEAD.
+`EXTRA_ROUTES` below attributes routes the parser cannot assign on its own:
+legacy routes outside the codec map (e.g. `DELETE /v1/agents/{id}/memories`),
+routes in multi-capability contract files (sidebar pins, backup models, side
+questions, email templates/cards), routes reused from another contract
+(`mcp-many-servers-v1` reuses `MCP_ROUTES`), and the host-only
+`agent-routines-v1` CRUD the Bun serves without a capability gate.  A `{name}`
+segment in the template is dynamic.  These are hard failures when unserved,
+exactly like parser-attributed routes -- before 2026-12-11 they were NOTE-only
+or unattributed, so 31 of 134 advertised capabilities escaped the route check
+entirely (the review's "33/147").
 
-A capability with no routes in the contracts is a marker (or a host-only
-capability not declared in the contracts) and passes with a NOTE.  A capability
-declared in a contract file with no routes and no marker hint fails.  Any
-attributed route that does not match an arm of the same method and length
-(literal equal or dynamic segment) is a failure.
+A capability with no routes at all passes only if it is listed in
+`NO_ROUTE_EXCEPTIONS` with the reason it has no HTTP surface (marker, event,
+IPC/data shape).  Anything else with no routes fails, and a stale exception
+(not advertised any more, or now carrying routes) also fails, so the table
+cannot silently rot.  Any attributed route that does not match an arm of the
+same method and length (literal equal or dynamic segment) is a failure.
 
 Capabilities that have routes and are actually served but are not advertised
 are reported as informational only.
@@ -70,9 +76,94 @@ HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 # `packages/contracts/src/team-api-routes.ts` (`agent.memories`) in the fork.
 # Format: capability -> [(method, "/v1/...")]; `{name}` matches any segment.
 EXTRA_ROUTES = {
+    # Legacy team-API route outside the codec map (see header comment).
     "agent-memories-v1": [
         ("DELETE", "/v1/agents/{id}/memories"),
     ],
+    # Multi-capability files: routes named by the file's *_ROUTES constant.
+    # sidebar-pins-v1.ts also declares sidebar-folder-pins-v1 (not advertised).
+    "sidebar-pins-v1": [
+        ("POST", "/v1/sidebar-pins"),
+        ("POST", "/v1/sidebar-pins/set"),
+        ("POST", "/v1/sidebar-pins/seed"),
+    ],
+    # agent-backup-models-v1.ts: the effort capability is a field of the
+    # same two codecs, so both names are gated on both routes.
+    "agent-backup-models-v1": [
+        ("POST", "/v1/admin/agents/backup-models"),
+        ("POST", "/v1/admin/agents/backup-models/update"),
+    ],
+    "agent-backup-model-effort-v1": [
+        ("POST", "/v1/admin/agents/backup-models"),
+        ("POST", "/v1/admin/agents/backup-models/update"),
+    ],
+    # side-question-v1.ts: the threads capability is the optional taskId
+    # field of the single ask codec.
+    "side-question-v1": [("POST", "/v1/side-questions/ask")],
+    "side-question-threads-v1": [("POST", "/v1/side-questions/ask")],
+    # email-v1.ts: EMAIL_TEMPLATE_ROUTES / EMAIL_SIGNATURE_CARD_ROUTES.
+    "email-templates-v1": [
+        ("POST", "/v1/email/templates"),
+        ("POST", "/v1/email/save-template"),
+        ("POST", "/v1/email/remove-template"),
+        ("POST", "/v1/email/save-signature"),
+        ("POST", "/v1/email/remove-signature"),
+        ("POST", "/v1/email/set-default-signature"),
+        ("POST", "/v1/email/add-picture"),
+        ("POST", "/v1/email/picture"),
+    ],
+    "email-signature-cards-v1": [
+        ("POST", "/v1/email/signature-cards"),
+        ("POST", "/v1/email/save-signature-card"),
+    ],
+    # mcp-many-servers-v1.ts declares no paths of its own; it widens the
+    # list limit of the mcp-v1.ts MCP_ROUTES surface (isMcpRoute).
+    "mcp-many-servers-v1": [
+        ("GET", "/v1/mcp-servers"),
+        ("POST", "/v1/mcp-servers/save"),
+        ("POST", "/v1/mcp-servers/delete"),
+        ("POST", "/v1/mcp-servers/toggle"),
+        ("POST", "/v1/mcp-servers/test"),
+    ],
+    # Host-only name (no contract): the Bun serves routine CRUD with no
+    # capability gate (route-agent-routines.ts); the advertised name must
+    # still not outlive those arms.
+    "agent-routines-v1": [
+        ("GET", "/v1/agents/{id}/routines"),
+        ("POST", "/v1/agents/{id}/routines"),
+        ("PATCH", "/v1/agents/{id}/routines/{routine_id}"),
+        ("DELETE", "/v1/agents/{id}/routines/{routine_id}"),
+        ("POST", "/v1/agents/{id}/routines/{routine_id}/test"),
+        ("GET", "/v1/agents/{id}/routines/{routine_id}/runs"),
+    ],
+}
+
+# Advertised capabilities with no HTTP route by design.  Every entry needs
+# the reason; run_check fails on an unlisted no-route capability and on a
+# stale entry.  Measured 2026-12-11 against fork pin 7ca17a9b41: 22 of 134.
+NO_ROUTE_EXCEPTIONS = {
+    "capability-baseline-v1": "baseline marker in v10.ts; gates list shape, no routes",
+    "long-capability-lists-v1": "baseline marker in v9.ts; gates list length, no routes",
+    "media-attachments": "attachment-kind marker in current.ts; rides message routes",
+    "eml-attachments": "attachment-kind marker in current.ts; rides message routes",
+    "zip-attachments": "attachment-kind marker in current.ts; rides message routes",
+    "mp4-attachments": "attachment-kind marker in current.ts; rides message routes",
+    "svg-attachments": "attachment-kind marker in current.ts; rides message routes",
+    "any-file-attachments": "attachment-kind marker in current.ts; rides message routes",
+    "conversation-pagination": "bootstrap marker in current.ts; pages ride thread routes",
+    "agent-runtime-snapshots": "bootstrap marker in current.ts; snapshot data shape only",
+    "conversation-unread": "marker in current.ts; unread counts ride bootstrap/events",
+    "agent-activity": "marker in current.ts; activity rides bootstrap/events",
+    "storage-v1": "ipc-storage.ts data shapes; HTTP surface is storage-*-v1 codecs",
+    "mcp-servers-v1": "ipc-mcp-servers.ts IPC shapes; HTTP surface checked via mcp-many-servers-v1/mcp-access-v1",
+    "queue-hold-v1": "queue-hold-v1.ts event-hold helper; no codec routes",
+    "agent-background-work-v1": "background-work entry shape in bootstrap data; no routes",
+    "routine-quiet-answers-v1": "name-only marker file; field of routine payloads",
+    "host-turn-limits-events-v1": "event-only: host-turn-limits-changed",
+    "browser-profiles-events-v1": "event-only: browser-profiles-changed",
+    "channel-chats-v1": "ipc-chat-channels.ts IPC commands, not HTTP routes",
+    "channel-delete-v1": "ipc-chat-channels.ts IPC commands, not HTTP routes",
+    "channel-task-cancel-v1": "ipc-chat-channels.ts IPC commands, not HTTP routes",
 }
 
 CAPABILITY_RE = re.compile(r'_CAPABILITY\s*=\s*"([^"]+)"')
@@ -550,8 +641,16 @@ def _route_label(route):
     ))
 
 
-def run_check(rpc_path, protocol_dir):
-    """Return (failures, notes, advertised_count, checked_route_count)."""
+def run_check(rpc_path, protocol_dir, extra_routes=None, exceptions=None):
+    """Return (failures, notes, advertised_count, checked_route_count).
+
+    `extra_routes`/`exceptions` default to the module tables; the self-test
+    passes its own so fixture capabilities are judged by fixture tables.
+    """
+    if extra_routes is None:
+        extra_routes = EXTRA_ROUTES
+    if exceptions is None:
+        exceptions = NO_ROUTE_EXCEPTIONS
     text = Path(rpc_path).read_text(encoding="utf-8")
     advertised = parse_capabilities(text)
     arms = parse_served_arms(text)
@@ -560,24 +659,40 @@ def run_check(rpc_path, protocol_dir):
     advertised_set = set(advertised)
     failures = []
     checked = 0
+    route_checked = 0
     for capability in advertised:
-        # (method, segments, is_legacy) triples.
         routes = [
-            (method, tuple(segments), False)
+            (method, tuple(segments))
             for method, segments in routes_by_capability.get(capability, [])
         ]
-        for method, template in EXTRA_ROUTES.get(capability, []):
-            routes.append((method, tuple(_template_segments(template)), True))
+        for method, template in extra_routes.get(capability, []):
+            routes.append((method, tuple(_template_segments(template))))
         if not routes:
-            if capability not in declared:
-                # Host-only marker (e.g. `agent-routines-v1`): the app does not
-                # ship a codec for it, so there is no route to check.
-                notes.append("NOTE %s: host-only capability, no contract routes" % capability)
+            if capability in exceptions:
+                notes.append(
+                    "NOTE %s: no-route exception (%s)"
+                    % (capability, exceptions[capability])
+                )
             elif capability in suspect:
                 failures.append(capability + ": no routes and no marker declaration")
+            elif capability not in declared:
+                failures.append(
+                    capability + ": host-only capability with no routes and "
+                    "no NO_ROUTE_EXCEPTIONS entry"
+                )
+            else:
+                failures.append(
+                    capability + ": advertised with no attributed routes and "
+                    "no NO_ROUTE_EXCEPTIONS entry (attribute its routes in "
+                    "EXTRA_ROUTES or document why it has none)"
+                )
             continue
-
-        unknown = sum(1 for route in routes if not route[2] and route[0] is None)
+        if capability in exceptions:
+            failures.append(
+                capability + ": stale NO_ROUTE_EXCEPTIONS entry, it has routes now"
+            )
+        route_checked += 1
+        unknown = sum(1 for route in routes if route[0] is None)
         if unknown:
             notes.append(
                 "NOTE %s: %d route(s) with unknown HTTP method; any method accepted"
@@ -586,11 +701,20 @@ def run_check(rpc_path, protocol_dir):
         for route in routes:
             checked += 1
             if not any(route_matches(route, arm) for arm in arms):
-                label = "%s: %s" % (capability, _route_label(route))
-                if route[2]:
-                    notes.append("NOTE legacy route not served: " + label)
-                else:
-                    failures.append(label)
+                failures.append("%s: %s" % (capability, _route_label(route)))
+    for capability in sorted(set(exceptions) - advertised_set):
+        failures.append(
+            capability + ": stale NO_ROUTE_EXCEPTIONS entry, not advertised"
+        )
+    for capability in sorted(set(extra_routes) - advertised_set):
+        failures.append(
+            capability + ": EXTRA_ROUTES entry for a capability that is not advertised"
+        )
+    notes.append(
+        "NOTE coverage: %d/%d advertised capabilities route-checked, "
+        "%d documented no-route exceptions"
+        % (route_checked, len(advertised), len(advertised) - route_checked)
+    )
 
     for capability, routes in sorted(routes_by_capability.items()):
         if capability in advertised_set or capability in INFORMATIONAL_EXCEPTIONS:
@@ -788,7 +912,9 @@ def self_test():
             _fixture_rpc(["served-cap"]),
             {"good.ts": GOOD_PROTOCOL},
         )
-        good_failures, _, _, good_checked = run_check(good_rpc, good_protocol)
+        good_failures, _, _, good_checked = run_check(
+            good_rpc, good_protocol, extra_routes={}, exceptions={}
+        )
         report(
             not good_failures and good_checked >= 3,
             "accepts served route (combined arm and regex literal)",
@@ -802,7 +928,9 @@ def self_test():
             GOOD_RPC + ANNOUNCE_WRAPPER % '"missing-cap"',
             {"bad.ts": BAD_PROTOCOL},
         )
-        bad_failures, _, _, _ = run_check(bad_rpc, bad_protocol)
+        bad_failures, _, _, _ = run_check(
+            bad_rpc, bad_protocol, extra_routes={}, exceptions={}
+        )
         expected = ["missing-cap: POST /v1/missing"]
         report(
             bad_failures == expected,
@@ -817,7 +945,9 @@ def self_test():
             POST_BAD_RPC + ANNOUNCE_WRAPPER % '"post-cap"',
             {"method.ts": POST_PROTOCOL},
         )
-        method_failures, _, _, _ = run_check(method_rpc, method_protocol)
+        method_failures, _, _, _ = run_check(
+            method_rpc, method_protocol, extra_routes={}, exceptions={}
+        )
         expected = ["post-cap: POST /v1/post-only"]
         report(
             method_failures == expected,
@@ -832,19 +962,32 @@ def self_test():
             LEGACY_RPC + ANNOUNCE_WRAPPER % '"legacy-cap"',
             {"legacy.ts": LEGACY_PROTOCOL},
         )
-        original_extra = {key: list(value) for key, value in EXTRA_ROUTES.items()}
-        EXTRA_ROUTES.clear()
-        EXTRA_ROUTES["legacy-cap"] = [("DELETE", "/v1/agents/{id}/memories")]
-        try:
-            legacy_failures, legacy_notes, _, _ = run_check(legacy_rpc, legacy_protocol)
-        finally:
-            EXTRA_ROUTES.clear()
-            EXTRA_ROUTES.update(original_extra)
+        legacy_extra = {"legacy-cap": [("DELETE", "/v1/agents/{id}/memories")]}
+        legacy_failures, legacy_notes, _, _ = run_check(
+            legacy_rpc, legacy_protocol, extra_routes=legacy_extra, exceptions={}
+        )
         report(
-            not legacy_failures
-            and not any("legacy route not served" in note for note in legacy_notes),
+            not legacy_failures,
             "legacy DELETE route with dynamic segment is satisfied",
             " failures=%r notes=%r" % (legacy_failures, legacy_notes),
+        )
+        # The same attribution against an rpc without the arm must FAIL
+        # (EXTRA_ROUTES used to be NOTE-only and could not fail the gate).
+        legacy_bad_dir = root / "legacy-bad"
+        legacy_bad_dir.mkdir()
+        legacy_bad_rpc, _ = _write_fixture(
+            legacy_bad_dir,
+            BAD_RPC + ANNOUNCE_WRAPPER % '"legacy-cap"',
+            {"legacy.ts": LEGACY_PROTOCOL},
+        )
+        legacy_bad_failures, _, _, _ = run_check(
+            legacy_bad_rpc, legacy_protocol, extra_routes=legacy_extra, exceptions={}
+        )
+        report(
+            legacy_bad_failures
+            == ["legacy-cap: DELETE /v1/agents/*/memories"],
+            "unserved EXTRA_ROUTES attribution is a failure, not a NOTE",
+            " failures=%r" % (legacy_bad_failures,),
         )
 
         unparsed_dir = root / "unparsed"
@@ -855,13 +998,37 @@ def self_test():
             {"unparsed.ts": UNPARSED_PROTOCOL},
         )
         unparsed_failures, unparsed_notes, _, _ = run_check(
-            unparsed_rpc, unparsed_protocol
+            unparsed_rpc, unparsed_protocol, extra_routes={}, exceptions={}
         )
         report(
-            not unparsed_failures
+            any("unparsed-cap" in f for f in unparsed_failures)
             and any("declares routes but none were parsed" in note for note in unparsed_notes),
-            "unparsed routes emit NOTE instead of passing silently",
+            "unparsed routes fail closed without an exception entry",
             " failures=%r notes=%r" % (unparsed_failures, unparsed_notes),
+        )
+        excused_failures, _, _, _ = run_check(
+            unparsed_rpc,
+            unparsed_protocol,
+            extra_routes={},
+            exceptions={"unparsed-cap": "fixture marker"},
+        )
+        report(
+            not excused_failures,
+            "documented no-route exception passes",
+            " failures=%r" % (excused_failures,),
+        )
+        stale_failures, _, _, _ = run_check(
+            unparsed_rpc,
+            unparsed_protocol,
+            extra_routes={},
+            exceptions={"unparsed-cap": "fixture marker", "gone-cap": "stale"},
+        )
+        report(
+            stale_failures == [
+                "gone-cap: stale NO_ROUTE_EXCEPTIONS entry, not advertised"
+            ],
+            "stale no-route exception fails",
+            " failures=%r" % (stale_failures,),
         )
 
         orphan_dir = root / "orphan"
@@ -871,7 +1038,9 @@ def self_test():
             _fixture_rpc(["orphan-cap"]),
             {"orphan.ts": ORPHAN_PROTOCOL},
         )
-        orphan_failures, _, _, _ = run_check(orphan_rpc, orphan_protocol)
+        orphan_failures, _, _, _ = run_check(
+            orphan_rpc, orphan_protocol, extra_routes={}, exceptions={}
+        )
         expected = ["orphan-cap: no routes and no marker declaration"]
         report(
             orphan_failures == expected,
@@ -910,7 +1079,7 @@ def self_test():
             {"parted.ts": GOOD_PROTOCOL},
         )
         parted_failures, _, _, parted_checked = run_check(
-            parted_rpc, parted_protocol
+            parted_rpc, parted_protocol, extra_routes={}, exceptions={}
         )
         report(
             not parted_failures and parted_checked >= 3,
@@ -926,7 +1095,7 @@ def self_test():
             {"only-here.ts": ONLY_HERE_PROTOCOL},
         )
         only_here_failures, _, _, _ = run_check(
-            only_here_rpc, only_here_protocol
+            only_here_rpc, only_here_protocol, extra_routes={}, exceptions={}
         )
         expected = ["only-here-cap: ANY /v1/only-here"]
         report(
