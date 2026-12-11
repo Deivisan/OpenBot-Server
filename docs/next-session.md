@@ -3,12 +3,17 @@
 **Leia primeiro este arquivo.** Detalhe dos bugs: [`bugs-current.md`](bugs-current.md).
 Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.md).
 
-## Estado (2026-12-10 ~22:55 -03)
-- Worktree: `~/Projetos/.wt/server-go` (branch `go`); `origin/go` = `b0af99a`
-  + `1ec46b6` (fix ingress) pushed this session.
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `93b40c10…`**
-  (contém logs de debug temporários). Conf do módulo aponta pro Go.
-  Backup do binário anterior: `/usr/local/bin/openbot-go-hostd.bak-ingressfix-20261210`.
+## Estado (2026-12-11 ~01:10 -03)
+- Worktree: `~/Projetos/.wt/server-go` (branch `go`); commits da sessão:
+  `1ec46b6` (ingress), `6f1282f`+`757855a` (B1/B2 completion), `e9780d8`
+  (E3 logs gateados + E4 status vivo), `867a39b` (race voz).
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `34e06990…`**
+  (gate `--full` verde; B1/B2 retestados no virtual-display).
+  Backups em `/usr/local/bin/openbot-go-hostd.bak-*`.
+- **B1/B2 fechados no host** (ver `bugs-current.md` §CORRIGIDO/B1/B2).
+  Virtual-display opera com a tela principal desligada (`ensure_awake`
+  acende a lockscreen sem desbloquear por ação; screencap direto em
+  Dozing = preto — o virtual pausa no sono profundo).
 - **Reboot provado** (2026-12-10 14:08:12, auto-start KSU→Go no minuto do boot).
 - **Ingress corrigido** (`1ec46b6`): socket Signal dos conectores não cai
   mais a cada ~28s (3.152 quedas em ~25h → 0 em 164s no aparelho). Detalhe
@@ -31,27 +36,27 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 - **Lista de tarefas (K3) confirmada funcionando** pelo usuário; **conexão estável** (K1).
 
 ## Fila de trabalho (em ordem, ponta a ponta)
-1. **B1 (ALTA) — scroll pro topo + flicker ao enviar/a cada passo.**
-   Throttle do snapshot-por-passo (B4) já deployado (`796bed1`, binário
-   `cebf4ae8…`); falta o **veredito visual**: abrir o app (estava congelado
-   pelo Android nesta sessão: `do_freezer_trap`, `remote_peers=0`), rodar
-   `capture.sh` num turno com todowrite e comparar frames. Se persistir,
-   é client-side puro (`chat-message-list.tsx`,
-   `mobile-workspace-context.tsx`, `sync-client.ts:565`) e o host sai da fila.
-2. **B2 (ALTA) — "pensando" não fecha (Muse).** **Provado client-side**
-   (2026-12-10, turno `7bb4b844`): host serve `activeTurns: []` pós-turno.
-   Nada a fazer no host; correção é no app (`agent-activity.ts`).
-3. **B3 (MÉDIA) — raciocínio ao vivo (DeepSeek).** **Fechado sem mudança de
-   host**: o APK (protocolo 10) não reivindica
-   `conversation-delta-item-type-v1` (provado via `/v1/debug/peer`: 74
-   claims crus → 329 expandidas, sem a capability). Aceitar ou atualizar o app.
-4. **B4 (MÉDIA)** — throttle do runtime-snapshot por passo. **Feito**
-   (`796bed1`); só falta o veredito visual do B1.
-5. **B5 (BAIXA)** — teste flaky por fuso. **Corrigido** (`796bed1`).
-6. **Teste de reboot** (KSU → Go auto-start). **Provado** 2026-12-10 14:08:12.
-7. **Depois que o B1 fechar**: remover a instrumentação temporária
-   (§Debug em `bugs-current.md`) e fazer a amostra longa de RAM ociosa
-   assentada (host-only, par ACP encerrado) — pendência antiga do #25.
+1. **Sync upstream v0.88.0** (lançado 2026-12-10; **zero breaking**:
+   +7 capabilities V10 aditivas, denominador 294→301). Merge do fork
+   `Deivisan/openbot` (`headless-server-mode-0850` ← tag `v0.88.0`
+   `8d840bf6c5`) em worktree isolado + gates Bun; conflitos esperados só
+   em `src/backend/browser-{cdp,host}.ts`. No Go: portar
+   `agent-thread-unread-v1` (Bun anuncia pós-sync) e `credits-hold-own-v1`;
+   `gemini-live-voice-v1`/`workflow-builder-v1`/`google-apps-usage-v1`/
+   `host-shared-instructions-v1` ficam **gated-off** (paridade Bun).
+   Recomputar a régua (287→~294) e atualizar `docs/REPOS.md` (stale).
+2. **3 caps em escopo faltantes** (signed-in, pós-renormalização):
+   `agent-error-link-v1` (fonte Bun é Codex-only — decisão),
+   `openbot-credits-events-v1`, `queue-hold-sign-in-v1` (sinal de auth
+   no ACP ausente). Produtor real ou não anuncia.
+3. **E5 — verificar fechamento sem registro**: file-transfer
+   (download/upload) e push-registration por peer — teste no
+   virtual-display (protocolo em `vdplan.py` + plans em
+   `~/.cache/openbot-debug/`).
+4. **Amostra longa de RAM ociosa assentada** (host-only, par ACP
+   encerrado) — pendência antiga do #25.
+5. **B3** segue fechado sem mudança no host (APK não reivindica
+   `conversation-delta-item-type-v1`); decisão é aceitar vs atualizar o app.
 
 ## Gateway de debug (Camada 1, implementado em `796bed1`)
 No control socket (`/run/openbot-headless/control.sock`), adicionar:

@@ -1,15 +1,15 @@
 # Bugs atuais do host Go / app OpenBot — tracker para a próxima sessão
 
-Estado em **2026-12-10 ~22:50 -03**, após a rodada de correções + captura
-e o fix do ingress (abaixo).
+Estado em **2026-12-11 ~01:10 -03**, após os fixes B1/B2 (V3), E3, E4 e o
+race de voz, com gate `--full` verde e reteste no virtual-display.
 Corrigir **um a um, ponta a ponta**. Cada bug tem sintoma, evidência, hipótese,
 arquivos e próximo passo.
 
 ## Ambiente
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `93b40c10…`**
-  (contém logs de debug temporários — ver §Debug), branch `go`.
-  Backup do binário anterior (`cebf4ae8…`) em
-  `/usr/local/bin/openbot-go-hostd.bak-ingressfix-20261210`.
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `34e06990…`**
+  (logs de debug gateados por env — ver §Debug), branch `go`.
+  Backups: `openbot-go-hostd.bak-ingressfix-20261210` (pré-ingress),
+  `openbot-go-hostd.bak-e1fix-20261211` (pré-B1/B2).
 - Conf do módulo: `/etc/openbot-headless.conf → openbot-headless-go.conf`
   (`HOST_BIN=/usr/local/bin/openbot-go-hostd`). KSU em `/data/adb/modules/OpenBot`.
 - Aparelho: POCO X7 Pro (DeiviCel), Android 16, root (KernelSU).
@@ -45,6 +45,38 @@ arquivos e próximo passo.
   PongTimeout`). Commit `1ec46b6`, testes
   `TestIngressPingPongKeepsIdleSocketAlive`/`TestIngressMissingPongDropsSocket`.
   No aparelho (sha `93b40c10…`): **0 quedas em 164s** pós-restart.
+- **B1/B2 — sinal de completion (`conversation-invalidated`) + ordem Bun**
+  (2026-12-11, commits `6f1282f` + `757855a`): o host agora emite, por
+  peer, `conversation-invalidated{botId,revision}` (peer com
+  `agent-runtime-snapshots`) ou o snapshot `conversation` cheio (legado),
+  **antes** de `turn-completed`; e limpa o `activeTurnId` **antes** do
+  persist+notify da resposta, como o Bun — um reload só, já com a página
+  final, sem reserve extra (reserve forçava 2º reload e perdia a âncora).
+  Retestes hands-off no virtual-display (turnos `a42c5318`, V3 `AB*`,
+  final `a8d13e86`): **stop limpa sem reabrir o chat, sem pulo pro topo**;
+  âncora de scroll estável no completion (drift residual leve = layout
+  do app ao fechar o teclado). Veredito detalhado em B1/B2 abaixo.
+- **E3 — logs temporários removidos/gateados** (`e9780d8`): `evt seq=`
+  só com `OPENBOT_HEADLESS_DEBUG_FRAMES=1` (o ring `/v1/debug/events`
+  sempre grava); dump `turns: todo-update` removido do binário shipped.
+- **E4 — `/v1/status` vivo** (`e9780d8`): `agent_state`/`config_loaded`/
+  `models`/`model` agora vêm da sonda ACP do driver (ready sticky após
+  a 1ª sessão; boot sem turno = `starting` honesto). Medido no aparelho:
+  `ready`, `config_loaded=1`, `models=513`.
+- **Voz — race no `sendChunk`** (`867a39b`): erro de envio após a sessão
+  já falhada retornava `stream-ended` mascarando a falha latched
+  (`transcription-failed`); agora retorna a falha latched. Flake de 1×
+  no gate `--full`, `count=5` verde após o fix.
+- **Régua renormalizada (2026-12-11, gate `--full` verde)**: dump sem
+  conta = **252 anunciadas (+1 bridge-only `sync-v1`)**, p9 124/135
+  (91,9%), p10 177/194 (91,2%), 17 missing unsigned. Signed-in medido no
+  aparelho = **261** (252 + 9 flips: proof-five + `sync-v1` +
+  `host-admin-v1` + `host-appearance-v1` + `workflow-presence-v1`).
+  O antigo "266" era artefato (265 hermético + 1 bridge double-count);
+  `crm-v1`/`email-v1`/`email-drafts-v1` ficam **unannounced por política**
+  (`teamapi/crm_email.go`). Missing **signed-in em escopo** = só 3:
+  `agent-error-link-v1`, `openbot-credits-events-v1`,
+  `queue-hold-sign-in-v1` (o resto dos 14 é fora de escopo/ELECTRON).
 
 ---
 
@@ -90,6 +122,15 @@ arquivos e próximo passo.
     topo **não** ocorreu (teclado aberto durante todo o turno) —
     correlação a observar: na captura das 23:04 (teclado fechado no
     completion) o pulo ocorreu 1–2s após o completed.
+  - **FIX V3 (2026-12-11, `6f1282f`+`757855a`)**: ordem do Bun completa —
+    limpar `activeTurnId` antes do persist+notify, `conversation-invalidated`
+    na revisão do insert (sem reserve) antes do `turn-completed`.
+    Reteste final no virtual (turno `a8d13e86`, frames `AB*`/`AD*` em
+    `vd-retest-e1`): âncora estável AB-sent→post (mesmo item no topo),
+    resposta renderiza, **sem pulo pro topo/histórico**. Drift residual
+    leve de layout ao fechar o teclado = comportamento do app
+    (`maintainVisibleContentPosition`), igual ao desenho do Bun.
+    **B1 encerrado no host** (comparativo Bun×Go pós-fix = paridade).
 - **Sintoma**: ao enviar, o chat "sobe pra cima totalmente" e fica piscando;
   a mensagem enviada some por um instante; ao descer reaparece; a cada passo
   do agente a tela volta ao topo. Depois responde e o cartão de tarefas
@@ -141,6 +182,12 @@ arquivos e próximo passo.
   uma linha de pensamento residual) após a resposta completa renderizar.
   Usuário confirma: a sessão só encerra ao fechar e reabrir o chat
   (reload limpa o estado). Host limpo, app preso — caso encerrado no host.
+- **FIX (2026-12-11, `6f1282f`+`757855a`) — era o host sim**: sem o sinal
+  de completion, a página que o app buscava no sync-log vinha com
+  `activeTurnId` stale e a revisão guard impedia o retry. Com
+  `conversation-invalidated` (pós-clear, revisão do insert) + ordem Bun,
+  o botão parar limpa sozinho em 3 turnos seguidos no virtual-display
+  (`a42c5318`, V3, `a8d13e86`) **sem reabrir o chat**. **B2 encerrado.**
 - **Sintoma**: com **Muse** (sem raciocínio), a linha de "pensando" **não
   fecha** mesmo após a resposta; o turno responde e encerra no host.
 - **Evidência**: `turn-completed` é emitido (seq 101/182). Muse não emite
@@ -199,18 +246,19 @@ arquivos e próximo passo.
 
 ---
 
-## Debug/instrumentação (TEMPORÁRIO — remover depois)
-O binário deployado (`93b40c10…`) contém logs temporários:
-- `go/internal/turns/agent_events_final_producer.go`: `turns: todo-update …`
-  (nome/status/isPlan/rawInput/rawOutput do todowrite).
-- `go/internal/remote/events.go`: `evt seq=… type=…` para
-  turn-started/turn-completed/runtime-snapshot/conversation/sync-changes.
-Remover os dois blocos quando B1–B3 fecharem.
+## Debug/instrumentação (RESOLVIDO em `e9780d8`)
+- `evt seq=…` (`go/internal/remote/events.go`): gateado por
+  `OPENBOT_HEADLESS_DEBUG_FRAMES=1` no conf (default desligado);
+  inclui `conversation-invalidated` quando ligado. O ring
+  `/v1/debug/events` sempre grava (limitado, em memória).
+- `turns: todo-update …`: **removido** (parser provado + testes).
 
 ## Como reproduzir/capturar (celular)
 - Probe: `bash ~/.cache/openbot-debug/capture.sh <outdir>` (tails do log do
   host, dump de tela a cada 6s). Saída em `~/.cache/openbot-debug/cap*`.
-- Eventos: `grep 'evt seq=' /var/lib/openbot/openbot-headless.log`.
+- Eventos: `grep 'evt seq=' /var/lib/openbot/openbot-headless.log`
+  (só com `OPENBOT_HEADLESS_DEBUG_FRAMES=1` no conf) ou
+  `curl --unix-socket /run/openbot-headless/control.sock http://openbot/v1/debug/events`.
 - DB: `sqlite3 /var/lib/openbot/.config/OpenBot/openbot.db "SELECT turn_id,
   author, item_type, status FROM projection_thread_messages ORDER BY
   created_at DESC LIMIT 20;"`.

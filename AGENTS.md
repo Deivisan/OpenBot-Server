@@ -225,10 +225,15 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   acrescenta build do hostd, dump de capabilities (userData/workdir
   temporários) e a régua `scripts/go-capability-coverage.py`. Lane nunca
   roda o gate completo: só teste focado na própria package.
-- **Estado Go medido (2026-12-09):** gate `./scripts/go-gate.sh --full`
-  **verde**, **256** anunciadas sem conta, p9 **124/135 (91,9%)**, p10
-  **177/194 (91,2%)**; **266** com conta signed-in. Inventário 287:
-  192 DONE · 51 PARTIAL · 44 MISSING (+7 ELECTRON-ONLY).
+- **Estado Go medido (2026-12-11):** gate `./scripts/go-gate.sh --full`
+  **verde**, **252** anunciadas sem conta (+1 bridge-only), p9
+  **124/135 (91,9%)**, p10 **177/194 (91,2%)**; **261** com conta
+  signed-in medidas no aparelho (o antigo "266" era artefato de
+  contagem; `crm-v1`/`email-v1`/`email-drafts-v1` ficam unannounced por
+  política). B1/B2 fechados no host (sinal `conversation-invalidated`
+  pré-`turn-completed` + ordem de clear do Bun; reteste no
+  virtual-display). Inventário 287: 192 DONE · 51 PARTIAL · 44 MISSING
+  (+7 ELECTRON-ONLY) — renormalizar pós-sync v0.88.
 - **Escopo decidido pelo dono:** sem gerador de imagem/vídeo agora (media
   gateway só com env/vendor), browser completo/sites/wallet/phone sender fora
   de escopo, **sem auto-update**, deploy manual no celular. Runbook e estado:
