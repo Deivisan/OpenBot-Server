@@ -6171,25 +6171,116 @@ fn duplicate_agent_name(source_name: &str, existing: &[String]) -> Result<String
     ))
 }
 
-/// Best-effort recursive copy of a directory tree (files only;
-/// symlinks and unreadable entries are skipped, never fatal).
-fn copy_dir_best_effort(from: &Path, to: &Path) {
-    let Ok(entries) = std::fs::read_dir(from) else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(to);
-    for entry in entries.flatten() {
+/// Recursive copy of a directory tree for a duplicated agent.
+/// Every I/O error propagates: a partial copy must fail the
+/// duplicate, never pass as a successful one. Symlinks and
+/// non-regular entries (fifos, sockets, devices) are not followed
+/// or copied; each one is recorded in `skipped` so the caller can
+/// log exactly what was left behind.
+fn copy_dir_strict(from: &Path, to: &Path, skipped: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
         let path = entry.path();
         let target = to.join(entry.file_name());
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            copy_dir_best_effort(&path, &target);
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            skipped.push(path);
+        } else if kind.is_dir() {
+            copy_dir_strict(&path, &target, skipped)?;
         } else if kind.is_file() {
-            let _ = std::fs::copy(&path, &target);
+            std::fs::copy(&path, &target)?;
+        } else {
+            skipped.push(path);
         }
     }
+    Ok(())
+}
+
+/// Canonicalize as much of `path` as exists, keeping the missing
+/// tail lexical. A protected directory that does not exist yet
+/// (a fresh `userData`) still has to compare correctly against a
+/// canonicalized source, or copying its parent would slip through.
+fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    for ancestor in absolute.ancestors() {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let tail = absolute.strip_prefix(ancestor).ok()?;
+            return Some(canonical.join(tail));
+        }
+    }
+    None
+}
+
+/// Copy the source agent's workspace into the duplicate's, refusing
+/// a source that is, or contains, a protected directory (the host
+/// `userData`, the host home): `workspacePath` comes from the agent
+/// record, so an unvalidated copy could clone the whole host data
+/// tree into an agent workspace. A source *inside* a protected
+/// directory stays allowed — the normal workspace lives under
+/// `userData`/`Agents`, and a project folder lives under home.
+/// A source containing the destination is refused too: the copy
+/// would recurse into itself. On any failure the partial
+/// destination is removed, so no half-copied tree is left behind.
+/// Returns the entries skipped by the copy (symlinks and
+/// non-regular files) for the caller to record.
+fn copy_duplicate_workspace(
+    source: &Path,
+    destination: &Path,
+    protected: &[PathBuf],
+) -> Result<Vec<PathBuf>, RpcError> {
+    let refused = || {
+        RpcError::new(
+            "duplicate_workspace_refused",
+            "o workspace de origem não pode ser copiado",
+            403,
+        )
+    };
+    // A source that cannot be canonicalized (missing, unreadable)
+    // is a failed copy, not an empty one.
+    let canonical_source = std::fs::canonicalize(source).map_err(|_| {
+        eprintln!("rpc: duplicate agent workspace source unreadable");
+        RpcError::host_error("não foi possível copiar o workspace do agente")
+    })?;
+    for dir in protected {
+        if let Some(canonical_dir) = canonicalize_lenient(dir) {
+            if canonical_dir.starts_with(&canonical_source) {
+                eprintln!("rpc: duplicate agent workspace source refused");
+                return Err(refused());
+            }
+        }
+    }
+    // The destination is the duplicate's fresh workspace; if it
+    // already exists it is not ours to copy into or clean up.
+    if std::fs::symlink_metadata(destination).is_ok() {
+        eprintln!("rpc: duplicate agent workspace already exists");
+        return Err(RpcError::host_error("cannot duplicate the agent"));
+    }
+    std::fs::create_dir_all(destination).map_err(|_| {
+        eprintln!("rpc: duplicate agent workspace failed");
+        RpcError::host_error("cannot duplicate the agent")
+    })?;
+    let contains_destination = std::fs::canonicalize(destination)
+        .map(|canonical_destination| canonical_destination.starts_with(&canonical_source))
+        .unwrap_or(false);
+    if contains_destination {
+        let _ = std::fs::remove_dir_all(destination);
+        eprintln!("rpc: duplicate agent workspace source refused");
+        return Err(refused());
+    }
+    let mut skipped = Vec::new();
+    if copy_dir_strict(&canonical_source, destination, &mut skipped).is_err() {
+        let _ = std::fs::remove_dir_all(destination);
+        eprintln!("rpc: duplicate agent workspace copy failed");
+        return Err(RpcError::host_error(
+            "não foi possível copiar o workspace do agente",
+        ));
+    }
+    Ok(skipped)
 }
 
 /// Place the duplicate in the sidebar layout after its source, like
@@ -6440,16 +6531,42 @@ async fn duplicate_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Valu
     let workspace = ctx.workdir.join("Agents").join(&id);
     // A workspace the host cannot create is a failed duplicate, not
     // a 201 with a copy pointing at a directory that does not exist.
-    std::fs::create_dir_all(&workspace).map_err(|_| {
-        eprintln!("rpc: duplicate agent workspace failed");
-        RpcError::host_error("cannot duplicate the agent")
-    })?;
-    if let Some(source_workspace) = source_bot
+    // With a source workspace, the copy validates `workspacePath`
+    // against the protected host directories and propagates every
+    // copy error the same way: no 201 on a partial copy.
+    match source_bot
         .get("workspacePath")
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty())
     {
-        copy_dir_best_effort(Path::new(source_workspace), &workspace);
+        Some(source_workspace) => {
+            let user_data_dir = if ctx.user_data.is_file() {
+                ctx.user_data
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| ctx.user_data.clone())
+            } else {
+                ctx.user_data.clone()
+            };
+            let mut protected = vec![user_data_dir];
+            if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+                protected.push(PathBuf::from(home));
+            }
+            let skipped =
+                copy_duplicate_workspace(Path::new(source_workspace), &workspace, &protected)?;
+            for path in &skipped {
+                eprintln!(
+                    "rpc: duplicate agent workspace skipped symlink or non-regular entry: {}",
+                    path.display()
+                );
+            }
+        }
+        None => {
+            std::fs::create_dir_all(&workspace).map_err(|_| {
+                eprintln!("rpc: duplicate agent workspace failed");
+                RpcError::host_error("cannot duplicate the agent")
+            })?;
+        }
     }
     let avatar_url = duplicate_avatar_url(source_bot, agent_id, &id, &ctx.user_data);
     let mut agent = json!({
@@ -12541,6 +12658,166 @@ mod tests {
             duplicated2["result"]["body"]["agent"]["avatarUrl"],
             "https://example.invalid/a.png"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_workspace_copy_propagates_errors_and_records_skipped_symlinks() {
+        let dir = scratch("rpc-duplicate-copy");
+        let source = dir.join("source");
+        std::fs::create_dir_all(source.join("nested")).expect("source dirs");
+        std::fs::write(source.join("a.txt"), b"a").expect("source file");
+        std::fs::write(source.join("nested").join("b.txt"), b"b").expect("nested file");
+        // A symlink pointing outside the tree is skipped and
+        // recorded, never followed into the copy.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("outside.txt"), source.join("link.txt"))
+            .expect("symlink");
+        std::fs::write(dir.join("outside.txt"), b"outside").expect("outside file");
+
+        let destination = dir.join("destination");
+        let skipped = copy_duplicate_workspace(&source, &destination, &[]).expect("copy succeeds");
+        assert_eq!(
+            std::fs::read(destination.join("a.txt")).expect("copied file"),
+            b"a"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("nested").join("b.txt")).expect("copied nested"),
+            b"b"
+        );
+        #[cfg(unix)]
+        {
+            // Recorded paths hang off the canonicalized source.
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+            assert!(skipped[0].ends_with("link.txt"), "{skipped:?}");
+            assert!(std::fs::symlink_metadata(destination.join("link.txt")).is_err());
+        }
+        #[cfg(not(unix))]
+        assert!(skipped.is_empty());
+
+        // A missing source is a failed copy, not an empty success,
+        // and leaves no destination behind.
+        let missing_destination = dir.join("missing-destination");
+        let err = copy_duplicate_workspace(&dir.join("nope"), &missing_destination, &[])
+            .expect_err("missing source fails");
+        assert_eq!(err.code, "host_error");
+        assert_eq!(err.status, 500);
+        assert!(!missing_destination.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_workspace_refuses_protected_sources_but_allows_workspaces_inside_them() {
+        let dir = scratch("rpc-duplicate-refused");
+        let user_data = dir.join("userData");
+        let workspace = user_data.join("Agents").join("agent-1");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        std::fs::write(workspace.join("notes.txt"), b"notes").expect("workspace file");
+        let protected = vec![user_data.clone()];
+
+        // The protected directory itself, and any ancestor of it,
+        // are refused before anything is created.
+        for (index, source) in [&user_data, &dir].into_iter().enumerate() {
+            let destination = dir.join(format!("refused-{index}"));
+            let err = copy_duplicate_workspace(source, &destination, &protected)
+                .expect_err("protected source refused");
+            assert_eq!(err.code, "duplicate_workspace_refused");
+            assert_eq!(err.status, 403);
+            assert!(!destination.exists());
+        }
+
+        // A sibling sharing a name prefix is not containment.
+        let sibling = dir.join("userData-backup");
+        std::fs::create_dir_all(&sibling).expect("sibling dir");
+        std::fs::write(sibling.join("x.txt"), b"x").expect("sibling file");
+        let sibling_destination = dir.join("sibling-copy");
+        copy_duplicate_workspace(&sibling, &sibling_destination, &protected)
+            .expect("sibling source allowed");
+        assert_eq!(
+            std::fs::read(sibling_destination.join("x.txt")).expect("sibling copy"),
+            b"x"
+        );
+
+        // The normal case — a workspace inside `userData` — copies.
+        let destination = dir.join("copy");
+        copy_duplicate_workspace(&workspace, &destination, &protected)
+            .expect("workspace inside userData allowed");
+        assert_eq!(
+            std::fs::read(destination.join("notes.txt")).expect("copied notes"),
+            b"notes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_agent_with_user_data_workspace_path_is_refused() {
+        let dir = scratch("rpc-duplicate-user-data");
+        agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        let created = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-user-data-create",
+                    "POST",
+                    "/v1/agents",
+                    json!({"name": "Pesquisador"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(created["result"]["status"], 201, "{created}");
+        let source_id = created["result"]["body"]["id"]
+            .as_str()
+            .expect("created id")
+            .to_string();
+        // Point the record at the host `userData` itself (the ctx
+        // user_data is `dir`): duplicating must not clone it.
+        let mut source_bot = load_agents(&ctx)
+            .await
+            .expect("load agents")
+            .into_iter()
+            .find(|row| row.id == source_id)
+            .expect("source row")
+            .bot;
+        source_bot["workspacePath"] = json!(dir.to_string_lossy());
+        sqlite_exec(
+            &ctx,
+            &format!(
+                "UPDATE projection_agents SET agent_json = {} WHERE agent_id = {};",
+                sql_lit(&source_bot.to_string()),
+                sql_lit(&source_id),
+            ),
+        )
+        .await
+        .expect("seed userData workspace");
+        let refused = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-user-data-1",
+                    "POST",
+                    &format!("/v1/agents/{source_id}/duplicate"),
+                    json!({"operationId": "123e4567-e89b-42d3-a456-426614174000"}),
+                ),
+            )
+            .await,
+        );
+        assert!(refused.get("result").is_none(), "{refused}");
+        assert_eq!(
+            refused["error"]["code"], "duplicate_workspace_refused",
+            "{refused}"
+        );
+        assert_eq!(refused["error"]["status"], 403, "{refused}");
+        let agents = load_agents(&ctx).await.expect("load agents");
+        assert_eq!(agents.len(), 2, "fixture + source, no copy made");
+        // Only the source workspace exists under `Agents`.
+        let workspaces: Vec<_> = std::fs::read_dir(dir.join("Agents"))
+            .expect("Agents dir")
+            .collect();
+        assert_eq!(workspaces.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
