@@ -76,9 +76,17 @@
 //! userData, so neither can pull `settings`/`opencode.json` (or any
 //! other host file) into the package; every exported file is then
 //! opened `O_NOFOLLOW` (Unix) and size-checked on the open
-//! descriptor, closing the walk-to-read symlink/FIFO swap. Database
-//! errors in counts, routines or memories fail the request instead
-//! of answering an incomplete 200, as does a file that vanished or
+//! descriptor. That closes only the final-component walk-to-read
+//! swap (the file itself replaced by a symlink/FIFO): `O_NOFOLLOW`
+//! does not govern intermediate path components, so an intermediate
+//! directory swapped for a symlink between the walk and the open
+//! would still be followed, and only the descriptor size check
+//! stands in the way of shipping the wrong same-sized file. That
+//! intermediate-directory swap is a documented residue, not a
+//! closed hole — closing it needs a dirfd/`openat2`-style walk this
+//! host does not have. Database errors in counts, routines or
+//! memories fail the request instead of answering an incomplete
+//! 200, as does a file that vanished or
 //! changed size since the walk. The manifest is kept importable:
 //! `provider` must be in the closed Bun list (anything else is a 400
 //! naming the agent — silently remapping it to `opencode` would
@@ -316,13 +324,20 @@ fn is_workspace_skipped(relative: &str) -> bool {
 /// `.git` or `node_modules` anywhere, a `.env*` file, a
 /// `private…key` file, or an archive extension — plus, beyond the
 /// Bun, the credential-shaped names a workspace or skill folder must
-/// never carry into a package (`settings.json`, `auth.json`,
-/// `opencode.json`, any `*.pem`, `id_rsa*`) and any backslash in
-/// the path, which a Windows importer would read as a separator
-/// (zip-slip).
+/// never carry into a package: the exact file names `settings.json`,
+/// `auth.json`, `opencode.json`, `opencode.jsonc` and `config.json`
+/// at any depth (the file name alone decides, wherever it sits),
+/// their `.bak` backups (a backup copy holds the same secrets as
+/// the file it backs up), any `*.pem`/`*.key`, `id_rsa*`/
+/// `id_ed25519*`, `credentials*`, and any path through a `.ssh`
+/// component — and any backslash in the path, which a Windows
+/// importer would read as a separator (zip-slip).
 fn is_unsafe_archive_path(relative: &str) -> bool {
     let parts: Vec<&str> = relative.split('/').collect();
     let file = parts.last().copied().unwrap_or("").to_lowercase();
+    // A `.bak` of a credential-shaped name is that name for this
+    // filter; any other suffix (`.md`, say) is a different file.
+    let credential_base = file.strip_suffix(".bak").unwrap_or(&file);
     relative.is_empty()
         || relative.starts_with('/')
         || relative.contains('\\')
@@ -331,12 +346,17 @@ fn is_unsafe_archive_path(relative: &str) -> bool {
             .any(|part| part.is_empty() || *part == "." || *part == "..")
         || parts.contains(&".git")
         || parts.contains(&"node_modules")
+        || parts.iter().any(|part| part.eq_ignore_ascii_case(".ssh"))
         || file.starts_with(".env")
-        || file == "settings.json"
-        || file == "auth.json"
-        || file == "opencode.json"
+        || matches!(
+            credential_base,
+            "settings.json" | "auth.json" | "opencode.json" | "opencode.jsonc" | "config.json"
+        )
         || file.ends_with(".pem")
+        || file.ends_with(".key")
         || file.starts_with("id_rsa")
+        || file.starts_with("id_ed25519")
+        || file.starts_with("credentials")
         || is_private_key_name(&file)
         || [".zip", ".tar", ".tgz", ".gz", ".7z", ".rar"]
             .iter()
@@ -395,11 +415,14 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Read an export entry from disk, refusing anything that is not
 /// exactly the regular file the walk measured: a vanished file, a
-/// symlink/FIFO/device swapped in since the walk, or a size that
-/// changed (checked on the open descriptor, and again on the bytes
-/// actually read, bounded at `expected + 1`) all fail the export
-/// instead of shipping a package whose manifest references bytes
-/// that are not there — or are no longer the counted ones.
+/// final-component symlink/FIFO/device swapped in since the walk
+/// (`O_NOFOLLOW`/`O_NONBLOCK` — an intermediate directory swapped
+/// for a symlink is the documented residue in the module header),
+/// or a size that changed (checked on the open descriptor, and
+/// again on the bytes actually read, bounded at `expected + 1`)
+/// all fail the export instead of shipping a package whose
+/// manifest references bytes that are not there — or are no
+/// longer the counted ones.
 fn read_entry_file(path: &Path, expected: u64) -> Result<Vec<u8>, RpcError> {
     use std::io::Read;
     let unreadable = || invalid_request("A file in the export could not be read.");
@@ -2475,15 +2498,47 @@ mod tests {
             "settings.json",
             "sub/Auth.JSON",
             "opencode.json",
+            "opencode.jsonc",
+            "sub/deep/config.json",
+            "Config.JSON",
+            // A `.bak` backup holds the same secrets as its file.
+            "sub/settings.json.bak",
+            "auth.json.bak",
+            "opencode.jsonc.bak",
+            "config.json.bak",
             "cert.PEM",
+            "tls/server.key",
             "id_rsa",
             "id_rsa_backup",
+            "id_ed25519",
+            "id_ed25519.pub",
+            "sub/id_ed25519_backup",
+            "credentials",
+            "credentials.json",
+            "sub/Credentials.txt",
+            ".ssh/known_hosts",
+            "sub/.SSH/notes.txt",
+            "a/.ssh/b.txt",
             "a\\b.txt",
             "sub\\settings.json",
         ] {
             assert!(is_unsafe_archive_path(unsafe_name), "{unsafe_name}");
         }
-        for safe_name in ["notes.txt", "sub/settings.json.bak", "auth.json.md"] {
+        // `auth.json.md` stays safe on purpose: the `.md` suffix
+        // makes it a document about auth, not the auth store and
+        // not a backup copy of it (unlike `.bak` above) — the same
+        // reason `settings.json.md`/`config.json.md` pass. This
+        // filter is name-shaped; it does not scan file contents,
+        // so a secret pasted into any document is out of its reach
+        // either way.
+        for safe_name in [
+            "notes.txt",
+            "auth.json.md",
+            "settings.json.md",
+            "sub/config.json.md",
+            "ssh/notes.txt",
+            "monkey",
+        ] {
             assert!(!is_unsafe_archive_path(safe_name), "{safe_name}");
         }
     }

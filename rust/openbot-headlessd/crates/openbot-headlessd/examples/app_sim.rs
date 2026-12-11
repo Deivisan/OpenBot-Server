@@ -6935,7 +6935,10 @@ async fn harness_crud_extras(
         // export v1 are served, neither announced. Summary carries real
         // per-agent counts; export is served without settings, so
         // `includeSettings: true` is refused per request (400, probed
-        // below). Import/apply stay unserved.
+        // below with a body that is otherwise fully valid — a real
+        // `agentIds` selection and `includeFiles` — so the 400 proves
+        // the settings refusal, not a missing-field rejection).
+        // Import/apply stay unserved.
         RouteCheck {
             name: "extras-instance-transfer-summary",
             method: "POST",
@@ -6949,7 +6952,11 @@ async fn harness_crud_extras(
             name: "extras-instance-transfer-export-settings",
             method: "POST",
             path: "/v1/instance-transfer/export".into(),
-            body: json!({"includeSettings": true}),
+            body: json!({
+                "agentIds": [agent_id],
+                "includeFiles": false,
+                "includeSettings": true,
+            }),
             status: 400,
             key: "",
             extra: None,

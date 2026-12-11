@@ -61,9 +61,10 @@ Still absent, only partly served, or served with a caveat — no arm, an honest 
   character budget). `compact-task` refuses 409 only for an open task;
   invalid bodies are 400 and unknown tasks 404. The channel
   `compact-availability` route is served but not announced, and its
-  `available` value follows the host's gates and channel state — it is
-  not a constant `false`, and this page does not promise `true` either
-  (R3-A17, superseding R3-A7).
+  `available` value is a constant `false` (since `d181a3e`): no host
+  gate or channel state flips it, because this host has no per-agent
+  channel context threads for channel compact to compact. It stays
+  `false` until channel compact exists.
 - **NEAR wallet** — `near-wallet-v1` (16 routes) answers an honest 400; no
   NEAR Intents SDK, gateway, passkey or encrypted state on this host. The
   Bun headless also answers 400 here (R3-A6).

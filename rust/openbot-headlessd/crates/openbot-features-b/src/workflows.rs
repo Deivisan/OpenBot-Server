@@ -659,9 +659,13 @@ pub async fn step_settings(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 // `saved_secret_forms`), so a saved secret with no recognisable
 // format still refuses the export, across restarts and external
 // writes alike. Two fail-closed hardenings on top of the Bun shape:
-// the built file is swept string by string before it leaves (the
-// graph is cloned whole and `references` are host data, so the
-// title/node-field scan alone would miss secrets elsewhere), and a
+// the built file is swept before it leaves — string by string, and
+// structurally (a secret-named key, a secret-named `{name, value}`
+// pair, or a secret-named header, each holding a non-empty string:
+// a secret with no recognisable format, `{"apiKey": "hunter2"}` in
+// an object field, matches no text rule) — because the graph is
+// cloned whole and `references` are host data, so the
+// title/node-field scan alone would miss secrets elsewhere; and a
 // secret store that is present but unreadable refuses the export
 // instead of degrading the scan. The one Bun behaviour this host
 // cannot mirror: there is no attachments registry, so any `fileId`
@@ -2164,6 +2168,77 @@ fn json_strings_have_secret(value: &Value, saved: &[String]) -> bool {
     }
 }
 
+/// A non-empty (after trimming) string value: the only value shape
+/// the structural sweep treats as a held secret.
+fn is_nonempty_string(value: &Value) -> bool {
+    matches!(value, Value::String(text) if !text.trim().is_empty())
+}
+
+/// Whether a `headers` value holds a secret-named header with a
+/// non-empty string value: an object entry (`{"Authorization":
+/// "..."}`, a multi-value array of strings included), an array of
+/// `{name, value}` pairs, or a `"Name: value"` string entry. A
+/// plain header (`Content-Type: application/json`) is not a secret.
+fn headers_have_secret(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(name, val)| {
+            is_secret_key_name(name)
+                && (is_nonempty_string(val)
+                    || val
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(is_nonempty_string)))
+        }),
+        Value::Array(items) => items.iter().any(|item| match item {
+            Value::String(line) => line.split_once(':').is_some_and(|(name, rest)| {
+                is_secret_key_name(name.trim()) && !rest.trim().is_empty()
+            }),
+            _ => json_structural_has_secret(item),
+        }),
+        _ => false,
+    }
+}
+
+/// The structural half of the final sweep over the exact file an
+/// export would emit: a secret-named key holding a non-empty
+/// string (`{"apiKey": "valor-sem-formato"}`), a secret-named
+/// `{"name"|"key", "value"}` pair with a non-empty string value
+/// (`{"name": "API_KEY", "value": "x"}`), or a secret-named header
+/// under a `headers` key — at any depth. Such a secret matches no
+/// format rule and is not a saved form, so the string sweep alone
+/// would let it leave.
+///
+/// Deliberately narrower than `json_value_has_secret`, the
+/// embedded-JSON redaction semantics: that one flags any
+/// secret-named key whatever its value and any string under
+/// `headers`, which on the built file would refuse clean graphs —
+/// `{"tokenLimit": 4096}` (a number), `{"apiKey": ""}`/`{"key": ""}`
+/// (empty), `{"headers": {"Content-Type": "application/json"}}`.
+/// Here only a non-empty string under a secret name counts.
+fn json_structural_has_secret(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if let Some(name) = map
+                .get("name")
+                .or_else(|| map.get("key"))
+                .and_then(Value::as_str)
+            {
+                if is_secret_key_name(name)
+                    && map.get("value").is_some_and(is_nonempty_string)
+                {
+                    return true;
+                }
+            }
+            map.iter().any(|(key, val)| {
+                (key.eq_ignore_ascii_case("headers") && headers_have_secret(val))
+                    || (is_secret_key_name(key) && is_nonempty_string(val))
+                    || json_structural_has_secret(val)
+            })
+        }
+        Value::Array(items) => items.iter().any(json_structural_has_secret),
+        _ => false,
+    }
+}
+
 /// Settings section holding sensitive provider variables
 /// (`provider-environment-v1`): `{providers: {<id>: [{name,
 /// sensitive, value}]}}`, written by the features-a provider routes.
@@ -2752,9 +2827,13 @@ fn encode_workflow_file(source: &WorkflowFileSource) -> WorkflowFileExport {
     // field values) and `references`/`links` are built from host
     // data, so a secret anywhere in it — not just the title and
     // string node fields `secret_fields` names — refuses the
-    // export. The problem names no path: a key could itself be the
-    // secret.
-    if json_strings_have_secret(&file, source.saved_secrets) {
+    // export. String by string (saved forms and format rules) and
+    // structurally (secret-named keys/pairs/headers holding a
+    // non-empty string, which no format rule recognises). The
+    // problem names no path: a key could itself be the secret.
+    if json_strings_have_secret(&file, source.saved_secrets)
+        || json_structural_has_secret(&file)
+    {
         return WorkflowFileExport::Problem(json!({
             "kind": "secret",
             "fields": [{"node": "", "step": "", "field": "file"}],
@@ -3642,6 +3721,58 @@ mod tests {
             expect_problem(&encode_source("T", &graph, &agents, &channels)),
             json!({"kind": "too-large"})
         );
+    }
+
+    #[test]
+    fn portable_encoding_final_sweep_refuses_structural_secrets() {
+        let agents = HashMap::new();
+        let channels = HashMap::new();
+        // Object/array field values: `secret_fields` walks only
+        // string node fields, and none of these values matches a
+        // format rule or a saved form — only the structural sweep
+        // over the built file can refuse them.
+        let graph_with = |fields: Value| {
+            json!({
+                "nodes": [
+                    {"id": "n1", "kind": "llm", "at": {"x": 0, "y": 0},
+                     "fields": fields},
+                ],
+                "edges": [],
+                "strokes": [],
+            })
+        };
+        for fields in [
+            // A secret-named key holding a formatless string.
+            json!({"config": {"apiKey": "valor-sem-formato"}}),
+            // A secret-named {name, value} pair.
+            json!({"env": [{"name": "API_KEY", "value": "x"}]}),
+            // A secret-named header, object and pair shapes.
+            json!({"headers": {"Authorization": "valor-sem-formato"}}),
+            json!({"headers": [{"name": "X-Api-Key", "value": "x"}]}),
+        ] {
+            let graph = graph_with(fields.clone());
+            assert_eq!(
+                expect_problem(&encode_source("T", &graph, &agents, &channels)),
+                json!({"kind": "secret",
+                       "fields": [{"node": "", "step": "", "field": "file"}]}),
+                "{fields}"
+            );
+        }
+
+        // No false positive: a numeric token limit, empty secret
+        // values, an empty pair value and a plain header export.
+        let graph = graph_with(json!({
+            "tokenLimit": 4096,
+            "apiKey": "",
+            "key": "",
+            "headers": {"Content-Type": "application/json"},
+            "env": [
+                {"name": "API_KEY", "value": ""},
+                {"name": "REGION", "value": "eu-west-1"},
+            ],
+        }));
+        let file = expect_ok_file(&encode_source("T", &graph, &agents, &channels));
+        assert_eq!(file["graph"]["nodes"][0]["fields"]["tokenLimit"], json!(4096));
     }
 
     #[test]
