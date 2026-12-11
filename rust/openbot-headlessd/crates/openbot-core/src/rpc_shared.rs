@@ -3204,6 +3204,39 @@ mod tests {
     }
 
     #[test]
+    fn exec_script_errors_when_script_leaves_transaction_open() {
+        let (dir, db) = scratch_db(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
+             INSERT INTO t VALUES (1, 'a');",
+        );
+        // Script opens a transaction without COMMIT: the unclosed
+        // transaction is a caller error, so the insert must be rolled
+        // back and the connection left usable.
+        assert!(sqlite_exec_script_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'b');",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .is_err());
+        let rows = sqlite_query_rows_sync(
+            &db,
+            "SELECT COUNT(*) AS n FROM t;",
+            SQLITE_READ_TIMEOUT,
+        )
+        .expect("count rows after unclosed transaction");
+        assert_eq!(rows[0]["n"], json!(1));
+        // A fresh BEGIN must succeed: the connection is out of the
+        // abandoned transaction, not still inside it.
+        sqlite_exec_script_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (3, 'c'); COMMIT;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .expect("connection usable after rollback of unclosed transaction");
+        drop_scratch(&dir);
+    }
+
+    #[test]
     fn exec_script_with_tail_rolls_back_on_script_error() {
         let (dir, db) = scratch_db(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
