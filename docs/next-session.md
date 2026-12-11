@@ -4,14 +4,14 @@
 Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.md).
 
 ## Estado (2026-12-11 ~14:30 -03) — onda de auditoria + B9
-- **Onda de auditoria 2026-12-11** (4 frentes paralelas, tudo lido
-  dos dois lados; detalhe em `bugs-current.md` §Onda): corrigidos e
-  commitados `7b241c8` (sync/turn), `d277194` (wire), `ff19599`
-  (textos EN), `db8bd56`+`2e1ab54` (higiene). Gate `--full` em
-  andamento no fechamento; push + Actions + deploy + validação
-  device a seguir. Deferidos com motivo registrado no tracker
-  (cursor cross-host, task-delta itemType, senderMember per-peer,
-  skip-policy completa, RPC bound, comentários PT).
+- **Onda de auditoria 2026-12-11 FECHADA** (4 frentes paralelas;
+  detalhe em `bugs-current.md` §Onda): `7b241c8` (sync/turn),
+  `d277194` (wire), `ff19599` (textos EN), `db8bd56`+`2e1ab54`
+  (higiene), `ef6e468` (teste e2e do stamp de rotina). Gate `--full`
+  verde, régua intacta (255/p9 91.9%/p10 91.3%). Push `ef6e468`,
+  Actions `48835846988` verde, binário **`bba1e2e7…`** deployado e
+  validado no aparelho (turno sanity `90076e19`: envio ✓ resposta
+  ✓ cauda estável, sem salto). Deferidos com motivo no tracker.
 - **B9 (rotina no chat principal)**: fix `da84413` + refinamentos da
   onda. Validar no device: próxima rotina agendada deve renderizar
   só a linha de marcador (sem a bolha da instrução).

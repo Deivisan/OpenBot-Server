@@ -7,7 +7,7 @@ Corrigir **um a um, ponta a ponta**. Cada bug tem sintoma, evidência, hipótese
 arquivos e próximo passo.
 
 ## Ambiente
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `3343b9f4…`**
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `bba1e2e7…`** (Actions 48835846988; anterior `3343b9f4…` em `.bak-auditwave-20261211`)
   (logs de debug gateados por env — ver §Debug), branch `go`.
   Backups: `openbot-go-hostd.bak-ingressfix-20261210` (pré-ingress),
   `openbot-go-hostd.bak-e1fix-20261211` (pré-B1/B2).
@@ -426,10 +426,14 @@ arquivos e próximo passo.
   `TestRoutinePayloadProjection`,
   `TestInsertRoutinePromptMessageRoundTrip`,
   `TestPersistRoutinePromptMessage{Stamped,PlainWithoutRef}`.
-- **Validar no device**: aguardar/disparar uma rotina agendada e
-  conferir que o chat principal mostra só a linha de marcador de
-  rotina (sem o texto da instrução como bolha), e que a resposta
-  quiet segue oculta como antes.
+- **Validação**: hermético `TestExecuteStampsRoutinePrompt` verde
+  (turn real via stub ACP persiste a prompt com a shape); tentativa
+  de disparo manual no aparelho recusada com 404 honesto porque a
+  rotina-alvo (zram) está inativa — sem efeitos colaterais forçados.
+  Device live pendente da próxima rotina agendada (ex.: git-sync
+  diário 10h): deve renderizar só a linha de marcador.
+  Sanity pós-deploy (binário `bba1e2e7…`, turno `90076e19` via VD):
+  envio ✓ resposta `ok` ✓ cauda estável, sem salto.
 - **Status 2026-12-11 (onda de auditoria)**: commitado em `da84413`
   (+ refinamento `ScheduledFor` real no manual-test). Deploy + gate
   pendentes no fechamento da onda (ver §Onda de auditoria).
