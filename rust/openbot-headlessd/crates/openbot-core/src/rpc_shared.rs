@@ -687,8 +687,10 @@ pub fn rusqlite_value_to_json(value: rusqlite::types::Value) -> Value {
 }
 
 /// Bounded wait on the cached connection's lock: a turn write can hold
-/// it for the length of one transaction, and the callers abandon the
-/// blocking task at the same `timeout`.
+/// it for the length of one transaction, and callers wait at most
+/// `timeout` for it. The wait itself is the bound — no outer timeout
+/// abandons the blocking task, so a caller always learns the true
+/// outcome of its query.
 fn lock_db_connection(
     conn: &Arc<std::sync::Mutex<rusqlite::Connection>>,
     timeout: std::time::Duration,
@@ -763,7 +765,9 @@ pub fn sqlite_exec_script_sync(
 /// `changes()` survives `COMMIT` (it only resets on the next modifying
 /// statement), and holding the lock across both steps keeps another
 /// writer from moving it in between. Returns the first cell of the
-/// tail query's first row, or `None` when it returns no rows.
+/// tail query's first row, or `None` when it returns no rows. A failure
+/// in either step rolls back a transaction the script left open, so the
+/// shared connection never stays inside one.
 pub fn sqlite_exec_script_with_tail_sync(
     db: &Path,
     script: &str,
@@ -772,8 +776,25 @@ pub fn sqlite_exec_script_with_tail_sync(
 ) -> Result<Option<Value>, SqliteError> {
     let conn = db_connection(db, false)?;
     let guard = lock_db_connection(&conn, timeout)?;
-    if guard.execute_batch(script).is_err() {
+    // Single exit point: any failure — in the script or in the tail
+    // read — rolls the connection back when a script-opened transaction
+    // is still active, so a caller that BEGINs without COMMIT never
+    // leaves the shared persistent connection inside an open transaction.
+    let outcome = run_script_with_tail(&guard, script, tail_query);
+    if outcome.is_err() && !guard.is_autocommit() {
         let _ = guard.execute_batch("ROLLBACK;");
+    }
+    outcome
+}
+
+/// Script plus tail read; factored out so the caller above owns the
+/// single rollback-on-error exit point.
+fn run_script_with_tail(
+    guard: &rusqlite::Connection,
+    script: &str,
+    tail_query: &str,
+) -> Result<Option<Value>, SqliteError> {
+    if guard.execute_batch(script).is_err() {
         return Err(SqliteError);
     }
     let mut stmt = guard.prepare(tail_query).map_err(|_| SqliteError)?;
@@ -790,25 +811,22 @@ pub fn sqlite_exec_script_with_tail_sync(
 pub async fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcError> {
     let db = db_path(&ctx.user_data);
     let owned_query = query.to_string();
-    let joined = tokio::time::timeout(
-        SQLITE_READ_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            sqlite_query_rows_sync(&db, &owned_query, SQLITE_READ_TIMEOUT)
-        }),
-    )
+    // No outer timeout: the blocking task always runs to completion —
+    // bounded by the lock wait inside `sqlite_query_rows_sync` plus the
+    // connection's busy timeout — so a slow query reports its true
+    // result instead of abandoning a write that later commits unseen.
+    let joined = tokio::task::spawn_blocking(move || {
+        sqlite_query_rows_sync(&db, &owned_query, SQLITE_READ_TIMEOUT)
+    })
     .await;
     match joined {
-        Ok(Ok(Ok(rows))) => Ok(rows),
-        Ok(Ok(Err(SqliteError))) => {
+        Ok(Ok(rows)) => Ok(rows),
+        Ok(Err(SqliteError)) => {
             eprintln!("rpc: sqlite query failed");
             Err(RpcError::host_error("database unavailable"))
         }
-        Ok(Err(_)) => {
-            eprintln!("rpc: sqlite task failed");
-            Err(RpcError::host_error("database unavailable"))
-        }
         Err(_) => {
-            eprintln!("rpc: sqlite timeout");
+            eprintln!("rpc: sqlite task failed");
             Err(RpcError::host_error("database unavailable"))
         }
     }
@@ -821,17 +839,16 @@ pub fn sql_lit(value: &str) -> String {
 pub async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<(), SqliteError> {
     let db = db_path(&ctx.user_data);
     let owned = script.to_string();
-    let joined = tokio::time::timeout(
-        SQLITE_WRITE_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            sqlite_exec_script_sync(&db, &owned, SQLITE_WRITE_TIMEOUT)
-        }),
-    )
+    // No outer timeout (see `sqlite_json_rows`): the task always runs
+    // to completion, so the caller learns the write's true outcome.
+    let joined = tokio::task::spawn_blocking(move || {
+        sqlite_exec_script_sync(&db, &owned, SQLITE_WRITE_TIMEOUT)
+    })
     .await;
-    // `joined` nests three levels: timeout `Elapsed`, the blocking
-    // task's `JoinError`, then the helper's `Result<(), SqliteError>`.
+    // `joined` nests two levels: the blocking task's `JoinError`, then
+    // the helper's `Result<(), SqliteError>`.
     match joined {
-        Ok(Ok(result)) => result,
+        Ok(result) => result,
         _ => Err(SqliteError),
     }
 }
@@ -848,16 +865,15 @@ pub async fn sqlite_exec_with_tail(
     let db = db_path(&ctx.user_data);
     let owned_script = script.to_string();
     let owned_tail = tail_query.to_string();
-    let joined = tokio::time::timeout(
-        SQLITE_WRITE_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            sqlite_exec_script_with_tail_sync(&db, &owned_script, &owned_tail, SQLITE_WRITE_TIMEOUT)
-        }),
-    )
+    // No outer timeout (see `sqlite_json_rows`): the task always runs
+    // to completion, so the caller learns the write's true outcome.
+    let joined = tokio::task::spawn_blocking(move || {
+        sqlite_exec_script_with_tail_sync(&db, &owned_script, &owned_tail, SQLITE_WRITE_TIMEOUT)
+    })
     .await;
-    // Same three-level nesting as `sqlite_exec` (see above).
+    // Same two-level nesting as `sqlite_exec` (see above).
     match joined {
-        Ok(Ok(result)) => result,
+        Ok(result) => result,
         _ => Err(SqliteError),
     }
 }
@@ -3106,6 +3122,39 @@ mod tests {
         )
         .expect("tail query with no rows");
         assert_eq!(missing, None);
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn exec_script_with_tail_rolls_back_on_tail_failure() {
+        let (dir, db) = scratch_db(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
+             INSERT INTO t VALUES (1, 'a');",
+        );
+        // Script opens a transaction without COMMIT and the tail fails:
+        // the insert must be rolled back and the connection left usable.
+        assert!(sqlite_exec_script_with_tail_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'b');",
+            "SELECT * FROM nope;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .is_err());
+        let rows = sqlite_query_rows_sync(
+            &db,
+            "SELECT COUNT(*) AS n FROM t;",
+            SQLITE_READ_TIMEOUT,
+        )
+        .expect("count rows after failed tail");
+        assert_eq!(rows[0]["n"], json!(1));
+        // A fresh BEGIN must succeed: the connection is out of the
+        // abandoned transaction, not still inside it.
+        sqlite_exec_script_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (3, 'c'); COMMIT;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .expect("connection usable after tail rollback");
         drop_scratch(&dir);
     }
 
