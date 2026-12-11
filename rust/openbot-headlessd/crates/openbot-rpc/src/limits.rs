@@ -105,44 +105,22 @@ fn load_limits(user_data: &Path) -> Value {
     }
 }
 
-/// Atomic save: write a 0600 temp file in the same directory, fsync, rename.
+/// Atomic save via the shared `settings::atomic_write`
+/// (unpredictable `O_EXCL|O_NOFOLLOW` temp, 0600, fsync, rename) into
+/// the 0700 settings directory.
 fn save_limits(user_data: &Path, limits: &Value) -> Result<(), RpcError> {
     let path = limits_path(user_data);
     let dir = path
         .parent()
         .ok_or_else(|| RpcError::host_error("limits unavailable"))?;
-    std::fs::create_dir_all(dir).map_err(|_| RpcError::host_error("limits unavailable"))?;
-    let tmp = path.with_extension("json.tmp");
     let text =
         serde_json::to_string(limits).map_err(|_| RpcError::host_error("limits unavailable"))?;
-    let _ = std::fs::remove_file(&tmp);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        use std::io::Write;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        eprintln!("limits: save failed");
-        return Err(RpcError::host_error("limits unavailable"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path).map_err(|_| {
-        eprintln!("limits: save failed");
-        RpcError::host_error("limits unavailable")
-    })
+    openbot_core::settings::ensure_private_dir(dir)
+        .and_then(|()| openbot_core::settings::atomic_write(&path, text.as_bytes(), 0o600))
+        .map_err(|_| {
+            eprintln!("limits: save failed");
+            RpcError::host_error("limits unavailable")
+        })
 }
 
 fn agent_entry_mut<'a>(limits: &'a mut Value, agent_id: &str) -> &'a mut Value {
@@ -498,7 +476,7 @@ mod tests {
         let db = dir.join("openbot.db");
         let conn = rusqlite::Connection::open(&db).expect("open fixture db");
         conn.execute_batch(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
                  model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
                  agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
                  INSERT INTO projection_agents VALUES ('agent-1',NULL,'opencode/x',\

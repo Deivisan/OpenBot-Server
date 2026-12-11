@@ -19,8 +19,8 @@
 //! files live directly in `ctx.workdir` — or in `ctx.workdir/<agentId>`
 //! when such a subdirectory exists. Every target is canonicalized and
 //! must stay inside the canonicalized workdir (symlink escapes are
-//! refused before any read/write). Writes are atomic: a sibling tmp
-//! file (mode 0644) renamed over the target.
+//! refused before any read/write). Writes are atomic: an unpredictable
+//! `O_EXCL|O_NOFOLLOW` sibling tmp file (mode 0644) renamed over the target.
 //!
 //! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
 //! (`is_identifier`, `invalid_request`, `truncate_chars`).
@@ -29,7 +29,6 @@ use openbot_core::*;
 #[cfg(test)]
 use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Read cap from the contract codec (`string(256_000)`); reads truncate.
@@ -169,12 +168,12 @@ pub fn save_instructions(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     }
 
     let target = resolve_within(&dir, file_name)?;
-    let tmp = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    let write = std::fs::write(&tmp, text.as_bytes())
-        .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)))
-        .and_then(|()| std::fs::rename(&tmp, &target));
-    if write.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    // Shared atomic write (unpredictable `O_EXCL|O_NOFOLLOW` temp,
+    // fsync, rename). Mode stays 0644 and the workdir is not pinned
+    // private: this is a user-facing file in the agent workspace, not
+    // host state. A pid-named temp opened with plain `fs::write`
+    // followed a pre-planted symlink; this never does.
+    if settings::atomic_write(&target, text.as_bytes(), 0o644).is_err() {
         return Err(RpcError::host_error("cannot save the instruction file"));
     }
 

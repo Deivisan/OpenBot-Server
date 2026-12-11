@@ -32,7 +32,6 @@
 //! This module only stores and validates: the Rust host spawns its agent over
 //! ACP and does not itself apply these preferences to a provider session yet.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -194,46 +193,22 @@ fn value_or_null(tokens: Option<i64>) -> Value {
     tokens.map(Value::from).unwrap_or(Value::Null)
 }
 
-/// Atomic save: write a 0600 temp file in the same directory, fsync, rename
-/// (same discipline as `save_ui_state` in `rpc.rs`).
-fn save_settings(ctx: &Ctx, settings: &CacheSettings) -> Result<(), RpcError> {
+/// Atomic save via the shared `settings::atomic_write`
+/// (unpredictable `O_EXCL|O_NOFOLLOW` temp, 0600, fsync, rename) into
+/// the 0700 settings directory.
+fn save_settings(ctx: &Ctx, value: &CacheSettings) -> Result<(), RpcError> {
     let path = settings_path(ctx);
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string(&settings_value(settings))
+    let text = serde_json::to_string(&settings_value(value))
         .map_err(|_| RpcError::host_error("cache settings unavailable"))?;
-    if let Some(dir) = tmp.parent() {
-        if let Err(error) = std::fs::create_dir_all(dir) {
-            eprintln!("cache-settings: cannot create settings dir: {error}");
-            return Err(RpcError::host_error("cache settings unavailable"));
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        eprintln!("cache-settings: save failed");
-        return Err(RpcError::host_error("cache settings unavailable"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path).map_err(|_| {
-        eprintln!("cache-settings: save failed");
-        RpcError::host_error("cache settings unavailable")
-    })
+    let dir = path
+        .parent()
+        .ok_or_else(|| RpcError::host_error("cache settings unavailable"))?;
+    settings::ensure_private_dir(dir)
+        .and_then(|()| settings::atomic_write(&path, text.as_bytes(), 0o600))
+        .map_err(|_| {
+            eprintln!("cache-settings: save failed");
+            RpcError::host_error("cache settings unavailable")
+        })
 }
 
 /// `{ttl}` snapshot (`prompt-cache-ttl-v1`).

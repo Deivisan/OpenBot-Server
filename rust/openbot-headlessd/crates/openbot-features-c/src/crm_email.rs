@@ -1172,7 +1172,9 @@ pub async fn email_add_picture(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
         return Ok(picture_error());
     };
     let dir = picture_dir(ctx);
-    let _ = std::fs::create_dir_all(&dir);
+    if settings::ensure_private_dir(&dir).is_err() {
+        return Ok(picture_error());
+    }
     // Drop stale unreferenced pictures, then refuse when the cap holds.
     let doc = settings::load(ctx, SECTION_TEMPLATES);
     let referenced = referenced_picture_ids(&doc);
@@ -1207,7 +1209,10 @@ pub async fn email_add_picture(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
     let Some(path) = picture_path(&dir, &id, mime) else {
         return Ok(picture_error());
     };
-    if std::fs::write(&path, &bytes).is_err() {
+    // Atomic 0600 write (unpredictable `O_EXCL|O_NOFOLLOW` temp +
+    // rename): a plain `fs::write` followed a pre-planted symlink at
+    // the picture path and left the file world-readable.
+    if settings::atomic_write(&path, &bytes, 0o600).is_err() {
         return Ok(picture_error());
     }
     Ok(json!({"ok": true, "picture": {"id": id, "width": width, "height": height}}))

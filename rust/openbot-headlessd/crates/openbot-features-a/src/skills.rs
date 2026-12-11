@@ -148,42 +148,18 @@ fn not_found(what: &str) -> RpcError {
     RpcError::new("not_found", what, 404)
 }
 
-/// Atomic JSON write (0600 temp file in the same directory + fsync +
-/// rename), the same pattern as `settings::save`.
+/// Atomic JSON write via the shared `settings::atomic_write`
+/// (unpredictable `O_EXCL|O_NOFOLLOW` temp, 0600, fsync, rename) into
+/// a 0700 state directory (the workspace `.openbot` lock dir).
 fn atomic_write_json(path: &Path, value: &Value) -> Result<(), RpcError> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|_| RpcError::host_error("skills unavailable"))?;
     let dir = path
         .parent()
         .ok_or_else(|| RpcError::host_error("skills unavailable"))?;
-    if std::fs::create_dir_all(dir).is_err() {
-        return Err(RpcError::host_error("skills unavailable"));
-    }
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let write_result = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        return Err(RpcError::host_error("skills unavailable"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|_| RpcError::host_error("skills unavailable"))
+    settings::ensure_private_dir(dir)
+        .and_then(|()| settings::atomic_write(path, text.as_bytes(), 0o600))
+        .map_err(|_| RpcError::host_error("skills unavailable"))
 }
 
 // ---------------------------------------------------------------------------

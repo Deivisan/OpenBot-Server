@@ -2,10 +2,12 @@
 //!
 //! The generic persistence the agent/host settings routes (`agent_settings.rs`)
 //! share: a lazy load that never fails (missing or corrupt file yields `{}`)
-//! and an atomic save (0600 temp file in the same directory + `fsync` +
-//! `rename`), so a damaged mirror can never wedge the polling routes. This
-//! mirrors the UI-state store in `rpc.rs`, with one file per section so
-//! unrelated features do not collide.
+//! for polling routes, a strict load for read-modify-write (a corrupt
+//! section is an error, never silently overwritten), and an atomic save
+//! through the shared [`atomic_write`] helper (unpredictable temp file,
+//! `O_EXCL|O_NOFOLLOW`, 0600, `fsync`, `rename`) into a 0700 settings
+//! directory. This mirrors the UI-state store in `rpc.rs`, with one file
+//! per section so unrelated features do not collide.
 //!
 //! Module of the `openbot-core` crate; it reuses the dispatch error type
 //! (`RpcError`).
@@ -63,6 +65,123 @@ pub fn load_strict(ctx: &Ctx, section: &str) -> Result<Value, ()> {
     }
 }
 
+/// `O_NOFOLLOW` for the target Unix (no `libc` dependency in this
+/// crate, so the values are spelled out, as in `instance_transfer.rs`):
+/// Linux/Android `0400000` (octal), macOS/iOS `0x0100`, other Unixes 0
+/// (the `O_EXCL` create still refuses a pre-planted temp name there).
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    0x0100
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
+    0o400_000
+} else {
+    0
+};
+
+/// Create `dir` (and parents) and pin it to mode 0700 on Unix: state
+/// directories hold settings and other per-user data, so other local
+/// users get no listing or traversal. A pre-existing symlink at `dir`
+/// is refused rather than followed (chmod through it would retarget
+/// whatever it points at); a chmod failure is an error, not ignored.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "state directory is a symlink",
+            ));
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Random suffix for a temp file name: 8 bytes from `/dev/urandom`
+/// where available, else the process UUID generator (time/pid/counter
+/// — only a fallback; `O_EXCL` below is what actually refuses a
+/// pre-planted name either way).
+fn temp_suffix() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    new_uuid().replace('-', "")
+}
+
+/// The one atomic-write path for settings/state files: write `bytes`
+/// to an unpredictable sibling temp file created with
+/// `O_EXCL|O_NOFOLLOW` at `mode` (0600 for state, 0644 where the
+/// target is a user-facing file), `fsync`, then `rename` over `path`.
+/// A predictable temp name opened without `O_EXCL` let another local
+/// user pre-plant a symlink and redirect the write; here a collision
+/// or a planted symlink just retries under a fresh name, and any
+/// failure removes the temp file and returns the error — success is
+/// only reported after the rename. The parent directory must already
+/// exist (callers create it, private where it holds state).
+pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let dir = dir.unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".to_string());
+    let mut last_error = None;
+    for _ in 0..16 {
+        let tmp = dir.join(format!(".{name}.{}.tmp", temp_suffix()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode).custom_flags(O_NOFOLLOW);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = match opts.open(&tmp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                // Best-effort directory fsync so the rename itself is
+                // durable; the write has already landed, so a failure
+                // here is logged, not reported as a failed save.
+                #[cfg(unix)]
+                if let Err(error) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+                    eprintln!("rpc: atomic write dir fsync failed: {error}");
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp name collision")
+    }))
+}
+
 /// Per-section async lock registry (one lock per section name, process-wide).
 /// The registry mutex is only held long enough to clone the section's `Arc`.
 fn section_lock(section: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -83,20 +202,32 @@ fn section_lock(section: &str) -> Arc<tokio::sync::Mutex<()>> {
 /// writes (the `load` -> mutate -> `save` sequence is not atomic on its
 /// own). If `f` returns an error the file is left untouched. Returns the
 /// saved document.
+///
+/// The load is strict ([`load_strict`]): a section file that exists but
+/// is corrupt, unreadable, or not an object fails the mutation instead
+/// of being treated as `{}` and overwritten, which would silently
+/// destroy whatever the damaged file still held. The original bytes are
+/// preserved for manual recovery; only a missing file starts empty.
 pub async fn mutate<F>(ctx: &Ctx, section: &str, f: F) -> Result<Value, RpcError>
 where
     F: FnOnce(&mut Value) -> Result<(), RpcError>,
 {
     let lock = section_lock(section);
     let _guard = lock.lock().await;
-    let mut doc = load(ctx, section);
+    let mut doc = load_strict(ctx, section).map_err(|()| {
+        eprintln!("rpc: settings section corrupt; refusing to overwrite");
+        RpcError::host_error("settings unavailable")
+    })?;
     f(&mut doc)?;
     save(ctx, section, &doc)?;
     Ok(doc)
 }
 
-/// Atomic save: create `<userData>/settings`, write a 0600 temp file in the
-/// same directory, fsync, rename over the target.
+/// Atomic save: ensure the 0700 `<userData>/settings` directory, then
+/// [`atomic_write`] the document over the target at mode 0600. This is a
+/// full-document replace supplied by the caller; read-modify-write
+/// callers must go through [`mutate`] so a corrupt section is never
+/// silently discarded.
 pub fn save(ctx: &Ctx, section: &str, value: &Value) -> Result<(), RpcError> {
     let path = section_path(ctx, section);
     let text =
@@ -104,47 +235,12 @@ pub fn save(ctx: &Ctx, section: &str, value: &Value) -> Result<(), RpcError> {
     let dir = path
         .parent()
         .ok_or_else(|| RpcError::host_error("settings unavailable"))?;
-    let create = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
-        }
-        Ok(())
-    })();
-    if create.is_err() {
-        eprintln!("rpc: settings save failed");
-        return Err(RpcError::host_error("settings unavailable"));
-    }
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        eprintln!("rpc: settings save failed");
-        return Err(RpcError::host_error("settings unavailable"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path).map_err(|_| {
-        eprintln!("rpc: settings save failed");
-        RpcError::host_error("settings unavailable")
-    })
+    ensure_private_dir(dir)
+        .and_then(|()| atomic_write(&path, text.as_bytes(), 0o600))
+        .map_err(|_| {
+            eprintln!("rpc: settings save failed");
+            RpcError::host_error("settings unavailable")
+        })
 }
 
 /// Remove one section file (retired sections, migration cleanup).
@@ -275,6 +371,102 @@ mod tests {
         assert!(result.is_err(), "mutate must propagate the closure error");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         assert_eq!(load(&ctx, "mutate-error"), json!({"keep": true}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mutate_refuses_to_overwrite_a_corrupt_section() {
+        let dir = scratch("settings-mutate-corrupt");
+        let ctx = ctx_for(&dir);
+        save(&ctx, "mutate-corrupt", &json!({"keep": true}))
+            .map_err(|e| e.code)
+            .unwrap();
+        let path = section_path(&ctx, "mutate-corrupt");
+        // Corrupt and non-object sections both fail loud, byte for byte
+        // preserved, instead of loading as `{}` and being overwritten.
+        for damaged in [b"{ not json".as_slice(), b"[1, 2]".as_slice(), b""] {
+            std::fs::write(&path, damaged).unwrap();
+            let result = mutate(&ctx, "mutate-corrupt", |doc| {
+                doc.as_object_mut()
+                    .expect("settings doc is an object")
+                    .insert("keep".to_string(), json!(false));
+                Ok(())
+            })
+            .await;
+            assert!(result.is_err(), "mutate over a corrupt section must fail");
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        }
+        // Removing the damaged file is the recovery path: a missing
+        // section starts empty again.
+        std::fs::remove_file(&path).unwrap();
+        let doc = mutate(&ctx, "mutate-corrupt", |doc| {
+            doc.as_object_mut()
+                .expect("settings doc is an object")
+                .insert("keep".to_string(), json!(true));
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.code)
+        .unwrap();
+        assert_eq!(doc, json!({"keep": true}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_pins_settings_dir_private_and_leaves_no_temp() {
+        let dir = scratch("settings-private-dir");
+        let ctx = ctx_for(&dir);
+        save(&ctx, "private", &json!({"keep": true}))
+            .map_err(|e| e.code)
+            .unwrap();
+        let settings_dir = dir.join("settings");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&settings_dir)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "settings dir must be owner-only");
+        }
+        let leftovers: Vec<String> = std::fs::read_dir(&settings_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_never_follows_a_planted_temp_symlink() {
+        let dir = scratch("settings-atomic-symlink");
+        let target = dir.join("state.json");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap();
+        // The old predictable temp name, pre-planted as a symlink: the
+        // write must land in the target, never through the link.
+        std::os::unix::fs::symlink(&victim, dir.join("state.json.tmp")).unwrap();
+        atomic_write(&target, b"{\"keep\":true}", 0o600).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"keep\":true}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        // A symlink at the target itself is replaced, not followed.
+        let linked = dir.join("linked.json");
+        std::os::unix::fs::symlink(&victim, &linked).unwrap();
+        atomic_write(&linked, b"{}", 0o600).unwrap();
+        assert!(!linked.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        // A symlinked state directory is refused outright.
+        let real = dir.join("real-settings");
+        std::fs::create_dir_all(&real).unwrap();
+        let link_dir = dir.join("settings-link");
+        std::os::unix::fs::symlink(&real, &link_dir).unwrap();
+        assert!(ensure_private_dir(&link_dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -110,45 +110,22 @@ fn load_backup_models(ctx: &Ctx) -> serde_json::Map<String, Value> {
     }
 }
 
-/// Atomic save: write a 0600 temp file in the same directory, fsync, rename
-/// (the same dance as the UI-state save). Creates `settings/` on demand.
+/// Atomic save via the shared `settings::atomic_write`
+/// (unpredictable `O_EXCL|O_NOFOLLOW` temp, 0600, fsync, rename) into
+/// the 0700 settings directory, created on demand.
 fn save_backup_models(ctx: &Ctx, map: &serde_json::Map<String, Value>) -> Result<(), RpcError> {
     let path = backup_models_path(ctx);
     let dir = path
         .parent()
         .ok_or_else(|| RpcError::host_error("backup models unavailable"))?;
-    std::fs::create_dir_all(dir).map_err(|_| RpcError::host_error("backup models unavailable"))?;
-    let tmp = path.with_extension("json.tmp");
     let text = serde_json::to_string(&Value::Object(map.clone()))
         .map_err(|_| RpcError::host_error("backup models unavailable"))?;
-    let _ = std::fs::remove_file(&tmp);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        use std::io::Write;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        eprintln!("rpc: backup models save failed");
-        return Err(RpcError::host_error("backup models unavailable"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path).map_err(|_| {
-        eprintln!("rpc: backup models save failed");
-        RpcError::host_error("backup models unavailable")
-    })
+    settings::ensure_private_dir(dir)
+        .and_then(|()| settings::atomic_write(&path, text.as_bytes(), 0o600))
+        .map_err(|_| {
+            eprintln!("rpc: backup models save failed");
+            RpcError::host_error("backup models unavailable")
+        })
 }
 
 // ---- codec validation ---------------------------------------------------------

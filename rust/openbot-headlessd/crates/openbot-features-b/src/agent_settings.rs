@@ -11,7 +11,8 @@
 //! One own file (`<userData>/settings/agent-settings.json`, written through
 //! `settings.rs`) holds every block together:
 //! `{"agents": {id: {admin, host, own}}, "defaults": {...}, "busyMessageMode": ...}`.
-//! A corrupt file falls back to the defaults (never a 500); unknown agents
+//! A corrupt file falls back to the defaults on reads; writes over it
+//! fail loud and preserve it (`settings::mutate`); unknown agents
 //! are accepted and stored (this host has no agent registry to check against).
 //!
 //! Semantics mirror the Bun host:
@@ -759,7 +760,11 @@ pub async fn migrate_legacy_media_muted(ctx: &Ctx) {
         if !explicit {
             let migrated = settings::mutate(ctx, MEDIA_APPROVAL_CREDITS_SECTION, move |doc| {
                 let root = doc.as_object_mut().expect("settings doc is an object");
-                if root.get("askWhenBlocked").and_then(Value::as_bool).is_none() {
+                if root
+                    .get("askWhenBlocked")
+                    .and_then(Value::as_bool)
+                    .is_none()
+                {
                     root.insert("askWhenBlocked".to_string(), json!(!muted));
                 }
                 Ok(())
@@ -1413,7 +1418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corrupt_settings_file_reads_defaults_without_500() {
+    async fn corrupt_settings_file_reads_defaults_and_refuses_writes() {
         let dir = scratch("agent-settings-corrupt");
         let ctx = ctx_for(&dir);
         let settings_dir = dir.join("settings");
@@ -1433,14 +1438,20 @@ mod tests {
         assert_eq!(result_body(&frame)["defaults"]["automationRunsPerHour"], 30);
         assert_eq!(result_body(&frame)["busyMessageMode"], "queue");
 
-        // And a write recovers the file.
+        // A write over the corrupt section fails loud instead of
+        // silently discarding it (`settings::mutate` loads strict),
+        // and the damaged bytes are preserved for manual recovery.
         let frame = rpc(
             &ctx,
             "/v1/admin/agents/settings/update",
             json!({"agentId": "a1", "autoApprove": true}),
         )
         .await;
-        assert_eq!(result_body(&frame)["autoApprove"], true);
+        assert_eq!(frame["error"]["code"], "host_error", "{frame}");
+        assert_eq!(
+            std::fs::read(settings_dir.join("agent-settings.json")).unwrap(),
+            b"{ corrupt ]"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1670,9 +1681,13 @@ mod tests {
         // the legacy file; a second read is a no-op.
         let dir = scratch("agent-settings-media-muted-legacy");
         let ctx = ctx_for(&dir);
-        settings::save(&ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION, &json!({"muted": true}))
-            .map_err(|e| e.code)
-            .expect("seed legacy section");
+        settings::save(
+            &ctx,
+            MEDIA_APPROVAL_MUTED_LEGACY_SECTION,
+            &json!({"muted": true}),
+        )
+        .map_err(|e| e.code)
+        .expect("seed legacy section");
         let legacy_path = dir.join("settings").join("media-approval-muted.json");
         assert!(legacy_path.exists(), "legacy file seeded");
 
@@ -1702,12 +1717,20 @@ mod tests {
         // the other credits fields.
         let dir = scratch("agent-settings-media-muted-legacy-false");
         let ctx = ctx_for(&dir);
-        settings::save(&ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION, &json!({"muted": false}))
-            .map_err(|e| e.code)
-            .expect("seed legacy section");
-        settings::save(&ctx, MEDIA_APPROVAL_CREDITS_SECTION, &json!({"credits": 10}))
-            .map_err(|e| e.code)
-            .expect("seed credits section");
+        settings::save(
+            &ctx,
+            MEDIA_APPROVAL_MUTED_LEGACY_SECTION,
+            &json!({"muted": false}),
+        )
+        .map_err(|e| e.code)
+        .expect("seed legacy section");
+        settings::save(
+            &ctx,
+            MEDIA_APPROVAL_CREDITS_SECTION,
+            &json!({"credits": 10}),
+        )
+        .map_err(|e| e.code)
+        .expect("seed credits section");
 
         let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
         assert_eq!(result_body(&frame), &json!({"muted": false}));
@@ -1728,9 +1751,13 @@ mod tests {
         // left untouched.
         let dir = scratch("agent-settings-media-muted-legacy-loses");
         let ctx = ctx_for(&dir);
-        settings::save(&ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION, &json!({"muted": true}))
-            .map_err(|e| e.code)
-            .expect("seed legacy section");
+        settings::save(
+            &ctx,
+            MEDIA_APPROVAL_MUTED_LEGACY_SECTION,
+            &json!({"muted": true}),
+        )
+        .map_err(|e| e.code)
+        .expect("seed legacy section");
         settings::save(
             &ctx,
             MEDIA_APPROVAL_CREDITS_SECTION,
@@ -1758,13 +1785,20 @@ mod tests {
         // credits section is not created.
         let dir = scratch("agent-settings-media-muted-legacy-corrupt");
         let ctx = ctx_for(&dir);
-        settings::save(&ctx, MEDIA_APPROVAL_MUTED_LEGACY_SECTION, &json!({"muted": "yes"}))
-            .map_err(|e| e.code)
-            .expect("seed legacy section");
+        settings::save(
+            &ctx,
+            MEDIA_APPROVAL_MUTED_LEGACY_SECTION,
+            &json!({"muted": "yes"}),
+        )
+        .map_err(|e| e.code)
+        .expect("seed legacy section");
 
         let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
         assert_eq!(result_body(&frame), &json!({"muted": false}));
-        assert_eq!(settings::load(&ctx, MEDIA_APPROVAL_CREDITS_SECTION), json!({}));
+        assert_eq!(
+            settings::load(&ctx, MEDIA_APPROVAL_CREDITS_SECTION),
+            json!({})
+        );
         assert!(
             !dir.join("settings")
                 .join("media-approval-muted.json")

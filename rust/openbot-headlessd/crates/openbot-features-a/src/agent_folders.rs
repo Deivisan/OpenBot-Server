@@ -30,7 +30,6 @@
 //! Module of the `openbot-features-a` crate; it reuses the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, ...).
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use openbot_core::*;
@@ -159,8 +158,9 @@ fn load_store(ctx: &Ctx) -> FolderStore {
     store
 }
 
-/// Atomic save: create `<userData>/settings`, write a 0600 temp file in the
-/// same directory, fsync, rename over the target.
+/// Atomic save into the 0700 `<userData>/settings` directory via the
+/// shared `settings::atomic_write` (unpredictable `O_EXCL|O_NOFOLLOW`
+/// temp, 0600, fsync, rename).
 fn save_store(ctx: &Ctx, store: &FolderStore) -> Result<(), RpcError> {
     let doc = json!({
         "agents": store
@@ -179,47 +179,12 @@ fn save_store(ctx: &Ctx, store: &FolderStore) -> Result<(), RpcError> {
     let dir = path
         .parent()
         .ok_or_else(|| RpcError::host_error("agent folders unavailable"))?;
-    let create = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
-        }
-        Ok(())
-    })();
-    if create.is_err() {
-        eprintln!("rpc: agent folders save failed");
-        return Err(RpcError::host_error("agent folders unavailable"));
-    }
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        eprintln!("rpc: agent folders save failed");
-        return Err(RpcError::host_error("agent folders unavailable"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path).map_err(|_| {
-        eprintln!("rpc: agent folders save failed");
-        RpcError::host_error("agent folders unavailable")
-    })
+    settings::ensure_private_dir(dir)
+        .and_then(|()| settings::atomic_write(&path, text.as_bytes(), 0o600))
+        .map_err(|_| {
+            eprintln!("rpc: agent folders save failed");
+            RpcError::host_error("agent folders unavailable")
+        })
 }
 
 fn state_clone(store: &FolderStore, agent_id: &str) -> AgentState {

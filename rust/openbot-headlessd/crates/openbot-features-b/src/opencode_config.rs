@@ -48,7 +48,6 @@
 
 use openbot_core::*;
 use serde_json::{json, Map, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -370,8 +369,11 @@ impl OpencodeConfig {
         Self::load(&config_file())
     }
 
-    /// Atomic save: write a 0600 temp file in the same directory,
-    /// fsync, rename over the target (same pattern as `settings::save`).
+    /// Atomic save via the shared `settings::atomic_write`
+    /// (unpredictable `O_EXCL|O_NOFOLLOW` temp, 0600, fsync, rename).
+    /// The parent directory is created but not pinned to 0700: an
+    /// `OPENCODE_CONFIG` override can point into a directory this host
+    /// does not own (e.g. a project tree), so only the file is 0600.
     /// The document is written as pretty JSON; comments in a `.jsonc`
     /// source are not preserved. Unknown keys are preserved (the whole
     /// document is written back). Logs nothing but a generic failure.
@@ -379,47 +381,11 @@ impl OpencodeConfig {
         let text = serde_json::to_string_pretty(&self.doc).map_err(|_| ConfigError::Io)?;
         let dir = path.parent().ok_or(ConfigError::Io)?;
         std::fs::create_dir_all(dir).map_err(|_| ConfigError::Io)?;
-        let tmp = tmp_path(path);
-        let _ = std::fs::remove_file(&tmp);
-        let written = (|| -> std::io::Result<()> {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            eprintln!("rpc: opencode config save failed");
-            return Err(ConfigError::Io);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, path).map_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
+        settings::atomic_write(path, text.as_bytes(), 0o600).map_err(|_| {
             eprintln!("rpc: opencode config save failed");
             ConfigError::Io
         })
     }
-}
-
-/// Sibling temp file for an atomic write (`<name>.tmp` in the same
-/// directory, so the rename never crosses filesystems).
-fn tmp_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "opencode.json".to_string());
-    path.with_file_name(format!("{name}.tmp"))
 }
 
 /// Process-wide lock for the opencode config file: every
