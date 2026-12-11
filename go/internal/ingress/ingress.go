@@ -97,6 +97,11 @@ type Config struct {
 	CallTimeout  time.Duration
 	ReadyWait    time.Duration
 	PingInterval time.Duration
+	// PongTimeout caps how long a ping may go unanswered before
+	// the socket is dropped (Bun PONG_TIMEOUT_MS). The deadline
+	// starts when a ping is sent, never at connect: the first
+	// ping goes out one PingInterval after the socket opens.
+	PongTimeout time.Duration
 
 	// CloseSpread caps the extra random spread added to the
 	// reconnect delay after an online socket ends (Bun spreads
@@ -254,6 +259,9 @@ func New(cfg Config) *Ingress {
 	}
 	if cfg.PingInterval == 0 {
 		cfg.PingInterval = defaultPingInterval
+	}
+	if cfg.PongTimeout == 0 {
+		cfg.PongTimeout = defaultPongTimeout
 	}
 	return &Ingress{
 		cfg:          cfg,
@@ -673,9 +681,21 @@ func (in *Ingress) dial(ctx context.Context, url string) (*websocket.Conn, error
 // side; the caller owns the write side (send + ping).
 func (in *Ingress) readLoop(conn *websocket.Conn) {
 	conn.SetReadLimit(defaultHandshakeMax)
-	_ = conn.SetReadDeadline(time.Now().Add(defaultPongTimeout))
+	// Bun ping/pong parity (#startPing in signal-ingress.ts): the
+	// heartbeat deadline is per-ping, not from connect. Before
+	// the first ping (one PingInterval out) the read deadline
+	// spans a full cycle plus the pong grace; each ping re-arms
+	// it to PongTimeout, and each pong pushes it back out a full
+	// cycle. Arming only PongTimeout at connect (the old port)
+	// killed every idle socket at +10s, long before the first
+	// ping at +30s: a reconnect loop with backoff reset on
+	// every ready.
+	pongDeadline := func() time.Time {
+		return time.Now().Add(in.cfg.PingInterval + in.cfg.PongTimeout)
+	}
+	_ = conn.SetReadDeadline(pongDeadline())
 	conn.SetPongHandler(func(string) error {
-		return conn.SetReadDeadline(time.Now().Add(defaultPongTimeout))
+		return conn.SetReadDeadline(pongDeadline())
 	})
 
 	// Ready deadline: the socket dies if no ready arrives in time,
@@ -700,10 +720,19 @@ func (in *Ingress) readLoop(conn *websocket.Conn) {
 			case <-pingStop:
 				return
 			case <-ticker.C:
+				// Bun arms the pong check at ping time and
+				// terminates the socket if no pong lands
+				// within PongTimeout. The read deadline is
+				// that check: a missing pong surfaces as a
+				// read error and ends the loop below.
+				_ = conn.SetReadDeadline(time.Now().Add(in.cfg.PongTimeout))
 				in.sendMu.Lock()
-				err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(defaultPongTimeout))
+				err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(in.cfg.PongTimeout))
 				in.sendMu.Unlock()
 				if err != nil {
+					// Unblock the read loop instead of
+					// waiting out the pong deadline.
+					_ = conn.Close()
 					return
 				}
 			}

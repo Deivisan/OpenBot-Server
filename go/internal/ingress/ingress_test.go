@@ -109,6 +109,9 @@ type fakeSignal struct {
 	conns         int
 	readyCaps     []string
 	sendMalformed bool
+	// swallowPings drops client pings without ponging back, to
+	// exercise the pong deadline on the read side.
+	swallowPings  bool
 	callReplies   map[string]func() map[string]any
 	routesReplies []string
 	// fileBytes serves the Telegram file relay path
@@ -252,7 +255,13 @@ func newFakeSignal(t *testing.T) *fakeSignal {
 		defer conn.Close()
 		f.mu.Lock()
 		f.conns++
+		swallowPings := f.swallowPings
 		f.mu.Unlock()
+		if swallowPings {
+			// Swallow pings: the client's pong deadline
+			// must eventually drop this socket.
+			conn.SetPingHandler(func(string) error { return nil })
+		}
 		_, helloBytes, err := conn.ReadMessage()
 		if err != nil {
 			return
@@ -779,4 +788,62 @@ func TestTelegramLink(t *testing.T) {
 	if _, ok := ParseTelegramUpdate([]byte(`[1,2]`)); ok {
 		t.Fatal("expected parseTelegramUpdate to reject a JSON array")
 	}
+}
+
+// TestIngressPingPongKeepsIdleSocketAlive is the regression test
+// for the production reconnect loop (2026-12-10): the read
+// deadline used to be armed with PongTimeout at connect while
+// the first ping only went out one PingInterval later, so every
+// idle socket died PongTimeout after connecting (device log:
+// 3152 "ingress: socket ended" lines in ~25h). With Bun parity
+// (deadline per ping, pong re-arms a full cycle) an idle socket
+// that answers pings stays up across many cycles on ONE
+// connection.
+func TestIngressPingPongKeepsIdleSocketAlive(t *testing.T) {
+	fake := newFakeSignal(t)
+	defer fake.close()
+	acct := &fakeAccount{state: "signed_in", signalURL: fake.url}
+	cfg := testConfig()
+	cfg.PingInterval = 40 * time.Millisecond
+	cfg.PongTimeout = 40 * time.Millisecond
+	ing := New(cfg)
+	ing.cfg.Account = acct
+	release := ing.Acquire()
+	defer ing.Stop()
+	defer release()
+
+	waitFor(t, 2*time.Second, "online", func() bool { return ing.State() == StateOnline })
+	// ~12 ping cycles with no app traffic at all.
+	time.Sleep(500 * time.Millisecond)
+	if ing.State() != StateOnline {
+		t.Fatalf("state = %s after idle ping cycles, want online", ing.State())
+	}
+	if got := fake.hellosCount(); got != 1 {
+		t.Fatalf("hellos = %d, want 1 (no reconnects)", got)
+	}
+}
+
+// TestIngressMissingPongDropsSocket covers the other half of
+// the Bun rule: a ping that goes unanswered for PongTimeout
+// terminates the socket, and the run loop reconnects (a fresh
+// hello on a fresh connection).
+func TestIngressMissingPongDropsSocket(t *testing.T) {
+	fake := newFakeSignal(t)
+	defer fake.close()
+	fake.mu.Lock()
+	fake.swallowPings = true
+	fake.mu.Unlock()
+	acct := &fakeAccount{state: "signed_in", signalURL: fake.url}
+	cfg := testConfig()
+	cfg.PingInterval = 40 * time.Millisecond
+	cfg.PongTimeout = 40 * time.Millisecond
+	ing := New(cfg)
+	ing.cfg.Account = acct
+	release := ing.Acquire()
+	defer ing.Stop()
+	defer release()
+
+	waitFor(t, 3*time.Second, "reconnect after missing pong", func() bool {
+		return fake.hellosCount() >= 2
+	})
 }
