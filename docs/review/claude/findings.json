@@ -1,0 +1,306 @@
+{
+  "schema": 1,
+  "reviewer": "claude",
+  "repo": "Deivisan/OpenBot-Server",
+  "branch": "rust",
+  "base_commit": "6c1b243",
+  "date": "2026-12-11",
+  "status_values": [
+    "open",
+    "fixed",
+    "validated",
+    "wontfix"
+  ],
+  "findings": [
+    {
+      "id": "CR-001",
+      "wave": 1,
+      "severity": "medium",
+      "status": "open",
+      "title": "Cargo.lock is stale; cargo --locked fails",
+      "files": [
+        "rust/openbot-headlessd/Cargo.lock",
+        "rust/openbot-headlessd/crates/openbot-features-b/Cargo.toml",
+        ".github/workflows/ci.yml"
+      ],
+      "evidence": "cargo fetch --locked fails. Lock entry for openbot-features-b lists openbot-queue and openbot-signal, which the manifest does not declare and the source does not use.",
+      "fix": "Regenerate Cargo.lock with cargo fetch, commit it, add --locked to CI cargo steps.",
+      "verify": "cd rust/openbot-headlessd && cargo fetch --locked"
+    },
+    {
+      "id": "CR-002",
+      "wave": 1,
+      "severity": "medium",
+      "status": "open",
+      "title": "No toolchain pin; lockfile v4 requires cargo >= 1.78",
+      "files": [
+        "rust/openbot-headlessd/Cargo.toml",
+        ".github/workflows/ci.yml"
+      ],
+      "evidence": "Cargo.lock version = 4; no rust-toolchain.toml; no rust-version in manifests; CI uses floating stable.",
+      "fix": "Add rust-toolchain.toml (channel, clippy, rustfmt, aarch64-unknown-linux-musl) and rust-version; align CI.",
+      "verify": "Fresh checkout builds with the pinned toolchain."
+    },
+    {
+      "id": "CR-003",
+      "wave": 1,
+      "severity": "low",
+      "status": "open",
+      "title": "Unused dependencies",
+      "files": [
+        "rust/openbot-headlessd/crates/openbot-core/Cargo.toml",
+        "rust/openbot-headlessd/crates/openbot-signal/Cargo.toml"
+      ],
+      "evidence": "cargo 1.100.1 unused_dependencies lint: openbot-core base64, serde; openbot-signal chrono.",
+      "fix": "Remove after confirming with a full workspace build.",
+      "verify": "cargo check --workspace has no unused_dependencies warnings for these crates."
+    },
+    {
+      "id": "CR-004",
+      "wave": 1,
+      "severity": "high",
+      "status": "open",
+      "title": "rpc.rs is a 12.4k-line module needing ~12.7 GiB rustc memory",
+      "files": [
+        "rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs",
+        "rust/openbot-headlessd/Cargo.toml"
+      ],
+      "evidence": "12,440 lines; repo comments document OOM-killed CI runners and a release-profile workaround.",
+      "fix": "Split the dispatch function into smaller functions, then modules or crates, keeping route behaviour identical.",
+      "verify": "Peak RSS of cargo build -p openbot-rpc drops; e2e route table still green."
+    },
+    {
+      "id": "CR-005",
+      "wave": 1,
+      "severity": "low",
+      "status": "open",
+      "title": "CI does not run on push to the rust branch",
+      "files": [
+        ".github/workflows/ci.yml"
+      ],
+      "evidence": "on.push.branches is [master] only.",
+      "fix": "Add rust (and go) to the push branch filter during the migration.",
+      "verify": "A push to rust triggers the ci workflow."
+    },
+    {
+      "id": "CR-010",
+      "wave": 2,
+      "severity": "low",
+      "status": "open",
+      "title": "Docs claim a single master branch; repo has 11 branches",
+      "files": [
+        "AGENTS.md",
+        "docs/REPOS.md",
+        "docs/RELEASES.md",
+        "docs/prompt-migracao-openbot-server.md"
+      ],
+      "evidence": "Four docs say one branch (master); GitHub lists rust, go, bun, main, master and more.",
+      "fix": "State the real branching policy once and fix the four docs.",
+      "verify": "grep -rn 'uma branch\\|Uma branch' AGENTS.md docs returns nothing stale."
+    },
+    {
+      "id": "CR-011",
+      "wave": 2,
+      "severity": "medium",
+      "status": "open",
+      "title": "Version drift: module 0.0.3, crates 0.0.5, binaries/docs 0.0.4, CHANGELOG lacks rounds 2-3",
+      "files": [
+        "module/module.prop",
+        "rust/openbot-headlessd/README.md",
+        "docs/rodin-rust-deploy.md",
+        "CHANGELOG.md"
+      ],
+      "evidence": "See docs/review/claude/02-docs-consolidation.md table.",
+      "fix": "Choose one version source, add an Unreleased CHANGELOG section for rounds 2-3, add a check script.",
+      "verify": "A script compares module.prop, workspace version and README/CHANGELOG headline versions."
+    },
+    {
+      "id": "CR-012",
+      "wave": 2,
+      "severity": "low",
+      "status": "open",
+      "title": "Docs language policy (English) not followed",
+      "files": [
+        "AGENTS.md",
+        "docs/compile-handoff.md",
+        "docs/REPOS.md",
+        "docs/rodin-rust-deploy.md"
+      ],
+      "evidence": "AGENTS.md requires English docs; several docs are PT-BR.",
+      "fix": "Relax the rule or translate.",
+      "verify": "Policy text matches the files."
+    },
+    {
+      "id": "CR-013",
+      "wave": 2,
+      "severity": "medium",
+      "status": "open",
+      "title": "Dated audit/snapshot docs mixed with living docs",
+      "files": [
+        "docs/audit-2026-12-06.md",
+        "docs/audit-2026-12-06-verificacao.md",
+        "docs/auditoria-acp-host-2026-12-07.md",
+        "docs/device-bugs-2026-12-08.md",
+        "docs/upstream-sync-2026-12-07.md",
+        "docs/decisions-round3.md"
+      ],
+      "evidence": "Point-in-time records sit in docs/ root next to current docs.",
+      "fix": "git mv into docs/archive/ with superseded-by headers; add docs/README.md index.",
+      "verify": "No broken links (link checker) and an index lists every doc."
+    },
+    {
+      "id": "CR-014",
+      "wave": 2,
+      "severity": "medium",
+      "status": "open",
+      "title": "No spec.md and no index; the contract is scattered",
+      "files": [
+        "docs/architecture.md",
+        "docs/access-and-control.md",
+        "docs/rust-remote-protocol.md",
+        "README.md"
+      ],
+      "evidence": "AGENTS.md calls status JSON a contract, but no single document defines control socket verbs, CLI exit codes and status fields.",
+      "fix": "Compile docs/spec.md from existing sources.",
+      "verify": "Every status JSON field read by the panel appears in spec.md."
+    },
+    {
+      "id": "CR-020",
+      "wave": 3,
+      "severity": "medium",
+      "status": "open",
+      "title": "Control socket created then chmod'ed; chmod error ignored",
+      "files": [
+        "rust/openbot-headlessd/crates/openbot-headlessd/src/main.rs"
+      ],
+      "evidence": "bind() at ~457 then let _ = set_permissions(0o600); control dir created with default perms; /v1 routes have no auth.",
+      "fix": "Create dir 0700, umask 0o077 around bind, fail startup if chmod fails.",
+      "verify": "Start under umask 000 and confirm socket never exceeds 0600; forced chmod failure aborts startup."
+    },
+    {
+      "id": "CR-021",
+      "wave": 3,
+      "severity": "medium",
+      "status": "open",
+      "title": "JWKS fetched on every ticket verification; no https or issuer enforcement",
+      "files": [
+        "rust/openbot-headlessd/crates/openbot-signal/src/signal.rs"
+      ],
+      "evidence": "Fresh GET of /.well-known/jwks.json per verification; auth_api_url may be http; Validation sets aud but not iss.",
+      "fix": "Cache by kid with TTL, require https except loopback, set expected issuer.",
+      "verify": "Unit tests: one fetch for N verifications; non-loopback http rejected."
+    },
+    {
+      "id": "CR-022",
+      "wave": 3,
+      "severity": "low",
+      "status": "open",
+      "title": "Duplicated non-cryptographic new_uuid",
+      "files": [
+        "rust/openbot-headlessd/crates/openbot-core/src/files.rs",
+        "rust/openbot-headlessd/crates/openbot-core/src/rpc_shared.rs"
+      ],
+      "evidence": "Two copies of an xorshift/time/pid generator; comment says uniqueness not secrecy.",
+      "fix": "One implementation using the OS RNG.",
+      "verify": "grep -rn 'fn new_uuid' returns one definition."
+    },
+    {
+      "id": "CR-030",
+      "wave": 4,
+      "severity": "high",
+      "status": "open",
+      "title": "Lagged broadcast drops sequenced live events without event-reset (hypothesis for lost streaming packets)",
+      "files": [
+        "rust/openbot-headlessd/crates/openbot-headlessd/src/remote.rs",
+        "rust/openbot-headlessd/crates/openbot-core/src/rpc_shared.rs"
+      ],
+      "evidence": "Sequence assigned at emit time (client errors on gap); broadcast(256) Lagged only logged; no reset triggered. Not reproduced.",
+      "fix": "Per-connection sequencing, or reset on Lagged, or bounded coalescing queue.",
+      "verify": "Test: >256 events with stalled consumer yields no unsignalled gap."
+    },
+    {
+      "id": "CR-031",
+      "wave": 4,
+      "severity": "medium",
+      "status": "open",
+      "title": "signal_connected derived from first app message, not authentication (hypothesis for false session-down)",
+      "files": [
+        "rust/openbot-headlessd/crates/openbot-headlessd/src/remote.rs",
+        "rust/openbot-headlessd/crates/openbot-signal/src/signal.rs"
+      ],
+      "evidence": "Flag set on first app message; cleared only when signal task ends; InternalEvent::Authenticated exists but is not surfaced. Not reproduced.",
+      "fix": "Surface authenticated/peer-closed events and derive state from them.",
+      "verify": "Fake-signal test: auth without messages = connected; peer close = disconnected without task end."
+    },
+    {
+      "id": "CR-032",
+      "wave": 4,
+      "severity": "low",
+      "status": "open",
+      "title": "Unbounded channels on the streaming path",
+      "files": [
+        "rust/openbot-headlessd/crates/openbot-signal/src/signal.rs",
+        "rust/openbot-headlessd/crates/openbot-core/src/acp.rs"
+      ],
+      "evidence": "signal_tx, reader_tx, internal_tx and ACP chunk channels are unbounded; only app_tx/rpc_tx are bounded (64).",
+      "fix": "Bound or byte-cap them with an explicit overflow policy.",
+      "verify": "Stalled-peer test shows bounded memory."
+    },
+    {
+      "id": "CR-033",
+      "wave": 4,
+      "severity": "low",
+      "status": "open",
+      "title": "Reconnect loop uses fixed sleeps and no backoff",
+      "files": [
+        "rust/openbot-headlessd/crates/openbot-headlessd/src/remote.rs"
+      ],
+      "evidence": "5 s after signal end, 10 s after ticket failure, no jitter or growth.",
+      "fix": "Exponential backoff with jitter and cap; reset on auth success.",
+      "verify": "Test with a failing ticket endpoint shows growing intervals."
+    },
+    {
+      "id": "CR-040",
+      "wave": 5,
+      "severity": "medium",
+      "status": "open",
+      "title": "Two full-host implementations (Rust ~96k LOC, Go ~393k LOC) with contradictory branch docs",
+      "files": [
+        "AGENTS.md (rust)",
+        "AGENTS.md (go)"
+      ],
+      "evidence": "go AGENTS.md says Rust was archived and Go is the full-host candidate; rust AGENTS.md says Bun and Rust are first-class and omits Go.",
+      "fix": "One ADR naming the host of record, branch roles and merge/archival plan; link it from both AGENTS.md.",
+      "verify": "Both AGENTS.md files link the same ADR."
+    },
+    {
+      "id": "CR-041",
+      "wave": 5,
+      "severity": "low",
+      "status": "open",
+      "title": "Branch CI does not cross-cover shared paths; rust and go diverged (merge-base e50499ea)",
+      "files": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/go.yml"
+      ],
+      "evidence": "Rust CI runs on master pushes/PRs; Go CI runs on go; shared module/controller/docs can drift.",
+      "fix": "Choose authoritative shared paths and add path-filtered checks, or converge branches.",
+      "verify": "A change to a shared path on either branch triggers a check."
+    }
+  ],
+  "not_reviewed": [
+    "openbot-queue internals",
+    "acp.rs lifecycle",
+    "instance_transfer.rs",
+    "mcp_servers.rs",
+    "crm_email.rs",
+    "secrets.rs",
+    "channels.rs",
+    "agent_transfer.rs",
+    "host_files.rs",
+    "openbot-rpc and openbot-headlessd compile",
+    "clippy/tests/release build",
+    "go branch",
+    "all Go source (393k LOC)"
+  ]
+}
