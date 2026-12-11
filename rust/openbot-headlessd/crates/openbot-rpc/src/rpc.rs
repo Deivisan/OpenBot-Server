@@ -951,6 +951,9 @@ async fn dispatch_part1(
                         // email-templates-v1: real local store
                         // (`email-templates` settings section).
                         "email-templates-v1",
+                        // email-signature-cards-v1: real local store
+                        // (`email-signature-cards` settings section;
+                        // see src/crm_email.rs).
                         "email-signature-cards-v1",
                         "workflow-folders-v1",
                         "workflows-step-settings-v1",
@@ -7957,6 +7960,15 @@ mod tests {
                 .iter()
                 .any(|capability| capability.as_str() == Some(name))
         };
+        // Pin the total: a silent removal of any other capability must
+        // fail here too, not just the names listed below. The array is a
+        // static literal, so this count only moves when a capability is
+        // deliberately added or removed — update it with the audit.
+        assert_eq!(
+            capabilities.len(),
+            140,
+            "capability count changed (was 140): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
+        );
         for name in [
             // Protocol-floor markers (no routes by design).
             "capability-baseline-v1",
@@ -7976,6 +7988,14 @@ mod tests {
             "channel-delete-v1",
             "channel-task-cancel-v1",
             "email-templates-v1",
+            "email-signature-cards-v1",
+            "remote-chat-content-v1",
+            // Provider bootstrap: the frozen v5–v8 protocol files
+            // attribute three served routes to each.
+            "local-providers",
+            "local-providers-v2",
+            "local-providers-v3",
+            "open-providers-v1",
             "mcp-servers-v1",
             "mcp-many-servers-v1",
             "host-turn-limits-events-v1",
