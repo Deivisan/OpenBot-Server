@@ -251,7 +251,7 @@ func (s *SQLStore) publicBranchLink(ctx context.Context, agentID, currentThreadI
 		link.SourceTaskID = &taskID
 	}
 	if title := rowString(rows[0], "title"); title != "" {
-		fitted := truncateChars(title, 120)
+		fitted := truncateUTF16(title, 120)
 		link.SourceTitle = &fitted
 	}
 	return link, nil

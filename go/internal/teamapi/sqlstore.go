@@ -282,7 +282,7 @@ func taskFromRow(row map[string]any, activeTurnID *string, pending bool) Task {
 		AgentID:        rowString(row, "agent_id"),
 		ThreadID:       threadID,
 		Origin:         origin,
-		Title:          truncateChars(rowString(row, "title"), 120),
+		Title:          truncateUTF16(rowString(row, "title"), 120),
 		State:          state,
 		Outcome:        outcome,
 		Hold:           nil,

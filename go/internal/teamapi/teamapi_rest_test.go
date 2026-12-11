@@ -85,14 +85,23 @@ func TestThreadsRenameValidation(t *testing.T) {
 		`{"agentId":"a1","taskId":"th1","title":"bad` + "\u0001" + `"}`,
 		`{"agentId":"a1","taskId":"th1"}`,
 		`{"agentId":"a1","taskId":"th1","title":"ok","extra":1}`,
+		// 61 astral runes = 122 UTF-16 units > 120 (the codec bound
+		// is JS .length): a rune count would wrongly accept this.
+		`{"agentId":"a1","taskId":"th1","title":"` + strings.Repeat("😀", 61) + `"}`,
 	} {
 		result := dispatch(t, router, "POST", "/v1/agent-threads/rename", body)
 		if result.Status != 400 || errorCode(t, result) != "invalid_request" {
 			t.Fatalf("body %q: status %d body %v, want 400 invalid_request", body, result.Status, result.Body)
 		}
 	}
+	// 60 astral runes = exactly 120 UTF-16 units: accepted.
+	result := dispatch(t, router, "POST", "/v1/agent-threads/rename",
+		`{"agentId":"a1","taskId":"th1","title":"`+strings.Repeat("😀", 60)+`"}`)
+	if result.Status != 200 {
+		t.Fatalf("rename at exact UTF-16 bound: status %d body %v, want 200", result.Status, result.Body)
+	}
 	// Unknown task is a 404.
-	result := dispatch(t, router, "POST", "/v1/agent-threads/rename", `{"agentId":"a1","taskId":"nope","title":"x"}`)
+	result = dispatch(t, router, "POST", "/v1/agent-threads/rename", `{"agentId":"a1","taskId":"nope","title":"x"}`)
 	if result.Status != 404 || errorCode(t, result) != "not_found" {
 		t.Fatalf("rename unknown task: status %d body %v, want 404 not_found", result.Status, result.Body)
 	}

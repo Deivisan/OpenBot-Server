@@ -66,7 +66,10 @@ func decodeThreadTitle(raw map[string]json.RawMessage) (string, error) {
 		return "", errInvalid("title must be a string")
 	}
 	title := strings.TrimSpace(value)
-	if title == "" || len([]rune(title)) > 120 {
+	// The 120 bound is the contracts' string(120): JS .length, i.e.
+	// UTF-16 units — an astral-heavy title must not slip past a
+	// rune count and then break the app's snapshot validation.
+	if title == "" || utf16Len(title) > 120 {
 		return "", errInvalid("title is invalid")
 	}
 	for _, r := range title {

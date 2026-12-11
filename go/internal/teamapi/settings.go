@@ -233,7 +233,7 @@ func (s *SessionSettings) set(ctx context.Context, agentID, settingID string, va
 	if err := s.requireAgent(ctx, agentID); err != nil {
 		return nil, err
 	}
-	if settingID == "" || len([]rune(settingID)) > 256 {
+	if settingID == "" || utf16Len(settingID) > 256 {
 		return nil, errInvalid("settingId is invalid")
 	}
 	options := acp.SessionSettingsSnapshot(s.ACP.ConfigOptions())
@@ -274,7 +274,7 @@ func (s *SessionSettings) reset(ctx context.Context, agentID, settingID string) 
 	if err := s.requireAgent(ctx, agentID); err != nil {
 		return nil, err
 	}
-	if settingID == "" || len([]rune(settingID)) > 256 {
+	if settingID == "" || utf16Len(settingID) > 256 {
 		return nil, errInvalid("settingId is invalid")
 	}
 	all := loadSessionSettingOverrides(s.Dir)
@@ -293,21 +293,22 @@ func (s *SessionSettings) reset(ctx context.Context, agentID, settingID string) 
 }
 
 // decodeSettingID extracts a settingId: a string, non-empty, at most 256
-// runes (the codec's `settingId` decoder).
+// UTF-16 units (the codec's `settingId` decoder counts JS .length).
 func decodeSettingID(raw map[string]json.RawMessage) (string, error) {
 	var value string
 	if err := json.Unmarshal(raw["settingId"], &value); err != nil {
 		return "", errInvalid("settingId must be a string")
 	}
-	if value == "" || len([]rune(value)) > 256 {
+	if value == "" || utf16Len(value) > 256 {
 		return "", errInvalid("settingId is invalid")
 	}
 	return value, nil
 }
 
 // decodeSettingValue extracts the set value: a boolean, or a string of at
-// most 4096 runes (the codec's `value` decoder). Decoded through `any` so
-// JSON null and numbers are rejected instead of silently becoming false.
+// most 4096 UTF-16 units (the codec's `value` decoder). Decoded through
+// `any` so JSON null and numbers are rejected instead of silently
+// becoming false.
 func decodeSettingValue(raw map[string]json.RawMessage) (any, error) {
 	var value any
 	if err := json.Unmarshal(raw["value"], &value); err != nil {
@@ -317,7 +318,7 @@ func decodeSettingValue(raw map[string]json.RawMessage) (any, error) {
 	case bool:
 		return v, nil
 	case string:
-		if len([]rune(v)) > 4096 {
+		if utf16Len(v) > 4096 {
 			return nil, errInvalid("value is invalid")
 		}
 		return v, nil
