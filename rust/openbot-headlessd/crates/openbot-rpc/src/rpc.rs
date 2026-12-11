@@ -115,6 +115,7 @@ use openbot_features_b::workflows;
 use openbot_features_c::acp_registry;
 use openbot_features_c::active_queues;
 use openbot_features_c::admin_lists;
+use openbot_features_c::agent_transfer;
 use openbot_features_c::backup_models;
 use openbot_features_c::browser;
 use openbot_features_c::channel_folders;
@@ -1010,6 +1011,36 @@ async fn dispatch_part1(
         ("POST", ["v1", "admin", "custom-agents", "list"])
         | ("POST", ["v1", "admin", "custom-agents", "save"])
         | ("POST", ["v1", "admin", "custom-agents", "delete"]) => Err(custom_agents::unavailable()),
+        // Agent transfer (agent-import-v1/v2, hermes-import-v1,
+        // agent-install-v1, agent-publish-v1, agent-update-v1): no import,
+        // install or publish producer on this host, so all fifteen routes
+        // answer 400 before the body is read — the same refusal Bun makes
+        // when the service or capability is absent. Marketplace
+        // install/publish is a refused family (ROADMAP P1.5). See
+        // `agent_transfer`; none of the six capabilities is announced.
+        ("POST", ["v1", "agent-import", "stage"])
+        | ("POST", ["v1", "agent-import", "apply"])
+        | ("POST", ["v1", "agent-import", "discard"])
+        | ("POST", ["v1", "agent-import", "v2", "open"])
+        | ("POST", ["v1", "agent-import", "v2", "chunk"])
+        | ("POST", ["v1", "agent-import", "v2", "stage"]) => {
+            Err(agent_transfer::unavailable_import())
+        }
+        ("POST", ["v1", "hermes-import", "read"])
+        | ("POST", ["v1", "hermes-import", "apply"])
+        | ("POST", ["v1", "hermes-import", "discard"]) => Err(agent_transfer::unavailable_hermes()),
+        ("POST", ["v1", "admin", "agents", "install-marketplace"])
+        | ("POST", ["v1", "admin", "agents", "install-template"]) => {
+            Err(agent_transfer::unavailable_install())
+        }
+        ("POST", ["v1", "admin", "agents", "template-preview"])
+        | ("POST", ["v1", "admin", "agents", "template-publish"])
+        | ("POST", ["v1", "admin", "agents", "template-unpublish"]) => {
+            Err(agent_transfer::unavailable_publish())
+        }
+        ("POST", ["v1", "admin", "agents", "update-marketplace"]) => {
+            Err(agent_transfer::unavailable_update())
+        }
         ("GET", ["v1", "agents", "status"]) => {
             // Minimal v1 agent-status shape (SS4.2). `fullAccess` is asserted
             // true because the ACP agent here runs with the host's full

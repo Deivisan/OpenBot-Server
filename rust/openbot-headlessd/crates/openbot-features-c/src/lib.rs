@@ -6,6 +6,7 @@
 pub mod acp_registry;
 pub mod active_queues;
 pub mod admin_lists;
+pub mod agent_transfer;
 pub mod backup_models;
 pub mod browser;
 pub mod channel_folders;
