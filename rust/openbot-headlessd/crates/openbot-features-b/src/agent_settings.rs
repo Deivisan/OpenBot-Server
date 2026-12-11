@@ -1562,10 +1562,12 @@ mod tests {
         let frame = rpc(
             &ctx,
             "/v1/admin/host/media-approval-credits/update",
-            json!({"credits": 10}),
+            json!({"credits": 10, "imageModel": "flux-1.schnell", "agents": false}),
         )
         .await;
         assert_eq!(result_body(&frame)["credits"], json!(10));
+        assert_eq!(result_body(&frame)["imageModel"], json!("flux-1.schnell"));
+        assert_eq!(result_body(&frame)["agents"], json!(false));
         let frame = rpc(
             &ctx,
             "/v1/agent-approvals/media/muted",
@@ -1577,6 +1579,8 @@ mod tests {
         let body = result_body(&frame).clone();
         assert_eq!(body["askWhenBlocked"], json!(true));
         assert_eq!(body["credits"], json!(10));
+        assert_eq!(body["imageModel"], json!("flux-1.schnell"));
+        assert_eq!(body["agents"], json!(false));
         let frame = rpc(&ctx, "/v1/agent-approvals/media/muted/read", json!({})).await;
         assert_eq!(result_body(&frame), &json!({"muted": false}));
 

@@ -87,6 +87,19 @@ pub async fn update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             }
         }
     }
+    // `agents`/`askWhenBlocked` are booleans: a non-boolean must be a
+    // 400, not a silent no-op. The old `.and_then(Value::as_bool)`
+    // swallowed e.g. `{"askWhenBlocked": "yes"}` and answered 200 with
+    // the flag unchanged, while `media_muted` (and `credits`/`imageModel`
+    // above) reject the same input — and `muted` is just
+    // `!askWhenBlocked`, so the two spellings of one flag cannot disagree.
+    for key in ["agents", "askWhenBlocked"] {
+        if let Some(value) = body.get(key) {
+            if !value.is_bool() {
+                return Err(invalid_request(&format!("{key} must be a boolean")));
+            }
+        }
+    }
     let saved = settings::mutate(ctx, SECTION, |doc| {
         for key in ["agents", "askWhenBlocked"] {
             if let Some(value) = body.get(key).and_then(Value::as_bool) {
@@ -213,5 +226,53 @@ mod tests {
         )
         .await;
         assert_eq!(error_code(&frame), (&json!("invalid_request"), &json!(400)));
+    }
+
+    #[tokio::test]
+    async fn media_approval_credits_rejects_non_boolean_flags() {
+        let dir = scratch("media-approval-credits-flags");
+        let ctx = ctx_for(&dir);
+
+        // A non-boolean flag is a 400 and leaves the stored value alone —
+        // the same rule `media_muted` applies to `muted`, and `muted` is
+        // just `!askWhenBlocked`.
+        for body in [
+            json!({"agents": "yes"}),
+            json!({"askWhenBlocked": "yes"}),
+            json!({"agents": 1}),
+            json!({"askWhenBlocked": null}),
+        ] {
+            let frame = rpc(
+                &ctx,
+                "/v1/admin/host/media-approval-credits/update",
+                body.clone(),
+            )
+            .await;
+            assert_eq!(
+                error_code(&frame),
+                (&json!("invalid_request"), &json!(400)),
+                "{body} must be a 400: {frame}"
+            );
+        }
+        let frame = rpc(&ctx, "/v1/admin/host/media-approval-credits", json!({})).await;
+        let body = result_body(&frame).clone();
+        assert_eq!(body["agents"], json!(true));
+        assert_eq!(body["askWhenBlocked"], json!(true));
+
+        // Booleans apply: both flags round-trip through the update route.
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/host/media-approval-credits/update",
+            json!({"agents": false, "askWhenBlocked": false}),
+        )
+        .await;
+        let body = result_body(&frame).clone();
+        assert_eq!(body["agents"], json!(false));
+        assert_eq!(body["askWhenBlocked"], json!(false));
+        let frame = rpc(&ctx, "/v1/admin/host/media-approval-credits", json!({})).await;
+        let body = result_body(&frame).clone();
+        assert_eq!(body["agents"], json!(false));
+        assert_eq!(body["askWhenBlocked"], json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
