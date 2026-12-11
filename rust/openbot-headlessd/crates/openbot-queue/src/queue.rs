@@ -87,7 +87,7 @@ fn stale_workers() -> &'static std::sync::Mutex<Vec<StaleWorker>> {
 pub fn note_stale_worker(agent_id: &str, epoch: u64, delivery_id: Option<&str>) {
     if let Ok(mut pending) = stale_workers().lock() {
         pending.push(StaleWorker {
-            agent_id: agent_id.to_string(),
+            agent_id: scoped_key(agent_id).into_owned(),
             epoch,
             delivery_id: delivery_id.map(str::to_string),
         });
@@ -101,7 +101,20 @@ fn reclaim_stale(guard: &mut HashMap<String, QueueState>) {
     let Ok(mut pending) = stale_workers().lock() else {
         return;
     };
-    for note in pending.drain(..) {
+    // In tests, leave other tests' notes pending: applying them here
+    // would still be a correct reclaim, but it would let one test
+    // observe (and time) another test's cleanup. Production has no
+    // namespace and drains everything, as before.
+    let namespace = test_namespace();
+    let notes: Vec<StaleWorker> = pending.drain(..).collect();
+    for note in notes {
+        if namespace
+            .as_deref()
+            .is_some_and(|namespace| !note.agent_id.starts_with(namespace))
+        {
+            pending.push(note);
+            continue;
+        }
         let Some(state) = guard.get_mut(&note.agent_id) else {
             continue;
         };
@@ -130,6 +143,117 @@ fn queues() -> &'static Mutex<HashMap<String, QueueState>> {
     QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Test-only namespace prefix for the process-wide stores above, set by
+/// `TestQueue`. Production always sees `None` and keys both stores by
+/// the bare agent id, exactly as before.
+#[cfg(not(test))]
+fn test_namespace() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+fn test_namespace() -> Option<String> {
+    TEST_QUEUE_NAMESPACE.with(|slot| slot.borrow().clone())
+}
+
+/// Key under which an agent lives in `QUEUES` and `STALE_WORKERS`: the
+/// bare agent id in production, namespaced per test under `cfg(test)`
+/// so parallel tests may reuse the same agent id without observing each
+/// other's queue, worker slot or stale notes. Only the in-memory keys
+/// are scoped — the disk mirror keeps the bare id (each test already
+/// injects its own scratch database) and wire shapes keep emitting it.
+#[cfg(not(test))]
+fn scoped_key(agent_id: &str) -> std::borrow::Cow<'_, str> {
+    std::borrow::Cow::Borrowed(agent_id)
+}
+
+#[cfg(test)]
+fn scoped_key(agent_id: &str) -> std::borrow::Cow<'_, str> {
+    match test_namespace() {
+        Some(namespace) => std::borrow::Cow::Owned(format!("{namespace}{agent_id}")),
+        None => std::borrow::Cow::Borrowed(agent_id),
+    }
+}
+
+/// Agent id a store key stands for, for listings that report ids back:
+/// `None` for another test's namespaced key, which this caller must
+/// never observe. Production keys are bare ids and always report.
+#[cfg(not(test))]
+fn visible_agent_id(key: &str) -> Option<String> {
+    Some(key.to_string())
+}
+
+#[cfg(test)]
+fn visible_agent_id(key: &str) -> Option<String> {
+    match test_namespace() {
+        Some(namespace) => key.strip_prefix(&namespace).map(str::to_string),
+        // No namespace of our own (e.g. the worker test): namespaced
+        // keys belong to parallel queue tests, not to this caller.
+        None if key.starts_with('\u{1f}') => None,
+        None => Some(key.to_string()),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Namespace of the test running on this thread. Same assumption
+    /// as `queue_store::ScratchDb`: each `#[tokio::test]` runs on its
+    /// own thread with a current-thread runtime, so the slot never
+    /// crosses between tests.
+    static TEST_QUEUE_NAMESPACE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard giving one test its own slice of the process-wide queue
+/// map and stale-note list: every queue operation the test makes keys
+/// by a namespace unique to this guard, so tests can reuse the same
+/// agent (and delivery) ids in parallel. On drop the guard removes
+/// only its own namespace — never another test's state — and restores
+/// the previous namespace, so guards may nest.
+#[cfg(test)]
+struct TestQueue {
+    namespace: String,
+    previous: Option<String>,
+}
+
+#[cfg(test)]
+impl TestQueue {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        // The unit-separator framing cannot appear in a real agent id,
+        // so a namespaced key is always recognizable as one.
+        let namespace = format!(
+            "\u{1f}openbot-queue-test-{}\u{1f}",
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let previous =
+            TEST_QUEUE_NAMESPACE.with(|slot| slot.borrow_mut().replace(namespace.clone()));
+        Self {
+            namespace,
+            previous,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestQueue {
+    fn drop(&mut self) {
+        TEST_QUEUE_NAMESPACE.with(|slot| *slot.borrow_mut() = self.previous.take());
+        if let Ok(mut pending) = stale_workers().lock() {
+            pending.retain(|note| !note.agent_id.starts_with(&self.namespace));
+        }
+        // Best-effort: `Drop` cannot await the queue lock, and a
+        // parallel test may hold it across a hydration read. A failed
+        // `try_lock` only leaves this guard's entries behind under a
+        // namespace that is never reused, so no later test can observe
+        // them; isolation comes from the namespace, not the cleanup.
+        if let Ok(mut guard) = queues().try_lock() {
+            guard.retain(|key, _| !key.starts_with(&self.namespace));
+        }
+    }
+}
+
 /// Returns the agent's queue, reading the persisted deliveries the first
 /// time this process touches it. Rows found on disk go in front, in stored
 /// order, and anything already queued in memory follows. A failed read is
@@ -137,9 +261,10 @@ fn queues() -> &'static Mutex<HashMap<String, QueueState>> {
 /// a turn because of the disk.
 async fn hydrated_state<'a>(
     guard: &'a mut HashMap<String, QueueState>,
+    key: &str,
     agent_id: &str,
 ) -> &'a mut QueueState {
-    let state = guard.entry(agent_id.to_string()).or_default();
+    let state = guard.entry(key.to_string()).or_default();
     if !state.hydrated {
         state.hydrated = true;
         match crate::queue_store::load(agent_id).await {
@@ -163,10 +288,11 @@ async fn hydrated_state<'a>(
 /// mirror is left untouched, so the next queue access rehydrates it.
 #[cfg(test)]
 pub async fn forget_agent_for_test(agent_id: &str) {
+    let key = scoped_key(agent_id);
     if let Ok(mut pending) = stale_workers().lock() {
-        pending.retain(|note| note.agent_id != agent_id);
+        pending.retain(|note| note.agent_id != *key);
     }
-    queues().lock().await.remove(agent_id);
+    queues().lock().await.remove(&*key);
 }
 
 /// `QueueDelivery` wire object for one entry (`position` is 1-based for
@@ -224,8 +350,9 @@ pub fn snapshot_value(agent_id: &str, entries: &[QueuedMessage]) -> Value {
 
 /// Current snapshot for one agent (empty deliveries for an unknown agent).
 pub async fn snapshot(agent_id: &str) -> Value {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     snapshot_value(agent_id, &state.entries)
 }
 
@@ -237,7 +364,7 @@ pub async fn active_agents() -> Vec<String> {
     let mut ids: Vec<String> = guard
         .iter()
         .filter(|(_, state)| !state.entries.is_empty())
-        .map(|(agent_id, _)| agent_id.clone())
+        .filter_map(|(key, _)| visible_agent_id(key))
         .collect();
     ids.sort();
     ids
@@ -245,8 +372,9 @@ pub async fn active_agents() -> Vec<String> {
 
 /// Appends an entry and returns its 1-based position.
 pub async fn enqueue(agent_id: &str, entry: QueuedMessage) -> usize {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     state.entries.push(entry.clone());
     let position = state.entries.len();
     if crate::queue_store::insert(agent_id, &entry).await.is_err() {
@@ -259,8 +387,9 @@ pub async fn enqueue(agent_id: &str, entry: QueuedMessage) -> usize {
 /// `agent-queue-task-v1` route to turn a queued message into a task
 /// (unknown ids are a 404).
 pub async fn get(agent_id: &str, delivery_id: &str) -> Option<QueuedMessage> {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     state
         .entries
         .iter()
@@ -270,8 +399,9 @@ pub async fn get(agent_id: &str, delivery_id: &str) -> Option<QueuedMessage> {
 
 /// True while a worker is draining or any entry is waiting for the agent.
 pub async fn is_busy(agent_id: &str) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     state.worker_running || !state.entries.is_empty()
 }
 
@@ -292,9 +422,10 @@ fn runnable_head(state: &QueueState) -> Option<&QueuedMessage> {
 /// Also applies cleanup left behind by workers that died without awaiting
 /// (see `note_stale_worker`).
 pub async fn claim_worker_epoch(agent_id: &str) -> Option<u64> {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
     reclaim_stale(&mut guard);
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     if state.worker_running || runnable_head(state).is_none() {
         return None;
     }
@@ -307,8 +438,9 @@ pub async fn claim_worker_epoch(agent_id: &str) -> Option<u64> {
 /// Returns true when work appeared meanwhile and the loop should continue
 /// (the slot stays claimed), so an enqueue racing loop exit is never lost.
 pub async fn release_worker(agent_id: &str) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
+    let Some(state) = guard.get_mut(&*key) else {
         return false;
     };
     if runnable_head(state).is_some() {
@@ -322,8 +454,9 @@ pub async fn release_worker(agent_id: &str) -> bool {
 /// running only once the turn lock is actually acquired, so the snapshot
 /// never claims `running` for a turn still waiting behind another one.
 pub async fn peek_head(agent_id: &str) -> Option<QueuedMessage> {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    runnable_head(hydrated_state(&mut guard, agent_id).await).cloned()
+    runnable_head(hydrated_state(&mut guard, &key, agent_id).await).cloned()
 }
 
 /// Marks a queued entry running (after the turn lock was taken). An entry
@@ -331,8 +464,9 @@ pub async fn peek_head(agent_id: &str) -> Option<QueuedMessage> {
 /// the session ends, and flipping it to `running` would make `edit_save`
 /// answer 404 for an edit the user already made.
 pub async fn mark_running(agent_id: &str, delivery_id: &str) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let Some(state) = guard.get_mut(agent_id) else {
+    let Some(state) = guard.get_mut(&*key) else {
         return false;
     };
     match state
@@ -351,8 +485,9 @@ pub async fn mark_running(agent_id: &str, delivery_id: &str) -> bool {
 /// Removes a finished entry (idempotent: cancel may have beaten it). The
 /// mirrored row goes with it, so a restart does not run the turn again.
 pub async fn finish(agent_id: &str, delivery_id: &str) {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    if let Some(state) = guard.get_mut(agent_id) {
+    if let Some(state) = guard.get_mut(&*key) {
         state.entries.retain(|entry| entry.id != delivery_id);
     }
     if crate::queue_store::delete(agent_id, delivery_id)
@@ -365,8 +500,9 @@ pub async fn finish(agent_id: &str, delivery_id: &str) {
 
 /// Cancels one queued (not running) entry.
 pub async fn cancel(agent_id: &str, delivery_id: &str) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     let before = state.entries.len();
     state
         .entries
@@ -385,8 +521,9 @@ pub async fn cancel(agent_id: &str, delivery_id: &str) -> bool {
 /// Moves one queued entry to the front of the queued line (right after
 /// any running head), which is what the app's steer action asks for.
 pub async fn steer(agent_id: &str, delivery_id: &str) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -413,8 +550,9 @@ pub async fn steer(agent_id: &str, delivery_id: &str) -> bool {
 /// Reorders the queued entries: ids named in `delivery_ids` come first in
 /// that order, the rest keep their relative order. A running head stays.
 pub async fn reorder(agent_id: &str, delivery_ids: &[String]) {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     let running: Vec<QueuedMessage> = state
         .entries
         .iter()
@@ -457,8 +595,9 @@ pub async fn update(
     new_summaries: Vec<Value>,
     new_draft_ids: Vec<String>,
 ) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -481,8 +620,9 @@ pub async fn update(
 
 /// `queue/edit` begin: marks the entry as being edited under `edit_id`.
 pub async fn edit_begin(agent_id: &str, delivery_id: &str, edit_id: &str) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     match state
         .entries
         .iter_mut()
@@ -499,8 +639,9 @@ pub async fn edit_begin(agent_id: &str, delivery_id: &str, edit_id: &str) -> boo
 
 /// `queue/edit` cancel: clears the edit mark when `edit_id` matches.
 pub async fn edit_cancel(agent_id: &str, delivery_id: &str, edit_id: &str) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     match state
         .entries
         .iter_mut()
@@ -525,8 +666,9 @@ pub async fn edit_retain(
     new_summaries: Vec<Value>,
     new_draft_ids: Vec<String>,
 ) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -562,8 +704,9 @@ pub async fn edit_save(
     new_summaries: Vec<Value>,
     new_draft_ids: Vec<String>,
 ) -> bool {
+    let key = scoped_key(agent_id);
     let mut guard = queues().lock().await;
-    let state = hydrated_state(&mut guard, agent_id).await;
+    let state = hydrated_state(&mut guard, &key, agent_id).await;
     let Some(index) = state
         .entries
         .iter()
@@ -655,19 +798,11 @@ fn apply_update(
 mod tests {
     use super::*;
 
-    /// Fresh agent id per test: the in-memory queue map is process-wide,
-    /// so tests must never share an agent or they would observe each
-    /// other's slot. The disk mirror needs no such isolation — each
-    /// test injects its own scratch database via `ScratchDb`.
-    fn unique(tag: &str) -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("{tag}-{nanos}-{}", SEQ.fetch_add(1, Ordering::Relaxed))
-    }
+    // Every test below deliberately reuses the same agent id (and
+    // mostly the same delivery ids): `TestQueue` namespaces the
+    // process-wide in-memory map and stale-note list per test, and
+    // `ScratchDb` gives each test its own disk mirror, so parallel
+    // tests observe only their own queue, worker slot and notes.
 
     fn entry(id: &str) -> QueuedMessage {
         QueuedMessage {
@@ -694,7 +829,8 @@ mod tests {
     #[tokio::test]
     async fn an_open_edit_session_blocks_marking_the_entry_running() {
         let _db = crate::queue_store::ScratchDb::new();
-        let agent = unique("q-edit");
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
         enqueue(&agent, entry("d1")).await;
         assert!(edit_begin(&agent, "d1", "e1").await);
 
@@ -717,7 +853,8 @@ mod tests {
     #[tokio::test]
     async fn a_dead_worker_is_reclaimed_only_for_its_own_epoch() {
         let _db = crate::queue_store::ScratchDb::new();
-        let agent = unique("q-stale");
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
         enqueue(&agent, entry("d1")).await;
         let epoch = claim_worker_epoch(&agent).await.expect("first claim");
         assert!(mark_running(&agent, "d1").await);
@@ -747,7 +884,8 @@ mod tests {
     #[tokio::test]
     async fn a_restart_rehydrates_the_pending_delivery() {
         let _db = crate::queue_store::ScratchDb::new();
-        let agent = unique("q-persist");
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
         let mut queued = entry("d-persist");
         queued.text = "persisted text".to_string();
         queued.client_message_id = Some("client-persist".to_string());
@@ -778,7 +916,8 @@ mod tests {
     #[tokio::test]
     async fn finish_removes_the_persisted_row() {
         let _db = crate::queue_store::ScratchDb::new();
-        let agent = unique("q-persist-finish");
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
         enqueue(&agent, entry("d1")).await;
         enqueue(&agent, entry("d2")).await;
         finish(&agent, "d1").await;
@@ -810,7 +949,8 @@ mod tests {
     #[tokio::test]
     async fn an_entry_without_client_message_id_rehydrates_null_and_keeps_order() {
         let _db = crate::queue_store::ScratchDb::new();
-        let agent = unique("q-persist-order");
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
         let mut first = entry("d1");
         first.client_message_id = None;
         enqueue(&agent, first).await;
@@ -835,5 +975,43 @@ mod tests {
             .expect("rehydrated entry")
             .client_message_id
             .is_none());
+    }
+
+    /// The same agent id under two namespaces is two queues: the inner
+    /// guard sees neither the outer entry nor its worker slot, and
+    /// dropping it restores the outer queue untouched. Each namespace
+    /// gets its own scratch database too, as parallel tests do — the
+    /// disk mirror is keyed by the bare agent id.
+    #[tokio::test]
+    async fn the_same_agent_id_is_isolated_between_test_namespaces() {
+        let _db = crate::queue_store::ScratchDb::new();
+        let _queue = TestQueue::new();
+        let agent = "agent-1".to_string();
+        enqueue(&agent, entry("d1")).await;
+        let _epoch = claim_worker_epoch(&agent).await.expect("outer claim");
+
+        let inner_db = crate::queue_store::ScratchDb::new();
+        let inner_queue = TestQueue::new();
+        assert_eq!(
+            snapshot(&agent).await["deliveries"]
+                .as_array()
+                .expect("deliveries")
+                .len(),
+            0,
+            "inner namespace must not observe the outer queue"
+        );
+        enqueue(&agent, entry("d2")).await;
+        let _inner_epoch = claim_worker_epoch(&agent)
+            .await
+            .expect("inner claim despite the outer worker slot");
+        let inner = snapshot(&agent).await;
+        assert_eq!(inner["deliveries"][0]["id"], "d2", "{inner}");
+        assert_eq!(inner["agentId"], "agent-1", "{inner}");
+        drop(inner_queue);
+        drop(inner_db);
+
+        let outer = snapshot(&agent).await;
+        assert_eq!(outer["deliveries"].as_array().expect("deliveries").len(), 1);
+        assert_eq!(outer["deliveries"][0]["id"], "d1", "{outer}");
     }
 }
