@@ -24,12 +24,13 @@
 //! (`$HOME/.config/OpenBot/openbot.db`) and write queue rows into it.
 //! As a guard, a process whose executable lives under a cargo
 //! `deps/` directory (i.e. a `cargo test` binary) and has no env
-//! override is redirected to a per-process scratch profile under the
-//! temp dir, so cross-crate tests never write the real profile by
-//! default; they still share that scratch file within one test
-//! binary, so they must use unique agent ids or set the env override
-//! to a directory of their own. The production binary never lives
-//! under `deps/` and is unaffected.
+//! override is redirected to a scratch profile under the temp dir
+//! unique to that process run, so cross-crate tests never write the
+//! real profile by default (nor inherit a stale file when a pid is
+//! reused by a later run); they still share that scratch file
+//! within one test binary, so they must use unique agent ids or set
+//! the env override to a directory of their own. The production
+//! binary never lives under `deps/` and is unaffected.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -74,21 +75,50 @@ fn is_test_binary(exe: &Path) -> bool {
         .is_some_and(|name| name == "deps")
 }
 
+/// Scratch profile directory for cross-crate tests, created once
+/// per process run. The pid alone is reused across runs, so a
+/// pid-only name could inherit a previous run's `openbot.db` (stale
+/// rows, another test's readiness); the wall-clock nanos suffix
+/// makes the name unique per run, and `create_dir` (never
+/// `create_dir_all` on a guessed name) retries on the unlikely
+/// collision instead of inheriting whatever is already there.
+/// Cached in a `OnceLock`: uniqueness is per process run, not per
+/// call — every resolution in this process must name the same file,
+/// or reads and writes would land in different databases.
+fn cross_crate_scratch_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| loop {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = std::env::temp_dir().join(format!(
+            "openbot-headlessd-queue-test-profile-{}-{nanos}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // SQLite creates the file, not its parent directory;
+            // if the temp dir itself is missing, one best-effort
+            // `create_dir_all` is all the old pid-only path did.
+            Err(_) => {
+                let _ = std::fs::create_dir_all(&candidate);
+                break candidate;
+            }
+        }
+    })
+}
+
 /// Resolves the mirror file for a non-`cfg(test)` build. The env
 /// override (`OPENBOT_HEADLESS_USER_DATA`, via `user_data_dir`) always
 /// wins; without it, a test binary (this crate linked as a dependency
-/// of another crate's tests) gets a per-process scratch profile
-/// instead of the real user profile, and production gets the real
-/// profile. See the module header.
+/// of another crate's tests) gets a scratch profile unique to this
+/// process run instead of the real user profile, and production gets
+/// the real profile. See the module header.
 fn resolve_db_file(env_override: bool, exe: Option<&Path>) -> PathBuf {
     if !env_override && exe.is_some_and(is_test_binary) {
-        let dir = std::env::temp_dir().join(format!(
-            "openbot-headlessd-queue-test-profile-{}",
-            std::process::id()
-        ));
-        // SQLite creates the file, not its parent directory.
-        let _ = std::fs::create_dir_all(&dir);
-        return dir.join("openbot.db");
+        return cross_crate_scratch_dir().join("openbot.db");
     }
     openbot_core::db_path(&openbot_core::user_data_dir())
 }

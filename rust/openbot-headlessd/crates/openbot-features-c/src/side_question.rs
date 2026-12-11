@@ -601,6 +601,29 @@ mod tests {
         dir
     }
 
+    /// True while `pid` exists. `kill(pid, 0)` probes without
+    /// delivering a signal and works on every Unix; `/proc/<pid>`
+    /// exists only on Linux, so probing it on macOS would report
+    /// every process dead — a false pass for the drop test below.
+    #[cfg(unix)]
+    fn process_alive(pid: &str) -> bool {
+        let Ok(pid) = pid.parse::<i32>() else {
+            return false;
+        };
+        if pid <= 1 {
+            return false;
+        }
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 only checks existence/permission and
+        // delivers nothing. Success means alive, ESRCH means gone,
+        // and EPERM (1 on every Unix) also means it exists.
+        unsafe {
+            kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
+        }
+    }
+
     fn ctx_for(dir: &Path, command: String) -> Ctx {
         Ctx {
             acp: Arc::new(Acp::new(command)),
@@ -1081,10 +1104,13 @@ for raw in sys.stdin:
                 ask_with(&ctx, &body, &slots, GENERATION_TIMEOUT).await
             })
         };
-        // Wait until the generation is really running (grandchild up).
+        // Wait until the generation is really running (grandchild
+        // up). 15 s, not 5: spawning python3 under a loaded CI
+        // runner can take seconds, and a slow start is not a
+        // failure of the drop path under test.
         let mut cwd = String::new();
         let mut grandchild = String::new();
-        for _ in 0..500 {
+        for _ in 0..1500 {
             if let Ok(text) = std::fs::read_to_string(&log) {
                 cwd = text
                     .lines()
@@ -1113,7 +1139,7 @@ for raw in sys.stdin:
         let mut cleaned = false;
         for _ in 0..500 {
             if !Path::new(&cwd).exists()
-                && !Path::new(&format!("/proc/{grandchild}")).exists()
+                && !process_alive(&grandchild)
                 && slots.available_permits() == GENERATION_LIMIT
             {
                 cleaned = true;

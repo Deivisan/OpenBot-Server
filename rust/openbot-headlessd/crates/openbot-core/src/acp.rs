@@ -2035,11 +2035,24 @@ mod tests {
         // pipe buffer, so wedge it with a frame far larger than any
         // pipe capacity and prove the deadline, not the agent, ends
         // the write.
-        let dir = std::env::temp_dir().join(format!(
-            "openbot-acp-wedged-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        // Pid + wall-clock nanos, created with `create_dir`: a
+        // pid-only name is reused across runs, and inheriting a
+        // leftover directory would silently reuse its script.
+        let dir = loop {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = std::env::temp_dir().join(format!(
+                "openbot-acp-wedged-{}-{nanos}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("scratch dir {}: {error}", candidate.display()),
+            }
+        };
         let script = dir.join("wedged-agent");
         std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("write fake");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
