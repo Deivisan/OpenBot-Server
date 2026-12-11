@@ -1,5 +1,11 @@
 # Code review (Claude) — index
 
+> **Snapshot — not a living document.** Claude review index (2026-12-11). Statements here were true
+> (or believed) at that date/commit and may be superseded. Current state:
+> [docs index](../../README.md) index in `docs/` (living vs snapshot), root
+> `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+
+
 Reviewer: Claude (Anthropic). Branch reviewed: `rust` @ `6c1b243`. Date: 2026-12-11.
 This folder is additive: no existing file was modified. Findings are machine-readable in
 [`findings.json`](findings.json) so workers can pick them up, fix, and mark them validated.

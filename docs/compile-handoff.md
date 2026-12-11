@@ -6,6 +6,14 @@ O código da branch `rust` foi escrito sem compilar na nuvem (a VM e o runner s�
 Você compila no seu PC, que é rápido, e valida se está tudo verde.
 Se algo falhar, você manda o erro de volta (ver "Se falhar" no fim) e a correção é escrita aqui.
 
+**Pin deste handoff: commit `4b9822a`** (branch `rust`, fim da fase 2 de
+correção, 2026-12-11; a fase 3 mexe só em docs). Valide exatamente esse
+commit — `git checkout 4b9822a` — ou registre no relatório qual commit você
+validou, se a branch já andou. Estado de CI conhecido: 3/8 crates verdes no
+GitHub Actions por partes (core, queue, signal), 6/8 `cargo check` no review
+do Claude, resto é este handoff no seu PC. Nenhum gate está afirmado verde
+antes da sua execução.
+
 ## Pré-requisitos
 
 - Rust stable com clippy e rustfmt:
@@ -15,6 +23,11 @@ rustup toolchain install stable
 rustup component add clippy rustfmt
 ```
 
+- **Compilador C (`cc`)** — obrigatório: o `rusqlite` com SQLite embutido
+  (`bundled`) compila o SQLite de C durante o build; sem `cc` o build falha
+  antes de qualquer crate nosso. Arch: `sudo pacman -S base-devel`;
+  Debian/Ubuntu: `sudo apt-get install -y build-essential`. Confira com
+  `cc --version`.
 - Linker `lld` (usa menos memória no link grande; é o que o CI usa):
   - Arch: `sudo pacman -S lld`
   - Debian/Ubuntu: `sudo apt-get install -y lld`
@@ -38,8 +51,8 @@ Pare no primeiro erro e mande o erro de volta — não precisa continuar a lista
 Todos os comandos abaixo rodam a partir de `rust/openbot-headlessd`, salvo onde indicado.
 
 ```sh
-git checkout rust
-git pull
+git fetch origin rust
+git checkout 4b9822a   # pin deste handoff (ou registre o commit validado)
 cd rust/openbot-headlessd
 export RUSTFLAGS="-C link-arg=-fuse-ld=lld"   # igual ao CI; opcional, mas ajuda no link
 ```

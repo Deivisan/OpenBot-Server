@@ -19,13 +19,20 @@ contêm código de servidor.
 3. **O produto consome o fork por caminho.** `OPENBOT_HEADLESS_WORKDIR` aponta para a
    árvore do fork no aparelho (`/opt/openbot`). Não há submódulo: o módulo instala a
    árvore, e o host Bun roda de lá.
-4. **Release do produto só com os dois hosts verdes.** `scripts/verify-headless.sh
+4. **Release do produto só com os hosts verdes de verdade** (Rust + Bun; o Go não entra em release enquanto estiver pausado/sem merge). `scripts/verify-headless.sh
    --fork <worktree>` roda os gates dos dois; a troca `openbot-host-mode rust|bun` é
    testada no aparelho.
 
 ## Estado atual
 
-- `OpenBot-Server`: **uma branch**, `master` (default). Tags `v0.0.2-rust` … `v0.0.4-rust`.
+- `OpenBot-Server`: **várias branches** — `master`, `rust` (trabalho atual do
+  host Rust, host de referência), `go` (host Go divergente, pausado em
+  2026-12-09, sem decisão de merge/arquivamento), `bun`, `main` e tópicos.
+  Tags `v0.0.2-rust` … `v0.0.4-rust`. Versão de referência do host Rust:
+  **0.0.5** (workspace Cargo); `module/module.prop` ainda 0.0.3 e artefatos
+  publicados 0.0.4 (drift conhecido até o release). CI: 3/8 crates verdes no
+  Actions por partes, 6/8 `cargo check` no review, resto no PC do dono —
+  nenhum gate afirmado verde no HEAD atual.
 - Fork: branch de trabalho `headless-server-mode-0850` @ `7ca17a9b41`, sincronizada com
   `upstream/main` @ `f0e05f8ef1` (2026-12-07). As branches `headless-server-mode` e
   `headless-server-mode-0813` são histórico antigo (a `-0813` é ancestral da atual; a sem

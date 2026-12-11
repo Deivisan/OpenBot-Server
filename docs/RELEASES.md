@@ -68,7 +68,7 @@ só leitura.
 
 ## 4. Fluxo de um release
 
-1. `git status` limpo; branch `master` (server) e `headless-server-mode-0850` (fork).
+1. `git status` limpo; branch do release registrada explicitamente (hoje o trabalho do host Rust é a branch `rust` — o repo tem várias branches, não uma só) e `headless-server-mode-0850` (fork).
 2. Rodar a tabela §2 inteira e colar a saída no PR/commit do release.
 3. Subir a versão nos pontos do §1, rodar `CHANGELOG` com **dados medidos** e a lista
    **"o que mudou para quem usa"**.
@@ -76,9 +76,23 @@ só leitura.
    limitações conhecidas e o roteiro do §3 para quem for testar no aparelho.
 5. Se um gate falhar, o release não existe — corrige ou rebaixa o escopo.
 
-## 5. Estado atual (2026-12-07)
+## 5. Estado atual (2026-12-11; o bloco de 2026-12-07 abaixo é histórico)
 
-- Host Bun: sincronizado com `upstream/main` (94 commits desde v0.85.0), 12/12 gates.
+- Versão de referência: **0.0.5** (workspace Cargo, todos os crates).
+  `module/module.prop` ainda 0.0.3; artefatos binários publicados ainda
+  0.0.4. Nenhum release das rodadas 2–3 / fases de correção 1–3 foi feito.
+- Hosts: Rust (branch `rust`, referência), Bun (fork pinado,
+  referência/rollback), Go (branch `go` divergente, pausado em 2026-12-09,
+  sem merge/decisão registrada — não entra em release).
+- CI honesto: 3/8 crates Rust verdes no GitHub Actions por partes
+  (core, queue, signal), 6/8 `cargo check` no review do Claude, resto
+  compilando/testando no PC do dono (`compile-handoff.md`). **Nenhum gate
+  afirmado verde no HEAD atual** — pela regra §1.4, sem tag até isso existir.
+- Capabilities anunciadas: 134 (guard PASS 134/217, pós-fase-2).
+
+Histórico (2026-12-07):
+
+- Host Bun: sincronizado com `upstream/main` (94 commits desde v0.85.0), 12/12 gates então.
 - Host Rust: testes de contrato e ACP automáticos; falta o harness de dispositivo.
 - Módulo: painel não regride mais para "Desligado" sem prova; `openbotctl` reconhece o
   host Rust no fallback sem chroot.

@@ -1,5 +1,11 @@
 # Review completo — OpenBot-Server Rust (branch `rust`, HEAD `6c1b243`)
 
+> **Snapshot — not a living document.** 2026-12-11 full review at `6c1b243`, before fix phases 1–3. Statements here were true
+> (or believed) at that date/commit and may be superseded. Current state:
+> [`README.md`](README.md) index in `docs/` (living vs snapshot), root
+> `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+
+
 Data: 2026-12-11. Somente leitura, nada compilado/editado/commitado. 7 revisores em paralelo, um por ângulo, sobre o projeto inteiro (8 crates).
 
 ## Números medidos e conferidos

@@ -1,5 +1,11 @@
 # Sync com `upstream/main` — 2026-12-07
 
+> **Snapshot — not a living document.** 2026-12-07 upstream sync. Statements here were true
+> (or believed) at that date/commit and may be superseded. Current state:
+> [`README.md`](README.md) index in `docs/` (living vs snapshot), root
+> `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+
+
 Base do branch: `v0.85.0` (26640e5dc5, 2026-12-05). `upstream/main` estava **94 commits**
 à frente (f0e05f8ef1, 2026-12-07). Merge feito em `78844db8ce`; nenhum conflito, porque o
 layer headless é **aditivo** (`packages/server-headless/**`, `docs/**`, `bun.lock`).

@@ -10,17 +10,29 @@ no servidor do OpenBot. Entrega três coisas que saem juntas:
 
 1. **Módulo KernelSU** (`module/`): boot, watchdog, painel WebUI, `openbotctl`.
 2. **Controller** (`bun/openbot-headless`): ciclo de vida, status, métricas, log, flock.
-3. **Host** — duas implementações, ambas first-class:
-   - **Bun** (`packages/server-headless` no fork `Deivisan/openbot`): team API, WebRTC,
-     SQLite, ACP. É o que o app usa.
-   - **Rust** (`rust/openbot-headlessd`): mesmo control socket e contrato de CLI, ~1 MB
-     ocioso; serve painel, `openbotctl` e chat/CLI local.
+3. **Host** — três implementações, papéis distintos (não são três produtos):
+   - **Rust** (`rust/openbot-headlessd`, branch `rust`): host de referência desta
+     árvore; mesmo control socket e contrato de CLI; serve painel, `openbotctl`,
+     chat/CLI local e o caminho remoto do app. Tamanho/RSS do binário atual
+     (134 capabilities) **não medidos** — 1,2 MB/~5 MB são do host pequeno
+     inicial (2026-12-06) e ~11 MB/~15 MB de um build `codegen-units=8`
+     posterior; não citar nenhum como atual.
+   - **Bun** (`packages/server-headless` no fork `Deivisan/openbot`): referência
+     de protocolo e rollback.
+   - **Go** (branch `go`, divergente, fora desta árvore): candidato a host
+     completo, desenvolvimento pausado pelo dono em 2026-12-09, sem decisão de
+     merge/arquivamento registrada. Não afirmar que Rust foi arquivado nem que
+     Go é o host atual.
 
-Troca: `openbot-host-mode rust|bun`. Release só vale com os dois verdes.
+Troca: `openbot-host-mode rust|bun`. Release só vale com os gates verdes de
+verdade (ver estado de CI abaixo — hoje não estão).
 
 ## Repositórios
 
-- **Este** = produto: módulo, controller, host Rust, docs, releases. Uma branch: `master`.
+- **Este** = produto: módulo, controller, host Rust, docs, releases. Várias
+  branches (`master`, `rust` = trabalho atual do host Rust, `go`, `bun`, `main`,
+  tópicos) — nunca afirmar branch única. Índice de docs (vivos vs snapshots):
+  [`docs/README.md`](docs/README.md); contrato: [`docs/spec.md`](docs/spec.md).
 - **Fork** [`Deivisan/openbot`](https://github.com/Deivisan/openbot), branch
   `headless-server-mode-0850` = árvore do upstream onde vive o host Bun. É **dependência
   pinada**, não segundo produto. Regras e pin em [`docs/REPOS.md`](docs/REPOS.md);
@@ -72,9 +84,13 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 
 ## Convenções
 
-- Código, comentários, commits, issues e `docs/*.md` em **inglês**; interface do painel e
-  mensagens ao usuário em **PT-BR** (com tabela `I18N` para EN). Espelhos PT/EN andam
-  juntos (`README.md`/`README.pt-BR.md`, `docs/index.html`/`pt-br.html`).
+- Código, comentários, commits, issues, `CHANGELOG.md`, READMEs e docs vivos de
+  referência em **inglês**; docs internos de operação/handoff/auditoria podem ser
+  **PT-BR** (escritos para o dono: `docs/compile-handoff.md`, `REPOS.md`,
+  `RELEASES.md`, auditorias datadas, este arquivo); interface do painel e
+  mensagens ao usuário em **PT-BR** (com tabela `I18N` para EN). Espelhos PT/EN
+  andam juntos (`README.md`/`README.pt-BR.md`, `docs/index.html`/`pt-br.html`).
+  Qual doc é vivo vs snapshot: `docs/README.md`.
 - Commit atômico `tipo(escopo): resumo` (`feat`, `fix`, `docs`, `test`, `chore`).
 - Nunca commitar segredo, chave, `userData`, `bun.lock` gerado à mão ou caminho pessoal em
   doc público.
@@ -88,7 +104,7 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   merge. Nada de capability anunciada sem rota: o guard
   (`scripts/check-capability-routes.py`) é step do gate.
 
-## Estado conhecido (2026-12-07)
+## Estado conhecido (atualizado 2026-12-11, pós-fase-2, HEAD `4b9822a`; itens datados abaixo são histórico da data citada)
 
 - Fork sincronizado com `upstream/main` (94 commits sobre v0.85.0); 12/12 quality gates,
   BRIDGE PASS, REMOTE HOST PASS, 921 checks de Team API, transporte nativo do app 7/7.
@@ -142,7 +158,8 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   `claude-user-setup-v1`, `shared-tables-v1`, `feedback-withdraw-v1`.
   O desdobramento antigo "114 nomes v1 estritos + 31 markers" (soma 145, na
   recontagem de `179a9cd`) **não se reproduzia** — o real então era 132 nomes
-  `-v1` + 13 sem `-v1`; após o flip é 134 + 13 = 147.
+  `-v1` + 13 sem `-v1`; após o flip era 134 + 13 = 147; **hoje (pós-fase-2)
+  é 121 `-v1` + 13 sem `-v1` = 134** (contado no array em `4b9822a`).
   Array em
   `crates/openbot-rpc/src/rpc.rs`. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
@@ -167,7 +184,8 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   `dispatch_part1`–`4`, então rodado como estava ele encontrava **0 arms servidos**
   e reportava 222 FAILs espúrios. O fix landed em `b7cad08` (o guarda agora lê as
   quatro partes e endurece contra falso-positivo) e o guarda **passa** após o flip
-  (147 capabilities, 246 rotas, contra o pin `7ca17a9b41`).
+  (147 capabilities, 246 rotas então; **pós-fase-2: PASS 134 capabilities,
+  217 rotas**, contra o pin `7ca17a9b41`).
   **Completude medida (2026-12-08)**: rotas presentes 526/749 (70,2%), codecs v1
   totalmente despachados 146/294 (49,7%) e cobertura útil estimada em ~50–55%
   descontando os ~140–150 pares honest-400.
@@ -183,7 +201,8 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   método)**: 509 match arms → 715 pares distintos; rotas de contrato atendidas
   **570/587 (97,1%)** (613/630, 97,3%, com multi-capability — summary/export da
   transferência de instância entraram atendidos, sem anúncio); codecs v1
-  **191/195 (97,9%)**; anunciadas **147**. Restam 17 rotas não atendidas
+  **191/195 (97,9%)**; anunciadas **147 então, 134 pós-fases 1–2** (recontagem
+  de rotas/codecs não refeita depois das fases). Restam 17 rotas não atendidas
   (família instance-transfer 12, telegram 3, watch-relay 2).
   Cobertura útil ~50–55% segue como estimativa de 08/12, não remedida — e o
   percentual de rotas atendidas agora conta rotas honest-400/empty-shape como
@@ -205,14 +224,19 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   "Completude medida" acima — então o alvo é dito sem denominador até nova auditoria).
   Em andamento: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
-- Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **238 testes**
-  (na branch `rust`, **542 marcadores** `#[test]`/`#[tokio::test]`
-  medidos por grep em 2026-12-11 — eram 403 em 2026-12-08; a master pré-split tinha 242);
+- Gate/CI (honesto, 2026-12-11): `scripts/verify-headless.sh` é o script de
+  gate, mas **não está verde confirmado no HEAD atual** — no GitHub Actions só
+  3/8 crates (core, queue, signal) foram confirmados verdes por partes, o
+  `cargo check` do review do Claude cobriu 6/8, e o resto compila/testa no PC
+  do dono (`docs/compile-handoff.md`). Nunca afirmar "gate verde" sem a
+  execução. Marcadores de teste: **684** `#[test]`/`#[tokio::test]` em
+  `crates/*/src` por grep em `4b9822a` (2026-12-11; eram 542 numa medição
+  anterior do mesmo dia e 403 em 2026-12-08);
   blocos: shell, painel, controller, host mode, build release, **clippy `-D warnings`**,
   guard de rotas por capability, `cargo test` (uma execução), **`cargo fmt --check`**,
   `smoke.sh`, `acp.sh`, `remote-e2e.sh` e, com `--fork`, overlay + gates Bun. `--fast` pula o remote-e2e para o loop interno; cada
-  step imprime os segundos. O HEAD de referência é o último commit de `master`, à frente
-  de `origin/master` até o dono autorizar o push.
+  step imprime os segundos. O HEAD de referência desta branch é o último
+  commit de `rust` (`4b9822a` na atualização de 2026-12-11).
 - **Split em crates (branch `rust`, PR #10, em correção 2026-12-08)**:
   o dispatch monolítico de ~3.300 linhas foi fatiado em 4 funções
   (`dispatch_part1..4` em `crates/openbot-rpc/src/rpc.rs`) porque um único
@@ -267,6 +291,10 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   (9.977.392 → 11.081.856 B), RSS ocioso igual (~15 MB).
 - Governador `sugov_ext` ativo e persistido no boot pelo módulo
   (`service.sh`, `9905cc7`); tetos por cluster 2,1 / 3,0 / 3,25 GHz.
+- **Versão:** fonte única é a versão do workspace Cargo — **0.0.5** em todos os
+  crates (`OPENBOT_HEADLESS_VERSION` default `0.0.5-headless`).
+  `module/module.prop` ainda diz 0.0.3 e os artefatos binários publicados são
+  0.0.4: drift conhecido, bump/rebuild só no release (não esconder).
 
 ## Debugging no aparelho (2026-12-08)
 

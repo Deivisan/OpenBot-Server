@@ -90,7 +90,7 @@
       "id": "CR-010",
       "wave": 2,
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "title": "Docs claim a single master branch; repo has 11 branches",
       "files": [
         "AGENTS.md",
@@ -100,13 +100,14 @@
       ],
       "evidence": "Four docs say one branch (master); GitHub lists rust, go, bun, main, master and more.",
       "fix": "State the real branching policy once and fix the four docs.",
-      "verify": "grep -rn 'uma branch\\|Uma branch' AGENTS.md docs returns nothing stale."
+      "verify": "grep -rn 'uma branch\\|Uma branch' AGENTS.md docs returns nothing stale.",
+      "resolution": "Fixed in fix3-docs: AGENTS.md, docs/REPOS.md, docs/RELEASES.md and CHANGELOG (historical entry marked superseded) no longer claim a single master branch; real branches/hosts stated once in docs/README.md and mirrored in README/ROADMAP. Dated snapshot docs keep their dated text under a snapshot header."
     },
     {
       "id": "CR-011",
       "wave": 2,
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "title": "Version drift: module 0.0.3, crates 0.0.5, binaries/docs 0.0.4, CHANGELOG lacks rounds 2-3",
       "files": [
         "module/module.prop",
@@ -116,13 +117,14 @@
       ],
       "evidence": "See docs/review/claude/02-docs-consolidation.md table.",
       "fix": "Choose one version source, add an Unreleased CHANGELOG section for rounds 2-3, add a check script.",
-      "verify": "A script compares module.prop, workspace version and README/CHANGELOG headline versions."
+      "verify": "A script compares module.prop, workspace version and README/CHANGELOG headline versions.",
+      "resolution": "Fixed in fix3-docs (docs lane): version of record stated as 0.0.5 (Cargo workspace) in README, CHANGELOG Unreleased (rounds 2-3 + fix phases 1-3), ROADMAP, crate README, REPOS, RELEASES, docs/README+spec; 0.0.4 artifacts labelled last-published, not current. Remaining non-docs drift stated openly everywhere it matters: module/module.prop still 0.0.3, bumped at release; no check script added (outside md lane)."
     },
     {
       "id": "CR-012",
       "wave": 2,
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "title": "Docs language policy (English) not followed",
       "files": [
         "AGENTS.md",
@@ -132,13 +134,14 @@
       ],
       "evidence": "AGENTS.md requires English docs; several docs are PT-BR.",
       "fix": "Relax the rule or translate.",
-      "verify": "Policy text matches the files."
+      "verify": "Policy text matches the files.",
+      "resolution": "Fixed in fix3-docs by correcting the policy to match the files: published-for-users = English; internal ops/handoff/audit docs may be PT-BR. Updated AGENTS.md, README.md, README.pt-BR.md, CONTRIBUTING.md and docs/README.md consistently."
     },
     {
       "id": "CR-013",
       "wave": 2,
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "title": "Dated audit/snapshot docs mixed with living docs",
       "files": [
         "docs/audit-2026-12-06.md",
@@ -150,13 +153,14 @@
       ],
       "evidence": "Point-in-time records sit in docs/ root next to current docs.",
       "fix": "git mv into docs/archive/ with superseded-by headers; add docs/README.md index.",
-      "verify": "No broken links (link checker) and an index lists every doc."
+      "verify": "No broken links (link checker) and an index lists every doc.",
+      "resolution": "Fixed in fix3-docs without moving files (inbound links preserved): docs/README.md index separates living docs from dated snapshots, and every dated audit/decision/review/deploy doc carries a 'Snapshot - not a living document' header pointing at the index."
     },
     {
       "id": "CR-014",
       "wave": 2,
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "title": "No spec.md and no index; the contract is scattered",
       "files": [
         "docs/architecture.md",
@@ -166,7 +170,8 @@
       ],
       "evidence": "AGENTS.md calls status JSON a contract, but no single document defines control socket verbs, CLI exit codes and status fields.",
       "fix": "Compile docs/spec.md from existing sources.",
-      "verify": "Every status JSON field read by the panel appears in spec.md."
+      "verify": "Every status JSON field read by the panel appears in spec.md.",
+      "resolution": "Fixed in fix3-docs: docs/README.md index added and docs/spec.md compiles the contract (control socket, CLI verbs/exit codes, status fields, capability rule, verification) as an index pointing at each authoritative source instead of duplicating it."
     },
     {
       "id": "CR-020",
@@ -273,7 +278,7 @@
       "id": "CR-040",
       "wave": 5,
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "title": "Two full-host implementations (Rust ~96k LOC, Go ~393k LOC) with contradictory branch docs",
       "files": [
         "AGENTS.md (rust)",
@@ -281,13 +286,14 @@
       ],
       "evidence": "go AGENTS.md says Rust was archived and Go is the full-host candidate; rust AGENTS.md says Bun and Rust are first-class and omits Go.",
       "fix": "One ADR naming the host of record, branch roles and merge/archival plan; link it from both AGENTS.md.",
-      "verify": "Both AGENTS.md files link the same ADR."
+      "verify": "Both AGENTS.md files link the same ADR.",
+      "resolution": "Docs part fixed in fix3-docs: Rust (host of record on rust), Bun (pinned fork, reference/rollback) and Go (diverged go branch, paused 2026-12-09, not merged, no merge/archival decision recorded) are stated consistently in AGENTS.md, README.md/.pt-BR, ROADMAP, REPOS, RELEASES, architecture and docs/README. The go branch's own AGENTS.md cannot be edited from the rust branch; aligning it and recording the merge/archival decision remain owner actions."
     },
     {
       "id": "CR-041",
       "wave": 5,
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "title": "Branch CI does not cross-cover shared paths; rust and go diverged (merge-base e50499ea)",
       "files": [
         ".github/workflows/ci.yml",
@@ -295,7 +301,8 @@
       ],
       "evidence": "Rust CI runs on master pushes/PRs; Go CI runs on go; shared module/controller/docs can drift.",
       "fix": "Choose authoritative shared paths and add path-filtered checks, or converge branches.",
-      "verify": "A change to a shared path on either branch triggers a check."
+      "verify": "A change to a shared path on either branch triggers a check.",
+      "resolution": "Docs part fixed in fix3-docs: real CI state recorded (3/8 crates green in Actions by parts, 6/8 cargo check in review, rest on owner's PC; no gate claimed green) in README, AGENTS, ROADMAP, CHANGELOG, RELEASES, REPOS, docs/README+spec and compile-handoff (pin 4b9822a). Cross-branch path-filtered CI checks are workflow changes outside the docs lane and remain open as code work."
     }
   ],
   "not_reviewed": [

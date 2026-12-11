@@ -1,5 +1,11 @@
 # Decision log — rodada 3 do port Rust (Fase 1: raciocínio e decisão)
 
+> **Snapshot — not a living document.** round-3 decisions (2026-12-11). Statements here were true
+> (or believed) at that date/commit and may be superseded. Current state:
+> [`README.md`](README.md) index in `docs/` (living vs snapshot), root
+> `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+
+
 - Repo: `Deivisan/OpenBot-Server`, branch `rust`, HEAD `61f2ed8` (base das decisões).
 - Data: 2026-12-11. Decidido pelo coordenador da rodada 3 com delegação do Deivi
   ("decida as coisas corretamente").

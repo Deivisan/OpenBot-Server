@@ -1,13 +1,22 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at 2026-12-11 (Rust 100% migration landed, rounds 2–3 landed): the remote path is complete and
-validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
-queue), the gate is green, and the host advertises **147 capabilities** in
-`GET /v1/compatibility` (`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`),
-serving **570 of 587** distinct contract routes (**97.1%**) and fully dispatching
-**191 of 195** v1 codecs with attributed routes (**97.9%**) — measured 2026-12-11 at
-HEAD `0cfe876` plus the announcement flip, against the pinned fork @ `7ca17a9b41` (method in
-[`README.md`](README.md#completion)). No daily-use / every-screen percentage is
+State at 2026-12-11 (Rust 100% migration and rounds 2–3 landed; fix phases
+1–2 landed up to `4b9822a`): the remote path is implemented and was validated
+offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
+queue). **The gate is not claimed green**: in GitHub Actions only 3 of 8 Rust
+crates (core, queue, signal) were confirmed green by parts, the Claude
+review's `cargo check` covered 6 of 8, and the rest compiles/tests on the
+owner's PC (`docs/compile-handoff.md`). Hosts: Rust on this branch is the host
+of record; Bun (pinned fork) is protocol reference/rollback; Go exists on the
+diverged `go` branch, paused 2026-12-09, no merge/archival decision recorded.
+The host advertises **134 capabilities** in `GET /v1/compatibility`
+(guard PASS 134/217 after fix phase 2;
+`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`). The last route/codec
+recount — **570 of 587** distinct contract routes served (**97.1%**), **191
+of 195** v1 codecs fully dispatched (**97.9%**) — was measured 2026-12-11 at
+HEAD `0cfe876` plus the announcement flip (147 advertised then), against the
+pinned fork @ `7ca17a9b41`, and has not been re-run after fix phases 1–2
+(method in [`README.md`](README.md#completion)). No daily-use / every-screen percentage is
 published anymore: the old "~90% / ~75%" had no reproducible measurement (see
 [`README.md`](README.md#superseded-figures)).
 The 2026-12-07 batches (task/thread remainder, routines, chat/UI) landed, and the
@@ -110,9 +119,7 @@ design + build, not a port.
 Each slice advertises its capabilities only when its routes are in and covered by a
 test (unit + `tests/remote-e2e.sh` where the transport is crossed).
 
-Measured effect with P1 closed: **Threads/tasks/queue ~95 %** (the Tasks tab is populated,
-tasks/threads/replies/with-files/requests/waits all served); the app-side measured numbers
-stay in `docs/rust-vs-bun.md`.
+Effect with P1 closed: the Tasks tab is populated (tasks/threads/replies/with-files/requests/waits all served). The old "~95 %" figure had no reproducible measurement and is retired with the other unmeasured percentages; measured numbers stay in `docs/measured.md`.
 
 ## P1.5 — capability coverage and producers (audited 2026-12-07)
 
@@ -163,7 +170,7 @@ host/misc/provider — 126 new dispatch arms); what is left unserved is 17 route
 (measured 2026-12-11 at HEAD `0cfe876`, same guard method as `README.md`).
 Round 3 then landed the code-100% batch: context compaction and side questions
 real and announced, instance-transfer summary/export served unannounced, and
-`agent-waits-v1` un-announced for lack of a producer — 147 advertised.
+`agent-waits-v1` un-announced for lack of a producer — 147 advertised then; fix phases 1–2 later un-announced no-consumer capabilities down to **134** (guard PASS 134/217).
 
 ## P2 — providers and host admin — REVERSED (2026-12-08, Rust 100%)
 
@@ -233,7 +240,7 @@ progress under the same migration, not refused.)
 |---|---|---|
 | I.1 | ~~Rust as the shipped default~~ | **done (2026-12-07)**: `bun/install.sh` seeds `/etc/openbot-headless-rust.conf` and `-bun.conf` and points the live conf at rust when the daemon is installed; `openbot-host-mode` seeds both on demand (and honours `OPENBOT_ROOT`). Covered by the `host mode` block in `scripts/verify-headless.sh`. |
 | I.2 | ~~`module/bin/selftest.sh`~~ | **done**: `module/bin/selftest.sh` runs read-only checks after an update (host answers, socket, agent state) and exits non-zero on the first failure |
-| I.3 | **Release** | bump version, tag, and run `scripts/verify-headless.sh --fork` so both hosts are green before publishing. Not done on purpose: the batch is local until the owner approves the push |
+| I.3 | **Release** | bump version (Cargo workspace is 0.0.5; `module/module.prop` still 0.0.3, published binaries 0.0.4), tag, and run `scripts/verify-headless.sh --fork` so both hosts are green before publishing. Not done: no release claimed for rounds 2–3 / fix phases; CI is only 3/8 crates green in Actions (6/8 `cargo check` in review), rest on the owner's PC |
 | I.4 | **Doc mirrors** | `README.md`/`README.pt-BR.md` and `docs/index.html`/`pt-br.html` move together; this roadmap stays single-language unless a PT-BR mirror is asked for |
 | I.5 | ~~`docs/rust-vs-bun.md` "Status"/"Why we did not do it"~~ | **done**: the file opens with "Status: the Rust host is the shipped server" and the scoreboard is current |
 
@@ -242,12 +249,14 @@ progress under the same migration, not refused.)
 Order of work: **§5.6–§5.10 areas (channels/push, desktop/browser/protocol, CRM/email/
 vault/workflows/credits/mailbox, security, release/docs) → release**, with P3 folded in
 when it is cheap. Each slice is its own branch/worktree, one atomic
-`feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
-before the merge — the same rule that produced `72fc9a7`.
+`feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`)
+run before the merge — the same rule that produced `72fc9a7`. (At the current
+HEAD that gate run is still owed on the owner's PC; do not read this as
+"gate green".)
 
-| Measure | Now (2026-12-11, 147 capabilities) |
+| Measure | Now (2026-12-11, 134 capabilities at `4b9822a`; route/codec recount from `0cfe876`+flip, not re-run) |
 |---|---|
-| Capabilities advertised in `GET /v1/compatibility` | 147 (134 `-v1` names + 13 non-`-v1`: 10 markers + `local-providers`, `local-providers-v2`, `local-providers-v3`) |
+| Capabilities advertised in `GET /v1/compatibility` | 134 (121 `-v1` names + 13 non-`-v1`: 10 markers + `local-providers`, `local-providers-v2`, `local-providers-v3`); guard PASS (134 capabilities, 217 routes) |
 | Dispatch arms (`dispatch_part1`–`4`) | 509 match arms → 715 (method, path) pairs, 715 distinct |
 | Contract routes served | 570 / 587 distinct (97.1%); 613 / 630 (97.3%) counting multi-capability files |
 | v1 codecs fully dispatched | 191 / 195 with attributed routes (97.9%) |

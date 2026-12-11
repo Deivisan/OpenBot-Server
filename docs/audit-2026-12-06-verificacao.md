@@ -1,5 +1,11 @@
 # Verificação da auditoria de 2026-12-06 — item a item
 
+> **Snapshot — not a living document.** 2026-12-06 audit verification. Statements here were true
+> (or believed) at that date/commit and may be superseded. Current state:
+> [`README.md`](README.md) index in `docs/` (living vs snapshot), root
+> `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+
+
 Status de cada achado de [`audit-2026-12-06.md`](audit-2026-12-06.md) contra o código,
 sem execução no aparelho. Legenda:
 

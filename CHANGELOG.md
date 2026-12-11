@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased — rounds 2–3 and fix phases 1–3 (2026-12-11, branch `rust`)
+
+Version of record: **0.0.5** (Cargo workspace version in every crate;
+`OPENBOT_HEADLESS_VERSION` defaults to `0.0.5-headless`). Known drift, stated
+not hidden: `module/module.prop` still says 0.0.3 and the last published
+binary artifacts are 0.0.4 — both are bumped/rebuilt at release time, which
+has not happened for this batch. No release is claimed for the entries below.
+
+- **Round 2:** the bulk of the remaining contract families landed (connectors,
+  sign-in relay/OAuth, import/export/transfer, workflows media/CRM/email,
+  host/misc/provider surfaces); persistent `rusqlite` connections replaced
+  `sqlite3` spawns on the hot path.
+- **Round 3 / code-100% batch:** five real-capability ports
+  (`browsing-memory-v1`, `memory-review-v1`, `claude-user-setup-v1`,
+  `shared-tables-v1`, `feedback-withdraw-v1`), context compaction and side
+  questions made real and announced, instance-transfer summary/export served
+  unannounced, `agent-waits-v1` un-announced (no producer). Recount then:
+  147 advertised, 570/587 contract routes served, 191/195 v1 codecs fully
+  dispatched (method and caveats in `docs/measured.md`). Decisions:
+  `docs/decisions-round3.md` (snapshot).
+- **Fix phase 1 (security + Claude review):** ACP no longer auto-approves
+  tools without a capable client; Signal pre-auth quarantine; instance
+  transfer cannot export host state; atomic private writes; honest
+  un-announcement of no-consumer capabilities (147 → 144); CR-001/002/003/
+  005/020/021/022/030/031/033 fixed (see `docs/review/claude/findings.json`).
+- **Fix phase 2 (turn semantics):** ACP session per agent/thread with real
+  agent context; concurrent turns with Bun-faithful limits; no default 180 s
+  turn timeout; capabilities re-announced only with a real consumer
+  (**134 advertised**, guard PASS 134/217); message POST answers 202 queued
+  immediately; scheduler/channel/attachment fidelity fixes.
+- **Fix phase 3 (docs):** branch/host/CI state stated honestly (Rust/Go/Bun,
+  3/8 crates green in Actions, 6/8 `cargo check` in review, rest on the
+  owner's PC — no gate claimed green); install docs install the Rust host;
+  `docs/README.md` index (living vs snapshot) and `docs/spec.md` contract
+  index added; language policy corrected to match the files.
+- **CI, honestly:** only 3 of 8 Rust crates (core, queue, signal) were
+  confirmed green in GitHub Actions by parts; compilation of the rest is
+  validated on the owner's PC (`docs/compile-handoff.md`). Nothing below
+  should be read as "gate green" for the current HEAD.
+
 ## 0.0.5-rust — 2026-12-07
 
 The app's daily surface closes in this release: 73 capabilities are advertised and
@@ -53,8 +93,10 @@ Robustness in the same batch:
 
 - GitHub repository renamed from `openbot-android-server` to **`OpenBot-Server`**; the
   old URL redirects.
-- One branch only: **`master`**. `main`, `rust` and `pr5` were removed — `main` was an
-  ancestor of the tree, so nothing was lost.
+- One branch only: **`master`** *(true on 2026-12-07; superseded — the repo
+  later gained `rust`, `go`, `bun` and topic branches; see `docs/README.md`)*.
+  `main`, `rust` and `pr5` were removed then — `main` was an ancestor of the
+  tree, so nothing was lost.
 - Both hosts stay first-class: `openbot-host-mode rust|bun`, and
   `scripts/verify-headless.sh --fork` runs the gates of both in one command.
 

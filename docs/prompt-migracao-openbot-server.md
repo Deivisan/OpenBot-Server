@@ -1,5 +1,11 @@
 # Prompt — migração do OpenBot para o OpenBot-Server (rodin)
 
+> **Snapshot — not a living document.** 2026-12-07 migration prompt. Statements here were true
+> (or believed) at that date/commit and may be superseded. Current state:
+> [`README.md`](README.md) index in `docs/` (living vs snapshot), root
+> `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+
+
 > Cole o bloco abaixo no `opencode` CLI, rodando como root no chroot Arch do rodin
 > (`arch-enter`). Ele foi escrito para um agente que **não** tem o contexto desta conversa.
 

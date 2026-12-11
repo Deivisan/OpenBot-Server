@@ -18,10 +18,11 @@ controle a mais**, não o produto.
 
 **[Landing (PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [(EN)](https://deivisan.github.io/OpenBot-Server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
 
-**Estado: 134 capabilities anunciadas em `GET /v1/compatibility`; 570 de 587 rotas
-de contrato atendidas (97,1%); 191 de 195 codecs v1 totalmente despachados (97,9%).**
-Medido em 2026-12-11 — ver [Completude](#completude). O detalhamento é atualizado a
-cada release.
+**Estado: 134 capabilities anunciadas em `GET /v1/compatibility` (guard PASS
+134/217, pós-fase-2 em `4b9822a`); 570 de 587 rotas atendidas (97,1%) e 191
+de 195 codecs v1 (97,9%) na última recontagem (2026-12-11, pré-fases, não
+remedida).** Ver [Completude](#completude). Versão de referência: **0.0.5**
+(workspace Cargo; `module/module.prop` ainda 0.0.3, bump no release).
 
 ---
 
@@ -65,20 +66,34 @@ Nada aqui obriga root, e nada obriga "sem root".
 
 Detalhes e a matriz completa de capacidades: [`docs/access-and-control.md`](docs/access-and-control.md).
 
-## O host é 100% Rust
+## O host desta branch é 100% Rust
 
-Este repositório entrega **um** host, em Rust: [`rust/openbot-headlessd`](rust/openbot-headlessd).
+Esta branch entrega o host Rust: [`rust/openbot-headlessd`](rust/openbot-headlessd).
 É ele que pareia com o app, faz streaming do chat, move anexos e responde ao painel. Não há
 runtime Bun no caminho do servidor.
 
+**Hosts e branches (2026-12-11).** Esta branch (`rust`) carrega o host Rust,
+o host de referência desta árvore. Não é a única implementação do projeto: o
+host Bun vive no fork pinado (referência de protocolo e rollback,
+`openbot-host-mode bun`) e um host Go separado existe na branch divergente
+`go` — não está nesta árvore, não foi mergeado e não há decisão de
+merge/arquivamento registrada; o desenvolvimento dele foi pausado pelo dono em
+2026-12-09, com foco em `rust`. O repositório tem várias branches (`master`,
+`rust`, `go`, `bun`, `main`, branches de tópico); nenhum doc deve afirmar uma
+branch única `master`. Estado do CI, honestamente: no GitHub Actions só 3 de
+8 crates Rust (core, queue, signal) foram confirmados verdes por partes; o
+`cargo check` do review do Claude cobriu 6 de 8; o resto compila/testa no PC
+do dono. Nenhum gate é afirmado verde para o HEAD atual até essa execução
+existir. Ver [`docs/README.md`](docs/README.md) (docs vivos vs snapshots).
+
 | | Este host |
 |---|---|
-| Binário / RSS | **1,2 MB estático · ~5 MB ocioso** (o agente é a parte cara) |
+| Binário / RSS | **Não medido para o binário atual (134 capabilities).** Os históricos 1,2 MB / ~5 MB ocioso são do host pequeno inicial (era 0.0.2–0.0.4, 2026-12-06); um build posterior `codegen-units=8` tinha ~11 MB / ~15 MB. Não citar nenhum como tamanho atual |
 | Transporte | websocket Signal → WebRTC answerer → auth Ed25519 → canais `rpc` / `events` / `files` |
 | RPC | a superfície `http.request` do app, despachada em `src/rpc.rs` |
 | Controle | unix socket + `openbot-headless start\|stop\|restart\|status --json` |
 | Agente | o processo externo `opencode acp` — o agente é upstream, o host é nosso |
-| Verificado por | `scripts/verify-headless.sh` (build, testes unitários, contrato, ACP, e2e remoto offline) |
+| Verificado por | `scripts/verify-headless.sh` é o script de gate — **não** afirmado verde no HEAD atual; ver nota de CI acima |
 
 O host Bun do fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot) (branch
 `headless-server-mode-0850`) é **dependência pinada**: é a referência de protocolo contra a qual
@@ -88,9 +103,12 @@ A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode 
 ## Completude
 
 Só números medidos — nenhuma porcentagem de uso diário / todas as telas é mais
-publicada (ver [Números superados](#números-superados)). Medido em 2026-12-11
-no HEAD `179a9cd`, contra o fork pinado (`Deivisan/openbot` @ `7ca17a9b41`,
-2026-12-07; `docs/REPOS.md`).
+publicada (ver [Números superados](#números-superados)). Recontagem de
+rotas/codecs: 2026-12-11 no HEAD `0cfe876` + flip de anúncios (147 então),
+contra o fork pinado (`Deivisan/openbot` @ `7ca17a9b41`, 2026-12-07;
+`docs/REPOS.md`). As fases 1–2 (até `4b9822a`) desanunciaram capabilities
+sem consumidor real: **134 anunciadas**, guard PASS 134/217; a recontagem
+570/587 e 191/195 não foi refeita depois das fases.
 
 Método: o array `capabilities` é contado direto em
 `rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs` (handler de
@@ -102,7 +120,7 @@ pinado. Uma capability só é anunciada quando todas as rotas dela existem.
 
 | Medida | Contagem |
 |---|---|
-| Capabilities anunciadas em `GET /v1/compatibility` | **147** — 134 nomes terminados em `-v1` + 13 sem `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity` — mais `local-providers`, `local-providers-v2`, `local-providers-v3`) |
+| Capabilities anunciadas em `GET /v1/compatibility` | **134** em `4b9822a` — 121 nomes terminados em `-v1` + 13 sem `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity` — mais `local-providers`, `local-providers-v2`, `local-providers-v3`) |
 | Arms do dispatch (`dispatch_part1`–`4`) | **509** match arms → 715 pares (método, path-template), 715 distintos |
 | Rotas de contrato atendidas | **570 / 587** pares distintos (método, template) (**97,1%**); 613 / 630 (97,3%) contando as 43 rotas em arquivos multi-capability |
 | Codecs v1 totalmente despachados | **191 / 195** com rotas de contrato atribuídas (**97,9%**) |
@@ -159,53 +177,55 @@ Duas regras, uma por público:
 - **A interface é PT-BR.** O painel abre em português e tem um seletor **EN** no rodapé
   (`OPENBOT_CONFIG.lang` → escolha salva → idioma do navegador → pt-BR). `module.prop`, os
   toasts e as linhas de log que o usuário lê também são em português.
-- **Tudo que é publicado é em inglês.** Código, comentários, mensagens de commit, issues, pull
-  requests, release notes, `CHANGELOG.md` e as páginas `docs/*.md`. Os espelhos andam juntos:
+- **Tudo que é publicado para usuários é em inglês.** Código, comentários, mensagens de commit,
+  issues, pull requests, release notes, `CHANGELOG.md`, este README e os docs vivos de
+  referência (lista em `docs/README.md`). Docs internos de operação/handoff/auditoria podem
+  ser PT-BR (são para o dono) — essa é a política, não drift. Os espelhos andam juntos:
   [`README.pt-BR.md`](README.pt-BR.md), [`docs/pt-br.html`](docs/pt-br.html),
   [`module/README.pt-BR.md`](module/README.pt-BR.md).
 
 Toda string nova de interface nasce com tradução em inglês na tabela `I18N` do painel.
 
-## Instalação (escolha uma)
+## Instalação (o host Rust)
+
+A instalação abaixo compila e instala o **host Rust desta branch**.
+Pré-requisitos: toolchain Rust (pin em `rust-toolchain.toml`), compilador C
+(`cc` — o SQLite embutido do `rusqlite` compila de C), `git` e o agente ACP
+externo (`opencode`). Ordem completa de build/validação, com pin de commit:
+[`docs/compile-handoff.md`](docs/compile-handoff.md).
 
 ### A. Celular como servidor, com painel
 
 ```sh
 # dentro do chroot/distro que você usa (como root)
-git clone https://github.com/Deivisan/OpenBot-Server
-cd OpenBot-Server && sh bun/install.sh
-
-# o módulo KernelSU (gere o zip de dentro de module/, para o module.prop ficar na raiz do zip)
+git clone -b rust https://github.com/Deivisan/OpenBot-Server
+cd OpenBot-Server
+sh bun/install.sh          # só controller/painel — não é host Bun
+(cd rust/openbot-headlessd && cargo build --release && sudo sh install.sh)
+openbot-host-mode rust
+openbot-headless start
+openbot-headless status --json
 (cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
-# instale o zip, reinicie e abra o painel:
 sh /data/adb/modules/OpenBot/bin/openui.sh
 ```
 
-O módulo não exige uma versão específica de KernelSU — precisa de um gerenciador que rode
-scripts de módulo e (para o painel) da ponte WebUI no estilo KernelSU. Sem essa ponte o painel
-simplesmente não aparece; o resto continua funcionando pelo shell.
-
-### B. Celular como servidor, sem painel
+### B. Celular/desktop como servidor, sem painel
 
 ```sh
-sh bun/install.sh          # dentro do chroot
+git clone -b rust https://github.com/Deivisan/OpenBot-Server
+cd OpenBot-Server
+sh bun/install.sh
+(cd rust/openbot-headlessd && cargo build --release && sudo sh install.sh)
+openbot-host-mode rust
 openbot-headless start
 openbot-headless status --json
-openbot-host-mode rust     # o host Rust é o servidor
 ```
 
-### C. Container (Docker / Podman)
+### C. Container / Termux (caminhos legados do host Bun — não é o host Rust)
 
-```sh
-cd container && docker compose up -d      # ou podman-compose up -d
-```
-
-### D. Termux, sem root
-
-```sh
-pkg install bun git && sh termux/install.sh
-openbot-headless start
-```
+`container/` e `termux/` são anteriores ao host Rust e rodam o host Bun do
+layout antigo; **não** instalam o `openbot-headlessd`. Ficam só como
+rollback/referência.
 
 ## Configuração
 
@@ -221,7 +241,7 @@ workdir, runtime dir, userData, state dir, modelo, timeouts, caminho de log e at
 | Resposta a uma ação do painel | **31 ms** |
 | Start frio → control socket | 6–9 s (morno 1–3 s) |
 | `status` | 0,17 s no chroot · 0,19–0,30 s pela ponte WebUI |
-| RSS do host Rust (ocioso) | **~5 MB** (host Bun: 237 MB) |
+| RSS do host Rust (ocioso) | **~5 MB no host pequeno inicial (2026-12-06); binário atual não medido** (host Bun: 237 MB então) |
 | RSS da árvore (com o agente) | 686–883 MB, oscilando, sem vazamento (threads 21→13, fds 32–41→32) |
 | CPU ociosa | 0,1–0,5 % de 8 núcleos |
 | RAM livre no aparelho | 423 MB → 2,85 GB depois de liberar caches |

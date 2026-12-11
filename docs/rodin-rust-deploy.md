@@ -1,5 +1,11 @@
 # Host Rust no rodin — implantação de 2026-12-06
 
+> **Snapshot — not a living document.** 2026-12-06 device deploy record (binary 0.0.4 then; current source is 0.0.5). Statements here were true
+> (or believed) at that date/commit and may be superseded. Current state:
+> [`README.md`](README.md) index in `docs/` (living vs snapshot), root
+> `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+
+
 Registro do que foi instalado e medido no POCO X7 Pro (`rodin`, Infinity X 4.3,
 Android 17/SDK 37, KSU-Next 3.4.2, chroot Arch em `/data/arch`).
 

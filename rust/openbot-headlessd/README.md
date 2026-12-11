@@ -5,7 +5,8 @@ project depends on. The **agent stays TypeScript** (`opencode acp`): only the ho
 process changed.
 
 ```
-openbot-headlessd 0.0.5  ·  1.2 MB binary  ·  5 MB RSS idle  ·  17 threads (16 cores)
+openbot-headlessd 0.0.5  ·  binary size / idle RSS of the current build: not measured
+(the 1.2 MB / 5 MB / 17-thread figures below are the early small host, 2026-12-06)
 ```
 
 Measured against the Bun host on the same machine and workload (see
@@ -17,14 +18,21 @@ Measured against the Bun host on the same machine and workload (see
 | Whole tree, with the TS agent | 670–677 MB | **~469 MB** |
 | Time to control socket | 2 s | **1 s** |
 | Stop (SIGTERM) | 1–3 s | **1 s** |
-| Binary / runtime | Bun + 21.8 MB bundle | 1.2 MB static binary |
+| Binary / runtime | Bun + 21.8 MB bundle | 1.2 MB static binary (early host, 2026-12-06; current binary not measured — a later `codegen-units=8` build was ~11 MB) |
 
 ## Status (2026-12-11)
 
-Measured 2026-12-11 at HEAD `179a9cd` (fork pinned @ `7ca17a9b41`): **145
-capabilities advertised** in `GET /v1/compatibility`, **568 of 587** distinct
-contract routes served (96.8%), **191 of 195** v1 codecs fully dispatched
-(97.9%). No daily-use / every-screen percentage is published anymore — the old
+At `4b9822a` (2026-12-11, after fix phases 1–2): **134 capabilities
+advertised** in `GET /v1/compatibility` (121 `-v1` + 13 non-`-v1`), guard
+PASS (134 capabilities, 217 routes). Last route/codec recount (2026-12-11 at
+HEAD `0cfe876` plus the announcement flip, fork pinned @ `7ca17a9b41`, 147
+advertised then; not re-run after the fix phases): **570 of 587** distinct
+contract routes served (97.1%), **191 of 195** v1 codecs fully dispatched
+(97.9%). CI, honestly: 3/8 crates green in GitHub Actions by parts, 6/8
+`cargo check` in the Claude review, the rest on the owner's PC — no gate is
+claimed green at this HEAD (`docs/compile-handoff.md`). Version of record:
+0.0.5 (Cargo workspace); published binary artifacts are still 0.0.4 (below)
+and `module/module.prop` still says 0.0.3 — bumped/rebuilt only at release. No daily-use / every-screen percentage is published anymore — the old
 "85% / 63%" (and "~90% / ~75%") had no reproducible measurement. The full
 measured table lives in the root [`README.md`](../../README.md#completion),
 including the retired figures.
@@ -88,7 +96,7 @@ yet" below for the gaps that matter to the app.
 **Compatibility / probe**
 
 - `GET /v1/compatibility` → `{appVersion, protocol:{minimum:9, maximum:10},
-  capabilities, absent:[]}`. The advertised set is the **145 capabilities** in the Status
+  capabilities, absent:[]}`. The advertised set is the **134 capabilities** in the Status
   section above; the list lives in `src/rpc.rs` and is the source of truth
   (attachments, turn retry, thread pages/reads/branches/archive,
   tasks, queue, models and steering, sidebar state, memories, routines, pins, message
@@ -350,8 +358,9 @@ and method in `docs/rust-vs-bun.md`.
 
 ## Install from the release
 
-The release on the `rust` branch ships two static binaries, the updated controller
-and `install.sh`:
+The last published release artifacts (0.0.4 — **not** the current 0.0.5
+source; no 0.0.5 binaries have been published) were two static binaries, the
+updated controller and `install.sh`:
 
 | Asset | Target | Size | sha256 |
 |---|---|---|---|
@@ -393,7 +402,9 @@ runs in the Arch ARM chroot with no glibc, no Bun and no shared libraries. The
 
 ## Persistence: what it touches
 
-Nothing. The daemon keeps no database and no state directory of its own:
+The daemon's own state is the settings/UI-state stores and the projection
+tables it writes for the app (below); it keeps no separate database schema
+of its own:
 
 | Path | Read | Written |
 |---|---|---|
@@ -403,7 +414,9 @@ Nothing. The daemon keeps no database and no state directory of its own:
 
 That is deliberate: **the host keeps no database of its own, but the remote (RPC)
 surface reads and writes the agent's existing projection tables** (`projection_*`
-in the agent's `openbot.db`, via the `sqlite3` CLI) — agents, threads, messages,
+  in the agent's `openbot.db`, via persistent `rusqlite` connections on the
+  hot path; direct `sqlite3` spawns still exist in `openbot-features-a`) —
+  agents, threads, messages,
 reads, attachments, memories, routines/runs, pins and reactions. UI state lives
 in its own `openbot-rust-ui-state.json`. The ACP agent keeps using its own
 userData exactly as it does today; nothing is migrated.
@@ -515,15 +528,17 @@ host with a nonexistent agent, checks the socket contract and asserts a fast SIG
 streaming chat → attachment → interrupt) against a fake account/Signal gateway
 (`examples/fake_account_signal.rs`) and the app simulator (`examples/app_sim.rs`); see
 `docs/rust-remote-protocol.md` §7. `scripts/verify-headless.sh` runs every PC gate in one
-command (504 unit tests — `#[test]`/`#[tokio::test]` markers under
-`rust/openbot-headlessd/crates/*/src`, counted 2026-12-11 at HEAD `179a9cd` — smoke, ACP
-with a fake agent, remote e2e).
+command (684 `#[test]`/`#[tokio::test]` markers under
+`rust/openbot-headlessd/crates/*/src`, counted by grep 2026-12-11 at
+`4b9822a` — smoke, ACP with a fake agent, remote e2e). That gate run is still
+owed for the current HEAD on the owner's PC; it is not claimed green.
 
 ## Design notes
 
 - `tokio` + `axum` over `UnixListener`, no TLS, no HTTP/2 — the socket is local.
-- One turn at a time (`tokio::sync::Mutex`) because the ACP agent is single-session
-  here; concurrent chats queue instead of interleaving.
+- Turns are scoped per agent/thread (ACP session pool, fix phase 2) with
+  Bun-faithful concurrency limits (global by RAM, per-agent, per-thread 1);
+  there is no default 180 s turn timeout.
 - The agent process is killed with `start_kill` (no await) so SIGTERM cannot get
   stuck behind a warm-up request.
 - No polling: nothing wakes up on a timer. `/v1/status` reads `/proc` on demand.

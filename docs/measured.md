@@ -1,5 +1,11 @@
 # Measurements
 
+> Living document, but every number is dated: a figure is true for the
+> build/device/date stated next to it, not for the current HEAD. In
+> particular the Rust binary/RSS figures (1.2 MB / 5 MB) are the early small
+> host of 2026-12-06; the current 134-capability binary has **not** been
+> measured. Index: [`README.md`](README.md).
+
 Everything here was measured on the phone below, with `/proc`, `/proc/pressure`,
 `zram0/mm_stat`, `dumpsys meminfo`, `logcat` and the project's own logs — not
 estimated.
@@ -135,6 +141,11 @@ untouched — this is the 201 MB the host process was costing.
 
 ## Rust host completeness (2026-12-11)
 
+**Update after fix phases 1–2 (`4b9822a`): 134 capabilities advertised,
+guard PASS (134 capabilities, 217 routes).** The recount below (147
+advertised, 570/587, 191/195) predates those phases and has not been re-run;
+it stays as the dated measurement it is.
+
 Recount at HEAD `0cfe876` plus the announcement flip (147 advertised), fork
 pinned at `7ca17a9b41`, with the guard's own
 method (`scripts/check-capability-routes.py` applied to `dispatch_part1`–`4`
@@ -151,7 +162,7 @@ path-template) pairs and attributes contract routes to capabilities from
 | Distinct contract routes served, counting multi-capability files | 613 / 630 (97.3%) |
 | v1 codecs fully dispatched | **191 / 195 (97.9%)** |
 
-Of the 147 advertised capabilities, 134 end in `-v1` and 13 do not (10
+Of the 147 capabilities advertised then, 134 ended in `-v1` and 13 did not (10
 markers plus `local-providers`, `local-providers-v2`, `local-providers-v3`).
 
 Round 3 (at the `179a9cd` recount) vs the pre-round-3 recount at HEAD `6918574` (same day, same method):

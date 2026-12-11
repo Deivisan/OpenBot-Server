@@ -1,5 +1,10 @@
 # Architecture
 
+> Living document. Hosts today: Rust (`rust` branch, host of record), Bun
+> (pinned fork, reference/rollback), Go (diverged `go` branch, paused
+> 2026-12-09, not merged). Index: [`README.md`](README.md); contract:
+> [`spec.md`](spec.md).
+
 This is not a monolith: it is a set of small pieces with narrow contracts, so any part can be
 replaced — another runtime, another host implementation, another control surface, another root
 solution.
@@ -25,8 +30,8 @@ solution.
                                                       │ spawns
                                                       ▼
                                       ┌───────────────────────────────┐
-                                      │  the host (Bun today, …)      │  agnostic by contract:
-                                      │  packages/server-headless     │  CLI + unix socket + JSON
+                                      │  the host (Rust on `rust`;    │  agnostic by contract:
+                                      │  Bun in fork, Go on `go`)     │  CLI + unix socket + JSON
                                       └───┬───────────┬───────────┬───┘
                                           │           │           │
                               ┌───────────▼──┐  ┌─────▼─────┐  ┌──▼──────────────┐
@@ -43,7 +48,7 @@ solution.
 |---|---|---|
 | control surface → `openbotctl` | argv verbs + **one line of JSON** | the KernelSU WebUI bridge only reliably returns single-line output; a shell or CI can read the same |
 | `openbotctl` → `openbot-headless` | `start\|stop\|restart\|status --json\|logs` | a chroot, Termux or a desktop run the same controller |
-| `openbot-headless` → host | spawn a command, watch the control socket | any host executable that speaks the socket can replace Bun |
+| `openbot-headless` → host | spawn a command, watch the control socket | any host executable that speaks the socket can replace the current host (Rust on this branch; Bun in the pinned fork is reference/rollback; Go on the diverged `go` branch is paused, not merged) |
 | host → clients | unix socket + WebRTC | clients (official app, desktop, another phone) do not care where the host runs |
 | panel → device | `ksu.exec(cmd, '{}', cb)` only | the 1-arg overload is synchronous and truncates output |
 
@@ -88,6 +93,7 @@ trees; the contracts are identical, so any surface can drive any instance.
 
 - **New runtime**: implement the four CLI verbs and write the socket file — done.
 - **New control surface**: call `openbotctl`; parse one JSON line.
-- **New host implementation** (e.g. Rust): keep `control.sock` + `/v1/status` shape; point
-  `OPENBOT_HEADLESS_BUN` at the new binary.
+- **New host implementation**: keep `control.sock` + `/v1/status` shape; point
+  `OPENBOT_HEADLESS_HOST_BIN` at the new binary (that is how the Rust host is
+  selected today; `openbot-host-mode rust|bun` manages the configs).
 - **New access level**: change the uid the host runs as; nothing else in the stack cares.

@@ -6,7 +6,11 @@ TypeScript and would stay TypeScript. The measured part: the same server needs
 **6.6 MB in Rust and 39.3 MB in Bun** — and the numbers below are what we actually
 ran, with the projections labelled as projections.
 
-## Status: the Rust host is the shipped server (`rust/openbot-headlessd`)
+## Status: the Rust host is the shipped server on the `rust` branch (`rust/openbot-headlessd`)
+
+> Living measurements document; figures are dated. A Go host also exists on
+> the diverged `go` branch (paused 2026-12-09, not merged, not measured
+> here). Current binary size/RSS: not measured (see `measured.md`).
 
 The scenario B below is no longer a projection — it is implemented and measured on
 the same desktop, same agent, same workload:
@@ -17,7 +21,7 @@ the same desktop, same agent, same workload:
 | Whole tree with the TS agent (no MCP) | 670 MB | **469 MB** |
 | Socket ready | 2 s | **1 s** |
 | SIGTERM to exit | 1–3 s | **1 s** |
-| Artifact | Bun + 21.8 MB bundle | **1.2 MB binary** |
+| Artifact | Bun + 21.8 MB bundle | **1.2 MB binary (early host, 2026-12-06; current binary not measured)** |
 
 The Rust host keeps `opencode acp` exactly as it is, so the agent's 464 MB stays.
 It serves the local control socket (`/v1/status` key=value, `/v1/health`,

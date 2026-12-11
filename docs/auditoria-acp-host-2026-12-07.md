@@ -1,5 +1,11 @@
 # Auditoria — host headless e ACP no rodin (2026-12-07)
 
+> **Snapshot — not a living document.** 2026-12-07 ACP host audit. Statements here were true
+> (or believed) at that date/commit and may be superseded. Current state:
+> [`README.md`](README.md) index in `docs/` (living vs snapshot), root
+> `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+
+
 Documento de trabalho, em PT-BR de propósito (dono é o leitor). Complementa
 [`measured.md`](measured.md) e as issues [#7](../../issues/7), [#8](../../issues/8) e
 [#9](../../issues/9). **Nada foi aplicado**: nem config do ACP, nem código do app, nem

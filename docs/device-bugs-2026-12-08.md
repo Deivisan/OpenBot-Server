@@ -1,5 +1,11 @@
 # Device bugs found 2026-12-08 — app peer lifecycle, wire shapes, missing routes
 
+> **Snapshot — not a living document.** 2026-12-08 device bugs. Statements here were true
+> (or believed) at that date/commit and may be superseded. Current state:
+> [`README.md`](README.md) index in `docs/` (living vs snapshot), root
+> `README.md`, `ROADMAP.md`, `CHANGELOG.md` Unreleased.
+
+
 Forensic record from debugging the Android app (`run.openbot.mobile`) against
 the Rust host on the POCO X7 Pro (rodin). Everything below was captured from
 the app's own support log

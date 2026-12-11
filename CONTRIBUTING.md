@@ -74,9 +74,12 @@ files). If CI is red, fix it before asking for review.
 
 Two languages, one rule each.
 
-- **Everything published is English:** code, comments, commit messages, issues, pull requests,
-  release notes, `CHANGELOG.md` and every `docs/*.md` page. A non-English issue, PR or release
-  is a review blocker.
+- **Everything published for users is English:** code, comments, commit messages, issues, pull
+  requests, release notes, `CHANGELOG.md`, READMEs and the living reference docs
+  (`docs/README.md` lists which). Internal operations/handoff/audit documents may be PT-BR —
+  they are written for the owner (e.g. `docs/compile-handoff.md`, `docs/REPOS.md`,
+  `docs/RELEASES.md`, dated audits, `AGENTS.md`). A non-English issue, PR or release is still
+  a review blocker.
 - **The interface is PT-BR:** the panel, the `module.prop` description and the strings the user
   reads on the phone. Each new user-facing string ships with its English translation in the
   panel's `I18N` table — the footer switch covers PT-BR (default) and EN.
