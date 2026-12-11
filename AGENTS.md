@@ -121,15 +121,18 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **147 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código,
+- Rust — **144 capabilities anunciadas** (147 até a fase 1 de correção de
+  2026-12-11, que desanunciou `agent-folders-v1`, `local-servers-v1` e
+  `remote-chat-content-v1` por serem no-op/não verificadas — as rotas seguem
+  servidas; auditoria de 2026-12-08 sobre o código,
   **recontagem em 2026-12-11**: 145 no HEAD `179a9cd`, 146 no HEAD `0cfe876`
   com `context-compact-v1`, e **147 após o flip de anúncios** —
   `side-question-v1` + `side-question-threads-v1` anunciadas, `agent-waits-v1`
-  desanunciada por falta de produtor); 134 são nomes terminados em
+  desanunciada por falta de produtor); 131 são nomes terminados em
   `-v1` e 13 não têm o sufixo `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`,
   `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`,
   `conversation-unread`, `agent-activity` — mais `local-providers`,
-  `local-providers-v2`, `local-providers-v3`). Destas 147, **114 têm rotas de codec
+  `local-providers-v2`, `local-providers-v3`). Das 147 anteriores, **114 têm rotas de codec
   atribuíveis nos contracts do fork pinado** e **33 não têm** (os 13 sem `-v1` + 20
   nomes `-v1` cujas rotas vivem em arquivos multi-capability ou são host-only).
   As 5 da rodada 3 antes do flip: `browsing-memory-v1`, `memory-review-v1`,
