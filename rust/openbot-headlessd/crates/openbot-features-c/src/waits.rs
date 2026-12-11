@@ -8,7 +8,7 @@
 //!
 //! Persistence is lazy: `projection_agent_waits` is created with
 //! `IF NOT EXISTS` in the same database the tasks/threads projections
-//! use (`db_path`), through the same `sqlite3` helpers, with no
+//! use (`db_path`), through the same persistent-connection helpers, with no
 //! migration framework. `cancel` stamps `woken_at` (the row stays, so a
 //! repeated cancel reads as "already woken") and the listing only
 //! returns rows with `woken_at IS NULL`, newest first.
@@ -166,26 +166,22 @@ pub async fn cancel(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
          UPDATE projection_agent_waits \
          SET woken_at = {now} \
          WHERE wait_id = {wait} AND agent_id = {agent} AND woken_at IS NULL;\n\
-         SELECT changes() AS changed;\n\
          COMMIT;\n",
         now = sql_lit(&now),
         wait = sql_lit(&wait_id),
         agent = sql_lit(&agent_id),
     );
-    let output = match sqlite_exec(ctx, &script).await {
-        Ok(output) => output,
+    // The tail query runs on the same locked connection right after the
+    // commit, so `changes()` still reports this script's UPDATE.
+    let changed = match sqlite_exec_with_tail(ctx, &script, "SELECT changes() AS changed;").await {
+        Ok(changed) => changed,
         Err(()) => {
             eprintln!("rpc: agent wait cancel failed");
             return Err(RpcError::host_error("cannot cancel the wait"));
         }
     };
-    // `sqlite3` prints the `changes()` row (with `.headers` off it is
-    // the bare number); no `1` row means no open wait matched.
-    let changed = output
-        .lines()
-        .filter_map(|line| line.trim().parse::<i64>().ok())
-        .next()
-        .unwrap_or(0);
+    // No `1` row means no open wait matched.
+    let changed = changed.and_then(|value| value.as_i64()).unwrap_or(0);
     if changed == 0 {
         return Err(RpcError::new("not_found", "wait not found", 404));
     }

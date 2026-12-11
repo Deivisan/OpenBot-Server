@@ -5,7 +5,7 @@
 //! the same `openbot.db` the tasks/threads projections use, so a host
 //! restart resumes what the app already saw as queued instead of dropping
 //! it silently. The table is created lazily with `IF NOT EXISTS`, through
-//! the same `sqlite3` helpers, with no migration framework.
+//! the same persistent-connection helpers, with no migration framework.
 //!
 //! Only delivery fields are stored — never the request body wholesale, a
 //! credential or an attachment path. The worker's replay body is rebuilt
@@ -63,52 +63,27 @@ fn db_file() -> PathBuf {
     openbot_core::db_path(&openbot_core::user_data_dir())
 }
 
-/// The write path shares the crate's `sqlite3` runner; the persistent
+/// Reads and writes share the core's persistent-connection helpers; the
 /// connection carries a 5 s busy timeout, so a concurrent host write
 /// waits the lock out instead of failing on the spot.
-fn read_args() -> Vec<String> {
-    vec!["-readonly".to_string(), "-json".to_string()]
-}
-
-fn write_args() -> Vec<String> {
-    vec!["-bail".to_string()]
-}
-
 async fn run_read(query: String) -> Result<Vec<Value>, ()> {
     let db = db_file();
     let joined = tokio::time::timeout(
         openbot_core::SQLITE_READ_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            openbot_core::run_sqlite_cli_sync(
-                &db,
-                &read_args(),
-                Some(&query),
-                openbot_core::SQLITE_READ_TIMEOUT,
-            )
+            openbot_core::sqlite_query_rows_sync(&db, &query, openbot_core::SQLITE_READ_TIMEOUT)
         }),
     )
     .await;
-    let output = match joined {
-        Ok(Ok(Ok(output))) => output,
+    // `joined` nests three levels: timeout `Elapsed`, the blocking
+    // task's `JoinError`, then the helper's `Result<Vec<Value>, ()>`.
+    match joined {
+        Ok(Ok(Ok(rows))) => Ok(rows),
         _ => {
-            eprintln!("queue: sqlite3 read failed");
-            return Err(());
+            eprintln!("queue: sqlite read failed");
+            Err(())
         }
-    };
-    if !output.status.success() {
-        eprintln!("queue: sqlite3 read failed");
-        return Err(());
     }
-    // `sqlite3 -json` prints nothing at all for an empty result set.
-    if output.stdout.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Vec::new());
-    }
-    let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
-        eprintln!("queue: sqlite3 output is not JSON");
-    })?;
-    parsed.as_array().cloned().ok_or_else(|| {
-        eprintln!("queue: sqlite3 output shape unexpected");
-    })
 }
 
 async fn run_write(script: String) -> Result<(), ()> {
@@ -116,19 +91,15 @@ async fn run_write(script: String) -> Result<(), ()> {
     let joined = tokio::time::timeout(
         openbot_core::SQLITE_WRITE_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            openbot_core::run_sqlite_cli_sync(
-                &db,
-                &write_args(),
-                Some(&script),
-                openbot_core::SQLITE_WRITE_TIMEOUT,
-            )
+            openbot_core::sqlite_exec_script_sync(&db, &script, openbot_core::SQLITE_WRITE_TIMEOUT)
         }),
     )
     .await;
+    // Same three-level nesting as `run_read` (see above).
     match joined {
-        Ok(Ok(Ok(output))) if output.status.success() => Ok(()),
+        Ok(Ok(Ok(()))) => Ok(()),
         _ => {
-            eprintln!("queue: sqlite3 write failed");
+            eprintln!("queue: sqlite write failed");
             Err(())
         }
     }

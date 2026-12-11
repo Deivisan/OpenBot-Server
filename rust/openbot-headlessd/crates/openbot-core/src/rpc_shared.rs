@@ -644,7 +644,10 @@ pub fn db_connection(
         }
     }
     let conn = rusqlite::Connection::open(db).map_err(|_| ())?;
-    // The 5 s busy timeout the CLI used to get via `-cmd ".timeout 5000"`.
+    // The 5 s busy timeout the per-query CLI process used to get via
+    // `-cmd ".timeout 5000"` (device-bugs-2026-12-08): set on the
+    // persistent connection instead, so a contended write waits the lock
+    // out instead of failing on the spot.
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(|_| ())?;
     let (dev, ino) = std::fs::metadata(db)
@@ -676,34 +679,17 @@ pub fn rusqlite_value_to_json(value: rusqlite::types::Value) -> Value {
     }
 }
 
-pub fn sqlite_output(stdout: Vec<u8>, success: bool) -> std::process::Output {
-    use std::os::unix::process::ExitStatusExt;
-    std::process::Output {
-        status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),
-        stdout,
-        stderr: Vec::new(),
-    }
-}
-
-pub fn run_sqlite_cli_sync(
-    db: &Path,
-    args: &[String],
-    stdin_data: Option<&str>,
+/// Bounded wait on the cached connection's lock: a turn write can hold
+/// it for the length of one transaction, and the callers abandon the
+/// blocking task at the same `timeout`.
+fn lock_db_connection(
+    conn: &Arc<std::sync::Mutex<rusqlite::Connection>>,
     timeout: std::time::Duration,
-) -> Result<std::process::Output, ()> {
-    let as_json = args.iter().any(|arg| arg == "-json");
-    let readonly = args.iter().any(|arg| arg == "-readonly");
-    let Some(sql) = stdin_data else {
-        return Err(());
-    };
-    let conn = db_connection(db, readonly)?;
-    // Bound the wait on the connection lock: a turn write can hold it for
-    // the length of one transaction, and the callers abandon the blocking
-    // task at the same `timeout`.
+) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, ()> {
     let start = std::time::Instant::now();
-    let guard = loop {
+    loop {
         match conn.try_lock() {
-            Ok(guard) => break guard,
+            Ok(guard) => return Ok(guard),
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(()),
             Err(std::sync::TryLockError::WouldBlock) => {
                 if start.elapsed() >= timeout {
@@ -713,40 +699,84 @@ pub fn run_sqlite_cli_sync(
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
-    };
-    if as_json {
-        let mut stmt = guard.prepare(sql).map_err(|_| ())?;
-        let columns: Vec<String> = stmt
-            .column_names()
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        let mut rows = stmt.query([]).map_err(|_| ())?;
-        let mut out: Vec<Value> = Vec::new();
-        while let Some(row) = rows.next().map_err(|_| ())? {
-            let mut obj = serde_json::Map::new();
-            for (i, name) in columns.iter().enumerate() {
-                let cell: rusqlite::types::Value = row.get(i).map_err(|_| ())?;
-                obj.insert(name.clone(), rusqlite_value_to_json(cell));
-            }
-            out.push(Value::Object(obj));
+    }
+}
+
+/// One read-only query against the persistent connection for `db`, with
+/// rows decoded straight into JSON values (no process spawn, no
+/// serialize/parse round-trip through a text form). Single statement;
+/// `rusqlite::Connection::prepare` only runs the first one.
+pub fn sqlite_query_rows_sync(
+    db: &Path,
+    query: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<Value>, ()> {
+    let conn = db_connection(db, true)?;
+    let guard = lock_db_connection(&conn, timeout)?;
+    let mut stmt = guard.prepare(query).map_err(|_| ())?;
+    let columns: Vec<String> = stmt
+        .column_names()
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let mut rows = stmt.query([]).map_err(|_| ())?;
+    let mut out: Vec<Value> = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| ())? {
+        let mut obj = serde_json::Map::new();
+        for (i, name) in columns.iter().enumerate() {
+            let cell: rusqlite::types::Value = row.get(i).map_err(|_| ())?;
+            obj.insert(name.clone(), rusqlite_value_to_json(cell));
         }
-        // The CLI prints nothing at all for an empty result set.
-        let stdout = if out.is_empty() {
-            Vec::new()
-        } else {
-            serde_json::to_vec(&out).map_err(|_| ())?
-        };
-        Ok(sqlite_output(stdout, true))
-    } else {
-        if guard.execute_batch(sql).is_err() {
-            // A failed script must not leave the persistent connection
-            // inside an open transaction (the CLI process exited and
-            // rolled back); reset it before the next caller.
-            let _ = guard.execute_batch("ROLLBACK;");
-            return Ok(sqlite_output(Vec::new(), false));
+        out.push(Value::Object(obj));
+    }
+    Ok(out)
+}
+
+/// One write script against the persistent connection for `db`. A failed
+/// script must not leave the connection inside an open transaction (the
+/// old per-query CLI process exited and rolled back); reset it before the
+/// next caller.
+pub fn sqlite_exec_script_sync(
+    db: &Path,
+    script: &str,
+    timeout: std::time::Duration,
+) -> Result<(), ()> {
+    let conn = db_connection(db, false)?;
+    let guard = lock_db_connection(&conn, timeout)?;
+    if guard.execute_batch(script).is_err() {
+        let _ = guard.execute_batch("ROLLBACK;");
+        return Err(());
+    }
+    Ok(())
+}
+
+/// A write script plus a trailing read on the same locked connection,
+/// for the call sites that used to read the trailing `SELECT` off the
+/// CLI's stdout (`SELECT changes()` / the inserted row's sequence).
+/// `changes()` survives `COMMIT` (it only resets on the next modifying
+/// statement), and holding the lock across both steps keeps another
+/// writer from moving it in between. Returns the first cell of the
+/// tail query's first row, or `None` when it returns no rows.
+pub fn sqlite_exec_script_with_tail_sync(
+    db: &Path,
+    script: &str,
+    tail_query: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<Value>, ()> {
+    let conn = db_connection(db, false)?;
+    let guard = lock_db_connection(&conn, timeout)?;
+    if guard.execute_batch(script).is_err() {
+        let _ = guard.execute_batch("ROLLBACK;");
+        return Err(());
+    }
+    let mut stmt = guard.prepare(tail_query).map_err(|_| ())?;
+    let mut rows = stmt.query([]).map_err(|_| ())?;
+    match rows.next().map_err(|_| ())? {
+        Some(row) => {
+            let cell: rusqlite::types::Value = row.get(0).map_err(|_| ())?;
+            Ok(Some(rusqlite_value_to_json(cell)))
         }
-        Ok(sqlite_output(Vec::new(), true))
+        None => Ok(None),
     }
 }
 
@@ -756,42 +786,22 @@ pub async fn sqlite_json_rows(ctx: &Ctx, query: &str) -> Result<Vec<Value>, RpcE
     let joined = tokio::time::timeout(
         SQLITE_READ_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            let args = vec!["-readonly".to_string(), "-json".to_string()];
-            run_sqlite_cli_sync(&db, &args, Some(&owned_query), SQLITE_READ_TIMEOUT)
+            sqlite_query_rows_sync(&db, &owned_query, SQLITE_READ_TIMEOUT)
         }),
     )
     .await;
-    let output = match joined {
-        Ok(Ok(Ok(output))) => output,
+    match joined {
+        Ok(Ok(Ok(rows))) => Ok(rows),
         Ok(Ok(Err(()))) => {
-            eprintln!("rpc: sqlite3 query failed");
-            return Err(RpcError::host_error("database unavailable"));
+            eprintln!("rpc: sqlite query failed");
+            Err(RpcError::host_error("database unavailable"))
         }
         Ok(Err(_)) => {
-            eprintln!("rpc: sqlite3 task failed");
-            return Err(RpcError::host_error("database unavailable"));
+            eprintln!("rpc: sqlite task failed");
+            Err(RpcError::host_error("database unavailable"))
         }
         Err(_) => {
-            eprintln!("rpc: sqlite3 timeout");
-            return Err(RpcError::host_error("database unavailable"));
-        }
-    };
-    if !output.status.success() {
-        eprintln!("rpc: sqlite3 query failed");
-        return Err(RpcError::host_error("database unavailable"));
-    }
-    // `sqlite3 -json` prints nothing at all for an empty result set.
-    if output.stdout.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return Ok(Vec::new());
-    }
-    let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
-        eprintln!("rpc: sqlite3 output is not JSON");
-        RpcError::host_error("database unavailable")
-    })?;
-    match parsed.as_array() {
-        Some(rows) => Ok(rows.clone()),
-        None => {
-            eprintln!("rpc: sqlite3 output shape unexpected");
+            eprintln!("rpc: sqlite timeout");
             Err(RpcError::host_error("database unavailable"))
         }
     }
@@ -801,25 +811,46 @@ pub fn sql_lit(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-pub async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<String, ()> {
+pub async fn sqlite_exec(ctx: &Ctx, script: &str) -> Result<(), ()> {
     let db = db_path(&ctx.user_data);
     let owned = script.to_string();
     let joined = tokio::time::timeout(
         SQLITE_WRITE_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            run_sqlite_cli_sync(
-                &db,
-                &["-bail".to_string()],
-                Some(&owned),
-                SQLITE_WRITE_TIMEOUT,
-            )
+            sqlite_exec_script_sync(&db, &owned, SQLITE_WRITE_TIMEOUT)
         }),
     )
     .await;
+    // `joined` nests three levels: timeout `Elapsed`, the blocking
+    // task's `JoinError`, then the helper's `Result<(), ()>`.
     match joined {
-        Ok(Ok(Ok(output))) if output.status.success() => {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        }
+        Ok(Ok(result)) => result,
+        _ => Err(()),
+    }
+}
+
+/// Runs a write script and then `tail_query` on the same locked
+/// connection (see `sqlite_exec_script_with_tail_sync`). The tail query
+/// replaces the trailing `SELECT` the old CLI-based path printed to
+/// stdout; scripts passed to `sqlite_exec` produce no output.
+pub async fn sqlite_exec_with_tail(
+    ctx: &Ctx,
+    script: &str,
+    tail_query: &str,
+) -> Result<Option<Value>, ()> {
+    let db = db_path(&ctx.user_data);
+    let owned_script = script.to_string();
+    let owned_tail = tail_query.to_string();
+    let joined = tokio::time::timeout(
+        SQLITE_WRITE_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            sqlite_exec_script_with_tail_sync(&db, &owned_script, &owned_tail, SQLITE_WRITE_TIMEOUT)
+        }),
+    )
+    .await;
+    // Same three-level nesting as `sqlite_exec` (see above).
+    match joined {
+        Ok(Ok(result)) => result,
         _ => Err(()),
     }
 }
@@ -2610,8 +2641,7 @@ pub async fn persist_turn_assistant(
            last_event_sequence = COALESCE((SELECT last_event_sequence FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {mid}), last_event_sequence), \
            updated_at = {created}, active_turn_id = NULL \
          WHERE thread_id = {tid};\n\
-         COMMIT;\n\
-         SELECT last_event_sequence FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {mid};\n",
+         COMMIT;\n",
         tid = tid,
         mid = sql_lit(message_id),
         user_mid = sql_lit(user_message_id),
@@ -2622,16 +2652,25 @@ pub async fn persist_turn_assistant(
         seq = next_seq,
         group = sql_lit(&format!("turn:{turn_id}")),
     );
-    match sqlite_exec(ctx, &script).await {
-        Ok(stdout) => {
-            let seq = stdout
-                .lines()
-                .rev()
-                .find_map(|line| line.trim().parse::<u64>().ok());
+    // The inserted row's sequence, read back on the same locked
+    // connection right after the commit (this used to be a trailing
+    // `SELECT` whose text the CLI printed to stdout).
+    let tail = format!(
+        "SELECT last_event_sequence FROM projection_thread_messages WHERE thread_id = {tid} AND message_id = {mid};",
+        tid = tid,
+        mid = sql_lit(message_id),
+    );
+    match sqlite_exec_with_tail(ctx, &script, &tail).await {
+        Ok(Some(Value::Number(number))) => {
+            let seq = number.as_u64();
             if seq.is_none() {
                 eprintln!("rpc: persist assistant message failed");
             }
             seq
+        }
+        Ok(_) => {
+            eprintln!("rpc: persist assistant message failed");
+            None
         }
         Err(_) => {
             eprintln!("rpc: persist assistant message failed");
@@ -2910,4 +2949,201 @@ pub fn quiet_turn_completed(agent_id: &str, thread_id: &str, turn_id: &str, stat
         "status": status,
         "origin": "routine",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Scratch `openbot.db` (unique per test, so the process-global
+    /// connection cache never crosses tests), seeded with `schema`.
+    fn scratch_db(schema: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("openbot-core-sqlite-test-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let db = dir.join("openbot.db");
+        let conn = rusqlite::Connection::open(&db).expect("open scratch db");
+        conn.execute_batch(schema).expect("seed scratch db");
+        drop(conn);
+        (dir, db)
+    }
+
+    fn drop_scratch(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const TYPED_SCHEMA: &str = "CREATE TABLE t (\
+        i INTEGER, r REAL, txt TEXT, n TEXT, b BLOB);\
+        INSERT INTO t VALUES (7, 1.5, 'hi', NULL, X'FF41');";
+
+    #[test]
+    fn query_rows_returns_typed_json_values() {
+        let (dir, db) = scratch_db(TYPED_SCHEMA);
+        let rows =
+            sqlite_query_rows_sync(&db, "SELECT i, r, txt, n, b FROM t;", SQLITE_READ_TIMEOUT)
+                .expect("query rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            json!({"i": 7, "r": 1.5, "txt": "hi", "n": null, "b": "\u{FFFD}A"})
+        );
+        // A non-finite REAL maps to null, the same mapping the old
+        // `sqlite3 -json` path produced through `rusqlite_value_to_json`.
+        let rows = sqlite_query_rows_sync(&db, "SELECT 9e999 AS inf;", SQLITE_READ_TIMEOUT)
+            .expect("query inf");
+        assert_eq!(rows, vec![json!({"inf": null})]);
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn query_rows_empty_result_is_empty_vec() {
+        let (dir, db) = scratch_db(TYPED_SCHEMA);
+        let rows =
+            sqlite_query_rows_sync(&db, "SELECT i FROM t WHERE i = 999;", SQLITE_READ_TIMEOUT)
+                .expect("query rows");
+        assert!(rows.is_empty());
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn query_rows_invalid_sql_is_error() {
+        let (dir, db) = scratch_db(TYPED_SCHEMA);
+        assert!(sqlite_query_rows_sync(&db, "SELECT * FROM nope;", SQLITE_READ_TIMEOUT).is_err());
+        assert!(sqlite_query_rows_sync(&db, "THIS IS NOT SQL;", SQLITE_READ_TIMEOUT).is_err());
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn db_connection_is_reused_per_path() {
+        let (dir, db) = scratch_db(TYPED_SCHEMA);
+        let first = db_connection(&db, true).expect("first connection");
+        let second = db_connection(&db, true).expect("second connection");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "same path reuses the connection"
+        );
+        let other_dir =
+            std::env::temp_dir().join(format!("openbot-core-sqlite-test-{}", new_uuid()));
+        std::fs::create_dir_all(&other_dir).expect("create scratch dir");
+        let other_db = other_dir.join("openbot.db");
+        rusqlite::Connection::open(&other_db).expect("open other db");
+        let other = db_connection(&other_db, true).expect("other connection");
+        assert!(
+            !Arc::ptr_eq(&first, &other),
+            "other path gets its own connection"
+        );
+        drop_scratch(&dir);
+        drop_scratch(&other_dir);
+    }
+
+    #[test]
+    fn exec_script_runs_multi_statement_and_rolls_back_on_error() {
+        let (dir, db) = scratch_db("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);");
+        sqlite_exec_script_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (1, 'a'); INSERT INTO t VALUES (2, 'b'); COMMIT;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .expect("good script");
+        let rows = sqlite_query_rows_sync(&db, "SELECT COUNT(*) AS n FROM t;", SQLITE_READ_TIMEOUT)
+            .expect("count rows");
+        assert_eq!(rows[0]["n"], json!(2));
+        // A failed script rolls back and leaves the connection usable.
+        assert!(sqlite_exec_script_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (99, 'x'); THIS IS NOT SQL; COMMIT;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .is_err());
+        let rows = sqlite_query_rows_sync(
+            &db,
+            "SELECT COUNT(*) AS n FROM t WHERE id = 99;",
+            SQLITE_READ_TIMEOUT,
+        )
+        .expect("count rows after failed script");
+        assert_eq!(rows[0]["n"], json!(0));
+        sqlite_exec_script_sync(&db, "INSERT INTO t VALUES (3, 'c');", SQLITE_WRITE_TIMEOUT)
+            .expect("connection still usable after rollback");
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn exec_script_with_tail_reports_changes_and_missing_rows() {
+        let (dir, db) = scratch_db(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
+             INSERT INTO t VALUES (1, 'a');",
+        );
+        let changed = sqlite_exec_script_with_tail_sync(
+            &db,
+            "BEGIN IMMEDIATE; UPDATE t SET v = 'b' WHERE id = 1; COMMIT;",
+            "SELECT changes() AS changed;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .expect("tail query");
+        assert_eq!(changed, Some(json!(1)));
+        let changed = sqlite_exec_script_with_tail_sync(
+            &db,
+            "BEGIN IMMEDIATE; UPDATE t SET v = 'c' WHERE id = 999; COMMIT;",
+            "SELECT changes() AS changed;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .expect("tail query on no match");
+        assert_eq!(changed, Some(json!(0)));
+        let missing = sqlite_exec_script_with_tail_sync(
+            &db,
+            "BEGIN IMMEDIATE; UPDATE t SET v = 'd' WHERE id = 1; COMMIT;",
+            "SELECT v FROM t WHERE id = 999;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .expect("tail query with no rows");
+        assert_eq!(missing, None);
+        drop_scratch(&dir);
+    }
+
+    fn ctx_for(dir: &Path) -> Ctx {
+        Ctx {
+            acp: Arc::new(crate::acp::Acp::new("/nonexistent-acp-agent".to_string())),
+            workdir: dir.to_path_buf(),
+            user_data: dir.to_path_buf(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(crate::files::Store::new(dir)),
+        }
+    }
+
+    #[tokio::test]
+    async fn async_wrappers_read_and_write_through_the_persistent_connection() {
+        let (dir, _db) = scratch_db(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
+             INSERT INTO t VALUES (1, 'a');",
+        );
+        let ctx = ctx_for(&dir);
+        let rows = sqlite_json_rows(&ctx, "SELECT id, v FROM t ORDER BY id;")
+            .await
+            .expect("async read");
+        assert_eq!(rows, vec![json!({"id": 1, "v": "a"})]);
+        // A second read reuses the cached connection (no new process,
+        // no re-open) and sees the write below.
+        sqlite_exec(&ctx, "INSERT INTO t VALUES (2, 'b');")
+            .await
+            .expect("async write");
+        let rows = sqlite_json_rows(&ctx, "SELECT id, v FROM t ORDER BY id;")
+            .await
+            .expect("async re-read");
+        assert_eq!(rows.len(), 2);
+        let changed = sqlite_exec_with_tail(
+            &ctx,
+            "BEGIN IMMEDIATE; UPDATE t SET v = 'c' WHERE id = 2; COMMIT;",
+            "SELECT changes() AS changed;",
+        )
+        .await
+        .expect("async tail");
+        assert_eq!(changed, Some(json!(1)));
+        let empty = sqlite_json_rows(&ctx, "SELECT id FROM t WHERE id = 999;")
+            .await
+            .expect("async empty read");
+        assert!(empty.is_empty());
+        assert!(sqlite_json_rows(&ctx, "SELECT * FROM nope;").await.is_err());
+        drop_scratch(&dir);
+    }
 }

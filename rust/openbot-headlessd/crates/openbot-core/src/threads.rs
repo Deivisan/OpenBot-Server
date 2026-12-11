@@ -45,7 +45,8 @@ fn thread_title(body: &Value) -> Result<String, RpcError> {
     Ok(title.to_string())
 }
 
-/// Which of `names` exist as tables, resolved in ONE `sqlite3` spawn.
+/// Which of `names` exist as tables, resolved in ONE query on the
+/// persistent connection.
 /// Callers compute their flags once per operation through this instead of
 /// probing per query (the older DBs may lack the registry table, and that
 /// must neither block nor cost a process per call site). Best-effort: any
@@ -209,7 +210,7 @@ pub async fn canonical_task_id(
 /// canonical public `taskId`s. Threads known only to `projection_threads`
 /// (created by `rotate_thread`) count as live. The registry join and the
 /// task-id mapping ride one query, so listing many threads costs a single
-/// `sqlite3` spawn instead of one probe plus one read per thread.
+/// query instead of one probe plus one read per thread.
 async fn live_threads(
     ctx: &Ctx,
     agent_id: &str,
@@ -328,8 +329,8 @@ pub async fn repoint_agent_thread(
 }
 
 /// Child tables the agent writes and the host only reads. Nothing
-/// cascades from `projection_threads` because the `sqlite3` CLI runs
-/// without `PRAGMA foreign_keys`, so every delete below has to be explicit
+/// cascades from `projection_threads` because the persistent connection
+/// runs without `PRAGMA foreign_keys`, so every delete below has to be explicit
 /// or the rows outlive their thread. `projection_thread_read_baselines` is
 /// the name in the released schemas; the older `projection_read_baselines`
 /// spelling is probed too and simply skipped when absent.
@@ -452,14 +453,14 @@ fn mark_read_key_sql(thread_id: &str, message_id_column: &str) -> String {
     )
 }
 
-/// Read state of many threads in ONE `sqlite3` spawn: `{taskId,
+/// Read state of many threads in ONE query on the persistent connection: `{taskId,
 /// unreadCount, firstUnreadMessageId, throughMessageId}` per thread, in
 /// the order the `(thread_id, task_id)` pairs were given (the
 /// `live_threads` order for the list route). This is the P0.2 batch for
 /// `list_thread_reads`: the old loop called `thread_read_state` once per
-/// thread and each call spawned up to three `sqlite3` processes (stored
+/// thread and each call ran up to three queries (stored
 /// cursor, cursor row, aggregate), so a 1000-thread sidebar burst
-/// spawned thousands. The whole computation now rides one query:
+/// ran thousands. The whole computation now rides one query:
 ///
 /// * the wanted threads arrive as a `VALUES` list (input order kept in
 ///   `ord`);
@@ -558,7 +559,7 @@ async fn batch_thread_read_states(
 /// unread filter); a cursor pointing at a gone message resets to the
 /// latest message, and no cursor means everything is unread. Rides
 /// [`batch_thread_read_states`] so the single-thread callers
-/// (`mark_thread_read`) pay one `sqlite3` spawn instead of three; a
+/// (`mark_thread_read`) pay one query instead of three; a
 /// database failure reads as the zero state, the same answer the old
 /// per-thread probes gave.
 async fn thread_read_state(ctx: &Ctx, task_id: &str, thread_id: &str) -> Value {
@@ -594,7 +595,7 @@ pub async fn list_thread_reads(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
     let agent_id = body_id(body, "agentId")?;
     require_agent(ctx, &agent_id).await?;
     // One query for the live threads, one for every read state: the old
-    // loop paid up to three `sqlite3` spawns per thread (P0.2).
+    // loop paid up to three queries per thread (P0.2).
     let threads = live_threads(ctx, &agent_id, None).await?;
     let reads = batch_thread_read_states(ctx, &threads).await?;
     Ok(json!({"reads": reads}))
@@ -625,16 +626,14 @@ async fn member_for_thread(ctx: &Ctx, thread_id: &str) -> String {
         .unwrap_or_else(|| "local".to_string())
 }
 
-/// Changes reported by a write script whose last statement is
+/// Changes reported by a write script whose tail query is
 /// `SELECT changes() AS changed;` (the row count of the statement just
 /// before it). The cursor advance is one UPSERT guarded in SQL — when the
 /// guard declines (unknown boundary, or no forward move) the insert
 /// affects zero rows and this reads 0.
-fn script_changed(output: &str) -> bool {
-    output
-        .lines()
-        .filter_map(|line| line.trim().parse::<i64>().ok())
-        .next_back()
+fn script_changed(changed: Option<&Value>) -> bool {
+    changed
+        .and_then(Value::as_i64)
         .is_some_and(|count| count > 0)
 }
 
@@ -683,7 +682,6 @@ pub async fn mark_thread_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
          ON CONFLICT(thread_id, member_id) DO UPDATE SET \
            through_message_id = excluded.through_message_id, updated_at = excluded.updated_at \
            WHERE projection_thread_reads.through_message_id IS NOT excluded.through_message_id;\n\
-         SELECT changes() AS changed;\n\
          COMMIT;\n",
         tid = tid,
         member = sql_lit(&member),
@@ -691,14 +689,17 @@ pub async fn mark_thread_read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
         now = sql_lit(&now_rfc3339_millis()),
         requested = requested_key,
     );
-    let output = match sqlite_exec(ctx, &script).await {
-        Ok(output) => output,
+    // The tail query runs on the same locked connection right after the
+    // commit, so `changes()` still reports this script's UPSERT (it only
+    // resets on the next modifying statement on the connection).
+    let changed = match sqlite_exec_with_tail(ctx, &script, "SELECT changes() AS changed;").await {
+        Ok(changed) => changed,
         Err(()) => {
             eprintln!("rpc: thread read write failed");
             return Err(RpcError::host_error("cannot mark the thread read"));
         }
     };
-    if script_changed(&output) {
+    if script_changed(changed.as_ref()) {
         notify_agent(ctx, "agent-thread-reads-changed", &agent_id).await;
     }
     Ok(thread_read_state(ctx, &canonical, &thread_id).await)

@@ -901,7 +901,7 @@ mod tests {
             now = sql_lit(&now),
             json = sql_lit(&json!({"id": agent_id}).to_string()),
         );
-        run_sqlite_cli_sync(ctx, &script, false).expect("insert agent");
+        sqlite_exec(ctx, &script).await.expect("insert agent");
     }
 
     #[test]
