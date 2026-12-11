@@ -1,9 +1,15 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at 2026-12-08 (Rust 100% migration in progress): the remote path is complete and
+State at 2026-12-10 (Rust 100% migration landed): the remote path is complete and
 validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
-queue), the gate is green, and the host answers **~90 % of daily use / ~75 % of every
-screen**, advertising **118 capabilities** in `GET /v1/compatibility` (`src/rpc.rs`).
+queue), the gate is green, and the host advertises **135 capabilities** in
+`GET /v1/compatibility` (`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`),
+serving **428 of 587** distinct contract routes (**72.9%**) and fully dispatching
+**146 of 274** v1 codecs with attributed routes (**53.3%**) — measured 2026-12-10 at
+HEAD `bea0a5a` against the pinned fork @ `7ca17a9b41` (method in
+[`README.md`](README.md#completion)). No daily-use / every-screen percentage is
+published anymore: the old "~90% / ~75%" had no reproducible measurement (see
+[`README.md`](README.md#superseded-figures)).
 The 2026-12-07 batches (task/thread remainder, routines, chat/UI) landed, and the
 2026-12-08 Rust 100% migration added providers/MCP/skills admin and host admin; each
 with a unit test and a `remote-e2e` step; the queue persists pending deliveries and
@@ -226,20 +232,17 @@ when it is cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
 before the merge — the same rule that produced `72fc9a7`.
 
-| Area | Now (2026-12-08, 118 capabilities) |
+| Measure | Now (2026-12-10, 135 capabilities) |
 |---|---|
-| Transport | 90 % |
-| Day-to-day chat | 95 % |
-| Attachments | 85 % |
-| Agents | 94 % |
-| Sidebar & UI state | 100 % |
-| Search, reactions, pins | 99 % |
-| Threads / tasks / queue | ~95 % |
-| Server config | ~90 % |
-| Channels, voice, browser, desktop | 5 % |
-| **Daily use** | **~90 %** |
-| **Every screen** | **~75 %** |
+| Capabilities advertised in `GET /v1/compatibility` | 135 (125 `-v1` names + 10 markers) |
+| Dispatch arms (`dispatch_part1`–`4`) | 439 match arms → 559 (method, path) pairs, 558 distinct |
+| Contract routes served | 428 / 587 distinct (72.9%) |
+| v1 codecs fully dispatched | 146 / 274 with attributed routes (53.3%) |
+| Useful coverage | ~50–55% (estimate from 2026-12-08, not re-measured) |
 
 The "After P2" column is gone: P2 was reversed on 2026-12-08 (Rust 100%) and its target is
 now the whole app — 100%. The "Now" column is measured against the app; channels/voice/
-browser/desktop is the remaining gap (lanes running).
+browser/desktop is the remaining gap (lanes running). The old per-area percentages
+(Transport 90%, chat 95%, agents 94%, …, daily use ~90%, every screen ~75%) were
+retired 2026-12-10 with the rest of the unmeasured figures — see
+[`README.md`](README.md#superseded-figures).

@@ -121,11 +121,19 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **135 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código); 114 são nomes v1 estritos dos 294 codecs do app pinado e 31 são markers
-  sem rota de codec atribuível (o guarda `check-capability-routes.py` as deixa
-  passar como host-only — entre elas há anunciadas sem produtor no host, como
+- Rust — **135 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código,
+  **confirmado por recontagem em 2026-12-10** no HEAD `bea0a5a`: 135 entradas únicas
+  no array de `GET /v1/compatibility`, sem duplicata); 125 são nomes terminados em
+  `-v1` e 10 são markers sem o sufixo (`media-`, `eml-`, `zip-`, `mp4-`, `svg-`,
+  `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`,
+  `conversation-unread`, `agent-activity`). Destas 135, **113 têm rotas de codec
+  atribuíveis nos contracts do fork pinado** e **22 não têm** (os 10 markers + 12
+  nomes `-v1` cujas rotas vivem em arquivos multi-capability ou são host-only —
+  entre elas há anunciadas sem produtor no host, como
   `queue-hold-v1`/`queue-window-v1`, contra a regra "não anunciar sem fonte"
-  abaixo). Array em `crates/openbot-rpc/src/rpc.rs`, de 294 codecs v1 do app. Entraram em 2026-12-07 com teste
+  abaixo). O desdobramento antigo "114 nomes v1 estritos + 31 markers" (soma 145)
+  **não se reproduz** e foi corrigido por esta contagem. Array em
+  `crates/openbot-rpc/src/rpc.rs`. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
   `agent-plan-card-v1`, `routine-recovery-v1`, flow-stop/run-command/pause-reasons/
   run-places, `routines-once-v1`, `routine-flows-v1`, `routine-results-v1`,
@@ -142,12 +150,29 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   anunciou a UI de aprovação, e as duas capabilities são projeções do mesmo
   registro de pendentes (`src/pending_registry.rs`).
   **Guarda**: `scripts/check-capability-routes.py` (step do gate) falha se uma
-  capability anunciada tiver rota de codec sem handler.
+  capability anunciada tiver rota de codec sem handler. **Atenção (2026-12-10)**:
+  o guarda, como está no HEAD, só procura arms dentro do corpo de
+  `dispatch_http` — depois do split em crates o `dispatch_http` só delega para
+  `dispatch_part1`–`4`, então rodado como está ele encontra **0 arms servidos**
+  e reporta 222 FAILs espúrios. A recontagem abaixo usou a mesma leitura de arms
+  do guarda aplicada às quatro partes; o guarda precisa de um fix (lane de
+  código) para voltar a valer no gate.
   **Completude medida (2026-12-08)**: rotas presentes 526/749 (70,2%), codecs v1
   totalmente despachados 146/294 (49,7%) e cobertura útil estimada em ~50–55%
-  descontando os ~140–150 pares honest-400. Os antigos "90% do uso diário /
-  75% das telas" não tinham medição reproduzível e foram retirados; tabela por
-  área no `README.md` ("Completion") e números em `docs/rust-vs-bun.md`.
+  descontando os ~140–150 pares honest-400.
+  **Recontagem (2026-12-10, HEAD `bea0a5a`, fork pinado `7ca17a9b41`)**: 439 match
+  arms em `dispatch_part1`–`4` → 559 pares (método, path-template), 558
+  distintos; rotas de contrato atendidas **428/587 distintas (72,9%)**; codecs v1
+  totalmente despachados **146/274 com rotas atribuídas (53,3%)** — o numerador
+  146 é idêntico ao da auditoria de 08/12, mas os denominadores **749 e 294 não
+  se reproduzem** com o método do próprio guarda (587 rotas distintas, 274 codecs
+  v1 com rotas atribuídas; os contracts declaram 306 nomes `-v1` no total).
+  Cobertura útil ~50–55% segue como estimativa de 08/12, não remedida. Os antigos
+  "90% do uso diário / 75% das telas" não tinham medição reproduzível e foram
+  retirados em 2026-12-10 — junto com a tabela por área — dos `README.md` /
+  `README.pt-BR.md` e do `ROADMAP.md` (números medidos em
+  `README.md` "Completion"); os números da auditoria de 08/12 ficam como
+  histórico, não como medição atual.
 - Rust — **escopo revertido em 2026-12-08 (Rust 100%)**: o dono mandou migrar tudo, inclusive
   o que o P2 de 2026-12-07 tinha recusado — **providers/MCP/skills admin (45 codecs) e host
   admin (30) estão implementados** (ROADMAP P2). Extras de
@@ -155,7 +180,9 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   (canais/push/voz, desktop/browser/protocolo, CRM/email/vault/workflows/credits/mailbox,
   segurança, release/docs), e parte delas **não tem produtor no host** (ex.: `queue-hold-v1`
   depende de restart de provider; `ui-blocks-v1` de tool calls do agente), então a
-  resposta honesta é não anunciar até existir fonte. O alvo agora é 100% das 294 codecs.
+  resposta honesta é não anunciar até existir fonte. O alvo agora é 100% dos codecs v1
+  (o "294" da auditoria de 08/12 não se reproduziu na recontagem de 10/12 — ver
+  "Completude medida" acima — então o alvo é dito sem denominador até nova auditoria).
   Em andamento: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
 - Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **238 testes**

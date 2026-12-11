@@ -18,8 +18,10 @@ control surface**, not the product.
 
 **[Landing (EN)](https://deivisan.github.io/OpenBot-Server/) · [(PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
 
-**Status: 85% of the app's daily use is served by this host, 63% of every screen.**
-The breakdown is in [Completion](#completion) — it is updated with every release.
+**Status: 135 capabilities advertised in `GET /v1/compatibility`; 428 of 587 contract
+routes served (72.9%); 146 of 274 v1 codecs fully dispatched (53.3%).**
+Measured 2026-12-10 — see [Completion](#completion). The breakdown is updated with
+every release.
 
 ---
 
@@ -85,35 +87,50 @@ overlay rule is checked by `scripts/check-host-sync.sh` — it may only add file
 
 ## Completion
 
-Percentages are the share of the app's surface this host answers today. "Daily use" weights
-what a person actually does (pair, chat, attach, search, manage agents); "every screen" counts
-each settings/admin screen as equal. The hard number behind them: **118 capabilities are
-advertised in `GET /v1/compatibility`** (84 before the 2026-12-08 Rust 100% migration;
-providers/MCP/skills admin and host admin landed in that migration), and a
-capability is only listed when every route behind it exists. A route-by-route audit on
-2026-12-07 closed the last advertised capabilities that were missing routes
-(`agent-memories-v1` pages, `agent-fast-mode-v1` models) and left
-**no advertised capability without a route**; coverage, the routes still in scope and the
-producer-less capabilities are tracked in
-[`ROADMAP.md`](ROADMAP.md#p15--capability-coverage-and-producers-audited-2026-12-07).
+Measured numbers only — no daily-use / every-screen percentage is published
+anymore (see [Superseded figures](#superseded-figures)). Measured 2026-12-10
+at HEAD `bea0a5a` against the pinned fork (`Deivisan/openbot` @ `7ca17a9b41`,
+2026-12-07; `docs/REPOS.md`).
 
-| Area | Done |
+Method: the `capabilities` array is counted directly in
+`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs` (`GET /v1/compatibility`
+handler); dispatch arms are counted with the same match-arm parsing as
+`scripts/check-capability-routes.py`, applied to `dispatch_part1`–`4`
+(`dispatch_http` itself holds no arms — it tries the four parts in order);
+contract routes come from the pinned fork's `packages/contracts/src`. A
+capability is only advertised when every route behind it exists.
+
+| Measure | Count |
 |---|---|
-| Transport — Signal, WebRTC, Ed25519 auth, RPC, `events`, `files` | 90% |
-| Day-to-day chat — history/pagination, streaming, stop, retry, read state, queue | 95% |
-| Attachments — upload 100 MiB, download chunks, preview, delete | 85% |
-| Agents — create/edit/delete, model, memories, routines + scheduler, pins, threads, folders, session settings, limits | 94% |
-| Sidebar & UI state — folders, pins, colours, hidden agents, notification levels | 100% |
-| Search, reactions, message delete, pinned messages, "new chat" | 99% |
-| Threads / tasks / queue — branches, archived paging, task start/send/stop/close, queue→task | ~95% |
-| Server config — usage, machine metrics, timezone, storage, cache/compaction, background processes | ~90% |
-| Channels, voice, browser, remote desktop | 5% |
-| **Overall — daily use** | **~90%** |
-| **Overall — every screen in the app** | **~75%** |
+| Capabilities advertised in `GET /v1/compatibility` | **135** — 125 names ending in `-v1` + 10 markers (`media-`, `eml-`, `zip-`, `mp4-`, `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity`) |
+| Dispatch arms (`dispatch_part1`–`4`) | **439** match arms → 559 (method, path-template) pairs, 558 distinct |
+| Contract routes served | **428 / 587** distinct (method, template) pairs (**72.9%**) |
+| v1 codecs fully dispatched | **146 / 274** with attributed contract routes (**53.3%**) |
+| Useful coverage | ~50–55% — estimate from 2026-12-08, not re-measured at this HEAD |
 
 What is missing is listed under [What does not work yet](#what-does-not-work-yet); a capability
 is only advertised in `GET /v1/compatibility` when the route behind it exists, so the app hides
 what this host cannot do instead of failing in front of the user.
+
+### Superseded figures
+
+Retired 2026-12-10, kept here so the history is not silently rewritten:
+
+- **"85% of daily use / 63% of every screen"** (former header) and **"~90% / ~75%"**
+  (former Completion table, 2026-12-08), including the per-area percentages
+  (Transport 90%, chat 95%, attachments 85%, agents 94%, sidebar/UI 100%,
+  search 99%, threads/tasks ~95%, server config ~90%, channels/voice/browser/
+  desktop 5%): **no reproducible measurement** — estimates, retired, not
+  replaced by new percentages. The measured counts above are the replacement.
+- **"118 capabilities"** (former header/table, 2026-12-08): stale — the count
+  was already **135** at the 2026-12-08 audit; 118 predates the Rust 100%
+  migration landing providers/MCP/skills admin and host admin.
+- **2026-12-08 audit figures kept as history: 526/749 routes (70.2%),
+  146/294 codecs (49.7%).** The numerator **146 reproduces exactly** at this
+  HEAD; the denominators **749 and 294 could not be reproduced** with the
+  repo's own guard method (this recount: 587 distinct contract routes, 274 v1
+  codecs with attributed routes — see `AGENTS.md`). They stay as the audit's
+  figures, not as current measurements, until an audit re-derives them.
 
 ## Adapters — pick any, mix them
 

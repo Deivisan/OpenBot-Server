@@ -660,7 +660,8 @@ compatibility surface in the whole protocol (see §6).
 ### 4.5 Rust host: supported RPC routes (as implemented in `rpc.rs`)
 
 Unlike the bridge in §5 (a loopback proxy to a Bun team API), the Rust host
-serves these routes natively: the dispatch in `rust/openbot-headlessd/src/rpc.rs`
+serves these routes natively: the dispatch in
+`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`
 answers over the `rpc` channel from the ACP agent plus the agent's SQLite
 projection tables (`projection_*`, via the `sqlite3` CLI). Bodies are the
 current team-API shapes; there are no v4–v8 down-conversion adapters (§4.4) —
@@ -817,11 +818,23 @@ ignored. The `desktop` channel is **not** proxied: frames get a per-stream
 `error` control (`unsupported`) or an unsupported-operation error.
 
 **Explicitly not implemented** (→ `unsupported_operation`): the `desktop`
-channel/streams, thread replies and start/send-with-files, cross-agent thread
-requests and waits, `agent-waits`, direct member threads (`/v1/direct/*`),
-identity routes (`/v1/identity`, `/v1/me`), providers/MCP/skills admin, host
-restart/release, update start/cancel/settings, appearance/personality/turn-limits/voice-model, and the
-protocol 4–8 wire adapters (§4.4).
+channel/streams, direct member threads (`/v1/direct/*`), identity routes
+(`/v1/identity`, `/v1/me`), the admin host-release route
+(`POST /v1/admin/host/release` — the member read routes
+`GET|POST /v1/host/release/status` and `POST /v1/host/release/check` exist),
+and the protocol 4–8 wire adapters (§4.4).
+
+(Corrected 2026-12-10 at HEAD `bea0a5a`: this paragraph used to list
+providers/MCP/skills admin, host restart/release, update start/cancel/settings,
+appearance/personality/turn-limits/voice-model, `agent-waits`, thread replies
+and start/send-with-files as not implemented. All of those have dispatch arms
+in `crates/openbot-rpc/src/rpc.rs` since the 2026-12-08 Rust 100% migration —
+providers admin 79 (method, path) pairs, MCP admin 12, skills admin 7, host
+admin 52; `POST /v1/admin/host/restart` is served but not announced, and
+`POST /v1/admin/host/update/start|…/cancel` answer an honest refusal because
+remote updates are disabled (`src/host_update.rs`). Some admin reads answer
+their codec's empty shape and some flows are honest 400 where the host has no
+producer — an arm existing is not a claim of a full surface.)
 
 ---
 
@@ -1007,7 +1020,7 @@ envs, `app_sim` runs against a real account (session token →
 | Client offer/hello behaviour | `packages/team-client/src/remote-peer.ts` |
 | Team API paths | `packages/contracts/src/team-api-routes.ts` |
 | Host publishing flow | `packages/server-headless/src/headless-remote-host.ts` |
-| Rust host RPC dispatch (§4.5) | `rust/openbot-headlessd/src/rpc.rs` |
+| Rust host RPC dispatch (§4.5) | `rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs` |
 | Offline fake account + Signal (§7.1) | `rust/openbot-headlessd/examples/fake_account_signal.rs` |
 | App simulator / harness mode (§7.2) | `rust/openbot-headlessd/examples/app_sim.rs` |
 | Offline remote e2e (§7) | `rust/openbot-headlessd/tests/remote-e2e.sh` |

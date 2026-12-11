@@ -19,29 +19,21 @@ Measured against the Bun host on the same machine and workload (see
 | Stop (SIGTERM) | 1–3 s | **1 s** |
 | Binary / runtime | Bun + 21.8 MB bundle | 1.2 MB static binary |
 
-## Status (2026-12-07)
+## Status (2026-12-10)
 
-The host answers **85% of the app's daily use and 63% of every screen**; the full
-table lives in the root [`README.md`](../../README.md#completion). Per area:
+Measured 2026-12-10 at HEAD `bea0a5a` (fork pinned @ `7ca17a9b41`): **135
+capabilities advertised** in `GET /v1/compatibility`, **428 of 587** distinct
+contract routes served (72.9%), **146 of 274** v1 codecs fully dispatched
+(53.3%). No daily-use / every-screen percentage is published anymore — the old
+"85% / 63%" (and "~90% / ~75%") had no reproducible measurement. The full
+measured table lives in the root [`README.md`](../../README.md#completion),
+including the retired figures.
 
-| Area | Done |
-|---|---|
-| Transport (Signal, WebRTC, auth, RPC, `events`, `files`) | 90% |
-| Day-to-day chat (history, streaming, stop, retry, read state, queue) | 95% |
-| Attachments | 85% |
-| Agents (CRUD, model, memories, routines + scheduler, pins, threads, folders, session settings, limits) | 94% |
-| Sidebar/UI state | 100% |
-| Search, reactions, delete, pins, "new chat" | 99% |
-| Threads/tasks/queue (branches, archive paging, task start/send/stop/close, queue→task) | 74% |
-| Server config (usage, metrics, timezone, storage, cache/compaction, background processes) | 62% |
-| Channels, voice, browser, desktop | 5% |
-
-The hard number behind the percentages: **51 capabilities advertised** in
-`GET /v1/compatibility` (46 before the 2026-12-07 batch), out of the app's 294 v1
-codecs. Of the 248 not advertised, ~108 are out of scope by recorded decision
-(workflows/enterprise, channels/connectors, browser, live voice, push/live-activity);
-the rest are providers/MCP admin (45), host admin (30), routine extras (12),
-task/thread extras (6) and small UI extras (47).
+(History: on 2026-12-07 this section said 51 capabilities advertised out of the
+app's 294 v1 codecs, with providers/MCP admin (45), host admin (30), routine
+extras (12), task/thread extras (6) and small UI extras (47) still missing —
+those landed in the 2026-12-08 Rust 100% migration; the per-area percentages
+from that date were retired with the rest of the unmeasured figures.)
 
 ## What it implements
 
