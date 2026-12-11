@@ -764,7 +764,6 @@ async fn dispatch_part1(
                         "storage-channel-v1",
                         "queue-edit-v1",
                         "agent-thread-queue-v1",
-                        "queue-window-v1",
                         "queue-hold-v1",
                         "model-steering-v1",
                         "agent-threads-v1",
@@ -7094,10 +7093,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compatibility_announces_queue_window_v1() {
-        // queue-window-v1 is a contract marker: the queue snapshot already
-        // carries the 1-based `position` on every delivery (queue.rs), so
-        // the capability is the announcement itself.
+    async fn compatibility_does_not_announce_queue_window_v1() {
+        // queue-window-v1 is NOT announced: its producer is the Bun host's
+        // `queueWindow()` trim (`route-agent-queue.ts`), which keeps the
+        // active deliveries plus the newest non-active ones within a byte
+        // budget (at most 100 completed). This host serves the full queue
+        // snapshot and implements no such trim, so announcing would claim
+        // a behaviour the app never sees. The 1-based `position` on every
+        // delivery (queue.rs) is not the window: it is a base
+        // `QueueDelivery` field, emitted whether the capability is
+        // announced or not.
         let dir = scratch("rpc-compat-queue-window");
         let ctx = ctx_for(&dir);
         let frame = only_rpc_frame(
@@ -7113,10 +7118,10 @@ mod tests {
             .as_array()
             .expect("capabilities array");
         assert!(
-            capabilities
+            !capabilities
                 .iter()
                 .any(|capability| capability.as_str() == Some("queue-window-v1")),
-            "queue-window-v1 must be announced: {capabilities:?}"
+            "queue-window-v1 must not be announced: {capabilities:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
