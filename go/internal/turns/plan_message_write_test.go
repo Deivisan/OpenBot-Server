@@ -17,6 +17,13 @@ func TestPersistPlanMessageNotifiesPerChange(t *testing.T) {
 	d, _ := newTestDriver(t, s, "")
 	notifies := 0
 	d.AttachSyncMessageAppendedHook(func(agentID string) { notifies++ })
+	invalidated := 0
+	d.AttachPlanInvalidatedHook(func(agentID, threadID string) {
+		invalidated++
+		if agentID != "a1" || threadID != "th-plan-live" {
+			t.Fatalf("hook args = %q %q, want a1 th-plan-live", agentID, threadID)
+		}
+	})
 	rec := &turnRecord{id: "turn-plan-live", agentID: "a1", threadID: "th-plan-live"}
 
 	stepsOpen := []AgentEventsPlanStep{
@@ -28,6 +35,9 @@ func TestPersistPlanMessageNotifiesPerChange(t *testing.T) {
 	if notifies != 1 {
 		t.Fatalf("notifies after duplicate writes = %d, want 1", notifies)
 	}
+	if invalidated != 1 {
+		t.Fatalf("plan-invalidated hooks after duplicate writes = %d, want 1", invalidated)
+	}
 	stepsDone := []AgentEventsPlanStep{
 		{Text: "Preparar", Status: "completed"},
 		{Text: "Executar", Status: "completed"},
@@ -35,6 +45,9 @@ func TestPersistPlanMessageNotifiesPerChange(t *testing.T) {
 	d.persistPlanMessage(rec, stepsDone)
 	if notifies != 2 {
 		t.Fatalf("notifies after change = %d, want 2", notifies)
+	}
+	if invalidated != 2 {
+		t.Fatalf("plan-invalidated hooks after change = %d, want 2", invalidated)
 	}
 	rows, err := s.ListMessages(context.Background(), "th-plan-live", nil, 10)
 	if err != nil {

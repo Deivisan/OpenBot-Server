@@ -73,6 +73,31 @@ func (d *Driver) persistPlanMessage(rec *turnRecord, steps []AgentEventsPlanStep
 	}
 	st.mu.Lock()
 	st.planTexts[rec.id] = text
+	hook := st.planInvalidatedHook
 	st.mu.Unlock()
 	d.notifySyncMessageAppended(rec.agentID)
+	// The sync flush alone does not make peers reload the page
+	// mid-turn (device-verified 2026-12-11: no conversation-page
+	// fetch between user insert and completion). Bun publishes
+	// the plan change as a conversation event — the daemon hook
+	// emits the runtime-snapshot projection
+	// (conversation-invalidated at the new revision, full
+	// snapshot for legacy peers) so the app reloads the page and
+	// the card flips item by item during the turn.
+	if hook != nil {
+		hook(rec.agentID, rec.threadID)
+	}
+}
+
+// AttachPlanInvalidatedHook registers the conversation-emission
+// hook fired after a plan upsert+notify (the daemon passes an
+// emitConversationOnCompletion-shaped emitter). Nil detaches.
+func (d *Driver) AttachPlanInvalidatedHook(hook func(agentID, threadID string)) {
+	if d == nil {
+		return
+	}
+	st := d.agentEventsFinalState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.planInvalidatedHook = hook
 }

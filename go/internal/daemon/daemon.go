@@ -851,6 +851,16 @@ func New(cfg Config) (*Daemon, error) {
 	d.router.AnnounceSubagents()
 	d.turns.AttachThreadReadsChangedHook(d.emitThreadReadsChanged)
 	d.turns.AttachSyncMessageAppendedHook(d.emitSyncMessageAppended)
+	// Plan live visibility: a todowrite change mid-turn must reach
+	// peers as a conversation event (Bun emitConversation at
+	// #applyPlan), not only a sync flush — the app reloads the
+	// page on conversation-invalidated and flips card items one
+	// by one during the turn (device bug 2026-12-11).
+	d.turns.AttachPlanInvalidatedHook(func(agentID, threadID string) {
+		if d.remoteGlue != nil && d.sqlStore != nil {
+			emitConversationOnCompletion(d.ctx, d.remoteGlue, d.sqlStore, agentID, threadID, d.logf)
+		}
+	})
 	d.router.WithThreadReadsEvents(d.sqlStore, teamapi.CombineThreadReadsObservers(
 		d.turns,
 		teamapi.NewSyncConversationReadsObserver(d.syncChanged),

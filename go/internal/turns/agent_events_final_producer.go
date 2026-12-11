@@ -206,15 +206,16 @@ func (t *AgentEventsTracker) finalPlanStepOf(agentID, turnID string) (int, int, 
 // --- Driver final state (sync.Map slot, the agent_events precedent) --
 
 type agentEventsFinalState struct {
-	mu               sync.Mutex
-	snapshotHook     func()
-	snapshotThrottle *SnapshotThrottler
-	planLive         bool
-	recorder         teamapi.AgentEventsFinalUsageRecorder
-	failedTurns      map[string]string // agentID -> latest failed turnID
-	planTexts        map[string]string // turnID -> last persisted plan text (persistPlanMessage dedupe)
-	lastStatus       string            // last finished non-quiet turn status
-	lastTurnID       string            // last finished non-quiet turn id
+	mu                  sync.Mutex
+	snapshotHook        func()
+	snapshotThrottle    *SnapshotThrottler
+	planLive            bool
+	recorder            teamapi.AgentEventsFinalUsageRecorder
+	failedTurns         map[string]string // agentID -> latest failed turnID
+	planTexts           map[string]string // turnID -> last persisted plan text (persistPlanMessage dedupe)
+	planInvalidatedHook func(agentID, threadID string)
+	lastStatus          string // last finished non-quiet turn status
+	lastTurnID          string // last finished non-quiet turn id
 	// Agent probe latch for /v1/status (Rust semantics:
 	// session_ready / last_error): ready sticks once any turn
 	// client establishes a session; failed only latches while
