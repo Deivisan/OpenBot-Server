@@ -10,7 +10,7 @@
 //! WebRTC peer and the app RPC surface live in `signal.rs`/`rpc.rs`; this
 //! module only keeps the host present (signed in, Signal connected).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 
 use openbot_core::acp::Acp;
 use openbot_core::user_data_dir;
-use openbot_signal::signal::{AuthContext, Transport};
+use openbot_signal::signal::{AuthContext, SignalEvent, Transport};
 
 #[derive(Clone)]
 pub struct PublishState {
@@ -337,7 +337,7 @@ const RECONNECT_CAP: Duration = Duration::from_secs(60);
 /// consecutive failure (5 s, 10 s, 20 s, 40 s) up to the 60 s cap, and the
 /// actual sleep is uniform in [ceiling/2, ceiling] so a fleet of hosts
 /// dropped by the same outage does not retry in lockstep. Reset on peer
-/// authentication (see `on_peer_authenticated`), so a healthy connection
+/// authentication (SignalEvent::Authenticated), so a healthy connection
 /// that later drops starts from the base again instead of the cap.
 struct Backoff {
     attempt: u32,
@@ -380,29 +380,6 @@ fn jitter_fraction() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.subsec_nanos() % 1_000_000) as f64 / 1_000_000.0)
         .unwrap_or(0.5)
-}
-
-/// CR-031 integration point: the peer authenticated. Sets the published
-/// state and resets the reconnect backoff.
-///
-/// Today this is called from the first app message, because signal.rs does
-/// not surface authentication: `InternalEvent::Authenticated` is private to
-/// that crate and `Transport` carries only the two payload channels. The
-/// first message does prove auth (signal.rs gates every channel on
-/// `AuthPhase::Authenticated` before delivering to the app), so the flag is
-/// never set early — but it lags real authentication until the phone sends
-/// something, and a peer close that does not end the signal task never
-/// clears it. Completing CR-031 needs the signal lane to expose a peer-state
-/// channel on `Transport` (e.g. `PeerEvent::{Authenticated, PeerClosed}` or
-/// a `watch<bool>`); remote then selects on it and calls this on
-/// Authenticated and clears `signal_connected` on PeerClosed.
-fn on_peer_authenticated(state: &Arc<Mutex<PublishState>>, backoff: &mut Backoff) {
-    backoff.reset();
-    if let Ok(mut st) = state.lock() {
-        st.signal_connected = true;
-        st.message = "the phone can reach this host".to_string();
-    }
-    eprintln!("[remote] peer authenticated, rpc pump running");
 }
 
 /// Forward live events from the process-wide broadcast bus into one
@@ -548,7 +525,8 @@ pub async fn run(
         if let Ok(mut st) = state.lock() {
             st.message = "the host is published; waiting for the app".to_string();
         }
-        let signal_task = tokio::spawn(openbot_signal::signal::run(
+        let (signal_event_tx, mut signal_event_rx) = mpsc::channel::<SignalEvent>(64);
+        let signal_task = tokio::spawn(openbot_signal::signal::run_with_events(
             signal_url,
             ticket,
             auth,
@@ -556,6 +534,7 @@ pub async fn run(
                 to_app: app_tx,
                 from_app: rpc_rx,
             },
+            signal_event_tx,
         ));
         // Watcher task + mpsc done-channel: polling a JoinHandle directly in
         // select! panics ("JoinHandle polled after completion") once it has
@@ -565,17 +544,44 @@ pub async fn run(
             let _ = signal_task.await;
             let _ = done_tx.send(()).await;
         });
-        let mut announced = false;
+        // signal_connected tracks authenticated peers, not app traffic: a
+        // peer that authenticates without sending still counts as connected,
+        // and its close disconnects even while the Signal task stays up.
+        let mut authenticated: HashSet<String> = HashSet::new();
+        let mut signal_events_open = true;
         loop {
             tokio::select! {
+                maybe = signal_event_rx.recv(), if signal_events_open => {
+                    match maybe {
+                        Some(SignalEvent::Authenticated { session_id }) => {
+                            authenticated.insert(session_id);
+                            // Real authentication resets the reconnect
+                            // backoff (CR-033).
+                            backoff.reset();
+                            eprintln!(
+                                "[remote] peer authenticated, rpc pump running peers={}",
+                                authenticated.len()
+                            );
+                        }
+                        Some(SignalEvent::PeerClosed { session_id }) => {
+                            authenticated.remove(&session_id);
+                            eprintln!("[remote] peer closed peers={}", authenticated.len());
+                        }
+                        // Sender dropped with the Signal task; done_rx ends
+                        // the loop, so just stop polling this branch.
+                        None => signal_events_open = false,
+                    }
+                    if let Ok(mut st) = state.lock() {
+                        st.signal_connected = !authenticated.is_empty();
+                        st.message = if st.signal_connected {
+                            "the phone can reach this host".to_string()
+                        } else {
+                            "the host is published; waiting for the app".to_string()
+                        };
+                    }
+                }
                 maybe = app_rx.recv() => {
                     let Some((channel, payload)) = maybe else { break; };
-                    if !announced {
-                        announced = true;
-                        // First app message is today's auth signal; see
-                        // on_peer_authenticated for the CR-031 wiring gap.
-                        on_peer_authenticated(&state, &mut backoff);
-                    }
                     let ctx2 = ctx.clone();
                     let tx2 = rpc_tx.clone();
                     tokio::spawn(async move {

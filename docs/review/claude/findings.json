@@ -230,7 +230,7 @@
       "id": "CR-031",
       "wave": 4,
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "title": "signal_connected derived from first app message, not authentication (hypothesis for false session-down)",
       "files": [
         "rust/openbot-headlessd/crates/openbot-headlessd/src/remote.rs",
@@ -238,7 +238,8 @@
       ],
       "evidence": "Flag set on first app message; cleared only when signal task ends; InternalEvent::Authenticated exists but is not surfaced. Not reproduced.",
       "fix": "Surface authenticated/peer-closed events and derive state from them.",
-      "verify": "Fake-signal test: auth without messages = connected; peer close = disconnected without task end."
+      "verify": "Fake-signal test: auth without messages = connected; peer close = disconnected without task end.",
+      "resolution": "remote.rs now spawns signal::run_with_events with an mpsc::channel(64) of SignalEvent and derives signal_connected from a HashSet of authenticated session_ids (Authenticated inserts, PeerClosed removes); the first-app-message 'announced' derivation was removed, so auth without messages counts as connected and peer close disconnects without waiting for the Signal task to end."
     },
     {
       "id": "CR-032",
@@ -266,7 +267,7 @@
       "evidence": "5 s after signal end, 10 s after ticket failure, no jitter or growth.",
       "fix": "Exponential backoff with jitter and cap; reset on auth success.",
       "verify": "Test with a failing ticket endpoint shows growing intervals.",
-      "resolution": "remote.rs Backoff: exponential ceiling 5s->10s->20s->40s capped at 60s with equal jitter (uniform in [ceiling/2, ceiling], OS-random fraction), shared by ticket failures and signal drops, separate instance for publish prepare; reset in on_peer_authenticated. Note: reset currently fires on the first post-auth app message, the only auth signal remote can see today (see CR-031, still open). Unit tests cover growth/cap/jitter bounds and reset. Lane fix1-e, uncompiled (write-only)."
+      "resolution": "remote.rs Backoff: exponential ceiling 5s->10s->20s->40s capped at 60s with equal jitter (uniform in [ceiling/2, ceiling], OS-random fraction), shared by ticket failures and signal drops, separate instance for publish prepare; reset on SignalEvent::Authenticated (CR-031 wiring, lane fix1-e2). Unit tests cover growth/cap/jitter bounds and reset. Lane fix1-e, uncompiled (write-only)."
     },
     {
       "id": "CR-040",
