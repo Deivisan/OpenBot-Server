@@ -6,7 +6,7 @@ Corrigir **um a um, ponta a ponta**. Cada bug tem sintoma, evidência, hipótese
 arquivos e próximo passo.
 
 ## Ambiente
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `34e06990…`**
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `9f416e4f…`**
   (logs de debug gateados por env — ver §Debug), branch `go`.
   Backups: `openbot-go-hostd.bak-ingressfix-20261210` (pré-ingress),
   `openbot-go-hostd.bak-e1fix-20261211` (pré-B1/B2).
@@ -67,6 +67,23 @@ arquivos e próximo passo.
   já falhada retornava `stream-ended` mascarando a falha latched
   (`transcription-failed`); agora retorna a falha latched. Flake de 1×
   no gate `--full`, `count=5` verde após o fix.
+- **E5 — file-transfer do app** (2026-12-11, `d75054c` + `79b0069`): tocar
+  num anexo do bot respondia `host/404/not_found` ("route not found").
+  Causa: o chip markdown abre via `GET /v1/workspace-files` (e
+  `/v1/shared-files` p/ refs shared) — rotas inexistentes no Go. Agora:
+  resolvers Bun-parity em `teamapi/workspace_files.go` (escopo
+  workspace/shared, fallback pro workDir p/ relativos — o cwd do ACP é
+  a raiz do workDir), REF dispatch no remote com framing correto
+  (file-open+sha256, chunks de 60 KiB, complete; inline ≤192 KiB quando
+  reivindicado) e o fix do framing legado no download de anexos (sem
+  file-open, chunks de 64 KiB > frame máx). **Provado no aparelho**:
+  chip `teste-e5.txt` abre o viewer com o conteúdo. Push pós-turno:
+  registro OK no disco; relay agora usa a URL da conta (fix
+  `4da909e`, antes "base URL is not configured"); envio continua
+  gated pela semântica held/away (peer conectado = sem push, correto).
+- **RAM ociosa assentada (2026-12-11)**: host-only **33,9 MiB / 9
+  threads** (`scripts/ram-idle-sample.sh`, alvo ≤80 MiB; baseline Bun
+  ~450 MiB assentado).
 - **Régua renormalizada (2026-12-11, gate `--full` verde)**: dump sem
   conta = **252 anunciadas (+1 bridge-only `sync-v1`)**, p9 124/135
   (91,9%), p10 177/194 (91,2%), 17 missing unsigned. Signed-in medido no

@@ -3,12 +3,17 @@
 **Leia primeiro este arquivo.** Detalhe dos bugs: [`bugs-current.md`](bugs-current.md).
 Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.md).
 
-## Estado (2026-12-11 ~01:10 -03)
+## Estado (2026-12-11 ~01:50 -03)
 - Worktree: `~/Projetos/.wt/server-go` (branch `go`); commits da sessão:
   `1ec46b6` (ingress), `6f1282f`+`757855a` (B1/B2 completion), `e9780d8`
-  (E3 logs gateados + E4 status vivo), `867a39b` (race voz).
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `34e06990…`**
-  (gate `--full` verde; B1/B2 retestados no virtual-display).
+  (E3 logs gateados + E4 status vivo), `867a39b` (race voz), `f14d013`
+  (ports v0.88), `798553d` (swap credits-own), `8294bf4`
+  (queue-hold-sign-in), `4da909e` (push relay URL), `d75054c`+`79b0069`
+  (file-transfer E5). Fork: `sync/upstream-0.88` @ `5bf596b5ad` verde
+  e pushado (promoção = decisão do dono).
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `9f416e4f…`**
+  (gate `--full` verde; B1/B2/E5 retestados no virtual-display;
+  RAM ociosa assentada 33,9 MiB/9 threads).
   Backups em `/usr/local/bin/openbot-go-hostd.bak-*`.
 - **B1/B2 fechados no host** (ver `bugs-current.md` §CORRIGIDO/B1/B2).
   Virtual-display opera com a tela principal desligada (`ensure_awake`
@@ -54,12 +59,17 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
    subsistema usage-limit-gate do Bun). `gemini-live-voice-v1` /
    `workflow-builder-v1` / `google-apps-usage-v1` /
    `host-shared-instructions-v1` seguem gated-off (paridade Bun).
-3. **E5 — verificar fechamento sem registro**: file-transfer
-   (download/upload) e push-registration por peer — teste no
-   virtual-display (protocolo em `vdplan.py` + plans em
-   `~/.cache/openbot-debug/`).
-4. **Amostra longa de RAM ociosa assentada** (host-only, par ACP
-   encerrado) — pendência antiga do #25.
+3. **E5 — FECHADO** (2026-12-11): file-transfer tinha bug real
+   (`host/404/not_found` ao abrir anexo — faltavam as rotas
+   workspace/shared + framing file-open); corrigido e provado no
+   virtual-display (viewer abre `teste-e5.txt`). Push: registro OK +
+   relay URL da conta (antes "not configured"); envio segue gated
+   held/away. Upload de anexo pelo app usa o caminho staged já
+   existente (`refAttachmentUpload`), não re-testado no VD.
+4. **Amostra longa de RAM ociosa** — **feita** (2026-12-11): host-only
+   assentado **33,9 MiB / 9 threads** (`ram-idle-sample.sh`), alvo
+   ≤80 MiB batido com folga. Resta só a amostra device-final com par
+   ACP vivo se o dono quiser o número com agente.
 5. **B3** segue fechado sem mudança no host (APK não reivindica
    `conversation-delta-item-type-v1`); decisão é aceitar vs atualizar o app.
 
