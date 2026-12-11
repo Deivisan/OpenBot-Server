@@ -51,13 +51,28 @@ arquivos e próximo passo.
 ## BUGS ABERTOS
 
 ### B1 — Scroll para o topo + flicker ao enviar / a cada interação (ALTA)
-- **Estado (2026-12-10)**: o throttle do snapshot-por-passo (B4) foi
-  deployado (binário `cebf4ae8…`, 00:24) e os turnos do dia rodaram,
-  mas **falta o veredito visual** com o throttle ativo. Próxima sessão:
-  captura com `capture.sh` num turno com todowrite e comparar os frames;
-  se o flicker persistir igual, é client-side puro (app) e o host sai da
-  fila. Nota: nesta sessão o app estava congelado pelo Android
-  (`do_freezer_trap`, `remote_peers=0`) — abrir o app antes de capturar.
+- **Veredito da auditoria (2026-12-10 23:04, turno `2133e90b…`, captura
+  `cap-b1b2-230410`: host.delta + frames 1,4s + poll `/v1/debug/turns` 1s)**:
+  - **Throttle provado no host**: turno inteiro com **1 único
+    `runtime-snapshot`** (seq 166, 10,5 KB, às 23:05:00) — antes eram
+    4–5 por turno. O flood do B4 acabou.
+  - **O pulo pro topo persiste**, 1–2s após o `turn-completed`
+    (23:05:00, seq 167): frame 23:05:00 = cauda da conversa
+    ("Respondendo…"); frame 23:05:02 = **topo da conversa**
+    ("Boa tarde! Em que posso ajudar hoje?"). Nesse segundo o host emite
+    só `sync-changes` (seq 163) + snapshot (166) + completed (167) —
+    **zero `conversation`**. O pulo é o reload (`loadConversation`) que
+    o app faz no completed/sync, perdendo o scroll —
+    `maintainVisibleContentPosition` não segura a posição quando a
+    lista é reconstruída. **Client-side**, com gatilho no completion.
+  - Durante o streaming (frames 23:04:51–23:05:00) o app mostra só
+    "Enviando…/Respondendo…" — o texto do delta não renderiza como
+    corpo da mensagem; a resposta **piscou inteira** no reload das
+    23:05:02 (é o "flicker").
+  - **Próximo passo (comparativo Bun×Go)**: auditar no fork o que o
+    Bun emite no completed (ex.: `conversation`/delta final
+    reconciliável sem reload) vs o trio do Go; se houver diferença de
+    contrato, portar a emissão — sem diferença, fecha como bug do app.
 - **Sintoma**: ao enviar, o chat "sobe pra cima totalmente" e fica piscando;
   a mensagem enviada some por um instante; ao descer reaparece; a cada passo
   do agente a tela volta ao topo. Depois responde e o cartão de tarefas
@@ -102,6 +117,13 @@ arquivos e próximo passo.
   `finished` antes do emit) está verificado no dump; o que falta é no app
   (`agent-activity.ts`/`turn-thinking.ts`). Workaround: refresh/reabrir o
   chat limpa o estado preso.
+- **Segunda prova (2026-12-10 23:04–23:05, turno `2133e90b…`)**: poll
+  1s do `/v1/debug/turns` — `active:[turno]` até 23:05:00, **`active:[]`
+  + `lastStatus:completed` às 23:05:01**; DB `active_turn_id` NULL;
+  frames 23:05:02 e 23:05:05 ainda mostram o **botão parar ativo** (e
+  uma linha de pensamento residual) após a resposta completa renderizar.
+  Usuário confirma: a sessão só encerra ao fechar e reabrir o chat
+  (reload limpa o estado). Host limpo, app preso — caso encerrado no host.
 - **Sintoma**: com **Muse** (sem raciocínio), a linha de "pensando" **não
   fecha** mesmo após a resposta; o turno responde e encerra no host.
 - **Evidência**: `turn-completed` é emitido (seq 101/182). Muse não emite
@@ -144,8 +166,10 @@ arquivos e próximo passo.
 - **Sintoma**: ~10 KB × 4-5 por turno só para atualizar a contagem de passos.
 - **Implementado** em `796bed1` (`SnapshotThrottler`: change-only do Bun +
   intervalo mínimo de 1s, `Flush` no turn-completed), deployado no binário
-  `cebf4ae8…` (2026-12-10 00:24). Falta o **veredito visual** (B1): se o
-  flicker persistir com o throttle, é client-side puro.
+  `cebf4ae8…` (2026-12-10 00:24). **Veredito visual dado (2026-12-10
+  23:04)**: 1 snapshot no turno inteiro (provado em `host.delta`), mas o
+  pulo de scroll persiste no completion → é o reload do app, não o flood.
+  Ver B1.
 
 ### B5 — Teste flaky por fuso (BAIXA, não-runtime)
 - **Corrigido** em `796bed1` (teste usa `EndDate` = hoje UTC). Gate verde.
