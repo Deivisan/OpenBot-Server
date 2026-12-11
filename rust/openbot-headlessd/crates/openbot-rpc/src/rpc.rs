@@ -4553,8 +4553,10 @@ async fn dispatch_part4(
             http_result(200, round3_real_caps::feedback_withdraw(ctx, &body).await?),
             Vec::new(),
         )),
-        // Instance transfer (`instance-transfer-v1`): only the summary
-        // is real; export is a delimited future project and
+        // Instance transfer (`instance-transfer-v1`): the summary and
+        // the v1 export are real (export without settings, streamed
+        // over the files channel like an attachment download); the
+        // chunk/full-copy exports are a delimited future project and
         // import/apply waits on an owner decision, so none of the
         // three transfer capabilities is announced (announcing any
         // lights up the client's whole transfer UI) and the other
@@ -4564,6 +4566,9 @@ async fn dispatch_part4(
             http_result(200, instance_transfer::summary(ctx, &body).await?),
             Vec::new(),
         )),
+        ("POST", ["v1", "instance-transfer", "export"]) => {
+            instance_transfer::export(ctx, &body, request_id).await
+        }
         // Event routines (`events-v1`): honest 400s — this host has no
         // events service (no webhook-triggered routine store, no webhook
         // receiver, no per-routine secrets). Deliberately not announced.

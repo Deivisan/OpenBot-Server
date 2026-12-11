@@ -46,3 +46,4 @@ pub mod user_files;
 pub mod vault;
 pub mod waits;
 pub mod workflow_folders;
+pub mod zip_store;
