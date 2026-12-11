@@ -82,6 +82,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use openbot_core::settings;
 use openbot_core::threads;
 use openbot_core::*;
 use openbot_features_a::agent_access;
@@ -5728,27 +5729,64 @@ async fn create_agent(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 ///
 /// The copy takes the source's provider, model, reasoning effort,
 /// title, description, notifications, access, computer-use flag,
-/// backup models and avatar (seed/hue/color/url verbatim — the Bun
-/// copies the avatar file; this host has no avatar files, so the
-/// seed is the avatar). The name follows `duplicateAgentName`: the
-/// trailing `" copy"` / `" copy N"` is stripped, then `" copy"`,
-/// `" copy 2"`, … is appended until the name is unused (80 chars max).
-/// The copy gets a new id, a new thread and its own workspace dir; the
-/// source workspace files are copied best-effort (a failure leaves an
-/// empty workspace rather than failing the duplicate).
+/// backup models, browser profile (`browserProfileId` +
+/// `ownBrowserSession`, Bun rule: a profile implies an own session)
+/// and avatar (seed/hue/color verbatim; a `openbot-avatar://` URL is
+/// remapped to the new id and its file copied under
+/// `<userData>/avatars/agents/<new-id>/`, like the Bun — an external
+/// URL is copied verbatim, it names no per-agent file). The name
+/// follows `duplicateAgentName`: the trailing `" copy"` /
+/// `" copy N"` is stripped, then `" copy"`, `" copy 2"`, … is appended
+/// until the name is unused (80 chars max); exhausting all 501
+/// candidates is a 409, like the Bun, which throws instead of
+/// inventing a name. The copy gets a new id, a new thread and its own
+/// workspace dir; the source workspace files are copied best-effort
+/// (a failure leaves an empty workspace rather than failing the
+/// duplicate).
 ///
 /// The request body is exactly `{operationId}` with a UUID v4
 /// (the frozen v5–v8 decoder rejects anything else). The response is
 /// 201 `{agent, layout}` where `layout` is the sidebar snapshot with
 /// the copy placed right after the source (`placeDuplicateAfter`:
 /// same section as the source, inserted before the next agent of that
-/// section, else directly after the source; revision +1).
+/// section, else directly after the source; revision +1), re-read
+/// from disk after the save, so a 201 always names the persisted
+/// layout. A layout-save failure, a workspace-creation failure or a
+/// receipt-commit failure is a `host_error` (no 201) and the
+/// half-made copy (projection rows, layout entry) is rolled back,
+/// so a retry with the same `operationId` can succeed cleanly.
+///
+/// Idempotency: the committed result is persisted per `operationId`
+/// in the `agent-duplications` settings section
+/// (`{operationId: {sourceAgentId, agent, layout}}`, the Bun's
+/// `committedAgentDuplication` receipt — the Bun keeps it in its
+/// command store, this host in a settings section), and a retry with
+/// the same `operationId` replays the recorded `{agent, layout}`
+/// (201, no second copy). A receipt for another source agent is a
+/// 409; a receipt whose agent is gone is a `host_error`, like the
+/// Bun's `duplicatedAgentGone`. Only sequential retries are deduped:
+/// two concurrent duplicates with the same `operationId` can still
+/// race (no creation queue on this host), and the receipt store
+/// grows by one entry per duplication, like the Bun's command log.
 ///
 /// Divergences from the Bun, documented, not hidden: memories and
 /// routines are NOT duplicated (the Bun copies both); the copy starts
-/// with no memories and no routines. The operation is not idempotent
-/// across restarts — a repeated `operationId` duplicates again — the
-/// Bun commits the operation id, this host keeps no operation store.
+/// with no memories and no routines. Fields the Bun copies that have
+/// no home on this host's agent record are NOT copied (copying them
+/// onto `agent_json` would be inert — nothing here reads them):
+/// `sessionSettingOverrides`, `additionalFolders`,
+/// `excludedFolders` (no such field anywhere in this host),
+/// `chatColor`, `liveVoice`, `spokenVoice` (same), `taskLimit`
+/// (lives in the limits settings section, `limits.rs`, not on the
+/// record), `busyMessageMode` and `memory` (per-agent `own` values
+/// in the agent-settings section, `agent_settings.rs`, not on the
+/// record — so a source with `memory: false` still yields a copy
+/// with memory enabled, the host default). The avatar file copy is
+/// best-effort: this host owns no avatar files (it never writes
+/// `<userData>/avatars/`), so when the source file is not under this
+/// host's `userData` the URL is still remapped to the new id but no
+/// file is copied — the file copy stays pending on a host-owned
+/// avatar store.
 
 /// A UUID v4: 8-4-4-4-12 hex, version nibble `4`, variant `8`/`9`/`a`/`b`.
 fn is_uuid_v4(value: &str) -> bool {
@@ -5787,7 +5825,9 @@ fn is_uuid_v4(value: &str) -> bool {
 /// `" copy N"` (case-insensitive), then append the first free suffix.
 /// Suffix detection runs on the lowercased string but cuts chars from
 /// the original, so a non-ASCII name cannot panic on a byte boundary.
-fn duplicate_agent_name(source_name: &str, existing: &[String]) -> String {
+/// Exhausting all 501 candidates is a 409: the Bun throws instead of
+/// inventing a fallback name, so this host does the same.
+fn duplicate_agent_name(source_name: &str, existing: &[String]) -> Result<String, RpcError> {
     let trimmed = source_name.trim().to_string();
     let lower = trimmed.to_lowercase();
     let mut base = trimmed.clone();
@@ -5821,11 +5861,16 @@ fn duplicate_agent_name(source_name: &str, existing: &[String]) -> String {
             suffix
         );
         if !taken.contains(&candidate.to_lowercase()) {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    // Unreachable in practice (501 candidates); fall back to a UUID name.
-    format!("copy {}", new_uuid())
+    // All 501 candidates taken: the Bun throws here instead of
+    // inventing a name (`"copy <uuid>"` used to be the fallback).
+    Err(RpcError::new(
+        "duplicate_name_exhausted",
+        "no free duplicate name for this agent",
+        409,
+    ))
 }
 
 /// Best-effort recursive copy of a directory tree (files only;
@@ -5854,7 +5899,16 @@ fn copy_dir_best_effort(from: &Path, to: &Path) {
 /// goes before the next agent of that section after the source (or
 /// directly after the source when there is none). The layout revision
 /// increments once, like every sidebar mutation.
-fn place_duplicate_in_layout(ctx: &Ctx, source_id: &str, duplicate_id: &str) -> Value {
+///
+/// A save failure is propagated (no 201 on a layout that never
+/// reached disk) and the returned layout is re-read from disk after
+/// the save, so the caller never answers with an in-memory layout
+/// the disk does not have.
+fn place_duplicate_in_layout(
+    ctx: &Ctx,
+    source_id: &str,
+    duplicate_id: &str,
+) -> Result<Value, RpcError> {
     let mut state = load_ui_state(ctx);
     let (sections, order, mut assignments, mut agent_order, revision) =
         layout_parts(state.get("sidebarLayout"));
@@ -5886,10 +5940,155 @@ fn place_duplicate_in_layout(ctx: &Ctx, source_id: &str, duplicate_id: &str) -> 
     if let Some(map) = state.as_object_mut() {
         map.insert("sidebarLayout".to_string(), layout.clone());
     }
-    if save_ui_state(ctx, &state).is_err() {
-        eprintln!("rpc: duplicate layout save failed");
+    save_ui_state(ctx, &state)?;
+    // Re-read from disk: the 201 names the persisted layout, never an
+    // in-memory one the save may have failed to write.
+    Ok(state_layout_snapshot(&load_ui_state(ctx)))
+}
+
+/// Settings section holding the committed duplication receipts:
+/// `{operationId: {sourceAgentId, agent, layout}}`.
+const DUPLICATIONS_SECTION: &str = "agent-duplications";
+
+/// The committed result of an earlier duplicate with this
+/// `operationId` (the Bun's `committedAgentDuplication` receipt), if
+/// any. A receipt for another source agent is a 409 (the Bun fails
+/// the same way); a receipt whose agent is gone is a `host_error`
+/// (the Bun's `duplicatedAgentGone`).
+fn committed_duplication(
+    ctx: &Ctx,
+    operation_id: &str,
+    source_id: &str,
+    agents: &[AgentRow],
+) -> Result<Option<Value>, RpcError> {
+    let Some(receipt) = settings::load(ctx, DUPLICATIONS_SECTION)
+        .get(operation_id)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let receipt_source = receipt.get("sourceAgentId").and_then(Value::as_str);
+    if receipt_source != Some(source_id) {
+        return Err(RpcError::new(
+            "duplicate_operation_conflict",
+            "this duplication operation belongs to another source agent",
+            409,
+        ));
     }
-    layout
+    let (Some(agent), Some(layout)) = (receipt.get("agent"), receipt.get("layout")) else {
+        return Err(RpcError::host_error(
+            "the agent duplication receipt is invalid",
+        ));
+    };
+    let agent_id = agent.get("id").and_then(Value::as_str).unwrap_or("");
+    if !agents.iter().any(|row| row.id == agent_id) {
+        return Err(RpcError::host_error("the duplicated agent is gone"));
+    }
+    Ok(Some(json!({"agent": agent, "layout": layout})))
+}
+
+/// Best-effort rollback of a duplicate that failed after its rows
+/// were inserted (layout-save or receipt-commit failure): drop the
+/// projection rows and restore the sidebar state from before the
+/// duplicate, so a retry with the same `operationId` starts clean —
+/// the Bun's duplication gate deletes the abandoned agent the same
+/// way. Failures here are swallowed: the caller already has the
+/// real error to report.
+async fn rollback_duplicate(ctx: &Ctx, agent_id: &str, thread_id: &str, previous_ui_state: &Value) {
+    let script = format!(
+        "DELETE FROM projection_agents WHERE agent_id = {}; DELETE FROM projection_threads WHERE thread_id = {};",
+        sql_lit(agent_id),
+        sql_lit(thread_id),
+    );
+    let _ = sqlite_exec(ctx, &script).await;
+    let _ = save_ui_state(ctx, previous_ui_state);
+}
+
+/// Extension for an avatar mime type, the Bun's `avatarFileExtension`
+/// (`packages/contracts/src/avatar-images.ts`): only png/jpeg/webp
+/// exist as avatar images.
+fn avatar_file_extension(mime_type: &str) -> Option<&'static str> {
+    match mime_type {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+/// Parse a Bun avatar URL for the expected agent:
+/// `openbot-avatar://agent/<id>?v=<uuid-v4>&type=<mime>` (the Bun's
+/// `parseAgentAvatarUrl` in `agent-store.ts`). Anything else — null,
+/// an external URL, a URL for another agent — is not a per-agent
+/// avatar file and is left alone by the caller.
+fn parse_agent_avatar_url(url: &str, expected_agent_id: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("openbot-avatar://agent/")?;
+    let (id_part, query) = rest.split_once('?')?;
+    if id_part != expected_agent_id {
+        return None;
+    }
+    let mut version = None;
+    let mut mime_type = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "v" => version = Some(value.to_string()),
+            "type" => mime_type = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    let (version, mime_type) = (version?, mime_type?);
+    if !is_uuid_v4(&version) || avatar_file_extension(&mime_type).is_none() {
+        return None;
+    }
+    Some((version, mime_type))
+}
+
+/// The copy's `openbot-avatar://` URL (`agentAvatarUrl` in the Bun's
+/// `agent-store.ts`). The Bun copies the avatar file
+/// `<userData>/avatars/agents/<source-id>/<version>.<ext>` to the new
+/// id's directory and remaps the URL; this host does the same when
+/// the file is under its `userData`, best-effort (a missing file
+/// leaves the URL remapped but no file behind it — this host owns no
+/// avatar files, so the file copy stays pending on a host-owned
+/// avatar store). A URL in any other shape is copied verbatim: it
+/// names no per-agent file to remap.
+fn duplicate_avatar_url(
+    source_bot: &Value,
+    source_id: &str,
+    new_id: &str,
+    user_data: &Path,
+) -> Value {
+    let source_url = source_bot
+        .get("avatarUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let Some((version, mime_type)) = parse_agent_avatar_url(&source_url, source_id) else {
+        return source_bot.get("avatarUrl").cloned().unwrap_or(Value::Null);
+    };
+    let extension = avatar_file_extension(&mime_type).expect("mime checked by the parser");
+    let dir = if user_data.is_file() {
+        user_data
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| user_data.to_path_buf())
+    } else {
+        user_data.to_path_buf()
+    };
+    let avatars_root = dir.join("avatars").join("agents");
+    let from = avatars_root
+        .join(source_id)
+        .join(format!("{version}.{extension}"));
+    if std::fs::metadata(&from).is_ok() {
+        let to_dir = avatars_root.join(new_id);
+        if std::fs::create_dir_all(&to_dir).is_ok() {
+            let _ = std::fs::copy(&from, to_dir.join(format!("{version}.{extension}")));
+        }
+    }
+    json!(format!(
+        "openbot-avatar://agent/{new_id}?v={version}&type={mime_type}"
+    ))
 }
 
 async fn duplicate_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Value, RpcError> {
@@ -5901,8 +6100,13 @@ async fn duplicate_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Valu
         .and_then(Value::as_str)
         .filter(|id| is_uuid_v4(id))
         .ok_or_else(|| invalid_request("operationId must be a UUID v4"))?;
-    let _ = operation_id;
     let agents = load_agents(ctx).await?;
+    // Idempotent replay: a retry with the same `operationId` returns
+    // the committed copy instead of duplicating again (the Bun's
+    // `committedAgentDuplication`, checked before any work).
+    if let Some(committed) = committed_duplication(ctx, operation_id, agent_id, &agents)? {
+        return Ok(committed);
+    }
     let Some(source) = agents.iter().find(|row| row.id == agent_id) else {
         return Err(RpcError::new("agent_not_found", "agent not found", 404));
     };
@@ -5921,7 +6125,7 @@ async fn duplicate_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Valu
                     .map(str::to_string)
             })
             .collect::<Vec<String>>(),
-    );
+    )?;
     let id = format!("agent-{}", new_uuid());
     let thread_id = format!("openbot-thread-{id}");
     let model = source_bot
@@ -5936,7 +6140,12 @@ async fn duplicate_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Valu
         .to_string();
     let now = now_rfc3339_millis();
     let workspace = ctx.workdir.join("Agents").join(&id);
-    let _ = std::fs::create_dir_all(&workspace);
+    // A workspace the host cannot create is a failed duplicate, not
+    // a 201 with a copy pointing at a directory that does not exist.
+    std::fs::create_dir_all(&workspace).map_err(|_| {
+        eprintln!("rpc: duplicate agent workspace failed");
+        RpcError::host_error("cannot duplicate the agent")
+    })?;
     if let Some(source_workspace) = source_bot
         .get("workspacePath")
         .and_then(Value::as_str)
@@ -5944,7 +6153,8 @@ async fn duplicate_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Valu
     {
         copy_dir_best_effort(Path::new(source_workspace), &workspace);
     }
-    let agent = json!({
+    let avatar_url = duplicate_avatar_url(source_bot, agent_id, &id, &ctx.user_data);
+    let mut agent = json!({
         "id": id,
         "name": name,
         "title": source_bot.get("title").and_then(Value::as_str).unwrap_or(""),
@@ -5960,11 +6170,23 @@ async fn duplicate_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Valu
         "avatarSeed": source_bot.get("avatarSeed").cloned().unwrap_or(Value::Null),
         "avatarHue": source_bot.get("avatarHue").cloned().unwrap_or(Value::Null),
         "avatarColor": source_bot.get("avatarColor").cloned().unwrap_or(Value::Null),
-        "avatarUrl": source_bot.get("avatarUrl").cloned().unwrap_or(Value::Null),
+        "avatarUrl": avatar_url,
         "access": source_bot.get("access").and_then(Value::as_str).unwrap_or("full"),
         "computerUse": source_bot.get("computerUse").and_then(Value::as_bool).unwrap_or(true),
         "backupModels": source_bot.get("backupModels").cloned().unwrap_or(json!({"automatic": true, "order": [{"provider": provider, "model": model}]})),
     });
+    // Fields the Bun copies that live on this host's agent record
+    // (`agent-store.ts:405-460`): a browser profile implies an own
+    // browser session. The rest of that list has no home on the
+    // record — see the route docs above — and is not copied.
+    if let Some(profile_id) = source_bot
+        .get("browserProfileId")
+        .and_then(Value::as_str)
+        .filter(|profile| !profile.is_empty())
+    {
+        agent["browserProfileId"] = json!(profile_id);
+        agent["ownBrowserSession"] = json!(true);
+    }
     let script = format!(
         "BEGIN IMMEDIATE;\n\
          INSERT INTO projection_threads \n\
@@ -5986,8 +6208,36 @@ async fn duplicate_agent(ctx: &Ctx, agent_id: &str, body: &Value) -> Result<Valu
         eprintln!("rpc: duplicate agent failed");
         return Err(RpcError::host_error("cannot duplicate the agent"));
     }
-    let layout = place_duplicate_in_layout(ctx, agent_id, &id);
-    Ok(json!({"agent": agent, "layout": layout}))
+    let previous_ui_state = load_ui_state(ctx);
+    let layout = match place_duplicate_in_layout(ctx, agent_id, &id) {
+        Ok(layout) => layout,
+        Err(err) => {
+            rollback_duplicate(ctx, &id, &thread_id, &previous_ui_state).await;
+            return Err(err);
+        }
+    };
+    // Commit the receipt last: only a fully duplicated agent (rows +
+    // persisted layout) may be replayed. A failed commit rolls the
+    // copy back, so the retry duplicates instead of replaying a
+    // half-made copy.
+    let result = json!({"agent": agent, "layout": layout});
+    let operation = operation_id.to_string();
+    let commit = settings::mutate(ctx, DUPLICATIONS_SECTION, |doc| {
+        let Some(map) = doc.as_object_mut() else {
+            return Err(RpcError::host_error("cannot duplicate the agent"));
+        };
+        map.insert(
+            operation.clone(),
+            json!({"sourceAgentId": agent_id, "agent": result["agent"], "layout": result["layout"]}),
+        );
+        Ok(())
+    })
+    .await;
+    if let Err(err) = commit {
+        rollback_duplicate(ctx, &id, &thread_id, &previous_ui_state).await;
+        return Err(err);
+    }
+    Ok(result)
 }
 
 /// `PATCH /v1/agents/<id>` — profile and runtime edits (name, description,
@@ -11188,7 +11438,10 @@ mod tests {
             json!([source_id, copy2_id, copy_id])
         );
 
-        // Unknown source is 404; a malformed operation id is 400.
+        // Unknown source is 404; a malformed operation id is 400. The
+        // 404 uses a fresh operation id: the replay check runs before
+        // the source lookup (like the Bun's committed check), so the
+        // committed id above would answer 409 here, not 404.
         let missing = only_rpc_frame(
             &handle_text(
                 &ctx,
@@ -11197,7 +11450,7 @@ mod tests {
                     "dup-404",
                     "POST",
                     "/v1/agents/agent-nope/duplicate",
-                    json!({"operationId": operation}),
+                    json!({"operationId": "123e4567-e89b-42d3-a456-426614174002"}),
                 ),
             )
             .await,
@@ -11225,6 +11478,378 @@ mod tests {
             assert_eq!(bad["error"]["code"], "invalid_request", "{bad}");
             assert_eq!(bad["error"]["status"], 400, "{bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_agent_replays_the_same_copy_for_the_same_operation_id() {
+        let dir = scratch("rpc-duplicate-replay");
+        agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        let created = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-replay-create",
+                    "POST",
+                    "/v1/agents",
+                    json!({"name": "Pesquisador", "description": "Acha coisas"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(created["result"]["status"], 201, "{created}");
+        let source_id = created["result"]["body"]["id"]
+            .as_str()
+            .expect("created id")
+            .to_string();
+        std::fs::write(
+            dir.join("openbot-rust-ui-state.json"),
+            json!({"sidebarLayout": {
+                "revision": 3,
+                "sections": [],
+                "order": ["people", "unassigned"],
+                "agentAssignments": {},
+                "agentOrder": [source_id],
+            }})
+            .to_string(),
+        )
+        .expect("seed ui state");
+
+        let operation = "123e4567-e89b-42d3-a456-426614174000";
+        let duplicate = |request_id: &str, source: &str, op: &str| {
+            let ctx = &ctx;
+            let source = source.to_string();
+            let op = op.to_string();
+            async move {
+                only_rpc_frame(
+                    &handle_text(
+                        ctx,
+                        "rpc",
+                        &http_request(
+                            request_id,
+                            "POST",
+                            &format!("/v1/agents/{source}/duplicate"),
+                            json!({"operationId": op}),
+                        ),
+                    )
+                    .await,
+                )
+            }
+        };
+        let first = duplicate("dup-replay-1", &source_id, operation).await;
+        assert_eq!(first["result"]["status"], 201, "{first}");
+        let copy_id = first["result"]["body"]["agent"]["id"]
+            .as_str()
+            .expect("copy id")
+            .to_string();
+
+        // A retry with the same operation id replays the committed
+        // copy: same agent, same layout revision, no second copy.
+        let replay = duplicate("dup-replay-2", &source_id, operation).await;
+        assert_eq!(replay["result"]["status"], 201, "{replay}");
+        assert_eq!(replay["result"]["body"]["agent"]["id"], copy_id);
+        assert_eq!(
+            replay["result"]["body"]["agent"]["name"],
+            "Pesquisador copy"
+        );
+        assert_eq!(replay["result"]["body"]["layout"]["revision"], 4);
+        assert_eq!(
+            replay["result"]["body"]["layout"]["agentOrder"],
+            json!([source_id, copy_id])
+        );
+        let agents = load_agents(&ctx).await.expect("load agents");
+        assert_eq!(agents.len(), 3, "fixture + source + one copy");
+        assert!(settings::load(&ctx, DUPLICATIONS_SECTION)
+            .get(operation)
+            .is_some());
+
+        // The same operation id for another source is a 409, and a
+        // fresh operation id still duplicates ("copy 2").
+        let conflict = duplicate("dup-replay-3", "agent-old", operation).await;
+        assert_eq!(
+            conflict["error"]["code"], "duplicate_operation_conflict",
+            "{conflict}"
+        );
+        assert_eq!(conflict["error"]["status"], 409, "{conflict}");
+        let second = duplicate(
+            "dup-replay-4",
+            &source_id,
+            "123e4567-e89b-42d3-a456-426614174001",
+        )
+        .await;
+        assert_eq!(second["result"]["status"], 201, "{second}");
+        assert_eq!(
+            second["result"]["body"]["agent"]["name"],
+            "Pesquisador copy 2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_agent_name_exhaustion_is_a_409_not_a_uuid_fallback() {
+        let taken: Vec<String> = (1..=501usize)
+            .map(|index| {
+                if index == 1 {
+                    "Base copy".to_string()
+                } else {
+                    format!("Base copy {index}")
+                }
+            })
+            .collect();
+        let err = duplicate_agent_name("Base", &taken).expect_err("all names taken");
+        assert_eq!(err.code, "duplicate_name_exhausted");
+        assert_eq!(err.status, 409);
+        assert_eq!(
+            duplicate_agent_name("Base", &["Base copy".to_string()]).expect("one free name"),
+            "Base copy 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_agent_layout_save_failure_is_not_a_201() {
+        let dir = scratch("rpc-duplicate-layout-fail");
+        agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        let created = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-layout-create",
+                    "POST",
+                    "/v1/agents",
+                    json!({"name": "Pesquisador"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(created["result"]["status"], 201, "{created}");
+        let source_id = created["result"]["body"]["id"]
+            .as_str()
+            .expect("created id")
+            .to_string();
+        // The ui-state path is a directory, so the layout save fails
+        // (rename onto a directory) and the duplicate must not 201 —
+        // and must leave no orphan copy behind for the retry.
+        std::fs::create_dir_all(dir.join("openbot-rust-ui-state.json")).expect("block ui state");
+        let operation = "123e4567-e89b-42d3-a456-426614174000";
+        let failed = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-layout-1",
+                    "POST",
+                    &format!("/v1/agents/{source_id}/duplicate"),
+                    json!({"operationId": operation}),
+                ),
+            )
+            .await,
+        );
+        assert!(failed.get("result").is_none(), "{failed}");
+        assert_eq!(failed["error"]["code"], "host_error", "{failed}");
+        assert_eq!(failed["error"]["status"], 500, "{failed}");
+        let agents = load_agents(&ctx).await.expect("load agents");
+        assert_eq!(agents.len(), 2, "fixture + source, no orphan copy");
+        assert!(settings::load(&ctx, DUPLICATIONS_SECTION)
+            .get(operation)
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_agent_workspace_create_failure_is_not_a_201() {
+        let dir = scratch("rpc-duplicate-workspace-fail");
+        agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        let created = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-ws-create",
+                    "POST",
+                    "/v1/agents",
+                    json!({"name": "Pesquisador"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(created["result"]["status"], 201, "{created}");
+        let source_id = created["result"]["body"]["id"]
+            .as_str()
+            .expect("created id")
+            .to_string();
+        // `Agents` is a file, so no workspace directory can be
+        // created under it.
+        std::fs::remove_dir_all(dir.join("Agents")).expect("drop Agents dir");
+        std::fs::write(dir.join("Agents"), b"not a directory").expect("block Agents");
+        let failed = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-ws-1",
+                    "POST",
+                    &format!("/v1/agents/{source_id}/duplicate"),
+                    json!({"operationId": "123e4567-e89b-42d3-a456-426614174000"}),
+                ),
+            )
+            .await,
+        );
+        assert!(failed.get("result").is_none(), "{failed}");
+        assert_eq!(failed["error"]["code"], "host_error", "{failed}");
+        assert_eq!(failed["error"]["status"], 500, "{failed}");
+        let agents = load_agents(&ctx).await.expect("load agents");
+        assert_eq!(agents.len(), 2, "fixture + source, no copy made");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_agent_remaps_the_avatar_url_and_copies_the_file() {
+        let dir = scratch("rpc-duplicate-avatar");
+        agent_fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        let version = "123e4567-e89b-42d3-a456-426614174000";
+        let created = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-avatar-create",
+                    "POST",
+                    "/v1/agents",
+                    json!({"name": "Pesquisador"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(created["result"]["status"], 201, "{created}");
+        let source_id = created["result"]["body"]["id"]
+            .as_str()
+            .expect("created id")
+            .to_string();
+        // Give the source a Bun-style avatar (file + URL) and a
+        // browser profile, like a record the Bun host wrote.
+        let source_avatar_dir = dir.join("avatars").join("agents").join(&source_id);
+        std::fs::create_dir_all(&source_avatar_dir).expect("avatar dir");
+        std::fs::write(
+            source_avatar_dir.join(format!("{version}.png")),
+            b"fake-png",
+        )
+        .expect("avatar file");
+        let mut source_bot = load_agents(&ctx)
+            .await
+            .expect("load agents")
+            .into_iter()
+            .find(|row| row.id == source_id)
+            .expect("source row")
+            .bot;
+        source_bot["avatarUrl"] = json!(format!(
+            "openbot-avatar://agent/{source_id}?v={version}&type=image/png"
+        ));
+        source_bot["browserProfileId"] = json!("profile-1");
+        sqlite_exec(
+            &ctx,
+            &format!(
+                "UPDATE projection_agents SET agent_json = {} WHERE agent_id = {};",
+                sql_lit(&source_bot.to_string()),
+                sql_lit(&source_id),
+            ),
+        )
+        .await
+        .expect("seed avatar");
+        let duplicated = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-avatar-1",
+                    "POST",
+                    &format!("/v1/agents/{source_id}/duplicate"),
+                    json!({"operationId": version}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(duplicated["result"]["status"], 201, "{duplicated}");
+        let agent = &duplicated["result"]["body"]["agent"];
+        let copy_id = agent["id"].as_str().expect("copy id").to_string();
+        assert_eq!(
+            agent["avatarUrl"],
+            format!("openbot-avatar://agent/{copy_id}?v={version}&type=image/png"),
+            "the copy must not point at the source avatar"
+        );
+        assert_eq!(
+            std::fs::read(
+                dir.join("avatars")
+                    .join("agents")
+                    .join(&copy_id)
+                    .join(format!("{version}.png"))
+            )
+            .expect("copied avatar file"),
+            b"fake-png"
+        );
+        assert_eq!(agent["browserProfileId"], "profile-1");
+        assert_eq!(agent["ownBrowserSession"], true);
+
+        // An external avatar URL names no per-agent file: verbatim.
+        let created2 = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-avatar-create-2",
+                    "POST",
+                    "/v1/agents",
+                    json!({"name": "Externo"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(created2["result"]["status"], 201, "{created2}");
+        let source2_id = created2["result"]["body"]["id"]
+            .as_str()
+            .expect("created id")
+            .to_string();
+        let mut source2_bot = load_agents(&ctx)
+            .await
+            .expect("load agents")
+            .into_iter()
+            .find(|row| row.id == source2_id)
+            .expect("source row")
+            .bot;
+        source2_bot["avatarUrl"] = json!("https://example.invalid/a.png");
+        sqlite_exec(
+            &ctx,
+            &format!(
+                "UPDATE projection_agents SET agent_json = {} WHERE agent_id = {};",
+                sql_lit(&source2_bot.to_string()),
+                sql_lit(&source2_id),
+            ),
+        )
+        .await
+        .expect("seed external avatar");
+        let duplicated2 = only_rpc_frame(
+            &handle_text(
+                &ctx,
+                "rpc",
+                &http_request(
+                    "dup-avatar-2",
+                    "POST",
+                    &format!("/v1/agents/{source2_id}/duplicate"),
+                    json!({"operationId": "123e4567-e89b-42d3-a456-426614174001"}),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(duplicated2["result"]["status"], 201, "{duplicated2}");
+        assert_eq!(
+            duplicated2["result"]["body"]["agent"]["avatarUrl"],
+            "https://example.invalid/a.png"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

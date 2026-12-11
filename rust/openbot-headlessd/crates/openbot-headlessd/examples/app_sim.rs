@@ -6561,6 +6561,17 @@ async fn harness_crud_extras(
             key: "agent",
             extra: None,
         },
+        // Agent duplication replay: the same `operationId` replays
+        // the committed copy (201, same agent), no second copy.
+        RouteCheck {
+            name: "extras-agent-duplicate-replay",
+            method: "POST",
+            path: format!("/v1/agents/{agent_id}/duplicate"),
+            body: json!({"operationId": "123e4567-e89b-42d3-a456-426614174000"}),
+            status: 201,
+            key: "agent",
+            extra: None,
+        },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
 
