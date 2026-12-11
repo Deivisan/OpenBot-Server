@@ -744,7 +744,8 @@ pub fn sqlite_query_rows_sync(
 /// One write script against the persistent connection for `db`. A failed
 /// script must not leave the connection inside an open transaction (the
 /// old per-query CLI process exited and rolled back); reset it before the
-/// next caller.
+/// next caller. A script that opens a transaction without closing it is
+/// a caller error: the transaction is rolled back and reported as one.
 pub fn sqlite_exec_script_sync(
     db: &Path,
     script: &str,
@@ -753,6 +754,13 @@ pub fn sqlite_exec_script_sync(
     let conn = db_connection(db, false)?;
     let guard = lock_db_connection(&conn, timeout)?;
     if guard.execute_batch(script).is_err() {
+        let _ = guard.execute_batch("ROLLBACK;");
+        return Err(SqliteError);
+    }
+    // A script that BEGINs without COMMIT leaves the shared connection
+    // inside an open transaction the next writer would run in, so treat
+    // it as a caller error: roll back and report it.
+    if !guard.is_autocommit() {
         let _ = guard.execute_batch("ROLLBACK;");
         return Err(SqliteError);
     }
@@ -766,8 +774,9 @@ pub fn sqlite_exec_script_sync(
 /// statement), and holding the lock across both steps keeps another
 /// writer from moving it in between. Returns the first cell of the
 /// tail query's first row, or `None` when it returns no rows. A failure
-/// in either step rolls back a transaction the script left open, so the
-/// shared connection never stays inside one.
+/// in either step — or a success that leaves a transaction open — rolls
+/// the transaction back, so the shared connection never stays inside
+/// one. A script that BEGINs without COMMIT is a caller error.
 pub fn sqlite_exec_script_with_tail_sync(
     db: &Path,
     script: &str,
@@ -776,13 +785,15 @@ pub fn sqlite_exec_script_with_tail_sync(
 ) -> Result<Option<Value>, SqliteError> {
     let conn = db_connection(db, false)?;
     let guard = lock_db_connection(&conn, timeout)?;
-    // Single exit point: any failure — in the script or in the tail
-    // read — rolls the connection back when a script-opened transaction
-    // is still active, so a caller that BEGINs without COMMIT never
-    // leaves the shared persistent connection inside an open transaction.
+    // Single exit point: when a script-opened transaction is still
+    // active — whether the script or the tail failed, or both succeeded
+    // and the script just never COMMITted — roll it back and report an
+    // error, so a caller that BEGINs without COMMIT never leaves the
+    // shared persistent connection inside an open transaction.
     let outcome = run_script_with_tail(&guard, script, tail_query);
-    if outcome.is_err() && !guard.is_autocommit() {
+    if !guard.is_autocommit() {
         let _ = guard.execute_batch("ROLLBACK;");
+        return Err(SqliteError);
     }
     outcome
 }
@@ -3155,6 +3166,73 @@ mod tests {
             SQLITE_WRITE_TIMEOUT,
         )
         .expect("connection usable after tail rollback");
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn exec_script_with_tail_errors_when_script_leaves_transaction_open() {
+        let (dir, db) = scratch_db(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
+             INSERT INTO t VALUES (1, 'a');",
+        );
+        // Script opens a transaction without COMMIT and the tail reads
+        // fine: the unclosed transaction is a caller error, so the
+        // insert must be rolled back and the connection left usable.
+        assert!(sqlite_exec_script_with_tail_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'b');",
+            "SELECT COUNT(*) AS n FROM t;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .is_err());
+        let rows = sqlite_query_rows_sync(
+            &db,
+            "SELECT COUNT(*) AS n FROM t;",
+            SQLITE_READ_TIMEOUT,
+        )
+        .expect("count rows after unclosed transaction");
+        assert_eq!(rows[0]["n"], json!(1));
+        // A fresh BEGIN must succeed: the connection is out of the
+        // abandoned transaction, not still inside it.
+        sqlite_exec_script_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (3, 'c'); COMMIT;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .expect("connection usable after rollback of unclosed transaction");
+        drop_scratch(&dir);
+    }
+
+    #[test]
+    fn exec_script_with_tail_rolls_back_on_script_error() {
+        let (dir, db) = scratch_db(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
+             INSERT INTO t VALUES (1, 'a');",
+        );
+        // A syntax error mid-script must roll back the transaction the
+        // script opened — the rollback now lives at the single exit
+        // point, not in the script step — and leave the connection
+        // usable.
+        assert!(sqlite_exec_script_with_tail_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'b'); THIS IS NOT SQL;",
+            "SELECT COUNT(*) AS n FROM t;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .is_err());
+        let rows = sqlite_query_rows_sync(
+            &db,
+            "SELECT COUNT(*) AS n FROM t;",
+            SQLITE_READ_TIMEOUT,
+        )
+        .expect("count rows after failed script");
+        assert_eq!(rows[0]["n"], json!(1));
+        sqlite_exec_script_sync(
+            &db,
+            "BEGIN IMMEDIATE; INSERT INTO t VALUES (3, 'c'); COMMIT;",
+            SQLITE_WRITE_TIMEOUT,
+        )
+        .expect("connection usable after rollback of failed script");
         drop_scratch(&dir);
     }
 
