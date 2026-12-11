@@ -606,7 +606,9 @@ mod tests {
 
     fn test_ctx(dir: &std::path::Path) -> Ctx {
         Ctx {
-            acp: Arc::new(openbot_core::acp::Acp::new("/nonexistent-acp-agent".to_string())),
+            acp: Arc::new(openbot_core::acp::Acp::new(
+                "/nonexistent-acp-agent".to_string(),
+            )),
             workdir: dir.to_path_buf(),
             user_data: dir.to_path_buf(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
@@ -640,7 +642,10 @@ mod tests {
         assert_eq!(expiry_action(true, false), ExpiryAction::CancelThenKill);
         assert_eq!(expiry_action(true, true), ExpiryAction::HarvestFinished);
         assert_eq!(expiry_action(false, true), ExpiryAction::HarvestFinished);
-        assert_eq!(grace_expired_action(true), GraceExpiredAction::HarvestFinished);
+        assert_eq!(
+            grace_expired_action(true),
+            GraceExpiredAction::HarvestFinished
+        );
         assert_eq!(grace_expired_action(false), GraceExpiredAction::Kill);
     }
 

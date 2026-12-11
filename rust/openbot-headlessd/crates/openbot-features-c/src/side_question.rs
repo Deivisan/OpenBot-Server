@@ -221,7 +221,10 @@ fn chat_transcript(agent_name: &str, messages: &[ChatMessage]) -> Vec<(String, S
         }
         characters += utf16_len(&text);
         let from = if message.author == "user" {
-            message.sender_name.clone().unwrap_or_else(|| "User".to_string())
+            message
+                .sender_name
+                .clone()
+                .unwrap_or_else(|| "User".to_string())
         } else if message.sender_agent {
             "Another agent".to_string()
         } else {
@@ -272,7 +275,11 @@ fn build_prompt(
     question: &str,
 ) -> String {
     let title = title.trim();
-    let title = if title.is_empty() { "General assistant" } else { title };
+    let title = if title.is_empty() {
+        "General assistant"
+    } else {
+        title
+    };
     let description = description.trim();
     let description = if description.is_empty() {
         "No additional description configured."
@@ -393,9 +400,7 @@ async fn load_transcript(ctx: &Ctx, thread_id: &str) -> Result<Vec<ChatMessage>,
 /// by the `GenerationGuard` until cleanup finishes.
 fn generation_slots() -> Arc<tokio::sync::Semaphore> {
     static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    Arc::clone(
-        SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(GENERATION_LIMIT))),
-    )
+    Arc::clone(SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(GENERATION_LIMIT))))
 }
 
 /// RAII owner of one generation's lifecycle: the slot permit, and —
@@ -619,9 +624,7 @@ mod tests {
         // SAFETY: signal 0 only checks existence/permission and
         // delivers nothing. Success means alive, ESRCH means gone,
         // and EPERM (1 on every Unix) also means it exists.
-        unsafe {
-            kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
-        }
+        unsafe { kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1) }
     }
 
     fn ctx_for(dir: &Path, command: String) -> Ctx {
@@ -852,7 +855,10 @@ for raw in sys.stdin:
             }],
             "e agora?",
         );
-        assert!(prompt.starts_with("You are the agent in this profile."), "{prompt}");
+        assert!(
+            prompt.starts_with("You are the agent in this profile."),
+            "{prompt}"
+        );
         assert!(
             prompt.contains(
                 "{\"name\":\"Deivi Bot\",\"title\":\"General assistant\",\
@@ -883,7 +889,10 @@ for raw in sys.stdin:
             ),
             "{prompt}"
         );
-        assert!(prompt.ends_with("<side_question>\n\"e agora?\"\n</side_question>"), "{prompt}");
+        assert!(
+            prompt.ends_with("<side_question>\n\"e agora?\"\n</side_question>"),
+            "{prompt}"
+        );
 
         // Budget: 20 messages of 4_000 sliced units fill 60_000 with
         // the newest 15; the walk breaks at the first overflow.
@@ -990,7 +999,10 @@ for raw in sys.stdin:
         assert!(log_text.contains("model=opencode/x"), "{log_text}");
         // Spawn isolation: inherited config pointers stripped, and
         // the process cwd is the disposable session cwd.
-        assert!(log_text.contains("config_env=<absent>,<absent>"), "{log_text}");
+        assert!(
+            log_text.contains("config_env=<absent>,<absent>"),
+            "{log_text}"
+        );
         let proc_cwd = log_text
             .lines()
             .find_map(|line| line.strip_prefix("proc_cwd="))
@@ -1100,9 +1112,7 @@ for raw in sys.stdin:
         let task = {
             let ctx = Arc::clone(&ctx);
             let slots = Arc::clone(&slots);
-            tokio::spawn(async move {
-                ask_with(&ctx, &body, &slots, GENERATION_TIMEOUT).await
-            })
+            tokio::spawn(async move { ask_with(&ctx, &body, &slots, GENERATION_TIMEOUT).await })
         };
         // Wait until the generation is really running (grandchild
         // up). 15 s, not 5: spawning python3 under a loaded CI
@@ -1128,7 +1138,10 @@ for raw in sys.stdin:
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!cwd.is_empty() && !grandchild.is_empty(), "generation started");
+        assert!(
+            !cwd.is_empty() && !grandchild.is_empty(),
+            "generation started"
+        );
         assert_eq!(slots.available_permits(), GENERATION_LIMIT - 1);
 
         // Drop the ask future mid-generation: the guard's cleanup
@@ -1147,7 +1160,10 @@ for raw in sys.stdin:
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(cleaned, "tmp {cwd} removed, grandchild {grandchild} dead, slot freed");
+        assert!(
+            cleaned,
+            "tmp {cwd} removed, grandchild {grandchild} dead, slot freed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

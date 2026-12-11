@@ -2562,8 +2562,7 @@ async fn harness_crud_extras(
         body.get("enabled").and_then(Value::as_bool) == Some(true)
     }
     fn memory_review_interval_10_ok(body: &Value) -> bool {
-        body.get("interval").and_then(Value::as_u64) == Some(10)
-            && memory_review_choices_ok(body)
+        body.get("interval").and_then(Value::as_u64) == Some(10) && memory_review_choices_ok(body)
     }
     fn shared_tables_empty(body: &Value) -> bool {
         body.as_array().is_some_and(|tables| tables.is_empty())

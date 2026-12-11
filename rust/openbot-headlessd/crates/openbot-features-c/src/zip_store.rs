@@ -110,12 +110,10 @@ impl<W: Write> ZipWriter<W> {
     /// Append one stored entry.
     pub fn add(&mut self, entry: &ZipEntry) -> io::Result<()> {
         let name = entry.name.as_bytes();
-        let size = u32::try_from(entry.data.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "zip entry exceeds 4 GiB")
-        })?;
-        let name_len = u16::try_from(name.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "zip entry name too long")
-        })?;
+        let size = u32::try_from(entry.data.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zip entry exceeds 4 GiB"))?;
+        let name_len = u16::try_from(name.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zip entry name too long"))?;
         let offset = u32::try_from(self.written).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "zip archive exceeds 4 GiB")
         })?;
@@ -151,9 +149,8 @@ impl<W: Write> ZipWriter<W> {
     /// Write the central directory and end record; returns the total
     /// archive size.
     pub fn finish(mut self) -> io::Result<u64> {
-        let count = u16::try_from(self.central.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "too many zip entries")
-        })?;
+        let count = u16::try_from(self.central.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many zip entries"))?;
         let directory_offset = u32::try_from(self.written).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "zip archive exceeds 4 GiB")
         })?;

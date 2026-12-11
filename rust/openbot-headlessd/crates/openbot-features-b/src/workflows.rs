@@ -2222,9 +2222,7 @@ fn json_structural_has_secret(value: &Value) -> bool {
                 .or_else(|| map.get("key"))
                 .and_then(Value::as_str)
             {
-                if is_secret_key_name(name)
-                    && map.get("value").is_some_and(is_nonempty_string)
-                {
+                if is_secret_key_name(name) && map.get("value").is_some_and(is_nonempty_string) {
                     return true;
                 }
             }
@@ -2388,7 +2386,9 @@ fn collect_opencode_secrets(forms: &mut Vec<String>, config: &OpencodeConfig) {
             }
             collect_header_values(
                 forms,
-                entry.get("options").and_then(|options| options.get("headers")),
+                entry
+                    .get("options")
+                    .and_then(|options| options.get("headers")),
             );
         }
     }
@@ -2470,13 +2470,12 @@ fn saved_secret_forms_from(ctx: &Ctx, config_path: &Path) -> Result<Vec<String>,
             }
         }
     }
-    let passwords =
-        settings::load_strict(ctx, BROWSER_PROXY_PASSWORDS_SECTION).map_err(|_| {
-            format!(
-                "settings section {BROWSER_PROXY_PASSWORDS_SECTION} unreadable; \
+    let passwords = settings::load_strict(ctx, BROWSER_PROXY_PASSWORDS_SECTION).map_err(|_| {
+        format!(
+            "settings section {BROWSER_PROXY_PASSWORDS_SECTION} unreadable; \
                  workflow export refused (saved-secret scan cannot run)"
-            )
-        })?;
+        )
+    })?;
     if let Some(map) = passwords.as_object() {
         for value in map.values() {
             if let Some(password) = value.as_str() {
@@ -2831,9 +2830,7 @@ fn encode_workflow_file(source: &WorkflowFileSource) -> WorkflowFileExport {
     // structurally (secret-named keys/pairs/headers holding a
     // non-empty string, which no format rule recognises). The
     // problem names no path: a key could itself be the secret.
-    if json_strings_have_secret(&file, source.saved_secrets)
-        || json_structural_has_secret(&file)
-    {
+    if json_strings_have_secret(&file, source.saved_secrets) || json_structural_has_secret(&file) {
         return WorkflowFileExport::Problem(json!({
             "kind": "secret",
             "fields": [{"node": "", "step": "", "field": "file"}],
@@ -3772,7 +3769,10 @@ mod tests {
             ],
         }));
         let file = expect_ok_file(&encode_source("T", &graph, &agents, &channels));
-        assert_eq!(file["graph"]["nodes"][0]["fields"]["tokenLimit"], json!(4096));
+        assert_eq!(
+            file["graph"]["nodes"][0]["fields"]["tokenLimit"],
+            json!(4096)
+        );
     }
 
     #[test]
@@ -3917,8 +3917,7 @@ mod tests {
         )
         .expect("seed provider-environment");
 
-        let forms = saved_secret_forms_from(&ctx, &config_path)
-            .expect("collect saved secrets");
+        let forms = saved_secret_forms_from(&ctx, &config_path).expect("collect saved secrets");
         for expected in [
             secret,
             "zebra%20lantern%4042quiet",
@@ -3990,8 +3989,7 @@ mod tests {
         // A secret removed from the config stops refusing: collection
         // reads the store as it is at export time.
         std::fs::write(&config_path, "{}").unwrap();
-        let forms = saved_secret_forms_from(&ctx, &config_path)
-            .expect("collect saved secrets");
+        let forms = saved_secret_forms_from(&ctx, &config_path).expect("collect saved secrets");
         assert!(!forms.iter().any(|form| form == secret));
         let graph = prompt_graph(format!("lembrete: {secret} fim"));
         let mut source = encode_source("T", &graph, &agents, &channels);
@@ -4115,10 +4113,7 @@ mod tests {
         // The secret in a reference: the agent name the host
         // resolves into `references` is swept too.
         let mut agents = HashMap::new();
-        agents.insert(
-            "a1".to_string(),
-            (format!("Agent {secret}"), String::new()),
-        );
+        agents.insert("a1".to_string(), (format!("Agent {secret}"), String::new()));
         let graph = json!({"nodes": [{"id": "n1", "kind": "agent",
                                       "at": {"x": 0, "y": 0},
                                       "fields": {"agentId": "a1"}}],
@@ -4184,8 +4179,7 @@ mod tests {
         let config_path = dir.join("opencode.json");
         // Everything absent: collection succeeds with no forms.
         assert_eq!(
-            saved_secret_forms_from(&ctx, &config_path)
-                .expect("absent stores collect cleanly"),
+            saved_secret_forms_from(&ctx, &config_path).expect("absent stores collect cleanly"),
             Vec::<String>::new()
         );
         // A present-but-corrupt section refuses, naming the store.
@@ -4199,10 +4193,8 @@ mod tests {
         let error = saved_secret_forms_from(&ctx, &config_path)
             .expect_err("a corrupt provider-environment section refuses");
         assert!(error.contains(PROVIDER_ENVIRONMENT_SECTION), "{error}");
-        std::fs::remove_file(
-            settings_dir.join(format!("{PROVIDER_ENVIRONMENT_SECTION}.json")),
-        )
-        .unwrap();
+        std::fs::remove_file(settings_dir.join(format!("{PROVIDER_ENVIRONMENT_SECTION}.json")))
+            .unwrap();
         std::fs::write(
             settings_dir.join(format!("{BROWSER_PROXY_PASSWORDS_SECTION}.json")),
             "[1, 2]",
