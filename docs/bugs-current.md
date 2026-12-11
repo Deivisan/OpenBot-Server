@@ -1,12 +1,15 @@
 # Bugs atuais do host Go / app OpenBot — tracker para a próxima sessão
 
-Estado em **2026-12-09 ~23:40 -03**, após a rodada de correções + captura.
+Estado em **2026-12-10 ~22:50 -03**, após a rodada de correções + captura
+e o fix do ingress (abaixo).
 Corrigir **um a um, ponta a ponta**. Cada bug tem sintoma, evidência, hipótese,
 arquivos e próximo passo.
 
 ## Ambiente
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `858f7513…`**
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `93b40c10…`**
   (contém logs de debug temporários — ver §Debug), branch `go`.
+  Backup do binário anterior (`cebf4ae8…`) em
+  `/usr/local/bin/openbot-go-hostd.bak-ingressfix-20261210`.
 - Conf do módulo: `/etc/openbot-headless.conf → openbot-headless-go.conf`
   (`HOST_BIN=/usr/local/bin/openbot-go-hostd`). KSU em `/data/adb/modules/OpenBot`.
 - Aparelho: POCO X7 Pro (DeiviCel), Android 16, root (KernelSU).
@@ -31,12 +34,30 @@ arquivos e próximo passo.
 - **KSU — rótulo**: `openbotctl status` reportava `host_impl=bun` mesmo em Go;
   agora `host_impl=go` e `HOST_MATCH` reconhece `openbot-go-hostd` (arquivo
   `module/bin/openbotctl`, instalado no módulo ativo).
+- **Ingress Signal em loop de reconnect** (achado fora do tracker,
+  2026-12-10): o socket de ingress dos conectores caía a cada ~28s
+  (**3.152** `ingress: socket ended` em ~25h de log). Causa: o port Go
+  armava o read-deadline com `PongTimeout` (10s) no connect, mas o
+  primeiro ping só sai um `PingInterval` (30s) depois — todo socket
+  ocioso morria antes do primeiro ping, e o backoff resetava a cada
+  `ready`. Correção com paridade Bun (`#startPing`): deadline armado
+  no envio do ping, pong renova um ciclo cheio (`PingInterval +
+  PongTimeout`). Commit `1ec46b6`, testes
+  `TestIngressPingPongKeepsIdleSocketAlive`/`TestIngressMissingPongDropsSocket`.
+  No aparelho (sha `93b40c10…`): **0 quedas em 164s** pós-restart.
 
 ---
 
 ## BUGS ABERTOS
 
 ### B1 — Scroll para o topo + flicker ao enviar / a cada interação (ALTA)
+- **Estado (2026-12-10)**: o throttle do snapshot-por-passo (B4) foi
+  deployado (binário `cebf4ae8…`, 00:24) e os turnos do dia rodaram,
+  mas **falta o veredito visual** com o throttle ativo. Próxima sessão:
+  captura com `capture.sh` num turno com todowrite e comparar os frames;
+  se o flicker persistir igual, é client-side puro (app) e o host sai da
+  fila. Nota: nesta sessão o app estava congelado pelo Android
+  (`do_freezer_trap`, `remote_peers=0`) — abrir o app antes de capturar.
 - **Sintoma**: ao enviar, o chat "sobe pra cima totalmente" e fica piscando;
   a mensagem enviada some por um instante; ao descer reaparece; a cada passo
   do agente a tela volta ao topo. Depois responde e o cartão de tarefas
@@ -121,21 +142,24 @@ arquivos e próximo passo.
 
 ### B4 — Flood de runtime-snapshot por passo do plano (MÉDIA, ligado a B1)
 - **Sintoma**: ~10 KB × 4-5 por turno só para atualizar a contagem de passos.
-- **Próximo passo**: avaliar throttle/derivação (emitir só quando `(current,
-  total)` muda, como o Bun já gateia) e se o app precisa do snapshot por passo.
+- **Implementado** em `796bed1` (`SnapshotThrottler`: change-only do Bun +
+  intervalo mínimo de 1s, `Flush` no turn-completed), deployado no binário
+  `cebf4ae8…` (2026-12-10 00:24). Falta o **veredito visual** (B1): se o
+  flicker persistir com o throttle, é client-side puro.
 
 ### B5 — Teste flaky por fuso (BAIXA, não-runtime)
-- `TestAnalyticsFinalRecordUsageDeltasAndDedupe` falha após 21:00 -03 (stampa
-  `now` UTC = dia seguinte; range fixo termina no dia anterior). Bug do teste.
+- **Corrigido** em `796bed1` (teste usa `EndDate` = hoje UTC). Gate verde.
 
-### Pendente de teste
-- **Reboot**: o usuário ainda **não reiniciou o aparelho** para validar boot
-  (KSU → Go auto-start). Testar: reiniciar → host Go sobe sozinho, online.
+### Reboot — PROVADO (2026-12-10)
+- Aparelho reiniciou ~14:08 -03; log do host registra
+  `2026-12-10 14:08:12 start:` no mesmo minuto do boot (KSU → Go
+  auto-start), `host_impl=go`, `signed_in`, peers conectando depois.
+  Item encerrado — não repetir o teste sem motivo.
 
 ---
 
 ## Debug/instrumentação (TEMPORÁRIO — remover depois)
-O binário deployado (`858f7513…`) contém logs temporários:
+O binário deployado (`93b40c10…`) contém logs temporários:
 - `go/internal/turns/agent_events_final_producer.go`: `turns: todo-update …`
   (nome/status/isPlan/rawInput/rawOutput do todowrite).
 - `go/internal/remote/events.go`: `evt seq=… type=…` para
