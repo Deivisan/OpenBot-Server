@@ -254,11 +254,11 @@ func TestBridgeBinaryRangeErrorsAndFallback(t *testing.T) {
 	}
 
 	// No range parameters: delegates to the plain download REF
-	// (legacy meta without mimeType, streamed from disk).
+	// (streamed meta with mimeType/transferId/sha256, Bun framing).
 	before := len(br.sentBytes(webrtc.ChannelFiles))
 	beforeFrames := len(br.sentFrames(webrtc.ChannelFiles))
 	status, _, meta, after := g.refAttachmentRange("peer-1", bridgeBinaryPeer(), id, nil)
-	if status != 200 || meta == nil || meta.Size != int64(len(data)) || meta.MimeType != "" {
+	if status != 200 || meta == nil || meta.Size != int64(len(data)) || meta.MimeType != "text/plain" || meta.TransferID == "" || meta.SHA256 != sha256HexBytes(data) {
 		t.Fatalf("fallback download = %d, %+v", status, meta)
 	}
 	if after == nil {

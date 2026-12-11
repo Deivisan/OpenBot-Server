@@ -167,6 +167,7 @@ type CapabilityDef struct {
 // handler runs after the lock is released.
 type Router struct {
 	version string
+	store   Store
 	routes  []Route
 	defs    []CapabilityDef
 	mu      sync.RWMutex
@@ -186,9 +187,19 @@ type Router struct {
 func NewRouter(store Store, version string) *Router {
 	return &Router{
 		version: version,
+		store:   store,
 		routes:  routes(store),
 		defs:    capabilityDefs(),
 	}
+}
+
+// Store returns the router's store (the bridge REF seam resolves
+// agents/workspaces through it; nil for literal-constructed routers).
+func (r *Router) Store() Store {
+	if r == nil {
+		return nil
+	}
+	return r.store
 }
 
 // matchSegments reports whether pattern segments match path segments,

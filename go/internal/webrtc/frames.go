@@ -76,6 +76,11 @@ type FileMeta struct {
 	MimeType  string `json:"mimeType,omitempty"`
 	Inline    string `json:"inline,omitempty"`
 	RequestID string `json:"requestId,omitempty"`
+	// TransferID and SHA256 ride streamed results (Bun
+	// team-webrtc-host-peer meta for streamed files:
+	// {transferId,name,mimeType,size,sha256}); empty for inline.
+	TransferID string `json:"transferId,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
 }
 
 // EventFrame is one event on the events channel: a typed payload the app

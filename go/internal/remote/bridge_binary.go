@@ -149,11 +149,27 @@ func (g *Glue) bridgeBinaryFileResult(peerID string, peer teamapi.PeerContext, n
 		return 200, nil, &meta, nil
 	}
 	transferID := "dl-" + randHex(6)
+	meta.TransferID = transferID
+	meta.SHA256 = sha256HexBytes(data)
 	after := func() {
-		// Stream the bytes over the files channel (chunks +
-		// file-complete), mirroring refAttachmentDownload. An
-		// empty body sends only file-complete.
-		const chunkSize = 64 * 1024
+		// Bun framing: file-open (sha256 + stamped requestId),
+		// 60 KiB binary chunks, file-complete. An empty body
+		// sends open+complete with no chunks.
+		var requestAny any
+		if meta.RequestID != "" {
+			requestAny = meta.RequestID
+		}
+		g.sendJSON(peerID, webrtc.ChannelFiles, map[string]any{
+			"version":    2,
+			"type":       "file-open",
+			"transferId": transferID,
+			"name":       meta.Name,
+			"size":       meta.Size,
+			"mimeType":   meta.MimeType,
+			"sha256":     meta.SHA256,
+			"requestId":  requestAny,
+		})
+		const chunkSize = 60 * 1024
 		for off := 0; off < len(data); off += chunkSize {
 			end := off + chunkSize
 			if end > len(data) {

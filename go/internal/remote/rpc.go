@@ -6,11 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/url"
-	"os"
 	"strings"
 
+	"github.com/Deivisan/OpenBot-Server/go/internal/files"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
@@ -199,6 +198,15 @@ func (g *Glue) dispatch(peerID string, peer teamapi.PeerContext, method, path st
 		}
 		return g.refAttachmentDownload(peerID, id)
 	}
+	// REF: workspace/shared files (message file chips; Bun
+	// route-files.ts). Without these the app's file tap answers
+	// host/404/not_found (device bug E5).
+	if method == "GET" && path == "/v1/workspace-files" {
+		return g.refWorkspaceFile(peerID, peer, query)
+	}
+	if method == "GET" && path == "/v1/shared-files" {
+		return g.refSharedFile(peerID, peer, query)
+	}
 	// REF: channel image bytes (the Router model is JSON).
 	if status, body, file, after, handled := g.ChannelImageApplyDispatchChannelImage(peerID, peer, method, path, query, contentType, bodyTransferID); handled {
 		return status, body, file, after
@@ -274,42 +282,32 @@ func (g *Glue) refAttachmentUpload(query url.Values, body json.RawMessage, bodyT
 
 // refAttachmentDownload returns the file metadata on rpc and streams
 // the bytes over the files channel after the response (the `after`
-// callback). REF: the production route must serve from the attachment
-// store.
+// callback): Bun framing (file-open with sha256, 60 KiB chunks,
+// file-complete) via files.SendDownload — the previous hand-rolled
+// stream sent no file-open and 64 KiB payload chunks exceeding the
+// 64 KiB max frame.
 func (g *Glue) refAttachmentDownload(peerID, id string) (int, any, *webrtc.FileMeta, func()) {
 	att, ok := g.files.Attachment(id)
 	if !ok {
 		return 404, map[string]any{"error": "attachment_not_found"}, nil, nil
 	}
-	transferID := "dl-" + randHex(6)
-	return 200, nil, &webrtc.FileMeta{Size: int64(att.Size), Name: att.Name}, func() {
-		// Stream the file over the files channel (chunks + file-complete).
-		f, err := os.Open(att.Path)
-		if err != nil {
-			return
-		}
-		defer f.Close()
-		const chunkSize = 64 * 1024
-		buf := make([]byte, chunkSize)
-		var off uint64
-		for {
-			n, err := f.Read(buf)
-			if n > 0 {
-				chunk := webrtc.EncodeFileChunk(transferID, off, buf[:n])
-				_ = g.b.Send(peerID, webrtc.ChannelFiles, chunk)
-				off += uint64(n)
-			}
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return
-			}
-		}
-		g.sendJSON(peerID, webrtc.ChannelFiles, map[string]any{
-			"version": 2, "type": "file-complete", "transferId": transferID,
-		})
+	sha, err := sha256FileHex(att.Path)
+	if err != nil {
+		status, body := bridgeBinaryErrorResult(&teamapi.Error{Code: "internal", Message: err.Error(), Status: 500})
+		return status, body, nil, nil
 	}
+	transferID := "dl-" + randHex(6)
+	meta := &webrtc.FileMeta{
+		Size:       int64(att.Size),
+		Name:       att.Name,
+		MimeType:   att.Mime,
+		TransferID: transferID,
+		SHA256:     sha,
+	}
+	after := func() {
+		_ = files.SendDownload(bridgeFileSender{g}, peerID, att, transferID, meta.RequestID)
+	}
+	return 200, nil, meta, after
 }
 
 // handleFileText routes one files-channel text frame through the

@@ -106,6 +106,10 @@ type Config struct {
 	Bridge             bridge
 	ReconnectDelay     time.Duration
 	TerminalRetryDelay time.Duration
+	// WorkDir is the host work directory (agent workspaces under
+	// <WorkDir>/Agents/<id>, shared files under <WorkDir>/Shared) —
+	// the workspace-files REF routes resolve against it.
+	WorkDir string
 }
 
 // Glue is the production remote glue: a webrtc.Handler that owns one
@@ -118,6 +122,7 @@ type Glue struct {
 	files   *files.Store
 	push    *push.Service
 	extras  *extras.Service
+	workDir string
 	logf    func(format string, args ...any)
 
 	// onPeerCapabilities, when set, fires with the capability list a
@@ -173,6 +178,7 @@ func NewGlue(cfg Config) *Glue {
 		router:     cfg.Router,
 		files:      cfg.Files,
 		push:       cfg.Push,
+		workDir:    cfg.WorkDir,
 		logf:       cfg.Logf,
 		peers:      make(map[string]*peerState),
 		debugProbe: NewDebugProbe(0),

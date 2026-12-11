@@ -1212,6 +1212,7 @@ func New(cfg Config) (*Daemon, error) {
 			Files:   d.files,
 			Push:    d.push,
 			Logf:    d.logf,
+			WorkDir: cfg.WorkDir,
 		})
 		if d.remoteGlue != nil {
 			d.remoteGlue.SetPeerCapabilitiesHook(d.turns.NoteClientCapabilities)

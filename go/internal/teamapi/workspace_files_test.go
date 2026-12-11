@@ -1,0 +1,109 @@
+package teamapi
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeWorkspaceTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResolveSharedFile(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, "Shared")
+	writeWorkspaceTestFile(t, filepath.Join(shared, "hello.txt"), "hi")
+	writeWorkspaceTestFile(t, filepath.Join(root, "secret.txt"), "nope")
+	if err := os.MkdirAll(filepath.Join(shared, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	path, name, size, err := ResolveSharedFile(shared, "hello.txt")
+	if err != nil {
+		t.Fatalf("inside resolve: %v", err)
+	}
+	if name != "hello.txt" || size != 2 || !strings.HasSuffix(path, filepath.Join("Shared", "hello.txt")) {
+		t.Fatalf("resolved = %q %q %d", path, name, size)
+	}
+	// Shared/ prefix maps into the shared root.
+	if _, _, _, err := ResolveSharedFile(shared, "Shared/hello.txt"); err != nil {
+		t.Fatalf("prefixed resolve: %v", err)
+	}
+	// Outside the shared root refuses.
+	if _, _, _, err := ResolveSharedFile(shared, filepath.Join(root, "secret.txt")); err == nil || !strings.Contains(err.Error(), "sharedFileOutside") {
+		t.Fatalf("outside err = %v, want sharedFileOutside", err)
+	}
+	// Missing carries the member-missing key the app fallback matches.
+	if _, _, _, err := ResolveSharedFile(shared, "nope.txt"); err == nil || !strings.Contains(err.Error(), "workspacePathMissingForMember") {
+		t.Fatalf("missing err = %v, want workspacePathMissingForMember", err)
+	}
+	// Directory refuses as folder.
+	if _, _, _, err := ResolveSharedFile(shared, "dir"); err == nil || !strings.Contains(err.Error(), "sharedPathIsFolder") {
+		t.Fatalf("dir err = %v, want sharedPathIsFolder", err)
+	}
+}
+
+func TestResolveWorkspaceFile(t *testing.T) {
+	root := t.TempDir()
+	ws := filepath.Join(root, "Agents", "a1")
+	writeWorkspaceTestFile(t, filepath.Join(ws, "file.txt"), "data")
+	writeWorkspaceTestFile(t, filepath.Join(ws, "sub", "inner.txt"), "inner")
+	writeWorkspaceTestFile(t, filepath.Join(root, "outside.txt"), "out")
+	if err := os.MkdirAll(filepath.Join(ws, "folder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		input    string
+		allowOut bool
+		wantErr  string
+		wantName string
+	}{
+		{"relative", "file.txt", false, "", "file.txt"},
+		{"nested relative", "sub/inner.txt", false, "", "inner.txt"},
+		{"agents prefix", "~/OpenBot/Agents/a1/file.txt", false, "", "file.txt"},
+		{"abs inside", filepath.Join(ws, "file.txt"), false, "", "file.txt"},
+		{"location suffix", "file.txt:12", false, "", "file.txt"},
+		{"missing", "nope.txt", false, "workspacePathMissingForMember", ""},
+		{"outside sandboxed", filepath.Join(root, "outside.txt"), false, "workspacePathMissingForMember", ""},
+		{"outside admin", filepath.Join(root, "outside.txt"), true, "", "outside.txt"},
+		{"folder", "folder", false, "pathIsFolder", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, name, _, err := ResolveWorkspaceFile(ws, "a1", tc.input, false, tc.allowOut)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				var apiErr *Error
+				if errors.As(err, &apiErr) {
+					wantStatus := 404
+					if strings.Contains(tc.wantErr, "pathIsFolder") {
+						wantStatus = 400
+					}
+					if apiErr.Status != wantStatus {
+						t.Fatalf("status = %d, want %d (%v)", apiErr.Status, wantStatus, err)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolve: %v", err)
+			}
+			if name != tc.wantName {
+				t.Fatalf("name = %q, want %q", name, tc.wantName)
+			}
+		})
+	}
+}
