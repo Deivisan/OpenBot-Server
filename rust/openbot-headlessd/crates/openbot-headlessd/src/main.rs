@@ -385,6 +385,40 @@ fn main() {
     }
 }
 
+/// Set the process umask, returning the previous one. No libc dependency in
+/// this crate, so the one syscall is declared directly (same pattern as
+/// acp.rs `kill_process_group`). umask is process-wide: callers must restore
+/// the previous value promptly and only around a bind they own.
+fn set_umask(mask: u32) -> u32 {
+    extern "C" {
+        fn umask(mask: u32) -> u32;
+    }
+    // SAFETY: plain umask(2); mode_t is u32 on Linux/Android.
+    unsafe { umask(mask) }
+}
+
+/// Create the control directory owner-only (0700), tightening a pre-existing
+/// one. The /v1 routes behind the socket have no auth of their own, so the
+/// directory is part of the access control: a chmod failure aborts startup
+/// instead of serving on a world-traversable directory (CR-020).
+fn ensure_control_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+    if mode != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            anyhow::anyhow!(
+                "control dir {} is mode {mode:04o} and chmod 0700 failed: {e}",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 async fn run() -> anyhow::Result<()> {
     let control_dir = PathBuf::from(env_or(
         "OPENBOT_HEADLESS_CONTROL_DIR",
@@ -399,7 +433,7 @@ async fn run() -> anyhow::Result<()> {
     let socket = control_dir.join("control.sock");
     let pidfile = control_dir.join("openbot.pid");
 
-    std::fs::create_dir_all(&control_dir)?;
+    ensure_control_dir(&control_dir)?;
 
     // Refuse to take a socket from a live host: the pidfile first, then a real
     // connect. A stale socket (nobody listening) is removed and replaced. The pid is
@@ -454,8 +488,22 @@ async fn run() -> anyhow::Result<()> {
         .route("/v1/model", post(v1_model))
         .with_state(Arc::clone(&app));
 
-    let listener = tokio::net::UnixListener::bind(&socket)?;
-    let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+    // Bind under umask 0o077 so the socket is never observable wider than
+    // 0600, not even between bind and chmod (CR-020). The chmod stays as a
+    // belt-and-braces check, but its failure now aborts startup: serving
+    // unauthenticated /v1 routes on a loose socket is worse than not
+    // serving. umask is process-wide, so restore it before anything else
+    // creates files; the window covers only this bind.
+    let previous_umask = set_umask(0o077);
+    let bound = tokio::net::UnixListener::bind(&socket);
+    set_umask(previous_umask);
+    let listener = bound?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+        anyhow::anyhow!(
+            "chmod 0600 on control socket {} failed: {e}",
+            socket.display()
+        )
+    })?;
     // The controller's stop/watchdog read this file; without it `openbot-headless
     // stop` cannot find this process and acts on the other host instead.
     let pid = std::process::id();
@@ -581,6 +629,28 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_dir_is_created_and_tightened_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "openbot-control-dir-test-{}",
+            openbot_core::new_uuid()
+        ));
+        let dir = base.join("control");
+        // Pre-existing loose directory (the upgrade path): must be tightened.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_control_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        // Fresh nested creation is 0700 from the start.
+        let fresh = base.join("fresh").join("control");
+        ensure_control_dir(&fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn chat_stream_payloads_carry_type_text_stop_and_timing() {

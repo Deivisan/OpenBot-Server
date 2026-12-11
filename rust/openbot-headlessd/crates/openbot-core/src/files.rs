@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::rpc_shared::new_uuid;
+
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_SET_BYTES: u64 = 250 * 1024 * 1024;
 pub const DOWNLOAD_CHUNK_BYTES: usize = 60 * 1024;
@@ -671,37 +673,6 @@ fn is_identifier(value: &str) -> bool {
 
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn new_uuid() -> String {
-    // Same generator as rpc.rs: uniqueness, not secrecy.
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    fn scramble(mut x: u64) -> u64 {
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() ^ d.subsec_nanos() as u64).wrapping_mul(1_000_000_007))
-        .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    let seed = nanos
-        ^ ((std::process::id() as u64) << 32)
-        ^ COUNTER
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let a = scramble(seed);
-    let b = scramble(a ^ 0xA076_1D64_78BD_642F);
-    format!(
-        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-        (a >> 32) as u32,
-        ((a >> 16) & 0xFFFF) as u16,
-        ((a & 0x0FFF) | 0x4000) as u16,
-        (((b >> 48) & 0x3FFF) | 0x8000) as u16,
-        b & 0xFFFF_FFFF_FFFF
-    )
 }
 
 fn now_rfc3339_millis() -> String {

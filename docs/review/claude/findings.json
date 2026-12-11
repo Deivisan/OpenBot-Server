@@ -172,14 +172,15 @@
       "id": "CR-020",
       "wave": 3,
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "title": "Control socket created then chmod'ed; chmod error ignored",
       "files": [
         "rust/openbot-headlessd/crates/openbot-headlessd/src/main.rs"
       ],
       "evidence": "bind() at ~457 then let _ = set_permissions(0o600); control dir created with default perms; /v1 routes have no auth.",
       "fix": "Create dir 0700, umask 0o077 around bind, fail startup if chmod fails.",
-      "verify": "Start under umask 000 and confirm socket never exceeds 0600; forced chmod failure aborts startup."
+      "verify": "Start under umask 000 and confirm socket never exceeds 0600; forced chmod failure aborts startup.",
+      "resolution": "ensure_control_dir creates/tightens the control dir to 0700 (chmod failure aborts startup); the socket binds under umask 0o077 (restored right after) so it is never wider than 0600, and the post-bind chmod 0600 now propagates its error instead of being ignored. Unit test covers create+tighten to 0700. Lane fix1-e, uncompiled (write-only); verify on build."
     },
     {
       "id": "CR-021",
@@ -199,7 +200,7 @@
       "id": "CR-022",
       "wave": 3,
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "title": "Duplicated non-cryptographic new_uuid",
       "files": [
         "rust/openbot-headlessd/crates/openbot-core/src/files.rs",
@@ -207,13 +208,14 @@
       ],
       "evidence": "Two copies of an xorshift/time/pid generator; comment says uniqueness not secrecy.",
       "fix": "One implementation using the OS RNG.",
-      "verify": "grep -rn 'fn new_uuid' returns one definition."
+      "verify": "grep -rn 'fn new_uuid' returns one definition.",
+      "resolution": "Single new_uuid in openbot-core rpc_shared.rs over OS-random bytes (/dev/urandom via new os_random_bytes helper; time/pid/counter xorshift only as no-urandom fallback); files.rs copy deleted, it imports the shared one. grep 'fn new_uuid' in openbot-core returns one definition (app_sim example keeps its own). Unit test: v4 shape + 1000 unique. Lane fix1-e, uncompiled (write-only)."
     },
     {
       "id": "CR-030",
       "wave": 4,
       "severity": "high",
-      "status": "open",
+      "status": "fixed",
       "title": "Lagged broadcast drops sequenced live events without event-reset (hypothesis for lost streaming packets)",
       "files": [
         "rust/openbot-headlessd/crates/openbot-headlessd/src/remote.rs",
@@ -221,7 +223,8 @@
       ],
       "evidence": "Sequence assigned at emit time (client errors on gap); broadcast(256) Lagged only logged; no reset triggered. Not reproduced.",
       "fix": "Per-connection sequencing, or reset on Lagged, or bounded coalescing queue.",
-      "verify": "Test: >256 events with stalled consumer yields no unsignalled gap."
+      "verify": "Test: >256 events with stalled consumer yields no unsignalled gap.",
+      "resolution": "remote.rs forward_live_events: on broadcast Lagged it sets reset_pending and precedes the next forwarded events frame with an event-reset naming that frame's sequence (rpc_shared event_reset_frame/event_frame_sequence helpers, same wire shape signal.rs sends a fresh peer), so the skipped range is signalled instead of a fatal gap. Unit tests: capacity-2 bus with 5 frames yields event-reset nextSequence=4 before sequence 4; no-lag path forwards without a reset. Lane fix1-e, uncompiled (write-only); the >256 stalled-consumer end-to-end check still belongs to the builder/device gate."
     },
     {
       "id": "CR-031",
@@ -255,14 +258,15 @@
       "id": "CR-033",
       "wave": 4,
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "title": "Reconnect loop uses fixed sleeps and no backoff",
       "files": [
         "rust/openbot-headlessd/crates/openbot-headlessd/src/remote.rs"
       ],
       "evidence": "5 s after signal end, 10 s after ticket failure, no jitter or growth.",
       "fix": "Exponential backoff with jitter and cap; reset on auth success.",
-      "verify": "Test with a failing ticket endpoint shows growing intervals."
+      "verify": "Test with a failing ticket endpoint shows growing intervals.",
+      "resolution": "remote.rs Backoff: exponential ceiling 5s->10s->20s->40s capped at 60s with equal jitter (uniform in [ceiling/2, ceiling], OS-random fraction), shared by ticket failures and signal drops, separate instance for publish prepare; reset in on_peer_authenticated. Note: reset currently fires on the first post-auth app message, the only auth signal remote can see today (see CR-031, still open). Unit tests cover growth/cap/jitter bounds and reset. Lane fix1-e, uncompiled (write-only)."
     },
     {
       "id": "CR-040",

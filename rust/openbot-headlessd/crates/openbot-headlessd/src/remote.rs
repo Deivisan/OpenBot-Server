@@ -328,6 +328,146 @@ async fn prepare(dir: &Path) -> Result<(Session, Identity, reqwest::Client, Stri
     Ok((session, identity, client, machine_token))
 }
 
+// --- Reconnect backoff (CR-033) ---
+
+const RECONNECT_BASE: Duration = Duration::from_secs(5);
+const RECONNECT_CAP: Duration = Duration::from_secs(60);
+
+/// Exponential reconnect backoff with equal jitter: the ceiling doubles per
+/// consecutive failure (5 s, 10 s, 20 s, 40 s) up to the 60 s cap, and the
+/// actual sleep is uniform in [ceiling/2, ceiling] so a fleet of hosts
+/// dropped by the same outage does not retry in lockstep. Reset on peer
+/// authentication (see `on_peer_authenticated`), so a healthy connection
+/// that later drops starts from the base again instead of the cap.
+struct Backoff {
+    attempt: u32,
+}
+
+impl Backoff {
+    fn new() -> Self {
+        Self { attempt: 0 }
+    }
+
+    fn reset(&mut self) {
+        self.attempt = 0;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = backoff_delay(self.attempt, jitter_fraction());
+        self.attempt = self.attempt.saturating_add(1);
+        delay
+    }
+}
+
+/// Pure delay for `attempt` given a jitter fraction in [0, 1]; split out so
+/// the growth/cap bounds are unit-testable without sleeping.
+fn backoff_delay(attempt: u32, jitter: f64) -> Duration {
+    // 5 s << 4 = 80 s already exceeds the cap; clamp the shift there.
+    let ceiling = RECONNECT_BASE
+        .saturating_mul(1u32 << attempt.min(4))
+        .min(RECONNECT_CAP);
+    let half = ceiling / 2;
+    half + half.mul_f64(jitter.clamp(0.0, 1.0))
+}
+
+fn jitter_fraction() -> f64 {
+    let mut bytes = [0u8; 8];
+    if openbot_core::os_random_bytes(&mut bytes) {
+        return u64::from_be_bytes(bytes) as f64 / u64::MAX as f64;
+    }
+    // OS RNG unavailable: sub-second clock bits are jitter enough here.
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() % 1_000_000) as f64 / 1_000_000.0)
+        .unwrap_or(0.5)
+}
+
+/// CR-031 integration point: the peer authenticated. Sets the published
+/// state and resets the reconnect backoff.
+///
+/// Today this is called from the first app message, because signal.rs does
+/// not surface authentication: `InternalEvent::Authenticated` is private to
+/// that crate and `Transport` carries only the two payload channels. The
+/// first message does prove auth (signal.rs gates every channel on
+/// `AuthPhase::Authenticated` before delivering to the app), so the flag is
+/// never set early — but it lags real authentication until the phone sends
+/// something, and a peer close that does not end the signal task never
+/// clears it. Completing CR-031 needs the signal lane to expose a peer-state
+/// channel on `Transport` (e.g. `PeerEvent::{Authenticated, PeerClosed}` or
+/// a `watch<bool>`); remote then selects on it and calls this on
+/// Authenticated and clears `signal_connected` on PeerClosed.
+fn on_peer_authenticated(state: &Arc<Mutex<PublishState>>, backoff: &mut Backoff) {
+    backoff.reset();
+    if let Ok(mut st) = state.lock() {
+        st.signal_connected = true;
+        st.message = "the phone can reach this host".to_string();
+    }
+    eprintln!("[remote] peer authenticated, rpc pump running");
+}
+
+/// Forward live events from the process-wide broadcast bus into one
+/// connection's rpc pump.
+///
+/// Sequences are allocated at emit time (rpc_shared::event_frame) and the
+/// client treats any gap as a fatal stream error, so a `Lagged` receiver
+/// must not silently drop frames: remember the loss and precede the next
+/// forwarded event with an `event-reset` naming its sequence (CR-030, same
+/// resync shape signal.rs sends a fresh peer). Frames already queued ahead
+/// of the reset keep their order; the reset covers exactly the skipped
+/// range. Exits when the bus closes or the connection stops reading.
+async fn forward_live_events(
+    mut live_rx: tokio::sync::broadcast::Receiver<(String, String)>,
+    live_tx: mpsc::Sender<(String, openbot_signal::signal::Payload)>,
+) {
+    let mut reset_pending = false;
+    loop {
+        match live_rx.recv().await {
+            Ok((kind, text)) => {
+                if reset_pending && kind == "events" {
+                    match openbot_core::event_frame_sequence(&text) {
+                        Some(sequence) => {
+                            let reset = openbot_core::event_reset_frame(sequence);
+                            if live_tx
+                                .send((
+                                    "events".to_string(),
+                                    openbot_signal::signal::Payload::Text(reset),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            reset_pending = false;
+                        }
+                        None => {
+                            // Cannot name the next sequence, so the reset
+                            // stays pending for the next parseable event
+                            // frame instead of being dropped silently.
+                            eprintln!(
+                                "[remote] live event without sequence after lag; reset still pending"
+                            );
+                        }
+                    }
+                }
+                if live_tx
+                    .send((kind, openbot_signal::signal::Payload::Text(text)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                reset_pending = true;
+                eprintln!(
+                    "[remote] live events lagged skipped={skipped}; event-reset before next event"
+                );
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
 /// Register + ticket once, then (with OPENBOT_HEADLESS_SIGNAL=1) hold the
 /// Signal socket open, re-issuing a ticket on every reconnect.
 pub async fn run(
@@ -337,12 +477,14 @@ pub async fn run(
     turn: Arc<tokio::sync::Mutex<()>>,
 ) {
     let dir = user_data_dir();
+    let mut prepare_backoff = Backoff::new();
     let (session, identity, client, machine_token) = loop {
         match prepare(&dir).await {
             Ok(prepared) => break prepared,
             Err(e) => {
-                eprintln!("[remote] publish prepare failed: {e:#}");
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                let delay = prepare_backoff.next_delay();
+                eprintln!("[remote] publish prepare failed: {e:#}; retrying in {delay:?}");
+                tokio::time::sleep(delay).await;
             }
         }
     };
@@ -369,14 +511,17 @@ pub async fn run(
     tokio::spawn(openbot_rpc::rpc::scheduler_loop(std::sync::Arc::new(
         ctx.clone(),
     )));
+    // Shared by ticket failures and signal drops; reset on authentication.
+    let mut backoff = Backoff::new();
     loop {
         let bearer = fetch_bearer(&client, &session).await;
         let (signal_url, ticket) =
             match ticket(&client, &session, &identity, &bearer, &machine_token).await {
                 Ok(x) => x,
                 Err(e) => {
-                    eprintln!("[remote] ticket failed: {e:#}");
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    let delay = backoff.next_delay();
+                    eprintln!("[remote] ticket failed: {e:#}; retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
             };
@@ -391,31 +536,10 @@ pub async fn run(
         }
         let (app_tx, mut app_rx) = mpsc::channel::<(String, openbot_signal::signal::Payload)>(64);
         let (rpc_tx, rpc_rx) = mpsc::channel::<(String, openbot_signal::signal::Payload)>(64);
-        {
-            // Live events (streaming deltas) from the Ctx bus into this
-            // connection's rpc pump. Exits when the connection stops reading.
-            let mut live_rx = event_tx.subscribe();
-            let live_tx = rpc_tx.clone();
-            tokio::spawn(async move {
-                loop {
-                    match live_rx.recv().await {
-                        Ok((kind, text)) => {
-                            if live_tx
-                                .send((kind, openbot_signal::signal::Payload::Text(text)))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            eprintln!("[remote] live events lagged skipped={skipped}");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-        }
+        // Live events (streaming deltas) from the Ctx bus into this
+        // connection's rpc pump; a lagged receiver resyncs with an
+        // event-reset instead of dropping sequenced frames (CR-030).
+        tokio::spawn(forward_live_events(event_tx.subscribe(), rpc_tx.clone()));
         let auth = AuthContext {
             host_id: identity.host_id.clone(),
             host_secret_pem: identity.secret_pem.clone(),
@@ -448,11 +572,9 @@ pub async fn run(
                     let Some((channel, payload)) = maybe else { break; };
                     if !announced {
                         announced = true;
-                        if let Ok(mut st) = state.lock() {
-                            st.signal_connected = true;
-                            st.message = "the phone can reach this host".to_string();
-                        }
-                        eprintln!("[remote] peer authenticated, rpc pump running");
+                        // First app message is today's auth signal; see
+                        // on_peer_authenticated for the CR-031 wiring gap.
+                        on_peer_authenticated(&state, &mut backoff);
                     }
                     let ctx2 = ctx.clone();
                     let tx2 = rpc_tx.clone();
@@ -477,7 +599,89 @@ pub async fn run(
                 st.message = "the remote host is not published".to_string();
             }
         }
-        eprintln!("[remote] signal ended; reconnecting with a fresh ticket");
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        let delay = backoff.next_delay();
+        eprintln!("[remote] signal ended; reconnecting with a fresh ticket in {delay:?}");
+        tokio::time::sleep(delay).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_ceiling_doubles_to_the_cap_and_jitter_stays_in_bounds() {
+        // Jitter 1.0 = the ceiling itself; 0.0 = half of it.
+        assert_eq!(backoff_delay(0, 1.0), Duration::from_secs(5));
+        assert_eq!(backoff_delay(0, 0.0), Duration::from_millis(2_500));
+        assert_eq!(backoff_delay(1, 1.0), Duration::from_secs(10));
+        assert_eq!(backoff_delay(2, 1.0), Duration::from_secs(20));
+        assert_eq!(backoff_delay(3, 1.0), Duration::from_secs(40));
+        assert_eq!(backoff_delay(4, 1.0), RECONNECT_CAP);
+        assert_eq!(backoff_delay(100, 1.0), RECONNECT_CAP);
+        assert_eq!(backoff_delay(100, 0.0), RECONNECT_CAP / 2);
+        for attempt in 0..8 {
+            let delay = backoff_delay(attempt, 0.5);
+            assert!(delay >= RECONNECT_BASE / 2 && delay <= RECONNECT_CAP);
+        }
+    }
+
+    #[test]
+    fn backoff_reset_returns_to_the_base_attempt() {
+        let mut backoff = Backoff::new();
+        let _ = backoff.next_delay();
+        let _ = backoff.next_delay();
+        assert_eq!(backoff.attempt, 2);
+        backoff.reset();
+        assert_eq!(backoff.attempt, 0);
+    }
+
+    fn event_text(sequence: u64) -> String {
+        format!(r#"{{"version":2,"type":"event","sequence":{sequence},"payload":{{}}}}"#)
+    }
+
+    #[tokio::test]
+    async fn lagged_live_events_emit_event_reset_before_the_next_event() {
+        // Capacity 2, five frames before the forwarder starts: the receiver
+        // lags and only sequences 4 and 5 survive in the ring.
+        let (event_tx, _) = tokio::sync::broadcast::channel::<(String, String)>(2);
+        let live_rx = event_tx.subscribe();
+        let (live_tx, mut out_rx) = mpsc::channel(8);
+        for sequence in 1..=5 {
+            event_tx
+                .send(("events".to_string(), event_text(sequence)))
+                .unwrap();
+        }
+        let task = tokio::spawn(forward_live_events(live_rx, live_tx));
+
+        let (kind, first) = out_rx.recv().await.expect("event-reset frame");
+        assert_eq!(kind, "events");
+        let reset: Value = serde_json::from_str(first.text().unwrap()).unwrap();
+        assert_eq!(reset["type"], "event-reset");
+        assert_eq!(reset["nextSequence"], 4);
+
+        let (_, second) = out_rx.recv().await.expect("retained event frame");
+        assert_eq!(
+            openbot_core::event_frame_sequence(second.text().unwrap()),
+            Some(4)
+        );
+
+        drop(event_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_events_without_lag_are_forwarded_without_a_reset() {
+        let (event_tx, _) = tokio::sync::broadcast::channel::<(String, String)>(8);
+        let live_rx = event_tx.subscribe();
+        let (live_tx, mut out_rx) = mpsc::channel(8);
+        let task = tokio::spawn(forward_live_events(live_rx, live_tx));
+        event_tx
+            .send(("events".to_string(), event_text(1)))
+            .unwrap();
+        let (_, frame) = out_rx.recv().await.expect("event frame");
+        assert_eq!(frame.text(), Some(event_text(1).as_str()));
+        drop(event_tx);
+        task.await.unwrap();
     }
 }

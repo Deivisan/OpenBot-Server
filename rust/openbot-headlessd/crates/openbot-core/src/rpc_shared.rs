@@ -713,7 +713,9 @@ pub fn db_connection(
     // half-built entry behind — at worst the entry is missing and the
     // connection is reopened below. (Same reasoning as
     // `lock_db_connection` for the connection itself.)
-    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(cached) = guard.get(db) {
         if let Ok(meta) = std::fs::metadata(db) {
             if cached.dev == meta.dev() && cached.ino == meta.ino() {
@@ -1864,7 +1866,10 @@ fn render_handoff_message(row: &Value, names: &HashMap<String, String>) -> Optio
     if let Some(attachments) = parsed.get("attachments").and_then(Value::as_array) {
         for attachment in attachments {
             let name = truncate_chars(
-                attachment.get("name").and_then(Value::as_str).unwrap_or("file"),
+                attachment
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("file"),
                 256,
             );
             let mime = truncate_chars(
@@ -1935,9 +1940,8 @@ fn render_provider_handoff(messages: &[HandoffMessage], has_older: bool) -> Opti
         }
     }
     // Spare budget expands the always-kept latest messages.
-    let mut spare = (HANDOFF_CHARACTERS - HEADER_CHARACTERS) as i64
-        - older_size as i64
-        - recent_size as i64;
+    let mut spare =
+        (HANDOFF_CHARACTERS - HEADER_CHARACTERS) as i64 - older_size as i64 - recent_size as i64;
     for message in &latest {
         let previous = kept.get(&message.id).cloned().unwrap_or_default();
         let previous_len = previous.chars().count();
@@ -3157,32 +3161,53 @@ pub async fn agent_models(ctx: &Ctx) -> Value {
 
 pub static UUID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub fn new_uuid() -> String {
-    fn next_rand(mut x: u64) -> u64 {
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+/// Fill `buf` from the OS RNG (`/dev/urandom`, the same source signal.rs
+/// uses for its nonces; no rand/getrandom dependency in this crate).
+/// Returns false when the OS source is unavailable, leaving `buf` untouched
+/// so callers can fall back instead of failing an id allocation.
+pub fn os_random_bytes(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    match std::fs::File::open("/dev/urandom") {
+        Ok(mut file) => file.read_exact(buf).is_ok(),
+        Err(_) => false,
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() ^ d.subsec_nanos() as u64).wrapping_mul(1_000_000_007))
-        .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    let seed = nanos
-        ^ ((std::process::id() as u64) << 32)
-        ^ UUID_COUNTER
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let a = next_rand(seed);
-    let b = next_rand(a ^ 0xA076_1D64_78BD_642F);
+}
+
+/// The one UUID generator for the workspace (CR-022): version-4 layout over
+/// OS-random bytes. Ids minted here double as unguessable handles (file
+/// transfers, request ids), so predictability matters, not just uniqueness.
+/// Only if `/dev/urandom` is unavailable does it degrade to the old
+/// time/pid/counter xorshift rather than panicking in an id allocation.
+pub fn new_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    if !os_random_bytes(&mut bytes) {
+        fn next_rand(mut x: u64) -> u64 {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_secs() ^ d.subsec_nanos() as u64).wrapping_mul(1_000_000_007))
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let seed = nanos
+            ^ ((std::process::id() as u64) << 32)
+            ^ UUID_COUNTER
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let a = next_rand(seed);
+        let b = next_rand(a ^ 0xA076_1D64_78BD_642F);
+        bytes[..8].copy_from_slice(&a.to_be_bytes());
+        bytes[8..].copy_from_slice(&b.to_be_bytes());
+    }
     // Version-4 layout: version nibble in group 3, variant bits in group 4.
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
     format!(
-        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-        (a >> 32) as u32,
-        ((a >> 16) & 0xFFFF) as u16,
-        ((a & 0x0FFF) | 0x4000) as u16,
-        (((b >> 48) & 0x3FFF) | 0x8000) as u16,
-        b & 0xFFFF_FFFF_FFFF
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
     )
 }
 
@@ -3268,6 +3293,27 @@ pub fn event_frame(payload: Value) -> Option<String> {
         "payload": payload,
     });
     serde_json::to_string(&frame).ok()
+}
+
+/// Sequence carried by an events-channel frame, when it is an `event` frame.
+pub fn event_frame_sequence(text: &str) -> Option<u64> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    if value.get("type")?.as_str()? != "event" {
+        return None;
+    }
+    value.get("sequence")?.as_u64()
+}
+
+/// The `event-reset` resync frame (same shape signal.rs sends for a fresh
+/// peer): tells the client the next event it sees carries `next_sequence`,
+/// so a gap the host knows about is signalled instead of fatal (CR-030).
+pub fn event_reset_frame(next_sequence: u64) -> String {
+    json!({
+        "version": 2,
+        "type": "event-reset",
+        "nextSequence": next_sequence,
+    })
+    .to_string()
 }
 
 // --- Chat persistence rows ---
@@ -3873,6 +3919,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn new_uuid_is_v4_shaped_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let id = new_uuid();
+            assert_eq!(id.len(), 36, "{id}");
+            assert_eq!(&id[14..15], "4", "version nibble: {id}");
+            assert!(
+                matches!(&id[19..20], "8" | "9" | "a" | "b"),
+                "variant bits: {id}"
+            );
+            assert!(seen.insert(id), "duplicate uuid");
+        }
+    }
+
+    #[test]
+    fn event_reset_frame_names_the_next_sequence() {
+        let reset: Value = serde_json::from_str(&event_reset_frame(42)).unwrap();
+        assert_eq!(reset["version"], 2);
+        assert_eq!(reset["type"], "event-reset");
+        assert_eq!(reset["nextSequence"], 42);
+        let frame = r#"{"version":2,"type":"event","sequence":7,"payload":{}}"#;
+        assert_eq!(event_frame_sequence(frame), Some(7));
+        assert_eq!(event_frame_sequence(&event_reset_frame(7)), None);
+    }
+
     const TYPED_SCHEMA: &str = "CREATE TABLE t (\
         i INTEGER, r REAL, txt TEXT, n TEXT, b BLOB);\
         INSERT INTO t VALUES (7, 1.5, 'hi', NULL, X'FF41');";
@@ -4016,12 +4088,8 @@ mod tests {
             SQLITE_WRITE_TIMEOUT,
         )
         .is_err());
-        let rows = sqlite_query_rows_sync(
-            &db,
-            "SELECT COUNT(*) AS n FROM t;",
-            SQLITE_READ_TIMEOUT,
-        )
-        .expect("count rows after failed tail");
+        let rows = sqlite_query_rows_sync(&db, "SELECT COUNT(*) AS n FROM t;", SQLITE_READ_TIMEOUT)
+            .expect("count rows after failed tail");
         assert_eq!(rows[0]["n"], json!(1));
         // A fresh BEGIN must succeed: the connection is out of the
         // abandoned transaction, not still inside it.
@@ -4050,12 +4118,8 @@ mod tests {
             SQLITE_WRITE_TIMEOUT,
         )
         .is_err());
-        let rows = sqlite_query_rows_sync(
-            &db,
-            "SELECT COUNT(*) AS n FROM t;",
-            SQLITE_READ_TIMEOUT,
-        )
-        .expect("count rows after unclosed transaction");
+        let rows = sqlite_query_rows_sync(&db, "SELECT COUNT(*) AS n FROM t;", SQLITE_READ_TIMEOUT)
+            .expect("count rows after unclosed transaction");
         assert_eq!(rows[0]["n"], json!(1));
         // A fresh BEGIN must succeed: the connection is out of the
         // abandoned transaction, not still inside it.
@@ -4083,12 +4147,8 @@ mod tests {
             SQLITE_WRITE_TIMEOUT,
         )
         .is_err());
-        let rows = sqlite_query_rows_sync(
-            &db,
-            "SELECT COUNT(*) AS n FROM t;",
-            SQLITE_READ_TIMEOUT,
-        )
-        .expect("count rows after unclosed transaction");
+        let rows = sqlite_query_rows_sync(&db, "SELECT COUNT(*) AS n FROM t;", SQLITE_READ_TIMEOUT)
+            .expect("count rows after unclosed transaction");
         assert_eq!(rows[0]["n"], json!(1));
         // A fresh BEGIN must succeed: the connection is out of the
         // abandoned transaction, not still inside it.
@@ -4118,12 +4178,8 @@ mod tests {
             SQLITE_WRITE_TIMEOUT,
         )
         .is_err());
-        let rows = sqlite_query_rows_sync(
-            &db,
-            "SELECT COUNT(*) AS n FROM t;",
-            SQLITE_READ_TIMEOUT,
-        )
-        .expect("count rows after failed script");
+        let rows = sqlite_query_rows_sync(&db, "SELECT COUNT(*) AS n FROM t;", SQLITE_READ_TIMEOUT)
+            .expect("count rows after failed script");
         assert_eq!(rows[0]["n"], json!(1));
         sqlite_exec_script_sync(
             &db,
@@ -4152,8 +4208,9 @@ mod tests {
         .join();
         assert!(panicked.is_err(), "poisoning thread panicked");
         assert!(conn.is_poisoned(), "mutex is poisoned");
-        let rows = sqlite_query_rows_sync(&db, "SELECT v FROM t WHERE id = 1;", SQLITE_READ_TIMEOUT)
-            .expect("query after poison");
+        let rows =
+            sqlite_query_rows_sync(&db, "SELECT v FROM t WHERE id = 1;", SQLITE_READ_TIMEOUT)
+                .expect("query after poison");
         assert_eq!(rows, vec![json!({"v": "a"})]);
 
         // Poison again, this time mid-transaction: recovery must roll
@@ -4163,7 +4220,9 @@ mod tests {
         // code does before opening its transaction.)
         let poisoner = Arc::clone(&conn);
         let panicked = std::thread::spawn(move || {
-            let guard = poisoner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = poisoner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'b');")
                 .expect("open transaction before panic");
