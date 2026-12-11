@@ -3,6 +3,7 @@ package teamapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -441,5 +442,60 @@ func TestSQLStoreTurnWrites(t *testing.T) {
 	}
 	if got, err := s.RequireAgent(ctx, "a1"); err != nil || got != "th1" {
 		t.Fatalf("agent thread = %q (%v), want th1", got, err)
+	}
+}
+
+// TestSQLStoreUTF16WireLimits pins the UTF-16 (JS .length) cuts on the
+// task error (2000), pin text (1000) and pin thread title (120): astral
+// runes count twice, so a rune-count cap would emit over-limit wire
+// strings (100 emoji = 100 runes but 200 units).
+func TestSQLStoreUTF16WireLimits(t *testing.T) {
+	sqlStore, db := sqlStoreFixture(t)
+	ctx := context.Background()
+	emoji := "\U0001F600"
+
+	if _, err := db.Exec(ctx, `UPDATE projection_agent_threads SET error = ? WHERE thread_id = 'th1'`,
+		strings.Repeat(emoji, 1100)); err != nil {
+		t.Fatalf("set task error: %v", err)
+	}
+	task, err := sqlStore.TaskRow(ctx, "a1", "th1")
+	if err != nil {
+		t.Fatalf("TaskRow: %v", err)
+	}
+	if task.Error == nil || *task.Error != strings.Repeat(emoji, 1000) {
+		got := "<nil>"
+		if task.Error != nil {
+			got = fmt.Sprintf("%d UTF-16 units", utf16Len(*task.Error))
+		}
+		t.Fatalf("task error = %s, want 1000 emoji (2000 UTF-16 units)", got)
+	}
+
+	if _, err := db.Exec(ctx, `UPDATE projection_threads SET title = ? WHERE thread_id = 'th1'`,
+		strings.Repeat(emoji, 100)); err != nil {
+		t.Fatalf("set thread title: %v", err)
+	}
+	msg, err := json.Marshal(map[string]any{"text": strings.Repeat(emoji, 600)})
+	if err != nil {
+		t.Fatalf("marshal message: %v", err)
+	}
+	if _, err := db.Exec(ctx, `UPDATE projection_thread_messages SET message_json = ? WHERE message_id = 'm2'`, string(msg)); err != nil {
+		t.Fatalf("set message text: %v", err)
+	}
+	if err := sqlStore.SetPin(ctx, "a1", "th1", "m2", true); err != nil {
+		t.Fatalf("SetPin: %v", err)
+	}
+	pins, err := sqlStore.ListPins(ctx, "a1")
+	if err != nil || len(pins) != 1 {
+		t.Fatalf("ListPins: %+v err=%v, want one pin", pins, err)
+	}
+	if pins[0].Text != strings.Repeat(emoji, 500) {
+		t.Fatalf("pin text = %d UTF-16 units, want 500 emoji (1000 units)", utf16Len(pins[0].Text))
+	}
+	if pins[0].ThreadTitle == nil || *pins[0].ThreadTitle != strings.Repeat(emoji, 60) {
+		got := "<nil>"
+		if pins[0].ThreadTitle != nil {
+			got = fmt.Sprintf("%d UTF-16 units", utf16Len(*pins[0].ThreadTitle))
+		}
+		t.Fatalf("pin thread title = %s, want 60 emoji (120 units)", got)
 	}
 }

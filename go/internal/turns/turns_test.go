@@ -2329,3 +2329,20 @@ func TestSendMessageToThreadWithFiles(t *testing.T) {
 		t.Fatalf("no user message on link thread %s", link.ThreadID)
 	}
 }
+
+// TestTaskTitleUTF16Cap pins the 120-unit (JS .length) title cap:
+// astral runes count twice, and a rune that would straddle the cap
+// is dropped whole rather than split.
+func TestTaskTitleUTF16Cap(t *testing.T) {
+	emoji := "\U0001F600"
+	if got := taskTitle(strings.Repeat(emoji, 100)); got != strings.Repeat(emoji, 60) {
+		t.Fatalf("taskTitle(100 emoji) = %q, want 60 emoji (120 UTF-16 units)", got)
+	}
+	// 119 ASCII units + one astral rune would reach 121: the emoji is cut.
+	if got, want := taskTitle(strings.Repeat("a", 119)+emoji), strings.Repeat("a", 119); got != want {
+		t.Fatalf("taskTitle(straddling emoji) = %q, want %q", got, want)
+	}
+	if got := taskTitle("  hello\nworld  "); got != "hello" {
+		t.Fatalf("taskTitle(first line) = %q, want hello", got)
+	}
+}

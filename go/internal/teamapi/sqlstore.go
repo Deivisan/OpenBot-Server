@@ -255,7 +255,7 @@ func taskFromRow(row map[string]any, activeTurnID *string, pending bool) Task {
 	archivedAt := rowString(row, "archived_at")
 	var closedAt *string
 	if archivedAt != "" {
-		closed := truncateChars(archivedAt, 160)
+		closed := truncateUTF16(archivedAt, 160)
 		closedAt = &closed
 	}
 	state := "idle"
@@ -274,7 +274,7 @@ func taskFromRow(row map[string]any, activeTurnID *string, pending bool) Task {
 	}
 	var taskErr *string
 	if errText := rowString(row, "error"); errText != "" {
-		value := truncateChars(errText, 2000)
+		value := truncateUTF16(errText, 2000)
 		taskErr = &value
 	}
 	return Task{
@@ -290,8 +290,8 @@ func taskFromRow(row map[string]any, activeTurnID *string, pending bool) Task {
 		Progress:       nil,
 		Error:          taskErr,
 		QueuedMessages: []any{},
-		CreatedAt:      truncateChars(rowString(row, "created_at"), 160),
-		UpdatedAt:      truncateChars(rowString(row, "updated_at"), 160),
+		CreatedAt:      truncateUTF16(rowString(row, "created_at"), 160),
+		UpdatedAt:      truncateUTF16(rowString(row, "updated_at"), 160),
 		ClosedAt:       closedAt,
 	}
 }
@@ -1349,6 +1349,7 @@ func (s *SQLStore) ListPins(ctx context.Context, agentID string) ([]Pin, error) 
 		}
 		var threadTitle *string
 		if title := rowString(row, "title"); title != "" {
+			title = truncateUTF16(title, 120)
 			threadTitle = &title
 		}
 		pins = append(pins, Pin{
@@ -1361,7 +1362,7 @@ func (s *SQLStore) ListPins(ctx context.Context, agentID string) ([]Pin, error) 
 			Sender:        nil,
 			SenderAgentID: nil,
 			CreatedAt:     rowString(row, "created_at"),
-			Text:          truncateChars(text, 1000),
+			Text:          truncateUTF16(text, 1000),
 		})
 	}
 	return pins, nil

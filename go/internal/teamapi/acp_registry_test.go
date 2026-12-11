@@ -633,3 +633,34 @@ func TestACPRegistryCapabilityAnnouncedOnlyWhenWired(t *testing.T) {
 		t.Fatalf("capabilities %v missing %s", f.router.Capabilities(), ACPRegistryCapability)
 	}
 }
+
+// TestACPRegistryUTF16Limits pins the UTF-16 cuts on the registry op
+// error message (2048 units) and on the catalog-derived agent name
+// (80 units): astral runes count twice, so rune-count cuts would
+// leave over-limit strings.
+func TestACPRegistryUTF16Limits(t *testing.T) {
+	emoji := "\U0001F600"
+	if got := acpRegistryOpError(errors.New(strings.Repeat(emoji, 2000)), nil); got.Message != strings.Repeat(emoji, 1024) {
+		t.Fatalf("op error message = %d UTF-16 units, want 1024 emoji (2048 units)", utf16Len(got.Message))
+	}
+
+	f := newACPRegistryFixture(t)
+	f.catalog.agents[0].Name = strings.Repeat(emoji, 100)
+	res := acpRegistryDispatch(t, f.router, ACPRegistryInstallRoute,
+		`{"registryId":"demo-agent","customAgentId":"my-demo"}`)
+	if res.Status != 200 {
+		t.Fatalf("install status = %d (body %v)", res.Status, res.Body)
+	}
+	body, ok := res.Body.(map[string]any)
+	if !ok {
+		t.Fatalf("install body type %T", res.Body)
+	}
+	agents, ok := body["agents"].([]map[string]any)
+	if !ok || len(agents) != 1 {
+		t.Fatalf("agents = %v, want 1 agent", body["agents"])
+	}
+	if agents[0]["name"] != strings.Repeat(emoji, 40) {
+		name, _ := agents[0]["name"].(string)
+		t.Fatalf("agent name = %d UTF-16 units, want 40 emoji (80 units)", utf16Len(name))
+	}
+}

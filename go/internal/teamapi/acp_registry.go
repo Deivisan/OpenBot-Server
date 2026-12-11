@@ -361,7 +361,7 @@ func acpRegistryOpError(err error, secrets []string) *Error {
 		message = acpRegistryInstallFailedText
 	}
 	if utf16Len(message) > 2048 {
-		message = string([]rune(message)[:2048])
+		message = truncateUTF16(message, 2048)
 	}
 	return acpRegistryErr(message)
 }
@@ -710,9 +710,7 @@ func (s *acpRegistryService) installInner(ctx context.Context, op *acpRegistryOp
 		if name == "" {
 			name = entry.ID
 		}
-		if runes := []rune(name); len(runes) > 80 {
-			name = string(runes[:80])
-		}
+		name = truncateUTF16(name, 80)
 	}
 	envInputs := make([]ACPRegistryEnvInput, 0, len(prepared.Env))
 	envNames := make([]string, 0, len(prepared.Env))

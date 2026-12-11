@@ -529,13 +529,21 @@ func newUUID() string {
 }
 
 // taskTitle is the task title for opening text: its first line, 120
-// runes (the Rust `start` title rule).
+// UTF-16 units (the wire limit, JS .length: astral runes count twice,
+// so a 120-rune cap could still emit an over-limit title).
 func taskTitle(text string) string {
 	first := strings.SplitN(text, "\n", 2)[0]
 	first = strings.TrimSpace(first)
-	runes := []rune(first)
-	if len(runes) > 120 {
-		return string(runes[:120])
+	units := 0
+	for byteIdx, r := range first {
+		width := 1
+		if r > 0xFFFF {
+			width = 2
+		}
+		if units+width > 120 {
+			return first[:byteIdx]
+		}
+		units += width
 	}
 	return first
 }
