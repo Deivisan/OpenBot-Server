@@ -1,13 +1,25 @@
-# Per-crate dispatch for round 3 of the Rust port (branch `rust`).
+# Per-crate build for round 3 of the Rust port (branch `rust`).
 #
 # The full `ci.yml` rust job builds the whole workspace at once; a single
 # `openbot-rpc` rustc peaks at ~14 GiB RSS (2026-12-08 measurement) and the
 # default runner has been OOM-killed before (run 48073753175). This workflow
-# compiles/tests ONE crate per dispatch so a failure can be attributed
-# exactly, and so `openbot-rpc` can run with `codegen-units=1`.
+# compiles/tests ONE crate per run so a failure can be attributed exactly,
+# and so `openbot-rpc` can run with `codegen-units=1`.
 #
-# Dispatch: `gh workflow run rust-crate.yml --ref rust -f crate=<name> -f mode=<check|test>`
-# One dispatch at a time, sequentially; never parallelize.
+# How to run ONE crate (sequentially, never parallelize):
+#   git commit --allow-empty -m "ci(rust): build <crate> [crate:<crate>] [mode:test]"
+#   git push   # push to `rust` triggers this workflow; wait for it to finish
+#              # before pushing the next marker commit.
+#
+# Why push, not workflow_dispatch: GitHub only registers manually
+# dispatchable workflows from the DEFAULT branch, and this file exists
+# only on `rust` (dispatch returns HTTP 404 "workflow not found on the
+# default branch"). The `workflow_dispatch` trigger is kept so that, if
+# this file ever lands on the default branch, it becomes dispatchable
+# there too (`gh workflow run rust-crate.yml --ref rust -f crate=...`).
+# Until then, push markers are the trigger. Pushes without a `[crate:]`
+# marker are skipped (job-level `if`), so ordinary commits on `rust`
+# never run this workflow.
 name: rust-crate
 
 on:
@@ -35,10 +47,15 @@ on:
         options:
           - check
           - test
+  push:
+    branches: [rust]
 
 jobs:
   crate:
-    name: ${{ inputs.crate }} (${{ inputs.mode }})
+    name: per-crate build
+    # Pushes without a [crate:] marker (i.e. every ordinary commit on
+    # `rust`) skip this job entirely; dispatches always run.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[crate:'))
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -54,6 +71,26 @@ jobs:
         working-directory: rust/openbot-headlessd
     steps:
       - uses: actions/checkout@v4
+
+      # Resolve crate/mode: from dispatch inputs, or from the head commit
+      # message markers `[crate:<name>]` and `[mode:<check|test>]`
+      # (mode defaults to `check` when the marker is absent).
+      - name: resolve crate and mode
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            crate="${{ inputs.crate }}"
+            mode="${{ inputs.mode }}"
+          else
+            msg=$(git log -1 --format=%B)
+            crate=$(printf '%s' "$msg" | grep -oE '\[crate:[a-z0-9-]+\]' | head -n 1 | sed 's/^\[crate://; s/\]$//')
+            mode=$(printf '%s' "$msg" | grep -oE '\[mode:(check|test)\]' | head -n 1 | sed 's/^\[mode://; s/\]$//')
+            [ -n "$crate" ] || { echo "::error::no [crate:...] marker in head commit message"; exit 1; }
+            [ -n "$mode" ] || mode=check
+          fi
+          echo "crate=$crate" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "building crate=$crate mode=$mode"
 
       - name: toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -71,16 +108,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y lld
 
       - name: check
-        if: inputs.mode == 'check' && inputs.crate != 'workspace-fmt-clippy' && inputs.crate != 'openbot-rpc'
+        if: steps.resolve.outputs.mode == 'check' && steps.resolve.outputs.crate != 'workspace-fmt-clippy' && steps.resolve.outputs.crate != 'openbot-rpc'
         run: |
           start=$(date +%s)
-          cargo check -p ${{ inputs.crate }}
+          cargo check -p ${{ steps.resolve.outputs.crate }}
           echo "check_seconds=$(( $(date +%s) - start ))"
 
       # openbot-rpc is the memory hog: one rustc, one codegen unit, so the
       # peak RSS stays near a single unit instead of summing across units.
       - name: check (openbot-rpc, codegen-units=1)
-        if: inputs.mode == 'check' && inputs.crate == 'openbot-rpc'
+        if: steps.resolve.outputs.mode == 'check' && steps.resolve.outputs.crate == 'openbot-rpc'
         env:
           CARGO_PROFILE_DEV_CODEGEN_UNITS: "1"
         run: |
@@ -89,16 +126,16 @@ jobs:
           echo "check_seconds=$(( $(date +%s) - start ))"
 
       - name: test
-        if: inputs.mode == 'test' && inputs.crate != 'workspace-fmt-clippy' && inputs.crate != 'openbot-rpc'
+        if: steps.resolve.outputs.mode == 'test' && steps.resolve.outputs.crate != 'workspace-fmt-clippy' && steps.resolve.outputs.crate != 'openbot-rpc'
         run: |
           start=$(date +%s)
-          cargo test -p ${{ inputs.crate }}
+          cargo test -p ${{ steps.resolve.outputs.crate }}
           echo "test_seconds=$(( $(date +%s) - start ))"
 
       # Same OOM reasoning as the rpc check above: the test build compiles
       # the same crate, so it gets the same single codegen unit.
       - name: test (openbot-rpc, codegen-units=1)
-        if: inputs.mode == 'test' && inputs.crate == 'openbot-rpc'
+        if: steps.resolve.outputs.mode == 'test' && steps.resolve.outputs.crate == 'openbot-rpc'
         env:
           CARGO_PROFILE_DEV_CODEGEN_UNITS: "1"
         run: |
@@ -107,9 +144,9 @@ jobs:
           echo "test_seconds=$(( $(date +%s) - start ))"
 
       - name: fmt
-        if: inputs.crate == 'workspace-fmt-clippy'
+        if: steps.resolve.outputs.crate == 'workspace-fmt-clippy'
         run: cargo fmt --all -- --check
 
       - name: clippy
-        if: inputs.crate == 'workspace-fmt-clippy'
+        if: steps.resolve.outputs.crate == 'workspace-fmt-clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
