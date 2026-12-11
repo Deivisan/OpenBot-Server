@@ -2530,6 +2530,13 @@ async fn harness_crud_extras(
                     == vec![Some(0), Some(10), Some(20), Some(40)]
             })
     }
+    fn enabled_true_ok(body: &Value) -> bool {
+        body.get("enabled").and_then(Value::as_bool) == Some(true)
+    }
+    fn memory_review_interval_10_ok(body: &Value) -> bool {
+        body.get("interval").and_then(Value::as_u64) == Some(10)
+            && memory_review_choices_ok(body)
+    }
     fn shared_tables_empty(body: &Value) -> bool {
         body.as_array().is_some_and(|tables| tables.is_empty())
     }
@@ -3004,7 +3011,7 @@ async fn harness_crud_extras(
             body: json!({"enabled": true}),
             status: 200,
             key: "enabled",
-            extra: None,
+            extra: Some(enabled_true_ok),
         },
         RouteCheck {
             name: "extras-memory-review",
@@ -3022,7 +3029,7 @@ async fn harness_crud_extras(
             body: json!({"interval": 10}),
             status: 200,
             key: "interval",
-            extra: Some(memory_review_choices_ok),
+            extra: Some(memory_review_interval_10_ok),
         },
         RouteCheck {
             name: "extras-claude-user-setup",
@@ -3040,7 +3047,7 @@ async fn harness_crud_extras(
             body: json!({"enabled": true}),
             status: 200,
             key: "enabled",
-            extra: None,
+            extra: Some(enabled_true_ok),
         },
         RouteCheck {
             name: "extras-shared-tables-list",
