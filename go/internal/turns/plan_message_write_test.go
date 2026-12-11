@@ -6,6 +6,60 @@ import (
 	"testing"
 )
 
+// TestPersistPlanMessageNotifiesPerChange pins the live-visibility
+// contract (device bug 2026-12-11): a changed checklist upserts and
+// fires ONE sync notify so peers reload the page mid-turn and watch
+// items flip one by one; an identical re-write (Rodin repeats pending
+// updates) is deduped — no upsert, no notify. The dedupe entry is
+// dropped when the turn finishes.
+func TestPersistPlanMessageNotifiesPerChange(t *testing.T) {
+	s := testStore(t)
+	d, _ := newTestDriver(t, s, "")
+	notifies := 0
+	d.AttachSyncMessageAppendedHook(func(agentID string) { notifies++ })
+	rec := &turnRecord{id: "turn-plan-live", agentID: "a1", threadID: "th-plan-live"}
+
+	stepsOpen := []AgentEventsPlanStep{
+		{Text: "Preparar", Status: "completed"},
+		{Text: "Executar", Status: "inProgress"},
+	}
+	d.persistPlanMessage(rec, stepsOpen)
+	d.persistPlanMessage(rec, stepsOpen) // identical: deduped
+	if notifies != 1 {
+		t.Fatalf("notifies after duplicate writes = %d, want 1", notifies)
+	}
+	stepsDone := []AgentEventsPlanStep{
+		{Text: "Preparar", Status: "completed"},
+		{Text: "Executar", Status: "completed"},
+	}
+	d.persistPlanMessage(rec, stepsDone)
+	if notifies != 2 {
+		t.Fatalf("notifies after change = %d, want 2", notifies)
+	}
+	rows, err := s.ListMessages(context.Background(), "th-plan-live", nil, 10)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	found := false
+	for _, row := range rows {
+		if row.MessageID == "turn-plan-live:plan" {
+			found = true
+			if !strings.Contains(row.MessageJSON, "- [x] Executar") {
+				t.Fatalf("plan row = %s, want latest checklist", row.MessageJSON)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("plan row missing after writes: %v", rows)
+	}
+	// Turn finish drops the dedupe entry: the same text writes again.
+	d.NoteAgentEventsFinalTurnFinished(rec, StatusCompleted)
+	d.persistPlanMessage(rec, stepsDone)
+	if notifies != 3 {
+		t.Fatalf("notifies after finish+rewrite = %d, want 3", notifies)
+	}
+}
+
 func TestAgentEventsConversationPlanText(t *testing.T) {
 	got := AgentEventsConversationPlanText([]AgentEventsPlanStep{
 		{Text: "Preparar", Status: "completed"},

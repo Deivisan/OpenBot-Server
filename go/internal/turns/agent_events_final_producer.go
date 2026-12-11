@@ -212,6 +212,7 @@ type agentEventsFinalState struct {
 	planLive         bool
 	recorder         teamapi.AgentEventsFinalUsageRecorder
 	failedTurns      map[string]string // agentID -> latest failed turnID
+	planTexts        map[string]string // turnID -> last persisted plan text (persistPlanMessage dedupe)
 	lastStatus       string            // last finished non-quiet turn status
 	lastTurnID       string            // last finished non-quiet turn id
 	// Agent probe latch for /v1/status (Rust semantics:
@@ -385,6 +386,9 @@ func (d *Driver) NoteAgentEventsFinalTurnFinished(rec *turnRecord, status string
 		st.failedTurns[rec.agentID] = rec.id
 	} else {
 		delete(st.failedTurns, rec.agentID)
+	}
+	if st.planTexts != nil {
+		delete(st.planTexts, rec.id)
 	}
 	st.lastStatus = string(status)
 	st.lastTurnID = rec.id

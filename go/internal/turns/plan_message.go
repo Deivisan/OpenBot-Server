@@ -31,6 +31,17 @@ func AgentEventsConversationPlanText(steps []AgentEventsPlanStep) string {
 // task list in the chat (Bun #applyPlan parity). It rides an optional
 // store method so the Store interface (and its fakes) stay unchanged;
 // a store without it is a no-op (e.g. minimal test doubles).
+//
+// Live visibility (device bug 2026-12-11): the app only learns about
+// the row through the sync flush, so a successful upsert must
+// notifySyncMessageAppended or peers see the plan for the first time
+// at turn-completed — every item already checked, all at once.
+// Identical re-writes (Rodin emits many pending updates with the same
+// todos) are deduped by text, mirroring Bun's conversation-signature
+// gate, so the flush fires once per actual checklist change and items
+// flip one by one. The in-place upsert keeps the row at a fixed
+// position, so the page reload the notify triggers preserves the
+// app's scroll anchor instead of jumping to the top.
 func (d *Driver) persistPlanMessage(rec *turnRecord, steps []AgentEventsPlanStep) {
 	if d == nil || d.store == nil || rec == nil || rec.quiet {
 		return
@@ -45,14 +56,23 @@ func (d *Driver) persistPlanMessage(rec *turnRecord, steps []AgentEventsPlanStep
 	if !ok {
 		return
 	}
+	st := d.agentEventsFinalState()
+	st.mu.Lock()
+	if st.planTexts == nil {
+		st.planTexts = map[string]string{}
+	}
+	prev, seen := st.planTexts[rec.id]
+	st.mu.Unlock()
+	if seen && prev == text {
+		return
+	}
 	messageID := rec.id + ":plan"
 	if err := writer.UpsertPlanMessage(context.Background(), rec.threadID, messageID, rec.id, text); err != nil {
 		d.log("turns: upsert plan agent=%s turn=%s: %v", rec.agentID, rec.id, err)
 		return
 	}
-	// No notifySyncMessageAppended here: the sync contract is at most
-	// two flushes per turn (user message + answer), and todowrite can
-	// update mid-turn many times — notifying per update floods peers
-	// with conversation-meta/log flushes and makes the chat reload and
-	// jump. The row is served on the next page refresh (turn-completed).
+	st.mu.Lock()
+	st.planTexts[rec.id] = text
+	st.mu.Unlock()
+	d.notifySyncMessageAppended(rec.agentID)
 }

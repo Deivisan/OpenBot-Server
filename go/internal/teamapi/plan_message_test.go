@@ -22,9 +22,27 @@ func TestPlanMessageUpsertAndProjection(t *testing.T) {
 	if err := sqlStore.UpsertPlanMessage(ctx, threadID, msgID, turnID, first); err != nil {
 		t.Fatalf("upsert plan 1: %v", err)
 	}
+	planPos := func() (ordinal int64, createdAt string, seq int64) {
+		rows, err := sqlStore.db.Query(ctx,
+			"SELECT ordinal, created_at, last_event_sequence FROM projection_thread_messages WHERE thread_id = ? AND message_id = ?",
+			threadID, msgID)
+		if err != nil || len(rows) == 0 {
+			t.Fatalf("plan position query: err=%v rows=%d", err, len(rows))
+		}
+		return rowInt(rows[0], "ordinal"), rowString(rows[0], "created_at"), rowInt(rows[0], "last_event_sequence")
+	}
+	ord1, created1, seq1 := planPos()
 	latest := "- [x] Preparar\n- [x] Executar"
 	if err := sqlStore.UpsertPlanMessage(ctx, threadID, msgID, turnID, latest); err != nil {
 		t.Fatalf("upsert plan 2: %v", err)
+	}
+	// In-place update (device bug 2026-12-11): the row keeps its
+	// position so the app's scroll anchor survives the reload; only
+	// the text and the thread revision move.
+	if ord2, created2, seq2 := planPos(); ord2 != ord1 || created2 != created1 {
+		t.Fatalf("plan row moved: ordinal %d->%d created_at %q->%q", ord1, ord2, created1, created2)
+	} else if seq2 <= seq1 {
+		t.Fatalf("plan revision did not bump: %d -> %d", seq1, seq2)
 	}
 
 	rows, err := sqlStore.ListMessages(ctx, threadID, nil, 50)
