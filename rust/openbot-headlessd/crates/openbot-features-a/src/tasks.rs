@@ -380,7 +380,7 @@ async fn dispatch_task_message(
         // A queued post for an agent that does not exist would 202 and
         // then die inside the worker; reject it here (same guard as the
         // messages route).
-        if !agent_exists(ctx, agent_id).await {
+        if !agent_exists(ctx, agent_id).await? {
             return Err(RpcError::new("not_found", "agent not found", 404));
         }
         let entry = build_queued_entry(ctx, agent_id, message_body)?;

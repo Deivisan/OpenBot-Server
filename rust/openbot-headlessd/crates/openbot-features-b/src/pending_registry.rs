@@ -178,7 +178,7 @@ pub async fn read_approval(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .filter(|id| is_identifier(id))
         .ok_or_else(|| invalid_request("agentId must be an identifier"))?;
-    if !agent_exists(ctx, agent_id).await {
+    if !agent_exists(ctx, agent_id).await? {
         return Err(RpcError::new("agent_not_found", "agent not found", 404));
     }
     let request_id = object

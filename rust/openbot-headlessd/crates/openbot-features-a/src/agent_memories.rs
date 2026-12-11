@@ -108,7 +108,7 @@ fn optional_after(body: &Value) -> Result<Option<String>, RpcError> {
 /// 404 `agent_not_found`, the answer every route of the codec gives for an
 /// unknown agent (`listAgents().some(...)` in the Bun route).
 async fn require_agent_exists(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
-    if agent_exists(ctx, agent_id).await {
+    if agent_exists(ctx, agent_id).await? {
         Ok(())
     } else {
         Err(RpcError::new("agent_not_found", "agent not found", 404))

@@ -1175,7 +1175,7 @@ async fn dispatch_part1(
             } else {
                 // A queued post for an agent that does not exist would 202 and
                 // then die inside the worker; reject it here.
-                if !agent_exists(ctx, agent_id).await {
+                if !agent_exists(ctx, agent_id).await? {
                     return Err(RpcError::new("not_found", "agent not found", 404));
                 }
                 let entry = build_queued_entry(ctx, agent_id, &body)?;
@@ -6192,7 +6192,7 @@ async fn session_settings_agent_id(ctx: &Ctx, body: &Value) -> Result<String, Rp
         .filter(|id| is_identifier(id))
         .ok_or_else(|| invalid_request("agentId is required"))?
         .to_string();
-    if !agent_exists(ctx, &agent_id).await {
+    if !agent_exists(ctx, &agent_id).await? {
         return Err(RpcError::new("agent_not_found", "agent not found", 404));
     }
     Ok(agent_id)

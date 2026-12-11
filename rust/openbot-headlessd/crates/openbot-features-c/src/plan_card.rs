@@ -41,7 +41,7 @@ fn required_agent_id(body: &Value) -> Result<String, RpcError> {
 
 /// Unknown agent is a 404 (the codec route answers only for a listed agent).
 async fn require_known_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
-    if agent_exists(ctx, agent_id).await {
+    if agent_exists(ctx, agent_id).await? {
         Ok(())
     } else {
         Err(RpcError::new("agent_not_found", "agent not found", 404))

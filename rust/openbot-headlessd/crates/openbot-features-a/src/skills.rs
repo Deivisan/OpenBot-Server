@@ -647,7 +647,7 @@ fn list_installed(workspace: &Path) -> Vec<Value> {
 pub async fn list(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     require_object(body, "skills list")?;
     let agent_id = agent_id_field(body)?;
-    if !agent_exists(ctx, &agent_id).await {
+    if !agent_exists(ctx, &agent_id).await? {
         return Err(not_found("agent not found"));
     }
     Ok(Value::Array(list_installed(&agent_workspace(
@@ -711,7 +711,7 @@ pub async fn install(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             return Err(invalid_request("replaceModified must be a boolean"));
         }
     }
-    if !agent_exists(ctx, &agent_id).await {
+    if !agent_exists(ctx, &agent_id).await? {
         return Err(not_found("agent not found"));
     }
     let workspace = agent_workspace(ctx, &agent_id);
@@ -803,7 +803,7 @@ pub async fn uninstall(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             return Err(invalid_request("removeModified must be a boolean"));
         }
     }
-    if !agent_exists(ctx, &agent_id).await {
+    if !agent_exists(ctx, &agent_id).await? {
         return Err(not_found("agent not found"));
     }
     let workspace = agent_workspace(ctx, &agent_id);
@@ -830,7 +830,7 @@ pub async fn set_enabled(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         Some(Value::Bool(enabled)) => *enabled,
         _ => return Err(invalid_request("enabled must be a boolean")),
     };
-    if !agent_exists(ctx, &agent_id).await {
+    if !agent_exists(ctx, &agent_id).await? {
         return Err(not_found("agent not found"));
     }
     let workspace = agent_workspace(ctx, &agent_id);
@@ -1053,7 +1053,7 @@ pub async fn learning_save(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         Some(id) if is_identifier(id) => id.to_string(),
         _ => return Err(invalid_request("messageId must be an identifier")),
     };
-    if !agent_exists(ctx, &agent_id).await {
+    if !agent_exists(ctx, &agent_id).await? {
         return Err(not_found("agent not found"));
     }
     let now = std::time::SystemTime::now()

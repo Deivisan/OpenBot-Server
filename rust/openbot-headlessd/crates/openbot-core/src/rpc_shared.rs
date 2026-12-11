@@ -862,21 +862,25 @@ pub async fn sqlite_exec_with_tail(
     }
 }
 
-pub async fn agent_exists(ctx: &Ctx, agent_id: &str) -> bool {
-    sqlite_json_rows(
+/// Whether `agent_id` is a listed agent. A database failure is a 500
+/// (`host_error`), never a "not found": every caller turns `false` into
+/// a 404, so swallowing the error here would report an existing agent
+/// as missing whenever the database is unavailable.
+pub async fn agent_exists(ctx: &Ctx, agent_id: &str) -> Result<bool, RpcError> {
+    let rows = sqlite_json_rows(
         ctx,
         &format!(
             "SELECT COUNT(*) AS found FROM projection_agents WHERE agent_id = {agent};",
             agent = sql_lit(agent_id)
         ),
     )
-    .await
-    .unwrap_or_default()
-    .first()
-    .and_then(|row| row.get("found"))
-    .and_then(Value::as_i64)
-    .unwrap_or(0)
-        > 0
+    .await?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.get("found"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        > 0)
 }
 
 pub fn routine_wire(row: &Value) -> Option<Value> {
@@ -952,8 +956,7 @@ pub async fn load_routine_row(
             agent = sql_lit(agent_id),
         ),
     )
-    .await
-    .unwrap_or_default();
+    .await?;
     rows.first()
         .and_then(routine_wire)
         .ok_or_else(|| RpcError::new("not_found", "routine not found", 404))

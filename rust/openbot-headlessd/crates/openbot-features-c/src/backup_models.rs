@@ -241,7 +241,7 @@ fn body_agent_id(body: &Value) -> Result<String, RpcError> {
 }
 
 async fn agent_or_404(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
-    if agent_exists(ctx, agent_id).await {
+    if agent_exists(ctx, agent_id).await? {
         Ok(())
     } else {
         Err(RpcError::new("not_found", "agent not found", 404))

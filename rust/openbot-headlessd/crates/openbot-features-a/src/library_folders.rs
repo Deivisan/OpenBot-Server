@@ -813,7 +813,7 @@ pub async fn actions(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     }
     let mut verified: BTreeSet<String> = BTreeSet::new();
     for agent_id in referenced {
-        if !agent_exists(ctx, &agent_id).await {
+        if !agent_exists(ctx, &agent_id).await? {
             return Err(RpcError::new("not_found", "agent not found", 404));
         }
         verified.insert(agent_id);

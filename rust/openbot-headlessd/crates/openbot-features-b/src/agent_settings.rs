@@ -504,7 +504,7 @@ pub async fn agent_defaults_choice(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
 
 /// Unknown agent is a 404 on the per-agent app routes (Bun `requireAgent`).
 async fn require_known_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
-    if agent_exists(ctx, agent_id).await {
+    if agent_exists(ctx, agent_id).await? {
         Ok(())
     } else {
         Err(RpcError::new("agent_not_found", "agent not found", 404))
@@ -741,8 +741,7 @@ pub async fn routine_check_script_remove(ctx: &Ctx, body: &Value) -> Result<Valu
             agent = sql_lit(&agent_id),
         ),
     )
-    .await
-    .unwrap_or_default();
+    .await?;
     if rows.is_empty() {
         return Err(RpcError::new("not_found", "routine not found", 404));
     }
@@ -774,8 +773,7 @@ pub async fn channel_picture(
             id = sql_lit(&channel_id),
         ),
     )
-    .await
-    .unwrap_or_default();
+    .await?;
     if rows.is_empty() {
         return Err(RpcError::new("not_found", "channel not found", 404));
     }
@@ -1655,6 +1653,78 @@ mod tests {
             frame["error"]["message"], "direct messages are unavailable on this host",
             "{frame}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing database is a 500 `host_error`, never a 404: without
+    /// `openbot.db` the read fails outright (`sqlite_json_rows` reports
+    /// "database unavailable"), and no handler may translate that into
+    /// "agent/routine/channel not found".
+    #[tokio::test]
+    async fn db_unavailable_is_host_error_not_404() {
+        let dir = scratch("agent-settings-db-unavailable");
+        // No fixture: there is no openbot.db at all in the scratch dir.
+        let ctx = ctx_for(&dir);
+        let assert_host_error = |frame: &Value| {
+            assert_eq!(frame["error"]["code"], "host_error", "{frame}");
+            assert_eq!(frame["error"]["status"], 500, "{frame}");
+            assert_eq!(frame["error"]["message"], "database unavailable", "{frame}");
+        };
+
+        // Agent gate (`agent_exists`): new-chat and media read.
+        assert_host_error(
+            &rpc(
+                &ctx,
+                "/v1/admin/agents/new-chat",
+                json!({"agentId": "agent-1"}),
+            )
+            .await,
+        );
+        assert_host_error(
+            &rpc(
+                &ctx,
+                "/v1/agent-approvals/media/read",
+                json!({"agentId": "agent-1", "requestId": "req-1"}),
+            )
+            .await,
+        );
+
+        // Routine lookup after the agent gate.
+        assert_host_error(
+            &rpc(
+                &ctx,
+                "/v1/routine-check-scripts/remove",
+                json!({"agentId": "agent-1", "routineId": "routine-1"}),
+            )
+            .await,
+        );
+
+        // Channel lookup.
+        assert_host_error(
+            &rpc_method(&ctx, "GET", "/v1/channels/image?channelId=c-1", json!({})).await,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The routine lookup itself must surface a DB failure: with the
+    /// agent present but no `projection_agent_routines` table, the
+    /// remove route answers 500 `host_error`, not 404 "routine not
+    /// found" (the agent gate passes, so only the routine query can
+    /// fail here).
+    #[tokio::test]
+    async fn routine_check_script_remove_db_error_after_agent_check() {
+        let dir = scratch("agent-settings-routine-db-error");
+        fixture_db(&dir);
+        let ctx = ctx_for(&dir);
+        let frame = rpc(
+            &ctx,
+            "/v1/routine-check-scripts/remove",
+            json!({"agentId": "agent-1", "routineId": "routine-1"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "host_error", "{frame}");
+        assert_eq!(frame["error"]["status"], 500, "{frame}");
+        assert_eq!(frame["error"]["message"], "database unavailable", "{frame}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
