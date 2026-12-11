@@ -142,7 +142,7 @@ type agentSettings2Service struct {
 }
 
 func errAgentSettings2Unsupported() error {
-	return errUnsupported("agent settings are not available on this host")
+	return errUnsupported("Agent settings are not supported by this connection.")
 }
 
 func (s *agentSettings2Service) requireModel() error {

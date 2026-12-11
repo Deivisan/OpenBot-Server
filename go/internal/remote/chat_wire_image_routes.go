@@ -100,7 +100,7 @@ const chatWireChannelImageMaxBytes = 512 * 1024
 // REF-side refusals (Bun texts; teamapi's equivalents are unexported
 // there, and the 404 shape mirrors the Router's unmatched answer).
 var (
-	chatWirePictureUnmatched = &teamapi.Error{Code: "not_found", Message: "route not found", Status: 404}
+	chatWirePictureUnmatched = &teamapi.Error{Code: "not_found", Message: "Route not found.", Status: 404}
 	chatWireChannelsNo       = &teamapi.Error{Code: "unsupported", Message: "Channel chats are not supported by this connection.", Status: 400}
 	chatWireImageBytesBad    = &teamapi.Error{Code: "invalid_request", Message: "Choose a valid PNG, JPEG, or WebP image up to 512 KB.", Status: 400}
 	chatWireImageTooLarge    = &teamapi.Error{Code: "invalid_request", Message: "Attachment exceeds the 100 MB limit.", Status: 413}

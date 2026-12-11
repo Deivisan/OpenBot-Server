@@ -148,7 +148,7 @@ func retryTurn(store Store, driver TurnRetryDriver, withModel bool) Handler {
 			return Result{}, err
 		}
 		if driver == nil {
-			return Result{}, errUnsupported("turn retry is not served by this host")
+			return Result{}, errUnsupported("This server cannot retry a turn. Update OpenBot on the server.")
 		}
 		if err := driver.RetryTurn(ctx, agentID, turnID, model); err != nil {
 			if rpcErr, ok := err.(*Error); ok {

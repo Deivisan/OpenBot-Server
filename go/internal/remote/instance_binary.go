@@ -214,7 +214,7 @@ func instanceBinaryInvalid(message string) *teamapi.Error {
 }
 
 func instanceBinaryAdminRequired() *teamapi.Error {
-	return &teamapi.Error{Code: "admin_required", Message: "admin required", Status: 403}
+	return &teamapi.Error{Code: "admin_required", Message: "Administrator access is required.", Status: 403}
 }
 
 func instanceBinaryNotFile() *teamapi.Error {

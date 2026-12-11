@@ -339,7 +339,7 @@ func (s *routExtService) routExtRunPlaceList(ctx context.Context, req Request) (
 		return Result{}, err
 	}
 	if s.deps.Routines == nil {
-		return Result{}, errUnsupported("routine run places unsupported")
+		return Result{}, errUnsupported("This connection cannot change where a routine runs.")
 	}
 	found, err := s.deps.Routines.ListRoutines(ctx, agentID)
 	if err != nil {
@@ -396,7 +396,7 @@ func (s *routExtService) routExtRunPlaceSet(ctx context.Context, req Request) (R
 		runIn = "thread"
 	}
 	if s.deps.Routines == nil {
-		return Result{}, errUnsupported("routine run places unsupported")
+		return Result{}, errUnsupported("This connection cannot change where a routine runs.")
 	}
 	found, err := s.deps.Routines.ListRoutines(ctx, agentID)
 	if err != nil {
@@ -443,7 +443,7 @@ func (s *routExtService) routExtPauseReasons(ctx context.Context, req Request) (
 		return Result{}, err
 	}
 	if s.deps.PauseReasons == nil {
-		return Result{}, errUnsupported("routine pause reasons unsupported")
+		return Result{}, errUnsupported("This connection cannot show why a routine is paused.")
 	}
 	records, err := s.deps.PauseReasons.RoutExtListPauseReasons(ctx, agentID)
 	if err != nil {
@@ -476,7 +476,7 @@ func (s *routExtService) routExtCheckScriptsList(ctx context.Context, req Reques
 		return Result{}, err
 	}
 	if s.deps.CheckScripts == nil {
-		return Result{}, errUnsupported("routine check scripts unsupported")
+		return Result{}, errUnsupported("Routine check scripts are not supported by this connection.")
 	}
 	entries, err := s.deps.CheckScripts.RoutExtListCheckScripts(ctx, agentID)
 	if err != nil {
@@ -515,7 +515,7 @@ func (s *routExtService) routExtCheckScriptsRemove(ctx context.Context, req Requ
 		return Result{}, err
 	}
 	if s.deps.CheckScripts == nil {
-		return Result{}, errUnsupported("routine check scripts unsupported")
+		return Result{}, errUnsupported("Routine check scripts are not supported by this connection.")
 	}
 	found, err := s.deps.CheckScripts.RoutExtRemoveCheckScript(ctx, agentID, routineID)
 	if err != nil {
@@ -748,7 +748,7 @@ func (s *routExtService) routExtWorkspaceDirectory(ctx context.Context, req Requ
 		return Result{}, errInvalid("path is invalid")
 	}
 	if s.deps.WorkspaceResolver == nil {
-		return Result{}, errUnsupported("workspace directory unsupported")
+		return Result{}, errUnsupported("Showing folders is not supported by this connection.")
 	}
 	workspace, _, found, err := s.deps.WorkspaceResolver(ctx, agentID)
 	if err != nil {
@@ -1038,7 +1038,7 @@ func (s *routExtService) routExtMediaRead(ctx context.Context, req Request) (Res
 		return Result{}, err
 	}
 	if s.deps.MediaApproval == nil {
-		return Result{}, errUnsupported("media approval unsupported")
+		return Result{}, errUnsupported("Media approval is not supported by this connection.")
 	}
 	offer, hold, err := s.deps.MediaApproval.PendingMediaApproval(ctx, agentID, requestID)
 	if err != nil {
@@ -1062,7 +1062,7 @@ func (s *routExtService) routExtMediaRespond(ctx context.Context, req Request) (
 		return Result{}, err
 	}
 	if s.deps.MediaApproval == nil {
-		return Result{}, errUnsupported("media approval unsupported")
+		return Result{}, errUnsupported("Media approval is not supported by this connection.")
 	}
 	if err := s.deps.MediaApproval.RespondToMediaApproval(ctx, agentID, requestID, choice, req.Peer.Role == RoleOwner); err != nil {
 		return Result{}, routExtMediaErr(err)
@@ -1092,7 +1092,7 @@ func (s *routExtService) routExtMediaHold(ctx context.Context, req Request) (Res
 		return Result{}, errInvalid("action is invalid")
 	}
 	if s.deps.MediaApproval == nil {
-		return Result{}, errUnsupported("media approval unsupported")
+		return Result{}, errUnsupported("Media approval is not supported by this connection.")
 	}
 	hold, err := s.deps.MediaApproval.RespondToCreditsHold(ctx, agentID, requestID, action, req.Peer.Role == RoleOwner, routExtPeerAdmin(req))
 	if err != nil {
@@ -1115,7 +1115,7 @@ func (s *routExtService) routExtMediaHoldOwn(ctx context.Context, req Request) (
 		return Result{}, err
 	}
 	if s.deps.MediaApproval == nil {
-		return Result{}, errUnsupported("media approval unsupported")
+		return Result{}, errUnsupported("Media approval is not supported by this connection.")
 	}
 	hold, err := s.deps.MediaApproval.RespondToCreditsHold(ctx, agentID, requestID, "own", req.Peer.Role == RoleOwner, routExtPeerAdmin(req))
 	if err != nil {
@@ -1156,7 +1156,7 @@ func (s *routExtService) routExtMediaMutedSet(ctx context.Context, req Request) 
 		return Result{}, errInvalid("muted is invalid")
 	}
 	if s.deps.MediaApproval == nil {
-		return Result{}, errUnsupported("media approval unsupported")
+		return Result{}, errUnsupported("Media approval is not supported by this connection.")
 	}
 	if err := s.deps.MediaApproval.SetMediaApprovalMuted(ctx, req.Member, routExtPeerAdmin(req), muted); err != nil {
 		return Result{}, routExtMediaErr(err)
@@ -1171,7 +1171,7 @@ func (s *routExtService) routExtMediaMutedRead(ctx context.Context, req Request)
 		return Result{}, err
 	}
 	if s.deps.MediaApproval == nil {
-		return Result{}, errUnsupported("media approval unsupported")
+		return Result{}, errUnsupported("Media approval is not supported by this connection.")
 	}
 	muted, err := s.deps.MediaApproval.MediaApprovalMuted(ctx, req.Member, routExtPeerAdmin(req))
 	if err != nil {
@@ -1338,7 +1338,7 @@ func (s *routExtService) routExtServerRecap(ctx context.Context, req Request) (R
 		return Result{}, errInvalid("server recap is unavailable")
 	}
 	if s.deps.Recap == nil {
-		return Result{}, errUnsupported("server recap unsupported")
+		return Result{}, errUnsupported("Your Year with OpenBot is not supported by this client.")
 	}
 	timeZone := s.deps.RecapTimeZone
 	if timeZone == "" {

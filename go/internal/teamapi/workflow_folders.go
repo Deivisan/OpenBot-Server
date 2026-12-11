@@ -529,7 +529,7 @@ func shownWorkflowFolders(snapshot WorkflowFoldersSnapshot, shown map[string]boo
 
 func workflowFoldersDepsErr(deps WorkflowFoldersDeps) error {
 	if deps.Store == nil || deps.Workflows == nil {
-		return errUnsupported("workflow folders are not served by this host")
+		return errUnsupported("Workflow folders are not supported by this connection.")
 	}
 	return nil
 }

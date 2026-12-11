@@ -258,7 +258,7 @@ func emailIMAPOverviewHandler(deps EmailIMAPDeps, prev Handler) Handler {
 	return func(ctx context.Context, req Request) (Result, error) {
 		if deps.Sync == nil && deps.Folders == nil {
 			if prev == nil {
-				return Result{}, errUnsupported("route not served by this host")
+				return Result{}, errUnsupported("This server does not support Email. Update OpenBot on the computer that runs it.")
 			}
 			return prev(ctx, req)
 		}
@@ -338,7 +338,7 @@ func emailIMAPAddAccountHandler(deps EmailIMAPDeps, prev Handler) Handler {
 	return func(ctx context.Context, req Request) (Result, error) {
 		if deps.Dial == nil || deps.SMTP == nil {
 			if prev == nil {
-				return Result{}, errUnsupported("route not served by this host")
+				return Result{}, errUnsupported("This server does not support Email. Update OpenBot on the computer that runs it.")
 			}
 			return prev(ctx, req)
 		}
@@ -415,7 +415,7 @@ func emailIMAPApplyHandler(deps EmailIMAPDeps, prev Handler) Handler {
 	return func(ctx context.Context, req Request) (Result, error) {
 		if deps.Dial == nil || deps.Access == nil {
 			if prev == nil {
-				return Result{}, errUnsupported("route not served by this host")
+				return Result{}, errUnsupported("This server does not support Email. Update OpenBot on the computer that runs it.")
 			}
 			return prev(ctx, req)
 		}
@@ -425,7 +425,7 @@ func emailIMAPApplyHandler(deps EmailIMAPDeps, prev Handler) Handler {
 			// pre-existing local handler (removal is a
 			// real write there; the rest stay deferrals).
 			if prev == nil {
-				return Result{}, errUnsupported("route not served by this host")
+				return Result{}, errUnsupported("This server does not support Email. Update OpenBot on the computer that runs it.")
 			}
 			return prev(ctx, req)
 		}

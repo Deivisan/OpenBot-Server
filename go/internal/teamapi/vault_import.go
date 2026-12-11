@@ -124,7 +124,7 @@ func vaultImportHandler(v *vault.Vault) Handler {
 			return Result{}, err
 		}
 		if v == nil {
-			return Result{}, errUnsupported("vault is not available on this host")
+			return Result{}, errUnsupported("This server cannot open its Vault from here. Update OpenBot on the host.")
 		}
 		imported, skipped, err := importVaultCSV(v, csv)
 		if err != nil {

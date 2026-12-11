@@ -34,11 +34,11 @@ import (
 // ErrChannelNotFound marks an unknown channel id. Handlers map it to
 // 404 `not_found` (Bun requireVisibleChannel answers the same for a
 // channel the viewer cannot see).
-var ErrChannelNotFound = &Error{Code: "not_found", Message: "channel not found", Status: 404}
+var ErrChannelNotFound = &Error{Code: "not_found", Message: "Channel not found.", Status: 404}
 
 // errChannelMemberUnavailable marks a save that adds an agent the host
 // does not know (Bun channelMemberUnavailable).
-var errChannelMemberUnavailable = &Error{Code: "invalid_request", Message: "channel member unavailable", Status: 400}
+var errChannelMemberUnavailable = &Error{Code: "invalid_request", Message: "A channel member is unavailable.", Status: 400}
 
 // ChannelMember is one channel member (`{agentId}`).
 type ChannelMember struct {

@@ -181,7 +181,7 @@ type agentAccessDefaultsService struct {
 }
 
 func errAgentAccessDefaultsUnsupported() error {
-	return errUnsupported("agent settings are not available on this host")
+	return errUnsupported("Agent settings are not supported by this connection.")
 }
 
 func (s *agentAccessDefaultsService) requireSettings() error {

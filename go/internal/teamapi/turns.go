@@ -525,14 +525,14 @@ func queueEditPeerGate(peer PeerContext) error {
 		return &Error{Code: "unauthenticated", Message: "peer is not authenticated", Status: 401}
 	}
 	if peer.Protocol < 3 {
-		return errUnsupported("queue edit unsupported for this peer")
+		return errUnsupported("This client does not support queue editing.")
 	}
 	for _, c := range peer.Capabilities {
 		if c == QueueEditCapability {
 			return nil
 		}
 	}
-	return errUnsupported("queue edit unsupported for this peer")
+	return errUnsupported("This client does not support queue editing.")
 }
 
 // decodeQueueEdit decodes one queue/edit body, mirroring

@@ -440,7 +440,7 @@ func (s *routinesRestService) flowsCanvas(ctx context.Context, req Request) (Res
 		return Result{}, err
 	}
 	if s.deps.Flows == nil {
-		return Result{}, errUnsupported("routine flows unsupported")
+		return Result{}, errUnsupported("This server does not support routine flows. Update OpenBot on the computer that runs it.")
 	}
 	if err := s.requireVisibleAgent(ctx, req, agentID); err != nil {
 		return Result{}, err
@@ -740,7 +740,7 @@ func (s *routinesRestService) flowsSavePosition(ctx context.Context, req Request
 		return Result{}, err
 	}
 	if s.deps.Flows == nil {
-		return Result{}, errUnsupported("routine flows unsupported")
+		return Result{}, errUnsupported("This server does not support routine flows. Update OpenBot on the computer that runs it.")
 	}
 	if err := s.requireVisibleNode(ctx, req, agentID, nodeKey); err != nil {
 		return Result{}, err
@@ -780,7 +780,7 @@ func (s *routinesRestService) flowsRemovePosition(ctx context.Context, req Reque
 		return Result{}, errInvalid("invalid routine flow node")
 	}
 	if s.deps.Flows == nil {
-		return Result{}, errUnsupported("routine flows unsupported")
+		return Result{}, errUnsupported("This server does not support routine flows. Update OpenBot on the computer that runs it.")
 	}
 	if err := s.requireVisibleNode(ctx, req, agentID, nodeKey); err != nil {
 		return Result{}, err
@@ -842,7 +842,7 @@ func (s *routinesRestService) flowsConnect(ctx context.Context, req Request) (Re
 		instruction = &text
 	}
 	if s.deps.Flows == nil {
-		return Result{}, errUnsupported("routine flows unsupported")
+		return Result{}, errUnsupported("This server does not support routine flows. Update OpenBot on the computer that runs it.")
 	}
 	if err := s.requireVisibleAgent(ctx, req, fromAgentID); err != nil {
 		return Result{}, err
@@ -886,7 +886,7 @@ func (s *routinesRestService) flowsDisconnect(ctx context.Context, req Request) 
 		return Result{}, err
 	}
 	if s.deps.Flows == nil {
-		return Result{}, errUnsupported("routine flows unsupported")
+		return Result{}, errUnsupported("This server does not support routine flows. Update OpenBot on the computer that runs it.")
 	}
 	agents, found, err := s.deps.Flows.FlowAgentsOfLink(ctx, linkID)
 	if err != nil {
@@ -919,7 +919,7 @@ func (s *routinesRestService) flowsUpdateLink(ctx context.Context, req Request) 
 		return Result{}, errInvalid("invalid routine flow link")
 	}
 	if s.deps.Flows == nil {
-		return Result{}, errUnsupported("routine flows unsupported")
+		return Result{}, errUnsupported("This server does not support routine flows. Update OpenBot on the computer that runs it.")
 	}
 	agents, found, err := s.deps.Flows.FlowAgentsOfLink(ctx, linkID)
 	if err != nil {
@@ -1067,7 +1067,7 @@ func (s *routinesRestService) recoveryOwner(ctx context.Context, raw map[string]
 		return "", err
 	}
 	if s.deps.Recovery == nil {
-		return "", errUnsupported("routine recovery unsupported")
+		return "", errUnsupported("This connection cannot show why a routine is paused.")
 	}
 	resolved, err := s.deps.Recovery.ResolveOwner(ctx, owner.Kind, owner.ID)
 	if err != nil {
@@ -1087,7 +1087,7 @@ func (s *routinesRestService) recoveryList(ctx context.Context, req Request) (Re
 		return Result{}, err
 	}
 	if s.deps.Webhook == nil || s.deps.Flows == nil {
-		return Result{}, errUnsupported("routine recovery unsupported")
+		return Result{}, errUnsupported("This connection cannot show why a routine is paused.")
 	}
 	routinesFound, err := s.flowCanvasRoutines(ctx, agentID)
 	if err != nil {
@@ -1149,7 +1149,7 @@ func (s *routinesRestService) recoverySave(ctx context.Context, req Request) (Re
 		return Result{}, err
 	}
 	if s.deps.Webhook == nil {
-		return Result{}, errUnsupported("routine recovery unsupported")
+		return Result{}, errUnsupported("This connection cannot show why a routine is paused.")
 	}
 	name, err := routinesRestRequiredText(raw, "name", routinesRestRecoveryNameLimit)
 	if err != nil {
@@ -1265,7 +1265,7 @@ func (s *routinesRestService) recoveryRuns(ctx context.Context, req Request) (Re
 		return Result{}, err
 	}
 	if s.deps.Webhook == nil {
-		return Result{}, errUnsupported("routine recovery unsupported")
+		return Result{}, errUnsupported("This connection cannot show why a routine is paused.")
 	}
 	routineID, err := decodeStringField(raw, "routineId")
 	if err != nil {
@@ -1325,7 +1325,7 @@ func (s *routinesRestService) runCommand(ctx context.Context, req Request) (Resu
 		return Result{}, err
 	}
 	if s.deps.Recovery == nil || s.deps.AutomationRoot == "" {
-		return Result{}, errUnsupported("routine run command unsupported")
+		return Result{}, errUnsupported("This connection cannot give the run command of a routine.")
 	}
 	if req.HiddenAgents[agentID] {
 		return Result{}, errAgentNotFound()

@@ -84,11 +84,11 @@ const ChannelTaskCancelCapability = "channel-task-cancel-v1"
 // texts (400); the Go host maps them to its machine codes, keeping
 // ErrChannelNotFound/ErrTaskNotFound 404s for unknown ids.
 var (
-	errChannelMemberRequired = &Error{Code: "invalid_request", Message: "channel member required", Status: 400}
-	errChannelArchived       = &Error{Code: "invalid_request", Message: "channel is archived", Status: 400}
-	errChannelTaskComplete   = &Error{Code: "invalid_request", Message: "channel task is complete", Status: 400}
-	errChannelTaskNotStopped = &Error{Code: "invalid_request", Message: "channel task is not stopped", Status: 400}
-	errChannelReferenceGone  = &Error{Code: "invalid_request", Message: "channel reference unavailable", Status: 400}
+	errChannelMemberRequired = &Error{Code: "invalid_request", Message: "Select an available member of this channel.", Status: 400}
+	errChannelArchived       = &Error{Code: "invalid_request", Message: "Restore this channel before changing it.", Status: 400}
+	errChannelTaskComplete   = &Error{Code: "invalid_request", Message: "This task is already complete.", Status: 400}
+	errChannelTaskNotStopped = &Error{Code: "invalid_request", Message: "Only a stopped or failed task can be cancelled.", Status: 400}
+	errChannelReferenceGone  = &Error{Code: "invalid_request", Message: "The referenced channel message is unavailable.", Status: 400}
 )
 
 const (

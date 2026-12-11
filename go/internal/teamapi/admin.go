@@ -653,17 +653,17 @@ func vaultAdminRoutes(v *vault.Vault) []Route {
 func mapVaultErr(err error) error {
 	switch {
 	case errors.Is(err, vault.ErrNotFound):
-		return &Error{Code: "not_found", Message: "vault item not found", Status: 404}
+		return &Error{Code: "not_found", Message: "This item is no longer in the Vault.", Status: 404}
 	case errors.Is(err, vault.ErrValidation):
-		return &Error{Code: "invalid_request", Message: "invalid vault input", Status: 400}
+		return &Error{Code: "invalid_request", Message: "Enter a valid value.", Status: 400}
 	case errors.Is(err, vault.ErrUnreadable):
-		return &Error{Code: "unsupported", Message: "vault store is unreadable", Status: 400}
+		return &Error{Code: "unsupported", Message: "The Vault file is unreadable. Reset the Vault to use it again.", Status: 400}
 	case errors.Is(err, vault.ErrLimit):
-		return &Error{Code: "invalid_request", Message: "vault item limit reached", Status: 400}
+		return &Error{Code: "invalid_request", Message: "The Vault is full. Delete some items, then try again.", Status: 400}
 	case errors.Is(err, vault.ErrNoSecret):
-		return &Error{Code: "not_found", Message: "vault item has no such secret", Status: 404}
+		return &Error{Code: "not_found", Message: "This item has no such secret.", Status: 404}
 	case errors.Is(err, vault.ErrField):
-		return &Error{Code: "invalid_request", Message: "invalid vault secret field", Status: 400}
+		return &Error{Code: "invalid_request", Message: "The field is invalid.", Status: 400}
 	default:
 		return err
 	}
@@ -803,7 +803,7 @@ func vaultReset(v *vault.Vault, version vaultVersion) Handler {
 		// Reset is the recovery path for an unreadable store only;
 		// resetting a readable vault answers 409, like the Bun route.
 		if v.Status() != vault.StatusUnreadable {
-			return Result{}, &Error{Code: "conflict", Message: "vault is readable", Status: 409}
+			return Result{}, &Error{Code: "conflict", Message: "The Vault on this server can be read, so it was not reset.", Status: 409}
 		}
 		state, err := v.Reset()
 		if err != nil {

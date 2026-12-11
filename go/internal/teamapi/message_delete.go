@@ -46,11 +46,11 @@ const (
 
 // ErrMessageDeleteForbidden marks a delete of another member's
 // message without delete-any rights (Bun reason "forbidden", 403).
-var ErrMessageDeleteForbidden = &Error{Code: "forbidden", Message: "cannot delete another member's message", Status: 403}
+var ErrMessageDeleteForbidden = &Error{Code: "forbidden", Message: "You can delete only the messages that you sent.", Status: 403}
 
 // ErrMessageDeleteBusy marks a delete of a message still in flight
 // (Bun reason "busy", 409).
-var ErrMessageDeleteBusy = &Error{Code: "busy", Message: "message is busy", Status: 409}
+var ErrMessageDeleteBusy = &Error{Code: "busy", Message: "This message is part of a running turn. Delete it when the turn ends.", Status: 409}
 
 // MessageDeleteDeps is the attach surface for WithMessageDelete.
 // Channels may be nil (the channel route then answers an honest 400
@@ -199,7 +199,7 @@ func deleteChannelMessage(deps MessageDeleteDeps) Handler {
 			return Result{}, err
 		}
 		if deps.Channels == nil {
-			return Result{}, errUnsupported("channels are not served by this host")
+			return Result{}, errUnsupported("Channel chats are not supported by this connection.")
 		}
 		if _, found, err := deps.Channels.Get(ctx, channelID); err != nil {
 			return Result{}, err

@@ -359,7 +359,7 @@ func (s *convExtService) contextCompact(ctx context.Context, req Request) (Resul
 		return Result{}, err
 	}
 	if s.deps.ContextOps == nil {
-		return Result{}, errUnsupported("context compaction is not served by this host")
+		return Result{}, errUnsupported("Compacting the context is not supported by this connection.")
 	}
 	if threadID == "" {
 		return Result{}, ErrConvExtCompactUnavail
@@ -400,7 +400,7 @@ func (s *convExtService) contextCompactTask(ctx context.Context, req Request) (R
 		return Result{}, err
 	}
 	if s.deps.ContextOps == nil {
-		return Result{}, errUnsupported("context compaction is not served by this host")
+		return Result{}, errUnsupported("Compacting the context is not supported by this connection.")
 	}
 	busy, err := s.seam.ConvExtThreadBusy(ctx, agentID, threadID)
 	if err != nil {
@@ -436,7 +436,7 @@ func (s *convExtService) contextClear(ctx context.Context, req Request) (Result,
 		return Result{}, err
 	}
 	if s.deps.ContextOps == nil {
-		return Result{}, errUnsupported("context reset is not served by this host")
+		return Result{}, errUnsupported("Starting a new chat is not supported by this connection.")
 	}
 	if threadID == "" {
 		return Result{Status: http.StatusOK, Body: map[string]any{}}, nil
@@ -471,10 +471,10 @@ func (s *convExtService) convExtChannelPreamble(ctx context.Context, req Request
 		return nil, nil, err
 	}
 	if s.deps.Channels == nil {
-		return nil, nil, errUnsupported("channels are not served by this host")
+		return nil, nil, errUnsupported("Channel chats are not supported by this connection.")
 	}
 	if s.deps.ContextOps == nil {
-		return nil, nil, errUnsupported("channel context is not served by this host")
+		return nil, nil, errUnsupported("Channel context is not supported by this connection.")
 	}
 	channel, found, err := s.deps.Channels.Get(ctx, channelID)
 	if err != nil {

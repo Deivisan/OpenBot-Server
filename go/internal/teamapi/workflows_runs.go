@@ -124,7 +124,7 @@ var (
 	errWorkflowNoDecision        = &Error{Code: "invalid_request", Message: "workflow step is not awaiting a decision", Status: 400}
 	errWorkflowApprovalAlone     = &Error{Code: "invalid_request", Message: "approval step cannot run alone", Status: 400}
 	errWorkflowSourceNotDone     = &Error{Code: "invalid_request", Message: "workflow step source did not finish", Status: 400}
-	errWorkflowNodeUnsupported   = &Error{Code: "invalid_request", Message: "workflow node is not supported on this host", Status: 400}
+	errWorkflowNodeUnsupported   = &Error{Code: "invalid_request", Message: "This version of OpenBot cannot run image, file and message steps yet.", Status: 400}
 	errWorkflowStepExecutionGone = &Error{Code: "invalid_request", Message: "workflow step execution is not available on this host", Status: 400}
 )
 

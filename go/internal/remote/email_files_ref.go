@@ -95,10 +95,10 @@ var _ EmailFilesService = (*teamapi.EmailFilesResolver)(nil)
 // unexported there; shapes mirror emailThrown / the
 // Router's unmatched answer).
 var (
-	emailFilesUnmatched = &teamapi.Error{Code: "not_found", Message: "route not found", Status: 404}
-	emailFilesNoService = &teamapi.Error{Code: "server", Message: "mail server error", Status: 502}
-	emailFilesInvalid   = &teamapi.Error{Code: "invalid_request", Message: "Invalid email attachment request.", Status: 400}
-	emailFilesTooLarge  = &teamapi.Error{Code: "too-large", Message: "email too large", Status: 413}
+	emailFilesUnmatched = &teamapi.Error{Code: "not_found", Message: "Route not found.", Status: 404}
+	emailFilesNoService = &teamapi.Error{Code: "server", Message: "The mail server refused the request. Try again later.", Status: 502}
+	emailFilesInvalid   = &teamapi.Error{Code: "invalid_request", Message: "Invalid email attachment.", Status: 400}
+	emailFilesTooLarge  = &teamapi.Error{Code: "too-large", Message: "The files are too large. Send fewer files or smaller files.", Status: 413}
 )
 
 // emailFilesRegistry holds the wired producer per Glue

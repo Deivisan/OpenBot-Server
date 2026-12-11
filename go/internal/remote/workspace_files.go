@@ -120,7 +120,7 @@ func (g *Glue) refSharedFile(peerID string, peer teamapi.PeerContext, query url.
 		return status, body, nil, nil
 	}
 	if size > teamapi.WorkspaceFileMaxBytes {
-		status, body := bridgeBinaryErrorResult(&teamapi.Error{Code: "payload_too_large", Message: "error.team.sharedFileTooLarge", Status: http.StatusRequestEntityTooLarge})
+		status, body := bridgeBinaryErrorResult(&teamapi.Error{Code: "payload_too_large", Message: "The shared file exceeds the 100 MB limit.", Status: http.StatusRequestEntityTooLarge})
 		return status, body, nil, nil
 	}
 	return g.refFileBytes(peerID, peer, path, name, "application/octet-stream", size)
@@ -156,7 +156,7 @@ func (g *Glue) refWorkspaceFile(peerID string, peer teamapi.PeerContext, query u
 		return status, body, nil, nil
 	}
 	if !found {
-		status, body := bridgeBinaryErrorResult(&teamapi.Error{Code: "agent_not_found", Message: "error.team.agentNotFound", Status: http.StatusNotFound})
+		status, body := bridgeBinaryErrorResult(&teamapi.Error{Code: "agent_not_found", Message: "Agent not found.", Status: http.StatusNotFound})
 		return status, body, nil, nil
 	}
 	admin := peer.IsAdmin()
@@ -169,7 +169,7 @@ func (g *Glue) refWorkspaceFile(peerID string, peer teamapi.PeerContext, query u
 		return status, body, nil, nil
 	}
 	if size > teamapi.WorkspaceFileMaxBytes {
-		status, body := bridgeBinaryErrorResult(&teamapi.Error{Code: "payload_too_large", Message: "error.team.workspaceFileTooLarge", Status: http.StatusRequestEntityTooLarge})
+		status, body := bridgeBinaryErrorResult(&teamapi.Error{Code: "payload_too_large", Message: "The workspace file exceeds the 100 MB limit.", Status: http.StatusRequestEntityTooLarge})
 		return status, body, nil, nil
 	}
 	return g.refFileBytes(peerID, peer, path, name, "application/octet-stream", size)
