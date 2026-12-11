@@ -310,6 +310,18 @@ func (s *ScribeSession) sendChunk(pcm []byte, commit bool) error {
 	}
 	if err := s.socket.SendText(string(msg)); err != nil {
 		s.fail("closed")
+		// If the session failure is already latched (e.g. an
+		// unknown server message failed it while this send was
+		// in flight), surface THAT failure, not stream-ended:
+		// Append callers key on the failure code, and racing
+		// the read loop's fail() must not mask it.
+		s.mu.Lock()
+		failure := s.failure
+		failed := s.phase == scribePhaseFailed
+		s.mu.Unlock()
+		if failed && failure != nil {
+			return failure
+		}
 		return ErrStreamEnded()
 	}
 	return nil
