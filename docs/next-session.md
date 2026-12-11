@@ -12,7 +12,7 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
   (file-transfer E5), `7625aad`+`281da5f`+`6720b1d` (B6 plano ao vivo),
   `8b26a34` (B7 bolinha de não-lido). Fork: `sync/upstream-0.88` @
   `5bf596b5ad` verde e pushado (promoção = decisão do dono).
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `5e7a5dfb…`**
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `f42499c0…`**
   (gate `--fast` verde; B6/B7 retestados no virtual-display + uso
   físico; RAM ociosa assentada 33,9 MiB/9 threads).
 - **B6/B7 fechados no host** (ver `bugs-current.md` §CORRIGIDO):

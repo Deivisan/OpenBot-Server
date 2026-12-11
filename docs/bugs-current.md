@@ -7,7 +7,7 @@ Corrigir **um a um, ponta a ponta**. Cada bug tem sintoma, evidência, hipótese
 arquivos e próximo passo.
 
 ## Ambiente
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `5e7a5dfb…`**
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `f42499c0…`**
   (logs de debug gateados por env — ver §Debug), branch `go`.
   Backups: `openbot-go-hostd.bak-ingressfix-20261210` (pré-ingress),
   `openbot-go-hostd.bak-e1fix-20261211` (pré-B1/B2).
@@ -139,6 +139,20 @@ arquivos e próximo passo.
   reads do NetHunter e do tópico Dev atualizaram no mesmo dia;
   na lista, Dev/NetHunter sem badge e demais com contagem real
   (3/2/1) até abrir uma vez — comportamento correto.
+- **Auditoria de padrão (aspas/vírgula/travessão/literal)** (2026-12-11,
+  commit `870735c`, binário `f42499c0…`): varredura nas classes dos
+  bugs já encontrados — chave `botId`×`agentId` (confirmado `botId`
+  no contrato v2 p/ `conversation-invalidated`), literais de status
+  (`in_progress`→`inProgress` clampado no produtor), enums de task
+  (`running|queued|idle|closed` conferem), SQL (parametrizado +
+  `escapeLike`, tabelas de lista fixa), split por vírgula (config
+  própria com trim/tolerância). Achado real: **limites de título/
+  settings contavam runes** onde o contrato conta unidades UTF-16
+  (`string(120)`; título de 61 emoji = 122 unidades passava e
+  estourava o bound do app) — corrigido p/ `utf16Len`/
+  `truncateUTF16` em `decodeThreadTitle`, settings (256/4096) e nas
+  projeções de título (task/branch). ASCII inalterado; teste
+  61-emoji rejeita / 60-emoji aceita.
 - **APK/canais de notificação — OK** (2026-12-11, pedido do dono):
   app `run.openbot.mobile` v1.4.15 (37), targetSdk 36,
   `POST_NOTIFICATIONS` granted=true, canal
