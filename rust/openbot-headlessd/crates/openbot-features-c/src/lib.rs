@@ -3,6 +3,7 @@
 //! Admin, chat, providers, MCP, CRM, voice, host surface and the
 //! remaining feature routes.
 
+pub mod acp_registry;
 pub mod active_queues;
 pub mod admin_lists;
 pub mod backup_models;

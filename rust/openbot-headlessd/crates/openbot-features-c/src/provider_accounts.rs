@@ -29,6 +29,16 @@
 //! every flow route is the same 400 whatever the body — including
 //! `key/connect`, whose key is never read, stored or logged.
 //!
+//! The same closure covers the sign-in relay family
+//! (`sign-in-relay-v1.ts`, `sign-in-relay-deep-link-v1.ts`,
+//! `provider-sign-in-relay-v2.ts`), the host sign-in family
+//! (`provider-host-sign-in-v1.ts`) and provider sign-out
+//! (`provider-sign-out-v1.ts`): all of them need an OAuth/browser engine
+//! — a relay callback listener, a browser tab, or a provider session —
+//! that a headless host has none of. No flow id, authorize URL, token or
+//! session is ever invented: a relay that cannot run is a 400, not a
+//! fake `started` shape.
+//!
 //! Declared as a submodule of `rpc` (see the `#[path]` on the
 //! `mod provider_accounts` in rpc.rs) so it can reuse the dispatch helpers
 //! (`Ctx`, `RpcError`, `invalid_request`, `utf16_len_ok`).
@@ -92,6 +102,32 @@ pub async fn usage_reset_list(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
 /// (the service check comes before any body parsing).
 pub fn unavailable() -> RpcError {
     invalid_request("provider accounts are unavailable on this host")
+}
+
+/// Honest 400 for the sign-in relay routes (`sign-in-relay-v1`,
+/// `sign-in-relay-deep-link-v1`, `provider-sign-in-relay-v2`): starting a
+/// relay flow needs a relay engine — a callback listener to receive the
+/// OAuth redirect, a browser to show the authorize URL, and a flow store
+/// to track `flowId` — none of which exists on this headless host. The
+/// body is never inspected, so no `flowId` or `authorizeUrl` is invented.
+pub fn sign_in_relay_unavailable() -> RpcError {
+    invalid_request("sign-in relay is unavailable on this host")
+}
+
+/// Honest 400 for the provider host sign-in routes
+/// (`provider-host-sign-in-v1`): the flow opens a browser tab on the host
+/// machine for the provider (antigravity) login; a headless host has no
+/// browser tab to open. The body is never inspected.
+pub fn host_sign_in_unavailable() -> RpcError {
+    invalid_request("provider host sign-in is unavailable on this host")
+}
+
+/// Honest 400 for provider sign-out (`provider-sign-out-v1`): signing out
+/// needs a provider session to end, and this host holds no provider
+/// sessions — the only provider runtime is opencode with an API key, not
+/// an OAuth account. The body is never inspected.
+pub fn sign_out_unavailable() -> RpcError {
+    invalid_request("provider sign-out is unavailable on this host")
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +371,175 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// (method, route, well-formed body) for the sign-in relay routes
+    /// (`sign-in-relay-v1`, `sign-in-relay-deep-link-v1`,
+    /// `provider-sign-in-relay-v2`). The deep-link start is listed as
+    /// ANY in the contract inventory: a deep link arrives as a GET from
+    /// the OS, while the app would POST like the sibling start — both
+    /// methods are the same honest 400. Bodies are JSON text, parsed per
+    /// case; the MCP config is the contract's full 11-field shape.
+    const RELAY_CASES: [(&str, &str, &str); 9] = [
+        (
+            "POST",
+            "/v1/admin/sign-in-relay/mcp/start",
+            r#"{"config": {"id": "srv-a", "name": "Server A", "transport": "stdio", "enabled": true, "command": "/bin/true", "args": [], "env": [], "envPassthrough": [], "workingDirectory": "", "url": "", "headers": []}}"#,
+        ),
+        (
+            "POST",
+            "/v1/admin/sign-in-relay/provider/start",
+            r#"{"provider": "codex"}"#,
+        ),
+        (
+            "POST",
+            "/v1/admin/sign-in-relay/link/start",
+            r#"{"agentId": "agent-1", "url": "https://example.invalid/cb"}"#,
+        ),
+        (
+            "POST",
+            "/v1/admin/sign-in-relay/status",
+            r#"{"flowId": "flow-1"}"#,
+        ),
+        (
+            "POST",
+            "/v1/admin/sign-in-relay/complete",
+            r#"{"flowId": "flow-1", "query": "code=abc&state=flow-1"}"#,
+        ),
+        (
+            "POST",
+            "/v1/admin/sign-in-relay/cancel",
+            r#"{"flowId": "flow-1"}"#,
+        ),
+        (
+            "GET",
+            "/v1/admin/sign-in-relay/mcp/start-deep-link",
+            r#"{"config": {"id": "srv-a", "name": "Server A", "transport": "stdio", "enabled": true, "command": "/bin/true", "args": [], "env": [], "envPassthrough": [], "workingDirectory": "", "url": "", "headers": []}}"#,
+        ),
+        (
+            "POST",
+            "/v1/admin/sign-in-relay/mcp/start-deep-link",
+            r#"{"config": {"id": "srv-a", "name": "Server A", "transport": "stdio", "enabled": true, "command": "/bin/true", "args": [], "env": [], "envPassthrough": [], "workingDirectory": "", "url": "", "headers": []}}"#,
+        ),
+        (
+            "POST",
+            "/v1/admin/sign-in-relay/provider/v2/start",
+            r#"{"provider": "devin"}"#,
+        ),
+    ];
+
+    /// All eight relay routes (nine method/route pairs) are the same
+    /// honest 400, whatever the body — no flow id or authorize URL is
+    /// ever invented.
+    #[tokio::test]
+    async fn sign_in_relay_routes_are_an_honest_400() {
+        let dir = scratch("provider-accounts-relay-400");
+        let ctx = ctx_for(&dir);
+
+        for (method, path, well_formed) in RELAY_CASES {
+            let well_formed: Value = serde_json::from_str(well_formed).expect("case body is JSON");
+            for body in [json!({}), well_formed, json!("not an object")] {
+                let frame = rpc(&ctx, method, path, body.clone()).await;
+                assert_eq!(
+                    frame["error"]["status"], 400,
+                    "{method} {path} {body}: {frame}"
+                );
+                assert_eq!(
+                    frame["error"]["code"], "invalid_request",
+                    "{method} {path} {body}: {frame}"
+                );
+                assert_eq!(
+                    frame["error"]["message"], "sign-in relay is unavailable on this host",
+                    "{method} {path} {body}: {frame}"
+                );
+                assert!(
+                    frame.get("result").is_none(),
+                    "{method} {path} {body} must not claim success: {frame}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (route, well-formed body) for the provider host sign-in routes
+    /// (`provider-host-sign-in-v1`): the contract's only provider is
+    /// `antigravity`.
+    const HOST_SIGN_IN_CASES: [(&str, &str); 3] = [
+        (
+            "/v1/admin/providers/host-sign-in/start",
+            r#"{"provider": "antigravity"}"#,
+        ),
+        (
+            "/v1/admin/providers/host-sign-in/status",
+            r#"{"provider": "antigravity"}"#,
+        ),
+        (
+            "/v1/admin/providers/host-sign-in/cancel",
+            r#"{"provider": "antigravity"}"#,
+        ),
+    ];
+
+    /// All three host sign-in routes are the same honest 400 — there is
+    /// no browser tab on this host to open for the provider login.
+    #[tokio::test]
+    async fn provider_host_sign_in_routes_are_an_honest_400() {
+        let dir = scratch("provider-host-sign-in-400");
+        let ctx = ctx_for(&dir);
+
+        for (path, well_formed) in HOST_SIGN_IN_CASES {
+            let well_formed: Value = serde_json::from_str(well_formed).expect("case body is JSON");
+            for body in [json!({}), well_formed, json!("not an object")] {
+                let frame = rpc(&ctx, "POST", path, body.clone()).await;
+                assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
+                assert_eq!(
+                    frame["error"]["code"], "invalid_request",
+                    "{path} {body}: {frame}"
+                );
+                assert_eq!(
+                    frame["error"]["message"], "provider host sign-in is unavailable on this host",
+                    "{path} {body}: {frame}"
+                );
+                assert!(
+                    frame.get("result").is_none(),
+                    "{path} {body} must not claim success: {frame}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Provider sign-out (`provider-sign-out-v1`) is an honest 400 too:
+    /// there is no provider session on this host to end.
+    #[tokio::test]
+    async fn provider_sign_out_is_an_honest_400() {
+        let dir = scratch("provider-sign-out-400");
+        let ctx = ctx_for(&dir);
+
+        let path = "/v1/admin/providers/sign-out";
+        for body in [
+            json!({}),
+            json!({"provider": "opencode"}),
+            json!("not an object"),
+        ] {
+            let frame = rpc(&ctx, "POST", path, body.clone()).await;
+            assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
+            assert_eq!(
+                frame["error"]["code"], "invalid_request",
+                "{path} {body}: {frame}"
+            );
+            assert_eq!(
+                frame["error"]["message"], "provider sign-out is unavailable on this host",
+                "{path} {body}: {frame}"
+            );
+            assert!(
+                frame.get("result").is_none(),
+                "{path} {body} must not claim success: {frame}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The honest failure comes with no capability announcement: the app
     /// must not be told the host can do provider accounts.
     #[tokio::test]
@@ -358,6 +563,11 @@ mod tests {
             "provider-account-relay-v1",
             "provider-account-relay-v2",
             "provider-usage-reset-v1",
+            "sign-in-relay-v1",
+            "sign-in-relay-deep-link-v1",
+            "provider-sign-in-relay-v2",
+            "provider-host-sign-in-v1",
+            "provider-sign-out-v1",
         ] {
             assert!(
                 !capabilities.iter().any(|c| c == cap),

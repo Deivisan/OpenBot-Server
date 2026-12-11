@@ -112,6 +112,7 @@ use openbot_features_b::routines_once;
 use openbot_features_b::thread_archive;
 use openbot_features_b::thread_search;
 use openbot_features_b::workflows;
+use openbot_features_c::acp_registry;
 use openbot_features_c::active_queues;
 use openbot_features_c::admin_lists;
 use openbot_features_c::backup_models;
@@ -3546,6 +3547,51 @@ async fn dispatch_part4(
         | ("POST", ["v1", "admin", "providers", "usage-reset", "consume"]) => {
             Err(provider_accounts::unavailable())
         }
+        // Sign-in relay (`sign-in-relay-v1`, `sign-in-relay-deep-link-v1`,
+        // `provider-sign-in-relay-v2`): starting a relay flow needs a
+        // relay engine — a callback listener, a browser for the authorize
+        // URL and a flow store — that a headless host has none of. Honest
+        // 400, no `flowId`/`authorizeUrl` invented. The deep-link start
+        // is ANY in the contract inventory (a deep link arrives as a GET
+        // from the OS, the app would POST like the sibling start), so
+        // both methods answer the same 400. None is an announced
+        // capability. See src/provider_accounts.rs.
+        ("POST", ["v1", "admin", "sign-in-relay", "mcp", "start"])
+        | ("POST", ["v1", "admin", "sign-in-relay", "provider", "start"])
+        | ("POST", ["v1", "admin", "sign-in-relay", "link", "start"])
+        | ("POST", ["v1", "admin", "sign-in-relay", "status"])
+        | ("POST", ["v1", "admin", "sign-in-relay", "complete"])
+        | ("POST", ["v1", "admin", "sign-in-relay", "cancel"])
+        | ("GET" | "POST", ["v1", "admin", "sign-in-relay", "mcp", "start-deep-link"])
+        | ("POST", ["v1", "admin", "sign-in-relay", "provider", "v2", "start"]) => {
+            Err(provider_accounts::sign_in_relay_unavailable())
+        }
+        // Provider host sign-in (`provider-host-sign-in-v1`): the flow
+        // opens a browser tab on the host machine for the provider login;
+        // a headless host has no browser tab to open. Honest 400, not an
+        // announced capability. See src/provider_accounts.rs.
+        ("POST", ["v1", "admin", "providers", "host-sign-in", "start"])
+        | ("POST", ["v1", "admin", "providers", "host-sign-in", "status"])
+        | ("POST", ["v1", "admin", "providers", "host-sign-in", "cancel"]) => {
+            Err(provider_accounts::host_sign_in_unavailable())
+        }
+        // Provider sign-out (`provider-sign-out-v1`): signing out needs a
+        // provider session to end, and this host holds none — the only
+        // provider runtime is opencode with an API key. Honest 400, not
+        // an announced capability. See src/provider_accounts.rs.
+        ("POST", ["v1", "admin", "providers", "sign-out"]) => {
+            Err(provider_accounts::sign_out_unavailable())
+        }
+        // ACP registry (`acp-registry-v1`): no registry engine on this
+        // host — no index to search, no downloader, no installer — so
+        // every route, reads included, is an honest 400. Not an
+        // announced capability. See src/acp_registry.rs.
+        ("POST", ["v1", "admin", "acp-registry", "search"])
+        | ("POST", ["v1", "admin", "acp-registry", "installed"])
+        | ("POST", ["v1", "admin", "acp-registry", "status"])
+        | ("POST", ["v1", "admin", "acp-registry", "install"])
+        | ("POST", ["v1", "admin", "acp-registry", "cancel"])
+        | ("POST", ["v1", "admin", "acp-registry", "remove"]) => Err(acp_registry::unavailable()),
         // Custom providers: real CRUD over the opencode config; a
         // save/delete/update restarts the agent session. The three
         // harness/edit capabilities are announced; the plain v1 routes
@@ -4005,6 +4051,17 @@ async fn dispatch_part4(
         | ("POST", ["v1", "admin", "mcp-servers", "sign-in", "status"])
         | ("POST", ["v1", "admin", "mcp-servers", "sign-in", "cancel"]) => {
             Err(mcp_servers::sign_in_unavailable())
+        }
+        // MCP sign-in app (`mcp-sign-in-app-v1`): the per-server OAuth
+        // app credentials (redirect URL, client id/secret, scope). No
+        // OAuth flow and no app store on this host, so all three routes
+        // are an honest 400 — and the 400 comes before any body parsing,
+        // so a client secret in the request is never read. Not an
+        // announced capability. See src/mcp_servers.rs.
+        ("POST", ["v1", "admin", "mcp-servers", "sign-in-app"])
+        | ("POST", ["v1", "admin", "mcp-servers", "sign-in-app", "save"])
+        | ("POST", ["v1", "admin", "mcp-servers", "sign-in-app", "remove"]) => {
+            Err(mcp_servers::sign_in_app_unavailable())
         }
         ("POST", ["v1", "host", "personality"]) => Ok((
             http_result(200, host_surface::personality(ctx, &body).await?),

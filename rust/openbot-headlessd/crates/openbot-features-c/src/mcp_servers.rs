@@ -7,8 +7,9 @@
 //!
 //! Wire contracts: `packages/contracts/src/team-protocol/` —
 //! `mcp-v1.ts` (list/save/delete/toggle/test), `mcp-sign-in-v1.ts`
-//! (OAuth sign-in, not implementable headless), `mcp-many-servers-v1.ts`
-//! (list limit 100).
+//! (OAuth sign-in, not implementable headless), `mcp-sign-in-app-v1.ts`
+//! (per-server OAuth app credentials, not implementable headless),
+//! `mcp-many-servers-v1.ts` (list limit 100).
 //!
 //! `GET /v1/mcp-servers` answers the bare array of configs (the contract
 //! shape — the old `{"servers": []}` envelope was wrong; fork-recon
@@ -369,6 +370,16 @@ pub async fn sign_out(_ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 /// Honest 400: MCP OAuth sign-in needs a browser; this host has none.
 pub fn sign_in_unavailable() -> RpcError {
     invalid_request("mcp sign-in needs a browser; this host has none")
+}
+
+/// Honest 400: the per-server OAuth app credentials (`mcp-sign-in-app-v1`)
+/// — `redirectUrl` plus the app's `clientId`, `clientSecret` and `scope` —
+/// belong to an OAuth flow this headless host cannot run: there is no
+/// browser to redirect to, no OAuth app store, and no token to mint. The
+/// 400 comes before any body parsing, so a `clientSecret` in the request
+/// is never read, stored or logged.
+pub fn sign_in_app_unavailable() -> RpcError {
+    invalid_request("mcp sign-in app is unavailable on this host")
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,6 +1056,65 @@ sleep 0.2
             assert_eq!(frame["error"]["code"], "invalid_request", "{path}: {frame}");
             assert_eq!(frame["error"]["status"], 400, "{path}: {frame}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The three sign-in-app routes (`mcp-sign-in-app-v1`): get/save/
+    /// remove of a server's OAuth app credentials. All three are the
+    /// same honest 400 — the save body carries a `clientSecret` that
+    /// must never be read, so the 400 comes before any body parsing.
+    /// The capability is not announced either.
+    #[tokio::test]
+    async fn sign_in_app_routes_are_an_honest_400() {
+        let dir = scratch("mcp-servers-sign-in-app");
+        let file = dir.join("opencode.json");
+        let _guard = ConfigEnvGuard::point_at(&file);
+        let ctx = ctx_for(&dir);
+
+        const CASES: [(&str, &str); 3] = [
+            (
+                "/v1/admin/mcp-servers/sign-in-app",
+                r#"{"mcpServerId": "srv-a"}"#,
+            ),
+            (
+                "/v1/admin/mcp-servers/sign-in-app/save",
+                r#"{"mcpServerId": "srv-a", "clientId": "client-a", "clientSecret": "not-a-real-secret", "scope": "read"}"#,
+            ),
+            (
+                "/v1/admin/mcp-servers/sign-in-app/remove",
+                r#"{"mcpServerId": "srv-a"}"#,
+            ),
+        ];
+        for (path, well_formed) in CASES {
+            let well_formed: Value = serde_json::from_str(well_formed).expect("case body is JSON");
+            for body in [json!({}), well_formed, json!("not an object")] {
+                let frame = rpc(&ctx, "POST", path, body.clone()).await;
+                assert_eq!(frame["error"]["status"], 400, "{path} {body}: {frame}");
+                assert_eq!(
+                    frame["error"]["code"], "invalid_request",
+                    "{path} {body}: {frame}"
+                );
+                assert_eq!(
+                    frame["error"]["message"], "mcp sign-in app is unavailable on this host",
+                    "{path} {body}: {frame}"
+                );
+                assert!(
+                    frame.get("result").is_none(),
+                    "{path} {body} must not claim success: {frame}"
+                );
+            }
+        }
+
+        let frame = rpc(&ctx, "GET", "/v1/compatibility", Value::Null).await;
+        assert_eq!(frame["result"]["status"], 200, "{frame}");
+        let capabilities = frame["result"]["body"]["capabilities"]
+            .as_array()
+            .expect("capabilities array");
+        assert!(
+            !capabilities.iter().any(|c| c == "mcp-sign-in-app-v1"),
+            "must not announce mcp-sign-in-app-v1: {frame}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
