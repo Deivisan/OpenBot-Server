@@ -3,7 +3,16 @@
 **Leia primeiro este arquivo.** Detalhe dos bugs: [`bugs-current.md`](bugs-current.md).
 Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.md).
 
-## Estado (2026-12-11 ~04:25 -03)
+## Estado (2026-12-11 ~06:45 -03) — PAUSADO pelo dono
+- **Pausa pedida pelo dono** após documentar o B8 (abaixo): não
+  continuar fixes até ele retomar. Infra/branches sincronizados
+  do remoto em 2026-12-11 (ver `bugs-current.md` §B8 e o relatório
+  da pausa na sessão).
+- **B8 ABERTO (ALTA)**: no físico, checklist todowrite segue
+  invisível mid-turn e a tela sobe a cada update do plano; no fim
+  aparece tudo de uma vez. Host emite tudo (DB ao vivo,
+  invalidated por mudança, página com a linha mid-turn — medido);
+  renderização mid-turn é o elo que falta (hipóteses no B8).
 - Worktree: `~/Projetos/.wt/server-go` (branch `go`); commits da sessão:
   `1ec46b6` (ingress), `6f1282f`+`757855a` (B1/B2 completion), `e9780d8`
   (E3 logs gateados + E4 status vivo), `867a39b` (race voz), `f14d013`

@@ -339,6 +339,36 @@ arquivos e próximo passo.
 ### B5 — Teste flaky por fuso (BAIXA, não-runtime)
 - **Corrigido** em `796bed1` (teste usa `EndDate` = hoje UTC). Gate verde.
 
+### B8 — Checklist invisível mid-turn + tela sobe a cada update do plano (ALTA, ABERTO — pausado pelo dono 2026-12-11)
+- **Sintoma (físico, dono, pós-fix B6, binário `e393a53d…`)**: pedir
+  "Use todowrite pra criar uma lista de 5 tarefas e vá concluindo
+  elas. É só um teste" → **a tela sobe toda vez que ele tenta
+  atualizar o checklist**, o checklist **não aparece** durante o
+  turno e no fim aparece **tudo de uma vez** — idêntico ao pré-B6.
+- **Evidência encadeada (VD + DB, turnos S/T)**:
+  1. Linha do plano atualiza **in-place ao vivo** no DB (seq sobe,
+     itens viram um por um, status `streaming`→`completed`).
+  2. `conversation-invalidated` sai a cada mudança (dedupe por texto).
+  3. O app **busca a página** a cada invalidated e a resposta
+     **contém** a linha do plano (`hasPlan=true`, `active=true`,
+     medido com log temporário já removido).
+  4. Mesmo assim o cartão **não renderiza mid-turn** nos
+     screenshots VD (só no completion), e no físico cada reload
+     mid-turn **reseta o scroll pro topo** (o sintoma relatado).
+- **Hipóteses p/ retomar (não investigadas — pausa do dono)**:
+  (a) o app instalado só projeta o cartão no estado não-streaming
+  (projeção ao vivo via thinking-row/`planSteps` do runtime-
+  snapshot, não via página) — verificar se os `planSteps` chegam
+  populados mid-turn e se o peer reclama `agent-plan-steps-v1`;
+  (b) o `applyPage` mid-turn perde a âncora porque a linha nova
+  entra no meio da lista visível — mitigação possível: não emitir
+  invalidated mid-turn (troca salto por invisibilidade, ruim);
+  (c) paridade fina com o Bun: conferir se o Bun emite
+  `conversation-delta` p/ a mensagem do plano (delta-buffer) além
+  do snapshot — se emite, esse é o canal que renderiza ao vivo.
+- **Não regredir**: B6 (DB in-place + fim sem salto no VD) vale;
+  não reintroduzir DELETE+INSERT nem flood de sync por update.
+
 ### Reboot — PROVADO (2026-12-10)
 - Aparelho reiniciou ~14:08 -03; log do host registra
   `2026-12-10 14:08:12 start:` no mesmo minuto do boot (KSU → Go
