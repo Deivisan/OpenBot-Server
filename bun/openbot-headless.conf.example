@@ -5,6 +5,8 @@
 # OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd
 # Sem aquecimento do agente no boot (a arvore fica ~1 MB ate o primeiro turno):
 # OPENBOT_HEADLESS_WARMUP=0
+# Desligar o agente apos N segundos sem turno (opt-in; sem a linha, nunca desliga sozinho):
+# OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S=900
 # OPENBOT_HEADLESS_MODEL=opencode/deepseek-v4.1-flash-free
 # OPENBOT_HEADLESS_USER_DATA=/var/lib/openbot/.config/OpenBot
 # OPENBOT_HEADLESS_LOG=/var/lib/openbot/openbot-headless.log

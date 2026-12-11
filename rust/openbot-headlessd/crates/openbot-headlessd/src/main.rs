@@ -51,6 +51,9 @@ Environment:
   OPENBOT_HEADLESS_LOG          log file for /v1/logs   (unset)
   OPENBOT_HEADLESS_VERSION      version reported        (0.0.5-headless)
   OPENBOT_HEADLESS_WARMUP       0 = no agent at boot   (unset = warm)
+  OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S
+                                seconds of agent idle before it is stopped
+                                (unset/0 = never stops on its own)
 
 Routes: /v1/status /v1/health /v1/metrics /v1/models /v1/model /v1/chat /v1/cancel /v1/logs";
 
@@ -98,13 +101,7 @@ fn status_text(app: &App) -> String {
         .unwrap_or("");
     let publish = app.publish.lock().map(|g| g.clone()).unwrap_or_default();
     let ready = app.acp.session_ready();
-    let agent_state = if ready {
-        "ready"
-    } else if app.acp.last_error().is_some() {
-        "failed"
-    } else {
-        "starting"
-    };
+    let agent_state = app.acp.agent_state();
 
     let lines = [
         format!("version={}", app.version),
@@ -497,8 +494,11 @@ async fn run() -> anyhow::Result<()> {
     // Warm the agent in the background: the socket answers first, exactly like
     // the Bun host. Retried so a slow provider does not leave the panel with
     // "no models" until somebody chats. OPENBOT_HEADLESS_WARMUP=0 keeps the tree at
-    // ~1 MB until the first turn (the agent is the expensive part).
-    if std::env::var("OPENBOT_HEADLESS_WARMUP").ok().as_deref() != Some("0") {
+    // ~1 MB until the first turn (the agent is the expensive part): the first
+    // turn cold-starts it through `ensure_session`, so it takes the agent
+    // spawn + `session/new` longer, and `/v1/status` reports `agent_state=idle`
+    // (not `starting`) until then.
+    if app.acp.warmup_enabled() {
         let acp = Arc::clone(&app.acp);
         let cwd = app.workdir.to_string_lossy().to_string();
         tokio::spawn(async move {
@@ -517,6 +517,28 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
         });
+    }
+
+    // Idle shutdown (opt-in only): when OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S
+    // is set, a reaper stops the agent after that many seconds without a
+    // turn, so the tree falls back to ~1 MB. Unset (the default) never stops
+    // it on its own. The reaper never fires mid-turn and the next turn,
+    // scheduled routine or queued delivery cold-starts the agent again
+    // through `ensure_session`, so nothing else has to know about it.
+    if let Some(timeout) = app.acp.idle_timeout() {
+        let acp = Arc::clone(&app.acp);
+        tokio::spawn(async move {
+            // Check twice per timeout, at least every 5 s, at most every 60 s.
+            let interval = std::time::Duration::from_secs(timeout.as_secs() / 2).clamp(
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(60),
+            );
+            loop {
+                tokio::time::sleep(interval).await;
+                let _ = acp.shutdown_if_idle().await;
+            }
+        });
+        eprintln!("openbot-headlessd: agent idle timeout {timeout:?}");
     }
 
     // Poll GitHub releases for a newer Rust host in the background: the

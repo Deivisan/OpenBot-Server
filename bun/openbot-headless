@@ -286,6 +286,9 @@ cmd_start() {
   # The Rust host skips the boot warm-up when this is 0 (tree stays ~1 MB until
   # the first turn); forward it so the conf value reaches the host.
   [ -n "${OPENBOT_HEADLESS_WARMUP:-}" ] && host_env+=("OPENBOT_HEADLESS_WARMUP=$OPENBOT_HEADLESS_WARMUP")
+  # Opt-in idle shutdown: seconds without a turn before the host stops the
+  # agent (unset/0 = never stops on its own). Same forwarding as WARMUP.
+  [ -n "${OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S:-}" ] && host_env+=("OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S=$OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S")
   if [ -n "$HOST_BIN" ]; then
     launch="cd '$WORKDIR' && '$HOST_BIN'; rc=\$?; echo \"\$(date '+%F %T') host saiu rc=\$rc\" >&2"
   else

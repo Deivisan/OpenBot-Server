@@ -277,6 +277,37 @@ Environment it reads:
 | `OPENBOT_HEADLESS_ACP_BIN` | `opencode` (spawned as `opencode acp`) |
 | `OPENBOT_HEADLESS_LOG` | unset (enables `/v1/logs`) |
 | `OPENBOT_HEADLESS_VERSION` | `0.0.5-headless` |
+| `OPENBOT_HEADLESS_WARMUP` | unset (warm the agent at boot); `0` = no agent at boot |
+| `OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S` | unset (never stops the agent on its own); seconds of idle before it is stopped |
+
+## Warm-up off / idle shutdown
+
+By default the host warms the agent at boot, so the first turn is fast and
+the panel gets the model list immediately — at the cost of the whole tree
+sitting at ~500 MB even with nobody chatting. Two knobs trade that RAM for
+a slower first turn:
+
+- `OPENBOT_HEADLESS_WARMUP=0` — no agent at boot: the tree stays at ~5 MB
+  (host only) until the first turn. The first turn cold-starts the agent
+  (`opencode acp` spawn + `session/new`), so it takes longer than usual;
+  later turns are unaffected. `/v1/status` reports `agent_state=idle`
+  (not `starting`) while the agent is deliberately down, and `config_loaded=0`
+  / `models=0` until the first turn.
+- `OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S=<seconds>` — opt-in idle shutdown:
+  the agent is stopped after that many seconds without a turn, and the tree
+  falls back to ~5 MB. Unset or `0` (the default) never stops it on its own.
+  The reaper never fires mid-turn and the cached model list is cleared on
+  stop, so `/v1/models` reads empty until the next turn.
+
+Nothing else has to know about either knob: every turn path — local
+`/v1/chat` (plain and SSE), remote `send_chat`, the per-agent queue worker
+and the routine scheduler — goes through `ensure_session`, so a scheduled
+routine or a queued delivery wakes a stopped agent exactly like a normal
+first turn. Cancelling with no agent running is a no-op (`cancelled:false`).
+
+The remote `GET /v1/agents/status` still reports `phase: starting` /
+`chat: setup-required` while the agent is down (its values predate the idle
+state); the first turn wakes the agent and the values flip to `ready`.
 
 ## Requirements (measured, not assumed)
 
@@ -349,9 +380,12 @@ runs in the Arch ARM chroot with no glibc, no Bun and no shared libraries. The
 - `/v1/status` also carries `rss_mb` (the whole tree, its historical meaning),
   `host_rss_mb` (the daemon alone) and `tree_rss_mb` (same as `rss_mb`), so the panel
   can show 5 MB for the host while the agent tree is 500 MB.
-- `config_loaded=0|1` and `agent_state=starting|ready|failed` are in `/v1/status`.
+- `config_loaded=0|1` and `agent_state=starting|ready|failed|idle` are in `/v1/status`.
   The agent session is warmed at start (3 attempts, 5 s/10 s/15 s apart), so the
-  panel gets the model list without waiting for someone to chat.
+  panel gets the model list without waiting for someone to chat. With
+  `OPENBOT_HEADLESS_WARMUP=0` there is no warm-up: `agent_state=idle` until the
+  first turn cold-starts the agent. The panel only treats `starting` as busy and
+  `failed` as bad, so `idle` renders as plain online.
 
 ## Persistence: what it touches
 

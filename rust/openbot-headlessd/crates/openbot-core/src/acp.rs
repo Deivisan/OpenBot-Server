@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -45,6 +46,25 @@ struct Inner {
     /// was seen recently (otherwise the turn would block for nobody).
     approval_seen: Mutex<Option<std::time::Instant>>,
     prompts_seen: Mutex<Option<std::time::Instant>>,
+    /// Lifecycle knobs (see `parse_warmup_enabled` / `parse_idle_timeout`):
+    /// whether the agent is warmed at boot, and how long it may sit idle
+    /// before the reaper stops it (`None` = never stops on its own).
+    warmup_enabled: bool,
+    idle_timeout: Option<Duration>,
+    /// Last time a session was established or a turn ended. `None` until
+    /// the agent first runs; the idle reaper only stops a session that
+    /// has been idle for the whole timeout.
+    last_activity: Mutex<Option<Instant>>,
+    /// Turns currently inside `prompt_once`. The idle reaper never stops
+    /// the agent while one is in flight.
+    active_turns: AtomicUsize,
+    /// An `ensure_session` is in progress right now.
+    establishing: AtomicBool,
+    /// The agent process was spawned at least once since host start.
+    /// Distinguishes "warming up" from "warm-up off / shut down idle":
+    /// with warm-up on and no spawn yet the agent is still starting,
+    /// with warm-up off (or after an idle stop) it is idle.
+    ever_started: AtomicBool,
 }
 
 /// One option of a held `session/request_permission` call.
@@ -141,8 +161,89 @@ pub struct Acp {
     pub command: String,
 }
 
+/// Warm-up at boot: only the exact value `0` disables it (every other
+/// value, including unset, empty and `false`, keeps the current default
+/// of warming the agent). Pure so the rule is unit-testable.
+pub fn parse_warmup_enabled(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// Idle shutdown, in seconds: unset, empty, unparsable and `0` all mean
+/// "never stop the agent on its own" (`None`). Any positive value enables
+/// the reaper. Pure so the rule is unit-testable.
+pub fn parse_idle_timeout_s(value: Option<&str>) -> Option<u64> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+}
+
+/// `parse_idle_timeout_s` as a `Duration`.
+pub fn parse_idle_timeout(value: Option<&str>) -> Option<Duration> {
+    parse_idle_timeout_s(value).map(Duration::from_secs)
+}
+
+/// Guards `establishing`: set while an `ensure_session` is in progress,
+/// cleared on drop (every exit path, success or failure).
+struct EstablishingGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> EstablishingGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self { flag }
+    }
+}
+
+impl Drop for EstablishingGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Guards `active_turns`: counted while a `prompt_once` is in flight so
+/// the idle reaper never stops the agent under a running turn.
+struct TurnGuard<'a> {
+    count: &'a AtomicUsize,
+}
+
+impl<'a> TurnGuard<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self { count }
+    }
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Acp {
+    /// Lifecycle config from the environment (`OPENBOT_HEADLESS_WARMUP`,
+    /// `OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S`).
     pub fn new(command: String) -> Self {
+        Self::new_with_config(
+            command,
+            parse_warmup_enabled(std::env::var("OPENBOT_HEADLESS_WARMUP").ok().as_deref()),
+            parse_idle_timeout(
+                std::env::var("OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S")
+                    .ok()
+                    .as_deref(),
+            ),
+        )
+    }
+
+    /// Deterministic constructor (the tests use it so they do not depend
+    /// on the process environment).
+    pub fn new_with_config(
+        command: String,
+        warmup_enabled: bool,
+        idle_timeout: Option<Duration>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 child: Mutex::new(None),
@@ -160,9 +261,107 @@ impl Acp {
                 turn_context: Mutex::new(None),
                 approval_seen: Mutex::new(None),
                 prompts_seen: Mutex::new(None),
+                warmup_enabled,
+                idle_timeout,
+                last_activity: Mutex::new(None),
+                active_turns: AtomicUsize::new(0),
+                establishing: AtomicBool::new(false),
+                ever_started: AtomicBool::new(false),
             }),
             command,
         }
+    }
+
+    /// Whether the host warms the agent at boot (`OPENBOT_HEADLESS_WARMUP`,
+    /// default on).
+    pub fn warmup_enabled(&self) -> bool {
+        self.inner.warmup_enabled
+    }
+
+    /// Idle timeout after which the reaper stops the agent (`None` =
+    /// never stops on its own).
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        self.inner.idle_timeout
+    }
+
+    /// Agent lifecycle state for `/v1/status` (`agent_state`). With
+    /// warm-up off the agent is `idle` until the first turn wakes it —
+    /// never `starting`: nothing is starting, and the panel must not
+    /// show a spinner for an agent that is deliberately down. `failed`
+    /// still wins over `idle` so a broken cold start is visible.
+    pub fn agent_state(&self) -> &'static str {
+        if self.session_ready() {
+            return "ready";
+        }
+        if self.last_error().is_some() {
+            return "failed";
+        }
+        if self.inner.establishing.load(Ordering::SeqCst) {
+            return "starting";
+        }
+        if self.inner.warmup_enabled && !self.inner.ever_started.load(Ordering::SeqCst) {
+            return "starting";
+        }
+        "idle"
+    }
+
+    /// Record agent activity now (session established, turn ended).
+    fn note_activity(&self) {
+        if let Ok(mut slot) = self.inner.last_activity.lock() {
+            *slot = Some(Instant::now());
+        }
+    }
+
+    /// Stop the agent when it has been idle for the whole configured
+    /// timeout. Returns true when it stopped something. Never fires
+    /// without a timeout, without a live session, while a turn is in
+    /// flight, or while a session is being established. The session lock
+    /// is held across the whole stop, in the same order (`session` then
+    /// `stdin`) `ensure_session` / `reset_state` use, so no turn can
+    /// start mid-stop. The next turn cold-starts the agent transparently
+    /// through `ensure_session`.
+    pub async fn shutdown_if_idle(&self) -> bool {
+        let Some(timeout) = self.inner.idle_timeout else {
+            return false;
+        };
+        if self.inner.active_turns.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        if self.inner.establishing.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut session = self.inner.session.lock().await;
+        if session.is_none() {
+            return false;
+        }
+        if self.inner.active_turns.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let idle = self
+            .inner
+            .last_activity
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|last| last.elapsed() >= timeout);
+        if !idle {
+            return false;
+        }
+        // Session lock held from here: `ensure_session` cannot start a
+        // turn under us, and `reset_state` takes the locks in this same
+        // order, so this cannot deadlock against it.
+        self.shutdown_now();
+        *session = None;
+        *self.inner.stdin.lock().await = None;
+        if let Ok(mut models) = self.inner.models.lock() {
+            *models = json!([]);
+        }
+        if let Ok(mut options) = self.inner.config_options.lock() {
+            *options = json!([]);
+        }
+        self.set_error(None);
+        eprintln!("acp: agent stopped after {timeout:?} idle; next turn cold-starts it");
+        true
     }
 
     /// Non-blocking: a warm-up holding the session lock reads as "not ready".
@@ -357,6 +556,9 @@ impl Acp {
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()?;
+        // Only after a successful spawn: a spawn failure leaves the agent
+        // "starting" (warm-up on) instead of flipping it to "idle".
+        self.inner.ever_started.store(true, Ordering::SeqCst);
         let stdout = child.stdout.take().expect("stdout");
         let stdin = child.stdin.take().expect("stdin");
         *self.inner.child.lock().unwrap() = Some(child);
@@ -542,6 +744,9 @@ impl Acp {
         if let Some(id) = guard.as_ref() {
             return Ok(id.clone());
         }
+        // Held for the whole establish: `agent_state` reads it as
+        // "starting", and the idle reaper will not stop the agent under us.
+        let _establishing = EstablishingGuard::new(&self.inner.establishing);
         self.ensure_started().await?;
         self.request("initialize", Self::initialize_params(), 60)
             .await
@@ -597,6 +802,7 @@ impl Acp {
         }
         *guard = Some(id.clone());
         self.set_error(None);
+        self.note_activity();
         Ok(id)
     }
 
@@ -677,6 +883,9 @@ impl Acp {
         cwd: &str,
         timeout_s: u64,
     ) -> anyhow::Result<(String, String)> {
+        // Counted for the whole turn so the idle reaper never stops the
+        // agent under a running prompt (including the cold start above).
+        let _turn = TurnGuard::new(&self.inner.active_turns);
         let session = self.ensure_session(cwd).await?;
         if let Ok(mut c) = self.inner.chunks.lock() {
             c.clear();
@@ -695,6 +904,9 @@ impl Acp {
             .lock()
             .map(|c| c.join(""))
             .unwrap_or_default();
+        // The turn is over either way: the agent was just active, so the
+        // idle clock restarts here, not at the next session establish.
+        self.note_activity();
         match result {
             Ok(v) => {
                 let stop = v
@@ -736,9 +948,14 @@ impl Acp {
     }
 
     async fn reset_state(&self) {
+        // Lock order is `session` then `stdin` (then the child, inside
+        // `shutdown_now`): `ensure_session` and `shutdown_if_idle` take
+        // them in this same order, so a reset can never deadlock against
+        // a turn starting or an idle stop.
+        let mut session = self.inner.session.lock().await;
         self.shutdown_now();
         *self.inner.stdin.lock().await = None;
-        *self.inner.session.lock().await = None;
+        *session = None;
     }
 }
 
@@ -1121,6 +1338,96 @@ mod tests {
         let created = Acp::session_new_params("/opt/openbot");
         assert_eq!(created["cwd"], "/opt/openbot");
         assert_eq!(created["mcpServers"], json!([]));
+    }
+
+    #[test]
+    fn warmup_is_on_unless_the_env_is_exactly_zero() {
+        assert!(parse_warmup_enabled(None));
+        assert!(parse_warmup_enabled(Some("1")));
+        assert!(parse_warmup_enabled(Some("")));
+        assert!(parse_warmup_enabled(Some("false")));
+        assert!(!parse_warmup_enabled(Some("0")));
+    }
+
+    #[test]
+    fn idle_timeout_parses_positive_seconds_only() {
+        assert_eq!(parse_idle_timeout_s(None), None);
+        assert_eq!(parse_idle_timeout_s(Some("")), None);
+        assert_eq!(parse_idle_timeout_s(Some("  ")), None);
+        assert_eq!(parse_idle_timeout_s(Some("0")), None);
+        assert_eq!(parse_idle_timeout_s(Some("abc")), None);
+        assert_eq!(parse_idle_timeout_s(Some("-1")), None);
+        assert_eq!(parse_idle_timeout_s(Some("60")), Some(60));
+        assert_eq!(parse_idle_timeout_s(Some(" 900 ")), Some(900));
+        assert_eq!(
+            parse_idle_timeout(Some("300")),
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert_eq!(parse_idle_timeout(Some("0")), None);
+    }
+
+    #[test]
+    fn agent_state_distinguishes_idle_from_starting_and_failed() {
+        // Warm-up off, never started: idle, not starting — nothing is
+        // starting, the agent is deliberately down until the first turn.
+        let cold = Acp::new_with_config("opencode".to_string(), false, None);
+        assert_eq!(cold.agent_state(), "idle");
+        // Warm-up on, never started: still starting, as before.
+        let warm = Acp::new_with_config("opencode".to_string(), true, None);
+        assert_eq!(warm.agent_state(), "starting");
+        // A recorded error is a failure, never idle.
+        cold.set_error(Some("boom".to_string()));
+        assert_eq!(cold.agent_state(), "failed");
+    }
+
+    #[tokio::test]
+    async fn agent_state_is_ready_with_a_session_and_idle_after_a_stop() {
+        let acp = Acp::new_with_config(
+            "opencode".to_string(),
+            false,
+            Some(std::time::Duration::from_secs(1)),
+        );
+        assert_eq!(acp.agent_state(), "idle");
+        acp.set_session_id_for_test("s1").await;
+        assert_eq!(acp.agent_state(), "ready");
+        // Fresh activity: the reaper must not stop it.
+        acp.note_activity();
+        assert!(!acp.shutdown_if_idle().await);
+        assert!(acp.session_ready());
+        // Idle past the timeout: it stops, the session is gone, and the
+        // state is idle again (not starting, not failed).
+        *acp.inner.last_activity.lock().unwrap() =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
+        assert!(acp.shutdown_if_idle().await);
+        assert!(!acp.session_ready());
+        assert_eq!(acp.agent_state(), "idle");
+        assert_eq!(acp.models(), json!([]));
+        // Nothing to stop a second time.
+        assert!(!acp.shutdown_if_idle().await);
+    }
+
+    #[tokio::test]
+    async fn idle_shutdown_never_fires_without_a_timeout_or_during_a_turn() {
+        // No timeout configured: never stops, however idle.
+        let never = Acp::new_with_config("opencode".to_string(), false, None);
+        never.set_session_id_for_test("s1").await;
+        *never.inner.last_activity.lock().unwrap() =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(3600));
+        assert!(!never.shutdown_if_idle().await);
+        assert!(never.session_ready());
+
+        // A turn in flight blocks the stop even past the timeout.
+        let busy = Acp::new_with_config(
+            "opencode".to_string(),
+            false,
+            Some(std::time::Duration::from_secs(1)),
+        );
+        busy.set_session_id_for_test("s1").await;
+        *busy.inner.last_activity.lock().unwrap() =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
+        let _turn = TurnGuard::new(&busy.inner.active_turns);
+        assert!(!busy.shutdown_if_idle().await);
+        assert!(busy.session_ready());
     }
 }
 

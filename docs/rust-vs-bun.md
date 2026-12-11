@@ -309,10 +309,11 @@ Go**, against a 350 MB Bun host, a ~430 MB agent and a ~900 MB app.
 | Agent warm at boot | no (starts on first turn) | **yes, always** |
 
 The Rust tree is smaller only because the agent is warm; the Bun tree with the agent
-not yet started is 351 MB. The warm-up is not optional in the current binary: the
-only env names it reads are `CONTROL_DIR`, `WORKDIR`, `ACP_BIN`, `LOG` and `VERSION`.
-An `OPENBOT_HEADLESS_WARMUP=0` (or an idle timeout) is the one cheap item still open
-(recorded 2026-12-06; the live queue is in `ROADMAP.md`).
+not yet started is 351 MB. Since 2026-12-10 the warm-up is optional:
+`OPENBOT_HEADLESS_WARMUP=0` keeps the agent down until the first turn, and
+`OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S` stops it after N seconds idle (both
+opt-in; see `rust/openbot-headlessd/README.md`, "Warm-up off / idle shutdown").
+The "Agent warm at boot" row above is the default, not the only mode.
 
 ### `--smol` on the phone (refuted)
 
