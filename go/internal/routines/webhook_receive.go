@@ -322,12 +322,16 @@ func (w *WebhookStore) ReceiveWebhook(ctx context.Context, owner Owner, routineI
 	if err := w.store.FinishRun(ctx, runID, "running", nil); err != nil {
 		return WebhookReceiveResult{Kind: "started", RunID: &runID}, nil
 	}
+	// Bun parity (routine-quiet-runs.ts quietRoutineRun): a webhook
+	// run is quiet — its completion settles to a stamped quiet
+	// answer announced as quiet-turn-completed, never as live
+	// turn-started/chunks. (Manual schedule tests stay loud.)
 	if err := w.exec.Execute(ctx, RunContext{
 		Routine:      runRoutine,
 		RunID:        runID,
 		Kind:         "manual",
 		Source:       &source,
-		Quiet:        false,
+		Quiet:        true,
 		ScheduledFor: scheduledFor,
 	}); err != nil {
 		msg := err.Error()

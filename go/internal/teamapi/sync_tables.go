@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // sync-v1 (inventory §6 misc, L5): the phone's snapshot-sync protocol.
@@ -678,30 +679,117 @@ func syncCollectionChunks(collection string, upserts []syncUpsertBytes, deletes 
 	return chunks
 }
 
+// syncRowBodyBudget mirrors Bun's ROW_BODY_BUDGET (rowBytes*3/4):
+// rows bigger than this get their text trimmed instead of failing
+// the whole subscription (Bun fittedMessage/messageTextCut parity:
+// one huge message degrades to a trimmed row, the log stays
+// subscribed).
+const syncRowBodyBudget = syncLimitRowBytes * 3 / 4
+
+// fitSyncValue trims an over-budget message value's text so the row
+// fits the body budget, mirroring Bun's fittedMessage. Struct and
+// map shapes are both handled (thread rows project structs, channel
+// rows ride raw maps); anything else passes through untouched for
+// the caller to reject as before. The cut keeps head+tail with a
+// short marker and stays on UTF-8 boundaries.
+func fitSyncValue(value any) any {
+	raw, err := syncJSONBytes(value)
+	if err != nil || len(raw) <= syncRowBodyBudget {
+		return value
+	}
+	switch v := value.(type) {
+	case ConversationMessage:
+		trimmed := cutSyncText(v.Text, len(raw)-syncRowBodyBudget)
+		if trimmed == v.Text {
+			return value
+		}
+		v.Text = trimmed
+		return v
+	case *ConversationMessage:
+		if v == nil {
+			return value
+		}
+		trimmed := cutSyncText(v.Text, len(raw)-syncRowBodyBudget)
+		if trimmed == v.Text {
+			return value
+		}
+		cp := *v
+		cp.Text = trimmed
+		return cp
+	case map[string]any:
+		text, ok := v["text"].(string)
+		if !ok {
+			return value
+		}
+		trimmed := cutSyncText(text, len(raw)-syncRowBodyBudget)
+		if trimmed == text {
+			return value
+		}
+		cp := make(map[string]any, len(v)+1)
+		for k, e := range v {
+			cp[k] = e
+		}
+		cp["text"] = trimmed
+		return cp
+	default:
+		return value
+	}
+}
+
+// cutSyncText removes at least excess bytes from the middle of text,
+// keeping head+tail around a truncation marker. It returns text
+// unchanged when there is nothing safe to cut.
+func cutSyncText(text string, excess int) string {
+	if excess <= 0 || len(text) == 0 {
+		return text
+	}
+	marker := "\n\n[text truncated: message too large for sync]\n\n"
+	keep := len(text) - excess - len(marker) - 64
+	if keep <= 0 {
+		return text
+	}
+	head := keep / 2
+	tail := keep - head
+	cut := text[:head]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	end := text[len(text)-tail:]
+	for len(end) > 0 && !utf8.ValidString(end) {
+		end = end[1:]
+	}
+	if len(cut)+len(end) >= len(text) {
+		return text
+	}
+	return cut + marker + end
+}
+
 // syncLogItems validates rows/references and flattens them in Bun
 // order (references, rows, deletes), mirroring logItems/logValueBytes.
 func syncLogItems(rows []SyncLogRowData, deletes []string, references []SyncLogRefData) ([]syncLogItem, error) {
 	items := make([]syncLogItem, 0, len(references)+len(rows)+len(deletes))
 	for _, ref := range references {
-		encoded, err := syncJSONBytes(ref.Value)
+		value := fitSyncValue(ref.Value)
+		encoded, err := syncJSONBytes(value)
 		if err != nil {
 			return nil, err
 		}
 		if !validSyncKey(ref.Key) || len(encoded) > syncLimitRowBytes {
 			return nil, errors.New("Invalid sync log row.")
 		}
-		r := SyncLogReference{Key: ref.Key, Value: ref.Value}
+		r := SyncLogReference{Key: ref.Key, Value: value}
 		items = append(items, syncLogItem{ref: &r, bytes: len(encoded)})
 	}
 	for _, row := range rows {
-		encoded, err := syncJSONBytes(row.Value)
+		value := fitSyncValue(row.Value)
+		encoded, err := syncJSONBytes(value)
 		if err != nil {
 			return nil, err
 		}
 		if !validSyncKey(row.Key) || !validSyncOrder(row.Order) || len(encoded) > syncLimitRowBytes {
 			return nil, errors.New("Invalid sync log row.")
 		}
-		r := SyncLogRow{Key: row.Key, Order: row.Order, Value: row.Value}
+		r := SyncLogRow{Key: row.Key, Order: row.Order, Value: value}
 		items = append(items, syncLogItem{row: &r, bytes: len(encoded)})
 	}
 	for _, del := range deletes {

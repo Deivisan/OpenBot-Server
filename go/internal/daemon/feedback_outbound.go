@@ -26,4 +26,13 @@ func (d *Daemon) emitFeedbackCard(threadID, messageID string, withdrawn bool) {
 		kind = "withdrawn"
 	}
 	d.logf("daemon: feedback card %s thread=%s message=%s", kind, threadID, messageID)
+	// Feedback cards project as visible chat rows: flush the agent's
+	// conversation sets so sync subscribers converge without waiting
+	// for the next unrelated flush (Bun persistConversationChanges
+	// parity). No bridge event is invented (still log-only there).
+	if d.sqlStore != nil {
+		if agentID := d.sqlStore.AgentForThread(d.ctx, threadID); agentID != "" {
+			d.emitSyncMessageAppended(agentID)
+		}
+	}
 }

@@ -152,7 +152,9 @@ func (d *Driver) StartTaskWithFiles(ctx context.Context, agentID, text string, d
 		return d.loadTask(ctx, agentID, taskID, threadID), nil
 	}
 	_ = clientMessageID // see doc: the turn id is the receipt id
-	_, _ = d.Wait(ctx, agentID, turnID)
+	if _, err := d.Wait(ctx, agentID, turnID); err != nil {
+		d.log("turns: start task with files %s: waiter gave up: %v", taskID, err)
+	}
 	return d.loadTask(ctx, agentID, taskID, threadID), nil
 }
 

@@ -403,6 +403,8 @@ func (w *WebhookStore) TestRoutine(ctx context.Context, owner Owner, routineID s
 	if err := w.store.FinishRun(ctx, runID, "running", nil); err != nil {
 		return err
 	}
+	// Manual schedule tests (source "test") stay loud: Bun's
+	// quietRoutineRun only quiets scheduled/script/webhook runs.
 	if err := w.exec.Execute(ctx, RunContext{
 		Routine:      runRoutine,
 		RunID:        runID,

@@ -722,7 +722,9 @@ func (d *Driver) startTaskWithNaming(ctx context.Context, agentID, text, clientM
 		return d.loadTask(ctx, agentID, taskID, threadID), nil
 	}
 	_ = clientMessageID // StartTaskWithOptions parity: receipt id is the turn id
-	_, _ = d.Wait(ctx, agentID, turnID)
+	if _, err := d.Wait(ctx, agentID, turnID); err != nil {
+		d.log("turns: start task with naming %s: waiter gave up: %v", taskID, err)
+	}
 	if namingOn {
 		d.nameThread(agentID, taskID, threadID, request)
 	}

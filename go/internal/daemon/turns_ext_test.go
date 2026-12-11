@@ -47,7 +47,7 @@ func TestEmitTurnsExtWithoutBridge(t *testing.T) {
 	// Codec-invalid payloads are logged as drops, never sent: a task
 	// id that is not an identifier, an empty model-switch reason.
 	logged = nil
-	d.emitTurnsExtRoutineThreadTurn(routine, "bad task")
+	d.emitTurnsExtRoutineThreadTurn(routine, strings.Repeat("t", 200))
 	d.emitTurnsExtModelSwitchError("a1", "model-1", "")
 	d.emitTurnsExtModelSwitchError("", "model-1", "boom")
 	if len(logged) != 3 {

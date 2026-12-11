@@ -623,7 +623,13 @@ func (d *Driver) beginTurn(ctx context.Context, agentID, threadID, text string, 
 	var contextTurn *ContextSessionTurn
 	var client *acp.Client
 	if d.contextWiring != nil && d.contextWiring.Ready() {
-		contextTurn, _ = d.contextWiring.AcquireTurn(turnCtx, agentID, threadID, d.newClient)
+		var acquireErr error
+		contextTurn, acquireErr = d.contextWiring.AcquireTurn(turnCtx, agentID, threadID, d.newClient)
+		if acquireErr != nil {
+			// Fall through to a per-turn-ephemeral session, but say
+			// why: a silent downgrade hides lost live sessions.
+			d.log("turns: live session unavailable agent=%s: %v", agentID, acquireErr)
+		}
 		if contextTurn != nil {
 			client = contextTurn.Client
 		}
@@ -754,14 +760,20 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		} else {
 			rec.client.Shutdown()
 		}
-		_ = d.store.SetActiveTurn(context.Background(), rec.threadID, nil)
+		d.setActiveTurn(context.Background(), rec.threadID, nil)
 		close(rec.done)
 		mu.Unlock()
 	}()
-	_ = d.store.SetActiveTurn(context.Background(), rec.threadID, &rec.id)
+	d.setActiveTurn(context.Background(), rec.threadID, &rec.id)
 	if !rec.quiet {
 		d.emitEvent(Event{Type: "turn-started", AgentID: rec.agentID, ThreadID: rec.threadID, TurnID: rec.id, Origin: rec.origin})
 	}
+	// Sync subscribers need the activation too: the user-message flush
+	// in beginTurn ran BEFORE the turn was marked active, so without
+	// this the meta/activity indicator only reconciles at the first
+	// mid-turn flush (Bun emits the start snapshot with activeTurnId).
+	// Sync-log convergence only — quiet turns stay quiet on the wire.
+	d.notifySyncMessageAppended(rec.agentID)
 	client := rec.client
 	client.SetChunkSink(func(chunk string) {
 		if chunk == "" {
@@ -894,7 +906,7 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		// inserting the response. finishTurn publishes the answer
 		// and the terminal plan with the cleared active turn.
 		if d.store != nil {
-			_ = d.store.SetActiveTurn(context.Background(), rec.threadID, nil)
+			d.setActiveTurn(context.Background(), rec.threadID, nil)
 		}
 		// Persist the assistant answer after the turn (best effort,
 		// Rust parity: only when the thread exists and the reply is
@@ -935,18 +947,24 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	rec.mu.Lock()
 	rec.finished = true
 	rec.mu.Unlock()
-	planStored := d.NoteAgentEventsFinalTurnFinished(rec, result.Status)
+	d.NoteAgentEventsFinalTurnFinished(rec, result.Status)
 	d.flushMemoryChanges(rec, result)
 	// Clear the active-turn projection BEFORE emitting
 	// turn-completed: the daemon emits a runtime-snapshot from this
 	// event, and a snapshot built while the turn still reads active
 	// keeps the app's thinking sheet alive after the final answer.
 	if d.store != nil {
-		_ = d.store.SetActiveTurn(context.Background(), rec.threadID, nil)
+		d.setActiveTurn(context.Background(), rec.threadID, nil)
 	}
-	if result.answerStored || planStored {
-		d.notifySyncMessageAppended(rec.agentID)
-	}
+	// Always flush: a failed/interrupted turn with no answer and no
+	// plan still touched active-turn state (set at runTurn start),
+	// and without this subscribers keep activeTurnId=<dead turn>
+	// plus the streaming plan forever (Bun always emits the settled
+	// snapshot before turn-completed). The flush is sync-log
+	// convergence, not a live event, so quiet turns stay quiet.
+	// (answerStored/planStored now only document what changed; the
+	// flush no longer depends on them.)
+	d.notifySyncMessageAppended(rec.agentID)
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,
 		TurnID: rec.id, Status: result.Status, StopReason: result.StopReason, Quiet: rec.quiet,
@@ -1215,7 +1233,9 @@ func (d *Driver) StartTaskWithOptions(ctx context.Context, agentID, text, client
 		return d.loadTask(ctx, agentID, taskID, threadID), nil
 	}
 	_ = clientMessageID // the receipt id is the turn id; the client id rides no row (Rust drops it the same way when unused)
-	_, _ = d.Wait(ctx, agentID, turnID)
+	if _, err := d.Wait(ctx, agentID, turnID); err != nil {
+		d.log("turns: start task %s: waiter gave up: %v", taskID, err)
+	}
 	return d.loadTask(ctx, agentID, taskID, threadID), nil
 }
 

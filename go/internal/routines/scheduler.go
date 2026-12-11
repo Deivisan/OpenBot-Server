@@ -76,6 +76,14 @@ type Scheduler struct {
 	// lock is released, because the hook sends on the bridge and may
 	// block on data-channel backpressure.
 	OnChanged func(agentID string)
+
+	// OnConversationChanged, when set, fires with the routine's
+	// agent id after a run persists conversation-visible rows
+	// (routine markers), so sync subscribers converge without
+	// waiting for the next unrelated flush. The daemon wires it to
+	// the conversation changed flush (Bun persistConversationChanges
+	// parity).
+	OnConversationChanged func(agentID string)
 }
 
 // changed fires the routines-changed hook for one agent, if set.
@@ -83,6 +91,14 @@ type Scheduler struct {
 func (sch *Scheduler) changed(agentID string) {
 	if sch.OnChanged != nil && agentID != "" {
 		sch.OnChanged(agentID)
+	}
+}
+
+// conversationChanged fires the conversation hook for one agent, if
+// set. No-op without a hook or with an empty agent id.
+func (sch *Scheduler) conversationChanged(agentID string) {
+	if sch.OnConversationChanged != nil && agentID != "" {
+		sch.OnConversationChanged(agentID)
 	}
 }
 
@@ -189,16 +205,51 @@ func (sch *Scheduler) fireDue(ctx context.Context, routine Routine, now time.Tim
 	return true
 }
 
-// fireDueOnce fires one due one-shot routine: the trigger is completed
-// first (the once row is deactivated, Bun's `completeTrigger`), so a
-// failing run can never make it fire again, then the run executes like
-// any other scheduled run. A `once` schedule has no next occurrence, so
-// the recurring path (advance, or retire without running) would never
-// execute it. It reports whether the stored state changed: a failed
-// retire still counts, because the run that follows inserts a run row.
+// fireDueOnce fires one due one-shot routine: the run row is inserted
+// first (Bun's createRun-before-completeTrigger order), and only then
+// is the trigger completed. If the insert fails the trigger stays
+// active so the next tick retries, instead of deactivating the routine
+// with no run row. A `once` schedule has no next occurrence, so the
+// recurring path (advance, or retire without running) would never
+// execute it. It reports whether the stored state changed.
 func (sch *Scheduler) fireDueOnce(ctx context.Context, routine Routine) bool {
+	now := nowRFC3339Millis()
+	if sch.skipWhenBusy(ctx, routine) {
+		return true
+	}
+	runID, err := sch.store.InsertRun(ctx, routine, "scheduled", nil, now)
+	if err != nil {
+		return false
+	}
 	_ = sch.store.RetireOnce(ctx, routine.ID)
-	sch.fireScheduled(ctx, routine)
+	sch.executeInsertedRun(ctx, routine, runID, "scheduled", nil, now, true)
+	return true
+}
+
+// skipWhenBusy reports whether a due fire must be dropped under the
+// "skip" limit policy (a run is still going): it inserts the
+// cancelled accounting run row, stamps the marker and flushes
+// conversation state. Shared by the recurring and one-shot paths.
+func (sch *Scheduler) skipWhenBusy(ctx context.Context, routine Routine) bool {
+	if routine.LimitPolicy == nil || *routine.LimitPolicy != LimitPolicySkip {
+		return false
+	}
+	busy, err := sch.store.BusyRuns(ctx, routine.ID)
+	if err != nil || busy == 0 {
+		return false
+	}
+	scheduledFor := ""
+	if routine.Trigger.NextRunAt != nil {
+		scheduledFor = *routine.Trigger.NextRunAt
+	}
+	runID, err := sch.store.InsertRun(ctx, routine, "scheduled", nil, scheduledFor)
+	if err != nil {
+		return true
+	}
+	msg := "the previous run was still going"
+	_ = sch.store.FinishRun(ctx, runID, "cancelled", &msg)
+	sch.MarkersWireStampRun(ctx, routine, runID, "cancelled")
+	sch.conversationChanged(routineAgentID(routine))
 	return true
 }
 
@@ -211,18 +262,8 @@ func (sch *Scheduler) fireScheduled(ctx context.Context, routine Routine) {
 		scheduledFor = *routine.Trigger.NextRunAt
 	}
 	// "skip" means: drop this occurrence when a run is still going.
-	if routine.LimitPolicy != nil && *routine.LimitPolicy == LimitPolicySkip {
-		busy, err := sch.store.BusyRuns(ctx, routine.ID)
-		if err == nil && busy > 0 {
-			runID, err := sch.store.InsertRun(ctx, routine, "scheduled", nil, scheduledFor)
-			if err != nil {
-				return
-			}
-			msg := "the previous run was still going"
-			_ = sch.store.FinishRun(ctx, runID, "cancelled", &msg)
-			sch.MarkersWireStampRun(ctx, routine, runID, "cancelled")
-			return
-		}
+	if sch.skipWhenBusy(ctx, routine) {
+		return
 	}
 	sch.execute(ctx, routine, "scheduled", nil, scheduledFor, true)
 }
@@ -235,11 +276,20 @@ func (sch *Scheduler) execute(ctx context.Context, routine Routine, kind string,
 	if err != nil {
 		return "", err
 	}
+	return sch.executeInsertedRun(ctx, routine, runID, kind, source, scheduledFor, quiet)
+}
+
+// executeInsertedRun runs the already-inserted run row: mark running,
+// publish the running marker, execute, then record and publish the
+// outcome. Split out of execute so fireDueOnce can insert first and
+// complete the one-shot trigger second (Bun createRun-before-
+// completeTrigger order).
+func (sch *Scheduler) executeInsertedRun(ctx context.Context, routine Routine, runID, kind string, source *string, scheduledFor string, quiet bool) (string, error) {
 	if err := sch.store.FinishRun(ctx, runID, "running", nil); err != nil {
 		return runID, err
 	}
 	sch.MarkersWireStampRun(ctx, routine, runID, "running")
-	err = sch.exec.Execute(ctx, RunContext{
+	err := sch.exec.Execute(ctx, RunContext{
 		Routine:      routine,
 		RunID:        runID,
 		Kind:         kind,
@@ -251,10 +301,12 @@ func (sch *Scheduler) execute(ctx context.Context, routine Routine, kind string,
 		msg := err.Error()
 		_ = sch.store.FinishRun(ctx, runID, "failed", &msg)
 		sch.MarkersWireStampRun(ctx, routine, runID, "failed")
+		sch.conversationChanged(routineAgentID(routine))
 		return runID, err
 	}
 	_ = sch.store.FinishRun(ctx, runID, "succeeded", nil)
 	sch.MarkersWireStampRun(ctx, routine, runID, "succeeded")
+	sch.conversationChanged(routineAgentID(routine))
 	return runID, nil
 }
 

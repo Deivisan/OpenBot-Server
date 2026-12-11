@@ -90,8 +90,11 @@ func nowRFC3339Millis() string {
 	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 }
 
+// nowRFC3339 stamps handler defaults. Millis precision (not seconds):
+// two ops in the same second must order distinctly, and pins/history
+// parse RFC3339 (which accepts millis) on the way back in.
 func nowRFC3339() string {
-	return time.Now().UTC().Format(time.RFC3339)
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 }
 
 func newUUID() string {
@@ -221,6 +224,21 @@ func (s *SQLStore) PatchAgent(ctx context.Context, id string, fields map[string]
 		return nil, ErrAgentNotFound
 	}
 	return json.RawMessage(encoded), nil
+}
+
+// AgentForThread resolves the owning agent of a thread id ("" when
+// unknown): the feedback-card and marker flush paths only know the
+// thread, but sync sets are scoped by agent.
+func (s *SQLStore) AgentForThread(ctx context.Context, threadID string) string {
+	if s == nil || s.db == nil || threadID == "" {
+		return ""
+	}
+	rows, err := s.db.Query(ctx,
+		"SELECT agent_id FROM projection_threads WHERE thread_id = ? LIMIT 1", threadID)
+	if err != nil || len(rows) == 0 {
+		return ""
+	}
+	return rowString(rows[0], "agent_id")
 }
 
 func (s *SQLStore) RequireAgent(ctx context.Context, agentID string) (string, error) {

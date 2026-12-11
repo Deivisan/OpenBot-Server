@@ -1002,13 +1002,81 @@ func (l channelMessagesSyncLog) SyncLogLatest(ctx context.Context, viewer SyncVi
 	return SyncLogWindow{Rows: rows, Cursor: cursor, OlderCursor: olderCursor}, true, nil
 }
 
-func (l channelMessagesSyncLog) SyncLogSince(ctx context.Context, viewer SyncViewer, param string, _ string) (SyncLogDiff, bool, error) {
-	// No change journal in the Go store: always reset (see the file
-	// header). Readability is still enforced.
+func (l channelMessagesSyncLog) SyncLogSince(ctx context.Context, viewer SyncViewer, param, cursor string) (SyncLogDiff, bool, error) {
 	if _, ok, err := syncReadableChannel(ctx, l.channels, viewer, param); err != nil || !ok {
 		return SyncLogDiff{}, ok, err
 	}
-	return SyncLogDiff{Reset: true}, true, nil
+	// Diff via the Bun v71 channel journal (same pattern as the agent
+	// thread log): the device DB carries the sync_channel_message_*
+	// triggers, so increments arrive as upserts/deletes instead of a
+	// full-window reset (which rebuilds/flickers the channel list).
+	// Older databases without the journal keep the reset path.
+	if l.channels == nil || l.channels.db == nil {
+		return SyncLogDiff{Reset: true}, true, nil
+	}
+	objects, err := l.channels.db.Query(ctx, `
+		SELECT name FROM sqlite_master
+		WHERE (type = 'table' AND name = 'sync_message_changes') OR
+		      (type = 'trigger' AND name IN ('sync_channel_message_insert',
+		         'sync_channel_message_update', 'sync_channel_message_delete'))`)
+	if err != nil || len(objects) != 4 {
+		if err != nil {
+			return SyncLogDiff{}, false, err
+		}
+		return SyncLogDiff{Reset: true}, true, nil
+	}
+	var through int64
+	if err := l.channels.db.SQL.QueryRowContext(ctx,
+		"SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'sync_message_changes'), 0)").Scan(&through); err != nil {
+		return SyncLogDiff{}, false, err
+	}
+	tag := syncCursorTag(viewer, "channel", param)
+	rawAfter, cursorTag, valid := strings.Cut(cursor, ".")
+	after, parseErr := strconv.ParseInt(rawAfter, 10, 64)
+	if !valid || cursorTag != tag || parseErr != nil || after < 0 || after > through {
+		return SyncLogDiff{Reset: true}, true, nil
+	}
+	const maxChanges = 1000 // Bun MAX_SYNC_LOG_CHANGES.
+	changes, err := l.channels.db.Query(ctx, `
+		SELECT c.message_id AS changed_id, c.deleted AS changed_deleted, m.message_json
+		FROM sync_message_changes c
+		LEFT JOIN projection_channel_messages m
+			ON c.deleted = 0 AND m.channel_id = c.owner_id AND m.message_id = c.message_id
+		WHERE c.scope = 'channel' AND c.owner_id = ? AND c.sequence > ? AND c.sequence <= ?
+		ORDER BY c.sequence LIMIT ?`, param, after, through, maxChanges+1)
+	if err != nil {
+		return SyncLogDiff{}, false, err
+	}
+	if len(changes) > maxChanges {
+		return SyncLogDiff{Reset: true}, true, nil
+	}
+	raws := make([]json.RawMessage, 0, len(changes))
+	for _, change := range changes {
+		if change["message_json"] == nil {
+			continue
+		}
+		raw, ok := change["message_json"].(string)
+		if !ok || raw == "" {
+			continue
+		}
+		raws = append(raws, json.RawMessage(raw))
+	}
+	rows, err := channelLogRows(shownChannelMessages(raws, viewer.HiddenAgents))
+	if err != nil {
+		return SyncLogDiff{}, false, err
+	}
+	upserted := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		upserted[row.Key] = true
+	}
+	deletes := []string{}
+	for _, change := range changes {
+		id := rowString(change, "changed_id")
+		if !upserted[id] {
+			deletes = append(deletes, id)
+		}
+	}
+	return SyncLogDiff{Rows: rows, Deletes: deletes, Cursor: syncChangeCursor(through, tag), References: nil}, true, nil
 }
 
 func (l channelMessagesSyncLog) SyncLogOlder(ctx context.Context, viewer SyncViewer, param string, before string, limit int) (SyncLogPageData, bool, error) {

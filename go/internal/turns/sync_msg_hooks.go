@@ -76,7 +76,10 @@
 // success the same way when it arrives.
 package turns
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 // syncMsgHooksState is the per-driver hook slot.
 type syncMsgHooksState struct {
@@ -124,6 +127,23 @@ func (d *Driver) AttachSyncMessageAppendedHook(hook func(agentID string)) {
 // the scoped collection/log names would carry an empty param, which
 // the hub's name parser rejects anyway, so the signal could only
 // ever be a wasted flush. With no hook attached this is a no-op.
+// setActiveTurn writes the thread's active-turn projection, logging
+// failures instead of dropping them: the row feeds "running"
+// badges and snapshot running claims, so a silent write failure
+// leaves a phantom running turn (or a missing one at start).
+func (d *Driver) setActiveTurn(ctx context.Context, threadID string, turnID *string) {
+	if d == nil || d.store == nil {
+		return
+	}
+	if err := d.store.SetActiveTurn(ctx, threadID, turnID); err != nil {
+		active := "<nil>"
+		if turnID != nil {
+			active = *turnID
+		}
+		d.log("turns: set active turn thread=%s active=%s: %v", threadID, active, err)
+	}
+}
+
 func (d *Driver) notifySyncMessageAppended(agentID string) {
 	if d == nil || agentID == "" {
 		return

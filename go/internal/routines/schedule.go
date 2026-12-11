@@ -3,9 +3,11 @@ package routines
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	// The IANA database, embedded: the static host binary cannot rely on
@@ -14,6 +16,18 @@ import (
 	// missing, so a routine's timezone resolves on any machine.
 	_ "time/tzdata"
 )
+
+// tzWarned tracks timezones already warned about (LoadLocation only
+// fails for unknown names now that tzdata is embedded; warn once).
+var tzWarned sync.Map
+
+// nextOccurrenceTzWarnOnce logs an unknown-timezone fallback once per
+// name: the routine keeps firing in UTC instead of being retired.
+func nextOccurrenceTzWarnOnce(timezone string) {
+	if _, loaded := tzWarned.LoadOrStore(timezone, true); !loaded {
+		log.Printf("routines: unknown timezone %q, running in UTC", timezone)
+	}
+}
 
 // HorizonDays is how far ahead NextOccurrence looks for the next firing
 // (a leap-year `monthly` on the 29th still fits comfortably). Mirrors the
@@ -82,7 +96,14 @@ func scheduleNumber(schedule map[string]any, key string) (int64, bool) {
 func NextOccurrence(schedule map[string]any, timezone string, after time.Time) (time.Time, error) {
 	loc, err := time.LoadLocation(timezone)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("routines: unknown timezone: %s", timezone)
+		// A minimal chroot may lack tzdata: degrade to UTC with a
+		// logged warning instead of retiring the routine — a missing
+		// zone file must not kill schedules (extras/templates avoids
+		// LoadLocation for the same reason).
+		loc = time.UTC
+		if timezone != "" && timezone != "UTC" {
+			nextOccurrenceTzWarnOnce(timezone)
+		}
 	}
 	switch ScheduleKind(schedule) {
 	case "once":

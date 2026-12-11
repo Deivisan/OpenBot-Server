@@ -1107,7 +1107,15 @@ func New(cfg Config) (*Daemon, error) {
 			OnTurnFailure: func(ctx context.Context, agentID string, entry queue.Entry, turnID, threadID string) {
 				errEv, _ := queue.FailureEvents(agentID, entry, turnID, threadID)
 				if d.remoteGlue != nil {
-					d.remoteGlue.EmitMap(errEv)
+					// Per-peer projection like EmitTurnEvent: peers
+					// without agent-turn-retry-v1 must not receive
+					// the retry offer card (Bun withAgentTurnRetry).
+					d.remoteGlue.EmitMapForPeers(errEv, func(payload map[string]any, peer teamapi.PeerContext) map[string]any {
+						if _, hasRetry := payload["retry"]; hasRetry && !teamapi.TurnsExtPeerHasCapability(peer, "agent-turn-retry-v1") {
+							delete(payload, "retry")
+						}
+						return payload
+					})
 					return
 				}
 				d.logf("daemon: turn failed agent=%s turn=%s: %+v", agentID, turnID, errEv)
@@ -1132,6 +1140,10 @@ func New(cfg Config) (*Daemon, error) {
 	d.scheduler = routines.NewScheduler(d.routines, d.turns)
 	markersWire.AttachScheduler(d.scheduler)
 	d.scheduler.OnChanged = d.emitRoutinesChanged
+	// Routine markers persist as visible system rows: flush the
+	// agent's conversation sets so sync subscribers converge (Bun
+	// persistConversationChanges parity).
+	d.scheduler.OnConversationChanged = d.emitSyncMessageAppended
 	d.router.WithRoutinesTest(d.scheduler)
 	if cipher, cerr := store.EnsureCipher(store.KeyPath(userData)); cerr != nil {
 		d.logf("daemon: routines webhook events unavailable: %v", cerr)
