@@ -226,14 +226,20 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   temporários) e a régua `scripts/go-capability-coverage.py`. Lane nunca
   roda o gate completo: só teste focado na própria package.
 - **Estado Go medido (2026-12-11):** gate `./scripts/go-gate.sh --full`
-  **verde**, **252** anunciadas sem conta (+1 bridge-only), p9
-  **124/135 (91,9%)**, p10 **177/194 (91,2%)**; **261** com conta
+  **verde**, **255** anunciadas sem conta (+1 bridge-only), p9
+  **124/135 (91,9%)**, p10 **179/196 (91,3%)**; **264** com conta
   signed-in medidas no aparelho (o antigo "266" era artefato de
   contagem; `crm-v1`/`email-v1`/`email-drafts-v1` ficam unannounced por
   política). B1/B2 fechados no host (sinal `conversation-invalidated`
   pré-`turn-completed` + ordem de clear do Bun; reteste no
-  virtual-display). Inventário 287: 192 DONE · 51 PARTIAL · 44 MISSING
-  (+7 ELECTRON-ONLY) — renormalizar pós-sync v0.88.
+  virtual-display). Ports v0.88 no ar: `agent-thread-unread-v1`,
+  `credits-hold-own-v1`, `queue-hold-sign-in-v1` (needles do classificador
+  Bun). Fork sync v0.88.0 candidato verde em
+  `Deivisan/openbot@sync/upstream-0.88` (`5bf596b5ad`) — promoção =
+  decisão do dono. Inventário 294: 195 DONE · 51 PARTIAL · 48 MISSING
+  (+7 ELECTRON-ONLY); em escopo faltam só `agent-error-link-v1`
+  (Antigravity-only), `openbot-credits-events-v1` (sem wallet),
+  `usage-limit-event-v1` (gate subsystem) — todos bloqueados com spec.
 - **Escopo decidido pelo dono:** sem gerador de imagem/vídeo agora (media
   gateway só com env/vendor), browser completo/sites/wallet/phone sender fora
   de escopo, **sem auto-update**, deploy manual no celular. Runbook e estado:

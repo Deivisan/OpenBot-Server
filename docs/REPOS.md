@@ -14,8 +14,11 @@ contêm código de servidor.
    Bun só muda no fork. Nada é copiado de um para o outro.
 2. **O fork segue o upstream, não o contrário.** A branch de trabalho é
    `headless-server-mode-0850`; ela é rebaseada/mergeada em cima de `upstream/main`
-   periodicamente (último sync: `upstream/main` @ `f0e05f8ef1`, 94 commits depois de
-   v0.85.0, merge `78844db8ce`).
+   periodicamente. Pin shipped: `5221b9a222` (merge-base v0.87.0 `9282027f8f`).
+   Candidato v0.88.0 pronto: branch `sync/upstream-0.88` @ `5bf596b5ad`
+   (merge de `v0.88.0` `8d840bf6c5`, 161 commits, zero conflitos, overlay
+   intacto; tsc 0 erros + quality-gates 18/18 + bridge + remote-host PASS,
+   2026-12-11). Promoção pra `headless-server-mode-0850` = decisão do dono.
 3. **O produto consome o fork por caminho.** `OPENBOT_HEADLESS_WORKDIR` aponta para a
    árvore do fork no aparelho (`/opt/openbot`). Não há submódulo: o módulo instala a
    árvore, e o host Bun roda de lá.
@@ -26,15 +29,17 @@ contêm código de servidor.
 ## Estado atual
 
 - `OpenBot-Server`: **uma branch**, `master` (default). Tags `v0.0.2-rust` … `v0.0.4-rust`.
-- Fork: branch de trabalho `headless-server-mode-0850` @ `7ca17a9b41`, sincronizada com
-  `upstream/main` @ `f0e05f8ef1` (2026-12-07). As branches `headless-server-mode` e
+- Fork: branch de trabalho `headless-server-mode-0850` @ `5221b9a222` (pin shipped,
+  base v0.87.0). Candidato: `sync/upstream-0.88` @ `5bf596b5ad` (v0.88.0, gates
+  verdes, não promovido). As branches `headless-server-mode` e
   `headless-server-mode-0813` são histórico antigo (a `-0813` é ancestral da atual; a sem
   sufixo **não** é — tem commits próprios).
 
 ## Pin e verificação
 
-O fork é **pinado por commit**, não por "última versão": `7ca17a9b41` (2026-12-07). Para
-subir o pin:
+O fork é **pinado por commit**, não por "última versão": shipped
+`5221b9a222`; candidato v0.88 `5bf596b5ad` (branch `sync/upstream-0.88`).
+Para subir o pin:
 
 ```sh
 scripts/check-host-sync.sh --json          # estado atual (ahead/behind, overlay, drift)

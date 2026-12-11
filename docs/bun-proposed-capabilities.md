@@ -1,5 +1,14 @@
 # Bun-proposed capabilities vs Go — coverage at the pin
 
+Update 2026-12-11 (v0.88 sync candidate `5bf596b5ad`): Go announces
+**255** unsigned (+1 bridge-only `sync-v1`; 264 signed-in on device).
+Coverage by `scripts/go-capability-coverage.py`: **124/135 (91.9%) at
+protocol 9** and **179/196 (91.3%) at protocol 10**, missing 17 at p10.
+Two proposed rows added (`credits-hold-own-v1` announced,
+`usage-limit-event-v1` missing-blocked: needs the usage-limit gate
+subsystem). Per-row Go statuses below for unchanged rows predate the
+v0.88 ports — regenerate the table before relying on row-level detail.
+
 Update 2026-12-09d (baseline_docs regeneration over the wave-4 working tree):
 Go now announces **206** capabilities (207 with the remote bridge).
 Coverage: **95/135 (70.4%) at protocol 9** and **138/194 (71.1%) at protocol
@@ -26,11 +35,11 @@ Stubs for non-option predicates: `canConfineProcesses() = false` (Android/Linux 
 
 | Metric | Protocol 9 | Protocol 10 |
 |---|---|---|
-| Bun headless proposes | **135** | **194** |
-| Go announces (plus 2 absent markers) | 206 | 206 |
-| Covered by Go (announced + absent) | **95 (70.4%)** | **138 (71.1%)** |
-| Missing (Bun proposes, Go neither announces nor marks absent) | **40** | **56** |
-| Go extras (announced, Bun gates off) | 113 | 71 |
+| Bun headless proposes | **135** | **196** |
+| Go announces (plus 2 absent markers) | 255 | 255 |
+| Covered by Go (announced + absent) | **124 (91.9%)** | **179 (91.3%)** |
+| Missing (Bun proposes, Go neither announces nor marks absent) | **11** | **17** |
+| Go extras (announced, Bun gates off) | — | 79 |
 
 The previous 98–99% figure was route/surface coverage under a different ruler; it is **not** capability coverage of the Bun-proposed set.
 
@@ -461,7 +470,9 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 | `ui-block-preview-edit-v1` | yes | yes | missing | misc (turns/context/webhooks) |
 | `ui-block-vault-v1` | yes | yes | missing | misc (turns/context/webhooks) |
 | `ui-blocks-v1` | yes | yes | announced | misc (turns/context/webhooks) |
+| `credits-hold-own-v1` | — | yes | announced | usage/credits |
 | `usage-credits-v1` | yes | yes | announced | usage/credits |
+| `usage-limit-event-v1` | — | yes | missing (blocked: usage-limit gate subsystem not ported) | usage/credits |
 | `usage-groups-v1` | — | yes | announced | usage/credits |
 | `usage-read-failed-reason-v1` | — | yes | announced | usage/credits |
 | `usage-read-failed-v1` | — | yes | announced | usage/credits |

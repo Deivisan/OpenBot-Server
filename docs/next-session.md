@@ -36,19 +36,24 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 - **Lista de tarefas (K3) confirmada funcionando** pelo usuário; **conexão estável** (K1).
 
 ## Fila de trabalho (em ordem, ponta a ponta)
-1. **Sync upstream v0.88.0** (lançado 2026-12-10; **zero breaking**:
-   +7 capabilities V10 aditivas, denominador 294→301). Merge do fork
-   `Deivisan/openbot` (`headless-server-mode-0850` ← tag `v0.88.0`
-   `8d840bf6c5`) em worktree isolado + gates Bun; conflitos esperados só
-   em `src/backend/browser-{cdp,host}.ts`. No Go: portar
-   `agent-thread-unread-v1` (Bun anuncia pós-sync) e `credits-hold-own-v1`;
-   `gemini-live-voice-v1`/`workflow-builder-v1`/`google-apps-usage-v1`/
-   `host-shared-instructions-v1` ficam **gated-off** (paridade Bun).
-   Recomputar a régua (287→~294) e atualizar `docs/REPOS.md` (stale).
-2. **3 caps em escopo faltantes** (signed-in, pós-renormalização):
-   `agent-error-link-v1` (fonte Bun é Codex-only — decisão),
-   `openbot-credits-events-v1`, `queue-hold-sign-in-v1` (sinal de auth
-   no ACP ausente). Produtor real ou não anuncia.
+1. **Promoção do sync v0.88.0** (decisão do dono): candidato pronto e
+   verde em `Deivisan/openbot@sync/upstream-0.88` (`5bf596b5ad`, merge
+   limpo, overlay intacto, tsc 0, quality-gates 18/18 + bridge +
+   remote-host PASS). Promover = fast-forward/merge em
+   `headless-server-mode-0850` + re-deploy Bun no aparelho (rollback =
+   pin `5221b9a222`). No Go já portados: `agent-thread-unread-v1`
+   (extra vs Bun — Bun gateia off), `credits-hold-own-v1` (proposto),
+   `queue-hold-sign-in-v1` (needles do classificador Bun). Denominador
+   renormalizado: **294** (DONE 195 · PARTIAL 51 · MISSING 48).
+2. **Caps em escopo bloqueadas com spec** (não anunciar sem produtor):
+   `agent-error-link-v1` (produtor único = flavour Antigravity/Gemini;
+   Rodin nunca emite — projeção pronta, wiring em
+   `agent_events_apply_wiring.go:401`), `openbot-credits-events-v1`
+   (sem wallet/gateway; seam `EmitOpenBotCreditsChanged` pronto,
+   `CreditsProducer` nunca ligado), `usage-limit-event-v1` (exige o
+   subsistema usage-limit-gate do Bun). `gemini-live-voice-v1` /
+   `workflow-builder-v1` / `google-apps-usage-v1` /
+   `host-shared-instructions-v1` seguem gated-off (paridade Bun).
 3. **E5 — verificar fechamento sem registro**: file-transfer
    (download/upload) e push-registration por peer — teste no
    virtual-display (protocolo em `vdplan.py` + plans em
