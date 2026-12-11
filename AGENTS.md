@@ -121,17 +121,16 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **135 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código,
-  **confirmado por recontagem em 2026-12-10** no HEAD `bea0a5a`: 135 entradas únicas
-  no array de `GET /v1/compatibility`, sem duplicata); 125 são nomes terminados em
-  `-v1` e 10 são markers sem o sufixo (`media-`, `eml-`, `zip-`, `mp4-`, `svg-`,
+- Rust — **140 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código,
+  **confirmado por recontagem em 2026-12-11** no HEAD `6918574`: 140 entradas únicas
+  no array de `GET /v1/compatibility`, sem duplicata); 127 são nomes terminados em
+  `-v1` e 13 não têm o sufixo `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`,
   `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`,
-  `conversation-unread`, `agent-activity`). Destas 135, **113 têm rotas de codec
-  atribuíveis nos contracts do fork pinado** e **22 não têm** (os 10 markers + 12
-  nomes `-v1` cujas rotas vivem em arquivos multi-capability ou são host-only —
-  entre elas há anunciadas sem produtor no host, como
-  `queue-hold-v1`/`queue-window-v1`, contra a regra "não anunciar sem fonte"
-  abaixo). O desdobramento antigo "114 nomes v1 estritos + 31 markers" (soma 145)
+  `conversation-unread`, `agent-activity` — mais `local-providers`,
+  `local-providers-v2`, `local-providers-v3`). Destas 140, **109 têm rotas de codec
+  atribuíveis nos contracts do fork pinado** e **31 não têm** (os 10 markers + 21
+  nomes `-v1` cujas rotas vivem em arquivos multi-capability ou são host-only).
+  O desdobramento antigo "114 nomes v1 estritos + 31 markers" (soma 145)
   **não se reproduz** e foi corrigido por esta contagem. Array em
   `crates/openbot-rpc/src/rpc.rs`. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
@@ -150,24 +149,27 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   anunciou a UI de aprovação, e as duas capabilities são projeções do mesmo
   registro de pendentes (`src/pending_registry.rs`).
   **Guarda**: `scripts/check-capability-routes.py` (step do gate) falha se uma
-  capability anunciada tiver rota de codec sem handler. **Atenção (2026-12-10)**:
-  o guarda, como está no HEAD, só procura arms dentro do corpo de
+  capability anunciada tiver rota de codec sem handler. **Histórico (2026-12-10)**:
+  o guarda, como estava no HEAD, só procurava arms dentro do corpo de
   `dispatch_http` — depois do split em crates o `dispatch_http` só delega para
-  `dispatch_part1`–`4`, então rodado como está ele encontra **0 arms servidos**
-  e reporta 222 FAILs espúrios. A recontagem abaixo usou a mesma leitura de arms
-  do guarda aplicada às quatro partes; o guarda precisa de um fix (lane de
-  código) para voltar a valer no gate.
+  `dispatch_part1`–`4`, então rodado como estava ele encontrava **0 arms servidos**
+  e reportava 222 FAILs espúrios. O fix landed em `b7cad08` (o guarda agora lê as
+  quatro partes e endurece contra falso-positivo) e o guarda **passa** neste HEAD
+  (140 capabilities, 237 rotas).
   **Completude medida (2026-12-08)**: rotas presentes 526/749 (70,2%), codecs v1
   totalmente despachados 146/294 (49,7%) e cobertura útil estimada em ~50–55%
   descontando os ~140–150 pares honest-400.
-  **Recontagem (2026-12-10, HEAD `bea0a5a`, fork pinado `7ca17a9b41`)**: 439 match
-  arms em `dispatch_part1`–`4` → 559 pares (método, path-template), 558
-  distintos; rotas de contrato atendidas **428/587 distintas (72,9%)**; codecs v1
-  totalmente despachados **146/274 com rotas atribuídas (53,3%)** — o numerador
-  146 é idêntico ao da auditoria de 08/12, mas os denominadores **749 e 294 não
-  se reproduzem** com o método do próprio guarda (587 rotas distintas, 274 codecs
-  v1 com rotas atribuídas; os contracts declaram 306 nomes `-v1` no total).
-  Cobertura útil ~50–55% segue como estimativa de 08/12, não remedida. Os antigos
+  **Recontagem (2026-12-11, HEAD `6918574`, fork pinado `7ca17a9b41`)**: 502 match
+  arms em `dispatch_part1`–`4` → 685 pares (método, path-template), 684
+  distintos; rotas de contrato atendidas **539/587 distintas (91,8%)** (582/630,
+  92,4%, contando os arquivos multi-capability); codecs v1
+  totalmente despachados **183/195 com rotas atribuídas (93,8%)** — os denominadores
+  **749 e 294 não se reproduzem** com o método do próprio guarda, e o antigo **274**
+  contava 79 capabilities sem rota parseada (o certo é 195 codecs v1 com rotas
+  atribuídas; os contracts declaram 306 nomes `-v1` no total).
+  Cobertura útil ~50–55% segue como estimativa de 08/12, não remedida — e o
+  percentual de rotas atendidas agora conta rotas honest-400/empty-shape como
+  atendidas, então não é um número de cobertura útil. Os antigos
   "90% do uso diário / 75% das telas" não tinham medição reproduzível e foram
   retirados em 2026-12-10 — junto com a tabela por área — dos `README.md` /
   `README.pt-BR.md` e do `ROADMAP.md` (números medidos em
@@ -227,7 +229,10 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   [`docs/device-bugs-2026-12-08.md`](docs/device-bugs-2026-12-08.md)): falha de
   auth fecha **só o peer**, nunca o socket Signal; `event-reset{nextSequence}`
   antes do primeiro evento de cada peer; flush/entrega **só pós-auth** (+ purge
-  de `rpc` pendente ao cair a conexão); `sqlite3` CLI com `-cmd ".timeout 5000"`;
+  de `rpc` pendente ao cair a conexão); `sqlite3` CLI com `-cmd ".timeout 5000"`
+  (mitigação da época; superseded 2026-12-11 pela conexão persistente `rusqlite`
+  da rodada 2, `4d610e0` — spawns diretos de `sqlite3` ainda existem em
+  `openbot-features-a`);
   **todo limite de string do wire é em unidades UTF-16** (JS `.length`) —
   usar `truncate_utf16`/`utf16_len_ok`, nunca contagem de chars; `routine_wire`
   emite `botId` (a projeção do cliente descarta `agentId`) e a listagem
@@ -275,7 +280,9 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   `usage-credits/list`. Já servidas desde 2026-12-08 e fora desta lista:
   `admin/host/local-servers` (HA-6), `GET analytics` (HA-9), `admin/skills/list`
   (Lane E), `admin/providers/accounts/*` (Lane F), `mcp-servers` (Lane B),
-  `host/personality` (HA-1), `connectors/*` (routes-400-fix). Latência sob rajada: spawn de `sqlite3`
-  por query (mitigado com busy-timeout; fix estrutural = conexão persistente).
+  `host/personality` (HA-1), `connectors/*` (routes-400-fix). Latência sob rajada: o
+  spawn de `sqlite3` por query foi eliminado no caminho quente pela conexão
+  persistente `rusqlite` (rodada 2, `4d610e0`); spawns diretos de `sqlite3` ainda
+  existem em `openbot-features-a`.
 - Endpoints locais sem WebRTC:
   `curl --unix-socket /run/openbot-headless/control.sock http://openbot/v1/{status,metrics,models,logs}`.

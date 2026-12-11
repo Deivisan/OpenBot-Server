@@ -1,12 +1,12 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at 2026-12-10 (Rust 100% migration landed): the remote path is complete and
+State at 2026-12-11 (Rust 100% migration landed, round 2 landed): the remote path is complete and
 validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
-queue), the gate is green, and the host advertises **135 capabilities** in
+queue), the gate is green, and the host advertises **140 capabilities** in
 `GET /v1/compatibility` (`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`),
-serving **428 of 587** distinct contract routes (**72.9%**) and fully dispatching
-**146 of 274** v1 codecs with attributed routes (**53.3%**) — measured 2026-12-10 at
-HEAD `bea0a5a` against the pinned fork @ `7ca17a9b41` (method in
+serving **539 of 587** distinct contract routes (**91.8%**) and fully dispatching
+**183 of 195** v1 codecs with attributed routes (**93.8%**) — measured 2026-12-11 at
+HEAD `6918574` against the pinned fork @ `7ca17a9b41` (method in
 [`README.md`](README.md#completion)). No daily-use / every-screen percentage is
 published anymore: the old "~90% / ~75%" had no reproducible measurement (see
 [`README.md`](README.md#superseded-figures)).
@@ -41,7 +41,7 @@ Found in review. None of these loses a message today, but each one is a real tra
 | # | Problem | Where | Fix | Effort | Status (evidence) |
 |---|---|---|---|---|---|
 | P0.1 | `storage::usage` walks the workdir and runs `df` on the async runtime; a huge workdir pins a worker thread | `src/storage.rs` | `spawn_blocking` for the walk and `df` | S | **done** — `usage` hands the walk to `spawn_blocking` (`storage.rs:644`); `disk` runs its `df` probe the same way (`storage.rs:653`) |
-| P0.2 | `threads` runs one `sqlite3` process per query (N+1 on many threads) | `src/threads.rs` | cache `table_exists`, batch the reads into one query | S | **done** — `existing_tables_checked` resolves every table in one `sqlite3` spawn (`threads.rs:52`) and callers resolve the flag once per operation; the listing joins the registry in a single query (`live_threads`, `threads.rs:215`). Read states are batched too: `batch_thread_read_states` (`threads.rs:484`) answers every thread in one `sqlite3` spawn (VALUES list + newest-reads-row resolution + the same two scalar subselects), so `list_thread_reads` (`threads.rs:585`) is one live-threads query + one batch query, and `thread_read_state` (`threads.rs:571`) rides the batch (one spawn, zero state on DB failure) |
+| P0.2 | `threads` runs one `sqlite3` process per query (N+1 on many threads) | `src/threads.rs` | cache `table_exists`, batch the reads into one query | S | **done** — `existing_tables_checked` resolves every table in one `sqlite3` spawn (`threads.rs:52`) and callers resolve the flag once per operation; the listing joins the registry in a single query (`live_threads`, `threads.rs:215`). Read states are batched too: `batch_thread_read_states` (`threads.rs:484`) answers every thread in one `sqlite3` spawn (VALUES list + newest-reads-row resolution + the same two scalar subselects), so `list_thread_reads` (`threads.rs:585`) is one live-threads query + one batch query, and `thread_read_state` (`threads.rs:571`) rides the batch (one spawn, zero state on DB failure). **Superseded 2026-12-11 (round 2, `4d610e0`): the hot path no longer spawns at all — reads go through a persistent `rusqlite` connection (`crates/openbot-rpc/src/rpc.rs`, "Persistent `rusqlite` connections"); the single-spawn batching above is the fallback shape. Direct `sqlite3` spawns still exist in `openbot-features-a`.** |
 | P0.3 | read-state monotonicity is read-then-write in Rust; two concurrent `agent-threads/read` can move the cursor backwards | `src/threads.rs` | put the comparison in the SQL `WHERE` (`last_read_at < ?`) | S | **done** — one UPSERT under `BEGIN IMMEDIATE` (`threads.rs:563`) whose `NOT EXISTS` guard compares the requested order key against the stored cursor in SQL (`threads.rs:573`); `changes()` gates the announcement |
 | P0.4 | deleting an **agent** leaks its threads: `DELETE /v1/agents/<id>` removes only `projection_agents` and `projection_threads`, leaving `projection_thread_messages`, `projection_thread_reads`, `projection_pinned_thread_messages` and `projection_agent_threads` orphaned. `threads::delete_thread` already cleans children for one thread — the agent route does not. A `PRAGMA foreign_keys=ON` is a dead end here: the fixtures (`threads.rs:707`, `rpc.rs:6339`) declare no `REFERENCES`, so the pragma would be a no-op | `src/rpc.rs:753` (agent DELETE) | reuse the single-thread cleanup for every thread of the agent inside one `BEGIN IMMEDIATE`; test that deleting an agent leaves zero child rows | M | **done** — the agent route calls `threads::delete_agent` (`rpc.rs:809`); it deletes attachments, pins, reads, messages and registry rows for every thread of the agent inside one `BEGIN IMMEDIATE` (`threads.rs:1122`, script at `threads.rs:1170`), probed in a single spawn (`threads.rs:1128`) |
 | P0.5 | a queued turn that fails is dropped from the queue without telling the app; the sync path emits `error` with `turn_failed` + `retry` (`rpc.rs:1960`), the worker only logs (`rpc.rs:1620`) | `src/rpc.rs` worker arm | emit the same frame from the worker, reusing the sync shape | S | **done** — `emit_queued_turn_failure` (`rpc.rs:2357`) emits the sync `error`/`turn_failed` + `retry` shape (and the matching `turn-completed`); the worker calls it on `Failed` when the turn did not already emit one (`rpc.rs:2312`) and on `TimedOut` (`rpc.rs:2325`) |
@@ -140,20 +140,25 @@ host has a producer for it*:
 | Context compaction | `context-compact-v1` | **no producer**: the ACP agent exposes no compaction method |
 | Queue window | `queue-window-v1` | **no route**: the contract only marks the capability; the snapshot already carries `position` |
 | Model visibility kept | `model-visibility-kept-v1` | **no producer**: `kept()` filters the app's model registry by `listing === "kept"`; the ACP catalog carries no `listing` metadata, so the only honest answer is an empty list — the capability stays unadvertised |
-| Notification rules | `notification-rules-v1` | **deferred to push**: the rules only make sense with push (§5.6, lane running); this host has no member or channel store yet |
+| Notification rules | `notification-rules-v1` | **served but not announced** (4 routes): the rules only make sense with push (§5.6, lane running); this host has no push sender or registration store yet |
 
-**No producer, so never advertised until one exists:** `queue-hold-v1` (provider restart),
-`ui-blocks-v1`/`agent-task-ui-blocks-v1`/`ui-block-*` (agent tool calls),
-`context-usage-v1` (token accounting), `agent-background-work-v1`, `routine-quiet-answers-v1`,
+**No producer, so never advertised until one exists:** `ui-blocks-v1`/`agent-task-ui-blocks-v1`/`ui-block-*` (agent tool calls),
+`context-usage-v1` (token accounting),
 `routine-results-whatsapp-v1`, `agent-activity`/`conversation-unread`/`queue-window`
-route variants that only aggregate analytics.
+route variants that only aggregate analytics. (`queue-hold-v1`, `agent-background-work-v1`
+and `routine-quiet-answers-v1` left this list in round 2 — they are announced with a
+producer, see `792992f`.)
 
 The remaining unadvertised capability files belong to families still in progress
 (channels/push, desktop/browser/protocol, CRM/email/workflows/credits/mailbox — lanes
 running) or to refused families (marketplace install/publish, browsing memory, claude
 setup, memory review, shared tables, events/webhooks, feedback). Local servers, audit,
 safe mode and connectors left this list on 2026-12-08 — they are served now (HA-4, HA-6,
-HA-8, routes-400-fix).
+HA-8, routes-400-fix). Round 2 delivered the bulk of the in-progress families
+(connectors, sign-in relay/OAuth, import/export/transfer, workflows media/CRM/email,
+host/misc/provider — 126 new dispatch arms); what is left unserved is 48 routes in 15
+capabilities with zero routes served, all unadvertised (measured 2026-12-11 at HEAD
+`6918574`, same guard method as `README.md`).
 
 ## P2 — providers and host admin — REVERSED (2026-12-08, Rust 100%)
 
@@ -184,7 +189,7 @@ limits, `background-processes-v1`, `storage-channel-v1` and the cache/compaction
 What this does to the remaining work: with providers and host admin done, the in-scope
 queue is the §5.6–§5.10 areas (channels/push/voice, desktop/browser/protocol,
 CRM/email/vault/workflows/credits/mailbox, security, release/docs) plus the producer-less
-capabilities (`queue-hold-v1` needs a provider restart surface; `ui-blocks-v1`/
+capabilities (`ui-blocks-v1`/
 `context-usage-v1` need agent tool-call data; `host-analytics` token/cost needs ACP usage
 capture), which stay unadvertised until a source exists instead of shipping a hollow field.
 The percentages in `README.md` measure the app, so they move as those areas land — the
@@ -193,12 +198,14 @@ The percentages in `README.md` measure the app, so they move as those areas land
 ## P3 — optional
 
 - **Voice** — `agent-voices-v1` (voice model per agent), live voice and side questions.
-  Read the routes first: most of live voice is a client-side audio path, so the host
-  may only need the settings half. Estimate after that reading, not before.
+  The routes exist but answer honest 400 (no voice engine, no audio path, no tool-less
+  text generation — see `src/live_voice.rs`); the live-voice account is always null.
+  Most of live voice is a client-side audio path, so the host may only need the settings
+  half. Estimate after that reading, not before.
 - **Channels / connectors** — `GET /v1/channels` already answers from
   `projection_channels`, but nothing populates it. A Telegram/WhatsApp bridge is a
   separate project (the fork ships `packages/whatsapp`), not a route to add here.
-- **`attention-queue-v1`** — nice for a phone that runs many agents; depends on P1.
+- ~~**`attention-queue-v1`** — nice for a phone that runs many agents; depends on P1.~~ **done (round 2)** — announced, `POST /v1/attention-queue/list` served.
 
 ## Out of scope (refused on purpose)
 
@@ -232,13 +239,13 @@ when it is cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
 before the merge — the same rule that produced `72fc9a7`.
 
-| Measure | Now (2026-12-10, 135 capabilities) |
+| Measure | Now (2026-12-11, 140 capabilities) |
 |---|---|
-| Capabilities advertised in `GET /v1/compatibility` | 135 (125 `-v1` names + 10 markers) |
-| Dispatch arms (`dispatch_part1`–`4`) | 439 match arms → 559 (method, path) pairs, 558 distinct |
-| Contract routes served | 428 / 587 distinct (72.9%) |
-| v1 codecs fully dispatched | 146 / 274 with attributed routes (53.3%) |
-| Useful coverage | ~50–55% (estimate from 2026-12-08, not re-measured) |
+| Capabilities advertised in `GET /v1/compatibility` | 140 (127 `-v1` names + 13 non-`-v1`: 10 markers + `local-providers`, `local-providers-v2`, `local-providers-v3`) |
+| Dispatch arms (`dispatch_part1`–`4`) | 502 match arms → 685 (method, path) pairs, 684 distinct |
+| Contract routes served | 539 / 587 distinct (91.8%); 582 / 630 (92.4%) counting multi-capability files |
+| v1 codecs fully dispatched | 183 / 195 with attributed routes (93.8%) |
+| Useful coverage | ~50–55% (estimate from 2026-12-08, not re-measured; the served percentage now counts honest-400/empty-shape routes as served) |
 
 The "After P2" column is gone: P2 was reversed on 2026-12-08 (Rust 100%) and its target is
 now the whole app — 100%. The "Now" column is measured against the app; channels/voice/

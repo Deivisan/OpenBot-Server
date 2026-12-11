@@ -812,6 +812,18 @@ GET or POST, mutations are the `/set`, `/actions`, `/seed`, `/server` subroutes)
 | `GET /v1/remote-screen/capabilities` | `{ready:false, platform:"linux", runtime:"sunshine-moonlight", protocolVersion:2, displays:[], activeSessions:0, maxSessions:1}` |
 | `GET\|POST /v1/admin/host/update/status`, `POST /v1/admin/host/update/check` | live release check against GitHub `vX.Y.Z-rust` tags (hourly background poll, on-demand check); remote install disabled, no download/restart staged |
 
+**Round 2 surfaces (2026-12-11, HEAD `6918574`)** — 126 new dispatch arms, 0
+removed. All honest stubs (empty shapes or honest 400s) unless noted; none
+announced except where stated.
+
+| Method + route | Behaviour |
+|---|---|
+| `POST /v1/admin/connectors/*` (37 arms: bitwarden, discord, github, messaging, onepassword, whatsapp) | connector connect/disconnect/status/overview/groups/senders; honest empty/400 shapes, not announced |
+| `GET\|POST /v1/admin/sign-in-relay/*`, `POST /v1/admin/providers/host-sign-in/*`, `POST /v1/admin/providers/sign-out`, `POST /v1/admin/mcp-servers/sign-in-app*` (16 arms) | sign-in relay / OAuth start/complete/cancel/status; honest 400 shapes, not announced |
+| `POST /v1/agent-import/*`, `POST /v1/hermes-import/*`, `POST /v1/agent-approvals/media/*`, `POST /v1/agents/<id>/duplicate` (15 arms) | import/export/transfer stage/apply/discard; honest 400 shapes, not announced |
+| `POST /v1/workflows/media/*`, `POST /v1/email/*`, `POST /v1/crm/source-sync` (24 arms) | workflows media catalog/credits/providers/service-accounts, email accounts/signature-cards/pictures, CRM source sync; `email-signature-cards-v1` announced, the rest not announced |
+| `POST /v1/admin/acp-registry/*`, `POST /v1/admin/agents/{install-marketplace,install-template,template-preview,template-publish,template-unpublish,update-marketplace}`, `POST /v1/admin/events/*`, `POST /v1/admin/webhook-tests/send`, `GET\|PUT\|DELETE /v1/channels/image`, `POST /v1/dashboard`, `POST /v1/dashboard/actions`, `GET /v1/direct/conversations/<id>/page`, `POST /v1/host/remote-chat-content`, `POST /v1/admin/host/remote-chat-content/update`, `POST /v1/routine-check-scripts*`, `POST /v1/server/safe-mode`, `GET\|POST /v1/sidebar-layout`, `POST /v1/side-questions/ask` (34 arms) | host/misc/provider surfaces; `local-providers`, `local-providers-v2`, `local-providers-v3`, `open-providers-v1` and `remote-chat-content-v1` announced, the rest served but not announced; `side-questions/ask` is an honest 400 (no tool-less text generation) |
+
 On the `events` channel, `runtime-snapshot-request` is answered with a full
 `runtime-snapshot` event built from the database; `event-ack` is advisory and
 ignored. The `desktop` channel is **not** proxied: frames get a per-stream
@@ -835,6 +847,15 @@ admin 52; `POST /v1/admin/host/restart` is served but not announced, and
 remote updates are disabled (`src/host_update.rs`). Some admin reads answer
 their codec's empty shape and some flows are honest 400 where the host has no
 producer — an arm existing is not a claim of a full surface.)
+
+(Corrected 2026-12-11 at HEAD `6918574`, round 2: providers admin 83, MCP
+admin 18, skills admin 7, host admin 53 — same counting as above, distinct
+(method, path) pairs under the family's `/v1/admin/<family>` prefix, except MCP,
+which counts every arm with an `mcp` path segment; 3 of the 18 MCP arms are the
+round-2 sign-in-relay `/mcp/` routes. Round 2 added 126 arms in total —
+connectors, sign-in relay/OAuth, import/export/transfer, workflows media/CRM/
+email and host/misc/provider — see the table above. The 2026-12-10 counts stay
+as the measurement at that HEAD.)
 
 ---
 

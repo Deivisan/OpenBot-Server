@@ -19,12 +19,12 @@ Measured against the Bun host on the same machine and workload (see
 | Stop (SIGTERM) | 1–3 s | **1 s** |
 | Binary / runtime | Bun + 21.8 MB bundle | 1.2 MB static binary |
 
-## Status (2026-12-10)
+## Status (2026-12-11)
 
-Measured 2026-12-10 at HEAD `bea0a5a` (fork pinned @ `7ca17a9b41`): **135
-capabilities advertised** in `GET /v1/compatibility`, **428 of 587** distinct
-contract routes served (72.9%), **146 of 274** v1 codecs fully dispatched
-(53.3%). No daily-use / every-screen percentage is published anymore — the old
+Measured 2026-12-11 at HEAD `6918574` (fork pinned @ `7ca17a9b41`): **140
+capabilities advertised** in `GET /v1/compatibility`, **539 of 587** distinct
+contract routes served (91.8%), **183 of 195** v1 codecs fully dispatched
+(93.8%). No daily-use / every-screen percentage is published anymore — the old
 "85% / 63%" (and "~90% / ~75%") had no reproducible measurement. The full
 measured table lives in the root [`README.md`](../../README.md#completion),
 including the retired figures.

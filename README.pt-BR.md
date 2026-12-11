@@ -18,9 +18,9 @@ controle a mais**, não o produto.
 
 **[Landing (PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [(EN)](https://deivisan.github.io/OpenBot-Server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
 
-**Estado: 135 capabilities anunciadas em `GET /v1/compatibility`; 428 de 587 rotas
-de contrato atendidas (72,9%); 146 de 274 codecs v1 totalmente despachados (53,3%).**
-Medido em 2026-12-10 — ver [Completude](#completude). O detalhamento é atualizado a
+**Estado: 140 capabilities anunciadas em `GET /v1/compatibility`; 539 de 587 rotas
+de contrato atendidas (91,8%); 183 de 195 codecs v1 totalmente despachados (93,8%).**
+Medido em 2026-12-11 — ver [Completude](#completude). O detalhamento é atualizado a
 cada release.
 
 ---
@@ -88,8 +88,8 @@ A regra do overlay é checada por `scripts/check-host-sync.sh` — ele só pode 
 ## Completude
 
 Só números medidos — nenhuma porcentagem de uso diário / todas as telas é mais
-publicada (ver [Números superados](#números-superados)). Medido em 2026-12-10
-no HEAD `bea0a5a`, contra o fork pinado (`Deivisan/openbot` @ `7ca17a9b41`,
+publicada (ver [Números superados](#números-superados)). Medido em 2026-12-11
+no HEAD `6918574`, contra o fork pinado (`Deivisan/openbot` @ `7ca17a9b41`,
 2026-12-07; `docs/REPOS.md`).
 
 Método: o array `capabilities` é contado direto em
@@ -102,11 +102,11 @@ pinado. Uma capability só é anunciada quando todas as rotas dela existem.
 
 | Medida | Contagem |
 |---|---|
-| Capabilities anunciadas em `GET /v1/compatibility` | **135** — 125 nomes terminados em `-v1` + 10 markers (`media-`, `eml-`, `zip-`, `mp4-`, `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity`) |
-| Arms do dispatch (`dispatch_part1`–`4`) | **439** match arms → 559 pares (método, path-template), 558 distintos |
-| Rotas de contrato atendidas | **428 / 587** pares distintos (método, template) (**72,9%**) |
-| Codecs v1 totalmente despachados | **146 / 274** com rotas de contrato atribuídas (**53,3%**) |
-| Cobertura útil | ~50–55% — estimativa de 2026-12-08, não remedida neste HEAD |
+| Capabilities anunciadas em `GET /v1/compatibility` | **140** — 127 nomes terminados em `-v1` + 13 sem `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity` — mais `local-providers`, `local-providers-v2`, `local-providers-v3`) |
+| Arms do dispatch (`dispatch_part1`–`4`) | **502** match arms → 685 pares (método, path-template), 684 distintos |
+| Rotas de contrato atendidas | **539 / 587** pares distintos (método, template) (**91,8%**); 582 / 630 (92,4%) contando as 43 rotas em arquivos multi-capability |
+| Codecs v1 totalmente despachados | **183 / 195** com rotas de contrato atribuídas (**93,8%**) |
+| Cobertura útil | ~50–55% — estimativa de 2026-12-08, não remedida neste HEAD; a porcentagem de rotas atendidas acima agora conta rotas honest-400/empty-shape como atendidas, então não é um número de cobertura útil |
 
 O que falta está em [O que ainda não funciona](#o-que-ainda-não-funciona); uma capability só é
 anunciada em `GET /v1/compatibility` quando a rota por trás existe, então o app esconde o que
@@ -126,11 +126,14 @@ Aposentados em 2026-12-10, mantidos aqui para não reescrever o histórico em si
   contagem já era **135** na auditoria de 2026-12-08; 118 é anterior à migração
   Rust 100%, que trouxe providers/MCP/skills admin e host admin.
 - **Números da auditoria de 2026-12-08, mantidos como histórico: 526/749 rotas
-  (70,2%), 146/294 codecs (49,7%).** O numerador **146 se reproduz exatamente**
-  neste HEAD; os denominadores **749 e 294 não puderam ser reproduzidos** com o
-  método do próprio guard do repo (nesta recontagem: 587 rotas distintas de
-  contrato, 274 codecs v1 com rotas atribuídas — ver `AGENTS.md`). Ficam como
-  números da auditoria, não como medição atual, até uma auditoria derivá-los de novo.
+  (70,2%), 146/294 codecs (49,7%).** O numerador **146 se reproduziu exatamente**
+  no HEAD `bea0a5a` (recontagem de 2026-12-10) e é **183** neste HEAD; os
+  denominadores **749 e 294 nunca se reproduziram** com o método do próprio guard
+  do repo (nesta recontagem: 587 rotas distintas de contrato, 195 codecs v1 com
+  rotas atribuídas — ver `AGENTS.md`). O denominador antigo **274** contava 79
+  capabilities sem rota de contrato parseada; o método do guard atribui rotas a
+  195 codecs v1. Ficam como números da auditoria, não como medição atual, até uma
+  auditoria derivá-los de novo.
 
 ## Adaptadores — escolha qualquer um, misture
 
@@ -236,12 +239,15 @@ e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md).
   capability não é anunciada, então o app esconde a tela.
 - **Controle de navegador** — o host expõe lista de abas vazia e não anuncia `browser-control`.
 - **Extras de rotina e miúdos de chat** — flows/results/run-command de rotina, plan cards e
-  detalhes de UI da fila já são servidos; regras de notificação ainda faltam (só fazem
-  sentido com push).
+  detalhes de UI da fila já são servidos; regras de notificação também são servidas
+  (4 rotas), mas não anunciadas — só fazem sentido com push, e este host ainda não
+  tem remetente de push.
 - **Rotação de chave do host e transferência de instância** — a rotação está bloqueada na
   decisão do keystore, e a transferência (`apply` é destrutivo) precisa da decisão do dono;
   ambos ficam sem anúncio até lá.
-- **Voz (live) e side questions** — não implementados.
+- **Voz (live) e side questions** — as rotas existem, mas respondem honest 400
+  (sem voice engine, sem caminho de áudio, sem geração de texto sem ferramentas);
+  a conta de live voice é sempre nula. Nenhuma capability de voz é anunciada.
 - **Adaptadores de protocolo 4–8** — pares abaixo do protocolo 9 recebem
   `client_update_required` (426) por decisão de produto; não há down-conversion.
 - **Nenhum renderer de desktop no host.** Sem janela Electron, sem view de navegador. É

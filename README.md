@@ -18,9 +18,9 @@ control surface**, not the product.
 
 **[Landing (EN)](https://deivisan.github.io/OpenBot-Server/) · [(PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
 
-**Status: 135 capabilities advertised in `GET /v1/compatibility`; 428 of 587 contract
-routes served (72.9%); 146 of 274 v1 codecs fully dispatched (53.3%).**
-Measured 2026-12-10 — see [Completion](#completion). The breakdown is updated with
+**Status: 140 capabilities advertised in `GET /v1/compatibility`; 539 of 587 contract
+routes served (91.8%); 183 of 195 v1 codecs fully dispatched (93.8%).**
+Measured 2026-12-11 — see [Completion](#completion). The breakdown is updated with
 every release.
 
 ---
@@ -88,8 +88,8 @@ overlay rule is checked by `scripts/check-host-sync.sh` — it may only add file
 ## Completion
 
 Measured numbers only — no daily-use / every-screen percentage is published
-anymore (see [Superseded figures](#superseded-figures)). Measured 2026-12-10
-at HEAD `bea0a5a` against the pinned fork (`Deivisan/openbot` @ `7ca17a9b41`,
+anymore (see [Superseded figures](#superseded-figures)). Measured 2026-12-11
+at HEAD `6918574` against the pinned fork (`Deivisan/openbot` @ `7ca17a9b41`,
 2026-12-07; `docs/REPOS.md`).
 
 Method: the `capabilities` array is counted directly in
@@ -102,11 +102,11 @@ capability is only advertised when every route behind it exists.
 
 | Measure | Count |
 |---|---|
-| Capabilities advertised in `GET /v1/compatibility` | **135** — 125 names ending in `-v1` + 10 markers (`media-`, `eml-`, `zip-`, `mp4-`, `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity`) |
-| Dispatch arms (`dispatch_part1`–`4`) | **439** match arms → 559 (method, path-template) pairs, 558 distinct |
-| Contract routes served | **428 / 587** distinct (method, template) pairs (**72.9%**) |
-| v1 codecs fully dispatched | **146 / 274** with attributed contract routes (**53.3%**) |
-| Useful coverage | ~50–55% — estimate from 2026-12-08, not re-measured at this HEAD |
+| Capabilities advertised in `GET /v1/compatibility` | **140** — 127 names ending in `-v1` + 13 non-`-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity` — plus `local-providers`, `local-providers-v2`, `local-providers-v3`) |
+| Dispatch arms (`dispatch_part1`–`4`) | **502** match arms → 685 (method, path-template) pairs, 684 distinct |
+| Contract routes served | **539 / 587** distinct (method, template) pairs (**91.8%**); 582 / 630 (92.4%) counting the 43 routes in multi-capability files |
+| v1 codecs fully dispatched | **183 / 195** with attributed contract routes (**93.8%**) |
+| Useful coverage | ~50–55% — estimate from 2026-12-08, not re-measured at this HEAD; the served percentage above now counts honest-400/empty-shape routes as served, so it is not a useful-coverage figure |
 
 What is missing is listed under [What does not work yet](#what-does-not-work-yet); a capability
 is only advertised in `GET /v1/compatibility` when the route behind it exists, so the app hides
@@ -126,11 +126,14 @@ Retired 2026-12-10, kept here so the history is not silently rewritten:
   was already **135** at the 2026-12-08 audit; 118 predates the Rust 100%
   migration landing providers/MCP/skills admin and host admin.
 - **2026-12-08 audit figures kept as history: 526/749 routes (70.2%),
-  146/294 codecs (49.7%).** The numerator **146 reproduces exactly** at this
-  HEAD; the denominators **749 and 294 could not be reproduced** with the
-  repo's own guard method (this recount: 587 distinct contract routes, 274 v1
-  codecs with attributed routes — see `AGENTS.md`). They stay as the audit's
-  figures, not as current measurements, until an audit re-derives them.
+  146/294 codecs (49.7%).** The numerator **146 reproduced exactly** at HEAD
+  `bea0a5a` (2026-12-10 recount) and is **183** at this HEAD; the denominators
+  **749 and 294 never reproduced** with the repo's own guard method (this
+  recount: 587 distinct contract routes, 195 v1 codecs with attributed routes
+  — see `AGENTS.md`). The old denominator **274** counted 79 capabilities with
+  no parsed contract route; the guard method attributes routes to 195 v1
+  codecs. They stay as the audit's figures, not as current measurements, until
+  an audit re-derives them.
 
 ## Adapters — pick any, mix them
 
@@ -240,12 +243,14 @@ with the routes and the effort behind each item, is in [ROADMAP.md](ROADMAP.md).
 - **Browser control** — the host exposes an empty tab list and does not advertise
   `browser-control`.
 - **Routine extras and chat niceties** — routine flows/results/run-command, plan cards and
-  queue UI details are served; notification rules are still missing (they only make sense
-  with push).
+  queue UI details are served; notification rules are served too (4 routes) but not
+  announced — they only make sense with push, and this host has no push sender yet.
 - **Host key rotation and instance transfer** — key rotation is blocked on the keystore
   decision, and instance transfer (`apply` is destructive) needs the owner's decision; both
   stay unannounced until then.
-- **Voice (live) and side questions** — not implemented.
+- **Voice (live) and side questions** — the routes exist but answer honest 400
+  (no voice engine, no audio path, no tool-less text generation); the live-voice
+  account is always null. None of the voice capabilities is announced.
 - **Protocol 4–8 adapters** — peers below protocol 9 get `client_update_required` (426) by
   design; there is no down-conversion.
 - **No desktop renderer on the host.** No Electron window, no browser view. That is the whole
