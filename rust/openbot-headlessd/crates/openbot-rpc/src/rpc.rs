@@ -148,6 +148,7 @@ use openbot_features_c::routine_actions;
 use openbot_features_c::routine_quiet;
 use openbot_features_c::routine_results;
 use openbot_features_c::secrets;
+use openbot_features_c::side_question;
 use openbot_features_c::thread_requests;
 use openbot_features_c::thread_send;
 use openbot_features_c::unread_from;
@@ -3129,11 +3130,11 @@ async fn dispatch_part3(
             http_result(200, live_voice::transcribe(ctx, &body).await?),
             Vec::new(),
         )),
-        // Side question (`side-question-v1`): honest 400, no tool-less
-        // text-generation producer on this host. Not announced. See
-        // src/live_voice.rs.
+        // Side question (`side-question-v1`): real tool-less generation
+        // on a disposable agent process; not announced yet (the flip is
+        // a later lane). See src/side_question.rs.
         ("POST", ["v1", "side-questions", "ask"]) => Ok((
-            http_result(200, live_voice::ask_side_question(ctx, &body).await?),
+            http_result(200, side_question::ask(ctx, &body).await?),
             Vec::new(),
         )),
         // Channel folders (`channel-folders-v1`): read/add/remove/browse;

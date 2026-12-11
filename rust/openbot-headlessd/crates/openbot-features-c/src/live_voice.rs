@@ -30,13 +30,9 @@
 //!   `{text}`). The request carries no audio (the audio arrives on the
 //!   live-voice session, which does not exist here), so there is nothing
 //!   to transcribe: an honest 400. The capability is **not** announced.
-//! * Side question — `POST /v1/side-questions/ask`
-//!   (`{agentId, question, earlier, taskId?}` -> `{answer}`). The Bun
-//!   host answers it with a tool-less text generation through the
-//!   agent's provider client (`AgentService.askSideQuestion`). This host
-//!   has no such producer: the only provider is opencode over ACP, which
-//!   runs full agent turns, not tool-less text generation. An honest 400,
-//!   checked before parsing the body. `side-question-v1` is **not**
+//! * Side question — `POST /v1/side-questions/ask` lives in
+//!   `side_question.rs`: a disposable tool-less `opencode acp` process
+//!   answers it out-of-band. `side-question-v1` is still **not**
 //!   announced.
 //!
 //! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
@@ -74,18 +70,6 @@ pub async fn stop(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
 pub async fn transcribe(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
     let _ = ctx;
     Err(voice_unavailable())
-}
-
-/// `POST /v1/side-questions/ask`: answering a side question needs a
-/// tool-less text generation through the agent's provider, which this
-/// host has no producer for.
-pub async fn ask_side_question(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
-    let _ = ctx;
-    Err(RpcError::new(
-        "invalid_request",
-        "side questions are unavailable on this host",
-        400,
-    ))
 }
 
 /// `POST /v1/admin/providers/accounts/live-voice`: the account is always
@@ -182,10 +166,6 @@ mod tests {
             ),
             ("/v1/live-voice/stop", json!({"sessionId": "sess-1"})),
             ("/v1/voice/transcribe", json!({})),
-            (
-                "/v1/side-questions/ask",
-                json!({"agentId": "agent-1", "question": "oi?", "earlier": []}),
-            ),
         ] {
             let frame = rpc(&ctx, path, body).await;
             assert_eq!(frame["error"]["code"], "invalid_request", "{path}: {frame}");

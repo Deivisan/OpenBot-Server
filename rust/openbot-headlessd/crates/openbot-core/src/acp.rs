@@ -72,6 +72,15 @@ struct Inner {
     /// with warm-up on and no spawn yet the agent is still starting,
     /// with warm-up off (or after an idle stop) it is idle.
     ever_started: AtomicBool,
+    /// Tool-less profile generation (Bun `profileGeneration`): a
+    /// disposable second agent process whose
+    /// `session/request_permission` calls are always answered
+    /// `cancelled` — never held for the user, never auto-allowed. The
+    /// main instance keeps `false` and its behaviour is unchanged.
+    profile_generation: bool,
+    /// Extra environment for the agent spawn (the profile instance
+    /// carries `OPENCODE_CONFIG_CONTENT`; the main instance is empty).
+    extra_env: Vec<(String, String)>,
 }
 
 /// One option of a held `session/request_permission` call.
@@ -162,6 +171,12 @@ const PENDING_HOLD_WINDOW: std::time::Duration = std::time::Duration::from_secs(
 /// Permission option kinds (ACP): an option of any other kind is an answer.
 const PERMISSION_OPTION_KINDS: [&str; 4] =
     ["allow_once", "allow_always", "reject_once", "reject_always"];
+
+/// `OPENCODE_CONFIG_CONTENT` for the profile-generation instance (Bun
+/// `OPENCODE_PROFILE_CONFIG`): every tool denied; `bash`/`read` may ask,
+/// and the ask is answered `cancelled` (see `new_profile_generation`
+/// for the merge caveat).
+const PROFILE_CONFIG_CONTENT: &str = r#"{"permission":{"*":"deny","bash":"ask","read":"ask"}}"#;
 
 pub struct Acp {
     inner: Arc<Inner>,
@@ -288,6 +303,49 @@ impl Acp {
         warmup_enabled: bool,
         idle_timeout: Option<Duration>,
     ) -> Self {
+        Self::build(command, warmup_enabled, idle_timeout, false, Vec::new())
+    }
+
+    /// Disposable tool-less instance for profile generation (side
+    /// questions; Bun `createProfileClient` + `OPENCODE_PROFILE_CONFIG`
+    /// in `src/backend/opencode-config.ts`): same agent command, but
+    /// spawned with `OPENCODE_CONFIG_CONTENT` denying every tool
+    /// (`bash`/`read` only `ask`, and the ask is answered `cancelled`
+    /// by the read loop — see `agent_request_reply`). No warm-up, no
+    /// idle reaper: the caller owns the whole lifecycle (spawn on
+    /// first use, `shutdown_now` when done).
+    ///
+    /// Risks, documented rather than hidden:
+    /// * Whether opencode merges `OPENCODE_CONFIG_CONTENT` over the
+    ///   user's own config (providers included, as the Bun merge does)
+    ///   is not evidenced on this host yet — verify on the PC. The
+    ///   permission-cancel layer alone already matches the Bun
+    ///   behaviour: no tool call can be approved here.
+    /// * The disposable session may persist in opencode's own storage:
+    ///   ACP here has no `deleteSession`, so killing the process is
+    ///   the only cleanup. Nothing is written to this host's
+    ///   projection tables.
+    /// * Cold start per question, exactly like the Bun profile client.
+    pub fn new_profile_generation(command: String) -> Self {
+        Self::build(
+            command,
+            false,
+            None,
+            true,
+            vec![(
+                "OPENCODE_CONFIG_CONTENT".to_string(),
+                PROFILE_CONFIG_CONTENT.to_string(),
+            )],
+        )
+    }
+
+    fn build(
+        command: String,
+        warmup_enabled: bool,
+        idle_timeout: Option<Duration>,
+        profile_generation: bool,
+        extra_env: Vec<(String, String)>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 child: Mutex::new(None),
@@ -312,6 +370,8 @@ impl Acp {
                 active_turns: AtomicUsize::new(0),
                 establishing: AtomicBool::new(false),
                 ever_started: AtomicBool::new(false),
+                profile_generation,
+                extra_env,
             }),
             command,
         }
@@ -632,13 +692,19 @@ impl Acp {
         if self.inner.stdin.lock().await.is_some() {
             return Ok(());
         }
-        let mut child = Command::new(&self.command)
+        let mut command = Command::new(&self.command);
+        command
             .arg("acp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // Profile generation only: the tool-denying opencode config.
+        // The main instance carries no extra env.
+        for (key, value) in &self.inner.extra_env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn()?;
         // Only after a successful spawn: a spawn failure leaves the agent
         // "starting" (warm-up on) instead of flipping it to "idle".
         self.inner.ever_started.store(true, Ordering::SeqCst);
@@ -671,13 +737,22 @@ impl Acp {
                     // capable client was seen recently; the reply then
                     // comes from the respond route, expiry, or turn end.
                     // Anything else (or an unheld request) is answered
-                    // immediately, as before.
+                    // immediately, as before. Profile generation never
+                    // pends and never auto-allows: its permission asks
+                    // are answered `cancelled` on the spot (Bun
+                    // `AcpAgentClient.requestPermission`).
                     if method == "session/request_permission"
+                        && !inner.profile_generation
                         && register_pending_request(&inner, msg.get("params"), id.clone())
                     {
                         continue;
                     }
-                    let reply = agent_request_reply(method, msg.get("params"), id);
+                    let reply = agent_request_reply(
+                        method,
+                        msg.get("params"),
+                        id,
+                        inner.profile_generation,
+                    );
                     let inner = Arc::clone(&inner);
                     let method = method.to_string();
                     tokio::spawn(async move {
@@ -1321,13 +1396,25 @@ async fn write_message(inner: &Inner, msg: &Value) -> anyhow::Result<()> {
 /// `session/request_permission` is the only call we answer: pick the first "allow"
 /// option (or the first option at all) so a tool never blocks until the turn timeout.
 /// Everything else is a proper JSON-RPC "method not found", which the agent can log.
-fn agent_request_reply(method: &str, params: Option<&Value>, id: Value) -> Value {
+///
+/// Profile generation is the exception: tool-less by contract, so every
+/// permission ask is answered `cancelled` (never an allow option, even
+/// when one is offered) — the Bun `profileGeneration` branch.
+fn agent_request_reply(
+    method: &str,
+    params: Option<&Value>,
+    id: Value,
+    profile_generation: bool,
+) -> Value {
     if method != "session/request_permission" {
         return json!({
             "jsonrpc": "2.0",
             "id": id,
             "error": { "code": -32601, "message": format!("method not found: {method}") }
         });
+    }
+    if profile_generation {
+        return pending_reply(&id, None);
     }
     let option = params
         .and_then(|p| p.get("options"))
@@ -1487,6 +1574,69 @@ mod tests {
         assert_eq!(acp.models(), json!([]));
         // Nothing to stop a second time.
         assert!(!acp.shutdown_if_idle().await);
+    }
+
+    #[test]
+    fn profile_generation_cancels_permissions_and_carries_the_deny_config() {
+        let params = json!({
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "t1", "kind": "execute" },
+            "options": [
+                { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "reject-1", "name": "Reject", "kind": "reject_once" },
+            ],
+        });
+        // Profile generation: cancelled even though an allow option is
+        // offered; other methods still answer method-not-found.
+        let reply = agent_request_reply(
+            "session/request_permission",
+            Some(&params),
+            json!(7),
+            true,
+        );
+        assert_eq!(
+            reply,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": { "outcome": { "outcome": "cancelled" } }
+            })
+        );
+        let reply = agent_request_reply("fs/read_text_file", Some(&params), json!(8), true);
+        assert_eq!(reply["error"]["code"], -32601);
+        // The main instance keeps auto-allowing the first allow option.
+        let reply = agent_request_reply(
+            "session/request_permission",
+            Some(&params),
+            json!(9),
+            false,
+        );
+        assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(reply["result"]["outcome"]["optionId"], "allow-1");
+
+        // The profile constructor: flag on, deny config in the spawn
+        // env, no warm-up, no idle reaper. The main constructors carry
+        // neither the flag nor extra env.
+        let profile = Acp::new_profile_generation("opencode".to_string());
+        assert!(profile.inner.profile_generation);
+        assert!(!profile.warmup_enabled());
+        assert_eq!(profile.idle_timeout(), None);
+        assert_eq!(
+            profile.inner.extra_env,
+            vec![(
+                "OPENCODE_CONFIG_CONTENT".to_string(),
+                PROFILE_CONFIG_CONTENT.to_string()
+            )]
+        );
+        let parsed: Value =
+            serde_json::from_str(PROFILE_CONFIG_CONTENT).expect("profile config is JSON");
+        assert_eq!(
+            parsed,
+            json!({"permission": {"*": "deny", "bash": "ask", "read": "ask"}})
+        );
+        let main = Acp::new_with_config("opencode".to_string(), true, None);
+        assert!(!main.inner.profile_generation);
+        assert!(main.inner.extra_env.is_empty());
     }
 
     #[tokio::test]

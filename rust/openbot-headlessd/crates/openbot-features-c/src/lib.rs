@@ -38,6 +38,7 @@ pub mod routine_actions;
 pub mod routine_quiet;
 pub mod routine_results;
 pub mod secrets;
+pub mod side_question;
 pub mod thread_requests;
 pub mod thread_send;
 pub mod unread_from;
