@@ -29,7 +29,7 @@
 //!   `error.backend.sharedDataUnavailable`, which the route maps to 409).
 //!   No table is ever invented.
 //! - `feedback-withdraw-v1` (`POST /v1/feedback/withdraw`): an unknown
-//!   agent is 404 and a message with no feedback card answers
+//!   or hidden agent is 404 and a message with no feedback card answers
 //!   `{status: "notFound"}` — the exact contract shape
 //!   (`feedback-withdraw-v1.ts`). The host never archives feedback, so
 //!   no message can carry a card here and `notFound` is the true answer.
@@ -137,13 +137,29 @@ pub async fn memory_review(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> 
     Ok(memory_review_snapshot(ctx))
 }
 
+/// A JSON number that is a safe integer in the Bun sense
+/// (`Number.isSafeInteger`), including integral floats such as `20.0` —
+/// `Value::as_u64` rejects those, the Bun codec accepts them.
+fn as_safe_u64(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    let f = value.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&f) {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
 /// `POST /v1/admin/host/memory-review/update`: store a valid interval
 /// (one of `[0, 10, 20, 40]`, anything else is a 400 like the Bun
-/// `isMemoryReviewInterval` check) and echo the snapshot.
+/// `isMemoryReviewInterval` check) and echo the snapshot. Integral
+/// floats (`20.0`) count as their integer, like the Bun codec.
 pub async fn memory_review_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let interval = body
         .get("interval")
-        .and_then(Value::as_u64)
+        .and_then(as_safe_u64)
         .filter(|interval| MEMORY_REVIEW_INTERVALS.contains(interval))
         .ok_or_else(|| invalid_request("memory review interval is invalid"))?;
     let saved = settings::mutate(ctx, MEMORY_REVIEW_SECTION, move |doc| {
@@ -214,12 +230,23 @@ pub async fn shared_tables_delete(_ctx: &Ctx, body: &Value) -> Result<Value, Rpc
 // feedback-withdraw-v1
 // ---------------------------------------------------------------------------
 
+/// A codec identifier for feedback-withdraw: the Bun codec accepts any
+/// non-empty string up to 128 UTF-16 units, with no charset restriction
+/// — so this deliberately does NOT use the global `is_identifier`. That
+/// helper guards path construction in `files.rs`, where widening it
+/// would be a traversal risk.
+const CODEC_ID_LIMIT: usize = 128;
+
+fn is_codec_id(id: &str) -> bool {
+    !id.is_empty() && utf16_len_ok(id, CODEC_ID_LIMIT)
+}
+
 /// The `agentId` of a feedback-withdraw request: required codec
 /// identifier (400), like the Bun `parseWithdrawFeedback`.
 fn required_agent_id(body: &Value) -> Result<String, RpcError> {
     body.get("agentId")
         .and_then(Value::as_str)
-        .filter(|id| is_identifier(id))
+        .filter(|id| is_codec_id(id))
         .map(str::to_string)
         .ok_or_else(|| invalid_request("agentId is required"))
 }
@@ -229,9 +256,31 @@ fn required_agent_id(body: &Value) -> Result<String, RpcError> {
 fn required_message_id(body: &Value) -> Result<String, RpcError> {
     body.get("messageId")
         .and_then(Value::as_str)
-        .filter(|id| is_identifier(id))
+        .filter(|id| is_codec_id(id))
         .map(str::to_string)
         .ok_or_else(|| invalid_request("messageId is required"))
+}
+
+/// A hidden or unknown agent answers the same 404: the Bun route treats
+/// both the same way (`hiddenAgentIds.has(input.agentId) ||
+/// !listAgents()…` before `requireOwner`).
+fn agent_not_found() -> RpcError {
+    RpcError::new("agent_not_found", "agent not found", 404)
+}
+
+/// Whether the agent is hidden: `hiddenAgents` in the UI state file,
+/// the same source `route_hidden_set` / `agent-hidden-v1` writes. A
+/// missing or corrupt file reads as no hidden agent, like everywhere
+/// else the UI state is loaded.
+fn is_hidden_agent(ctx: &Ctx, agent_id: &str) -> bool {
+    load_ui_state(ctx)
+        .get("hiddenAgents")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .any(|entry| entry.get("agentId").and_then(Value::as_str) == Some(agent_id))
+        })
+        .unwrap_or(false)
 }
 
 /// Unknown agent is a 404 (the Bun `route-feedback-withdraw.ts` checks
@@ -240,7 +289,7 @@ async fn require_known_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> 
     if agent_exists(ctx, agent_id).await? {
         Ok(())
     } else {
-        Err(RpcError::new("agent_not_found", "agent not found", 404))
+        Err(agent_not_found())
     }
 }
 
@@ -252,6 +301,10 @@ async fn require_known_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> 
 pub async fn feedback_withdraw(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = required_agent_id(body)?;
     let _message_id = required_message_id(body)?;
+    // A hidden agent is indistinguishable from an unknown one here.
+    if is_hidden_agent(ctx, &agent_id) {
+        return Err(agent_not_found());
+    }
     require_known_agent(ctx, &agent_id).await?;
     Ok(json!({"status": "notFound"}))
 }
@@ -450,6 +503,7 @@ mod tests {
             json!({"interval": 15}),
             json!({"interval": 30}),
             json!({"interval": -10}),
+            json!({"interval": 20.5}),
             json!({"interval": "20"}),
             json!({"interval": null}),
         ] {
@@ -461,6 +515,34 @@ mod tests {
         assert_eq!(
             result_body(&frame),
             &json!({"interval": 20, "choices": [0, 10, 20, 40]})
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn memory_review_update_accepts_integral_floats() {
+        let dir = scratch("round3-memory-review-float");
+        let ctx = ctx_for(&dir);
+
+        // `20.0` is a safe integer for the Bun codec, so it stores 20;
+        // `10.0` likewise.
+        for (input, expected) in [(20.0, 20), (10.0, 10)] {
+            let frame = rpc(
+                &ctx,
+                "/v1/admin/host/memory-review/update",
+                json!({"interval": input}),
+            )
+            .await;
+            assert_eq!(
+                result_body(&frame),
+                &json!({"interval": expected, "choices": [0, 10, 20, 40]}),
+                "interval {input} should store {expected}"
+            );
+        }
+        assert_eq!(
+            settings::load(&ctx, MEMORY_REVIEW_SECTION),
+            json!({"interval": 10})
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -569,6 +651,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_tables_delete_boundary_lengths() {
+        let dir = scratch("round3-shared-tables-boundary");
+        let ctx = ctx_for(&dir);
+
+        // Exactly 64 UTF-16 units: a valid name, so the delete runs and
+        // answers 409 (no table can exist).
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/shared-tables/delete",
+            json!({"name": "x".repeat(64)}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "shared_data_unavailable", "{frame}");
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+
+        // 32 astral-plane chars are exactly 64 UTF-16 units too: valid.
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/shared-tables/delete",
+            json!({"name": "😀".repeat(32)}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "shared_data_unavailable", "{frame}");
+        assert_eq!(frame["error"]["status"], 409, "{frame}");
+
+        // 40 astral-plane chars are 80 UTF-16 units: over the limit, 400
+        // — a char count would have said 40 and let it through.
+        let frame = rpc(
+            &ctx,
+            "/v1/admin/shared-tables/delete",
+            json!({"name": "😀".repeat(40)}),
+        )
+        .await;
+        assert_invalid(&frame);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn feedback_withdraw_not_found_for_known_agent_and_404_for_unknown() {
         let dir = scratch("round3-feedback-withdraw");
         store_fixture(&dir);
@@ -605,6 +726,58 @@ mod tests {
             let frame = rpc(&ctx, "/v1/feedback/withdraw", body.clone()).await;
             assert_invalid(&frame);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn feedback_withdraw_404_for_hidden_agent() {
+        let dir = scratch("round3-feedback-withdraw-hidden");
+        store_fixture(&dir);
+        // `agent-1` is a known agent, but hidden — the same UI state file
+        // `route_hidden_set` writes.
+        std::fs::write(
+            dir.join("openbot-rust-ui-state.json"),
+            json!({"hiddenAgents": [{"agentId": "agent-1", "hiddenAt": "2026-01-05T10:00:00.000Z"}]})
+                .to_string(),
+        )
+        .expect("seed ui state");
+        let ctx = ctx_for(&dir);
+
+        // Hidden reads exactly like unknown: 404, never `notFound`.
+        let frame = rpc(
+            &ctx,
+            "/v1/feedback/withdraw",
+            json!({"agentId": "agent-1", "messageId": "msg-1"}),
+        )
+        .await;
+        assert_eq!(frame["error"]["code"], "agent_not_found", "{frame}");
+        assert_eq!(frame["error"]["status"], 404, "{frame}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn feedback_withdraw_accepts_any_non_empty_codec_id() {
+        let dir = scratch("round3-feedback-withdraw-codec-id");
+        store_fixture(&dir);
+        // An agent id the old `is_identifier` check would have rejected:
+        // dots, a slash and a non-ASCII char are all fine for the Bun
+        // codec (any non-empty string up to 128 UTF-16 units).
+        sqlite(
+            &dir,
+            "INSERT INTO projection_agents VALUES ('agent.1/x_ü','t-2','opencode/x',\
+             '2026-01-05T10:00:00.000Z','{\\\"id\\\":\\\"agent.1/x_ü\\\",\\\"threadId\\\":\\\"t-2\\\"}',2);",
+        );
+        let ctx = ctx_for(&dir);
+
+        let frame = rpc(
+            &ctx,
+            "/v1/feedback/withdraw",
+            json!({"agentId": "agent.1/x_ü", "messageId": "msg.1/ü"}),
+        )
+        .await;
+        assert_eq!(result_body(&frame), &json!({"status": "notFound"}));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
