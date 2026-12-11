@@ -2226,7 +2226,7 @@ fn workflow_trigger_field_names(trigger: &str) -> &'static [&'static str] {
     }
 }
 
-fn string_field(fields: &serde_json::Map<String, Value>, name: &str) -> &str {
+fn string_field<'a>(fields: &'a serde_json::Map<String, Value>, name: &str) -> &'a str {
     fields.get(name).and_then(Value::as_str).unwrap_or("")
 }
 
