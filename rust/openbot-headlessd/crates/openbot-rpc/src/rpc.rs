@@ -810,8 +810,28 @@ async fn dispatch_part1(
                         "agent-notification-levels-v1",
                         "context-reset-v1",
                         "agent-memories-v1",
-                        // agent-routines-v1: routine CRUD routes plus the
-                        // 30 s scheduler tick that fires due triggers.
+                        // agent-routines-v1: host-only marker coined by
+                        // the Rust host — no such capability exists in the
+                        // Bun `TEAM_CAPABILITY_REGISTRY` (verified against
+                        // pin 7ca17a9b41; no `routines-v1` either). The Bun
+                        // serves the routine CRUD routes (`GET/POST
+                        // /v1/agents/{id}/routines`, `PATCH/DELETE
+                        // .../routines/{id}`, `POST .../routines/{id}/test`,
+                        // `GET .../routines/{id}/runs`) with no capability
+                        // gate at all (`route-agent-routines.ts`,
+                        // dispatched unconditionally from
+                        // `route-agents.ts`), and the app does not gate the
+                        // routines UI on any capability. The Bun's routine
+                        // surface is instead split into granular
+                        // `routine-*-v1` / `routines-once-v1` capabilities.
+                        // The name follows the `agent-*-v1` convention so
+                        // `/v1/compatibility` advertises the real producer
+                        // (routine CRUD over `projection_agent_routines`
+                        // plus the 30 s scheduler tick that fires due
+                        // triggers). The app ships no codec for it; the
+                        // guard (`scripts/check-capability-routes.py`)
+                        // treats it as a host-only marker with no contract
+                        // routes to check.
                         "agent-routines-v1",
                         // storage-v1: usage/clear/delete-file routes over
                         // real disk state (`storage.rs`).
