@@ -18,8 +18,8 @@ controle a mais**, não o produto.
 
 **[Landing (PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [(EN)](https://deivisan.github.io/OpenBot-Server/) · [Arquitetura](docs/architecture.md) · [Acesso e controle](docs/access-and-control.md) · [Medições](docs/measured.md) · [Bun × Rust](docs/rust-vs-bun.md) · [Contribuindo](CONTRIBUTING.md) · [Segurança](SECURITY.md)**
 
-**Estado: 145 capabilities anunciadas em `GET /v1/compatibility`; 568 de 587 rotas
-de contrato atendidas (96,8%); 191 de 195 codecs v1 totalmente despachados (97,9%).**
+**Estado: 147 capabilities anunciadas em `GET /v1/compatibility`; 570 de 587 rotas
+de contrato atendidas (97,1%); 191 de 195 codecs v1 totalmente despachados (97,9%).**
 Medido em 2026-12-11 — ver [Completude](#completude). O detalhamento é atualizado a
 cada release.
 
@@ -102,9 +102,9 @@ pinado. Uma capability só é anunciada quando todas as rotas dela existem.
 
 | Medida | Contagem |
 |---|---|
-| Capabilities anunciadas em `GET /v1/compatibility` | **145** — 132 nomes terminados em `-v1` + 13 sem `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity` — mais `local-providers`, `local-providers-v2`, `local-providers-v3`) |
-| Arms do dispatch (`dispatch_part1`–`4`) | **506** match arms → 713 pares (método, path-template), 713 distintos |
-| Rotas de contrato atendidas | **568 / 587** pares distintos (método, template) (**96,8%**); 611 / 630 (97,0%) contando as 43 rotas em arquivos multi-capability |
+| Capabilities anunciadas em `GET /v1/compatibility` | **147** — 134 nomes terminados em `-v1` + 13 sem `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity` — mais `local-providers`, `local-providers-v2`, `local-providers-v3`) |
+| Arms do dispatch (`dispatch_part1`–`4`) | **509** match arms → 715 pares (método, path-template), 715 distintos |
+| Rotas de contrato atendidas | **570 / 587** pares distintos (método, template) (**97,1%**); 613 / 630 (97,3%) contando as 43 rotas em arquivos multi-capability |
 | Codecs v1 totalmente despachados | **191 / 195** com rotas de contrato atribuídas (**97,9%**) |
 | Cobertura útil | ~50–55% — estimativa de 2026-12-08, não remedida neste HEAD; a porcentagem de rotas atendidas acima agora conta rotas honest-400/empty-shape como atendidas, então não é um número de cobertura útil |
 
@@ -245,9 +245,15 @@ e o esforço de cada item, está em [ROADMAP.md](ROADMAP.md).
 - **Rotação de chave do host e transferência de instância** — a rotação está bloqueada na
   decisão do keystore, e a transferência (`apply` é destrutivo) precisa da decisão do dono;
   ambos ficam sem anúncio até lá.
-- **Voz (live) e side questions** — as rotas existem, mas respondem honest 400
-  (sem voice engine, sem caminho de áudio, sem geração de texto sem ferramentas);
-  a conta de live voice é sempre nula. Nenhuma capability de voz é anunciada.
+- **Voz (live)** — as rotas existem, mas respondem honest 400 (sem voice engine,
+  sem caminho de áudio); a conta de live voice é sempre nula. Nenhuma capability
+  de voz é anunciada. Side questions são reais e anunciadas (`side-question-v1` +
+  `side-question-threads-v1`: processo de agente descartável sem ferramentas
+  responde fora da sessão), assim como a compactação de contexto
+  (`context-compact-v1`, rotação de handoff no host).
+- **Agent waits** — list/cancel de `agent-waits-v1` são atendidos mas não
+  anunciados: uma espera só é aberta pela ferramenta `openbot.await_event` do
+  agente, que este host não expõe — não há produtor.
 - **Adaptadores de protocolo 4–8** — pares abaixo do protocolo 9 recebem
   `client_update_required` (426) por decisão de produto; não há down-conversion.
 - **Nenhum renderer de desktop no host.** Sem janela Electron, sem view de navegador. É

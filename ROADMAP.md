@@ -1,12 +1,12 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at 2026-12-11 (Rust 100% migration landed, round 2 landed): the remote path is complete and
+State at 2026-12-11 (Rust 100% migration landed, rounds 2–3 landed): the remote path is complete and
 validated offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
-queue), the gate is green, and the host advertises **145 capabilities** in
+queue), the gate is green, and the host advertises **147 capabilities** in
 `GET /v1/compatibility` (`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`),
-serving **568 of 587** distinct contract routes (**96.8%**) and fully dispatching
+serving **570 of 587** distinct contract routes (**97.1%**) and fully dispatching
 **191 of 195** v1 codecs with attributed routes (**97.9%**) — measured 2026-12-11 at
-HEAD `179a9cd` against the pinned fork @ `7ca17a9b41` (method in
+HEAD `0cfe876` plus the announcement flip, against the pinned fork @ `7ca17a9b41` (method in
 [`README.md`](README.md#completion)). No daily-use / every-screen percentage is
 published anymore: the old "~90% / ~75%" had no reproducible measurement (see
 [`README.md`](README.md#superseded-figures)).
@@ -95,8 +95,10 @@ design + build, not a port.
    `start` opens the thread, writes the row and runs the turn, `send` posts into it,
    `stop` interrupts, `close`/`reopen` move the state.
 2. **Files, replies, archive — done.** `list-archived` pages closed tasks;
-   `agent-thread-replies-v1`, `agent-thread-files-v1`, `agent-thread-requests-v1`
-   and `agent-waits-v1` are advertised, validated in `src/thread_send.rs` /
+   `agent-thread-replies-v1`, `agent-thread-files-v1` and
+   `agent-thread-requests-v1` are advertised (`agent-waits-v1` was un-announced
+   in round 3 — served, but no producer opens a wait on this host), validated
+   in `src/thread_send.rs` /
    `src/thread_requests.rs` / `src/waits.rs` and exercised by the remote e2e.
 3. **Branches, requests, waits, queue→task — done.** Branch links carry
    `sourceTaskId`/`sourceMessageId`/`throughMessageId` and copy history;
@@ -137,7 +139,7 @@ host has a producer for it*:
 | ~~Memory pages~~ **done** | `agent-memories-v1` page/selection/inclusion + `DELETE` clear-all | `projection_agent_memories` + `agent_memory_selections` |
 | ~~Fast-mode models~~ **done** | `agent-fast-mode-v1` `/models` → `{models: []}` (ACP has no service tiers) | ACP model cache |
 | ~~Approvals~~ **done** (`pending-approval-v1`; `phone-feedback-v1` still open) | `pending-approval-v1` — held `session/request_permission` calls, read + respond routes | pending registry (`src/pending_registry.rs`) |
-| Context compaction | `context-compact-v1` | **no producer**: the ACP agent exposes no compaction method |
+| ~~Context compaction~~ **done** (round 3) | `context-compact-v1` announced | host-side handoff rotation; `compact-availability` reports the true value |
 | Queue window | `queue-window-v1` | **no route**: the contract only marks the capability; the snapshot already carries `position` |
 | Model visibility kept | `model-visibility-kept-v1` | **no producer**: `kept()` filters the app's model registry by `listing === "kept"`; the ACP catalog carries no `listing` metadata, so the only honest answer is an empty list — the capability stays unadvertised |
 | Notification rules | `notification-rules-v1` | **served but not announced** (4 routes): the rules only make sense with push (§5.6, lane running); this host has no push sender or registration store yet |
@@ -156,9 +158,12 @@ feedback). Local servers, audit,
 safe mode and connectors left this list on 2026-12-08 — they are served now (HA-4, HA-6,
 HA-8, routes-400-fix). Round 2 delivered the bulk of the in-progress families
 (connectors, sign-in relay/OAuth, import/export/transfer, workflows media/CRM/email,
-host/misc/provider — 126 new dispatch arms); what is left unserved is 19 routes in 6
-capabilities with zero routes served, all unadvertised (measured 2026-12-11 at HEAD
-`179a9cd`, same guard method as `README.md`).
+host/misc/provider — 126 new dispatch arms); what is left unserved is 17 routes
+(instance-transfer family 12, telegram 3, watch-relay 2), all unadvertised
+(measured 2026-12-11 at HEAD `0cfe876`, same guard method as `README.md`).
+Round 3 then landed the code-100% batch: context compaction and side questions
+real and announced, instance-transfer summary/export served unannounced, and
+`agent-waits-v1` un-announced for lack of a producer — 147 advertised.
 
 ## P2 — providers and host admin — REVERSED (2026-12-08, Rust 100%)
 
@@ -197,9 +202,10 @@ The percentages in `README.md` measure the app, so they move as those areas land
 
 ## P3 — optional
 
-- **Voice** — `agent-voices-v1` (voice model per agent), live voice and side questions.
-  The routes exist but answer honest 400 (no voice engine, no audio path, no tool-less
-  text generation — see `src/live_voice.rs`); the live-voice account is always null.
+- **Voice** — `agent-voices-v1` (voice model per agent) and live voice. The live-voice
+  routes exist but answer honest 400 (no voice engine, no audio path — see
+  `src/live_voice.rs`); the live-voice account is always null. Side questions left
+  this list in round 3: real (disposable tool-less agent process) and announced.
   Most of live voice is a client-side audio path, so the host may only need the settings
   half. Estimate after that reading, not before.
 - **Channels / connectors** — `GET /v1/channels` already answers from
@@ -239,11 +245,11 @@ when it is cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`) green
 before the merge — the same rule that produced `72fc9a7`.
 
-| Measure | Now (2026-12-11, 145 capabilities) |
+| Measure | Now (2026-12-11, 147 capabilities) |
 |---|---|
-| Capabilities advertised in `GET /v1/compatibility` | 145 (132 `-v1` names + 13 non-`-v1`: 10 markers + `local-providers`, `local-providers-v2`, `local-providers-v3`) |
-| Dispatch arms (`dispatch_part1`–`4`) | 506 match arms → 713 (method, path) pairs, 713 distinct |
-| Contract routes served | 568 / 587 distinct (96.8%); 611 / 630 (97.0%) counting multi-capability files |
+| Capabilities advertised in `GET /v1/compatibility` | 147 (134 `-v1` names + 13 non-`-v1`: 10 markers + `local-providers`, `local-providers-v2`, `local-providers-v3`) |
+| Dispatch arms (`dispatch_part1`–`4`) | 509 match arms → 715 (method, path) pairs, 715 distinct |
+| Contract routes served | 570 / 587 distinct (97.1%); 613 / 630 (97.3%) counting multi-capability files |
 | v1 codecs fully dispatched | 191 / 195 with attributed routes (97.9%) |
 | Useful coverage | ~50–55% (estimate from 2026-12-08, not re-measured; the served percentage now counts honest-400/empty-shape routes as served) |
 

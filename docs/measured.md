@@ -135,7 +135,8 @@ untouched — this is the 201 MB the host process was costing.
 
 ## Rust host completeness (2026-12-11)
 
-Recount at HEAD `179a9cd`, fork pinned at `7ca17a9b41`, with the guard's own
+Recount at HEAD `0cfe876` plus the announcement flip (147 advertised), fork
+pinned at `7ca17a9b41`, with the guard's own
 method (`scripts/check-capability-routes.py` applied to `dispatch_part1`–`4`
 in `crates/openbot-rpc/src/rpc.rs`; the guard counts distinct (method,
 path-template) pairs and attributes contract routes to capabilities from
@@ -143,27 +144,29 @@ path-template) pairs and attributes contract routes to capabilities from
 
 | What | Count |
 |---|---|
-| Capabilities advertised (`GET /v1/compatibility`) | 145 |
-| Dispatch match arms in `dispatch_part1`–`4` | 506 |
-| (method, path-template) pairs served | 713 (713 distinct — no duplicate pair; the duplicate from the `6918574` recount was removed by round-3 D3) |
-| Distinct contract routes served | **568 / 587 (96.8%)** |
-| Distinct contract routes served, counting multi-capability files | 611 / 630 (97.0%) |
+| Capabilities advertised (`GET /v1/compatibility`) | 147 |
+| Dispatch match arms in `dispatch_part1`–`4` | 509 |
+| (method, path-template) pairs served | 715 (715 distinct — no duplicate pair; the duplicate from the `6918574` recount was removed by round-3 D3) |
+| Distinct contract routes served | **570 / 587 (97.1%)** |
+| Distinct contract routes served, counting multi-capability files | 613 / 630 (97.3%) |
 | v1 codecs fully dispatched | **191 / 195 (97.9%)** |
 
-Of the 145 advertised capabilities, 132 end in `-v1` and 13 do not (10
+Of the 147 advertised capabilities, 134 end in `-v1` and 13 do not (10
 markers plus `local-providers`, `local-providers-v2`, `local-providers-v3`).
 
-Round 3 vs the pre-round-3 recount at HEAD `6918574` (same day, same method):
+Round 3 (at the `179a9cd` recount) vs the pre-round-3 recount at HEAD `6918574` (same day, same method):
 +5 advertised capabilities (the five real-capability ports —
 `browsing-memory-v1`, `memory-review-v1`, `claude-user-setup-v1`,
 `shared-tables-v1`, `feedback-withdraw-v1` — 9 routes), +29 distinct contract
 routes served (568 vs 539), +8 v1 codecs fully dispatched (191 vs 183), and
-the guard now checks 246 routes (was 237). The 4 v1 codecs still not fully
+the guard then checked 246 routes (was 237). The 4 v1 codecs still not fully
 dispatched are the out-of-scope instance-transfer family
 (`instance-transfer-v1`, `instance-transfer-chunks-v1`,
-`instance-transfer-full-copy-v1`) plus `watch-relay-v1`; the remaining 19
-unserved single-capability routes are those 4 plus `telegram` (3 routes) and
-`watch-relay` (1 route).
+`instance-transfer-full-copy-v1`) plus `watch-relay-v1`; the remaining 17
+unserved single-capability routes are that family (12 routes) plus `telegram`
+(3 routes) and `watch-relay` (2 routes). The recount method was re-validated
+against HEAD `179a9cd` before reuse: it reproduces 145 / 506 arms / 713 pairs /
+568-of-587 / 191-of-195 exactly.
 
 Retired denominators: 749 routes and 294 v1 codecs do not reproduce with the
 guard's method. The old 274 counted 79 capabilities whose routes were never
@@ -179,6 +182,31 @@ Useful coverage was estimated at ~50–55% on 2026-12-08 and has not been
 re-measured since; the served-route percentage must not be read as the share
 of the app that actually works against the Rust host. See "Honest shapes" in
 [`rust-remote-protocol.md`](rust-remote-protocol.md).
+
+## Code-100% batch (2026-12-11)
+
+The batch after the `179a9cd` recount, closed by the announcement flip:
+
+- **Context compaction real**: `context-compact-v1` served via host-side
+  handoff rotation and announced (145 → 146); `compact-availability` reports
+  the true value instead of always false.
+- **Side question real**: `POST /v1/side-questions/ask` answered by a
+  disposable tool-less agent process, `taskId` selecting that task's thread;
+  `side-question-v1` + `side-question-threads-v1` announced.
+- **Instance transfer, served unannounced**: `summary` with real counts and
+  `export` as a v1 zip without settings; the destructive `apply` stays out,
+  so the family stays unannounced (570/587 served, codecs still 191/195).
+- **Secrets in export refused**: workflow export now refuses saved secrets,
+  not just formatted ones.
+- **Robustness**: timed-out queue turn tasks are aborted instead of detached;
+  a poisoned DB connection lock recovers instead of failing forever; the ACP
+  chunk sink is cleared on abort via a generation guard; the legacy
+  media-approval-muted settings section migrates on read; queue tests are
+  isolated with per-test namespaces/store paths.
+- **Announcements flip**: side-question pair in, `agent-waits-v1` out (served,
+  but its producer is the agent tool this host does not expose) — **147
+  advertised**, guard PASS (147 capabilities, 246 routes) against pin
+  `7ca17a9b41`.
 
 ## Deliberate divergences (round 3, 2026-12-11)
 
@@ -215,14 +243,14 @@ The Bun coerces (`body.enabled === true` — anything not `true` becomes
 and follows the codec, which requires a boolean — a coercion would only
 hide a broken client. (Decision R3-B4.)
 
-### A7 — `context-compact-v1` answers an honest 400 where the Bun headless serves for real
+### A7 — `context-compact-v1` honest 400: resolved in the code-100% batch
 
-The biggest parity divergence of this batch: the Bun headless host serves
-`context-compact-v1` (2 routes) for real, over a provider session, while
-the Rust host has no compactor (`compact-availability` is always false)
-and answers an honest 400, unannounced. Porting it needs a compaction
-mechanism plus the refusal semantics — an owner decision on the mechanism.
-(Decision R3-A7.)
+Was the biggest parity divergence of this batch: the Bun headless host served
+`context-compact-v1` (2 routes) for real while the Rust host answered an
+honest 400, unannounced, with `compact-availability` always false. Resolved
+2026-12-11: compaction is implemented via host-side handoff rotation, the
+capability is announced, and availability reports the true value. Kept here
+as the record of the divergence. (Decision R3-A7.)
 
 ### D14 — error literals stay in English: wire parity, not debt
 

@@ -824,7 +824,7 @@ returns a fake 200 and never invents data:
 |---|---|---|
 | Real | Full implementation backed by a producer (projection tables, ACP, settings store). | `GET /v1/agents` from `projection_agents`; `POST /v1/email/set-settings` writing the real `email` section |
 | Empty shape | 200 with the codec's empty shape, where the empty state is the true state — including when the subsystem itself is absent (no real source is required; the empty is true by absence). | `GET /v1/browser/tabs` → `[]` (no browser engine on this host); `vault list` with no encrypted vault store |
-| Honest 400 | The route exists but the subsystem behind it does not; the error names the missing producer. | `POST /v1/admin/connectors/*` → 400 (no connector subsystem on this host); `POST /v1/side-questions/ask` → 400 (no tool-less text generation) |
+| Honest 400 | The route exists but the subsystem behind it does not; the error names the missing producer. | `POST /v1/admin/connectors/*` → 400 (no connector subsystem on this host) |
 | Honest 404 | The route exists and the resource genuinely does not exist. | `POST /v1/agents/<id>/retry-turn` with no turn to retry → 404 `not_found` |
 
 **Rule: only announce what has a route.** A capability appears in
@@ -849,7 +849,7 @@ announced except where stated.
 | `GET\|POST /v1/admin/sign-in-relay/*`, `POST /v1/admin/providers/host-sign-in/*`, `POST /v1/admin/providers/sign-out`, `POST /v1/admin/mcp-servers/sign-in-app*` (16 arms) | sign-in relay / OAuth start/complete/cancel/status; honest 400 shapes, not announced |
 | `POST /v1/agent-import/*`, `POST /v1/hermes-import/*`, `POST /v1/agent-approvals/media/*`, `POST /v1/agents/<id>/duplicate` (15 arms) | import/export/transfer stage/apply/discard; honest 400 shapes, not announced |
 | `POST /v1/workflows/media/*`, `POST /v1/email/*`, `POST /v1/crm/source-sync` (24 arms) | workflows media catalog/credits/providers/service-accounts, email accounts/signature-cards/pictures, CRM source sync; `email-signature-cards-v1` announced, the rest not announced |
-| `POST /v1/admin/acp-registry/*`, `POST /v1/admin/agents/{install-marketplace,install-template,template-preview,template-publish,template-unpublish,update-marketplace}`, `POST /v1/admin/events/*`, `POST /v1/admin/webhook-tests/send`, `GET\|PUT\|DELETE /v1/channels/image`, `POST /v1/dashboard`, `POST /v1/dashboard/actions`, `GET /v1/direct/conversations/<id>/page`, `POST /v1/host/remote-chat-content`, `POST /v1/admin/host/remote-chat-content/update`, `POST /v1/routine-check-scripts*`, `POST /v1/server/safe-mode`, `GET\|POST /v1/sidebar-layout`, `POST /v1/side-questions/ask` (34 arms) | host/misc/provider surfaces; `local-providers`, `local-providers-v2`, `local-providers-v3`, `open-providers-v1` and `remote-chat-content-v1` announced, the rest served but not announced; `side-questions/ask` is an honest 400 (no tool-less text generation) |
+| `POST /v1/admin/acp-registry/*`, `POST /v1/admin/agents/{install-marketplace,install-template,template-preview,template-publish,template-unpublish,update-marketplace}`, `POST /v1/admin/events/*`, `POST /v1/admin/webhook-tests/send`, `GET\|PUT\|DELETE /v1/channels/image`, `POST /v1/dashboard`, `POST /v1/dashboard/actions`, `GET /v1/direct/conversations/<id>/page`, `POST /v1/host/remote-chat-content`, `POST /v1/admin/host/remote-chat-content/update`, `POST /v1/routine-check-scripts*`, `POST /v1/server/safe-mode`, `GET\|POST /v1/sidebar-layout`, `POST /v1/side-questions/ask` (34 arms) | host/misc/provider surfaces; `local-providers`, `local-providers-v2`, `local-providers-v3`, `open-providers-v1` and `remote-chat-content-v1` announced, the rest served but not announced; `side-questions/ask` was an honest 400 at that HEAD — since round 3 it is real and announced (see below) |
 
 (Recounted 2026-12-11 with the guard's method — distinct (method,
 path-template) pairs in `dispatch_part1`–`4`, base `792992f` → `6918574`:
@@ -862,6 +862,17 @@ media-approval/duplicate arms), and the host/misc row's 34 sums all five
 round-2 commits (6 acp-registry from `c65be33` + 6 agents-template from
 `6affe6a` + 1 side-questions from `0bd0ea3` + 21 from `6918574`). Likewise
 `c65be33` said "21" but added 22 arms (16 sign-in + 6 acp-registry).)
+
+**Round 3 (2026-12-11, code-100% batch)** — `context-compact-v1` is real
+(host-side handoff rotation, `compact-availability` reports the true value)
+and announced; `POST /v1/side-questions/ask` is real (disposable tool-less
+agent process, `taskId` selects that task's thread) with
+`side-question-v1` + `side-question-threads-v1` announced;
+`agent-waits-v1` list/cancel stay served but were un-announced (no producer:
+waits open only through the agent tool this host does not expose);
+instance-transfer `summary` and `export` are served but unannounced (the
+destructive `apply` stays out). Advertised total after the flip: **147**;
+the guard passes (147 capabilities, 246 routes) against the pinned fork.
 
 On the `events` channel, `runtime-snapshot-request` is answered with a full
 `runtime-snapshot` event built from the database; `event-ack` is advisory and

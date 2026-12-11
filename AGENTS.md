@@ -121,21 +121,22 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **backup models**, **instructions** (AGENTS.md com 409 por `expected`), **admin/host
   settings**, **storage** (uso/limpar/apagar/disco fora do runtime async), **cache/
   compactação**, **métricas da máquina**, **fuso** e **processos em background**.
-- Rust — **145 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código,
-  **confirmado por recontagem em 2026-12-11** no HEAD `179a9cd`: 145 entradas únicas
-  no array de `GET /v1/compatibility`, sem duplicata); 132 são nomes terminados em
-  `-v1` e 13 não têm o sufixo `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`, `svg-`,
-  `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`,
+- Rust — **147 capabilities anunciadas** (auditoria de 2026-12-08 sobre o código,
+  **recontagem em 2026-12-11**: 145 no HEAD `179a9cd`, 146 no HEAD `0cfe876`
+  com `context-compact-v1`, e **147 após o flip de anúncios** —
+  `side-question-v1` + `side-question-threads-v1` anunciadas, `agent-waits-v1`
+  desanunciada por falta de produtor); 134 são nomes terminados em
+  `-v1` e 13 não têm o sufixo `-v1` (10 markers — `media-`, `eml-`, `zip-`, `mp4-`,
+  `svg-`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`,
   `conversation-unread`, `agent-activity` — mais `local-providers`,
-  `local-providers-v2`, `local-providers-v3`). Destas 145, **114 têm rotas de codec
-  atribuíveis nos contracts do fork pinado** e **31 não têm** (os 10 markers + 21
+  `local-providers-v2`, `local-providers-v3`). Destas 147, **114 têm rotas de codec
+  atribuíveis nos contracts do fork pinado** e **33 não têm** (os 13 sem `-v1` + 20
   nomes `-v1` cujas rotas vivem em arquivos multi-capability ou são host-only).
-  As 5 a mais que na recontagem anterior são as da rodada 3
-  (`browsing-memory-v1`, `memory-review-v1`, `claude-user-setup-v1`,
-  `shared-tables-v1`, `feedback-withdraw-v1`).
-  O desdobramento antigo "114 nomes v1 estritos + 31 markers" (soma 145)
-  **não se reproduz** — o desdobramento real é 132 nomes `-v1` + 13 sem `-v1`;
-  o total 145 agora coincide com a soma antiga por acaso, não pelo desdobramento.
+  As 5 da rodada 3 antes do flip: `browsing-memory-v1`, `memory-review-v1`,
+  `claude-user-setup-v1`, `shared-tables-v1`, `feedback-withdraw-v1`.
+  O desdobramento antigo "114 nomes v1 estritos + 31 markers" (soma 145, na
+  recontagem de `179a9cd`) **não se reproduzia** — o real então era 132 nomes
+  `-v1` + 13 sem `-v1`; após o flip é 134 + 13 = 147.
   Array em
   `crates/openbot-rpc/src/rpc.rs`. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
@@ -159,8 +160,8 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   `dispatch_http` — depois do split em crates o `dispatch_http` só delega para
   `dispatch_part1`–`4`, então rodado como estava ele encontrava **0 arms servidos**
   e reportava 222 FAILs espúrios. O fix landed em `b7cad08` (o guarda agora lê as
-  quatro partes e endurece contra falso-positivo) e o guarda **passa** neste HEAD
-  (145 capabilities, 246 rotas).
+  quatro partes e endurece contra falso-positivo) e o guarda **passa** após o flip
+  (147 capabilities, 246 rotas, contra o pin `7ca17a9b41`).
   **Completude medida (2026-12-08)**: rotas presentes 526/749 (70,2%), codecs v1
   totalmente despachados 146/294 (49,7%) e cobertura útil estimada em ~50–55%
   descontando os ~140–150 pares honest-400.
@@ -172,6 +173,12 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   **749 e 294 não se reproduzem** com o método do próprio guarda, e o antigo **274**
   contava 79 capabilities sem rota parseada (o certo é 195 codecs v1 com rotas
   atribuídas; os contracts declaram 306 nomes `-v1` no total).
+  **Recontagem pós-leva código-100% (2026-12-11, HEAD `0cfe876` + flip, mesmo
+  método)**: 509 match arms → 715 pares distintos; rotas de contrato atendidas
+  **570/587 (97,1%)** (613/630, 97,3%, com multi-capability — summary/export da
+  transferência de instância entraram atendidos, sem anúncio); codecs v1
+  **191/195 (97,9%)**; anunciadas **147**. Restam 17 rotas não atendidas
+  (família instance-transfer 12, telegram 3, watch-relay 2).
   Cobertura útil ~50–55% segue como estimativa de 08/12, não remedida — e o
   percentual de rotas atendidas agora conta rotas honest-400/empty-shape como
   atendidas, então não é um número de cobertura útil. Os antigos
@@ -193,8 +200,8 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   Em andamento: canais/conectores, push/live-activity, browser, voz live, desktop
   remoto, `/v1/direct|identity|me`, adapters de protocolo 4–8.
 - Gate: `scripts/verify-headless.sh` verde no HEAD desta sessão com **238 testes**
-  (na branch `rust`, **403 marcadores** `#[test]`/`#[tokio::test]`
-  medidos por grep em 2026-12-08; a master pré-split tinha 242);
+  (na branch `rust`, **542 marcadores** `#[test]`/`#[tokio::test]`
+  medidos por grep em 2026-12-11 — eram 403 em 2026-12-08; a master pré-split tinha 242);
   blocos: shell, painel, controller, host mode, build release, **clippy `-D warnings`**,
   guard de rotas por capability, `cargo test` (uma execução), **`cargo fmt --check`**,
   `smoke.sh`, `acp.sh`, `remote-e2e.sh` e, com `--fork`, overlay + gates Bun. `--fast` pula o remote-e2e para o loop interno; cada
