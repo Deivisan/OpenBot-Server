@@ -51,22 +51,37 @@ mod threads_tests {
         serde_json::from_str(&rpc[0].1).expect("rpc frame is JSON")
     }
 
-    fn db_query(dir: &Path, sql: &str) -> String {
-        let output = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .output()
-            .expect("sqlite3 query");
-        assert!(output.status.success(), "sqlite3 query failed: {sql}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    /// One scalar read off the scratch DB, as the text the old
+    /// `sqlite3` CLI call used to print (a bare `COUNT(*)` / single value).
+    /// No `sqlite3` binary: it is not a declared dependency.
+    /// Shared with `delete_agent_tests` below.
+    pub fn db_query(dir: &Path, sql: &str) -> String {
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        let value: rusqlite::types::Value = conn
+            .query_row(sql, [], |row| row.get(0))
+            .expect("fixture query");
+        match value {
+            rusqlite::types::Value::Integer(i) => i.to_string(),
+            rusqlite::types::Value::Real(f) => f.to_string(),
+            rusqlite::types::Value::Text(s) => s,
+            rusqlite::types::Value::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+            rusqlite::types::Value::Null => String::new(),
+        }
+    }
+
+    /// Run a write-only SQL script (CREATE/INSERT) against the scratch DB.
+    /// `db_query` is for single-scalar reads; statements with no result
+    /// row go through here instead. Shared with `delete_agent_tests` below.
+    pub fn db_exec(dir: &Path, sql: &str) {
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(sql).expect("fixture exec");
     }
 
     /// Two threads for agent-1 (`t-1` current, `t-2` older), messages,
     /// pins and a read cursor at `m-1` on `t-1`.
     fn thread_fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
+        db_exec(
+            dir,
                 "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
                  model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
                  agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
@@ -111,10 +126,7 @@ mod threads_tests {
                  ('t-2','x-2','2025-12-03T00:00:00.000Z','person',NULL,NULL);\
                  INSERT INTO projection_thread_reads VALUES \
                  ('t-1','local','m-1','2026-01-02T00:00:00.000Z');",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "thread fixture");
+        );
     }
 
     #[tokio::test]
@@ -281,8 +293,8 @@ mod threads_tests {
     /// `projection_thread_activities`, `projection_thread_read_baselines`,
     /// `projection_provider_sessions`) on top of a fixture, with one row per
     /// entry of `threads`. No `REFERENCES` (like the real projections) and
-    /// the CLI runs without `foreign_keys`, so nothing cascades when the
-    /// thread row goes: the deletes have to be explicit.
+    /// the connection runs without `foreign_keys`, so nothing cascades when
+    /// the thread row goes: the deletes have to be explicit.
     pub fn agent_written_tables(dir: &Path, threads: &[&str]) {
         let mut sql = String::from(
             "CREATE TABLE projection_provider_sessions (id TEXT PRIMARY KEY, \
@@ -315,12 +327,7 @@ mod threads_tests {
                  '2026-01-01T00:00:00.000Z',1);"
             ));
         }
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(&sql)
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "agent-written fixture");
+        db_exec(dir, &sql);
     }
 
     #[tokio::test]
@@ -451,7 +458,7 @@ mod threads_tests {
     async fn thread_reads_batch_covers_every_thread_state() {
         let dir = scratch("threads-reads-batch");
         thread_fixture_db(&dir);
-        db_query(
+        db_exec(
             &dir,
             "INSERT INTO projection_threads VALUES ('t-3','agent-1','Filtro',NULL,\
              '2025-12-01T00:00:00.000Z','2025-12-01T00:00:00.000Z',6);\
@@ -633,15 +640,9 @@ mod delete_agent_tests {
         serde_json::from_str(&rpc[0].1).expect("rpc frame is JSON")
     }
 
-    fn db_query(dir: &Path, sql: &str) -> String {
-        let output = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(sql)
-            .output()
-            .expect("sqlite3 query");
-        assert!(output.status.success(), "sqlite3 query failed: {sql}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
+    // Scalar reads and write-only scripts live in `threads_tests`
+    // (single definition, shared by both test modules).
+    use super::threads_tests::{db_exec, db_query};
 
     /// Agents A (`agent-a`/`t-a`) and B (`agent-b`/`t-b`), each with a
     /// message, a read, a pin, an attachment and a registry row. The
@@ -649,9 +650,8 @@ mod delete_agent_tests {
     /// (from `tests/remote-e2e.sh`); no `REFERENCES` anywhere, like the
     /// real projections.
     fn two_agent_fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
+        db_exec(
+            dir,
                 "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
                  model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
                  agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
@@ -706,10 +706,7 @@ mod delete_agent_tests {
                  '2026-01-01T00:00:00.000Z',1),\
                  ('att-b','thread-message','m-b','b.txt','/tmp/b.txt','{}',\
                  '2026-01-01T00:00:00.000Z',1);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "two-agent fixture");
+        );
     }
 
     #[tokio::test]
@@ -759,19 +756,15 @@ mod delete_agent_tests {
         two_agent_fixture_db(&dir);
         // A second thread for agent-a, so the per-agent delete has to cover
         // more than the thread the agent currently points at.
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "INSERT INTO projection_threads VALUES ('t-a2','agent-a','A2',NULL,\
+        db_exec(
+            &dir,
+            "INSERT INTO projection_threads VALUES ('t-a2','agent-a','A2',NULL,\
                  '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',1);\
                  INSERT INTO projection_agent_threads VALUES \
                  ('t-a2','agent-a',NULL,'chat','A2','user',NULL,NULL,\
                  '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',NULL,1,\
                  NULL,NULL,NULL,NULL);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "second agent-a thread");
+        );
         super::threads_tests::agent_written_tables(&dir, &["t-a", "t-a2", "t-b"]);
         let ctx = ctx_for(&dir);
 

@@ -496,18 +496,15 @@ mod tests {
 
     fn seed_agent(dir: &Path) {
         let db = dir.join("openbot.db");
-        let status = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg(
+        let conn = rusqlite::Connection::open(&db).expect("open fixture db");
+        conn.execute_batch(
                 "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
                  model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
                  agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
                  INSERT INTO projection_agents VALUES ('agent-1',NULL,'opencode/x',\
                  '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"model\":\"opencode/x\"}',0);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "seed agent fixture");
+        )
+        .expect("seed agent fixture");
     }
 
     fn ctx_for(dir: &Path) -> Ctx {
