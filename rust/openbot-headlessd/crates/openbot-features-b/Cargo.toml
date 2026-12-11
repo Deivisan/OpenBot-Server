@@ -8,7 +8,6 @@ license = "MIT"
 
 [dependencies]
 openbot-core = { path = "../openbot-core" }
-openbot-signal = { path = "../openbot-signal" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }

@@ -96,7 +96,7 @@ pub async fn update(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     // `!askWhenBlocked`, so the two spellings of one flag cannot disagree.
     for key in ["agents", "askWhenBlocked"] {
         if let Some(value) = body.get(key) {
-            if !value.is_bool() {
+            if !value.is_boolean() {
                 return Err(invalid_request(&format!("{key} must be a boolean")));
             }
         }
