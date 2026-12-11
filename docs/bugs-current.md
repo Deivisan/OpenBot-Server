@@ -7,7 +7,7 @@ Corrigir **um a um, ponta a ponta**. Cada bug tem sintoma, evidência, hipótese
 arquivos e próximo passo.
 
 ## Ambiente
-- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `e393a53d…`**
+- Host: `openbot-go-hostd 0.0.1-go-headless`, binário **sha256 `3343b9f4…`**
   (logs de debug gateados por env — ver §Debug), branch `go`.
   Backups: `openbot-go-hostd.bak-ingressfix-20261210` (pré-ingress),
   `openbot-go-hostd.bak-e1fix-20261211` (pré-B1/B2).
