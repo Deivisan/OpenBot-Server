@@ -141,6 +141,7 @@ use openbot_features_c::provider_admin;
 use openbot_features_c::push_notifications;
 use openbot_features_c::queue_hold;
 use openbot_features_c::remote_screen;
+use openbot_features_c::round3_real_caps;
 use openbot_features_c::routine_actions;
 use openbot_features_c::routine_quiet;
 use openbot_features_c::routine_results;
@@ -980,6 +981,18 @@ async fn dispatch_part1(
                         // the `{enabled}` snapshot is a real settings
                         // section. See src/host_admin.rs.
                         "remote-chat-content-v1",
+                        // Round-3 real capabilities (R3-A1–R3-A5): the
+                        // `{enabled}` / `{interval, choices}` snapshots
+                        // are real settings sections, `shared-tables`
+                        // list is the true empty with delete always 409,
+                        // and `feedback-withdraw` answers the exact
+                        // notFound contract shape for a known agent.
+                        // See src/round3_real_caps.rs.
+                        "browsing-memory-v1",
+                        "memory-review-v1",
+                        "claude-user-setup-v1",
+                        "shared-tables-v1",
+                        "feedback-withdraw-v1",
                         // Provider bootstrap (`local-providers`,
                         // `local-providers-v2`, `local-providers-v3`,
                         // `open-providers-v1`): the frozen v5–v8 protocol
@@ -4392,6 +4405,66 @@ async fn dispatch_part4(
                 200,
                 host_admin::remote_chat_content_update(ctx, &body).await?,
             ),
+            Vec::new(),
+        )),
+        // Round-3 real capabilities (R3-A1–R3-A3): the browsing-memory,
+        // memory-review and claude-user-setup preferences are real
+        // settings sections (`browsing-memory`, `memory-review`,
+        // `claude-user-setup`), read and written like remote chat
+        // content above. Announced — both routes of each codec are
+        // served. See src/round3_real_caps.rs.
+        ("POST", ["v1", "admin", "host", "browsing-memory"]) => Ok((
+            http_result(200, round3_real_caps::browsing_memory(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "browsing-memory", "update"]) => Ok((
+            http_result(
+                200,
+                round3_real_caps::browsing_memory_update(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "memory-review"]) => Ok((
+            http_result(200, round3_real_caps::memory_review(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "memory-review", "update"]) => Ok((
+            http_result(
+                200,
+                round3_real_caps::memory_review_update(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "claude-user-setup"]) => Ok((
+            http_result(200, round3_real_caps::claude_user_setup(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "host", "claude-user-setup", "update"]) => Ok((
+            http_result(
+                200,
+                round3_real_caps::claude_user_setup_update(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        // Round-3 real capabilities (R3-A4–R3-A5): `shared-tables`
+        // list is the true empty and delete is always 409 (no tables
+        // producer exists), and `feedback-withdraw` answers the exact
+        // `{status: "notFound"}` shape for a known agent (404 for an
+        // unknown one). Announced — every route of both codecs is
+        // served. See src/round3_real_caps.rs.
+        ("POST", ["v1", "admin", "shared-tables", "list"]) => Ok((
+            http_result(200, round3_real_caps::shared_tables_list(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "shared-tables", "delete"]) => Ok((
+            http_result(
+                200,
+                round3_real_caps::shared_tables_delete(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "feedback", "withdraw"]) => Ok((
+            http_result(200, round3_real_caps::feedback_withdraw(ctx, &body).await?),
             Vec::new(),
         )),
         // Event routines (`events-v1`): honest 400s — this host has no
@@ -8191,6 +8264,10 @@ mod tests {
         // redone for it; if one is added, add its justification comment
         // and its name here. The three producer-less capabilities stay
         // out: `context-compact-v1`, `ui-blocks-v1`, `queue-window-v1`.
+        // Round 3 added five producer-backed capabilities (R3-A1–R3-A5):
+        // `browsing-memory-v1`, `memory-review-v1`,
+        // `claude-user-setup-v1`, `shared-tables-v1`,
+        // `feedback-withdraw-v1` (140 -> 145).
         let dir = scratch("rpc-compat-audited");
         let ctx = ctx_for(&dir);
         let frame = only_rpc_frame(
@@ -8216,8 +8293,8 @@ mod tests {
         // deliberately added or removed — update it with the audit.
         assert_eq!(
             capabilities.len(),
-            140,
-            "capability count changed (was 140): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
+            145,
+            "capability count changed (was 145): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
         );
         for name in [
             // Protocol-floor markers (no routes by design).
@@ -8240,6 +8317,11 @@ mod tests {
             "email-templates-v1",
             "email-signature-cards-v1",
             "remote-chat-content-v1",
+            "browsing-memory-v1",
+            "memory-review-v1",
+            "claude-user-setup-v1",
+            "shared-tables-v1",
+            "feedback-withdraw-v1",
             // Provider bootstrap: the frozen v5–v8 protocol files
             // attribute three served routes to each.
             "local-providers",

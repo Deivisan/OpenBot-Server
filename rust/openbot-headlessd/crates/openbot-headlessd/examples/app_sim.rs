@@ -2522,6 +2522,20 @@ async fn harness_crud_extras(
     fn selection_budget_ok(body: &Value) -> bool {
         body.get("budgetBytes").and_then(Value::as_u64) == Some(8192)
     }
+    fn memory_review_choices_ok(body: &Value) -> bool {
+        body.get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| {
+                choices.iter().map(Value::as_u64).collect::<Vec<_>>()
+                    == vec![Some(0), Some(10), Some(20), Some(40)]
+            })
+    }
+    fn shared_tables_empty(body: &Value) -> bool {
+        body.as_array().is_some_and(|tables| tables.is_empty())
+    }
+    fn feedback_withdraw_not_found(body: &Value) -> bool {
+        body.get("status").and_then(Value::as_str) == Some("notFound")
+    }
     fn thread_search_hit_ok(body: &Value) -> bool {
         body.get("results")
             .and_then(Value::as_array)
@@ -2968,6 +2982,92 @@ async fn harness_crud_extras(
             status: 200,
             key: "agents",
             extra: None,
+        },
+        // Round-3 real capabilities (R3-A1–R3-A5): the browsing-memory,
+        // memory-review and claude-user-setup preferences are real
+        // settings sections; shared-tables list is the true empty with
+        // delete always 409; feedback-withdraw answers `{status:
+        // "notFound"}` for a known agent.
+        RouteCheck {
+            name: "extras-browsing-memory",
+            method: "POST",
+            path: "/v1/admin/host/browsing-memory".into(),
+            body: json!({}),
+            status: 200,
+            key: "enabled",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-browsing-memory-update",
+            method: "POST",
+            path: "/v1/admin/host/browsing-memory/update".into(),
+            body: json!({"enabled": true}),
+            status: 200,
+            key: "enabled",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-memory-review",
+            method: "POST",
+            path: "/v1/admin/host/memory-review".into(),
+            body: json!({}),
+            status: 200,
+            key: "interval",
+            extra: Some(memory_review_choices_ok),
+        },
+        RouteCheck {
+            name: "extras-memory-review-update",
+            method: "POST",
+            path: "/v1/admin/host/memory-review/update".into(),
+            body: json!({"interval": 10}),
+            status: 200,
+            key: "interval",
+            extra: Some(memory_review_choices_ok),
+        },
+        RouteCheck {
+            name: "extras-claude-user-setup",
+            method: "POST",
+            path: "/v1/admin/host/claude-user-setup".into(),
+            body: json!({}),
+            status: 200,
+            key: "enabled",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-claude-user-setup-update",
+            method: "POST",
+            path: "/v1/admin/host/claude-user-setup/update".into(),
+            body: json!({"enabled": true}),
+            status: 200,
+            key: "enabled",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-shared-tables-list",
+            method: "POST",
+            path: "/v1/admin/shared-tables/list".into(),
+            body: json!({}),
+            status: 200,
+            key: "",
+            extra: Some(shared_tables_empty),
+        },
+        RouteCheck {
+            name: "extras-shared-tables-delete",
+            method: "POST",
+            path: "/v1/admin/shared-tables/delete".into(),
+            body: json!({"name": "notes"}),
+            status: 409,
+            key: "",
+            extra: None,
+        },
+        RouteCheck {
+            name: "extras-feedback-withdraw",
+            method: "POST",
+            path: "/v1/feedback/withdraw".into(),
+            body: json!({"agentId": agent_id, "messageId": "no-such-message"}),
+            status: 200,
+            key: "status",
+            extra: Some(feedback_withdraw_not_found),
         },
         RouteCheck {
             name: "extras-channel-folders",

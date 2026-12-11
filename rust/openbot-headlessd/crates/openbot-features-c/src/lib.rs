@@ -31,6 +31,7 @@ pub mod provider_admin;
 pub mod push_notifications;
 pub mod queue_hold;
 pub mod remote_screen;
+pub mod round3_real_caps;
 pub mod routine_actions;
 pub mod routine_quiet;
 pub mod routine_results;
