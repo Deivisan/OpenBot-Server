@@ -8547,31 +8547,28 @@ mod tests {
     #[tokio::test]
     async fn message_pins_list_set_and_unpin() {
         let dir = scratch("rpc-pins");
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT, \
-                 title TEXT, active_turn_id TEXT, created_at TEXT, updated_at TEXT, \
-                 last_event_sequence INTEGER);\
-                 CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, \
-                 author TEXT, status TEXT, created_at TEXT, ordinal INTEGER, \
-                 message_json TEXT NOT NULL);\
-                 CREATE TABLE projection_pinned_thread_messages (thread_id TEXT NOT NULL, \
-                 message_id TEXT NOT NULL, pinned_at TEXT NOT NULL, pinned_by_kind TEXT NOT NULL, \
-                 pinned_by_id TEXT, pinned_by_name TEXT, PRIMARY KEY(thread_id, message_id));\
-                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
-                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);\
-                 INSERT INTO projection_threads VALUES ('t-1','agent-1','Conversa',NULL, \
-                 '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',3);\
-                 INSERT INTO projection_thread_messages VALUES ('t-1','m-1','user','completed', \
-                 '2026-01-02T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"fixar isto\"}');",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "pins fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT, \
+             title TEXT, active_turn_id TEXT, created_at TEXT, updated_at TEXT, \
+             last_event_sequence INTEGER);\
+             CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, \
+             author TEXT, status TEXT, created_at TEXT, ordinal INTEGER, \
+             message_json TEXT NOT NULL);\
+             CREATE TABLE projection_pinned_thread_messages (thread_id TEXT NOT NULL, \
+             message_id TEXT NOT NULL, pinned_at TEXT NOT NULL, pinned_by_kind TEXT NOT NULL, \
+             pinned_by_id TEXT, pinned_by_name TEXT, PRIMARY KEY(thread_id, message_id));\
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
+             '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);\
+             INSERT INTO projection_threads VALUES ('t-1','agent-1','Conversa',NULL, \
+             '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',3);\
+             INSERT INTO projection_thread_messages VALUES ('t-1','m-1','user','completed', \
+             '2026-01-02T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"fixar isto\"}');",
+        )
+        .expect("seed pins fixture");
         let ctx = ctx_for(&dir);
 
         let empty = only_rpc_frame(
@@ -8681,44 +8678,41 @@ mod tests {
     #[tokio::test]
     async fn conversation_unread_counts_everything_after_clearing_the_cursor() {
         let dir = scratch("rpc-conv-unread");
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
-                 title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
-                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, \
-                 message_id TEXT NOT NULL, turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, \
-                 item_type TEXT, created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, \
-                 message_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
-                 group_start TEXT, group_first INTEGER, group_id TEXT, turn_rank INTEGER, \
-                 PRIMARY KEY(thread_id, message_id));\
-                 CREATE TABLE projection_thread_reads (thread_id TEXT NOT NULL, \
-                 member_id TEXT NOT NULL, through_message_id TEXT, updated_at TEXT NOT NULL, \
-                 PRIMARY KEY(thread_id, member_id));\
-                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
-                 '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);\
-                 INSERT INTO projection_threads VALUES ('t-1','agent-1','Conversa',NULL,\
-                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',3);\
-                 INSERT INTO projection_thread_messages VALUES \
-                 ('t-1','m-1',NULL,'assistant','completed','final_answer',\
-                 '2026-01-01T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"primeira\"}',1,\
-                 NULL,NULL,NULL,NULL),\
-                 ('t-1','m-2',NULL,'assistant','completed','final_answer',\
-                 '2026-01-01T00:01:00.000Z',2,'{\"id\":\"m-2\",\"text\":\"segunda\"}',2,\
-                 NULL,NULL,NULL,NULL),\
-                 ('t-1','m-3',NULL,'agent','completed','final_answer',\
-                 '2026-01-01T00:02:00.000Z',3,'{\"id\":\"m-3\",\"text\":\"terceira\"}',3,\
-                 NULL,NULL,NULL,NULL);\
-                 INSERT INTO projection_thread_reads VALUES \
-                 ('t-1','local','m-1','2026-01-02T00:00:00.000Z');",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "conversation unread fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+             title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, \
+             message_id TEXT NOT NULL, turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, \
+             item_type TEXT, created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, \
+             message_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
+             group_start TEXT, group_first INTEGER, group_id TEXT, turn_rank INTEGER, \
+             PRIMARY KEY(thread_id, message_id));\
+             CREATE TABLE projection_thread_reads (thread_id TEXT NOT NULL, \
+             member_id TEXT NOT NULL, through_message_id TEXT, updated_at TEXT NOT NULL, \
+             PRIMARY KEY(thread_id, member_id));\
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+             '2026-01-03T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0);\
+             INSERT INTO projection_threads VALUES ('t-1','agent-1','Conversa',NULL,\
+             '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',3);\
+             INSERT INTO projection_thread_messages VALUES \
+             ('t-1','m-1',NULL,'assistant','completed','final_answer',\
+             '2026-01-01T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"primeira\"}',1,\
+             NULL,NULL,NULL,NULL),\
+             ('t-1','m-2',NULL,'assistant','completed','final_answer',\
+             '2026-01-01T00:01:00.000Z',2,'{\"id\":\"m-2\",\"text\":\"segunda\"}',2,\
+             NULL,NULL,NULL,NULL),\
+             ('t-1','m-3',NULL,'agent','completed','final_answer',\
+             '2026-01-01T00:02:00.000Z',3,'{\"id\":\"m-3\",\"text\":\"terceira\"}',3,\
+             NULL,NULL,NULL,NULL);\
+             INSERT INTO projection_thread_reads VALUES \
+             ('t-1','local','m-1','2026-01-02T00:00:00.000Z');",
+        )
+        .expect("seed conversation unread fixture");
         let ctx = ctx_for(&dir);
 
         // Marking unread clears the cursor: all three agent messages count.
@@ -8944,31 +8938,28 @@ mod tests {
     #[tokio::test]
     async fn routines_create_update_delete_with_a_next_run() {
         let dir = scratch("rpc-routines");
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, \
-                 agent_id TEXT NOT NULL, name TEXT NOT NULL, instruction TEXT NOT NULL, \
-                 active INTEGER NOT NULL, timezone TEXT NOT NULL, created_at TEXT NOT NULL, \
-                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
-                 limit_policy TEXT NOT NULL DEFAULT 'wait', \
-                 missed_policy TEXT NOT NULL DEFAULT 'skip', \
-                 run_in TEXT NOT NULL DEFAULT 'chat');\
-                 CREATE TABLE projection_routine_triggers (trigger_id TEXT PRIMARY KEY, \
-                 routine_id TEXT NOT NULL, schedule_json TEXT NOT NULL, next_run_at TEXT NOT NULL, \
-                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
-                 last_event_sequence INTEGER NOT NULL, UNIQUE(routine_id));\
-                 CREATE TABLE projection_routine_runs (run_id TEXT PRIMARY KEY, \
-                 routine_id TEXT NOT NULL, agent_id TEXT NOT NULL, trigger_id TEXT, \
-                 run_kind TEXT NOT NULL, scheduled_for TEXT NOT NULL, routine_name TEXT NOT NULL, \
-                 instruction TEXT NOT NULL, delivery_id TEXT, status TEXT NOT NULL, error TEXT, \
-                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
-                 last_event_sequence INTEGER NOT NULL, missed_count INTEGER, missed_until TEXT, \
-                 run_source TEXT);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "routines fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, \
+             agent_id TEXT NOT NULL, name TEXT NOT NULL, instruction TEXT NOT NULL, \
+             active INTEGER NOT NULL, timezone TEXT NOT NULL, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
+             limit_policy TEXT NOT NULL DEFAULT 'wait', \
+             missed_policy TEXT NOT NULL DEFAULT 'skip', \
+             run_in TEXT NOT NULL DEFAULT 'chat');\
+             CREATE TABLE projection_routine_triggers (trigger_id TEXT PRIMARY KEY, \
+             routine_id TEXT NOT NULL, schedule_json TEXT NOT NULL, next_run_at TEXT NOT NULL, \
+             created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL, UNIQUE(routine_id));\
+             CREATE TABLE projection_routine_runs (run_id TEXT PRIMARY KEY, \
+             routine_id TEXT NOT NULL, agent_id TEXT NOT NULL, trigger_id TEXT, \
+             run_kind TEXT NOT NULL, scheduled_for TEXT NOT NULL, routine_name TEXT NOT NULL, \
+             instruction TEXT NOT NULL, delivery_id TEXT, status TEXT NOT NULL, error TEXT, \
+             created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL, missed_count INTEGER, missed_until TEXT, \
+             run_source TEXT);",
+        )
+        .expect("seed routines fixture");
         let ctx = ctx_for(&dir);
 
         let created = only_rpc_frame(
@@ -9105,33 +9096,27 @@ mod tests {
             .await,
         );
         assert_eq!(deleted["result"]["status"], 204, "{deleted}");
-        let left = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "SELECT (SELECT COUNT(*) FROM projection_agent_routines) || '|' || \
-                 (SELECT COUNT(*) FROM projection_routine_triggers);",
-            )
-            .output()
-            .expect("sqlite3 read");
-        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "0|0");
+        let left = db_query(
+            &dir,
+            "SELECT (SELECT COUNT(*) FROM projection_agent_routines) || '|' || \
+             (SELECT COUNT(*) FROM projection_routine_triggers);",
+        );
+        assert_eq!(left, "0|0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn memories_create_list_update_delete() {
         let dir = scratch("rpc-memories");
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agent_memories (memory_id TEXT PRIMARY KEY, \
-                 agent_id TEXT NOT NULL, text TEXT NOT NULL, normalized_text TEXT NOT NULL, \
-                 origin TEXT NOT NULL, source_turn_id TEXT, created_at TEXT NOT NULL, \
-                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, site TEXT, \
-                 UNIQUE(agent_id, normalized_text));",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "memories fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agent_memories (memory_id TEXT PRIMARY KEY, \
+             agent_id TEXT NOT NULL, text TEXT NOT NULL, normalized_text TEXT NOT NULL, \
+             origin TEXT NOT NULL, source_turn_id TEXT, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, site TEXT, \
+             UNIQUE(agent_id, normalized_text));",
+        )
+        .expect("seed memories fixture");
         let ctx = ctx_for(&dir);
 
         let created = only_rpc_frame(
@@ -9273,18 +9258,15 @@ mod tests {
     async fn reactions_and_message_delete_write_the_projection() {
         let dir = scratch("rpc-react");
         let db = dir.join("openbot.db");
-        let status = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg(
-                "CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, \
-                 author TEXT, status TEXT, created_at TEXT, ordinal INTEGER, \
-                 message_json TEXT NOT NULL);\
-                 INSERT INTO projection_thread_messages VALUES ('t-1','m-1','user','completed',\
-                 '2026-01-01T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"oi\",\"reactions\":[],\"reaction\":null}');",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "reaction fixture");
+        let conn = rusqlite::Connection::open(&db).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, \
+             author TEXT, status TEXT, created_at TEXT, ordinal INTEGER, \
+             message_json TEXT NOT NULL);\
+             INSERT INTO projection_thread_messages VALUES ('t-1','m-1','user','completed',\
+             '2026-01-01T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"oi\",\"reactions\":[],\"reaction\":null}');",
+        )
+        .expect("seed reaction fixture");
 
         let ctx = ctx_for(&dir);
         let reacted = only_rpc_frame(
@@ -9308,12 +9290,11 @@ mod tests {
             .await,
         );
         assert_eq!(reacted["result"]["status"], 200, "{reacted}");
-        let read = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg("SELECT json_extract(message_json,'$.reaction.emoji') FROM projection_thread_messages WHERE message_id='m-1';")
-            .output()
-            .expect("sqlite3 read");
-        assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "❤");
+        let read = db_query(
+            &dir,
+            "SELECT json_extract(message_json,'$.reaction.emoji') FROM projection_thread_messages WHERE message_id='m-1';",
+        );
+        assert_eq!(read, "❤");
 
         let deleted = only_rpc_frame(
             &handle_text(
@@ -9336,12 +9317,8 @@ mod tests {
             .await,
         );
         assert_eq!(deleted["result"]["status"], 200, "{deleted}");
-        let left = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg("SELECT COUNT(*) FROM projection_thread_messages;")
-            .output()
-            .expect("sqlite3 read");
-        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "0");
+        let left = db_query(&dir, "SELECT COUNT(*) FROM projection_thread_messages;");
+        assert_eq!(left, "0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9349,27 +9326,24 @@ mod tests {
     async fn message_search_finds_text_and_pages() {
         let dir = scratch("rpc-search");
         let db = dir.join("openbot.db");
-        let status = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, \
-                 author TEXT, status TEXT, created_at TEXT, ordinal INTEGER, \
-                 message_json TEXT NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
-                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);\
-                 INSERT INTO projection_thread_messages VALUES ('t-1','m-1','user','completed',\
-                 '2026-01-02T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"preciso do orçamento\"}');\
-                 INSERT INTO projection_thread_messages VALUES ('t-1','m-2','assistant','completed',\
-                 '2026-01-03T00:00:00.000Z',2,'{\"id\":\"m-2\",\"text\":\"segue o orçamento\"}');\
-                 INSERT INTO projection_thread_messages VALUES ('t-1','m-3','user','completed',\
-                 '2026-01-04T00:00:00.000Z',3,'{\"id\":\"m-3\",\"text\":\"outra coisa\"}');",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "search fixture");
+        let conn = rusqlite::Connection::open(&db).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, \
+             author TEXT, status TEXT, created_at TEXT, ordinal INTEGER, \
+             message_json TEXT NOT NULL);\
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x',\
+             '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);\
+             INSERT INTO projection_thread_messages VALUES ('t-1','m-1','user','completed',\
+             '2026-01-02T00:00:00.000Z',1,'{\"id\":\"m-1\",\"text\":\"preciso do orçamento\"}');\
+             INSERT INTO projection_thread_messages VALUES ('t-1','m-2','assistant','completed',\
+             '2026-01-03T00:00:00.000Z',2,'{\"id\":\"m-2\",\"text\":\"segue o orçamento\"}');\
+             INSERT INTO projection_thread_messages VALUES ('t-1','m-3','user','completed',\
+             '2026-01-04T00:00:00.000Z',3,'{\"id\":\"m-3\",\"text\":\"outra coisa\"}');",
+        )
+        .expect("seed search fixture");
 
         let ctx = ctx_for(&dir);
         let page = only_rpc_frame(
@@ -9539,19 +9513,16 @@ mod tests {
     async fn model_picker_updates_the_agent_row() {
         let dir = scratch("rpc-model");
         let db = dir.join("openbot.db");
-        let created = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('agent-1','thread-1','old/model',\
-                 '2026-01-01T00:00:00.000Z',0,\
-                 '{\"id\":\"agent-1\",\"model\":\"old/model\",\"provider\":\"old\"}',0);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(created.success(), "sqlite3 fixture");
+        let conn = rusqlite::Connection::open(&db).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('agent-1','thread-1','old/model',\
+             '2026-01-01T00:00:00.000Z',0,\
+             '{\"id\":\"agent-1\",\"model\":\"old/model\",\"provider\":\"old\"}',0);",
+        )
+        .expect("seed model picker fixture");
 
         let ctx = ctx_for(&dir);
         let frame = only_rpc_frame(
@@ -9581,19 +9552,13 @@ mod tests {
         );
         assert_eq!(frame["result"]["status"], 200, "{frame}");
 
-        let out = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg(
-                "SELECT model || '|' || json_extract(agent_json,'$.provider') || '|' \
-                 || json_extract(agent_json,'$.reasoningEffort') FROM projection_agents \
-                 WHERE agent_id = 'agent-1';",
-            )
-            .output()
-            .expect("sqlite3 read");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            "opencode/deepseek-v4.1-flash|opencode|high"
+        let out = db_query(
+            &dir,
+            "SELECT model || '|' || json_extract(agent_json,'$.provider') || '|' \
+             || json_extract(agent_json,'$.reasoningEffort') FROM projection_agents \
+             WHERE agent_id = 'agent-1';",
         );
+        assert_eq!(out, "opencode/deepseek-v4.1-flash|opencode|high");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9734,18 +9699,15 @@ mod tests {
         // running), so every assertion below is deterministic.
         let dir = scratch("rpc-queue");
         let agent = format!("agent-{}", new_uuid());
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(format!(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('{agent}', NULL, 'opencode/x', NULL, 0, \
-                 '{{\"id\":\"{agent}\"}}', 0);"
-            ))
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "queue fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(&format!(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('{agent}', NULL, 'opencode/x', NULL, 0, \
+             '{{\"id\":\"{agent}\"}}', 0);"
+        ))
+        .expect("seed queue fixture");
         let ctx = ctx_for(&dir);
         let _held_turn = ctx.turn.lock().await;
         let rid = |label: &str| format!("queue-{label}-{}", new_uuid());
@@ -9994,18 +9956,15 @@ mod tests {
         // capability is announced only because the source exists.
         let dir = scratch("rpc-queue-hold");
         let agent = format!("agent-{}", new_uuid());
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(format!(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('{agent}', NULL, 'opencode/x', NULL, 0, \
-                 '{{\"id\":\"{agent}\"}}', 0);"
-            ))
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "queue-hold fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(&format!(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('{agent}', NULL, 'opencode/x', NULL, 0, \
+             '{{\"id\":\"{agent}\"}}', 0);"
+        ))
+        .expect("seed queue-hold fixture");
         let ctx = ctx_for(&dir);
         let _held_turn = ctx.turn.lock().await;
         let rid = |label: &str| format!("queue-hold-{label}-{}", new_uuid());
@@ -10169,18 +10128,15 @@ mod tests {
         // /nonexistent ACP command makes `send_chat` fail deterministically.
         let dir = scratch("rpc-queue-fail");
         let agent = format!("agent-{}", new_uuid());
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(format!(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('{agent}', NULL, 'opencode/x', NULL, 0, \
-                 '{{\"id\":\"{agent}\"}}', 0);"
-            ))
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "queue-fail fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(&format!(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('{agent}', NULL, 'opencode/x', NULL, 0, \
+             '{{\"id\":\"{agent}\"}}', 0);"
+        ))
+        .expect("seed queue-fail fixture");
         let (events_tx, mut events_rx) = tokio::sync::broadcast::channel::<(String, String)>(512);
         let mut ctx = ctx_for(&dir);
         ctx.events = Some(events_tx);
@@ -10739,18 +10695,15 @@ mod tests {
     }
 
     fn session_settings_fixture_db(dir: &Path) {
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
-                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "session settings fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
+             '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\"}',0);",
+        )
+        .expect("seed session settings fixture");
     }
 
     #[tokio::test]
@@ -10906,32 +10859,29 @@ mod tests {
     #[tokio::test]
     async fn task_delete_and_thread_read_shapes() {
         let dir = scratch("rpc-task-delete");
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
-                 model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
-                 agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
-                 title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
-                 updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
-                 CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, message_id TEXT NOT NULL, \
-                 turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, item_type TEXT, \
-                 created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
-                 last_event_sequence INTEGER NOT NULL, group_start TEXT, group_first INTEGER, \
-                 group_id TEXT, turn_rank INTEGER, PRIMARY KEY(thread_id, message_id));\
-                 INSERT INTO projection_threads VALUES ('openbot-thread-1','agent-1','Chat',NULL,\
-                 '2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z',0);\
-                 INSERT INTO projection_agents VALUES ('agent-1','openbot-thread-1','opencode/x',\
-                 '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"openbot-thread-1\"}',0);\
-                 INSERT INTO projection_thread_messages VALUES ('openbot-thread-1','m-1',NULL,'user',\
-                 'completed',NULL,'2026-01-01T00:00:00.000Z',1,\
-                 '{\"id\":\"m-1\",\"text\":\"hi\",\"author\":\"user\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"status\":\"completed\"}',\
-                 0,NULL,NULL,NULL,NULL);",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "task fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+             title TEXT NOT NULL, active_turn_id TEXT, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+             turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, item_type TEXT, \
+             created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, message_json TEXT NOT NULL, \
+             last_event_sequence INTEGER NOT NULL, group_start TEXT, group_first INTEGER, \
+             group_id TEXT, turn_rank INTEGER, PRIMARY KEY(thread_id, message_id));\
+             INSERT INTO projection_threads VALUES ('openbot-thread-1','agent-1','Chat',NULL,\
+             '2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z',0);\
+             INSERT INTO projection_agents VALUES ('agent-1','openbot-thread-1','opencode/x',\
+             '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"threadId\":\"openbot-thread-1\"}',0);\
+             INSERT INTO projection_thread_messages VALUES ('openbot-thread-1','m-1',NULL,'user',\
+             'completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+             '{\"id\":\"m-1\",\"text\":\"hi\",\"author\":\"user\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"status\":\"completed\"}',\
+             0,NULL,NULL,NULL,NULL);",
+        )
+        .expect("seed task fixture");
         let ctx = ctx_for(&dir);
 
         // A task id that is not this agent's thread: refuse, touch nothing.
@@ -11007,35 +10957,32 @@ mod tests {
         );
         assert_eq!(frame["result"]["body"], json!([]), "{frame}");
 
-        let status = std::process::Command::new("sqlite3")
-            .arg(dir.join("openbot.db"))
-            .arg(
-                "CREATE TABLE projection_channels (channel_id TEXT PRIMARY KEY, channel_json TEXT NOT NULL);\
-                 CREATE TABLE projection_channel_messages (channel_id TEXT NOT NULL, message_id TEXT NOT NULL, \
-                 sequence INTEGER NOT NULL, message_json TEXT NOT NULL, PRIMARY KEY(channel_id, message_id));\
-                 CREATE TABLE projection_channel_tasks (task_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, \
-                 task_json TEXT NOT NULL);\
-                 CREATE TABLE projection_channel_reads (channel_id TEXT NOT NULL, member_id TEXT NOT NULL, \
-                 through_sequence INTEGER NOT NULL, PRIMARY KEY(channel_id, member_id));\
-                 INSERT INTO projection_channels VALUES ('c-1','{\"id\":\"c-1\",\"name\":\"General\",\"title\":\"General chat\",\"instructions\":\"\",\"members\":[{\"agentId\":\"agent-1\"},{\"agentId\":\"agent-2\"}],\"leadAgentId\":\"agent-1\",\"archived\":false,\"revision\":3,\"createdAt\":\"2026-01-01T00:00:00Z\"}'),\
-                 ('c-2','{\"id\":\"c-2\",\"name\":\"Quiet\",\"title\":\"\",\"instructions\":\"\",\"members\":[{\"agentId\":\"agent-1\"}],\"leadAgentId\":null,\"archived\":false,\"revision\":1,\"createdAt\":\"2026-01-01T00:00:00Z\"}'),\
-                 ('c-3','{\"id\":\"c-3\",\"name\":\"Solo\",\"title\":\"\",\"instructions\":\"\",\"members\":[{\"agentId\":\"agent-1\"}],\"leadAgentId\":null,\"archived\":false,\"revision\":1,\"createdAt\":\"2026-01-01T00:00:00Z\"}');\
-                 INSERT INTO projection_channel_messages VALUES \
-                 ('c-1','m1',1,'{\"id\":\"m1\",\"channelId\":\"c-1\",\"sequence\":1,\"author\":{\"kind\":\"agent\",\"id\":\"agent-1\",\"name\":\"A1\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m1\",\"author\":\"agent-1\",\"text\":\"first\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"status\":\"completed\"}}'),\
-                 ('c-1','m2',2,'{\"id\":\"m2\",\"channelId\":\"c-1\",\"sequence\":2,\"author\":{\"kind\":\"member\",\"id\":\"owner-1\",\"name\":\"Owner\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m2\",\"author\":\"owner-1\",\"text\":\"mine\",\"createdAt\":\"2026-01-01T00:01:00Z\",\"status\":\"completed\"}}'),\
-                 ('c-1','m3',3,'{\"id\":\"m3\",\"channelId\":\"c-1\",\"sequence\":3,\"author\":{\"kind\":\"agent\",\"id\":\"agent-1\",\"name\":\"A1\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m3\",\"author\":\"agent-1\",\"text\":\"thinking\",\"createdAt\":\"2026-01-01T00:02:00Z\",\"status\":\"completed\",\"itemType\":\"commentary\"}}'),\
-                 ('c-1','m4',4,'{\"id\":\"m4\",\"channelId\":\"c-1\",\"sequence\":4,\"author\":{\"kind\":\"agent\",\"id\":\"agent-2\",\"name\":\"A2\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m4\",\"author\":\"agent-2\",\"text\":\"latest news\",\"createdAt\":\"2026-01-02T00:00:00Z\",\"status\":\"completed\"}}'),\
-                 ('c-1','m5',5,'{\"id\":\"m5\",\"channelId\":\"c-1\",\"sequence\":5,\"author\":{\"kind\":\"agent\",\"id\":\"agent-2\",\"name\":\"A2\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m5\",\"author\":\"agent-2\",\"text\":\"plan text\",\"createdAt\":\"2026-01-02T00:01:00Z\",\"status\":\"completed\",\"itemType\":\"plan\"}}'),\
-                 ('c-3','m6',1,'{\"id\":\"m6\",\"channelId\":\"c-3\",\"sequence\":1,\"author\":{\"kind\":\"member\",\"id\":\"owner-1\",\"name\":\"Owner\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m6\",\"author\":\"owner-1\",\"text\":\"own post\",\"createdAt\":\"2026-01-02T00:00:00Z\",\"status\":\"completed\"}}');\
-                 INSERT INTO projection_channel_reads VALUES ('c-1','owner-1',1);\
-                 INSERT INTO projection_channel_tasks VALUES \
-                 ('t1','c-1','{\"id\":\"t1\",\"channelId\":\"c-1\",\"state\":\"running\"}'),\
-                 ('t2','c-1','{\"id\":\"t2\",\"channelId\":\"c-1\",\"state\":\"queued\"}'),\
-                 ('t3','c-1','{\"id\":\"t3\",\"channelId\":\"c-1\",\"state\":\"completed\"}');",
-            )
-            .status()
-            .expect("sqlite3");
-        assert!(status.success(), "channel fixture");
+        let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+        conn.execute_batch(
+            "CREATE TABLE projection_channels (channel_id TEXT PRIMARY KEY, channel_json TEXT NOT NULL);\
+             CREATE TABLE projection_channel_messages (channel_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+             sequence INTEGER NOT NULL, message_json TEXT NOT NULL, PRIMARY KEY(channel_id, message_id));\
+             CREATE TABLE projection_channel_tasks (task_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, \
+             task_json TEXT NOT NULL);\
+             CREATE TABLE projection_channel_reads (channel_id TEXT NOT NULL, member_id TEXT NOT NULL, \
+             through_sequence INTEGER NOT NULL, PRIMARY KEY(channel_id, member_id));\
+             INSERT INTO projection_channels VALUES ('c-1','{\"id\":\"c-1\",\"name\":\"General\",\"title\":\"General chat\",\"instructions\":\"\",\"members\":[{\"agentId\":\"agent-1\"},{\"agentId\":\"agent-2\"}],\"leadAgentId\":\"agent-1\",\"archived\":false,\"revision\":3,\"createdAt\":\"2026-01-01T00:00:00Z\"}'),\
+             ('c-2','{\"id\":\"c-2\",\"name\":\"Quiet\",\"title\":\"\",\"instructions\":\"\",\"members\":[{\"agentId\":\"agent-1\"}],\"leadAgentId\":null,\"archived\":false,\"revision\":1,\"createdAt\":\"2026-01-01T00:00:00Z\"}'),\
+             ('c-3','{\"id\":\"c-3\",\"name\":\"Solo\",\"title\":\"\",\"instructions\":\"\",\"members\":[{\"agentId\":\"agent-1\"}],\"leadAgentId\":null,\"archived\":false,\"revision\":1,\"createdAt\":\"2026-01-01T00:00:00Z\"}');\
+             INSERT INTO projection_channel_messages VALUES \
+             ('c-1','m1',1,'{\"id\":\"m1\",\"channelId\":\"c-1\",\"sequence\":1,\"author\":{\"kind\":\"agent\",\"id\":\"agent-1\",\"name\":\"A1\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m1\",\"author\":\"agent-1\",\"text\":\"first\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"status\":\"completed\"}}'),\
+             ('c-1','m2',2,'{\"id\":\"m2\",\"channelId\":\"c-1\",\"sequence\":2,\"author\":{\"kind\":\"member\",\"id\":\"owner-1\",\"name\":\"Owner\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m2\",\"author\":\"owner-1\",\"text\":\"mine\",\"createdAt\":\"2026-01-01T00:01:00Z\",\"status\":\"completed\"}}'),\
+             ('c-1','m3',3,'{\"id\":\"m3\",\"channelId\":\"c-1\",\"sequence\":3,\"author\":{\"kind\":\"agent\",\"id\":\"agent-1\",\"name\":\"A1\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m3\",\"author\":\"agent-1\",\"text\":\"thinking\",\"createdAt\":\"2026-01-01T00:02:00Z\",\"status\":\"completed\",\"itemType\":\"commentary\"}}'),\
+             ('c-1','m4',4,'{\"id\":\"m4\",\"channelId\":\"c-1\",\"sequence\":4,\"author\":{\"kind\":\"agent\",\"id\":\"agent-2\",\"name\":\"A2\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m4\",\"author\":\"agent-2\",\"text\":\"latest news\",\"createdAt\":\"2026-01-02T00:00:00Z\",\"status\":\"completed\"}}'),\
+             ('c-1','m5',5,'{\"id\":\"m5\",\"channelId\":\"c-1\",\"sequence\":5,\"author\":{\"kind\":\"agent\",\"id\":\"agent-2\",\"name\":\"A2\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m5\",\"author\":\"agent-2\",\"text\":\"plan text\",\"createdAt\":\"2026-01-02T00:01:00Z\",\"status\":\"completed\",\"itemType\":\"plan\"}}'),\
+             ('c-3','m6',1,'{\"id\":\"m6\",\"channelId\":\"c-3\",\"sequence\":1,\"author\":{\"kind\":\"member\",\"id\":\"owner-1\",\"name\":\"Owner\"},\"taskId\":null,\"superseded\":false,\"message\":{\"id\":\"m6\",\"author\":\"owner-1\",\"text\":\"own post\",\"createdAt\":\"2026-01-02T00:00:00Z\",\"status\":\"completed\"}}');\
+             INSERT INTO projection_channel_reads VALUES ('c-1','owner-1',1);\
+             INSERT INTO projection_channel_tasks VALUES \
+             ('t1','c-1','{\"id\":\"t1\",\"channelId\":\"c-1\",\"state\":\"running\"}'),\
+             ('t2','c-1','{\"id\":\"t2\",\"channelId\":\"c-1\",\"state\":\"queued\"}'),\
+             ('t3','c-1','{\"id\":\"t3\",\"channelId\":\"c-1\",\"state\":\"completed\"}');",
+        )
+        .expect("seed channel fixture");
 
         let frame = only_rpc_frame(
             &handle_text(
