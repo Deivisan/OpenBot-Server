@@ -4,9 +4,17 @@
 # `openbot-rpc` rustc peaks at ~14 GiB RSS (2026-12-08 measurement) and the
 # default runner has been OOM-killed before (run 48073753175). This workflow
 # compiles/tests ONE crate per run so a failure can be attributed exactly,
-# and so `openbot-rpc` compiles with `codegen-units=1` — job-wide
-# (CARGO_PROFILE_DEV_CODEGEN_UNITS), including when rpc is only a
-# dev-dependency of the triggered crate (features-b/-c).
+# and so `openbot-rpc` compiles with `codegen-units=1` in its own
+# check/test steps only. Job-wide CGU=1 was tried (FX12) and reverted
+# (FX13): with CARGO_BUILD_JOBS=1 the jobserver already serializes
+# codegen, so CGU=1 only fused the whole 14.7k-line crate into a single
+# LLVM module — and the real peak is invariant to CGU count, because
+# rpc.rs has 11,930 lines with dispatch_part1-4 of ~835-1,206 lines each
+# (~687 `=>` arms): one giant function never splits across CGUs. Both
+# exit-143 runs died in the same phase, and post-FX12 was only slower
+# (36m vs 28m of silence). Job-wide the dev profile now runs with
+# debug=0 instead (full DWARF of a 14.7k-line crate costs codegen/link
+# memory — modest, single-digit to ~10%, but real).
 #
 # How to run ONE crate (sequentially, never parallelize):
 #   git commit --allow-empty -m "ci(rust): build <crate> [crate:<crate>] [mode:test]"
@@ -68,15 +76,12 @@ jobs:
       # ~14 GiB RSS and parallel crate compiles sum past the runner RAM,
       # OOM-killing it (run 48073753175).
       CARGO_BUILD_JOBS: "1"
-      # One codegen unit for the whole job, not just when openbot-rpc is
-      # the triggered crate: rpc is also compiled as a dev-dependency of
-      # openbot-features-b/-c, and cargo test -p <features-*> died with
-      # SIGTERM (exit 143) after ~29 min compiling rpc with the default
-      # 16 codegen units (run 48719467764). Job-level, so it covers rpc
-      # as a dependency/dev-dependency of any crate, in every step that
-      # compiles code (check/test/clippy). No step uses --release, so
-      # only the dev profile needs it.
-      CARGO_PROFILE_DEV_CODEGEN_UNITS: "1"
+      # No debug info in the dev profile on CI: the dev profile has
+      # debug=true by default, and full DWARF of a 14.7k-line crate
+      # (openbot-rpc) costs codegen/link memory. The features-b test
+      # build died with SIGTERM (exit 143) compiling rpc; this is the
+      # cheap decisive experiment after reverting job-wide CGU=1 (FX13).
+      CARGO_PROFILE_DEV_DEBUG: "0"
     defaults:
       run:
         working-directory: rust/openbot-headlessd
