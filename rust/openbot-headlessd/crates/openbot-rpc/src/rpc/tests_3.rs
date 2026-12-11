@@ -727,6 +727,116 @@ async fn duplicate_agent_replays_the_same_copy_for_the_same_operation_id() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn duplicate_agent_consults_the_host_agent_limit() {
+    let dir = scratch("rpc-duplicate-limit");
+    agent_fixture_db(&dir);
+    let ctx = ctx_for(&dir);
+    let created = only_rpc_frame(
+        &handle_text(
+            &ctx,
+            "rpc",
+            &http_request(
+                "dup-limit-create",
+                "POST",
+                "/v1/agents",
+                json!({"name": "Pesquisador"}),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(created["result"]["status"], 201, "{created}");
+    let source_id = created["result"]["body"]["id"]
+        .as_str()
+        .expect("created id")
+        .to_string();
+    std::fs::write(
+        dir.join("openbot-rust-ui-state.json"),
+        json!({"sidebarLayout": {
+            "revision": 3,
+            "sections": [],
+            "order": ["people", "unassigned"],
+            "agentAssignments": {},
+            "agentOrder": [source_id],
+        }})
+        .to_string(),
+    )
+    .expect("seed ui state");
+
+    // Fixture agent + source = 2; a limit of 3 leaves room for one copy.
+    let limited = only_rpc_frame(
+        &handle_text(
+            &ctx,
+            "rpc",
+            &http_request(
+                "dup-limit-set",
+                "POST",
+                "/v1/admin/host/agent-limit/update",
+                json!({"limit": 3}),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(limited["result"]["status"], 200, "{limited}");
+
+    let operation = "123e4567-e89b-42d3-a456-426614174000";
+    let duplicated = only_rpc_frame(
+        &handle_text(
+            &ctx,
+            "rpc",
+            &http_request(
+                "dup-limit-1",
+                "POST",
+                &format!("/v1/agents/{source_id}/duplicate"),
+                json!({"operationId": operation}),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(duplicated["result"]["status"], 201, "{duplicated}");
+    let copy_id = duplicated["result"]["body"]["agent"]["id"]
+        .as_str()
+        .expect("copy id")
+        .to_string();
+
+    // At the limit a fresh duplicate is refused like a fresh create...
+    let refused = only_rpc_frame(
+        &handle_text(
+            &ctx,
+            "rpc",
+            &http_request(
+                "dup-limit-2",
+                "POST",
+                &format!("/v1/agents/{source_id}/duplicate"),
+                json!({"operationId": "123e4567-e89b-42d3-a456-426614174001"}),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(refused["error"]["code"], "agent_limit_reached", "{refused}");
+    assert_eq!(refused["error"]["status"], 409, "{refused}");
+    assert_eq!(load_agents(&ctx).await.expect("load agents").len(), 3);
+
+    // ...but replaying the committed operation creates nothing, so it
+    // still answers the copy instead of the limit error.
+    let replay = only_rpc_frame(
+        &handle_text(
+            &ctx,
+            "rpc",
+            &http_request(
+                "dup-limit-3",
+                "POST",
+                &format!("/v1/agents/{source_id}/duplicate"),
+                json!({"operationId": operation}),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(replay["result"]["status"], 201, "{replay}");
+    assert_eq!(replay["result"]["body"]["agent"]["id"], copy_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn duplicate_agent_name_exhaustion_is_a_409_not_a_uuid_fallback() {
     let taken: Vec<String> = (1..=501usize)

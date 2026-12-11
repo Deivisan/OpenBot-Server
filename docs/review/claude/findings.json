@@ -62,7 +62,7 @@
       "id": "CR-004",
       "wave": 1,
       "severity": "high",
-      "status": "open",
+      "status": "fixed",
       "title": "rpc.rs is a 12.4k-line module needing ~12.7 GiB rustc memory",
       "files": [
         "rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs",
@@ -70,7 +70,8 @@
       ],
       "evidence": "12,440 lines; repo comments document OOM-killed CI runners and a release-profile workaround.",
       "fix": "Split the dispatch function into smaller functions, then modules or crates, keeping route behaviour identical.",
-      "verify": "Peak RSS of cargo build -p openbot-rpc drops; e2e route table still green."
+      "verify": "Peak RSS of cargo build -p openbot-rpc drops; e2e route table still green.",
+      "resolution": "Fixed in phase 3: rpc.rs split into rpc/dispatch_part{1..4}.rs + helpers_agents.rs/helpers_state.rs + tests_{1..3}.rs (rpc.rs 12,440 -> 989 lines, dispatch slices 856-1,237 lines each, moved verbatim, route behaviour unchanged). Capability guard updated to read the part files: PASS (134 capabilities, 247 routes). Peak-RSS re-measurement pending the owner's PC build."
     },
     {
       "id": "CR-005",
@@ -250,7 +251,7 @@
       "id": "CR-032",
       "wave": 4,
       "severity": "low",
-      "status": "open",
+      "status": "fixed",
       "title": "Unbounded channels on the streaming path",
       "files": [
         "rust/openbot-headlessd/crates/openbot-signal/src/signal.rs",
@@ -258,7 +259,8 @@
       ],
       "evidence": "signal_tx, reader_tx, internal_tx and ACP chunk channels are unbounded; only app_tx/rpc_tx are bounded (64).",
       "fix": "Bound or byte-cap them with an explicit overflow policy.",
-      "verify": "Stalled-peer test shows bounded memory."
+      "verify": "Stalled-peer test shows bounded memory.",
+      "resolution": "Fixed in phase 3: no unbounded_channel remains in signal.rs or acp.rs. ACP chunk sinks are bounded mpsc (CHUNK_SINK_CAPACITY = 256) with try_send + counted drops on full, so a stalled consumer loses live deltas, never the capped final reply; signal channels are bounded too (signal_tx 256, internal_tx 128, inbound 128, reader_tx 64 with await-send backpressure; try_send drops are logged)."
     },
     {
       "id": "CR-033",

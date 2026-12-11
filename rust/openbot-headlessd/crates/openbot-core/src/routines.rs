@@ -207,9 +207,25 @@ fn join(values: &[u8]) -> String {
         .join(",")
 }
 
+/// One `advanced` list field, range-checked at the root: an
+/// out-of-range entry is an error, never a truncated cast
+/// (`months: [257]` used to become month 1, `days: [300]` day 44).
+/// The feature crates validate the same ranges on their save paths;
+/// this keeps every other caller (stored/legacy schedules reaching
+/// `next_occurrence`) honest too.
+fn list_of_u8_in(
+    value: &Value,
+    key: &str,
+    range: std::ops::RangeInclusive<u64>,
+) -> Result<Vec<u8>, String> {
+    list_of(value, key, |item| {
+        item.as_u64().filter(|n| range.contains(n)).map(|n| n as u8)
+    })
+}
+
 /// `advanced` is months × days × time; it maps onto cron directly.
 fn advanced_cron(value: &Value) -> Result<String, String> {
-    let months = list_of(value, "months", |item| item.as_u64().map(|n| n as u8))?;
+    let months = list_of_u8_in(value, "months", 1..=12)?;
     let time = value
         .get("time")
         .ok_or_else(|| "schedule.time is required".to_string())?;
@@ -223,15 +239,22 @@ fn advanced_cron(value: &Value) -> Result<String, String> {
             (minute.to_string(), hour.to_string())
         }
         Some("every") => {
+            // No silent cap: `every 90 minutes` is not `*/59`.  A cron
+            // step cannot express amounts past the field size, so they
+            // are rejected instead of firing at a different cadence.
+            let max = match time.get("unit").and_then(Value::as_str) {
+                Some("minutes") => 59,
+                Some("hours") => 23,
+                _ => return Err("schedule.time.unit is invalid".to_string()),
+            };
             let amount = time
                 .get("amount")
                 .and_then(Value::as_u64)
-                .filter(|amount| (1..=100_000).contains(amount))
+                .filter(|amount| (1..=max).contains(amount))
                 .ok_or_else(|| "schedule.time.amount is invalid".to_string())?;
             match time.get("unit").and_then(Value::as_str) {
-                Some("minutes") => (format!("*/{}", amount.min(59)), "*".to_string()),
-                Some("hours") => ("0".to_string(), format!("*/{}", amount.min(23))),
-                _ => return Err("schedule.time.unit is invalid".to_string()),
+                Some("minutes") => (format!("*/{amount}"), "*".to_string()),
+                _ => ("0".to_string(), format!("*/{amount}")),
             }
         }
         _ => return Err("schedule.time.kind is invalid".to_string()),
@@ -241,18 +264,8 @@ fn advanced_cron(value: &Value) -> Result<String, String> {
         .ok_or_else(|| "schedule.days is required".to_string())?;
     let (day_field, weekday_field) = match days.get("kind").and_then(Value::as_str) {
         Some("every-day") => ("*".to_string(), "*".to_string()),
-        Some("days-of-week") => (
-            "*".to_string(),
-            join(&list_of(days, "days", |item| {
-                item.as_u64().map(|n| n as u8)
-            })?),
-        ),
-        Some("days-of-month") => (
-            join(&list_of(days, "days", |item| {
-                item.as_u64().map(|n| n as u8)
-            })?),
-            "*".to_string(),
-        ),
+        Some("days-of-week") => ("*".to_string(), join(&list_of_u8_in(days, "days", 0..=6)?)),
+        Some("days-of-month") => (join(&list_of_u8_in(days, "days", 1..=31)?), "*".to_string()),
         _ => return Err("schedule.days.kind is invalid".to_string()),
     };
     Ok(format!(
@@ -775,6 +788,59 @@ mod tests {
         let custom = json!({"kind": "custom", "expression": "*/20 9-17 * * 1-5"});
         let next = next_occurrence(&custom, "UTC", at("2026-12-07T09:25:00Z")).unwrap();
         assert_eq!(next.to_rfc3339(), "2026-12-07T09:40:00+00:00");
+    }
+
+    #[test]
+    fn advanced_out_of_range_is_rejected_not_truncated() {
+        // Boundary values still expand.
+        let ok = json!({"kind": "advanced", "months": [1, 12],
+            "days": {"kind": "days-of-month", "days": [1, 31]},
+            "time": {"kind": "every", "amount": 59, "unit": "minutes"}});
+        assert_eq!(
+            cron_expression(&ok).unwrap().as_deref(),
+            Some("*/59 * 1,31 1,12 *")
+        );
+        let ok_hours = json!({"kind": "advanced", "months": [6],
+            "days": {"kind": "days-of-week", "days": [0, 6]},
+            "time": {"kind": "every", "amount": 23, "unit": "hours"}});
+        assert_eq!(
+            cron_expression(&ok_hours).unwrap().as_deref(),
+            Some("0 */23 * 6 0,6")
+        );
+        // Out of range is an error at the root, not a truncated cast
+        // (257 -> month 1, 300 -> day 44) or a capped step (90 -> */59).
+        for bad in [
+            json!({"kind": "advanced", "months": [257],
+                "days": {"kind": "every-day"}, "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [0],
+                "days": {"kind": "every-day"}, "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [13],
+                "days": {"kind": "every-day"}, "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "days-of-month", "days": [300]},
+                "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "days-of-month", "days": [0]},
+                "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "days-of-week", "days": [7]},
+                "time": {"kind": "at-time", "time": "09:00"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "every-day"},
+                "time": {"kind": "every", "amount": 90, "unit": "minutes"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "every-day"},
+                "time": {"kind": "every", "amount": 24, "unit": "hours"}}),
+            json!({"kind": "advanced", "months": [6],
+                "days": {"kind": "every-day"},
+                "time": {"kind": "every", "amount": 0, "unit": "minutes"}}),
+        ] {
+            assert!(cron_expression(&bad).is_err(), "{bad}");
+            assert!(
+                next_occurrence(&bad, "UTC", at("2026-12-07T00:00:00Z")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

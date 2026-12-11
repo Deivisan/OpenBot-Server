@@ -8,10 +8,12 @@ those routes, the app shows a button that always fails.  This check compares
 the two sides:
 
   advertised  capabilities parsed from the `"capabilities": [...]` array
-              inside the `GET /v1/compatibility` handler of rpc.rs;
+              inside the `GET /v1/compatibility` handler (in
+              `rpc/dispatch_part1.rs` since the CR-004 module split);
   served      route arms parsed from the bodies of `async fn dispatch_part1`
-              through `dispatch_part4` (`dispatch_http` only delegates to
-              them; tests are never parsed);
+              through `dispatch_part4` in `rpc/dispatch_part{1..4}.rs`
+              (`dispatch_http` in rpc.rs only delegates to them; tests are
+              never parsed);
   contracts   every `*.ts` under the protocol directory.  For each file with a
               single `_CAPABILITY = "name"`, string routes (`"/v1/..."`) and
               regex literals (`/^\\/v1\\/...$/u`, with `[^/]+` treated as a
@@ -62,7 +64,17 @@ import sys
 import tempfile
 from pathlib import Path
 
+# `--rpc` still points at rpc.rs (verify-headless.sh passes it); since the
+# CR-004 split the dispatch slices and the capabilities table live in the
+# sibling `rpc/` module directory, which load_rpc_text reads instead.  A
+# directory path (the `rpc/` dir itself) is also accepted.
 DEFAULT_RPC = "rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs"
+DISPATCH_PARTS = (
+    "dispatch_part1",
+    "dispatch_part2",
+    "dispatch_part3",
+    "dispatch_part4",
+)
 DEFAULT_PROTOCOL = "packages/contracts/src"
 # Served-but-unadvertised capabilities the gate reports as informational
 # only (empty: every served capability is advertised).
@@ -206,11 +218,39 @@ def _skip_rust_string(text, i):
     return i
 
 
+def load_rpc_text(rpc_path):
+    """Read the dispatch source the guard parses.
+
+    Post-CR-004 layout: `rpc.rs` only delegates; the arms and the
+    capabilities table live in `rpc/dispatch_part{1..4}.rs` next to it.
+    When that directory exists (or `--rpc` points at it directly), the
+    four part files are concatenated in order.  A lone file with no
+    sibling `rpc/` directory (the self-test fixtures) is read as-is.
+    A partial split (some part files missing) fails loudly instead of
+    silently checking a subset of the routes.
+    """
+    path = Path(rpc_path)
+    module_dir = path if path.is_dir() else path.parent / "rpc"
+    part_files = [module_dir / (part + ".rs") for part in DISPATCH_PARTS]
+    if any(part_file.is_file() for part_file in part_files):
+        missing = [str(p) for p in part_files if not p.is_file()]
+        if missing:
+            raise ValueError(
+                "dispatch part file(s) missing: " + ", ".join(missing)
+            )
+        return "\n".join(
+            part_file.read_text(encoding="utf-8") for part_file in part_files
+        )
+    if path.is_dir():
+        raise ValueError("no dispatch_part{1..4}.rs found in %s" % path)
+    return path.read_text(encoding="utf-8")
+
+
 def parse_capabilities(text):
     """Parse the capabilities array of the GET /v1/compatibility handler."""
     compat = re.search(r'\("GET",\s*\["v1",\s*"compatibility"\]\)', text)
     if compat is None:
-        raise ValueError('GET /v1/compatibility handler not found in rpc.rs')
+        raise ValueError("GET /v1/compatibility handler not found in dispatch source")
     start = text.find('"capabilities": [', compat.end())
     if start < 0:
         raise ValueError('"capabilities": [ not found after the compatibility route')
@@ -257,17 +297,17 @@ def parse_segments(raw):
 def parse_served_arms(text):
     """Parse route match arms inside dispatch_part1..4 (dispatch_http only delegates)."""
     arms = []
-    for part in (
-        "dispatch_part1",
-        "dispatch_part2",
-        "dispatch_part3",
-        "dispatch_part4",
-    ):
+    for part in DISPATCH_PARTS:
         marker = re.search(r"async fn %s\s*\(" % part, text)
         if marker is None:
-            raise ValueError(part + " not found in rpc.rs")
+            raise ValueError(part + " not found in dispatch source")
         start = marker.start()
-        following = re.search(r"(?m)^(?:pub )?(?:async )?fn ", text[start + 1:])
+        # The split parts are `pub(super) async fn`; the visibility must
+        # not hide the next function boundary (concatenated part files
+        # would otherwise re-count later parts' arms in earlier bodies).
+        following = re.search(
+            r"(?m)^(?:pub(?:\([^)]*\))? )?(?:async )?fn ", text[start + 1:]
+        )
         end = start + 1 + following.start() if following else len(text)
         body = text[start:end]
         for head in ARM_HEAD_RE.finditer(body):
@@ -651,7 +691,7 @@ def run_check(rpc_path, protocol_dir, extra_routes=None, exceptions=None):
         extra_routes = EXTRA_ROUTES
     if exceptions is None:
         exceptions = NO_ROUTE_EXCEPTIONS
-    text = Path(rpc_path).read_text(encoding="utf-8")
+    text = load_rpc_text(rpc_path)
     advertised = parse_capabilities(text)
     arms = parse_served_arms(text)
     routes_by_capability, markers, declared, suspect, notes = collect_contracts(protocol_dir)
@@ -1103,6 +1143,52 @@ def self_test():
             "route served only by dispatch_http delegation still fails",
             " expected %r, got %r" % (expected, only_here_failures),
         )
+
+        # Regression: CR-004 split layout.  rpc.rs only delegates; the
+        # arms and the capabilities table live in rpc/dispatch_part{1..4}.rs
+        # (`pub(super) async fn` each).  Pointing --rpc at rpc.rs (what
+        # verify-headless.sh does) or at the rpc/ directory must both
+        # read the part files, not the delegating shell.
+        split_dir = root / "split"
+        split_dir.mkdir()
+        split_rpc, split_protocol = _write_fixture(
+            split_dir,
+            "async fn dispatch_http() {}\n",
+            {"split.ts": GOOD_PROTOCOL},
+        )
+        module_dir = split_dir / "rpc"
+        module_dir.mkdir()
+        (module_dir / "dispatch_part1.rs").write_text(
+            "pub(super) async fn dispatch_part1(method: &str, seg: &[&str])"
+            " -> Result<(), ()> {\n"
+            "    match (method, seg) {\n"
+            '        ("GET", ["v1", "served"]) | ("POST", ["v1", "served", "item"])'
+            " => Ok(()),\n"
+            '        ("POST", ["v1", "regex", item]) => Ok(()),\n'
+            "        _ => Err(()),\n"
+            "    }\n"
+            "}\n" + ANNOUNCE_WRAPPER % '"served-cap"',
+            encoding="utf-8",
+        )
+        for part in ("dispatch_part2", "dispatch_part3", "dispatch_part4"):
+            (module_dir / (part + ".rs")).write_text(
+                "pub(super) async fn %s(method: &str, seg: &[&str])"
+                " -> Result<(), ()> {\n    Err(())\n}\n" % part,
+                encoding="utf-8",
+            )
+        for label, rpc_arg in (
+            ("rpc.rs path", split_rpc),
+            ("rpc/ directory path", module_dir),
+        ):
+            split_failures, _, split_caps, split_checked = run_check(
+                rpc_arg, split_protocol, extra_routes={}, exceptions={}
+            )
+            report(
+                not split_failures and split_caps == 1 and split_checked >= 3,
+                "CR-004 split layout read via " + label,
+                " failures=%r caps=%d checked=%d"
+                % (split_failures, split_caps, split_checked),
+            )
     return 0 if passed else 1
 
 
@@ -1110,7 +1196,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Check that advertised capabilities have dispatch routes."
     )
-    parser.add_argument("--rpc", default=DEFAULT_RPC, help="path to rpc.rs")
+    parser.add_argument("--rpc", default=DEFAULT_RPC, help="path to rpc.rs or its rpc/ module directory")
     parser.add_argument(
         "--protocol", default=DEFAULT_PROTOCOL, help="protocol contracts directory"
     )

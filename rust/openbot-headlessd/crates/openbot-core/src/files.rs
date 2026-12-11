@@ -39,6 +39,13 @@ const MAX_NAME: usize = 255;
 const MAX_MIME: usize = 255;
 const ACK_EVERY_BYTES: u64 = 1024 * 1024;
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
+/// Grace period before a consumed staging file is swept.  Between
+/// `take_staged` and the request actually reading/saving the file
+/// there is an unbounded window (queueing, a slow save); deleting
+/// on the next sweep in that window loses the attachment.  An hour
+/// is far past any single request and still bounds staging growth
+/// from consumed-but-never-saved uploads.
+const CONSUMED_GRACE: Duration = Duration::from_secs(60 * 60);
 const MAX_UPLOADS: usize = 64;
 
 /// A protocol-level failure that becomes a `file-cancel` control frame.
@@ -76,7 +83,10 @@ struct Upload {
     received: u64,
     acked: u64,
     completed: bool,
-    consumed: bool,
+    /// When `take_staged` handed the file to a request; `None` until
+    /// then.  The sweeper only deletes consumed files older than
+    /// [`CONSUMED_GRACE`].
+    consumed_at: Option<Instant>,
     updated: Instant,
 }
 
@@ -224,7 +234,7 @@ impl Store {
                 received: 0,
                 acked: 0,
                 completed: false,
-                consumed: false,
+                consumed_at: None,
                 updated: Instant::now(),
             },
         );
@@ -339,15 +349,17 @@ impl Store {
         Ok(())
     }
 
-    /// Staged file for `bodyTransferId`; marks it consumed so the sweeper does
-    /// not remove it before the request uses it.
+    /// Staged file for `bodyTransferId`; marks it consumed (single
+    /// take).  The file itself stays on disk for [`CONSUMED_GRACE`]
+    /// so the sweeper cannot delete it between this call and the
+    /// request reading/saving it.
     pub fn take_staged(&self, transfer_id: &str) -> Option<Staged> {
         let mut uploads = self.guard();
         let upload = uploads.get_mut(transfer_id)?;
-        if !upload.completed || upload.consumed {
+        if !upload.completed || upload.consumed_at.is_some() {
             return None;
         }
-        upload.consumed = true;
+        upload.consumed_at = Some(Instant::now());
         Some(Staged {
             path: upload.path.clone(),
             name: upload.name.clone(),
@@ -381,7 +393,9 @@ impl Store {
         }
     }
 
-    /// Expires incomplete uploads and deletes consumed staging files.
+    /// Expires incomplete uploads and deletes consumed staging files
+    /// past their grace period.  A freshly consumed file is never
+    /// swept: its request may not have read/saved it yet.
     fn sweep(&self) {
         let now = Instant::now();
         let mut guard = self.guard();
@@ -389,7 +403,9 @@ impl Store {
             .iter()
             .filter(|(_, upload)| {
                 (!upload.completed && now.duration_since(upload.updated) > UPLOAD_IDLE)
-                    || upload.consumed
+                    || upload
+                        .consumed_at
+                        .is_some_and(|at| now.duration_since(at) > CONSUMED_GRACE)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -805,6 +821,48 @@ mod tests {
         assert_eq!(summary["previewKind"], "text");
         assert_eq!(summary["name"], "nota.txt");
         assert!(store.delete_attachment(summary["id"].as_str().unwrap()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sweep_keeps_a_freshly_consumed_file_until_the_grace_expires() {
+        let (store, root) = store();
+        let payload = b"attachment in use";
+        open(&store, "t-grace", "nota.txt", payload);
+        assert!(store.chunk(&chunk_frame("t-grace", 0, payload)).is_empty());
+        assert!(store
+            .control(&json!({"type": "file-complete", "transferId": "t-grace"}))
+            .is_empty());
+
+        // The request takes the file but has not saved it yet; a sweep
+        // triggered by unrelated upload traffic must not delete it
+        // from under the request (the old sweep removed every consumed
+        // file unconditionally).
+        let staged = store.take_staged("t-grace").expect("take staged");
+        assert!(store.take_staged("t-grace").is_none(), "single take");
+        store.sweep();
+        assert_eq!(fs::read(&staged.path).unwrap(), payload);
+        let summary = store.save_attachment(&staged, None, None).expect("save");
+        assert_eq!(summary["name"], "nota.txt");
+
+        // Once the grace period has passed the consumed entry (and any
+        // staging file left behind) is swept.
+        let payload2 = b"never saved";
+        open(&store, "t-old", "velho.txt", payload2);
+        assert!(store.chunk(&chunk_frame("t-old", 0, payload2)).is_empty());
+        assert!(store
+            .control(&json!({"type": "file-complete", "transferId": "t-old"}))
+            .is_empty());
+        let staged2 = store.take_staged("t-old").expect("take staged 2");
+        {
+            let mut uploads = store.guard();
+            let upload = uploads.get_mut("t-old").expect("upload entry");
+            upload.consumed_at = Instant::now().checked_sub(CONSUMED_GRACE + UPLOAD_IDLE);
+            assert!(upload.consumed_at.is_some());
+        }
+        store.sweep();
+        assert!(!staged2.path.exists(), "consumed past grace is swept");
+        assert!(store.staged("t-old").is_none());
         let _ = fs::remove_dir_all(root);
     }
 

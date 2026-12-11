@@ -25,6 +25,12 @@ pub(super) async fn duplicate_agent(
     let Some(source) = agents.iter().find(|row| row.id == agent_id) else {
         return Err(RpcError::new("agent_not_found", "agent not found", 404));
     };
+    // Duplication creates an agent, so the stored host-agent-limit
+    // gates it exactly like `create_agent`.  Checked after the
+    // idempotent replay (a retry creates nothing and must still
+    // answer the committed copy) and after the source lookup (an
+    // unknown source stays a 404), before any workspace copy work.
+    check_host_agent_limit(ctx).await?;
     let source_bot = &source.bot;
     let name = duplicate_agent_name(
         source_bot
