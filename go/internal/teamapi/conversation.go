@@ -3,6 +3,7 @@ package teamapi
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 )
 
@@ -62,6 +63,20 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 	var parsed struct {
 		Text     string `json:"text"`
 		ItemType string `json:"itemType"`
+		// Passthrough fields the app renders (reply quote,
+		// attachments, queue delivery state, sender, reactions,
+		// source). Raw where the stored value may be null or a
+		// non-string shape, so one malformed field never sinks the
+		// text/itemType parse (UnmarshalTypeError still fills the
+		// rest); each is validated before it reaches the wire.
+		Source           string            `json:"source"`
+		SenderBotID      string            `json:"senderBotId"`
+		SenderAgentID    string            `json:"senderAgentId"`
+		Sender           json.RawMessage   `json:"sender"`
+		ReplyToMessageID json.RawMessage   `json:"replyToMessageId"`
+		Attachments      []json.RawMessage `json:"attachments"`
+		Delivery         json.RawMessage   `json:"delivery"`
+		Reactions        []json.RawMessage `json:"reactions"`
 	}
 	if row.MessageJSON != "" {
 		_ = json.Unmarshal([]byte(row.MessageJSON), &parsed)
@@ -109,7 +124,7 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 	if createdAt == "" {
 		createdAt = "1970-01-01T00:00:00Z"
 	} else {
-		createdAt = truncateChars(createdAt, 160)
+		createdAt = truncateUTF16(createdAt, 160)
 	}
 	message := &ConversationMessage{
 		ID:        row.MessageID,
@@ -133,7 +148,173 @@ func projectMessageRow(row MessageRow) *ConversationMessage {
 		message.Plan = planFromMessageJSON(row.MessageJSON)
 	}
 	message.Subagents = SubagentsFromMessageJSON(row.MessageJSON)
+	// Passthrough of the stored fields the app renders. Every value
+	// is validated/clamped on its own: an invalid one is dropped
+	// (key omitted), never the message — a stored null, a wrong-typed
+	// value or an out-of-enum enum simply leaves the field unset, so
+	// plain messages stay byte-identical.
+	switch parsed.Source {
+	case "user", "assistant", "agent", "system", "routine":
+		message.Source = parsed.Source
+	}
+	if senderBotID := conversationSenderBotID(parsed.SenderBotID, parsed.SenderAgentID, parsed.Sender); senderBotID != "" {
+		message.SenderBotID = senderBotID
+	}
+	if len(parsed.ReplyToMessageID) > 0 {
+		var replyTo *string
+		if err := json.Unmarshal(parsed.ReplyToMessageID, &replyTo); err == nil && replyTo != nil && validIdentifier(*replyTo) {
+			message.ReplyToMessageID = replyTo
+		}
+	}
+	message.Attachments = conversationAttachments(parsed.Attachments)
+	message.Delivery = conversationDelivery(parsed.Delivery)
+	message.Reactions = conversationReactions(parsed.Reactions)
 	return message
+}
+
+// conversationMaxAttachments is the wire cap on a message's
+// attachments (INPUT_LIMITS.attachments, ipc; isV1Attachments, v1).
+const conversationMaxAttachments = 10
+
+// conversationMaxReactions is the wire cap on a message's reactions
+// (INPUT_LIMITS.teamMembers, ipc; isV1ConversationMessage, v1).
+const conversationMaxReactions = 100
+
+// conversationMaxReactionBytes bounds one passthrough reaction
+// element; a contract reaction (emoji <= 32 UTF-16 units, actor kind
+// plus an identifier) is far below this.
+const conversationMaxReactionBytes = 4096
+
+// conversationSenderBotID resolves the wire senderBotId from the
+// stored keys in precedence order: the wire-shaped `senderBotId`,
+// the stored/current `senderAgentId` (the key current-agent-keys.ts
+// maps senderBotId to), a bare-string `sender`, and finally a
+// `sender` object carrying `agentId`/`botId` (the queue-sender
+// shape). The first valid identifier wins; "" when none qualifies.
+func conversationSenderBotID(senderBotID, senderAgentID string, senderRaw json.RawMessage) string {
+	if validIdentifier(senderBotID) {
+		return senderBotID
+	}
+	if validIdentifier(senderAgentID) {
+		return senderAgentID
+	}
+	if len(senderRaw) == 0 || string(senderRaw) == "null" {
+		return ""
+	}
+	var sender string
+	if err := json.Unmarshal(senderRaw, &sender); err == nil {
+		if validIdentifier(sender) {
+			return sender
+		}
+		return ""
+	}
+	var senderObj struct {
+		AgentID string `json:"agentId"`
+		BotID   string `json:"botId"`
+	}
+	if err := json.Unmarshal(senderRaw, &senderObj); err == nil {
+		if validIdentifier(senderObj.BotID) {
+			return senderObj.BotID
+		}
+		if validIdentifier(senderObj.AgentID) {
+			return senderObj.AgentID
+		}
+	}
+	return ""
+}
+
+// conversationAttachments validates each stored attachment element
+// with the AttachmentSummary validator (convExtParseAttachmentSummary,
+// the isAttachmentSummary mirror) and keeps the valid ones, capped
+// at conversationMaxAttachments. Invalid elements drop out
+// individually; nil when none survive (the key is omitted).
+func conversationAttachments(raws []json.RawMessage) []ConvExtAttachmentSummary {
+	var out []ConvExtAttachmentSummary
+	for _, raw := range raws {
+		if len(out) >= conversationMaxAttachments {
+			break
+		}
+		if summary, ok := convExtParseAttachmentSummary(string(raw)); ok {
+			out = append(out, summary)
+		}
+	}
+	return out
+}
+
+// conversationDelivery projects the stored `delivery` value to the
+// wire pick {id, status, position}: both validators (ipc
+// isConversationDelivery, v1 isV1ConversationDelivery) require an
+// identifier id and a queue-delivery status, so a delivery without
+// either drops out entirely. Position is null unless the stored
+// value is an integer >= 1 (absent, null, fractional or otherwise
+// invalid all read as null — the status still surfaces).
+func conversationDelivery(raw json.RawMessage) *ConversationDelivery {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var parsed struct {
+		ID       string          `json:"id"`
+		Status   string          `json:"status"`
+		Position json.RawMessage `json:"position"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	if !validIdentifier(parsed.ID) {
+		return nil
+	}
+	switch parsed.Status {
+	case "queued", "starting", "running", "completed", "failed", "interrupted", "cancelled":
+	default:
+		return nil
+	}
+	delivery := &ConversationDelivery{ID: parsed.ID, Status: parsed.Status}
+	// Only a bare integer token counts as a position: a quoted,
+	// fractional or otherwise non-integer stored value reads as null
+	// (json.Number would also accept a quoted number, so parse the
+	// raw token strictly instead).
+	if token := strings.TrimSpace(string(parsed.Position)); token != "" && token != "null" {
+		if position, err := strconv.ParseInt(token, 10, 64); err == nil && position >= 1 {
+			delivery.Position = &position
+		}
+	}
+	return delivery
+}
+
+// conversationReactions passes the stored reaction elements through
+// verbatim (bounded), keeping only elements that are objects with a
+// non-empty emoji of at most 32 UTF-16 units (the v1/ipc emoji bound)
+// and an object actor, capped at conversationMaxReactions. The actor
+// shape itself passes through as stored ({kind:"user"} or
+// {kind:"agent",agentId} in the ipc/current shape, {kind:"bot",botId}
+// on the v1 wire — key translation is the wire boundary's job, as in
+// Bun's toWireAgentKeys). Nil when none survive (key omitted).
+func conversationReactions(raws []json.RawMessage) []json.RawMessage {
+	var out []json.RawMessage
+	for _, raw := range raws {
+		if len(out) >= conversationMaxReactions {
+			break
+		}
+		if len(raw) > conversationMaxReactionBytes {
+			continue
+		}
+		var parsed struct {
+			Emoji string          `json:"emoji"`
+			Actor json.RawMessage `json:"actor"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			continue
+		}
+		if parsed.Emoji == "" || utf16Len(parsed.Emoji) > 32 {
+			continue
+		}
+		actor := strings.TrimSpace(string(parsed.Actor))
+		if !strings.HasPrefix(actor, "{") {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return out
 }
 
 // ConversationSnapshotStore is the narrow READ surface the
@@ -171,7 +352,7 @@ func BuildConversationSnapshot(ctx context.Context, store ConversationSnapshotSt
 }
 
 // loadConversation builds the `agent-tasks-v1` read answer for a thread:
-// the newest 100 visible messages (at most ~1.2M chars), oldest-first,
+// the newest 100 visible messages (at most ~1.2M bytes), oldest-first,
 // plus the thread meta and the read state. It mirrors the Rust
 // `load_conversation_for_thread`.
 func loadConversation(ctx context.Context, store ConversationSnapshotStore, agentID, threadID string) (map[string]any, error) {
@@ -184,16 +365,18 @@ func loadConversation(ctx context.Context, store ConversationSnapshotStore, agen
 		return nil, err
 	}
 	newestFirst := make([]ConversationMessage, 0, 100)
-	chars := 0
+	// Frame guard in bytes: the transport cap is byte-based (2 MiB),
+	// unlike the UTF-16 wire string limits.
+	textBytes := 0
 	for _, row := range rows {
-		if len(newestFirst) >= 100 || chars > 1200000 {
+		if len(newestFirst) >= 100 || textBytes > 1200000 {
 			break
 		}
 		message := projectMessageRow(row)
 		if message == nil {
 			continue
 		}
-		chars += len([]rune(message.Text))
+		textBytes += len(message.Text)
 		newestFirst = append(newestFirst, *message)
 	}
 	// Oldest-first for the wire.

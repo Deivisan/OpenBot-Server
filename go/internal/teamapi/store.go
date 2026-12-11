@@ -257,7 +257,11 @@ func (r MessageRow) OrderKey() OrderKey {
 // serve (`ConversationMessage`): id, text (truncated at 50_000 chars),
 // createdAt, author, status, and turnId when present. Thought rows,
 // messages without text and authors outside user/assistant/agent are
-// never projected.
+// never projected. The optional fields below (source, senderBotId,
+// replyToMessageId, attachments, delivery, reactions) are carried
+// through from the stored message JSON when present and valid (see
+// projectMessageRow); every one is omitempty so a plain message stays
+// byte-identical to the pre-passthrough shape.
 // ConversationPlanStep mirrors ConversationPlanStep
 // (ipc-conversation-plan.ts): one todowrite item with its clamped
 // status (pending|inProgress|completed).
@@ -278,6 +282,19 @@ type ConversationPlan struct {
 	Steps       []ConversationPlanStep `json:"steps"`
 }
 
+// ConversationDelivery mirrors the `delivery` pick of
+// ConversationMessage (ipc-conversation-messages.ts:
+// Pick<QueueDelivery, "id" | "status" | "position">; v1.ts
+// isV1ConversationDelivery): status is a queue-delivery status
+// (queued|starting|running|completed|failed|interrupted|cancelled)
+// and position is null or an integer >= 1, so Position has no
+// omitempty and a nil pointer marshals as null.
+type ConversationDelivery struct {
+	ID       string `json:"id"`
+	Status   string `json:"status"`
+	Position *int64 `json:"position"`
+}
+
 type ConversationMessage struct {
 	ID        string  `json:"id"`
 	Text      string  `json:"text"`
@@ -286,6 +303,30 @@ type ConversationMessage struct {
 	Status    string  `json:"status"`
 	TurnID    *string `json:"turnId,omitempty"`
 	ItemType  string  `json:"itemType,omitempty"`
+	// Source is the stored message source, clamped to the contract
+	// enum (user|assistant|agent|system|routine); omitted unless the
+	// stored `source` key carries a valid value.
+	Source string `json:"source,omitempty"`
+	// SenderBotID is the sending agent id on the v1 wire
+	// (senderBotId; the stored/current key is senderAgentId). Empty
+	// unless a valid identifier rides the stored JSON.
+	SenderBotID string `json:"senderBotId,omitempty"`
+	// ReplyToMessageID is the stored `replyToMessageId` reply target,
+	// set only when it is a valid identifier (a stored null or an
+	// invalid value omits the key entirely).
+	ReplyToMessageID *string `json:"replyToMessageId,omitempty"`
+	// Attachments are the stored attachment summaries that pass the
+	// AttachmentSummary validation (convExtParseAttachmentSummary),
+	// capped at the contract limit of 10; invalid summaries drop out
+	// individually, never the message.
+	Attachments []ConvExtAttachmentSummary `json:"attachments,omitempty"`
+	// Delivery is the stored queue-delivery pick when it carries a
+	// valid id and a queue status; see ConversationDelivery.
+	Delivery *ConversationDelivery `json:"delivery,omitempty"`
+	// Reactions pass through from the stored `reactions` array (raw
+	// elements, each validated as an object with a bounded emoji and
+	// an object actor), capped at 100.
+	Reactions []json.RawMessage `json:"reactions,omitempty"`
 	// Plan carries the structured todowrite plan on plan rows
 	// (itemType "plan"), mirroring Bun's message.plan.
 	Plan *ConversationPlan `json:"plan,omitempty"`
