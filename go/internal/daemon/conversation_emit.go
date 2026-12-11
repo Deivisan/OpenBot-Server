@@ -18,12 +18,18 @@ import (
 //     reload that reset scroll to the top and left the activity
 //     row stuck.
 //   - The persist that precedes that emit assigns a NEW thread
-//     revision, strictly ahead of every delta revision. The
-//     mobile store discards a completion page whose revision is
-//     not ahead of the revision it already holds
-//     (conversation-store.ts revision guard) and then refuses to
-//     retry — the stuck "thinking" state. So this helper reserves
-//     a fresh revision BEFORE building the snapshot.
+//     revision, strictly ahead of every delta revision (each
+//     InsertMessage bumps last_event_sequence; the assistant
+//     answer inserts before finishTurn). The mobile store
+//     discards a completion page whose revision is not ahead of
+//     the revision it already holds (conversation-store.ts
+//     revision guard) and then refuses to retry — the stuck
+//     "thinking" state. NOTE: an earlier variant ALSO reserved
+//     +1 here; device testing showed that forces a SECOND app
+//     reload at completion (sync-log already reloaded at the
+//     insert revision) and the list rebuild loses its scroll
+//     anchor (bug B1 jump). The insert bump is already ahead of
+//     every delta, so no reserve: one reload, at the insert.
 //   - Per-peer projection mirrors the Bun edge
 //     (team-api-server.ts:2466-2478): peers claiming
 //     `agent-runtime-snapshots` (every modern mobile client) get
@@ -49,13 +55,11 @@ type conversationEmitter interface {
 	EmitMapForPeers(payload map[string]any, project func(map[string]any, teamapi.PeerContext) map[string]any)
 }
 
-// conversationStore is the snapshot read surface plus the
-// revision reserve (*teamapi.SQLStore satisfies it). The reserve
-// stays out of teamapi.ConversationSnapshotStore so the read
-// builders keep accepting the big Store interface.
+// conversationStore is the snapshot read surface
+// (*teamapi.SQLStore satisfies it; the reserve lives on SQLStore
+// for the delta tracker, not here — see file doc).
 type conversationStore interface {
 	teamapi.ConversationSnapshotStore
-	ReserveConversationDeltaRevision(ctx context.Context, threadID string) (int64, error)
 }
 
 // emitConversationOnCompletion emits the final conversation
@@ -77,11 +81,11 @@ func emitConversationOnCompletion(
 		}
 		return false
 	}
-	// Revision first: the snapshot/invalidated revision must be
-	// ahead of every delta revision emitted during the turn.
-	if _, err := store.ReserveConversationDeltaRevision(ctx, threadID); err != nil {
-		return fail(err)
-	}
+	// No reserve here (see file doc): the assistant insert that
+	// precedes finishTurn already bumped the thread revision
+	// past every delta revision, and reserving again would make
+	// the app reload a second time at completion, losing its
+	// scroll anchor.
 	snapshot, err := teamapi.BuildConversationSnapshot(ctx, store, agentID, threadID)
 	if err != nil {
 		return fail(err)

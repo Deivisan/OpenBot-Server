@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
@@ -71,8 +70,10 @@ func doneRows() []teamapi.MessageRow {
 
 func TestEmitConversationOnCompletion(t *testing.T) {
 	emitter := &fakeConversationEmitter{}
-	// Revision 41 = last delta revision; completion must reserve
-	// 42 so the snapshot/invalidated revision is strictly ahead.
+	// Revision 41 = thread revision after the assistant insert
+	// bump (already ahead of every delta revision in prod; the
+	// completion emission must NOT reserve again — that forced a
+	// second app reload and lost the scroll anchor, bug B1).
 	store := &fakeSnapshotStore{revision: 41, rows: doneRows()}
 	var logs []string
 	logf := func(format string, args ...any) { logs = append(logs, format) }
@@ -100,8 +101,8 @@ func TestEmitConversationOnCompletion(t *testing.T) {
 	if v, ok := snapshot["activeTurnId"].(*string); !ok || v != nil {
 		t.Fatalf("activeTurnId = %v, want nil at completion", snapshot["activeTurnId"])
 	}
-	if rev := snapshot["revision"]; rev != uint64(42) {
-		t.Fatalf("snapshot revision = %v, want reserved 42 (ahead of last delta 41)", rev)
+	if rev := snapshot["revision"]; rev != uint64(41) {
+		t.Fatalf("snapshot revision = %v, want thread revision 41 (no completion reserve)", rev)
 	}
 
 	// Modern mobile peer (claims agent-runtime-snapshots): the
@@ -111,8 +112,8 @@ func TestEmitConversationOnCompletion(t *testing.T) {
 	if mod == nil || mod["type"] != "conversation-invalidated" {
 		t.Fatalf("modern peer projection = %v, want conversation-invalidated", mod)
 	}
-	if mod["botId"] != "agent-1" || mod["revision"] != uint64(42) {
-		t.Fatalf("invalidated = %v/%v, want agent-1/42", mod["botId"], mod["revision"])
+	if mod["botId"] != "agent-1" || mod["revision"] != uint64(41) {
+		t.Fatalf("invalidated = %v/%v, want agent-1/41", mod["botId"], mod["revision"])
 	}
 	if len(mod) != 3 {
 		t.Fatalf("invalidated keys = %v, want exactly type/botId/revision", mod)
@@ -145,23 +146,10 @@ func TestEmitConversationOnCompletionGuards(t *testing.T) {
 		t.Fatalf("calls = %d, want 0 after guards", len(emitter.calls))
 	}
 
-	// Reserve failure: logged, nothing emitted (turn-completed
+	// Build failure: logged, nothing emitted (turn-completed
 	// still goes out from the caller).
 	var logs []string
 	logf := func(format string, args ...any) { logs = append(logs, format) }
-	brokenReserve := &fakeSnapshotStore{revision: 41, rows: doneRows(), reserveErr: errors.New("db gone")}
-	if emitConversationOnCompletion(context.Background(), emitter, brokenReserve, "agent-1", "thread-1", logf) {
-		t.Fatal("reserve error must not emit")
-	}
-	if len(emitter.calls) != 0 {
-		t.Fatalf("calls = %d, want 0 after reserve error", len(emitter.calls))
-	}
-	if len(logs) != 1 || !strings.Contains(logs[0], "conversation snapshot") {
-		t.Fatalf("logs = %v, want one conversation snapshot error line", logs)
-	}
-
-	// Build failure after a good reserve: also logged, no emit.
-	logs = nil
 	brokenBuild := &fakeSnapshotStore{revision: 41, rows: doneRows(), metaErr: errors.New("meta gone")}
 	if emitConversationOnCompletion(context.Background(), emitter, brokenBuild, "agent-1", "thread-1", logf) {
 		t.Fatal("build error must not emit")

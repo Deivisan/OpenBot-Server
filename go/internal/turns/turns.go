@@ -823,6 +823,19 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		// Close any open commentary segment before the answer is
 		// persisted, so the thinking rows precede the reply.
 		d.flushThought(rec)
+		// Bun order (#completeTurn clears activeTurnId before the
+		// final persist): clear the active-turn projection BEFORE
+		// inserting + notifying, so the sync-log reload the notify
+		// triggers fetches the FINAL page (activeTurnId null) in
+		// one pass at the insert revision. Clearing only in
+		// finishTurn made that reload fetch a stale-active page
+		// (bug B2 stuck "thinking") and the completion
+		// invalidated then forced a second reload that lost the
+		// scroll anchor (bug B1). finishTurn clears again below
+		// (idempotent; covers failed/interrupted paths).
+		if d.store != nil {
+			_ = d.store.SetActiveTurn(context.Background(), rec.threadID, nil)
+		}
 		// Persist the assistant answer after the turn (best effort,
 		// Rust parity: only when the thread exists and the reply is
 		// non-empty). The files the answer text mentions ride the
