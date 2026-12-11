@@ -2594,6 +2594,32 @@ async fn harness_crud_extras(
                     .any(|capability| capability.as_str() == Some("routine-quiet-answers-v1"))
             })
     }
+    // Instance-transfer summary: every agent carries exactly the ten
+    // codec fields (`avatarUrl` dropped), text as strings, `avatarHue`
+    // a count or null, and the five counts as unsigned integers.
+    fn instance_transfer_summary_ok(body: &Value) -> bool {
+        let Some(agents) = body.get("agents").and_then(Value::as_array) else {
+            return false;
+        };
+        !agents.is_empty()
+            && agents.iter().all(|agent| {
+                let text = |key: &str| agent.get(key).is_some_and(Value::is_string);
+                let count = |key: &str| agent.get(key).is_some_and(|v| v.as_u64().is_some());
+                agent.as_object().is_some_and(|fields| fields.len() == 10)
+                    && text("id")
+                    && text("name")
+                    && text("title")
+                    && text("avatarSeed")
+                    && agent
+                        .get("avatarHue")
+                        .is_some_and(|hue| hue.is_null() || hue.as_u64().is_some())
+                    && count("skillCount")
+                    && count("routineCount")
+                    && count("memoryCount")
+                    && count("fileCount")
+                    && count("fileBytes")
+            })
+    }
     let checks = vec![
         RouteCheck {
             name: "extras-memory-page",
@@ -6867,6 +6893,18 @@ async fn harness_crud_extras(
             status: 201,
             key: "agent",
             extra: None,
+        },
+        // Instance transfer (`instance-transfer-v1`): only the summary
+        // is served, with real per-agent counts; export/import stay
+        // unserved and the capability is not announced.
+        RouteCheck {
+            name: "extras-instance-transfer-summary",
+            method: "POST",
+            path: "/v1/instance-transfer/summary".into(),
+            body: json!({}),
+            status: 200,
+            key: "agents",
+            extra: Some(instance_transfer_summary_ok),
         },
     ];
     run_route_checks(checks, rpc, rx, &mut failures).await;
