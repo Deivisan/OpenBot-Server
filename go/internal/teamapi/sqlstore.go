@@ -836,15 +836,27 @@ func (s *SQLStore) ReadState(ctx context.Context, taskID, threadID string) (Read
 }
 
 func (s *SQLStore) ListReadStates(ctx context.Context, agentID string) ([]ReadState, error) {
-	if _, err := s.RequireAgent(ctx, agentID); err != nil {
+	currentThreadID, err := s.RequireAgent(ctx, agentID)
+	if err != nil {
 		return nil, err
 	}
 	threads, err := s.liveThreads(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
+	// Bun's listTaskReads scope: the agent's snapshot tasks
+	// (registry rows, state != closed) — plus, in this host's
+	// thread model, the agent's current thread when it has no
+	// registry row. Orphaned legacy mains (projection_threads rows
+	// superseded by a topic, never registered, never current) must
+	// not contribute unread: their cursors freeze at supersession
+	// and every rollup poll re-lit the agent's unread dot forever
+	// (device bug 2026-12-11: dots on almost every bot).
 	states := make([]ReadState, 0, len(threads))
 	for _, thread := range threads {
+		if !thread.registered && thread.threadID != currentThreadID {
+			continue
+		}
 		state, err := s.readStateForThread(ctx, thread.taskID, thread.threadID)
 		if err != nil {
 			return nil, err
@@ -855,22 +867,28 @@ func (s *SQLStore) ListReadStates(ctx context.Context, agentID string) ([]ReadSt
 }
 
 // liveThread is one live (unarchived) thread with its canonical task id.
+// registered reports a projection_agent_threads row (the Bun task
+// registry); ListReadStates scopes to registered threads plus the
+// agent's current thread. The no-registry-schema branch marks every
+// row registered (legacy in-scope behavior for hermetic schemas).
 type liveThread struct {
-	threadID string
-	taskID   string
+	threadID   string
+	taskID     string
+	registered bool
 }
 
 func (s *SQLStore) liveThreads(ctx context.Context, agentID string) ([]liveThread, error) {
 	hasRegistry := s.tableExists(ctx, "projection_agent_threads")
 	var query string
 	if hasRegistry {
-		query = `SELECT t.thread_id AS thread_id, COALESCE(at.legacy_task_id, t.thread_id) AS task_id
+		query = `SELECT t.thread_id AS thread_id, COALESCE(at.legacy_task_id, t.thread_id) AS task_id,
+				        at.thread_id AS registry_thread_id
 			 FROM projection_threads t
 			 LEFT JOIN projection_agent_threads at ON at.thread_id = t.thread_id
 			 WHERE t.agent_id = ? AND (at.thread_id IS NULL OR at.archived_at IS NULL)
 			 ORDER BY t.updated_at DESC, t.thread_id ASC LIMIT 1000`
 	} else {
-		query = `SELECT thread_id AS thread_id, thread_id AS task_id
+		query = `SELECT thread_id AS thread_id, thread_id AS task_id, thread_id AS registry_thread_id
 			 FROM projection_threads WHERE agent_id = ?
 			 ORDER BY updated_at DESC, thread_id ASC LIMIT 1000`
 	}
@@ -891,7 +909,7 @@ func (s *SQLStore) liveThreads(ctx context.Context, agentID string) ([]liveThrea
 		if taskID == "" {
 			taskID = threadID
 		}
-		out = append(out, liveThread{threadID: threadID, taskID: taskID})
+		out = append(out, liveThread{threadID: threadID, taskID: taskID, registered: rowString(row, "registry_thread_id") != ""})
 	}
 	return out, nil
 }
@@ -901,7 +919,7 @@ func (s *SQLStore) liveThreads(ctx context.Context, agentID string) ([]liveThrea
 // "local" (the single-user resolution of the Rust host).
 func (s *SQLStore) memberForThread(ctx context.Context, threadID string) (string, error) {
 	rows, err := s.db.Query(ctx,
-		"SELECT member_id FROM projection_thread_reads WHERE thread_id = ? LIMIT 1", threadID)
+		"SELECT member_id FROM projection_thread_reads WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1", threadID)
 	if err == nil && len(rows) > 0 {
 		if member := rowString(rows[0], "member_id"); validIdentifier(member) {
 			return member, nil

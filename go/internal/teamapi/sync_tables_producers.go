@@ -349,7 +349,11 @@ func agentReadState(ctx context.Context, store Store, agentID string) (ReadState
 		}
 	}
 	if taskID == "" {
-		return ReadState{}, false, nil
+		// No registry task for the current thread (the common
+		// device shape): Bun's listStates keys on agent.threadId
+		// directly. Falling absent here dropped the agent from
+		// conversation-reads entirely (2026-12-11 unread-dot bug).
+		taskID = threadID
 	}
 	state, err := store.ReadState(ctx, taskID, threadID)
 	if err != nil {

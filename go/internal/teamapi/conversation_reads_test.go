@@ -1,6 +1,7 @@
 package teamapi
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -108,6 +109,109 @@ func TestMarkConversationReadRoute(t *testing.T) {
 	res = dispatch(t, router, "POST", "/v1/agents/ghost/conversation/read", `{"throughMessageId":"m1"}`)
 	if res.Status != 404 {
 		t.Fatalf("mark read ghost: status %d body %v, want 404", res.Status, res.Body)
+	}
+}
+
+// TestMarkConversationReadWithoutRegistryTask pins the device
+// unread-dot bug (2026-12-11): agent main threads have NO
+// projection_agent_threads row (only topics register), and the
+// task lookup gate silently skipped marking — the cursor froze at
+// its Bun-era value and every bot kept an unread dot forever.
+// Marking must key on the current thread like Bun's markRead, and
+// conversation-reads must include the agent.
+func TestMarkConversationReadWithoutRegistryTask(t *testing.T) {
+	store := newFakeStore()
+	store.addAgent("a1", `{"id":"a1"}`)
+	store.addThread("a1", "t1", "Thread")
+	syncAddTextMessage(store, "t1", "m1", "2026-01-01T00:00:00Z", 1, "hello")
+	syncAddTextMessage(store, "t1", "m2", "2026-01-01T00:01:00Z", 2, "world")
+	store.tasks["a1"] = nil // device shape: current thread unregistered
+	router := NewRouter(store, "test")
+
+	res := dispatch(t, router, "POST", "/v1/agents/a1/conversation/read", `{"throughMessageId":"m2"}`)
+	if res.Status != 200 {
+		t.Fatalf("mark read: status %d body %v, want 200", res.Status, res.Body)
+	}
+	raw, _ := json.Marshal(res.Body)
+	var state map[string]any
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatalf("decode state %s: %v", raw, err)
+	}
+	if state["unreadCount"] != float64(0) || state["throughMessageId"] != "m2" {
+		t.Fatalf("state = %s, want unread 0 through m2 (mark must not be skipped)", raw)
+	}
+
+	res = dispatch(t, router, "GET", "/v1/agents/conversation-reads", "")
+	if res.Status != 200 {
+		t.Fatalf("conversation-reads: status %d body %v, want 200", res.Status, res.Body)
+	}
+	raw, _ = json.Marshal(res.Body)
+	var reads map[string]map[string]any
+	if err := json.Unmarshal(raw, &reads); err != nil {
+		t.Fatalf("decode reads %s: %v", raw, err)
+	}
+	entry, ok := reads["a1"]
+	if !ok || entry["unreadCount"] != float64(0) || entry["throughMessageId"] != "m2" {
+		t.Fatalf("reads = %s, want a1 present unread 0 through m2", raw)
+	}
+}
+
+// TestListReadStatesScopesToCurrentAndRegistered pins the rollup
+// scope (2026-12-11): ListReadStates (agent-threads/reads +
+// agent-threads/unread) covers registry tasks plus the agent's
+// current thread; orphaned legacy mains (no registry row, not
+// current) never contribute unread dots.
+func TestListReadStatesScopesToCurrentAndRegistered(t *testing.T) {
+	sqlStore, db := sqlStoreFixture(t)
+	ctx := context.Background()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, query, args...); err != nil {
+			t.Fatalf("seed %q: %v", query, err)
+		}
+	}
+	// a2: current thread th2 with NO registry row (device shape).
+	exec(`INSERT INTO projection_agents (agent_id, thread_id, model, updated_at, agent_json, sort_order)
+		VALUES ('a2', 'th2', 'opencode', '2026-12-08T00:00:00Z', '{"id":"a2","threadId":"th2"}', 2)`)
+	// th-old: legacy main superseded by th2 — no registry row.
+	for _, th := range []string{"th2", "th-old"} {
+		exec(`INSERT INTO projection_threads (thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence)
+			VALUES (?, 'a2', 'T', NULL, '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z', 3)`, th)
+		if err := sqlStore.InsertMessage(ctx, th, "m1", "turn1", "assistant", "completed", "", "one"); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlStore.InsertMessage(ctx, th, "m2", "turn1", "assistant", "completed", "", "two"); err != nil {
+			t.Fatal(err)
+		}
+		// Cursor behind the tail: one unread in each thread.
+		exec(`INSERT INTO projection_thread_reads (thread_id, member_id, through_message_id, updated_at)
+			VALUES (?, 'mem1', 'm1', '2026-12-08T00:00:00Z')`, th)
+	}
+	states, err := sqlStore.ListReadStates(ctx, "a2")
+	if err != nil {
+		t.Fatalf("ListReadStates: %v", err)
+	}
+	if len(states) != 1 || states[0].TaskID != "th2" || states[0].UnreadCount != 1 {
+		t.Fatalf("states = %+v, want only current th2 unread 1 (th-old excluded)", states)
+	}
+
+	// End-to-end on the SQL store: conversation/read advances the
+	// unregistered current thread's cursor.
+	router := NewRouter(sqlStore, "test")
+	res := dispatch(t, router, "POST", "/v1/agents/a2/conversation/read", `{"throughMessageId":"m2"}`)
+	if res.Status != 200 {
+		t.Fatalf("mark read sql: status %d body %v, want 200", res.Status, res.Body)
+	}
+	rows, err := db.Query(ctx, "SELECT through_message_id FROM projection_thread_reads WHERE thread_id = 'th2'")
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("reads row: err=%v rows=%d", err, len(rows))
+	}
+	if got := rowString(rows[0], "through_message_id"); got != "m2" {
+		t.Fatalf("cursor after mark = %q, want m2 (mark must persist)", got)
+	}
+	states, err = sqlStore.ListReadStates(ctx, "a2")
+	if err != nil || len(states) != 1 || states[0].UnreadCount != 0 {
+		t.Fatalf("states after mark = %+v err=%v, want th2 unread 0", states, err)
 	}
 }
 

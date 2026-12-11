@@ -220,7 +220,14 @@ func markConversationRead(store Store) Handler {
 			}
 		}
 		if taskID == "" {
-			return Result{Status: http.StatusOK, Body: zero}, nil
+			// The current thread often has no agent_tasks registry
+			// row (every agent main thread on device; only topics
+			// register). Bun's markRead keys on agent.threadId
+			// directly — gating on the task lookup silently skipped
+			// marking, freezing the cursor and the unread dot
+			// forever (device bug 2026-12-11). The thread id is the
+			// task label fallback (taskId never reaches this wire).
+			taskID = threadID
 		}
 		state, err := store.MarkRead(ctx, taskID, threadID, through)
 		if err != nil {
