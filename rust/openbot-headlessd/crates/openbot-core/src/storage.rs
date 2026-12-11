@@ -726,6 +726,24 @@ fn clear_dir(root: &Path) -> Result<(), StorageError> {
     }
 }
 
+/// Per-root lock so two concurrent clears of the same directory
+/// serialise instead of racing `remove_dir_all` over each other's
+/// entries (which reported spurious failures).
+fn clear_lock(root: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+    }
+    guard
+        .entry(root.to_path_buf())
+        .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+        .clone()
+}
+
 pub fn clear(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
     let category = body
         .get("category")
@@ -741,8 +759,29 @@ pub fn clear(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
     } else {
         base.join("logs")
     };
+    let lock = clear_lock(&root);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     clear_dir(&root)?;
     Ok(json!({}))
+}
+
+/// [`clear`] on a blocking thread, for async callers (directory
+/// removal is sync IO and can be slow on a large staging dir).
+pub async fn clear_async(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
+    let ctx = ctx.clone();
+    let body = body.clone();
+    tokio::task::spawn_blocking(move || clear(&ctx, &body))
+        .await
+        .map_err(|_| StorageError::host_error("storage clear task failed"))?
+}
+
+/// [`delete_file`] on a blocking thread, for async callers.
+pub async fn delete_file_async(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {
+    let ctx = ctx.clone();
+    let body = body.clone();
+    tokio::task::spawn_blocking(move || delete_file(&ctx, &body))
+        .await
+        .map_err(|_| StorageError::host_error("storage delete task failed"))?
 }
 
 pub fn delete_file(ctx: &Ctx, body: &Value) -> Result<Value, StorageError> {

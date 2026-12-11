@@ -182,18 +182,53 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()>
     }))
 }
 
-/// Per-section async lock registry (one lock per section name, process-wide).
-/// The registry mutex is only held long enough to clone the section's `Arc`.
-fn section_lock(section: &str) -> Arc<tokio::sync::Mutex<()>> {
+/// Per-section-file async lock registry (one lock per section file
+/// path, process-wide, so two user-data roots never serialise against
+/// each other). The registry mutex is only held long enough to clone
+/// the section's `Arc`; idle entries are pruned past a bound.
+fn section_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+        std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     > = std::sync::OnceLock::new();
     let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
     guard
-        .entry(section.to_string())
+        .entry(path.to_path_buf())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+/// Strict load from an explicit path (the blocking-thread half of
+/// `mutate`).
+fn load_strict_path(path: &Path) -> Result<Value, ()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(_) => return Err(()),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) if value.is_object() => Ok(value),
+        _ => Err(()),
+    }
+}
+
+/// Atomic save to an explicit path (the blocking-thread half of
+/// `mutate`/`save_async`).
+fn save_path(path: &Path, value: &Value) -> Result<(), RpcError> {
+    let text =
+        serde_json::to_string(value).map_err(|_| RpcError::host_error("settings unavailable"))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| RpcError::host_error("settings unavailable"))?;
+    ensure_private_dir(dir)
+        .and_then(|()| atomic_write(path, text.as_bytes(), 0o600))
+        .map_err(|_| {
+            eprintln!("rpc: settings save failed");
+            RpcError::host_error("settings unavailable")
+        })
 }
 
 /// Serialised read-modify-write for one section: takes the section lock,
@@ -212,35 +247,71 @@ pub async fn mutate<F>(ctx: &Ctx, section: &str, f: F) -> Result<Value, RpcError
 where
     F: FnOnce(&mut Value) -> Result<(), RpcError>,
 {
-    let lock = section_lock(section);
+    let path = section_path(ctx, section);
+    let lock = section_lock(&path);
     let _guard = lock.lock().await;
-    let mut doc = load_strict(ctx, section).map_err(|()| {
-        eprintln!("rpc: settings section corrupt; refusing to overwrite");
-        RpcError::host_error("settings unavailable")
-    })?;
+    // The file IO (read, fsync'd atomic write) runs on blocking
+    // threads; only the caller's pure mutation runs here. The section
+    // lock is held across both, so the RMW stays serialised.
+    let mut doc = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || load_strict_path(&path))
+            .await
+            .map_err(|_| RpcError::host_error("settings unavailable"))?
+            .map_err(|()| {
+                eprintln!("rpc: settings section corrupt; refusing to overwrite");
+                RpcError::host_error("settings unavailable")
+            })?
+    };
     f(&mut doc)?;
-    save(ctx, section, &doc)?;
+    {
+        let doc = doc.clone();
+        tokio::task::spawn_blocking(move || save_path(&path, &doc))
+            .await
+            .map_err(|_| RpcError::host_error("settings unavailable"))??;
+    }
     Ok(doc)
+}
+
+/// [`save`] under the section lock with the IO on a blocking thread,
+/// for async callers: a plain `save` racing a `mutate` on the same
+/// section could otherwise lose the mutate's update (or vice versa).
+pub async fn save_async(ctx: &Ctx, section: &str, value: &Value) -> Result<(), RpcError> {
+    let path = section_path(ctx, section);
+    let lock = section_lock(&path);
+    let _guard = lock.lock().await;
+    let value = value.clone();
+    tokio::task::spawn_blocking(move || save_path(&path, &value))
+        .await
+        .map_err(|_| RpcError::host_error("settings unavailable"))?
+}
+
+/// [`remove`] under the section lock with the IO on a blocking
+/// thread, for async callers (see `save_async`).
+pub async fn remove_async(ctx: &Ctx, section: &str) -> Result<(), RpcError> {
+    let path = section_path(ctx, section);
+    let lock = section_lock(&path);
+    let _guard = lock.lock().await;
+    tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => {
+            eprintln!("rpc: settings remove failed");
+            Err(RpcError::host_error("settings unavailable"))
+        }
+    })
+    .await
+    .map_err(|_| RpcError::host_error("settings unavailable"))?
 }
 
 /// Atomic save: ensure the 0700 `<userData>/settings` directory, then
 /// [`atomic_write`] the document over the target at mode 0600. This is a
 /// full-document replace supplied by the caller; read-modify-write
 /// callers must go through [`mutate`] so a corrupt section is never
-/// silently discarded.
+/// silently discarded, and async callers should prefer [`save_async`]
+/// (section lock + blocking IO) over this synchronous form.
 pub fn save(ctx: &Ctx, section: &str, value: &Value) -> Result<(), RpcError> {
-    let path = section_path(ctx, section);
-    let text =
-        serde_json::to_string(value).map_err(|_| RpcError::host_error("settings unavailable"))?;
-    let dir = path
-        .parent()
-        .ok_or_else(|| RpcError::host_error("settings unavailable"))?;
-    ensure_private_dir(dir)
-        .and_then(|()| atomic_write(&path, text.as_bytes(), 0o600))
-        .map_err(|_| {
-            eprintln!("rpc: settings save failed");
-            RpcError::host_error("settings unavailable")
-        })
+    save_path(&section_path(ctx, section), value)
 }
 
 /// Remove one section file (retired sections, migration cleanup).

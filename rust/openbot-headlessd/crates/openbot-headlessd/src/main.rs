@@ -237,7 +237,8 @@ async fn v1_chat_stream(app: Arc<App>, text: String, timeout: u64) -> Response {
     let acp = Arc::clone(&app.acp);
     let cwd = app.workdir.to_string_lossy().to_string();
 
-    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (chunk_tx, chunk_rx) =
+        tokio::sync::mpsc::channel::<String>(openbot_core::acp::CHUNK_SINK_CAPACITY);
     acp.set_chunk_sink(Some(chunk_tx));
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
 

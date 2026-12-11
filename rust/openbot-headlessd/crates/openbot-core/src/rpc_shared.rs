@@ -137,12 +137,27 @@ pub fn valid_request_id(frame: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// How long an in-flight idempotency slot may live before it is
+/// presumed abandoned (executor panicked or was dropped without
+/// finishing): the longest legitimate execution is one turn at the
+/// explicit-timeout ceiling, plus margin. Past the lease, waiters are
+/// released with `None` and the slot is pruned from `in_flight`, so a
+/// panic can no longer hang every duplicate of the request forever.
+pub const IDEMPOTENCY_LEASE: std::time::Duration =
+    std::time::Duration::from_secs(MAX_TIMEOUT_S + 300);
+
 pub struct IdempotencySlot {
-    result: tokio::sync::watch::Sender<Option<String>>,
+    /// `None` = still running; `Some(frame)` = finished (`frame` itself
+    /// is `None` when the executor produced no cacheable frame). The
+    /// outer `Option` is what distinguishes "finished with nothing"
+    /// from "not finished yet" — conflating them left waiters and the
+    /// `in_flight` entry hanging on the no-frame path.
+    result: tokio::sync::watch::Sender<Option<Option<String>>>,
     /// Anchor receiver: `watch::Sender::send` fails (and drops the value)
     /// when no receiver exists, which would leave a late waiter waiting
     /// forever. Keeping one alive makes the final value always observable.
-    _anchor: tokio::sync::watch::Receiver<Option<String>>,
+    _anchor: tokio::sync::watch::Receiver<Option<Option<String>>>,
+    created: std::time::Instant,
 }
 
 impl IdempotencySlot {
@@ -151,20 +166,85 @@ impl IdempotencySlot {
         Self {
             result,
             _anchor: anchor,
+            created: std::time::Instant::now(),
         }
     }
 
     pub fn finish(&self, frame: Option<String>) {
-        let _ = self.result.send(frame);
+        let _ = self.result.send(Some(frame));
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.result.borrow().is_some()
+    }
+
+    fn lease_expired(&self) -> bool {
+        self.created.elapsed() >= IDEMPOTENCY_LEASE
     }
 
     pub async fn wait(&self) -> Option<String> {
         let mut rx = self.result.subscribe();
-        if rx.borrow().is_none() {
-            let _ = rx.changed().await;
+        loop {
+            if let Some(frame) = rx.borrow().clone() {
+                return frame;
+            }
+            if self.lease_expired() {
+                // Executor never finished (panic/abandon): release the
+                // waiter instead of hanging it forever. The slot is
+                // pruned from `in_flight` on the next `idempotency()`
+                // access, so a later duplicate re-runs the request.
+                return None;
+            }
+            // Wake on finish, or re-check the lease at least hourly.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3600), rx.changed()).await;
         }
-        let current = rx.borrow().clone();
-        current
+    }
+}
+
+/// Drop guard for the executing side of an idempotency slot: finishing
+/// the slot `None` and removing it from `in_flight` on drop unless
+/// `disarm`ed after a normal finish. Adopting it in the dispatcher
+/// makes an executor panic release waiters immediately instead of at
+/// the lease; until then the lease in `wait`/`idempotency` is the
+/// bound. (Core provides it; the dispatcher lane owns adopting it.)
+pub struct IdempotencyRunGuard {
+    key: String,
+    slot: Arc<IdempotencySlot>,
+    armed: bool,
+}
+
+impl IdempotencyRunGuard {
+    pub fn new(key: String, slot: Arc<IdempotencySlot>) -> Self {
+        Self {
+            key,
+            slot,
+            armed: true,
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for IdempotencyRunGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.slot.is_finished() {
+            return;
+        }
+        self.slot.finish(None);
+        // Try-only: a drop while the cache lock is held on this thread
+        // must not deadlock; the prune in `idempotency()` removes the
+        // finished slot on the next access either way.
+        if let Ok(mut guard) = idempotency().try_lock() {
+            if guard
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+            {
+                guard.in_flight.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -197,7 +277,28 @@ pub struct Idempotency {
 
 pub fn idempotency() -> &'static std::sync::Mutex<Idempotency> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Idempotency>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(Idempotency::default()))
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Idempotency::default()));
+    // Prune abandoned slots (executor panicked/dropped, or finished
+    // with no frame without removing itself) so a duplicate request
+    // re-runs instead of joining a dead slot forever. Finished slots
+    // are pruned at once; unfinished ones at the lease. Waiters on a
+    // pruned unfinished slot are released with `None`.
+    if let Ok(mut guard) = cache.try_lock() {
+        let stale: Vec<String> = guard
+            .in_flight
+            .iter()
+            .filter(|(_, slot)| slot.is_finished() || slot.lease_expired())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            if let Some(slot) = guard.in_flight.remove(&key) {
+                if !slot.is_finished() {
+                    slot.finish(None);
+                }
+            }
+        }
+    }
+    cache
 }
 
 pub fn query_get(query: &[(String, String)], key: &str) -> Option<String> {
@@ -286,6 +387,15 @@ pub fn host_turn_limit(ctx: &Ctx) -> usize {
         },
         None => turn_limit_for_total_ram(total_ram_bytes().unwrap_or(0)),
     }
+}
+
+/// [`host_turn_limit`] with the settings read on a blocking thread,
+/// for async callers.
+pub async fn host_turn_limit_async(ctx: &Ctx) -> usize {
+    let ctx = ctx.clone();
+    tokio::task::spawn_blocking(move || host_turn_limit(&ctx))
+        .await
+        .unwrap_or_else(|_| turn_limit_for_total_ram(total_ram_bytes().unwrap_or(0)))
 }
 
 /// Per-agent concurrent-turn limit: the stored `taskLimit`
@@ -689,6 +799,91 @@ fn context_fingerprint(material: &str) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Conservative secret redaction for memory text entering a prompt.
+/// The Bun host runs `redactSecrets` over every essential memory; the
+/// features crate has its own floor for its route, but the core turn
+/// path cannot depend on it, so the same floor lives here: private-key
+/// blocks, bearer tokens, `key=value`/`key: value` credential
+/// assignments and well-known token shapes (`sk-...`, `ghp_...`,
+/// `github_pat_...`, `AKIA...`, `xox[bap]-...`). A floor, not parity:
+/// anything else passes through, so the result is not a guarantee
+/// that no secret can appear.
+pub fn redact_memory_text(text: &str) -> String {
+    if let Some(start) = text.find("-----BEGIN") {
+        if let Some(end) = text[start..].find("-----END") {
+            if let Some(close) = text[start + end..].find("-----") {
+                let stop = start + end + close + 5;
+                return format!(
+                    "{}[redacted]{}",
+                    redact_memory_text(&text[..start]),
+                    redact_memory_text(&text[stop..])
+                );
+            }
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut after_bearer = false;
+    for token in text.split_inclusive(|c: char| c.is_whitespace()) {
+        let word = token.trim_end();
+        let suffix = &token[word.len()..];
+        if after_bearer && !word.is_empty() {
+            out.push_str("[redacted]");
+            after_bearer = false;
+        } else {
+            after_bearer = word.eq_ignore_ascii_case("bearer");
+            out.push_str(&redact_memory_word(word));
+        }
+        out.push_str(suffix);
+    }
+    out
+}
+
+fn redact_memory_word(word: &str) -> String {
+    const MARK: &str = "[redacted]";
+    let lower = word.to_ascii_lowercase();
+    for key in [
+        "api_key",
+        "apikey",
+        "api-key",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "access_token",
+        "auth_token",
+        "private_key",
+    ] {
+        if let Some(rest) = lower.strip_prefix(key) {
+            if rest.starts_with('=') || rest.starts_with(':') {
+                let cut = key.len() + 1;
+                if word.len() > cut {
+                    return format!("{}{MARK}", &word[..cut]);
+                }
+            }
+        }
+    }
+    let bare =
+        word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
+    let shaped = (bare.starts_with("sk-") && bare.len() >= 20)
+        || (bare.starts_with("ghp_") && bare.len() >= 20)
+        || (bare.starts_with("github_pat_") && bare.len() >= 20)
+        || (bare.starts_with("AKIA") && bare.len() == 20)
+        || ((bare.starts_with("xoxb-") || bare.starts_with("xoxp-")) && bare.len() >= 15)
+        || lower == "bearer"
+        || word.contains("-----BEGIN")
+        || (word.contains("PRIVATE") && word.contains("KEY-----"));
+    if shaped {
+        match word.find(bare) {
+            Some(at) if !bare.is_empty() => {
+                format!("{}{MARK}{}", &word[..at], &word[at + bare.len()..])
+            }
+            _ => MARK.to_string(),
+        }
+    } else {
+        word.to_string()
+    }
+}
+
 /// Essential memory ids for one agent from the selection table, or
 /// `None` when the table/rows do not exist yet (no selection has
 /// been materialised for this agent).
@@ -738,7 +933,54 @@ pub async fn assemble_agent_context(
     agent_id: &str,
     bot: Option<&Value>,
 ) -> Result<AgentTurnContext, RpcError> {
-    let cwd = resolve_agent_workspace(ctx, agent_id, bot)?;
+    // Every synchronous file read this assembly needs (workspace
+    // resolution, settings sections, skills/folders/MCP/backup stores,
+    // instruction file, task limit) runs on a blocking thread: sync IO
+    // on the async runtime stalls every other turn sharing the worker.
+    let (
+        cwd,
+        settings,
+        limits,
+        cache,
+        skills,
+        folders,
+        excluded,
+        mcp_servers,
+        backups,
+        instruction_file,
+        task_limit,
+    ) = {
+        let ctx = ctx.clone();
+        let agent_id = agent_id.to_string();
+        let bot = bot.cloned();
+        tokio::task::spawn_blocking(move || {
+            let cwd = resolve_agent_workspace(&ctx, &agent_id, bot.as_ref())?;
+            let settings = crate::settings::load(&ctx, "agent-settings");
+            let limits = crate::settings::load(&ctx, "limits");
+            let cache = crate::settings::load(&ctx, "cache-settings");
+            let skills = enabled_skills(&cwd);
+            let (folders, excluded) = agent_folders(&ctx, &agent_id);
+            let mcp_servers = mcp_servers_for_agent(&ctx, &agent_id);
+            let backups = backup_models(&ctx, &agent_id);
+            let instruction_file = read_instruction_file(&cwd);
+            let task_limit = agent_task_limit(&ctx, &agent_id);
+            Ok::<_, RpcError>((
+                cwd,
+                settings,
+                limits,
+                cache,
+                skills,
+                folders,
+                excluded,
+                mcp_servers,
+                backups,
+                instruction_file,
+                task_limit,
+            ))
+        })
+        .await
+        .map_err(|_| RpcError::host_error("agent context unavailable"))??
+    };
     let bot_text = |key: &str| -> String {
         bot.and_then(|bot| bot.get(key))
             .and_then(Value::as_str)
@@ -764,7 +1006,6 @@ pub async fn assemble_agent_context(
         }
     };
 
-    let settings = crate::settings::load(ctx, "agent-settings");
     let own = settings
         .get("agents")
         .and_then(|agents| agents.get(agent_id))
@@ -798,7 +1039,6 @@ pub async fn assemble_agent_context(
         .unwrap_or("full")
         .to_string();
 
-    let limits = crate::settings::load(ctx, "limits");
     let memory_limit = limits
         .get("agents")
         .and_then(|agents| agents.get(""))
@@ -817,7 +1057,6 @@ pub async fn assemble_agent_context(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let cache = crate::settings::load(ctx, "cache-settings");
     let cache_ttl = cache
         .get("promptCacheTtl")
         .and_then(Value::as_str)
@@ -847,7 +1086,9 @@ pub async fn assemble_agent_context(
             let Some(text) = memory.get("text").and_then(Value::as_str) else {
                 continue;
             };
-            let text = truncate_chars(text, 500);
+            // Redact before truncation so a secret straddling the cut
+            // cannot survive in halves.
+            let text = truncate_chars(&redact_memory_text(text), 500);
             if bytes + text.len() > 8192 {
                 continue;
             }
@@ -858,11 +1099,6 @@ pub async fn assemble_agent_context(
     } else {
         Vec::new()
     };
-    let skills = enabled_skills(&cwd);
-    let (folders, excluded) = agent_folders(ctx, agent_id);
-    let mcp_servers = mcp_servers_for_agent(ctx, agent_id);
-    let backups = backup_models(ctx, agent_id);
-    let instruction_file = read_instruction_file(&cwd);
 
     let mut unattributed: Vec<&'static str> = Vec::new();
     if cache_ttl.is_some() {
@@ -963,7 +1199,7 @@ pub async fn assemble_agent_context(
         model,
         reasoning_effort: effort,
         backup_models: backups,
-        task_limit: agent_task_limit(ctx, agent_id),
+        task_limit,
         unattributed,
     })
 }
@@ -1341,6 +1577,44 @@ async fn scope_for(
     })
 }
 
+/// Owns one turn's registered ACP turn context: dropping it (normal
+/// end, error return, abort of the `send_chat` future, panic unwind)
+/// clears exactly this turn's context, so an aborted turn's
+/// attribution can never leak into the next turn on the scope.
+struct TurnContextGuard {
+    acp: Arc<crate::acp::Acp>,
+    agent_id: String,
+    thread_id: String,
+    turn_id: String,
+}
+
+impl Drop for TurnContextGuard {
+    fn drop(&mut self) {
+        self.acp
+            .clear_turn_context_scoped(&self.agent_id, &self.thread_id, &self.turn_id);
+    }
+}
+
+/// Owns the delta-forwarder task: dropping it without awaiting aborts
+/// the forwarder, so aborting `send_chat` cannot leave a detached task
+/// emitting this turn's deltas into a later turn's stream. The normal
+/// paths `take` the handle and await it (draining buffered deltas).
+struct DeltaTaskGuard(Option<tokio::task::JoinHandle<u64>>);
+
+impl DeltaTaskGuard {
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<u64>> {
+        self.0.take()
+    }
+}
+
+impl Drop for DeltaTaskGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 pub async fn send_chat(
     ctx: &Ctx,
     request_id: &str,
@@ -1382,7 +1656,15 @@ pub async fn send_chat_marking_turn_acquired(
     }
     // Attachments are validated (count, duplicates, sizes, types)
     // before anything is persisted or prompted.
-    let attachments = validate_attachments(ctx, body)?;
+    // Attachment validation stats/reads draft files: blocking thread,
+    // not the async runtime.
+    let attachments = {
+        let ctx = ctx.clone();
+        let body = body.clone();
+        tokio::task::spawn_blocking(move || validate_attachments(&ctx, &body))
+            .await
+            .map_err(|_| RpcError::host_error("attachment validation failed"))??
+    };
     let attachment_rows: Vec<AttachmentRow> = attachments
         .iter()
         .map(|attachment| AttachmentRow {
@@ -1466,7 +1748,7 @@ pub async fn send_chat_marking_turn_acquired(
         &resolved_agent,
         &thread_id,
         context.task_limit,
-        host_turn_limit(ctx),
+        host_turn_limit_async(ctx).await,
     )
     .await;
     if let Some(flag) = &turn_acquired {
@@ -1481,7 +1763,14 @@ pub async fn send_chat_marking_turn_acquired(
     // The packet is consumed below only when the prompt ends in a
     // successful, non-empty reply; a failure, a cancelled/refused turn
     // or an empty reply keeps it for the retry.
-    let pending_handoff = peek_pending_handoff(ctx, &resolved_agent, &thread_id);
+    let pending_handoff = {
+        let ctx = ctx.clone();
+        let agent = resolved_agent.clone();
+        let thread = thread_id.clone();
+        tokio::task::spawn_blocking(move || peek_pending_handoff(&ctx, &agent, &thread))
+            .await
+            .unwrap_or(None)
+    };
     let prompt_text = match &pending_handoff {
         Some(handoff) => format!("{handoff}{CURRENT_MESSAGE_SEPARATOR}{text}"),
         None => text.clone(),
@@ -1495,15 +1784,21 @@ pub async fn send_chat_marking_turn_acquired(
             && active.thread_id == scope.thread_id
             && active.context_fingerprint == scope.context_fingerprint
     });
-    let prompt_blocks = build_prompt_blocks(
-        if session_live {
+    // Building blocks reads inline media (up to the 24 MiB base64 cap)
+    // and encodes it: blocking thread, not the async runtime.
+    let prompt_blocks = {
+        let instructions = if session_live {
             None
         } else {
-            Some(context.developer_instructions.as_str())
-        },
-        &prompt_text,
-        &attachments,
-    );
+            Some(context.developer_instructions.clone())
+        };
+        let prompt_text = prompt_text.clone();
+        tokio::task::spawn_blocking(move || {
+            build_prompt_blocks(instructions.as_deref(), &prompt_text, &attachments)
+        })
+        .await
+        .map_err(|_| RpcError::host_error("prompt build failed"))?
+    };
 
     // The agent's own model/effort win over whatever the session had.
     // Best-effort: a switch failure must not block the turn.
@@ -1547,8 +1842,22 @@ pub async fn send_chat_marking_turn_acquired(
     // never leak between turns. Dropping the guard clears only this
     // turn's sink (generation-checked in the ACP pool).
     let base_seq = prep.base_seq;
+    // Attribute this turn's permission requests to the real turn id,
+    // cleared by the guard on every exit including abort.
+    ctx.acp.set_turn_context_scoped(crate::acp::TurnContext {
+        agent_id: resolved_agent.clone(),
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        cwd: cwd.clone(),
+    });
+    let _turn_context_guard = TurnContextGuard {
+        acp: Arc::clone(&ctx.acp),
+        agent_id: resolved_agent.clone(),
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+    };
     let mut chunk_sink_guard = None;
-    let delta_task = if quiet {
+    let mut delta_task = DeltaTaskGuard(if quiet {
         None
     } else if let Some(events) = ctx.events.clone() {
         let _ = emit_event(
@@ -1573,7 +1882,8 @@ pub async fn send_chat_marking_turn_acquired(
         )
         .await;
         {
-            let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (chunk_tx, mut chunk_rx) =
+                tokio::sync::mpsc::channel::<String>(crate::acp::CHUNK_SINK_CAPACITY);
             chunk_sink_guard = Some(ctx.acp.install_chunk_sink_scoped(&scope, chunk_tx));
             let agent = resolved_agent.clone();
             let thread = thread_id.clone();
@@ -1606,7 +1916,7 @@ pub async fn send_chat_marking_turn_acquired(
         }
     } else {
         None
-    };
+    });
 
     // One prompt on this turn's scope. On a provider usage-limit
     // failure with automatic backup models configured, fail over in
@@ -1666,7 +1976,7 @@ pub async fn send_chat_marking_turn_acquired(
             ctx.acp
                 .cancel_pending_scope(&scope.agent_id, Some(&scope.thread_id))
                 .await;
-            if let Some(task) = delta_task {
+            if let Some(task) = delta_task.take() {
                 let _ = task.await;
             }
             if let Some(events) = ctx.events.as_ref() {
@@ -1719,11 +2029,17 @@ pub async fn send_chat_marking_turn_acquired(
     // empty keeps the packet, so the retry still carries the history.
     if let Some(handoff) = &pending_handoff {
         if handoff_consumable(&stop_reason, &reply) {
-            consume_pending_handoff(ctx, &resolved_agent, handoff);
+            let ctx = ctx.clone();
+            let agent = resolved_agent.clone();
+            let handoff = handoff.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                consume_pending_handoff(&ctx, &agent, &handoff)
+            })
+            .await;
         }
     }
     drop(chunk_sink_guard.take());
-    let streamed = match delta_task {
+    let streamed = match delta_task.take() {
         Some(task) => task.await.unwrap_or(0),
         None => 0,
     };
@@ -1777,6 +2093,7 @@ pub async fn send_chat_marking_turn_acquired(
     };
     if !quiet && streamed == 0 && !reply.is_empty() {
         let revision = persisted_seq.unwrap_or_else(|| prep.base_seq.saturating_add(2));
+        let _event_seq_guard = event_send_lock().lock().await;
         push_event(
             json!({
                 "type": "conversation-delta",
@@ -1810,6 +2127,13 @@ pub async fn send_chat_marking_turn_acquired(
             .await;
         }
     } else {
+        // Allocate these frames' sequences under the same send lock
+        // `emit_event` uses, so allocation order matches every other
+        // producer's; the caller still owns the actual send of the
+        // returned frames (full send-ordering needs the dispatcher to
+        // send under this lock too). Not held across the quiet path's
+        // `emit_event` above, which takes the lock itself.
+        let _event_seq_guard = event_send_lock().lock().await;
         push_event(
             json!({
                 "type": "turn-activity",
@@ -2523,7 +2847,35 @@ pub async fn load_memories(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Per-(database, agent) lock serialising thread-structure RMWs
+/// (delete/rename/repoint/rotate): each is a check-then-act sequence
+/// over several SQLite statements, and two concurrent ones for the
+/// same agent could interleave into a thread-less agent or a repoint
+/// at a just-deleted thread. Different agents never block each other.
+pub fn agent_thread_lock(ctx: &Ctx, agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    guard
+        .entry((db_path(&ctx.user_data), agent_id.to_string()))
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 pub async fn rotate_thread(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
+    let lock = agent_thread_lock(ctx, agent_id);
+    let _guard = lock.lock().await;
+    rotate_thread_locked(ctx, agent_id).await
+}
+
+/// `rotate_thread` for a caller already holding `agent_thread_lock`
+/// (`delete_thread`); taking the lock again would deadlock.
+pub(crate) async fn rotate_thread_locked(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
     let rows = sqlite_json_rows(
         ctx,
         &format!(
@@ -2827,30 +3179,15 @@ fn decode_pending_handoff(text: &str) -> Option<PendingHandoff> {
 /// Best-effort: a failure is logged generically and the in-memory
 /// packet still serves this process.
 fn write_pending_handoff_file(ctx: &Ctx, agent_id: &str, pending: &PendingHandoff) {
-    use std::io::Write;
     let path = pending_handoff_path(ctx, agent_id);
+    // The shared atomic write (unpredictable O_EXCL temp, fsync,
+    // rename): the old fixed `<path>.tmp` name let concurrent writers
+    // clobber each other's temp and a planted symlink redirect it.
     let written = (|| -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+            crate::settings::ensure_private_dir(parent)?;
         }
-        let tmp = path.with_extension("tmp");
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(encode_pending_handoff(pending).as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, &path)
+        crate::settings::atomic_write(&path, encode_pending_handoff(pending).as_bytes(), 0o600)
     })();
     if written.is_err() {
         eprintln!("rpc: pending handoff persist failed");
@@ -4100,39 +4437,59 @@ pub fn load_ui_state(ctx: &Ctx) -> Value {
     }
 }
 
+/// Serialises UI-state writes process-wide (one file per user-data
+/// root; the lock is keyed by path like the settings sections).
+fn ui_state_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    guard
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 pub fn save_ui_state(ctx: &Ctx, state: &Value) -> Result<(), RpcError> {
     let path = ui_state_path(ctx);
-    let tmp = path.with_extension("json.tmp");
     let text =
         serde_json::to_string(state).map_err(|_| RpcError::host_error("ui state unavailable"))?;
-    let _ = std::fs::remove_file(&tmp);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        use std::io::Write;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        eprintln!("rpc: ui state save failed");
-        return Err(RpcError::host_error("ui state unavailable"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path).map_err(|_| {
+    // Shared atomic write: the old fixed `<path>.json.tmp` name let
+    // concurrent saves clobber each other and a planted symlink
+    // redirect the write.
+    crate::settings::atomic_write(&path, text.as_bytes(), 0o600).map_err(|_| {
         eprintln!("rpc: ui state save failed");
         RpcError::host_error("ui state unavailable")
     })
+}
+
+/// Serialised read-modify-write of the UI state: load, mutate, save
+/// under the per-file lock with the IO on blocking threads, so two
+/// concurrent layout/colour updates cannot lose each other (the
+/// load -> mutate -> `save_ui_state` sequence is not atomic on its
+/// own). Async callers should prefer this over the pair.
+pub async fn mutate_ui_state<F>(ctx: &Ctx, f: F) -> Result<Value, RpcError>
+where
+    F: FnOnce(&mut Value) -> Result<(), RpcError>,
+{
+    let path = ui_state_path(ctx);
+    let lock = ui_state_lock(&path);
+    let _guard = lock.lock().await;
+    let ctx_owned = ctx.clone();
+    let mut state = tokio::task::spawn_blocking(move || load_ui_state(&ctx_owned))
+        .await
+        .map_err(|_| RpcError::host_error("ui state unavailable"))?;
+    f(&mut state)?;
+    let ctx_owned = ctx.clone();
+    let to_save = state.clone();
+    tokio::task::spawn_blocking(move || save_ui_state(&ctx_owned, &to_save))
+        .await
+        .map_err(|_| RpcError::host_error("ui state unavailable"))??;
+    Ok(state)
 }
 
 pub fn valid_state_id(value: &str) -> bool {
@@ -4487,6 +4844,12 @@ pub fn event_send_lock() -> &'static tokio::sync::Mutex<()> {
     EVENT_SEND_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// Build one events frame, allocating its sequence. Callers must hold
+/// [`event_send_lock`] across allocation *and* the actual send, or a
+/// concurrent producer can put frame N+1 on the wire before N (the
+/// client treats the gap as fatal). Prefer [`emit_event`], which does
+/// both; direct callers that return frames for someone else to send
+/// must allocate under the lock at minimum.
 pub fn event_frame(payload: Value) -> Option<String> {
     let frame = json!({
         "version": 2,
@@ -5103,6 +5466,38 @@ pub fn quiet_turn_completed(agent_id: &str, thread_id: &str, turn_id: &str, stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_redaction_masks_obvious_secrets() {
+        assert_eq!(redact_memory_text("likes tea"), "likes tea");
+        assert!(!redact_memory_text("key is sk-12345678901234567890").contains("sk-1234"));
+        assert_eq!(
+            redact_memory_text("api_key=hunter2hunter2"),
+            "api_key=[redacted]"
+        );
+        assert_eq!(
+            redact_memory_text("Authorization Bearer abcdefghij"),
+            "Authorization [redacted] [redacted]"
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotency_finish_none_releases_waiters() {
+        let slot = Arc::new(IdempotencySlot::new());
+        let waiter = {
+            let slot = Arc::clone(&slot);
+            tokio::spawn(async move { slot.wait().await })
+        };
+        slot.finish(None);
+        let released = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter released")
+            .expect("waiter task");
+        assert_eq!(released, None);
+        assert!(slot.is_finished());
+        // A late waiter observes the finished state at once.
+        assert_eq!(slot.wait().await, None);
+    }
     use std::sync::Arc;
 
     /// Scratch `openbot.db` (unique per test, so the process-global

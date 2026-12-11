@@ -50,6 +50,36 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, RwLock};
 
 type RpcResult = Result<Value, String>;
 
+/// Capacity of every live chunk-sink channel (CR-032). Bounded so a
+/// stalled or slow consumer cannot grow queued chunks without limit for
+/// the whole turn: the reader `try_send`s and counts drops on full
+/// instead of parking (parking would stall chunk/response routing for
+/// every other scope). The turn's collected reply is capped separately
+/// (`MAX_TURN_REPLY_BYTES`); a dropped live delta only loses streaming
+/// fidelity, never the final reply.
+pub const CHUNK_SINK_CAPACITY: usize = 256;
+/// The bounded sender every chunk sink installs (see
+/// [`CHUNK_SINK_CAPACITY`]).
+pub type ChunkSender = tokio::sync::mpsc::Sender<String>;
+/// Held `session/request_permission` ceiling: past it a new request is
+/// answered `cancelled` instead of held, so a misbehaving agent cannot
+/// grow the registry (and its expiry tasks) without bound.
+const MAX_HELD_REQUESTS: usize = 64;
+/// In-flight JSON-RPC waiter ceiling (`Inner::pending`).
+const MAX_PENDING_REQUESTS: usize = 256;
+/// Collected reply ceiling per turn (bytes of chunk text kept).
+const MAX_TURN_REPLY_BYTES: usize = 8 * 1024 * 1024;
+/// Session-pool ceiling: idle entries (no live session) are pruned past
+/// it so distinct scopes cannot grow the pool without bound.
+const MAX_SESSION_ENTRIES: usize = 512;
+/// Deadline for one stdin frame write, lock acquisition included. A
+/// wedged agent that stopped reading stdin must not park every scope
+/// behind the frame lock forever; on expiry the process is killed (a
+/// partially written frame would desync the stream anyway) and the
+/// next operation cold-starts it. Generous because a prompt frame can
+/// carry ~24 MiB of base64 media.
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Identity of one ACP session pool entry.
 ///
 /// `agent_id` + `thread_id` are the pool key. `cwd` and
@@ -101,7 +131,7 @@ struct SessionEntry {
     session_id: Mutex<Option<String>>,
     /// Serialises prompts on this scope (FIFO); other scopes never wait
     /// on it.
-    turn_lock: AsyncMutex<()>,
+    turn_lock: Arc<AsyncMutex<()>>,
     /// Serialises `session/new` / identity rotation for this scope.
     establish_lock: AsyncMutex<()>,
     /// Per-session caches (the global `Inner` copies mirror the most
@@ -110,7 +140,7 @@ struct SessionEntry {
     config_options: Mutex<Value>,
     /// Live chunk sink registered for this scope (see
     /// `Acp::set_chunk_sink_scoped`); captured by each turn at start.
-    chunk_sink: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
+    chunk_sink: Mutex<Option<(u64, ChunkSender)>>,
 }
 
 impl SessionEntry {
@@ -119,7 +149,7 @@ impl SessionEntry {
             key: scope.key(),
             identity: Mutex::new((scope.cwd.clone(), scope.context_fingerprint.clone())),
             session_id: Mutex::new(None),
-            turn_lock: AsyncMutex::new(()),
+            turn_lock: Arc::new(AsyncMutex::new(())),
             establish_lock: AsyncMutex::new(()),
             models: Mutex::new(json!([])),
             config_options: Mutex::new(json!([])),
@@ -142,8 +172,11 @@ impl SessionEntry {
 struct TurnState {
     key: ScopeKey,
     context: TurnContext,
-    chunks: Mutex<Vec<String>>,
-    sink: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Collected reply chunks plus their total byte count, capped at
+    /// `MAX_TURN_REPLY_BYTES` (excess chunk text is dropped, counted in
+    /// `Inner::dropped_chunks`).
+    chunks: Mutex<(Vec<String>, usize)>,
+    sink: Option<ChunkSender>,
 }
 
 /// The agent's stdin, boxed so tests can install a duplex fake transport
@@ -190,14 +223,13 @@ struct Inner {
     /// (`set_chunk_sink_scoped`) so concurrent turns cannot cross streams.
     /// The `u64` is the install generation (see `chunk_sink_seq`).
     ///
-    /// TODO(CR-032): this channel is unbounded, so a stalled or slow
-    /// consumer lets queued chunks grow memory without limit for the
-    /// whole turn. The fix is a bounded channel with `try_send` and a
-    /// counted drop on full, but that changes the public
-    /// `install_chunk_sink` / `set_chunk_sink` API and every caller in
-    /// the other crates, so it cannot land in this file alone.
-    chunk_sink: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
+    /// Bounded (CR-032, [`CHUNK_SINK_CAPACITY`]): the reader
+    /// `try_send`s and counts drops on full.
+    chunk_sink: Mutex<Option<(u64, ChunkSender)>>,
     chunk_sink_seq: AtomicU64,
+    /// Live deltas / collected chunk text dropped at a bound
+    /// (CR-032); logged sparsely by `note_dropped_chunk`.
+    dropped_chunks: AtomicU64,
     /// Agent -> client `session/request_permission` calls held for the
     /// user (see `PendingRequest`); a call that is not held is answered
     /// `cancelled`, never auto-allowed. Keyed by the JSON
@@ -567,6 +599,7 @@ impl Acp {
                 last_error: Mutex::new(None),
                 chunk_sink: Mutex::new(None),
                 chunk_sink_seq: AtomicU64::new(0),
+                dropped_chunks: AtomicU64::new(0),
                 held_requests: Mutex::new(HashMap::new()),
                 held_seq: AtomicU64::new(0),
                 turn_contexts: Mutex::new(HashMap::new()),
@@ -754,6 +787,12 @@ impl Acp {
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if sessions.len() >= MAX_SESSION_ENTRIES && !sessions.contains_key(&scope.key()) {
+            // Bound the pool: entries with no live session are dead
+            // weight (their next turn recreates them); live sessions
+            // are never pruned here.
+            sessions.retain(|_, entry| entry.session_id().is_some());
+        }
         Arc::clone(
             sessions
                 .entry(scope.key())
@@ -776,10 +815,7 @@ impl Acp {
             })
             .unwrap_or(false)
     }
-    pub fn install_chunk_sink(
-        &self,
-        sink: tokio::sync::mpsc::UnboundedSender<String>,
-    ) -> ChunkSinkGuard {
+    pub fn install_chunk_sink(&self, sink: ChunkSender) -> ChunkSinkGuard {
         let generation = self.replace_chunk_sink(Some(sink));
         ChunkSinkGuard {
             inner: Arc::clone(&self.inner),
@@ -793,13 +829,13 @@ impl Acp {
     /// future that can be aborted. An install here still takes a fresh
     /// generation, so a stale guard from an earlier turn can never clear
     /// this sink by mistake.
-    pub fn set_chunk_sink(&self, sink: Option<tokio::sync::mpsc::UnboundedSender<String>>) {
+    pub fn set_chunk_sink(&self, sink: Option<ChunkSender>) {
         self.replace_chunk_sink(sink);
     }
 
     /// Swaps the chunk sink, returning the generation assigned to the new
     /// sink (`0` when clearing; generations start at 1 and never repeat).
-    fn replace_chunk_sink(&self, sink: Option<tokio::sync::mpsc::UnboundedSender<String>>) -> u64 {
+    fn replace_chunk_sink(&self, sink: Option<ChunkSender>) -> u64 {
         // Poison recovery, like `ChunkSinkGuard::drop`: a panic while
         // some other path held this mutex must not silently stop every
         // later install/clear from taking effect. The generation is
@@ -881,17 +917,40 @@ impl Acp {
         }
     }
 
+    /// Register one scope's turn context without touching the legacy
+    /// slot, so concurrent scoped turns never overwrite each other's
+    /// attribution. Pair with `clear_turn_context_scoped` on every exit
+    /// (a guard in the caller), including abort.
+    pub fn set_turn_context_scoped(&self, context: TurnContext) {
+        if let Ok(mut contexts) = self.inner.turn_contexts.lock() {
+            contexts.insert(
+                (context.agent_id.clone(), context.thread_id.clone()),
+                context,
+            );
+        }
+    }
+
+    /// Clear one scope's turn context, but only while it is still the
+    /// named turn's: a newer turn on the same scope keeps its own.
+    pub fn clear_turn_context_scoped(&self, agent_id: &str, thread_id: &str, turn_id: &str) {
+        if let Ok(mut contexts) = self.inner.turn_contexts.lock() {
+            let key = (agent_id.to_string(), thread_id.to_string());
+            if contexts
+                .get(&key)
+                .is_some_and(|current| current.turn_id == turn_id)
+            {
+                contexts.remove(&key);
+            }
+        }
+    }
+
     /// Register (or clear, with `None`) the live chunk sink for one
     /// scope. The scope's next turn captures it at prompt start and
     /// streams only that session's chunks to it; concurrent turns in
     /// other scopes use their own sinks (or the legacy global sink for
     /// the default scope). The caller owns cleanup: clear it when the
     /// turn ends, exactly like the legacy `set_chunk_sink`.
-    pub fn set_chunk_sink_scoped(
-        &self,
-        scope: &SessionScope,
-        sink: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    ) {
+    pub fn set_chunk_sink_scoped(&self, scope: &SessionScope, sink: Option<ChunkSender>) {
         let entry = self.entry_for(scope);
         let replaced = {
             let mut slot = entry
@@ -914,7 +973,7 @@ impl Acp {
     pub fn install_chunk_sink_scoped(
         &self,
         scope: &SessionScope,
-        sink: tokio::sync::mpsc::UnboundedSender<String>,
+        sink: ChunkSender,
     ) -> ScopedChunkSinkGuard {
         let entry = self.entry_for(scope);
         let replaced = {
@@ -1006,25 +1065,28 @@ impl Acp {
         decision: &str,
     ) -> Result<(), RespondError> {
         let key = pending_key(request_id);
-        let Some(entry) = self
-            .inner
-            .held_requests
-            .lock()
-            .ok()
-            .and_then(|mut held| held.remove(&key))
-            .filter(|entry| !entry.is_question())
-        else {
+        // Non-destructive on a kind mismatch: answering a question
+        // through the approval route (or vice versa) must not delete
+        // the held request — peek and kind-check first, remove only
+        // the exact entry that was checked.
+        let Some(entry) = take_held_if(&self.inner, &key, false) else {
             return Err(RespondError::Unknown);
         };
         let reply = approval_reply(&entry, decision);
+        let generation = self.inner.process_gen.load(Ordering::SeqCst);
         if let Err(error) = write_message(&self.inner, &reply).await {
             eprintln!("acp: pending approval reply failed: {error}");
             // The reply never reached the agent: put the entry back
             // (without clobbering a newer entry with the same id) so
             // the client can retry instead of losing the approval.
             // The expiry task armed at registration still bounds it.
-            if let Ok(mut held) = self.inner.held_requests.lock() {
-                held.entry(key).or_insert(entry);
+            // Unless the write timeout killed the process meanwhile
+            // (generation bumped, registry cleared): restoring then
+            // would resurrect a held request for a dead agent.
+            if self.inner.process_gen.load(Ordering::SeqCst) == generation {
+                if let Ok(mut held) = self.inner.held_requests.lock() {
+                    held.entry(key).or_insert(entry);
+                }
             }
             return Err(RespondError::WriteFailed);
         }
@@ -1039,24 +1101,24 @@ impl Acp {
         answers: &Value,
     ) -> Result<(), RespondError> {
         let key = pending_key(request_id);
-        let Some(entry) = self
-            .inner
-            .held_requests
-            .lock()
-            .ok()
-            .and_then(|mut held| held.remove(&key))
-            .filter(|entry| entry.is_question())
-        else {
+        // Non-destructive on a kind mismatch (see `respond_to_approval`).
+        let Some(entry) = take_held_if(&self.inner, &key, true) else {
             return Err(RespondError::Unknown);
         };
         let reply = prompt_reply(&entry, answers);
+        let generation = self.inner.process_gen.load(Ordering::SeqCst);
         if let Err(error) = write_message(&self.inner, &reply).await {
             eprintln!("acp: pending prompt reply failed: {error}");
             // Same retry contract as `respond_to_approval`: restore
             // the entry (never clobbering a newer one) and report the
             // failure instead of a false success.
-            if let Ok(mut held) = self.inner.held_requests.lock() {
-                held.entry(key).or_insert(entry);
+            // Unless the write timeout killed the process meanwhile
+            // (generation bumped, registry cleared): restoring then
+            // would resurrect a held request for a dead agent.
+            if self.inner.process_gen.load(Ordering::SeqCst) == generation {
+                if let Ok(mut held) = self.inner.held_requests.lock() {
+                    held.entry(key).or_insert(entry);
+                }
             }
             return Err(RespondError::WriteFailed);
         }
@@ -1204,6 +1266,11 @@ impl Acp {
     /// Spawn the child and its reader task. Caller holds `start_lock`
     /// and has checked the previous generation is not alive.
     async fn spawn_process(&self) -> anyhow::Result<()> {
+        // Generation at entry: a shutdown landing during the spawn
+        // bumps it, and the CAS below then refuses to install this
+        // child over the shutdown (kill has an owner; spawn cannot
+        // resurrect a process shutdown already claimed).
+        let generation_at_entry = self.inner.process_gen.load(Ordering::SeqCst);
         let mut command = Command::new(&self.command);
         command
             .arg("acp")
@@ -1233,14 +1300,42 @@ impl Acp {
         self.inner.ever_started.store(true, Ordering::SeqCst);
         let stdout = child.stdout.take().expect("stdout");
         let stdin = child.stdin.take().expect("stdin");
-        let generation = self.inner.process_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = generation_at_entry.wrapping_add(1);
+        if self
+            .inner
+            .process_gen
+            .compare_exchange(
+                generation_at_entry,
+                generation,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            let mut child = child;
+            let _ = child.start_kill();
+            anyhow::bail!("agent shutdown during spawn");
+        }
         self.inner.initialized.store(false, Ordering::SeqCst);
         *self
             .inner
             .child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(child);
-        *self.inner.stdin.lock().await = Some(Box::new(stdin));
+        {
+            let mut slot = self.inner.stdin.lock().await;
+            // A shutdown that landed while this spawn was installing
+            // (it bumped the generation and took/killed the child)
+            // wins: do not resurrect its stdin or liveness flag.
+            if self.inner.process_gen.load(Ordering::SeqCst) != generation {
+                *slot = None;
+                anyhow::bail!("agent shutdown during spawn");
+            }
+            *slot = Some(Box::new(stdin));
+        }
+        if self.inner.process_gen.load(Ordering::SeqCst) != generation {
+            anyhow::bail!("agent shutdown during spawn");
+        }
         self.inner.process_alive.store(true, Ordering::SeqCst);
 
         let inner = Arc::clone(&self.inner);
@@ -1304,11 +1399,17 @@ impl Acp {
     ) -> RpcResult {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .pending
-            .lock()
-            .map_err(|e| e.to_string())?
-            .insert(id, tx);
+        {
+            let mut pending = self
+                .inner
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.len() >= MAX_PENDING_REQUESTS {
+                return Err("too many in-flight agent requests".to_string());
+            }
+            pending.insert(id, tx);
+        }
         // Removes the waiter on every exit path (timeout, write
         // failure, caller abort); a no-op once the reader took it.
         let _waiter = PendingWaiterGuard {
@@ -1425,12 +1526,24 @@ impl Acp {
         let mut sent_any = false;
         let mut session_ids = Vec::new();
         for entry in &entries {
-            if let Some(session_id) = entry.session_id() {
-                if self.send_session_cancel(&session_id).await {
-                    sent_any = true;
-                }
-                session_ids.push(session_id);
+            let Some(session_id) = entry.session_id() else {
+                continue;
+            };
+            // Owner revalidation (check-then-act): the snapshot above
+            // may be stale — the entry may have been reset out of the
+            // pool or its session rotated since. Only cancel a session
+            // that is still this entry's live session, so a cancel
+            // aimed at a finished turn can never land on (or claim to
+            // have stopped) a newer turn that reused the scope.
+            if !self.entry_is_current(entry)
+                || entry.session_id().as_deref() != Some(session_id.as_str())
+            {
+                continue;
             }
+            if self.send_session_cancel(&session_id).await {
+                sent_any = true;
+            }
+            session_ids.push(session_id);
         }
         // A stopped turn must not leave its permission request
         // hanging: the agent's blocked tool call gets `cancelled` so
@@ -1526,16 +1639,33 @@ impl Acp {
     }
 
     /// Establish (or reuse/rotate) `entry`'s session for `scope`.
-    /// Caller does not hold the entry's turn lock; identity rotation
-    /// therefore only happens between turns for prompt callers (they
-    /// hold the turn lock), while a set-model/config caller may rotate
-    /// a session whose turn is running if it presents a new identity —
-    /// presenting a new fingerprint *is* the invalidation request.
+    /// Prompt and set-model/config callers hold the entry's turn lock,
+    /// so identity rotation only happens between turns; the legacy
+    /// `ensure_session` path may rotate a default-scope session whose
+    /// turn is running if it presents a new identity — presenting a
+    /// new fingerprint *is* the invalidation request.
     async fn establish_session(
         &self,
         entry: &Arc<SessionEntry>,
         scope: &SessionScope,
     ) -> anyhow::Result<String> {
+        // Warm fast path: a live session for this exact identity needs
+        // no establish lock at all, so a cold start in another scope
+        // (or a queued rotation here) never parks a warm turn behind
+        // the ~180 s cold-start bound. The locked path below re-checks
+        // everything, so a race here only falls through to it.
+        if self.inner.process_alive.load(Ordering::SeqCst) {
+            let identity_matches = entry
+                .identity
+                .lock()
+                .map(|identity| identity.0 == scope.cwd && identity.1 == scope.context_fingerprint)
+                .unwrap_or(false);
+            if identity_matches {
+                if let Some(session_id) = entry.session_id() {
+                    return Ok(session_id);
+                }
+            }
+        }
         let _establish = entry.establish_lock.lock().await;
         let identity_matches = entry
             .identity
@@ -1625,20 +1755,48 @@ impl Acp {
         Ok(id)
     }
 
+    /// Establish the scope's session while holding its turn lock, so a
+    /// config change (`set_model_scoped`, `set_config_option_value`)
+    /// can never land in the middle of a running turn on that session:
+    /// it queues FIFO behind the turn and applies between turns, the
+    /// same serialisation prompts get. Retries on a fresh pool entry
+    /// when a `reset_scope` dropped the entry mid-establish (mirrors
+    /// `prompt_scoped_once`). Caller holds the ops gate.
+    async fn establish_under_turn_lock(
+        &self,
+        scope: &SessionScope,
+    ) -> anyhow::Result<(Arc<SessionEntry>, String, tokio::sync::OwnedMutexGuard<()>)> {
+        loop {
+            let entry = self.entry_for(scope);
+            let turn_guard = Arc::clone(&entry.turn_lock).lock_owned().await;
+            if !self.entry_is_current(&entry) {
+                continue;
+            }
+            let session = self.establish_session(&entry, scope).await?;
+            if !self.entry_is_current(&entry) {
+                self.send_session_cancel(&session).await;
+                if let Ok(mut index) = self.inner.session_index.lock() {
+                    index.remove(&session);
+                }
+                continue;
+            }
+            return Ok((entry, session, turn_guard));
+        }
+    }
+
     /// Set the model on the scope's session (`session/set_config_option`
     /// with `configId: "model"`), creating the session first if needed.
-    /// Does not take the scope's turn lock: it may land while a turn is
-    /// running on that session, and whether it affects that turn is the
-    /// agent's semantics — callers that need next-turn-only semantics
-    /// set the model before prompting (or fold it into the scope's
-    /// context fingerprint, which rotates the session between turns).
+    /// Takes the scope's turn lock: a switch requested while a turn is
+    /// running queues behind it and applies between turns, never
+    /// mid-turn (whether a mid-turn switch would affect the running
+    /// turn is agent semantics this host no longer gambles on).
     pub async fn set_model_scoped(
         &self,
         scope: &SessionScope,
         value: &str,
     ) -> anyhow::Result<Value> {
         let _gate = self.inner.ops_gate.read().await;
-        let (entry, session) = self.ensure_session_scoped(scope).await?;
+        let (entry, session, _turn_guard) = self.establish_under_turn_lock(scope).await?;
         let result = self
             .request_timeout(
                 "session/set_config_option",
@@ -1692,7 +1850,9 @@ impl Acp {
         value: &Value,
     ) -> anyhow::Result<Value> {
         let _gate = self.inner.ops_gate.read().await;
-        let (entry, session) = self.ensure_session_scoped(scope).await?;
+        // Same turn-lock serialisation as `set_model_scoped`: a config
+        // change never lands mid-turn on the scope's session.
+        let (entry, session, _turn_guard) = self.establish_under_turn_lock(scope).await?;
         let params = if value.is_boolean() {
             json!({ "sessionId": session, "configId": config_id, "value": value, "type": "boolean" })
         } else {
@@ -1894,7 +2054,7 @@ impl Acp {
         let turn = Arc::new(TurnState {
             key: scope.key(),
             context,
-            chunks: Mutex::new(Vec::new()),
+            chunks: Mutex::new((Vec::new(), 0)),
             sink,
         });
         {
@@ -1937,7 +2097,7 @@ impl Acp {
         let reply = turn
             .chunks
             .lock()
-            .map(|chunks| chunks.join(""))
+            .map(|chunks| chunks.0.join(""))
             .unwrap_or_default();
         match result {
             Ok(value) => {
@@ -2004,48 +2164,7 @@ impl Acp {
     /// contexts; a transport restart keeps them so the retried turn
     /// keeps streaming and its attribution.
     fn take_child_for_shutdown(&self, full: bool) -> Option<Child> {
-        self.inner.process_alive.store(false, Ordering::SeqCst);
-        self.inner.initialized.store(false, Ordering::SeqCst);
-        // Invalidate the generation so the reader's EOF cleanup for
-        // the old process cannot clear a restarted one's state.
-        self.inner.process_gen.fetch_add(1, Ordering::SeqCst);
-        let child = self
-            .inner
-            .child
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Ok(mut pending) = self.inner.pending.lock() {
-            pending.clear();
-        }
-        if let Ok(mut held) = self.inner.held_requests.lock() {
-            held.clear();
-        }
-        if let Ok(mut turns) = self.inner.active_turns_by_session.lock() {
-            turns.clear();
-        }
-        if let Ok(mut sessions) = self.inner.sessions.lock() {
-            sessions.clear();
-        }
-        if let Ok(mut index) = self.inner.session_index.lock() {
-            index.clear();
-        }
-        if full {
-            if let Ok(mut contexts) = self.inner.turn_contexts.lock() {
-                contexts.clear();
-            }
-            if let Ok(mut slot) = self.inner.legacy_turn_context.lock() {
-                *slot = None;
-            }
-            let sink = self
-                .inner
-                .chunk_sink
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            drop(sink);
-        }
-        child
+        take_child_for_shutdown_inner(&self.inner, full)
     }
 
     /// Kill the agent process and close every scope. Deliberately
@@ -2121,6 +2240,68 @@ impl Acp {
     }
 }
 
+/// `Acp::take_child_for_shutdown` on the bare `Inner`, so the stdin
+/// write path can kill a wedged process without an `Acp` handle.
+/// Exactly one caller wins the child (the slot is taken under its
+/// lock); every caller still clears the generation state, which is
+/// idempotent.
+fn take_child_for_shutdown_inner(inner: &Inner, full: bool) -> Option<Child> {
+    inner.process_alive.store(false, Ordering::SeqCst);
+    inner.initialized.store(false, Ordering::SeqCst);
+    // Invalidate the generation so the reader's EOF cleanup for
+    // the old process cannot clear a restarted one's state.
+    inner.process_gen.fetch_add(1, Ordering::SeqCst);
+    let child = inner
+        .child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Ok(mut pending) = inner.pending.lock() {
+        pending.clear();
+    }
+    if let Ok(mut held) = inner.held_requests.lock() {
+        held.clear();
+    }
+    if let Ok(mut turns) = inner.active_turns_by_session.lock() {
+        turns.clear();
+    }
+    if let Ok(mut sessions) = inner.sessions.lock() {
+        sessions.clear();
+    }
+    if let Ok(mut index) = inner.session_index.lock() {
+        index.clear();
+    }
+    if full {
+        if let Ok(mut contexts) = inner.turn_contexts.lock() {
+            contexts.clear();
+        }
+        if let Ok(mut slot) = inner.legacy_turn_context.lock() {
+            *slot = None;
+        }
+        let sink = inner
+            .chunk_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(sink);
+    }
+    child
+}
+
+/// Kill the current process generation outright (wedged stdin): the
+/// same state clearing as a full shutdown, plus the signal. The next
+/// operation cold-starts a fresh process.
+fn kill_wedged_process(inner: &Inner) {
+    if let Some(mut child) = take_child_for_shutdown_inner(inner, true) {
+        if inner.profile_generation {
+            if let Some(pid) = child.id() {
+                kill_process_group(pid);
+            }
+        }
+        let _ = child.start_kill();
+    }
+}
+
 /// Removes a request's waiter from `pending` on drop (timeout, write
 /// failure, caller abort). A no-op once the reader delivered the
 /// response and took the sender.
@@ -2131,9 +2312,12 @@ struct PendingWaiterGuard {
 
 impl Drop for PendingWaiterGuard {
     fn drop(&mut self) {
-        if let Ok(mut pending) = self.inner.pending.lock() {
-            pending.remove(&self.id);
-        }
+        let mut pending = self
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.remove(&self.id);
     }
 }
 
@@ -2179,6 +2363,15 @@ impl Drop for TurnRegistrationGuard {
     }
 }
 
+/// Count one chunk dropped at a bound, logging only the first and
+/// every 256th so a flooding agent cannot flood the log either.
+fn note_dropped_chunk(inner: &Inner) {
+    let dropped = inner.dropped_chunks.fetch_add(1, Ordering::SeqCst) + 1;
+    if dropped == 1 || dropped % 256 == 0 {
+        eprintln!("acp: chunk dropped at bound (total {dropped})");
+    }
+}
+
 /// Route one agent -> client message. Returns a reply frame the
 /// reader must write back (agent requests that were not held), or
 /// `None` for notifications, responses and held requests.
@@ -2212,7 +2405,11 @@ fn handle_agent_message(inner: &Arc<Inner>, msg: &Value) -> Option<Value> {
         return None;
     }
     if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-        let tx = inner.pending.lock().ok().and_then(|mut p| p.remove(&id));
+        let tx = inner
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
         if let Some(tx) = tx {
             let out = if let Some(err) = msg.get("error") {
                 Err(err.to_string())
@@ -2256,10 +2453,20 @@ fn handle_session_update(inner: &Arc<Inner>, msg: &Value) {
         return;
     };
     if let Ok(mut chunks) = turn.chunks.lock() {
-        chunks.push(text.to_string());
+        if chunks.1.saturating_add(text.len()) <= MAX_TURN_REPLY_BYTES {
+            chunks.1 += text.len();
+            chunks.0.push(text.to_string());
+        } else {
+            note_dropped_chunk(inner);
+        }
     }
     if let Some(sink) = &turn.sink {
-        let _ = sink.send(text.to_string());
+        // Bounded sink (CR-032): never park the reader on a slow
+        // consumer; a full channel drops the live delta (the collected
+        // reply above still carries the text).
+        if sink.try_send(text.to_string()).is_err() {
+            note_dropped_chunk(inner);
+        }
     }
     if let Ok(mut slot) = inner.last_activity.lock() {
         *slot = Some(Instant::now());
@@ -2312,6 +2519,21 @@ fn handle_process_eof(inner: &Arc<Inner>, generation: u64) {
     // still-running wedged child whose stdout closed.
     if let Ok(mut child) = inner.child.lock() {
         *child = None;
+    }
+    // Turn contexts belonged to turns on the dead process; a stale one
+    // must not attribute a later scope's permission request.
+    if let Ok(mut contexts) = inner.turn_contexts.lock() {
+        contexts.clear();
+    }
+    if let Ok(mut slot) = inner.legacy_turn_context.lock() {
+        *slot = None;
+    }
+    // Drop the dead stdin writer so no later frame is written into the
+    // void before the respawn installs its own. Try-only: a wedged
+    // writer may hold the lock, but its write now expires
+    // (`STDIN_WRITE_TIMEOUT`) and `spawn_process` overwrites the slot.
+    if let Ok(mut stdin) = inner.stdin.try_lock() {
+        *stdin = None;
     }
     eprintln!("acp: agent process ended; sessions cleared, next turn cold-starts it");
 }
@@ -2591,6 +2813,10 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
             eprintln!("acp: pending duplicate id, cancelling");
             return false;
         }
+        if held.len() >= MAX_HELD_REQUESTS {
+            eprintln!("acp: pending registry full, cancelling");
+            return false;
+        }
         held.insert(key.clone(), entry);
     }
     eprintln!(
@@ -2604,6 +2830,23 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
         expire_pending_entry(&inner_for_expiry, &key).await;
     });
     true
+}
+
+/// Take the held entry at `key` only when its kind matches
+/// (`want_question`): a wrong-route answer leaves the entry held for
+/// the right route instead of deleting it. The remove re-checks the
+/// registration sequence under the same lock acquisition, so the entry
+/// removed is exactly the entry that was kind-checked.
+fn take_held_if(inner: &Inner, key: &str, want_question: bool) -> Option<PendingRequest> {
+    let mut held = inner
+        .held_requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = held.get(key)?;
+    if entry.is_question() != want_question {
+        return None;
+    }
+    held.remove(key)
 }
 
 /// Resolve one held request as `cancelled` (expiry): silently absent
@@ -2753,15 +2996,35 @@ async fn write_message_timeout(
 }
 
 async fn write_message(inner: &Inner, msg: &Value) -> anyhow::Result<()> {
-    let mut guard = inner.stdin.lock().await;
-    let stdin = guard
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("agent not running"))?;
-    let mut line = serde_json::to_vec(msg)?;
-    line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await?;
-    Ok(())
+    // Every frame write is deadline-bounded (`STDIN_WRITE_TIMEOUT`),
+    // lock acquisition included: one wedged write must not park every
+    // scope behind the frame lock forever. On expiry the process is
+    // killed — the frame may be partially written, so the stream is
+    // desynced either way, and a fresh cold start is the only honest
+    // recovery. Callers with a shorter bound (cancel paths) wrap this
+    // in `write_message_timeout` and simply abandon the wait (the
+    // abandoned write is dropped, releasing the frame lock).
+    let write = async {
+        let mut guard = inner.stdin.lock().await;
+        let stdin = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("agent not running"))?;
+        let mut line = serde_json::to_vec(msg)?;
+        line.push(b'\n');
+        stdin.write_all(&line).await?;
+        stdin.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    match tokio::time::timeout(STDIN_WRITE_TIMEOUT, write).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("acp: stdin write timed out after {STDIN_WRITE_TIMEOUT:?}; killing agent");
+            kill_wedged_process(inner);
+            Err(anyhow::anyhow!(
+                "agent stdin write timed out after {STDIN_WRITE_TIMEOUT:?}"
+            ))
+        }
+    }
 }
 
 /// The reply to an agent -> client request that was not held for the
@@ -3024,7 +3287,7 @@ mod tests {
     #[tokio::test]
     async fn chunk_sink_guard_drop_clears_its_sink_and_ends_the_forwarder() {
         let acp = Acp::new_with_config("opencode".to_string(), false, None);
-        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<String>(CHUNK_SINK_CAPACITY);
         let guard = acp.install_chunk_sink(chunk_tx);
         assert!(installed_sink_generation(&acp).is_some());
 
@@ -3054,13 +3317,13 @@ mod tests {
         use tokio::sync::mpsc::error::TryRecvError;
 
         let acp = Acp::new_with_config("opencode".to_string(), false, None);
-        let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (first_tx, mut first_rx) = tokio::sync::mpsc::channel::<String>(CHUNK_SINK_CAPACITY);
         let first_guard = acp.install_chunk_sink(first_tx);
         let first_generation = installed_sink_generation(&acp).expect("first sink installed");
 
         // The next turn installs over the first sink: replacing it drops
         // the first sender, so the first forwarder's channel closes.
-        let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (second_tx, mut second_rx) = tokio::sync::mpsc::channel::<String>(CHUNK_SINK_CAPACITY);
         let second_guard = acp.install_chunk_sink(second_tx);
         let second_generation = installed_sink_generation(&acp).expect("second sink installed");
         assert_ne!(first_generation, second_generation);
@@ -3089,7 +3352,7 @@ mod tests {
         use tokio::sync::mpsc::error::TryRecvError;
 
         let acp = Acp::new_with_config("opencode".to_string(), false, None);
-        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<String>(CHUNK_SINK_CAPACITY);
         let guard = acp.install_chunk_sink(chunk_tx);
 
         // Normal path: the explicit clear closes the channel, exactly as
@@ -3104,7 +3367,7 @@ mod tests {
         // A later (legacy, unguarded) install takes a fresh generation,
         // so the first turn's guard dropping at function exit cannot
         // clear it.
-        let (legacy_tx, mut legacy_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (legacy_tx, mut legacy_rx) = tokio::sync::mpsc::channel::<String>(CHUNK_SINK_CAPACITY);
         acp.set_chunk_sink(Some(legacy_tx));
         assert!(installed_sink_generation(&acp).is_some());
         drop(guard);
@@ -3134,7 +3397,7 @@ mod tests {
 
         // Install, generation assignment and guard cleanup all recover
         // instead of silently no-opping on the poisoned lock.
-        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<String>(CHUNK_SINK_CAPACITY);
         let guard = acp.install_chunk_sink(chunk_tx);
         assert!(installed_sink_generation(&acp).is_some());
         drop(guard);
@@ -3272,6 +3535,19 @@ mod tests {
             acp.respond_to_prompt(&json!("q-req-1"), &Value::Object(answers))
                 .await,
             Err(RespondError::WriteFailed)
+        );
+        assert_eq!(acp.pending_requests().len(), 2);
+
+        // Wrong route is non-destructive: answering the question via
+        // the approval route (and vice versa) is `Unknown` and both
+        // entries stay held for the right route.
+        assert_eq!(
+            acp.respond_to_approval(&json!("q-req-1"), "accept").await,
+            Err(RespondError::Unknown)
+        );
+        assert_eq!(
+            acp.respond_to_prompt(&json!(7), &json!({})).await,
+            Err(RespondError::Unknown)
         );
         assert_eq!(acp.pending_requests().len(), 2);
 
@@ -3531,8 +3807,8 @@ mod tests {
                 cwd: "/w".to_string(),
             });
         }
-        let (sink_a_tx, mut sink_a_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let (sink_b_tx, mut sink_b_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (sink_a_tx, mut sink_a_rx) = tokio::sync::mpsc::channel::<String>(CHUNK_SINK_CAPACITY);
+        let (sink_b_tx, mut sink_b_rx) = tokio::sync::mpsc::channel::<String>(CHUNK_SINK_CAPACITY);
         acp.set_chunk_sink_scoped(&scope_a, Some(sink_a_tx));
         acp.set_chunk_sink_scoped(&scope_b, Some(sink_b_tx));
 

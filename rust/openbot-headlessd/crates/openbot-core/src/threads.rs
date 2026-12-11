@@ -261,6 +261,8 @@ async fn live_threads(
 /// `POST /v1/agent-threads/rename` `{agentId, taskId, title}` -> `{}`.
 pub async fn rename_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_id(body, "agentId")?;
+    let lock = agent_thread_lock(ctx, &agent_id);
+    let _guard = lock.lock().await;
     let task_id = body_id(body, "taskId")?;
     let title = thread_title(body)?;
     // Table flags are resolved once for the whole operation.
@@ -308,6 +310,18 @@ pub async fn repoint_agent_thread(
     agent_id: &str,
     thread_id: &str,
 ) -> Result<(), RpcError> {
+    let lock = agent_thread_lock(ctx, agent_id);
+    let _guard = lock.lock().await;
+    repoint_agent_thread_locked(ctx, agent_id, thread_id).await
+}
+
+/// `repoint_agent_thread` for a caller already holding
+/// `agent_thread_lock` (`delete_thread`).
+async fn repoint_agent_thread_locked(
+    ctx: &Ctx,
+    agent_id: &str,
+    thread_id: &str,
+) -> Result<(), RpcError> {
     let now = now_rfc3339_millis();
     let script = format!(
         "BEGIN IMMEDIATE;\n\
@@ -348,6 +362,11 @@ const AGENT_WRITTEN_THREAD_TABLES: [&str; 5] = [
 /// remaining live thread.
 pub async fn delete_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_id(body, "agentId")?;
+    // Whole check-then-act sequence (current-thread check, rotate/
+    // repoint, deletes) under the per-agent lock: a concurrent
+    // delete/rename/repoint for this agent cannot interleave.
+    let lock = agent_thread_lock(ctx, &agent_id);
+    let _guard = lock.lock().await;
     let task_id = body_id(body, "taskId")?;
     // Destructive path: a failed probe must abort, not silently skip the
     // child deletes (that is how orphan rows happen).
@@ -360,9 +379,9 @@ pub async fn delete_thread(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     if current.as_deref() == Some(thread_id.as_str()) {
         let live = live_threads(ctx, &agent_id, Some(has_registry)).await?;
         if live.len() <= 1 {
-            rotate_thread(ctx, &agent_id).await?;
+            crate::rpc_shared::rotate_thread_locked(ctx, &agent_id).await?;
         } else if let Some((other, _)) = live.iter().find(|(id, _)| *id != thread_id) {
-            repoint_agent_thread(ctx, &agent_id, other).await?;
+            repoint_agent_thread_locked(ctx, &agent_id, other).await?;
         }
     }
     // Attachment rows first, best-effort (an older DB may not have the
@@ -870,6 +889,8 @@ pub async fn read_older(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 /// are skipped when absent; the same guard covers the other child
 /// tables, whose presence varies across fixtures.
 pub async fn delete_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
+    let lock = agent_thread_lock(ctx, agent_id);
+    let _guard = lock.lock().await;
     let agent = sql_lit(agent_id);
     let threads_of_agent =
         format!("(SELECT thread_id FROM projection_threads WHERE agent_id = {agent})");
