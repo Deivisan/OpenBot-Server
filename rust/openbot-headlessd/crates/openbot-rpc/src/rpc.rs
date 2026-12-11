@@ -4113,6 +4113,89 @@ async fn dispatch_part4(
             http_result(200, connectors::status(ctx, &body, "bitwarden").await?),
             Vec::new(),
         )),
+        // Connector reads (`whatsapp-connector-v1` overview/groups, the
+        // four per-number lists, `connectors-v1` github/repositories,
+        // `discord-access-v1` access/roles): no connector is configured
+        // on this host, so the honest answer is the empty contract shape.
+        // Not announced capabilities — no flow behind them can run.
+        // See src/connectors.rs.
+        ("POST", ["v1", "admin", "connectors", "whatsapp", "overview"]) => Ok((
+            http_result(200, connectors::whatsapp_overview(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "connectors", "whatsapp", "groups"]) => Ok((
+            http_result(200, connectors::whatsapp_groups(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "connectors", "whatsapp", "every-message"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "read-only"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "status-reactions"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "working-message"]) => Ok((
+            http_result(200, connectors::whatsapp_numbers(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "connectors", "github", "repositories"]) => Ok((
+            http_result(200, connectors::github_repositories(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "connectors", "discord", "access"]) => Ok((
+            http_result(200, connectors::discord_access(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "admin", "connectors", "discord", "roles"]) => Ok((
+            http_result(200, connectors::discord_roles(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Connector flows (`whatsapp-connector-v1` link/connect/disconnect/
+        // reconnect/enabled/orchestrator/senders/requests/own-number and
+        // the four per-number updates, `connectors-v1` github connect/
+        // cancel/disconnect and messaging connect/complete/disconnect/
+        // reconnect/enabled/orchestrator, `discord-access-v1` access/update,
+        // `bitwarden-connector-v1` and `onepassword-connector-v1` connect/
+        // disconnect): no engine on this host — no WhatsApp link engine,
+        // no GitHub OAuth, no messaging bot token, no Discord guild
+        // access, no vault access — so every flow is an honest 400.
+        // Deliberately not announced. See src/connectors.rs.
+        ("POST", ["v1", "admin", "connectors", "whatsapp", "link", "start"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "link", "cancel"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "disconnect"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "reconnect"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "enabled"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "orchestrator"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "senders", "add"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "senders", "remove"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "requests", "answer"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "own-number"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "every-message", "update"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "read-only", "update"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "status-reactions", "update"])
+        | ("POST", ["v1", "admin", "connectors", "whatsapp", "working-message", "update"]) => {
+            Err(connectors::whatsapp_unavailable())
+        }
+        ("POST", ["v1", "admin", "connectors", "github", "connect"])
+        | ("POST", ["v1", "admin", "connectors", "github", "cancel"])
+        | ("POST", ["v1", "admin", "connectors", "github", "disconnect"]) => {
+            Err(connectors::github_unavailable())
+        }
+        ("POST", ["v1", "admin", "connectors", "messaging", "connect"])
+        | ("POST", ["v1", "admin", "connectors", "messaging", "complete"])
+        | ("POST", ["v1", "admin", "connectors", "messaging", "disconnect"])
+        | ("POST", ["v1", "admin", "connectors", "messaging", "reconnect"])
+        | ("POST", ["v1", "admin", "connectors", "messaging", "enabled"])
+        | ("POST", ["v1", "admin", "connectors", "messaging", "orchestrator"]) => {
+            Err(connectors::messaging_unavailable())
+        }
+        ("POST", ["v1", "admin", "connectors", "discord", "access", "update"]) => {
+            Err(connectors::discord_unavailable())
+        }
+        ("POST", ["v1", "admin", "connectors", "bitwarden", "connect"])
+        | ("POST", ["v1", "admin", "connectors", "bitwarden", "disconnect"]) => {
+            Err(connectors::bitwarden_unavailable())
+        }
+        ("POST", ["v1", "admin", "connectors", "onepassword", "connect"])
+        | ("POST", ["v1", "admin", "connectors", "onepassword", "disconnect"]) => {
+            Err(connectors::onepassword_unavailable())
+        }
         _ => Err(RpcError::unsupported(
             "route not supported by the Rust host yet",
         )),
