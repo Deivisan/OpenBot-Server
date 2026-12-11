@@ -41,6 +41,19 @@
 //! * `keep-picture` (media) is a 400 (no media generation) and the GitHub
 //!   routes (`catalog` / `options` / `history` / `run-last-event`) are
 //!   400s (no GitHub integration, no runs). Not announced.
+//! * Media catalogs and credits (`workflows-media-catalog-v1`,
+//!   `workflows-media-catalog-v2`, `workflows-credit-media-v1`,
+//!   `workflows-credit-media-unavailable-v1`, `workflows-higgsfield-v1`,
+//!   `workflows-sunra-v1`, `workflows-media-service-account-v1`): this
+//!   host has no media provider signed in (no sunra/higgsfield service
+//!   sign-in), no OpenBot credit-media service and no payment provider.
+//!   The Bun host without a sign-in answers the same empty shapes, so
+//!   these routes serve them: catalogs are `{models: []}`, prices are
+//!   `{credits: null}` (the model is unknown without a catalog), the
+//!   providers are `false`, the balances are `null` and the service
+//!   accounts are `[]`. None of the seven capabilities is announced:
+//!   the app would offer media generation the user cannot pay for or
+//!   run here.
 //!
 //! Mutations emit `workflows-changed` (best-effort, like
 //! `host-turn-limits-changed`). All string limits are UTF-16 units (JS
@@ -678,6 +691,191 @@ pub async fn github_run_last_event(_ctx: &Ctx, _body: &Value) -> Result<Value, R
 }
 
 // ---------------------------------------------------------------------------
+// Workflow media catalogs and credits
+//
+// Decision per capability: no media provider is signed in on this host
+// (no sunra/higgsfield service sign-in, no OpenBot credit-media service,
+// no payment provider), so there is no catalog to read and no balance to
+// check. The Bun host answers exactly the empty shapes in that state
+// (`WorkflowMediaCatalogCache` returns `{models: []}` with no sign-in and
+// `price` returns `{credits: null}` for an unknown model), so these
+// routes serve the same shapes — real answers for this host's state,
+// not 400s. The price request is still validated (a malformed request
+// is a 400). None of the seven capabilities is announced.
+// ---------------------------------------------------------------------------
+
+const MEDIA_ASPECTS_V1: [&str; 6] = ["1:1", "4:3", "16:9", "9:16", "4:5", "5:4"];
+const MEDIA_ASPECTS_V2: [&str; 8] = ["1:1", "4:3", "16:9", "9:16", "4:5", "5:4", "21:9", "3:4"];
+const MAX_RESOLUTION_UTF16: usize = 16;
+const MAX_PRICE_OPTION_VALUE_UTF16: usize = 64;
+const MAX_PRICE_OPTIONS: usize = 16;
+
+fn validate_media_price(body: &Value, v2: bool) -> Result<(), RpcError> {
+    require_object(body, "workflow media price")?;
+    match body.get("model").and_then(Value::as_str) {
+        Some(model) if is_identifier(model) => {}
+        _ => return Err(invalid_request("media price model must be an identifier")),
+    }
+    match body.get("kind").and_then(Value::as_str) {
+        Some("image") | Some("video") => {}
+        _ => return Err(invalid_request("media price kind must be image or video")),
+    }
+    let aspects: &[&str] = if v2 {
+        &MEDIA_ASPECTS_V2
+    } else {
+        &MEDIA_ASPECTS_V1
+    };
+    match body.get("aspect").and_then(Value::as_str) {
+        Some(aspect) if aspects.contains(&aspect) => {}
+        _ => {
+            return Err(invalid_request(
+                "media price aspect must be a catalog aspect",
+            ))
+        }
+    }
+    match body.get("duration").and_then(Value::as_u64) {
+        Some(_) => {}
+        _ => return Err(invalid_request("media price duration must be a count")),
+    }
+    match body.get("resolution") {
+        Some(Value::Null) => {}
+        Some(resolution)
+            if resolution
+                .as_str()
+                .map(|r| utf16_len_ok(r, MAX_RESOLUTION_UTF16))
+                .unwrap_or(false) => {}
+        _ => {
+            return Err(invalid_request(
+                "media price resolution must be null or at most 16 UTF-16 units",
+            ))
+        }
+    }
+    match body.get("transparent").and_then(Value::as_bool) {
+        Some(_) => {}
+        _ => return Err(invalid_request("media price transparent must be a boolean")),
+    }
+    if v2 {
+        if let Some(options) = body.get("options") {
+            let Some(options) = options.as_array() else {
+                return Err(invalid_request("media price options must be an array"));
+            };
+            if options.len() > MAX_PRICE_OPTIONS {
+                return Err(invalid_request("media price has too many options"));
+            }
+            for option in options {
+                let name_ok = option
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(is_identifier)
+                    .unwrap_or(false);
+                let value_ok = option
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(|v| utf16_len_ok(v, MAX_PRICE_OPTION_VALUE_UTF16))
+                    .unwrap_or(false);
+                if !name_ok || !value_ok {
+                    return Err(invalid_request(
+                        "media price option must hold an identifier name and a value of at most 64 UTF-16 units",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The v1 media catalog: empty — no media provider is signed in.
+pub async fn media_catalog(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow media catalog")?;
+    Ok(json!({"models": []}))
+}
+
+/// The v2 media catalog: empty — no media provider is signed in.
+pub async fn media_catalog_v2(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow media catalog v2")?;
+    Ok(json!({"models": []}))
+}
+
+/// The v1 media price: null — the model is unknown without a catalog.
+pub async fn media_price(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    validate_media_price(body, false)?;
+    Ok(json!({"credits": Value::Null}))
+}
+
+/// The v2 media price: null — the model is unknown without a catalog.
+pub async fn media_price_v2(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    validate_media_price(body, true)?;
+    Ok(json!({"credits": Value::Null}))
+}
+
+/// The OpenBot credit-media catalog: empty — no credit-media service.
+pub async fn credit_media_catalog(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow credit media catalog")?;
+    Ok(json!({"models": []}))
+}
+
+/// The OpenBot credit balance: null — no credit-media service.
+pub async fn credit_media_credits(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow credit media credits")?;
+    Ok(json!({"openbot": Value::Null}))
+}
+
+/// The unavailable credit-media models: empty — no credit-media service.
+pub async fn credit_media_unavailable(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow credit media unavailable")?;
+    Ok(json!({"models": []}))
+}
+
+/// The sunra provider flag: false — no sunra service account is signed in.
+pub async fn sunra_providers(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow sunra providers")?;
+    Ok(json!({"sunra": false}))
+}
+
+/// The sunra balance: null — no sunra service account is signed in.
+pub async fn sunra_credits(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow sunra credits")?;
+    Ok(json!({"sunra": Value::Null}))
+}
+
+/// The higgsfield provider flag: false — no higgsfield service account.
+pub async fn higgsfield_providers(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow higgsfield providers")?;
+    Ok(json!({"higgsfield": false}))
+}
+
+/// The higgsfield balance: null — no higgsfield service account.
+pub async fn higgsfield_credits(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow higgsfield credits")?;
+    Ok(json!({"higgsfield": Value::Null}))
+}
+
+/// The media service accounts: empty — no service account is signed in.
+pub async fn media_service_accounts(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow media service accounts")?;
+    Ok(json!({"accounts": []}))
+}
+
+/// The media service account balances: empty — no service account.
+pub async fn media_service_credits(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
+    let _ = ctx;
+    require_object(body, "workflow media service credits")?;
+    Ok(json!({"accounts": []}))
+}
+
+// ---------------------------------------------------------------------------
 // Tests (no provider, no network, no agent spawned)
 // ---------------------------------------------------------------------------
 
@@ -926,6 +1124,97 @@ mod tests {
             assert_eq!(
                 error_code(&frame),
                 (&json!("invalid_request"), &json!(400)),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_media_catalogs_are_empty() {
+        let dir = scratch("workflow-media-catalog");
+        let ctx = ctx_for(&dir);
+        for path in [
+            "/v1/workflows/media/catalog",
+            "/v1/workflows/media/v2/catalog",
+            "/v1/workflows/media/credit/catalog",
+            "/v1/workflows/media/credit/unavailable",
+        ] {
+            let frame = rpc(&ctx, path, json!({})).await;
+            assert_eq!(result_body(&frame).clone(), json!({"models": []}), "{path}");
+        }
+        // A non-object body is a 400.
+        let frame = rpc(&ctx, "/v1/workflows/media/catalog", json!([])).await;
+        assert_eq!(error_code(&frame), (&json!("invalid_request"), &json!(400)));
+    }
+
+    #[tokio::test]
+    async fn workflow_media_prices_are_null_when_validated() {
+        let dir = scratch("workflow-media-price");
+        let ctx = ctx_for(&dir);
+        let v1 = json!({
+            "model": "m1", "kind": "image", "aspect": "16:9",
+            "duration": 0, "resolution": null, "transparent": false,
+        });
+        let frame = rpc(&ctx, "/v1/workflows/media/price", v1).await;
+        assert_eq!(result_body(&frame).clone(), json!({"credits": null}));
+        let v2 = json!({
+            "model": "m1", "kind": "video", "aspect": "21:9",
+            "duration": 5, "resolution": "1080p", "transparent": false,
+            "options": [{"name": "style", "value": "vivid"}],
+        });
+        let frame = rpc(&ctx, "/v1/workflows/media/v2/price", v2).await;
+        assert_eq!(result_body(&frame).clone(), json!({"credits": null}));
+        // v1 does not know the v2-only aspect; bad kind, bad model and a
+        // too-long option value are 400s.
+        for (path, body) in [
+            (
+                "/v1/workflows/media/price",
+                json!({"model": "m1", "kind": "image", "aspect": "21:9", "duration": 0, "resolution": null, "transparent": false}),
+            ),
+            (
+                "/v1/workflows/media/price",
+                json!({"model": "m1", "kind": "audio", "aspect": "16:9", "duration": 0, "resolution": null, "transparent": false}),
+            ),
+            (
+                "/v1/workflows/media/price",
+                json!({"model": "bad id!", "kind": "image", "aspect": "16:9", "duration": 0, "resolution": null, "transparent": false}),
+            ),
+            (
+                "/v1/workflows/media/v2/price",
+                json!({"model": "m1", "kind": "video", "aspect": "16:9", "duration": 5, "resolution": null, "transparent": false, "options": [{"name": "style", "value": "x".repeat(65)}]}),
+            ),
+        ] {
+            let frame = rpc(&ctx, path, body).await;
+            assert_eq!(
+                error_code(&frame),
+                (&json!("invalid_request"), &json!(400)),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_media_providers_and_credits_are_empty() {
+        let dir = scratch("workflow-media-providers");
+        let ctx = ctx_for(&dir);
+        let frame = rpc(&ctx, "/v1/workflows/media/providers", json!({})).await;
+        assert_eq!(result_body(&frame).clone(), json!({"sunra": false}));
+        let frame = rpc(&ctx, "/v1/workflows/media/credits", json!({})).await;
+        assert_eq!(result_body(&frame).clone(), json!({"sunra": null}));
+        let frame = rpc(&ctx, "/v1/workflows/media/higgsfield/providers", json!({})).await;
+        assert_eq!(result_body(&frame).clone(), json!({"higgsfield": false}));
+        let frame = rpc(&ctx, "/v1/workflows/media/higgsfield/credits", json!({})).await;
+        assert_eq!(result_body(&frame).clone(), json!({"higgsfield": null}));
+        let frame = rpc(&ctx, "/v1/workflows/media/credit/credits", json!({})).await;
+        assert_eq!(result_body(&frame).clone(), json!({"openbot": null}));
+        for path in [
+            "/v1/workflows/media/service-accounts",
+            "/v1/workflows/media/service-credits",
+        ] {
+            let frame = rpc(&ctx, path, json!({})).await;
+            assert_eq!(
+                result_body(&frame).clone(),
+                json!({"accounts": []}),
                 "{path}"
             );
         }

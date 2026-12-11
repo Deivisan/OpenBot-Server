@@ -169,8 +169,9 @@ use serde_json::{json, Value};
 // deliberately not announced — this host has no push sender or registration
 // store. See src/push_notifications.rs.
 // Live voice and transcription (`live-voice-v1`, `live-voice-account-v1`,
-// `voice-transcription-v1`): honest 400s (no voice engine, no audio path)
-// plus the always-null live-voice account; none announced.
+// `voice-transcription-v1`) plus the side question (`side-question-v1`):
+// honest 400s (no voice engine, no audio path, no tool-less text
+// generation) plus the always-null live-voice account; none announced.
 // See src/live_voice.rs.
 // Channel folders (`channel-folders-v1`): read/add/remove/browse over the
 // `channel-folders` settings section plus a directory browser; announced.
@@ -183,7 +184,8 @@ use serde_json::{json, Value};
 // Workflows (`workflows-v1` + step-settings/portable/pause/media/github):
 // the graph store lives in the `workflows` settings section; CRUD,
 // versions, pause, export and step-settings are real, execution is an
-// honest 400 (no engine). `workflows-step-settings-v1`,
+// honest 400 (no engine). The media catalogs/credits are the honest
+// empty shapes (no provider signed in). `workflows-step-settings-v1`,
 // `workflows-portable-v1` and `workflows-pause-v1` are announced;
 // `workflows-v1` itself is not (execution does not work), nor are the
 // media/github single-route capabilities. See src/workflows.rs.
@@ -191,10 +193,11 @@ use serde_json::{json, Value};
 // `workflow-folders` settings section; one action mutates it. Announced.
 // See src/workflow_folders.rs.
 // CRM + email (`crm-v1`, `email-v1`, `email-drafts-v1`,
-// `email-templates-v1`): CRM/email overview and reads are honest empty
-// shapes (no CRM/email service on this host), settings are real
-// sections, drafts and templates are real stores. Only the
-// drafts/templates capabilities are announced. See src/crm_email.rs.
+// `email-templates-v1`, `email-signature-cards-v1`): CRM/email overview
+// and reads are honest empty shapes (no CRM/email service on this host),
+// settings are real sections, drafts, templates, signature cards and
+// pictures are real stores. Only the drafts/templates/signature-cards
+// capabilities are announced. See src/crm_email.rs.
 // Media approval credits (`media-approval-credits-v1`): settings/update
 // over the `media-approval-credits` section. Announced.
 // See src/media_approval_credits.rs.
@@ -927,6 +930,7 @@ async fn dispatch_part1(
                         // email-templates-v1: real local store
                         // (`email-templates` settings section).
                         "email-templates-v1",
+                        "email-signature-cards-v1",
                         "workflow-folders-v1",
                         "workflows-step-settings-v1",
                         "workflows-portable-v1",
@@ -3014,6 +3018,13 @@ async fn dispatch_part3(
             http_result(200, live_voice::transcribe(ctx, &body).await?),
             Vec::new(),
         )),
+        // Side question (`side-question-v1`): honest 400, no tool-less
+        // text-generation producer on this host. Not announced. See
+        // src/live_voice.rs.
+        ("POST", ["v1", "side-questions", "ask"]) => Ok((
+            http_result(200, live_voice::ask_side_question(ctx, &body).await?),
+            Vec::new(),
+        )),
         // Channel folders (`channel-folders-v1`): read/add/remove/browse;
         // announced. See src/channel_folders.rs.
         ("POST", ["v1", "admin", "channels", "folders"]) => Ok((
@@ -3091,7 +3102,8 @@ async fn dispatch_part3(
         // lifecycle is an honest 400 (no engine). `workflows-v1` is not
         // an announced capability (execution does not work); the
         // step-settings/portable/pause routes below are announced, the
-        // media/github ones are not. See src/workflows.rs.
+        // media/github/media-catalog/media-credit ones are not. See
+        // src/workflows.rs.
         ("POST", ["v1", "workflows", "list"]) => Ok((
             http_result(200, workflows::list(ctx, &body).await?),
             Vec::new(),
@@ -3204,6 +3216,62 @@ async fn dispatch_part3(
         )),
         ("POST", ["v1", "workflows", "github", "run-last-event"]) => Ok((
             http_result(200, workflows::github_run_last_event(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Workflow media catalogs and credits: empty shapes, no provider
+        // signed in (catalogs `{models: []}`, prices `{credits: null}`,
+        // providers `false`, balances `null`, accounts `[]`). None of the
+        // seven capabilities is announced. See src/workflows.rs.
+        ("POST", ["v1", "workflows", "media", "catalog"]) => Ok((
+            http_result(200, workflows::media_catalog(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "v2", "catalog"]) => Ok((
+            http_result(200, workflows::media_catalog_v2(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "price"]) => Ok((
+            http_result(200, workflows::media_price(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "v2", "price"]) => Ok((
+            http_result(200, workflows::media_price_v2(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "credit", "catalog"]) => Ok((
+            http_result(200, workflows::credit_media_catalog(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "credit", "credits"]) => Ok((
+            http_result(200, workflows::credit_media_credits(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "credit", "unavailable"]) => Ok((
+            http_result(200, workflows::credit_media_unavailable(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "providers"]) => Ok((
+            http_result(200, workflows::sunra_providers(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "credits"]) => Ok((
+            http_result(200, workflows::sunra_credits(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "higgsfield", "providers"]) => Ok((
+            http_result(200, workflows::higgsfield_providers(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "higgsfield", "credits"]) => Ok((
+            http_result(200, workflows::higgsfield_credits(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "service-accounts"]) => Ok((
+            http_result(200, workflows::media_service_accounts(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "workflows", "media", "service-credits"]) => Ok((
+            http_result(200, workflows::media_service_credits(ctx, &body).await?),
             Vec::new(),
         )),
         // Admin list routes: the app probes these every sync burst
@@ -3423,6 +3491,10 @@ async fn dispatch_part4(
             http_result(200, crm_email::crm_source_disconnect(ctx, &body).await?),
             Vec::new(),
         )),
+        ("POST", ["v1", "crm", "source-sync"]) => Ok((
+            http_result(200, crm_email::crm_source_sync(ctx, &body).await?),
+            Vec::new(),
+        )),
         ("POST", ["v1", "crm", "sync"]) => Ok((
             http_result(200, crm_email::crm_source_sync(ctx, &body).await?),
             Vec::new(),
@@ -3474,6 +3546,20 @@ async fn dispatch_part4(
             http_result(200, crm_email::email_remove_account(ctx, &body).await?),
             Vec::new(),
         )),
+        // Contract paths for the account routes (`email-v1.ts`): same
+        // honest 400s as the shorter arms above.
+        ("POST", ["v1", "email", "add-account"]) => Ok((
+            http_result(200, crm_email::email_add_account(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "update-account"]) => Ok((
+            http_result(200, crm_email::email_update_account(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "remove-account"]) => Ok((
+            http_result(200, crm_email::email_remove_account(ctx, &body).await?),
+            Vec::new(),
+        )),
         ("POST", ["v1", "email", "thread"]) => Ok((
             http_result(200, crm_email::email_thread(ctx, &body).await?),
             Vec::new(),
@@ -3488,6 +3574,17 @@ async fn dispatch_part4(
         )),
         ("POST", ["v1", "email", "enhance"]) => Ok((
             http_result(200, crm_email::email_enhance(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Suggest and attachment (`email-v1` / `email-suggest-v1` /
+        // `email-files-v1`): honest 400s, they need an account (and a
+        // provider for suggest). Not announced. See src/crm_email.rs.
+        ("POST", ["v1", "email", "suggest"]) => Ok((
+            http_result(200, crm_email::email_suggest(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "attachment"]) => Ok((
+            http_result(200, crm_email::email_attachment(ctx, &body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "save-draft"]) => Ok((
@@ -3516,6 +3613,34 @@ async fn dispatch_part4(
         )),
         ("POST", ["v1", "email", "remove-signature"]) => Ok((
             http_result(200, crm_email::email_remove_signature(ctx, &body).await?),
+            Vec::new(),
+        )),
+        // Default signature (`email-templates-v1`): always `{ok: false,
+        // error: "missing"}` — no account exists to default for. The
+        // signature cards (`email-signature-cards-v1`) are a real local
+        // store and the capability is announced; pictures are real too
+        // (part of `email-templates-v1`). See src/crm_email.rs.
+        ("POST", ["v1", "email", "set-default-signature"]) => Ok((
+            http_result(
+                200,
+                crm_email::email_set_default_signature(ctx, &body).await?,
+            ),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "signature-cards"]) => Ok((
+            http_result(200, crm_email::email_signature_cards(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "save-signature-card"]) => Ok((
+            http_result(200, crm_email::email_save_signature_card(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "add-picture"]) => Ok((
+            http_result(200, crm_email::email_add_picture(ctx, &body).await?),
+            Vec::new(),
+        )),
+        ("POST", ["v1", "email", "picture"]) => Ok((
+            http_result(200, crm_email::email_picture(ctx, &body).await?),
             Vec::new(),
         )),
         // Media approval credits (`media-approval-credits-v1`):
