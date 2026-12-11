@@ -76,7 +76,7 @@ pub async fn appearance(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let appearance = parse_appearance(body)?;
     settings::mutate(ctx, APPEARANCE_SECTION, |doc| {
         doc.as_object_mut()
-            .expect("settings doc is an object")
+            .ok_or_else(|| RpcError::host_error("host appearance unavailable"))?
             .insert("appearance".to_string(), appearance);
         Ok(())
     })
@@ -141,7 +141,7 @@ pub async fn personality_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcErr
     let stored = style.clone();
     settings::mutate(ctx, PERSONALITY_SECTION, move |doc| {
         doc.as_object_mut()
-            .expect("settings doc is an object")
+            .ok_or_else(|| RpcError::host_error("host personality unavailable"))?
             .insert("responseStyle".to_string(), json!(stored));
         Ok(())
     })
@@ -161,7 +161,9 @@ const LOGO_MIME_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 pub async fn identity(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let updates = parse_identity(body)?;
     settings::mutate(ctx, IDENTITY_SECTION, |doc| {
-        let root = doc.as_object_mut().expect("settings doc is an object");
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| RpcError::host_error("host identity unavailable"))?;
         for (key, value) in updates {
             root.insert(key, value);
         }
@@ -235,7 +237,7 @@ pub async fn remote_chat_content_update(ctx: &Ctx, body: &Value) -> Result<Value
         .ok_or_else(|| invalid_request("remote chat content enabled is invalid"))?;
     let saved = settings::mutate(ctx, REMOTE_CHAT_CONTENT_SECTION, move |doc| {
         doc.as_object_mut()
-            .expect("settings doc is an object")
+            .ok_or_else(|| RpcError::host_error("remote chat content unavailable"))?
             .insert("enabled".to_string(), json!(enabled));
         Ok(())
     })

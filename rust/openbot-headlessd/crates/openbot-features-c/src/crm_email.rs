@@ -101,6 +101,19 @@ const MAX_PICTURE_BYTES: usize = 700_000;
 const MAX_PICTURE_DATA_LEN: usize = 933_336;
 const MAX_PICTURE_SIDE: u32 = 10_000;
 const MAX_UNUSED_PICTURES: usize = 20;
+
+/// Serializes the picture sweep in `email_add_picture` against the
+/// saves that can newly reference a picture (`email_save_template`,
+/// `email_save_signature_card`): the sweep decides from a loaded
+/// document which stale pictures are unreferenced, so a reference
+/// committed between that load and the deletions would lose its
+/// file. Holding this lock across load -> sweep -> write (and across
+/// the referencing saves' mutate) makes the two linearizable: a
+/// reference committed first is seen and kept; a picture swept first
+/// was unreferenced and stale when collected, exactly as in the
+/// sequential order. Lock order is always this lock, then the
+/// settings section lock inside `settings::mutate`.
+static PICTURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Unused pictures older than a day are dropped on upload (Bun
 /// `UNUSED_PICTURE_AGE_MS`, 24 h).
 const UNUSED_PICTURE_AGE_SECS: u64 = 86_400;
@@ -562,11 +575,15 @@ pub async fn email_save_template(ctx: &Ctx, body: &Value) -> Result<Value, RpcEr
         "logo": body.get("logo").cloned().unwrap_or(Value::Null),
         "picture": body.get("picture").cloned().unwrap_or(Value::Null),
     });
+    // A template can reference a picture; see `PICTURE_LOCK`.
+    let _picture_guard = PICTURE_LOCK.lock().await;
     let saved = settings::mutate(ctx, SECTION_TEMPLATES, |doc| {
         if doc.get("templates").is_none() {
             doc["templates"] = json!([]);
         }
-        let templates = doc["templates"].as_array_mut().expect("templates array");
+        let templates = doc["templates"]
+            .as_array_mut()
+            .ok_or_else(|| RpcError::host_error("email templates unavailable"))?;
         if templates.len() >= MAX_TEMPLATES
             && !templates
                 .iter()
@@ -650,7 +667,9 @@ pub async fn email_save_signature(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
         if doc.get("signatures").is_none() {
             doc["signatures"] = json!([]);
         }
-        let signatures = doc["signatures"].as_array_mut().expect("signatures array");
+        let signatures = doc["signatures"]
+            .as_array_mut()
+            .ok_or_else(|| RpcError::host_error("email signatures unavailable"))?;
         if signatures.len() >= MAX_SIGNATURES
             && !signatures
                 .iter()
@@ -826,9 +845,7 @@ fn signature_card_text(card: &Value) -> String {
 fn validate_signature_card(body: &Value) -> Result<(Option<String>, String, Value), RpcError> {
     let id = match body.get("id") {
         Some(Value::Null) | None => None,
-        Some(id) if id.as_str().map(is_identifier).unwrap_or(false) => {
-            Some(id.as_str().unwrap().to_string())
-        }
+        Some(Value::String(id)) if is_identifier(id) => Some(id.clone()),
         _ => {
             return Err(invalid_request(
                 "signature card id must be null or an identifier",
@@ -952,6 +969,8 @@ pub async fn email_save_signature_card(ctx: &Ctx, body: &Value) -> Result<Value,
         return Err(invalid_request("signature card text is too long"));
     }
     let id = id.unwrap_or_else(new_uuid);
+    // A card can reference a picture (logo); see `PICTURE_LOCK`.
+    let _picture_guard = PICTURE_LOCK.lock().await;
     let saved = settings::mutate(ctx, SECTION_TEMPLATES, |doc| {
         if doc.get("signatures").is_none() {
             doc["signatures"] = json!([]);
@@ -962,7 +981,9 @@ pub async fn email_save_signature_card(ctx: &Ctx, body: &Value) -> Result<Value,
             "text": text,
             "updatedAt": chrono::Utc::now().timestamp_millis(),
         });
-        let signatures = doc["signatures"].as_array_mut().expect("signatures array");
+        let signatures = doc["signatures"]
+            .as_array_mut()
+            .ok_or_else(|| RpcError::host_error("email signatures unavailable"))?;
         match signatures
             .iter_mut()
             .find(|s| s.get("id").and_then(Value::as_str) == Some(id.as_str()))
@@ -976,7 +997,7 @@ pub async fn email_save_signature_card(ctx: &Ctx, body: &Value) -> Result<Value,
         }
         doc["cards"]
             .as_array_mut()
-            .expect("cards array")
+            .ok_or_else(|| RpcError::host_error("email signature cards unavailable"))?
             .push(json!({"signatureId": id, "card": card}));
         Ok(())
     })
@@ -1176,6 +1197,9 @@ pub async fn email_add_picture(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
         return Ok(picture_error());
     }
     // Drop stale unreferenced pictures, then refuse when the cap holds.
+    // The lock keeps a concurrent template/card save from referencing
+    // a picture this sweep is about to delete (see `PICTURE_LOCK`).
+    let _picture_guard = PICTURE_LOCK.lock().await;
     let doc = settings::load(ctx, SECTION_TEMPLATES);
     let referenced = referenced_picture_ids(&doc);
     let mut unused = 0usize;

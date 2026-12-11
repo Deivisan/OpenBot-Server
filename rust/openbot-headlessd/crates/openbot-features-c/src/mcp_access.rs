@@ -206,6 +206,7 @@ pub async fn set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_env::EnvGuard;
     use openbot_core::acp::Acp;
     use std::sync::Arc;
 
@@ -260,9 +261,9 @@ mod tests {
         )
     }
 
-    /// One test owns the `OPENCODE_CONFIG` env var for its whole run (no
-    /// other test in this crate reads it), so the config is a scratch
-    /// file with one MCP server instead of the machine's real config.
+    /// The config is a scratch file with one MCP server instead of the
+    /// machine's real config, pointed to by `OPENCODE_CONFIG` under the
+    /// crate-wide test env lock (other tests set it too).
     #[tokio::test]
     async fn read_and_set_round_trip() {
         let dir = scratch("mcp-access");
@@ -273,16 +274,13 @@ mod tests {
             r#"{"mcp": {"srv-1": {"type": "local", "command": "x"}}, "agent": "opencode"}"#,
         )
         .expect("write scratch config");
-        // SAFETY: no other test reads OPENCODE_CONFIG; this test sets it
-        // for its whole duration and restores it after.
-        let previous = std::env::var("OPENCODE_CONFIG").ok();
-        std::env::set_var("OPENCODE_CONFIG", &config_path);
-        let outcome = read_and_set_round_trip_inner(&ctx).await;
-        match previous {
-            Some(value) => std::env::set_var("OPENCODE_CONFIG", value),
-            None => std::env::remove_var("OPENCODE_CONFIG"),
-        }
-        outcome.expect("round trip");
+        let _guard = EnvGuard::set(
+            "OPENCODE_CONFIG",
+            config_path.to_str().expect("scratch path is UTF-8"),
+        );
+        read_and_set_round_trip_inner(&ctx)
+            .await
+            .expect("round trip");
     }
 
     async fn read_and_set_round_trip_inner(ctx: &Ctx) -> Result<(), String> {

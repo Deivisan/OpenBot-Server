@@ -165,7 +165,9 @@ fn pair_list(config: &Value, key: &str, max_items: usize) -> Result<Vec<Value>, 
 /// carry an empty id; the caller assigns one on save.
 fn validate_config(value: &Value) -> Result<Value, RpcError> {
     require_object(value, "mcp config")?;
-    let obj = value.as_object().expect("object checked");
+    let obj = value
+        .as_object()
+        .ok_or_else(|| invalid_request("mcp config must be an object"))?;
     // The contract requires every field (`record` decodes each key and
     // throws on a missing one).
     for key in [
@@ -838,6 +840,7 @@ fn extract_sse_json(text: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_env::EnvGuard;
     use openbot_core::acp::Acp;
 
     fn scratch(prefix: &str) -> PathBuf {
@@ -854,41 +857,6 @@ mod tests {
             turn: Arc::new(tokio::sync::Mutex::new(())),
             events: None,
             files: Arc::new(openbot_core::files::Store::new(dir)),
-        }
-    }
-
-    /// Serializes the tests that point `OPENCODE_CONFIG` at a scratch
-    /// file: the variable is process-wide, so two tests must not set it
-    /// at once. Restores the previous value (or removes it) on drop.
-    struct ConfigEnvGuard {
-        previous: Option<String>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    static CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    impl ConfigEnvGuard {
-        fn point_at(path: &Path) -> Self {
-            let lock = CONFIG_ENV_LOCK.lock().expect("config env lock");
-            let previous = std::env::var("OPENCODE_CONFIG").ok();
-            // The process-wide lock above serializes every writer and
-            // reader of this variable in this test binary.
-            std::env::set_var("OPENCODE_CONFIG", path);
-            Self {
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for ConfigEnvGuard {
-        fn drop(&mut self) {
-            // Still holding the lock; no other test can be reading the
-            // variable concurrently.
-            match &self.previous {
-                Some(value) => std::env::set_var("OPENCODE_CONFIG", value),
-                None => std::env::remove_var("OPENCODE_CONFIG"),
-            }
         }
     }
 
@@ -942,7 +910,10 @@ mod tests {
     async fn crud_round_trips_through_the_config_file() {
         let dir = scratch("mcp-servers-crud");
         let file = dir.join("opencode.json");
-        let _guard = ConfigEnvGuard::point_at(&file);
+        let _guard = EnvGuard::set(
+            "OPENCODE_CONFIG",
+            file.to_str().expect("scratch path is UTF-8"),
+        );
         let ctx = ctx_for(&dir);
 
         // Empty at first: the bare array, not an envelope.
@@ -1014,7 +985,10 @@ mod tests {
     async fn crud_rejects_malformed_bodies() {
         let dir = scratch("mcp-servers-400");
         let file = dir.join("opencode.json");
-        let _guard = ConfigEnvGuard::point_at(&file);
+        let _guard = EnvGuard::set(
+            "OPENCODE_CONFIG",
+            file.to_str().expect("scratch path is UTF-8"),
+        );
         let ctx = ctx_for(&dir);
 
         // Bodies that are not objects.
@@ -1104,7 +1078,10 @@ mod tests {
     async fn test_probes_a_stdio_server_and_counts_tools() {
         let dir = scratch("mcp-servers-test");
         let file = dir.join("opencode.json");
-        let _guard = ConfigEnvGuard::point_at(&file);
+        let _guard = EnvGuard::set(
+            "OPENCODE_CONFIG",
+            file.to_str().expect("scratch path is UTF-8"),
+        );
         let ctx = ctx_for(&dir);
 
         // A fake MCP server in shell: answers initialize, then
@@ -1160,7 +1137,10 @@ sleep 0.2
     async fn list_masks_secret_values_and_masked_save_preserves_them() {
         let dir = scratch("mcp-servers-mask");
         let file = dir.join("opencode.json");
-        let _guard = ConfigEnvGuard::point_at(&file);
+        let _guard = EnvGuard::set(
+            "OPENCODE_CONFIG",
+            file.to_str().expect("scratch path is UTF-8"),
+        );
         let ctx = ctx_for(&dir);
 
         let mut config = valid_config("srv-secret");
@@ -1316,7 +1296,10 @@ sleep 0.2
     async fn sign_in_routes_answer_honest_empty_or_400() {
         let dir = scratch("mcp-servers-sign-in");
         let file = dir.join("opencode.json");
-        let _guard = ConfigEnvGuard::point_at(&file);
+        let _guard = EnvGuard::set(
+            "OPENCODE_CONFIG",
+            file.to_str().expect("scratch path is UTF-8"),
+        );
         let ctx = ctx_for(&dir);
 
         // The reads answer the empty sign-ins list.
@@ -1361,7 +1344,10 @@ sleep 0.2
     async fn sign_in_app_routes_are_an_honest_400() {
         let dir = scratch("mcp-servers-sign-in-app");
         let file = dir.join("opencode.json");
-        let _guard = ConfigEnvGuard::point_at(&file);
+        let _guard = EnvGuard::set(
+            "OPENCODE_CONFIG",
+            file.to_str().expect("scratch path is UTF-8"),
+        );
         let ctx = ctx_for(&dir);
 
         const CASES: [(&str, &str); 3] = [

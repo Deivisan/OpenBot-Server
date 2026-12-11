@@ -73,32 +73,39 @@ fn snapshot(doc: &Value, agent_id: &str) -> Value {
 
 /// Set `agents.<id>.own.quickAcknowledgement`, creating the path in place.
 fn set_own_quick_acknowledgement(doc: &mut Value, agent_id: &str, value: bool) {
-    let root = doc.as_object_mut().expect("settings doc is an object");
+    // Every level is ensured an object before descending; a level that
+    // still is not one (impossible after the ensure) stops the write
+    // instead of panicking the daemon.
+    let Some(root) = doc.as_object_mut() else {
+        return;
+    };
     let agents = root
         .entry("agents".to_string())
         .or_insert_with(|| json!({}));
     if !agents.is_object() {
         *agents = json!({});
     }
+    let Some(agents) = agents.as_object_mut() else {
+        return;
+    };
     let agent = agents
-        .as_object_mut()
-        .expect("agents is an object")
         .entry(agent_id.to_string())
         .or_insert_with(|| json!({}));
     if !agent.is_object() {
         *agent = json!({});
     }
+    let Some(agent) = agent.as_object_mut() else {
+        return;
+    };
     let own = agent
-        .as_object_mut()
-        .expect("agent entry is an object")
         .entry("own".to_string())
         .or_insert_with(|| json!({}));
     if !own.is_object() {
         *own = json!({});
     }
-    own.as_object_mut()
-        .expect("own block is an object")
-        .insert("quickAcknowledgement".to_string(), json!(value));
+    if let Some(own) = own.as_object_mut() {
+        own.insert("quickAcknowledgement".to_string(), json!(value));
+    }
 }
 
 // ---------------------------------------------------------------------------

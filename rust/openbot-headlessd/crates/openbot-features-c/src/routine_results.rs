@@ -41,8 +41,9 @@ use openbot_core::*;
 use serde_json::{json, Value};
 
 const SECTION: &str = "routine-results";
-/// Codec `name = string(256)` (connection and place names).
-const MAX_NAME_CHARS: usize = 256;
+/// Codec `name = string(256)` (connection and place names), in
+/// UTF-16 units (JS `.length`).
+const MAX_NAME_UTF16: usize = 256;
 /// `ROUTINE_RESULTS_PLATFORMS` in the codec.
 const PLATFORMS: [&str; 3] = ["slack", "discord", "telegram"];
 
@@ -72,7 +73,7 @@ pub fn options() -> Value {
 fn bounded(value: Option<&Value>, maximum: usize) -> Option<String> {
     value
         .and_then(Value::as_str)
-        .filter(|text| !text.is_empty() && text.chars().count() <= maximum)
+        .filter(|text| !text.is_empty() && utf16_len_ok(text, maximum))
         .map(str::to_string)
 }
 
@@ -110,9 +111,9 @@ fn stored_destination(value: &Value) -> Option<Value> {
     Some(json!({
         "connectionId": required_id(value.get("connectionId"))?,
         "platform": platform,
-        "connectionName": bounded(value.get("connectionName"), MAX_NAME_CHARS)?,
+        "connectionName": bounded(value.get("connectionName"), MAX_NAME_UTF16)?,
         "placeId": required_id(value.get("placeId"))?,
-        "placeName": bounded(value.get("placeName"), MAX_NAME_CHARS)?,
+        "placeName": bounded(value.get("placeName"), MAX_NAME_UTF16)?,
     }))
 }
 
@@ -149,25 +150,30 @@ fn store_destination(doc: &mut Value, agent_id: &str, routine_id: &str, destinat
     if !doc.is_object() {
         *doc = json!({});
     }
-    let root = doc.as_object_mut().expect("object just ensured");
+    // Every level is ensured an object before descending; a level that
+    // still is not one (impossible after the ensure) stops the write
+    // instead of panicking the daemon.
+    let Some(root) = doc.as_object_mut() else {
+        return;
+    };
     let routines = root
         .entry("routines".to_string())
         .or_insert_with(|| json!({}));
     if !routines.is_object() {
         *routines = json!({});
     }
+    let Some(routines) = routines.as_object_mut() else {
+        return;
+    };
     let agent = routines
-        .as_object_mut()
-        .expect("object just ensured")
         .entry(agent_id.to_string())
         .or_insert_with(|| json!({}));
     if !agent.is_object() {
         *agent = json!({});
     }
-    agent
-        .as_object_mut()
-        .expect("object just ensured")
-        .insert(routine_id.to_string(), destination.clone());
+    if let Some(agent) = agent.as_object_mut() {
+        agent.insert(routine_id.to_string(), destination.clone());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +201,7 @@ pub async fn update_destination(ctx: &Ctx, body: &Value) -> Result<Value, RpcErr
                 .ok_or_else(|| invalid_request("connectionId is required"))?;
             let place_id = required_id(value.get("placeId"))
                 .ok_or_else(|| invalid_request("placeId is required"))?;
-            let place_name = bounded(value.get("placeName"), MAX_NAME_CHARS)
+            let place_name = bounded(value.get("placeName"), MAX_NAME_UTF16)
                 .ok_or_else(|| invalid_request("placeName is required"))?;
             let connection = connection_by_id(&connection_id).ok_or_else(|| {
                 invalid_request("connectionId is not an available messaging connection")

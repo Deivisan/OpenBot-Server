@@ -152,10 +152,9 @@ async fn unread_after(
         tid = sql_lit(thread_id)
     );
     if let Some(row) = cursor {
-        condition.push_str(&format!(
-            " AND ({PAGE_ORDER_KEY}) > ({})",
-            row_key_tuple(row)
-        ));
+        use std::fmt::Write as _;
+        // Writing to a String cannot fail.
+        let _ = write!(condition, " AND ({PAGE_ORDER_KEY}) > ({})", row_key_tuple(row));
     }
     let rows = sqlite_json_rows(
         ctx,

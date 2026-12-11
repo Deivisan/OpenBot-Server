@@ -6,12 +6,12 @@
 //!   already exists in the agent working directory, preferring
 //!   `AGENTS.md` over `CLAUDE.md`; when neither exists the reply is
 //!   `AGENTS.md` with `exists: false` and empty text. Reads truncate at
-//!   256_000 chars (never an error).
+//!   256_000 UTF-16 units (never an error).
 //! * `POST /v1/admin/agents/instructions/save` `{agentId, text, expected}`
 //!   -> same shape. `expected` is the content the client last read: if
 //!   the on-disk content differs, the save is rejected with 409
 //!   `conflict` and nothing is overwritten (creation is `expected == ""`
-//!   with no file on disk). `text` over 32_000 chars is 400
+//!   with no file on disk). `text` over 32_000 UTF-16 units is 400
 //!   `invalid_request`.
 //!
 //! Workdir: this host runs a single ACP agent in one working directory
@@ -23,7 +23,7 @@
 //! `O_EXCL|O_NOFOLLOW` sibling tmp file (mode 0644) renamed over the target.
 //!
 //! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
-//! (`is_identifier`, `invalid_request`, `truncate_chars`).
+//! (`is_identifier`, `invalid_request`, `truncate_utf16`, `utf16_len_ok`).
 
 use openbot_core::*;
 #[cfg(test)]
@@ -31,9 +31,11 @@ use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Read cap from the contract codec (`string(256_000)`); reads truncate.
+/// Read cap from the contract codec (`string(256_000)`), in UTF-16
+/// units (JS `.length`); reads truncate.
 const READ_LIMIT: usize = 256_000;
-/// Save cap from the contract codec (`string(32_000)`); saves validate.
+/// Save cap from the contract codec (`string(32_000)`), in UTF-16
+/// units; saves validate.
 const SAVE_LIMIT: usize = 32_000;
 /// Instruction file candidates, in preference order.
 const CANDIDATES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
@@ -135,12 +137,19 @@ pub fn read_instructions(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
             Ok(json!({
                 "fileName": name,
                 "exists": true,
-                "text": truncate_chars(&text, READ_LIMIT),
+                "text": truncate_utf16(&text, READ_LIMIT),
             }))
         }
         None => Ok(json!({"fileName": "AGENTS.md", "exists": false, "text": ""})),
     }
 }
+
+/// Serializes the read-check-write of `save_instructions`: without
+/// it, two concurrent saves carrying the same `expected` both pass
+/// the optimistic-concurrency check and the second silently
+/// overwrites the first instead of answering 409. One lock for all
+/// instruction files; saves are rare and short.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `POST /v1/admin/agents/instructions/save` `{agentId, text, expected}`.
 pub fn save_instructions(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
@@ -149,18 +158,21 @@ pub fn save_instructions(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         .get("text")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_request("text is required"))?;
-    if text.chars().count() > SAVE_LIMIT {
+    if !utf16_len_ok(text, SAVE_LIMIT) {
         return Err(invalid_request("text exceeds 32000 characters"));
     }
     let expected = body
         .get("expected")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_request("expected is required"))?;
-    if expected.chars().count() > READ_LIMIT {
+    if !utf16_len_ok(expected, READ_LIMIT) {
         return Err(invalid_request("expected exceeds 256000 characters"));
     }
 
     let dir = agent_workdir(ctx, &agent_id)?;
+    // Held across the on-disk check and the write below (poison
+    // recovery: a panicked save must not wedge every later save).
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file_name = existing_file(&dir).unwrap_or("AGENTS.md");
 
     // Optimistic concurrency: what is on disk must be what the client
@@ -198,12 +210,14 @@ pub fn save_instructions(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 // ---------------------------------------------------------------------------
 
 /// Prompt cap from Bun `promptInstructionsFile`: `INPUT_LIMITS.
-/// agentInstructionsFile` = 32_000 chars (the editor read cap is larger).
+/// agentInstructionsFile` = 32_000 UTF-16 units (JS `.length`; the
+/// editor read cap is larger).
 pub const PROMPT_INSTRUCTIONS_LIMIT: usize = 32_000;
 
 /// Pure prompt shape of an instruction file, mirroring Bun
 /// `promptInstructionsFile` + `instructionsFileLines`: the text is
-/// trimmed, cut at 32_000 chars with an explicit `truncated` flag, and an
+/// trimmed, cut at 32_000 UTF-16 units with an explicit `truncated`
+/// flag, and an
 /// absent or whitespace-only file yields `text: null` (no section is
 /// emitted for it). `readByCli` is provider-dependent (whether the CLI
 /// reads AGENTS.md/CLAUDE.md itself) and unknown to this store, so it is
@@ -222,12 +236,12 @@ pub fn prompt_instructions_context(file_name: &str, exists: bool, raw_text: &str
             "unsupported": ["readByCli"],
         });
     }
-    let truncated = trimmed.chars().count() > PROMPT_INSTRUCTIONS_LIMIT;
+    let truncated = !utf16_len_ok(trimmed, PROMPT_INSTRUCTIONS_LIMIT);
     json!({
         "supported": true,
         "fileName": file_name,
         "exists": true,
-        "text": truncate_chars(trimmed, PROMPT_INSTRUCTIONS_LIMIT),
+        "text": truncate_utf16(trimmed, PROMPT_INSTRUCTIONS_LIMIT),
         "truncated": truncated,
         "readByCli": {"supported": false, "value": Value::Null,
                       "reason": "provider-dependent; caller must decide"},
@@ -579,6 +593,16 @@ mod tests {
         assert!(missing["text"].is_null());
         let blank = prompt_instructions_context("CLAUDE.md", true, "  \n ");
         assert!(blank["text"].is_null());
+
+        // Astral characters count two UTF-16 units each (JS `.length`):
+        // 16_001 emoji are over the cap even though they are fewer chars.
+        let astral = "\u{1F600}".repeat(PROMPT_INSTRUCTIONS_LIMIT / 2 + 1);
+        let value = prompt_instructions_context("AGENTS.md", true, &astral);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(
+            value["text"].as_str().unwrap().encode_utf16().count(),
+            PROMPT_INSTRUCTIONS_LIMIT
+        );
 
         let long = "x".repeat(PROMPT_INSTRUCTIONS_LIMIT + 5);
         let value = prompt_instructions_context("AGENTS.md", true, &long);

@@ -162,14 +162,19 @@ const OWNERSHIP_MARKER: &str = ".openbot-managed.json";
 /// The codec `count` ceiling: a JS safe integer.
 const MAX_COUNT: u64 = 9_007_199_254_740_991;
 
+/// The codec `list(agent, 500)` cap on the summary's `agents`.
+/// `load_agents` already limits its query to 500 rows; the cap is
+/// restated here so the summary shape holds even if that limit moves.
+const SUMMARY_AGENT_LIMIT: usize = 500;
+
 /// `POST /v1/instance-transfer/summary`: the per-agent transfer
 /// summary. The body is never read, like the Bun route.
 pub async fn summary(ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
     let agents = load_agents(ctx).await?;
     let routines = counts_by_agent(ctx, "projection_agent_routines").await?;
     let memories = counts_by_agent(ctx, "projection_agent_memories").await?;
-    let mut out = Vec::with_capacity(agents.len());
-    for agent in &agents {
+    let mut out = Vec::with_capacity(agents.len().min(SUMMARY_AGENT_LIMIT));
+    for agent in agents.iter().take(SUMMARY_AGENT_LIMIT) {
         let bot = &agent.bot;
         let text = |key: &str| bot.get(key).and_then(Value::as_str).unwrap_or("");
         // An empty workspace path counts as empty; the walk never
@@ -1685,7 +1690,7 @@ async fn build_export(ctx: &Ctx, body: &Value, limit: u64, path: &Path) -> Resul
     let counted = entries
         .iter()
         .try_fold(0u64, |total, entry| total.checked_add(entry.size));
-    if entries.len() > EXPORT_LIMIT_FILES || counted.map_or(true, |total| total > limit) {
+    if entries.len() > EXPORT_LIMIT_FILES || counted.is_none_or(|total| total > limit) {
         return Err(export_too_large());
     }
 
@@ -2438,6 +2443,41 @@ mod tests {
             })
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn summary_caps_the_agent_list_at_the_codec_limit() {
+        let dir = scratch("instance-transfer-summary-cap");
+        // 501 stored agents: the codec list caps at 500, in stored
+        // (sort_order) order, so the last agent is the one dropped.
+        let mut sql = String::from(
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, \
+             thread_id TEXT, model TEXT, updated_at TEXT, agent_json TEXT, \
+             sort_order INTEGER); \
+             CREATE TABLE projection_agent_routines (routine_id TEXT, agent_id TEXT); \
+             CREATE TABLE projection_agent_memories (memory_id TEXT, agent_id TEXT);",
+        );
+        for n in 0..=SUMMARY_AGENT_LIMIT {
+            sql.push_str(&format!(
+                "INSERT INTO projection_agents VALUES \
+                 ('agent-{n}','t','m','2026-01-05T10:00:00.000Z',\
+                 '{{\"id\":\"agent-{n}\",\"name\":\"A{n}\",\"workspacePath\":\"\"}}',{n});"
+            ));
+        }
+        sqlite(&dir, &sql);
+        let ctx = ctx_for(&dir);
+        let frame = rpc(&ctx, "POST", "/v1/instance-transfer/summary", json!({})).await;
+        let agents = result_body(&frame)["agents"]
+            .as_array()
+            .expect("agents array")
+            .clone();
+        assert_eq!(agents.len(), SUMMARY_AGENT_LIMIT, "{agents:?}");
+        assert_eq!(agents[0]["id"], "agent-0");
+        assert_eq!(
+            agents[SUMMARY_AGENT_LIMIT - 1]["id"],
+            format!("agent-{}", SUMMARY_AGENT_LIMIT - 1)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

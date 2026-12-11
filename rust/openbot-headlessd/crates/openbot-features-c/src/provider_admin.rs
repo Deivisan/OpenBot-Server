@@ -463,6 +463,7 @@ pub fn code_login_unavailable() -> RpcError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_env::EnvGuard;
     use openbot_core::acp::Acp;
 
     fn scratch(prefix: &str) -> PathBuf {
@@ -509,30 +510,6 @@ mod tests {
     fn result_body(frame: &Value) -> &Value {
         assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
         &frame["result"]["body"]
-    }
-
-    /// A config dir is resolved from the environment, so the tests point
-    /// it at a scratch dir and restore the previous value afterwards.
-    struct EnvGuard {
-        key: &'static str,
-        previous: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let previous = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(previous) => std::env::set_var(self.key, previous),
-                None => std::env::remove_var(self.key),
-            }
-        }
     }
 
     #[tokio::test]

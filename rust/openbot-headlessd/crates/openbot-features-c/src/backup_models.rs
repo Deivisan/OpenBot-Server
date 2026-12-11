@@ -14,7 +14,7 @@
 //! `choice` is `{provider, model, providerAccountId?, reasoningEffort?}` with
 //! the codec limits: provider against `OPEN_PROVIDER_ID`
 //! (`PROVIDER_ID_PATTERN`), model against the codec regex, account id
-//! `default|a[0-9a-f]{16}`, effort at most 32 chars, order at most 8 items.
+//! `default|a[0-9a-f]{16}`, effort at most 32 UTF-16 units, order at most 8 items.
 //! Anything outside -> 400 `invalid_request`, mirroring the TS decoder.
 //!
 //! Module of the `openbot-features-c` crate; it reuses the dispatch helpers
@@ -40,8 +40,9 @@ use std::path::{Path, PathBuf};
 const BACKUP_MODELS_FILE: &str = "backup-models.json";
 /// Codec `list(choice, 8)` cap.
 const MAX_BACKUP_MODELS: usize = 8;
-/// Codec `string(32)` cap on `reasoningEffort`.
-const MAX_REASONING_EFFORT_CHARS: usize = 32;
+/// Codec `string(32)` cap on `reasoningEffort`, in UTF-16 units
+/// (JS `.length`), like every codec string limit.
+const MAX_REASONING_EFFORT_UTF16: usize = 32;
 
 /// `OPEN_PROVIDER_ID` = `PROVIDER_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/u`.
 fn provider_ok(value: &str) -> bool {
@@ -110,6 +111,14 @@ fn load_backup_models(ctx: &Ctx) -> serde_json::Map<String, Value> {
     }
 }
 
+/// Serializes the load -> modify -> save of `backup-models.json`:
+/// the file is keyed by agent, so two concurrent updates for
+/// different agents would otherwise each save a map missing the
+/// other's change. One lock for the one file (the same shape as
+/// `settings::mutate`, which this store predates and cannot use
+/// without changing its on-disk layout).
+static BACKUP_MODELS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Atomic save via the shared `settings::atomic_write`
 /// (unpredictable `O_EXCL|O_NOFOLLOW` temp, 0600, fsync, rename) into
 /// the 0700 settings directory, created on demand.
@@ -163,7 +172,7 @@ fn decode_choice(value: &Value) -> Result<Value, RpcError> {
     if let Some(effort) = value.get("reasoningEffort") {
         let effort = effort
             .as_str()
-            .filter(|effort| effort.chars().count() <= MAX_REASONING_EFFORT_CHARS)
+            .filter(|effort| utf16_len_ok(effort, MAX_REASONING_EFFORT_UTF16))
             .ok_or_else(|| invalid_request("Invalid backup model."))?;
         choice["reasoningEffort"] = Value::String(effort.to_string());
     }
@@ -251,6 +260,7 @@ pub async fn backup_models_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
         .ok_or_else(|| invalid_request("Invalid backup models."))?;
     let decoded = decode_backup_models(incoming)?;
     agent_or_404(ctx, &agent_id).await?;
+    let _guard = BACKUP_MODELS_LOCK.lock().await;
     let mut map = load_backup_models(ctx);
     match &decoded {
         Some(value) => {

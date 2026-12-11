@@ -47,7 +47,8 @@ use openbot_rpc::rpc::handle_text;
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// `ROUTINE_RUN_COMMAND_LIMIT` in `routine-run-command-v1.ts`.
+/// `ROUTINE_RUN_COMMAND_LIMIT` in `routine-run-command-v1.ts`, in
+/// UTF-16 units (JS `.length`).
 const RUN_COMMAND_LIMIT: usize = 4096;
 /// `routine-run-place-v1.ts` caps the list at 10k entries.
 const RUN_PLACES_LIMIT: usize = 10_000;
@@ -170,7 +171,7 @@ pub async fn run_command(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let agent_id = body_id(body, "agentId")?;
     let routine_id = body_id(body, "routineId")?;
     let command = run_command_text(&ctx.user_data, &agent_id, &routine_id);
-    if command.chars().count() > RUN_COMMAND_LIMIT {
+    if !utf16_len_ok(&command, RUN_COMMAND_LIMIT) {
         return Err(invalid_request("run command is too long"));
     }
     require_agent(ctx, &agent_id).await?;
@@ -434,7 +435,7 @@ mod tests {
         );
         assert!(command.contains("automation/url"), "{command}");
         assert!(command.contains("automation/headers"), "{command}");
-        assert!(command.chars().count() <= RUN_COMMAND_LIMIT, "{command}");
+        assert!(utf16_len_ok(&command, RUN_COMMAND_LIMIT), "{command}");
 
         let gone = rpc_frame(
             &ctx,

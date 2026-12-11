@@ -108,17 +108,17 @@ fn wait_value(agent_id: &str, row: &Value) -> Value {
     json!({
         "id": row.get("wait_id").and_then(Value::as_str).unwrap_or_default(),
         "agentId": agent_id,
-        "note": truncate_chars(row.get("note").and_then(Value::as_str).unwrap_or(""), NOTE_LIMIT),
+        "note": truncate_utf16(row.get("note").and_then(Value::as_str).unwrap_or(""), NOTE_LIMIT),
         "requestMessageId": row
             .get("request_delivery_id")
             .and_then(Value::as_str)
             .unwrap_or_default(),
-        "requestText": truncate_chars(
+        "requestText": truncate_utf16(
             row.get("request_text").and_then(Value::as_str).unwrap_or(""),
             REQUEST_TEXT_LIMIT,
         ),
         "routineId": optional("routine_id"),
-        "createdAt": truncate_chars(
+        "createdAt": truncate_utf16(
             row.get("created_at").and_then(Value::as_str).unwrap_or(""),
             160,
         ),
@@ -126,7 +126,7 @@ fn wait_value(agent_id: &str, row: &Value) -> Value {
             .get("woken_at")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .map(|value| truncate_chars(value, 160)),
+            .map(|value| truncate_utf16(value, 160)),
         "wakeDeliveryId": optional("wake_delivery_id"),
     })
 }

@@ -507,7 +507,7 @@ async fn generate(
         Acp::new_profile_generation(ctx.acp.command.clone(), cwd),
         PathBuf::from(&cwd_text),
     );
-    let acp = guard.acp.as_ref().expect("just attached");
+    let acp = guard.acp.as_ref().ok_or(())?;
     let run = async {
         acp.set_model(model, &cwd_text).await.map_err(|_| ())?;
         let (answer, stop) = acp

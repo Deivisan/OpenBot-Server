@@ -140,7 +140,9 @@ pub async fn set(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
         if !colors.is_object() {
             *colors = json!({});
         }
-        let colors = colors.as_object_mut().expect("chat colors is an object");
+        let colors = colors
+            .as_object_mut()
+            .ok_or_else(|| RpcError::host_error("chat colors unavailable"))?;
         match color {
             Some(color) => {
                 if !colors.contains_key(&agent_id) && colors.len() >= MAX_COLORS {

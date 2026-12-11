@@ -222,7 +222,8 @@ pub struct AgentImportV2ChunkQuery {
 impl AgentImportV2ChunkQuery {
     /// Parses the chunk query the way Bun does: `offset` must be digits
     /// only and a safe integer, `upload` a non-empty identifier
-    /// (at most 128 chars, the `identifier` bound in `admin-wire`).
+    /// (at most 128 UTF-16 units, the `identifier` bound in
+    /// `admin-wire`).
     pub fn from_query(query: &[(String, String)]) -> Result<Self, RpcError> {
         let upload = query
             .iter()
@@ -234,7 +235,7 @@ impl AgentImportV2ChunkQuery {
             .find(|(key, _)| key == "offset")
             .map(|(_, value)| value.as_str())
             .unwrap_or("");
-        if upload.is_empty() || upload.len() > 128 {
+        if upload.is_empty() || !utf16_len_ok(upload, 128) {
             return Err(invalid_request("upload is invalid"));
         }
         if offset.is_empty() || !offset.bytes().all(|byte| byte.is_ascii_digit()) {

@@ -90,7 +90,7 @@ async fn set_enabled(
         .ok_or_else(|| invalid_request(&format!("{what} enabled is invalid")))?;
     let saved = settings::mutate(ctx, section, move |doc| {
         doc.as_object_mut()
-            .expect("settings doc is an object")
+            .ok_or_else(|| RpcError::host_error("settings unavailable"))?
             .insert("enabled".to_string(), json!(enabled));
         Ok(())
     })
@@ -165,7 +165,7 @@ pub async fn memory_review_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
         .ok_or_else(|| invalid_request("memory review interval is invalid"))?;
     let saved = settings::mutate(ctx, MEMORY_REVIEW_SECTION, move |doc| {
         doc.as_object_mut()
-            .expect("settings doc is an object")
+            .ok_or_else(|| RpcError::host_error("settings unavailable"))?
             .insert("interval".to_string(), json!(interval));
         Ok(())
     })

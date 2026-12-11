@@ -760,6 +760,7 @@ pub async fn update(ctx: &Ctx, body: &Value, variant: Variant) -> Result<Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_env::EnvGuard;
     use openbot_core::acp::Acp;
 
     fn scratch(prefix: &str) -> PathBuf {
@@ -818,30 +819,6 @@ mod tests {
             "headers": [{"name": "X-Tenant", "value": "acme"}],
             "harness": "opencode",
         })
-    }
-
-    /// A config dir is resolved from the environment, so the tests point
-    /// it at a scratch dir and restore the previous value afterwards.
-    struct EnvGuard {
-        key: &'static str,
-        previous: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let previous = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(previous) => std::env::set_var(self.key, previous),
-                None => std::env::remove_var(self.key),
-            }
-        }
     }
 
     #[tokio::test]
