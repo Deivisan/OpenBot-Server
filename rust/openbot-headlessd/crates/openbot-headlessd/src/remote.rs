@@ -97,6 +97,21 @@ fn load_session(dir: &Path) -> Result<Session> {
         .context("central auth session is not base64")?;
     let plain = decrypt_obk1(dir, &blob)?;
     let value: Value = serde_json::from_slice(&plain).context("session plaintext is not JSON")?;
+    let api_url = std::env::var("OPENBOT_AUTH_API_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://api.openbot.run".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    session_from_value(&value, api_url)
+}
+
+/// Pure session shape check, split from the file/decrypt path so the
+/// token rules are unit-testable: a non-empty session token is
+/// mandatory, machine tokens are keyed by lowercased host id and empty
+/// values are dropped (an empty stored token would otherwise suppress
+/// credential rotation in `register`).
+fn session_from_value(value: &Value, api_url: String) -> Result<Session> {
     let token = value
         .get("sessionToken")
         .and_then(Value::as_str)
@@ -106,19 +121,11 @@ fn load_session(dir: &Path) -> Result<Session> {
     let mut machine_tokens = HashMap::new();
     if let Some(obj) = value.get("teamHostTokens").and_then(Value::as_object) {
         for (k, v) in obj {
-            if let Some(t) = v.as_str() {
-                if !t.is_empty() {
-                    machine_tokens.insert(k.to_lowercase(), t.to_string());
-                }
+            if let Some(t) = v.as_str().filter(|t| !t.is_empty()) {
+                machine_tokens.insert(k.to_lowercase(), t.to_string());
             }
         }
     }
-    let api_url = std::env::var("OPENBOT_AUTH_API_URL")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "https://api.openbot.run".to_string())
-        .trim_end_matches('/')
-        .to_string();
     Ok(Session {
         token,
         api_url,
@@ -151,11 +158,10 @@ fn identity_from_value(value: &Value) -> Result<Identity> {
     let mut matching = hosts.iter().filter(|h| {
         h.get("members")
             .and_then(Value::as_array)
-            .map(|ms| {
+            .is_some_and(|ms| {
                 ms.iter()
                     .any(|m| m.get("accountId").and_then(Value::as_str) == Some(active))
             })
-            .unwrap_or(false)
     });
     let host = matching
         .next()
@@ -252,17 +258,7 @@ async fn register(
         .machine_tokens
         .get(&identity.host_id.to_lowercase())
         .cloned();
-    let mut body = json!({
-        "hostId": identity.host_id,
-        "name": identity.name,
-        "ownerMembershipId": identity.owner_id,
-        "devicePublicKey": identity.public_key,
-        "automatic": true,
-        "rotateCredential": stored.is_none(),
-    });
-    if let Some(m) = &stored {
-        body["machineToken"] = json!(m);
-    }
+    let body = register_body(identity, stored.as_deref());
     let resp = client
         .post(format!("{}/v2/remote/hosts/register", session.api_url))
         .bearer_auth(bearer)
@@ -277,22 +273,54 @@ async fn register(
         bail!("register failed: HTTP {status} {body}");
     }
     let value: Value = resp.json().await.context("register response is not JSON")?;
-    if let Some(mt) = value.get("machineToken").and_then(Value::as_str) {
-        if !mt.is_empty() {
-            return Ok(mt.to_string());
-        }
+    machine_token_from_value(&value, stored)
+}
+
+/// Register request body: the stored machine token is presented when
+/// there is one, and credential rotation is requested exactly when
+/// there is not (a fresh token must come back in the response then).
+fn register_body(identity: &Identity, stored: Option<&str>) -> Value {
+    let mut body = json!({
+        "hostId": identity.host_id,
+        "name": identity.name,
+        "ownerMembershipId": identity.owner_id,
+        "devicePublicKey": identity.public_key,
+        "automatic": true,
+        "rotateCredential": stored.is_none(),
+    });
+    if let Some(m) = stored {
+        body["machineToken"] = json!(m);
     }
-    stored.ok_or_else(|| anyhow::anyhow!("register returned no machine token"))
+    body
+}
+
+/// The machine token to keep after registering: the fresh one from the
+/// response when present, otherwise the stored one. Neither is an
+/// error, never an empty token.
+fn machine_token_from_value(value: &Value, stored: Option<String>) -> Result<String> {
+    if let Some(mt) = value
+        .get("machineToken")
+        .and_then(Value::as_str)
+        .filter(|mt| !mt.is_empty())
+    {
+        return Ok(mt.to_string());
+    }
+    stored
+        .filter(|mt| !mt.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("register returned no machine token"))
 }
 
 fn urlenc(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'~' | b'.' => {
                 out.push(b as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     out
@@ -324,6 +352,13 @@ async fn ticket(
         bail!("ticket failed: HTTP {status} {body}");
     }
     let value: Value = resp.json().await.context("ticket response is not JSON")?;
+    ticket_from_value(&value)
+}
+
+/// Pure ticket shape check: both fields present and non-empty, and the
+/// Signal URL is `wss` (plain `ws` only to a loopback dev server, so a
+/// compromised or misconfigured API cannot downgrade the transport).
+fn ticket_from_value(value: &Value) -> Result<(String, String)> {
     let ticket = value
         .get("ticket")
         .and_then(Value::as_str)
@@ -336,25 +371,29 @@ async fn ticket(
         .filter(|t| !t.is_empty())
         .ok_or_else(|| anyhow::anyhow!("ticket response has no signalUrl"))?
         .to_string();
-    let parsed = reqwest::Url::parse(&signal_url).ok();
-    let dev_host = parsed
-        .as_ref()
-        .map(|u| u.host_str() == Some("127.0.0.1") || u.host_str() == Some("localhost"))
-        .unwrap_or(false);
-    let scheme_ok = parsed
-        .as_ref()
-        .map(|u| u.scheme() == "wss" || (u.scheme() == "ws" && dev_host))
-        .unwrap_or(false);
-    if !scheme_ok {
+    if !signal_url_allowed(&signal_url) {
         bail!("signal URL is not wss");
     }
     Ok((signal_url, ticket))
 }
 
+fn signal_url_allowed(signal_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(signal_url) else {
+        return false;
+    };
+    let dev_host = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"));
+    parsed.scheme() == "wss" || (parsed.scheme() == "ws" && dev_host)
+}
+
 async fn prepare(dir: &Path) -> Result<(Session, Identity, reqwest::Client, String)> {
     let session = load_session(dir)?;
     let identity = load_identity(dir)?;
+    // Connect and total bounds for every account-API call made with
+    // this client (access-token, register, ticket): a black-holed
+    // connection must fail into the reconnect backoff, not park the
+    // publish loop forever.
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .build()?;
     let bearer = fetch_bearer(&client, &session).await?;
@@ -416,6 +455,26 @@ fn jitter_fraction() -> f64 {
         .unwrap_or(0.5)
 }
 
+/// Bound for one send into a connection's rpc pump. The pump is a
+/// 64-slot channel drained by the Signal task; if it stays full this
+/// long the connection is wedged, and the sender must give up (the
+/// reconnect path resyncs) instead of parking a task per event/reply.
+const PUMP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn send_to_pump(
+    tx: &mpsc::Sender<(String, openbot_signal::signal::Payload)>,
+    frame: (String, openbot_signal::signal::Payload),
+) -> bool {
+    match tokio::time::timeout(PUMP_SEND_TIMEOUT, tx.send(frame)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            eprintln!("[remote] rpc pump send timed out after {PUMP_SEND_TIMEOUT:?}; giving up on this connection's pump");
+            false
+        }
+    }
+}
+
 /// Forward live events from the process-wide broadcast bus into one
 /// connection's rpc pump.
 ///
@@ -438,13 +497,14 @@ async fn forward_live_events(
                     match openbot_core::event_frame_sequence(&text) {
                         Some(sequence) => {
                             let reset = openbot_core::event_reset_frame(sequence);
-                            if live_tx
-                                .send((
+                            if !send_to_pump(
+                                &live_tx,
+                                (
                                     "events".to_string(),
                                     openbot_signal::signal::Payload::Text(reset),
-                                ))
-                                .await
-                                .is_err()
+                                ),
+                            )
+                            .await
                             {
                                 break;
                             }
@@ -460,10 +520,11 @@ async fn forward_live_events(
                         }
                     }
                 }
-                if live_tx
-                    .send((kind, openbot_signal::signal::Payload::Text(text)))
-                    .await
-                    .is_err()
+                if !send_to_pump(
+                    &live_tx,
+                    (kind, openbot_signal::signal::Payload::Text(text)),
+                )
+                .await
                 {
                     break;
                 }
@@ -519,17 +580,31 @@ pub async fn run(
         files: std::sync::Arc::new(openbot_core::files::Store::new(&dir)),
     };
     // Routines fire from the host itself: one scheduler pass every 30 s.
-    tokio::spawn(openbot_rpc::rpc::scheduler_loop(std::sync::Arc::new(
-        ctx.clone(),
-    )));
+    // Supervised: a scheduler panic/exit used to stop routines silently
+    // for the rest of the process lifetime. The supervisor handle is
+    // deliberately detached: when Signal is held off this function
+    // returns, and the scheduler must keep firing routines anyway. (If
+    // `run` itself is restarted after a panic, a second scheduler can
+    // briefly coexist; routine claiming is atomic, so runs do not
+    // duplicate.)
+    let scheduler_ctx = std::sync::Arc::new(ctx.clone());
+    let _scheduler = crate::supervise::spawn_supervised(
+        "scheduler",
+        crate::supervise::Policy::LOOP,
+        move || openbot_rpc::rpc::scheduler_loop(std::sync::Arc::clone(&scheduler_ctx)),
+    );
     // Shared by ticket failures and signal drops; reset on authentication.
     let mut backoff = Backoff::new();
     loop {
         let bearer = match fetch_bearer(&client, &session).await {
             Ok(bearer) => bearer,
             Err(e) => {
-                eprintln!("[remote] access-token failed: {e:#}");
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                // Same capped backoff as ticket/signal failures: a
+                // permanently rejected session must not hammer the
+                // account API every 10 s forever.
+                let delay = backoff.next_delay();
+                eprintln!("[remote] access-token failed: {e:#}; retrying in {delay:?}");
+                tokio::time::sleep(delay).await;
                 continue;
             }
         };
@@ -554,10 +629,17 @@ pub async fn run(
         }
         let (app_tx, mut app_rx) = mpsc::channel::<(String, openbot_signal::signal::Payload)>(64);
         let (rpc_tx, rpc_rx) = mpsc::channel::<(String, openbot_signal::signal::Payload)>(64);
+        // Tasks owned by this connection attempt; aborted when the
+        // attempt ends so reconnects do not accumulate forwarders
+        // holding clones of dead pumps.
+        let mut connection_tasks = crate::supervise::TaskGuard::new();
         // Live events (streaming deltas) from the Ctx bus into this
         // connection's rpc pump; a lagged receiver resyncs with an
         // event-reset instead of dropping sequenced frames (CR-030).
-        tokio::spawn(forward_live_events(event_tx.subscribe(), rpc_tx.clone()));
+        connection_tasks.push(crate::supervise::spawn_logged(
+            "live-event-forwarder",
+            forward_live_events(event_tx.subscribe(), rpc_tx.clone()),
+        ));
         let auth = AuthContext {
             host_id: identity.host_id.clone(),
             host_secret_pem: identity.secret_pem.clone(),
@@ -581,10 +663,21 @@ pub async fn run(
         // select! panics ("JoinHandle polled after completion") once it has
         // fired and another branch wins the race. mpsc recv is cancel-safe.
         let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
-        tokio::spawn(async move {
-            let _ = signal_task.await;
+        connection_tasks.push(tokio::spawn(async move {
+            // AbortOnDrop: aborting this watcher (connection teardown)
+            // must take the Signal task with it, not detach it holding
+            // the socket open into the next reconnect.
+            let mut signal_task = crate::supervise::AbortOnDrop(signal_task);
+            match (&mut signal_task.0).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("[remote] signal task failed: {e:#}"),
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => {
+                    eprintln!("[remote] signal task panicked: {error}");
+                }
+            }
             let _ = done_tx.send(()).await;
-        });
+        }));
         // signal_connected tracks authenticated peers, not app traffic: a
         // peer that authenticates without sending still counts as connected,
         // and its close disconnects even while the Signal task stays up.
@@ -625,10 +718,14 @@ pub async fn run(
                     let Some((channel, payload)) = maybe else { break; };
                     let ctx2 = ctx.clone();
                     let tx2 = rpc_tx.clone();
-                    tokio::spawn(async move {
+                    // Logged, not supervised: the work belongs to one
+                    // request, but its panic must not vanish silently.
+                    // Replies go through the bounded pump send so a
+                    // wedged connection cannot park the handler task.
+                    crate::supervise::spawn_logged("rpc-handler", async move {
                         let replies = openbot_rpc::rpc::handle(&ctx2, &channel, payload).await;
                         for pair in replies {
-                            if tx2.send(pair).await.is_err() {
+                            if !send_to_pump(&tx2, pair).await {
                                 break;
                             }
                         }
@@ -640,6 +737,9 @@ pub async fn run(
                 }
             }
         }
+        // Tear this attempt's tasks down now, not after the backoff
+        // sleep at the end of the iteration.
+        connection_tasks.abort_all();
         if let Ok(mut st) = state.lock() {
             st.signal_connected = false;
             if st.account == "signed_in" {
@@ -718,6 +818,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pump_send_reports_closed_channel_instead_of_parking() {
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(
+            send_to_pump(
+                &tx,
+                (
+                    "events".to_string(),
+                    openbot_signal::signal::Payload::Text("x".to_string()),
+                ),
+            )
+            .await
+        );
+        assert!(rx.recv().await.is_some());
+        drop(rx);
+        assert!(
+            !send_to_pump(
+                &tx,
+                (
+                    "events".to_string(),
+                    openbot_signal::signal::Payload::Text("x".to_string()),
+                ),
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
     async fn live_events_without_lag_are_forwarded_without_a_reset() {
         let (event_tx, _) = tokio::sync::broadcast::channel::<(String, String)>(8);
         let live_rx = event_tx.subscribe();
@@ -734,7 +861,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod identity_tests {
     use super::*;
 
     fn host(server_id: &str, members: Value) -> Value {
@@ -807,6 +934,112 @@ mod tests {
             ],
         });
         assert!(identity_from_value(&two_hosts).is_err());
+    }
+
+    #[test]
+    fn session_requires_token_and_normalizes_machine_tokens() {
+        let session = session_from_value(
+            &json!({
+                "sessionToken": "session",
+                "teamHostTokens": {"HOST-A": "machine-a", "host-b": "", "host-c": 42},
+            }),
+            "https://api.example".to_string(),
+        )
+        .expect("valid session");
+        assert_eq!(session.token, "session");
+        assert_eq!(
+            session.machine_tokens.get("host-a").map(String::as_str),
+            Some("machine-a")
+        );
+        assert_eq!(session.machine_tokens.len(), 1, "empty/non-string dropped");
+        assert!(session_from_value(&json!({}), "https://api.example".into()).is_err());
+        assert!(
+            session_from_value(&json!({"sessionToken": ""}), "https://api.example".into()).is_err()
+        );
+    }
+
+    #[test]
+    fn register_body_rotates_only_without_stored_token() {
+        let identity = Identity {
+            host_id: "host-1".to_string(),
+            name: "Host".to_string(),
+            owner_id: "owner-1".to_string(),
+            public_key: Some("pub".to_string()),
+            secret_pem: "secret".to_string(),
+        };
+        let fresh = register_body(&identity, None);
+        assert_eq!(fresh["rotateCredential"], true);
+        assert!(fresh.get("machineToken").is_none());
+        let stored = register_body(&identity, Some("machine"));
+        assert_eq!(stored["rotateCredential"], false);
+        assert_eq!(stored["machineToken"], "machine");
+    }
+
+    #[test]
+    fn machine_token_prefers_fresh_then_stored_never_empty() {
+        assert_eq!(
+            machine_token_from_value(
+                &json!({"machineToken": "fresh"}),
+                Some("stored".to_string())
+            )
+            .unwrap(),
+            "fresh"
+        );
+        assert_eq!(
+            machine_token_from_value(&json!({}), Some("stored".to_string())).unwrap(),
+            "stored"
+        );
+        assert!(machine_token_from_value(&json!({"machineToken": ""}), None).is_err());
+        assert!(machine_token_from_value(&json!({}), Some(String::new())).is_err());
+    }
+
+    #[test]
+    fn ticket_requires_wss_except_loopback_dev() {
+        let (url, ticket) = ticket_from_value(&json!({
+            "ticket": "t", "signalUrl": "wss://signal.example/ws",
+        }))
+        .expect("wss accepted");
+        assert_eq!(url, "wss://signal.example/ws");
+        assert_eq!(ticket, "t");
+        assert!(ticket_from_value(&json!({
+            "ticket": "t", "signalUrl": "ws://127.0.0.1:8080/ws",
+        }))
+        .is_ok());
+        assert!(ticket_from_value(&json!({
+            "ticket": "t", "signalUrl": "ws://signal.example/ws",
+        }))
+        .is_err());
+        assert!(ticket_from_value(&json!({
+            "ticket": "t", "signalUrl": "https://signal.example/ws",
+        }))
+        .is_err());
+        assert!(ticket_from_value(&json!({"signalUrl": "wss://signal.example"})).is_err());
+        assert!(ticket_from_value(&json!({"ticket": "", "signalUrl": "wss://x"})).is_err());
+        assert!(!signal_url_allowed("not a url"));
+    }
+
+    #[test]
+    fn urlenc_escapes_reserved_and_keeps_unreserved() {
+        assert_eq!(urlenc("host-1_~.abcXYZ09"), "host-1_~.abcXYZ09");
+        assert_eq!(urlenc("a/b?c=d e"), "a%2Fb%3Fc%3Dd%20e");
+        assert_eq!(urlenc(""), "");
+    }
+
+    #[test]
+    fn decrypt_obk1_rejects_malformed_blobs_before_reading_the_key() {
+        let dir = Path::new("/nonexistent-openbot-test-dir");
+        assert!(decrypt_obk1(dir, b"").is_err());
+        assert!(decrypt_obk1(dir, b"obk1-short").is_err());
+        let mut wrong_magic = b"xxxx".to_vec();
+        wrong_magic.extend_from_slice(&[0u8; 64]);
+        assert!(decrypt_obk1(dir, &wrong_magic).is_err());
+    }
+
+    #[test]
+    fn publish_state_defaults_to_signed_out() {
+        let state = PublishState::default();
+        assert_eq!(state.account, "signed_out");
+        assert!(!state.signal_connected);
     }
 
     #[test]

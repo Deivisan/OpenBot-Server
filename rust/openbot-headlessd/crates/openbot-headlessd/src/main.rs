@@ -16,11 +16,12 @@
 //! control socket, so they work unchanged.
 
 mod remote;
+mod supervise;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -158,10 +159,49 @@ async fn v1_models(State(app): State<Arc<App>>) -> Json<Value> {
     Json(app.acp.models())
 }
 
+/// How long a local HTTP caller may wait for the turn mutex. A turn can
+/// legitimately run for minutes; queueing behind it without a bound
+/// parked the caller (and its connection) for just as long with no
+/// signal. Past this, the honest answer is 503 "busy, retry".
+const TURN_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Outer bound for `POST /v1/model`: cold-starting the agent plus the
+/// 60 s `session/set_config_option` request inside `set_model`.
+const MODEL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Outer bound for `POST /v1/cancel` (the cancel write itself is
+/// already bounded at 2 s inside the ACP client; this covers lock waits).
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Turn timeout for `POST /v1/chat`: default 180 s, ceiling 600 s (the
+/// turn holds the mutex, so an unbounded client timeout would block
+/// every other chat and the model endpoint), floor 1 s so `0` is a
+/// short turn instead of an instant, confusing failure.
+fn chat_timeout_s(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(180).clamp(1, 600)
+}
+
+/// Line count for `GET /v1/logs`: default 60, ceiling 2000.
+fn logs_line_count(requested: Option<usize>) -> usize {
+    requested.unwrap_or(60).min(2000)
+}
+
+fn turn_busy_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error": "another turn is running; retry shortly"})),
+    )
+        .into_response()
+}
+
 /// Local control for the running turn: `session/cancel` to the agent. The app
 /// reaches the same behaviour through `POST /v1/agents/<id>/interrupt`.
 async fn v1_cancel(State(app): State<Arc<App>>) -> Json<Value> {
-    let cancelled = app.acp.cancel().await;
+    let cancelled = match tokio::time::timeout(CANCEL_TIMEOUT, app.acp.cancel()).await {
+        Ok(cancelled) => cancelled,
+        Err(_) => {
+            eprintln!("openbot-headlessd: /v1/cancel timed out after {CANCEL_TIMEOUT:?}");
+            false
+        }
+    };
     Json(json!({"cancelled": cancelled}))
 }
 
@@ -183,13 +223,13 @@ async fn v1_chat(State(app): State<Arc<App>>, Json(body): Json<ChatIn>) -> Respo
         )
             .into_response();
     }
-    // The turn holds the mutex: an unbounded client timeout would block every other
-    // chat and the model endpoint. 10 minutes is the ceiling.
-    let timeout = body.timeout_s.unwrap_or(180).min(600);
+    let timeout = chat_timeout_s(body.timeout_s);
     if body.stream {
         return v1_chat_stream(app, text, timeout).await;
     }
-    let _turn = app.turn.lock().await;
+    let Ok(_turn) = tokio::time::timeout(TURN_LOCK_TIMEOUT, app.turn.lock()).await else {
+        return turn_busy_response();
+    };
     let started = Instant::now();
     let cwd = app.workdir.to_string_lossy().to_string();
     match app.acp.prompt(&text, &cwd, timeout).await {
@@ -232,8 +272,14 @@ fn chat_error_payload(error: &str, ms: u64) -> Value {
 /// one; a dropped SSE connection cancels it too.
 async fn v1_chat_stream(app: Arc<App>, text: String, timeout: u64) -> Response {
     // Owned guard: it moves into the streaming task and is released when the
-    // turn ends (a borrowed guard cannot outlive this handler).
-    let turn_guard = Arc::clone(&app.turn).lock_owned().await;
+    // turn ends (a borrowed guard cannot outlive this handler). The wait
+    // for it is bounded like the non-streaming path: 503 before any SSE
+    // byte is sent, so the client sees a plain HTTP error.
+    let Ok(turn_guard) =
+        tokio::time::timeout(TURN_LOCK_TIMEOUT, Arc::clone(&app.turn).lock_owned()).await
+    else {
+        return turn_busy_response();
+    };
     let acp = Arc::clone(&app.acp);
     let cwd = app.workdir.to_string_lossy().to_string();
 
@@ -243,7 +289,7 @@ async fn v1_chat_stream(app: Arc<App>, text: String, timeout: u64) -> Response {
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
 
     let acp_task = Arc::clone(&acp);
-    tokio::spawn(async move {
+    supervise::spawn_logged("v1-chat-stream", async move {
         let started = Instant::now();
         // Forward assistant chunks to the SSE consumer as they arrive. A
         // failed send means the consumer left: stop the turn, but keep the
@@ -266,7 +312,11 @@ async fn v1_chat_stream(app: Arc<App>, text: String, timeout: u64) -> Response {
         // No more chunks will arrive once the sink is cleared; the forwarder
         // drains what is buffered and then ends.
         acp_task.set_chunk_sink(None);
-        let _ = forward.await;
+        if let Err(error) = forward.await {
+            if !error.is_cancelled() {
+                eprintln!("openbot-headlessd: chat chunk forwarder panicked: {error}");
+            }
+        }
         let ms = started.elapsed().as_millis() as u64;
         let event = match result {
             Ok((_reply, stop)) => Event::default().data(chat_done_payload(&stop, ms).to_string()),
@@ -290,13 +340,20 @@ struct ModelIn {
 }
 
 async fn v1_model(State(app): State<Arc<App>>, Json(body): Json<ModelIn>) -> Response {
-    let _turn = app.turn.lock().await;
+    let Ok(_turn) = tokio::time::timeout(TURN_LOCK_TIMEOUT, app.turn.lock()).await else {
+        return turn_busy_response();
+    };
     let cwd = app.workdir.to_string_lossy().to_string();
-    match app.acp.set_model(&body.value, &cwd).await {
-        Ok(v) => Json(json!({"ok": true, "model": body.value, "result": v})).into_response(),
-        Err(e) => (
+    match tokio::time::timeout(MODEL_TIMEOUT, app.acp.set_model(&body.value, &cwd)).await {
+        Ok(Ok(v)) => Json(json!({"ok": true, "model": body.value, "result": v})).into_response(),
+        Ok(Err(e)) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error": e.to_string()})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"ok": false, "error": "model change timed out"})),
         )
             .into_response(),
     }
@@ -332,7 +389,7 @@ async fn v1_logs(State(app): State<Arc<App>>, Query(q): Query<LogsIn>) -> Respon
     let Some(path) = app.log_path.clone() else {
         return (StatusCode::NOT_FOUND, "no log configured").into_response();
     };
-    let n = q.n.unwrap_or(60).min(2000);
+    let n = logs_line_count(q.n);
     match read_tail(&path, 256 * 1024) {
         Ok(text) => {
             let tail: Vec<&str> = text
@@ -376,11 +433,22 @@ fn main() {
         }
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("runtime");
-    if let Err(e) = rt.block_on(run()) {
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("openbot-headlessd: could not start the async runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    let result = rt.block_on(run());
+    // `run` already drained/aborted its own tasks with bounds; this is
+    // the last guarantee that a wedged detached task cannot keep the
+    // process alive past a stop. Exit explicitly either way.
+    rt.shutdown_timeout(Duration::from_secs(2));
+    if let Err(e) = result {
         eprintln!("openbot-headlessd: {e:#}");
         std::process::exit(1);
     }
@@ -450,13 +518,25 @@ async fn run() -> anyhow::Result<()> {
             }
         }
     }
-    if PathBuf::from(&socket).exists() {
-        match tokio::net::UnixStream::connect(&socket).await {
-            Ok(_) => anyhow::bail!(
+    if socket.exists() {
+        // Bounded: a listener with a full backlog must not park startup
+        // forever. A timeout is treated as "someone is there" (refuse),
+        // never as stale, so a live-but-wedged host keeps its socket.
+        let probe = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::UnixStream::connect(&socket),
+        )
+        .await;
+        match probe {
+            Ok(Ok(_)) => anyhow::bail!(
                 "another host is already listening on {}; refusing to replace it",
                 socket.display()
             ),
-            Err(_) => {
+            Err(_) => anyhow::bail!(
+                "control socket {} did not answer within 2s; refusing to replace it",
+                socket.display()
+            ),
+            Ok(Err(_)) => {
                 let _ = std::fs::remove_file(&socket);
             }
         }
@@ -517,27 +597,50 @@ async fn run() -> anyhow::Result<()> {
         socket.display()
     );
 
+    // Every background task is supervised (panic/early-exit is logged
+    // and restarted with backoff) and owned by this guard, so shutdown
+    // aborts them all instead of leaving detached tasks behind.
+    let mut background = supervise::TaskGuard::new();
     if env_or("OPENBOT_HEADLESS_PUBLISH", "0") == "1" {
         let publish = Arc::clone(&app.publish);
         let acp = Arc::clone(&app.acp);
         let workdir = app.workdir.clone();
         let turn = Arc::clone(&app.turn);
-        tokio::spawn(async move {
-            remote::run(publish, acp, workdir, turn).await;
-        });
+        // Not restart-on-exit: `remote::run` returns on purpose when
+        // Signal is held off; resurrecting it would loop registrations.
+        let policy = supervise::Policy {
+            restart_on_exit: false,
+            max_restarts: None,
+        };
+        background.push(supervise::spawn_supervised(
+            "remote-publish",
+            policy,
+            move || {
+                remote::run(
+                    Arc::clone(&publish),
+                    Arc::clone(&acp),
+                    workdir.clone(),
+                    Arc::clone(&turn),
+                )
+            },
+        ));
         eprintln!("openbot-headlessd: remote publish enabled");
     } else {
         // Without the publish path there is no remote Ctx; the scheduler still
         // runs so routines fire on a host used only through the local socket.
-        let ctx = Ctx {
+        let ctx = Arc::new(Ctx {
             acp: Arc::clone(&app.acp),
             workdir: app.workdir.clone(),
             user_data: user_data_dir(),
             turn: Arc::clone(&app.turn),
             events: None,
             files: Arc::new(files::Store::new(&user_data_dir())),
-        };
-        tokio::spawn(openbot_rpc::rpc::scheduler_loop(Arc::new(ctx)));
+        });
+        background.push(supervise::spawn_supervised(
+            "scheduler",
+            supervise::Policy::LOOP,
+            move || openbot_rpc::rpc::scheduler_loop(Arc::clone(&ctx)),
+        ));
     }
 
     // Warm the agent in the background: the socket answers first, exactly like
@@ -550,22 +653,30 @@ async fn run() -> anyhow::Result<()> {
     if app.acp.warmup_enabled() {
         let acp = Arc::clone(&app.acp);
         let cwd = app.workdir.to_string_lossy().to_string();
-        tokio::spawn(async move {
-            for attempt in 1..=3u32 {
-                match acp.ensure_session(&cwd).await {
-                    Ok(id) => {
-                        eprintln!("agent session ready: {id} (attempt {attempt})");
-                        return;
-                    }
-                    Err(e) => {
-                        eprintln!("agent not ready (attempt {attempt}): {e:#}");
-                        acp.set_error(Some(e.to_string()));
-                        tokio::time::sleep(std::time::Duration::from_secs(5 * u64::from(attempt)))
-                            .await;
+        background.push(supervise::spawn_supervised(
+            "agent-warmup",
+            supervise::Policy::FINITE,
+            move || {
+                let acp = Arc::clone(&acp);
+                let cwd = cwd.clone();
+                async move {
+                    for attempt in 1..=3u32 {
+                        match acp.ensure_session(&cwd).await {
+                            Ok(id) => {
+                                eprintln!("agent session ready: {id} (attempt {attempt})");
+                                return;
+                            }
+                            Err(e) => {
+                                eprintln!("agent not ready (attempt {attempt}): {e:#}");
+                                acp.set_error(Some(e.to_string()));
+                                tokio::time::sleep(Duration::from_secs(5 * u64::from(attempt)))
+                                    .await;
+                            }
+                        }
                     }
                 }
-            }
-        });
+            },
+        ));
     }
 
     // Idle shutdown (opt-in only): when OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S
@@ -576,17 +687,22 @@ async fn run() -> anyhow::Result<()> {
     // through `ensure_session`, so nothing else has to know about it.
     if let Some(timeout) = app.acp.idle_timeout() {
         let acp = Arc::clone(&app.acp);
-        tokio::spawn(async move {
-            // Check twice per timeout, at least every 5 s, at most every 60 s.
-            let interval = std::time::Duration::from_secs(timeout.as_secs() / 2).clamp(
-                std::time::Duration::from_secs(5),
-                std::time::Duration::from_secs(60),
-            );
-            loop {
-                tokio::time::sleep(interval).await;
-                let _ = acp.shutdown_if_idle().await;
-            }
-        });
+        // Check twice per timeout, at least every 5 s, at most every 60 s.
+        let interval = Duration::from_secs(timeout.as_secs() / 2)
+            .clamp(Duration::from_secs(5), Duration::from_secs(60));
+        background.push(supervise::spawn_supervised(
+            "agent-idle-reaper",
+            supervise::Policy::LOOP,
+            move || {
+                let acp = Arc::clone(&acp);
+                async move {
+                    loop {
+                        tokio::time::sleep(interval).await;
+                        let _ = acp.shutdown_if_idle().await;
+                    }
+                }
+            },
+        ));
         eprintln!("openbot-headlessd: agent idle timeout {timeout:?}");
     }
 
@@ -594,36 +710,276 @@ async fn run() -> anyhow::Result<()> {
     // update status route serves the cached outcome, never the network.
     // OPENBOT_HEADLESS_UPDATE_CHECK=0 disables the poll.
     if host_update::check_enabled() {
-        tokio::spawn(host_update::refresh_loop());
+        background.push(supervise::spawn_supervised(
+            "update-check",
+            supervise::Policy::LOOP,
+            || host_update::refresh_loop(),
+        ));
     }
 
-    let result = tokio::select! {
-        served = axum::serve(listener, router) => served.map_err(anyhow::Error::from),
-        _ = shutdown_signal() => {
+    // Signal streams are registered before serving so a SIGTERM during
+    // startup is handled by the same path. Registration failure is not
+    // fatal: without a handler the default action still terminates the
+    // process, which beats panicking (`expect`) on a stop path.
+    let mut signals = SignalStreams::register();
+
+    // Graceful HTTP drain with a hard ceiling: closing the listener is
+    // immediate, in-flight requests get SERVE_DRAIN_TIMEOUT to finish,
+    // then the serve task is aborted. A streaming chat therefore cannot
+    // keep the daemon alive past a stop (previously the serve future
+    // was simply dropped and connections/tasks were left to chance).
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut serve = supervise::AbortOnDrop(tokio::spawn(
+        axum::serve(listener, router).with_graceful_shutdown(async move {
+            let _ = shutdown_rx.wait_for(|stopping| *stopping).await;
+        }),
+    ));
+
+    enum Trigger {
+        Served(std::io::Result<()>),
+        Signal,
+        Restart,
+    }
+    let trigger = tokio::select! {
+        served = &mut serve.0 => Trigger::Served(match served {
+            Ok(result) => result,
+            Err(error) => Err(std::io::Error::other(format!("serve task failed: {error}"))),
+        }),
+        _ = signals.recv() => Trigger::Signal,
+        _ = host_lifecycle::wait_for_restart() => Trigger::Restart,
+    };
+    let result = match trigger {
+        Trigger::Served(result) => result.map_err(anyhow::Error::from),
+        Trigger::Signal => {
             eprintln!("openbot-headlessd: signal received, stopping");
             Ok(())
         }
-        _ = host_lifecycle::wait_for_restart() => {
+        Trigger::Restart => {
             eprintln!("openbot-headlessd: restart requested, stopping");
             // Let the `200 {}` flush to the client before tearing the
             // socket down; the watchdog resurrects the host.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             Ok(())
         }
     };
+
+    // A second SIGTERM/SIGINT during shutdown means "now": exit
+    // immediately instead of finishing the drain/kill sequence.
+    tokio::spawn(async move {
+        signals.recv().await;
+        eprintln!("openbot-headlessd: second signal received, exiting now");
+        std::process::exit(1);
+    });
+    let _ = shutdown_tx.send(true);
+    if tokio::time::timeout(SERVE_DRAIN_TIMEOUT, &mut serve.0)
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "openbot-headlessd: HTTP drain exceeded {SERVE_DRAIN_TIMEOUT:?}; aborting serve task"
+        );
+        serve.0.abort();
+    }
+    drop(serve);
+
+    // Stop background work first so nothing spawns new children while
+    // the process tree is being torn down.
+    background.abort_all();
+
+    // Kill the whole descendant tree, not just the agent: the main
+    // agent shares this process's group (only profile generations lead
+    // their own), so a group kill would hit the daemon itself.
+    // Descendants are found by walking /proc ppids from our own pid —
+    // the same scope rule as background-processes — SIGTERMed deepest
+    // first, given a grace period, then SIGKILLed if still alive.
+    let descendants = signal_descendants(SIGTERM);
     app.acp.shutdown_now();
+    let survivors = wait_descendants_gone(&descendants, DESCENDANT_TERM_GRACE).await;
+    if !survivors.is_empty() {
+        eprintln!(
+            "openbot-headlessd: {} descendant(s) ignored SIGTERM; sending SIGKILL",
+            survivors.len()
+        );
+        // Re-verify against a fresh scan before SIGKILL so a recycled
+        // pid that is no longer our descendant is never signalled.
+        let still_ours: Vec<u32> = current_descendants()
+            .into_iter()
+            .filter(|pid| survivors.contains(pid))
+            .collect();
+        for pid in &still_ours {
+            signal_pid(*pid, SIGKILL);
+        }
+        let _ = wait_descendants_gone(&still_ours, DESCENDANT_KILL_GRACE).await;
+    }
+
     let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&pidfile);
+    // Only remove the pidfile if it still names us: a successor host
+    // may already have written its own during a fast restart.
+    if std::fs::read_to_string(&pidfile).is_ok_and(|text| text.trim() == pid.to_string()) {
+        let _ = std::fs::remove_file(&pidfile);
+    }
     result
 }
 
-async fn shutdown_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut term = signal(SignalKind::terminate()).expect("SIGTERM");
-    let mut int = signal(SignalKind::interrupt()).expect("SIGINT");
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+/// Ceiling for draining in-flight HTTP requests on shutdown.
+const SERVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Grace for descendants to exit after SIGTERM before SIGKILL.
+const DESCENDANT_TERM_GRACE: Duration = Duration::from_secs(2);
+/// Grace for descendants to be reaped after SIGKILL (shutdown proceeds
+/// regardless; the kernel finishes the job).
+const DESCENDANT_KILL_GRACE: Duration = Duration::from_secs(1);
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
+/// SIGTERM/SIGINT streams; either may be missing if registration
+/// failed, in which case that signal keeps its default action.
+struct SignalStreams {
+    term: Option<tokio::signal::unix::Signal>,
+    int: Option<tokio::signal::unix::Signal>,
+}
+
+impl SignalStreams {
+    fn register() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        let term = match signal(SignalKind::terminate()) {
+            Ok(stream) => Some(stream),
+            Err(e) => {
+                eprintln!("openbot-headlessd: could not register SIGTERM handler: {e}");
+                None
+            }
+        };
+        let int = match signal(SignalKind::interrupt()) {
+            Ok(stream) => Some(stream),
+            Err(e) => {
+                eprintln!("openbot-headlessd: could not register SIGINT handler: {e}");
+                None
+            }
+        };
+        Self { term, int }
+    }
+
+    async fn recv(&mut self) {
+        async fn recv_or_pending(stream: Option<&mut tokio::signal::unix::Signal>) {
+            match stream {
+                Some(stream) => {
+                    stream.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        tokio::select! {
+            _ = recv_or_pending(self.term.as_mut()) => {}
+            _ = recv_or_pending(self.int.as_mut()) => {}
+        }
+    }
+}
+
+/// Parse one `/proc/<pid>/stat` line into `(pid, ppid, state)`. The
+/// comm field may contain spaces and parentheses, so fields are split
+/// after the last `)`.
+fn parse_proc_stat(raw: &str) -> Option<(u32, u32, char)> {
+    let pid: u32 = raw.split_whitespace().next()?.parse().ok()?;
+    let close = raw.rfind(')')?;
+    let mut fields = raw.get(close + 2..)?.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    Some((pid, ppid, state))
+}
+
+/// All descendants of `root` from `(pid, ppid)` pairs, deepest first
+/// (so children are signalled before the parents that might respawn
+/// or reap them). `root` itself is never included.
+fn descendants_of(root: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
+    let mut found: Vec<(u32, u32)> = Vec::new(); // (pid, depth)
+    let mut frontier = vec![root];
+    let mut depth = 0u32;
+    while !frontier.is_empty() {
+        depth += 1;
+        let mut next = Vec::new();
+        for (pid, ppid) in pairs {
+            if frontier.contains(ppid) && *pid != root && !found.iter().any(|(p, _)| p == pid) {
+                found.push((*pid, depth));
+                next.push(*pid);
+            }
+        }
+        frontier = next;
+    }
+    found.sort_by_key(|(_, depth)| std::cmp::Reverse(*depth));
+    found.into_iter().map(|(pid, _)| pid).collect()
+}
+
+/// Live (non-zombie) descendants of this process, deepest first.
+/// Empty when `/proc` is unreadable: shutdown then falls back to
+/// killing just the agent, exactly as before.
+fn current_descendants() -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(raw) = std::fs::read_to_string(entry.path().join("stat")) {
+                if let Some((pid, ppid, state)) = parse_proc_stat(&raw) {
+                    if state != 'Z' {
+                        pairs.push((pid, ppid));
+                    }
+                }
+            }
+        }
+    }
+    descendants_of(std::process::id(), &pairs)
+}
+
+fn signal_pid(pid: u32, signal: i32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: plain kill(2) on a pid verified to be our descendant;
+    // a process that already exited just answers ESRCH.
+    unsafe {
+        kill(pid as i32, signal);
+    }
+}
+
+/// Signal every current descendant and return the signalled pids.
+fn signal_descendants(signal: i32) -> Vec<u32> {
+    let descendants = current_descendants();
+    if !descendants.is_empty() {
+        eprintln!(
+            "openbot-headlessd: sending signal {signal} to {} descendant process(es)",
+            descendants.len()
+        );
+    }
+    for pid in &descendants {
+        signal_pid(*pid, signal);
+    }
+    descendants
+}
+
+/// Poll until every pid in `pids` is gone (or a zombie awaiting reap
+/// by init) or `grace` elapses; returns the survivors.
+async fn wait_descendants_gone(pids: &[u32], grace: Duration) -> Vec<u32> {
+    let deadline = Instant::now() + grace;
+    loop {
+        let survivors: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(
+                |pid| match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(raw) => parse_proc_stat(&raw).is_some_and(|(_, _, state)| state != 'Z'),
+                    Err(_) => false,
+                },
+            )
+            .collect();
+        if survivors.is_empty() || Instant::now() >= deadline {
+            return survivors;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -651,6 +1007,115 @@ mod tests {
         let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn test_app() -> Arc<App> {
+        Arc::new(App {
+            acp: Arc::new(Acp::new_with_config("opencode".to_string(), false, None)),
+            started: Instant::now(),
+            version: "test-version".to_string(),
+            workdir: PathBuf::from("/tmp"),
+            log_path: None,
+            turn: Arc::new(AsyncMutex::new(())),
+            publish: Arc::new(std::sync::Mutex::new(remote::PublishState::default())),
+        })
+    }
+
+    #[test]
+    fn chat_timeout_and_logs_count_are_clamped() {
+        assert_eq!(chat_timeout_s(None), 180);
+        assert_eq!(chat_timeout_s(Some(0)), 1);
+        assert_eq!(chat_timeout_s(Some(30)), 30);
+        assert_eq!(chat_timeout_s(Some(10_000)), 600);
+        assert_eq!(logs_line_count(None), 60);
+        assert_eq!(logs_line_count(Some(0)), 0);
+        assert_eq!(logs_line_count(Some(10_000)), 2000);
+    }
+
+    #[test]
+    fn proc_stat_parsing_survives_spaces_and_parens_in_comm() {
+        assert_eq!(
+            parse_proc_stat("123 (opencode) S 1 123 123 0 -1 4194304"),
+            Some((123, 1, 'S'))
+        );
+        assert_eq!(
+            parse_proc_stat("456 (weird ) name) Z 123 456 456 0 -1 0"),
+            Some((456, 123, 'Z'))
+        );
+        assert_eq!(parse_proc_stat("garbage"), None);
+        assert_eq!(parse_proc_stat(""), None);
+    }
+
+    #[test]
+    fn descendants_are_deepest_first_and_exclude_root_and_strangers() {
+        // 1 -> 2 -> 4 -> 5, 1 -> 3; 9 belongs to somebody else.
+        let pairs = [(2, 1), (3, 1), (4, 2), (5, 4), (9, 8), (1, 0)];
+        let found = descendants_of(1, &pairs);
+        assert_eq!(found.len(), 4);
+        assert_eq!(found[0], 5, "deepest descendant is signalled first");
+        assert!(!found.contains(&1));
+        assert!(!found.contains(&9));
+        // A cycle in corrupt input must not loop forever.
+        let cyclic = [(2, 3), (3, 2)];
+        assert!(descendants_of(1, &cyclic).is_empty());
+    }
+
+    #[tokio::test]
+    async fn health_status_metrics_and_models_handlers_answer_without_agent() {
+        let app = test_app();
+        let health = v1_health(State(Arc::clone(&app))).await.0;
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["version"], "test-version");
+
+        let status = status_text(&app);
+        assert!(status.contains("version=test-version\n"));
+        assert!(status.contains("host_impl=rust\n"));
+        assert!(status.contains("account=signed_out\n"));
+        assert!(status.contains("agent_state=idle\n"));
+        assert!(status.contains("models=0\n"));
+
+        let metrics = v1_metrics(State(Arc::clone(&app))).await.0;
+        assert_eq!(metrics["host_impl"], "rust");
+        assert_eq!(metrics["version"], "test-version");
+        assert_eq!(metrics["config_loaded"], false);
+
+        let models = v1_models(State(app)).await.0;
+        assert_eq!(models, json!([]));
+    }
+
+    #[tokio::test]
+    async fn chat_rejects_empty_text_and_cancel_without_session_is_false() {
+        let app = test_app();
+        let response = v1_chat(
+            State(Arc::clone(&app)),
+            Json(ChatIn {
+                text: "   ".to_string(),
+                timeout_s: None,
+                stream: false,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let cancelled = v1_cancel(State(app)).await.0;
+        assert_eq!(cancelled["cancelled"], false);
+    }
+
+    #[tokio::test]
+    async fn logs_without_configured_path_is_404_and_tail_is_bounded() {
+        let app = test_app();
+        let response = v1_logs(State(app), Query(LogsIn { n: None })).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let path = std::env::temp_dir().join(format!(
+            "openbot-read-tail-test-{}",
+            openbot_core::new_uuid()
+        ));
+        std::fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        assert_eq!(read_tail(&path, 1024).unwrap(), "one\ntwo\nthree\nfour\n");
+        // A tail window landing mid-line drops the partial first line.
+        assert_eq!(read_tail(&path, 10).unwrap(), "four\n");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
