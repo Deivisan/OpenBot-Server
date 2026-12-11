@@ -132,3 +132,62 @@ Same desktop, same agent binary, one chat turn served:
 
 Start via the controller: `online em 1s`. Stop: 1 s. Binary: 1.2 MB. The agent is
 untouched — this is the 201 MB the host process was costing.
+
+## Rust host completeness (2026-12-11)
+
+Recount at HEAD `6918574`, fork pinned at `7ca17a9b41`, with the guard's own
+method (`scripts/check-capability-routes.py` applied to `dispatch_part1`–`4`
+in `crates/openbot-rpc/src/rpc.rs`; the guard counts distinct (method,
+path-template) pairs and attributes contract routes to capabilities from
+`packages/contracts/src` in the pinned fork).
+
+| What | Count |
+|---|---|
+| Capabilities advertised (`GET /v1/compatibility`) | 140 |
+| Dispatch match arms in `dispatch_part1`–`4` | 502 |
+| (method, path-template) pairs served | 685 (684 distinct — one duplicate pair) |
+| Distinct contract routes served | **539 / 587 (91.8%)** |
+| Distinct contract routes served, counting multi-capability files | 582 / 630 (92.4%) |
+| v1 codecs fully dispatched | **183 / 195 (93.8%)** |
+
+Of the 140 advertised capabilities, 127 end in `-v1` and 13 do not (10
+markers plus `local-providers`, `local-providers-v2`, `local-providers-v3`).
+
+Retired denominators: 749 routes and 294 v1 codecs do not reproduce with the
+guard's method. The old 274 counted 79 capabilities whose routes were never
+parsed; the contracts declare 306 `-v1` names in total, of which 195 have
+routes attributable to a single capability. The 2026-12-08 audit figures
+(526/749 routes, 146/294 codecs) stay as history, not as a current
+measurement.
+
+**"Served" is not useful coverage.** The counts above count honest-400 and
+empty-shape arms as served: a route that answers 400 because the host has no
+producer behind it, or 200 with its codec's empty shape, still counts.
+Useful coverage was estimated at ~50–55% on 2026-12-08 and has not been
+re-measured since; the served-route percentage must not be read as the share
+of the app that actually works against the Rust host. See "Honest shapes" in
+[`rust-remote-protocol.md`](rust-remote-protocol.md).
+
+## Deliberate divergences (round 3, 2026-12-11)
+
+Divergences from the Bun headless host that are decided, not accidental.
+Decisions in `missions/openbot-rust-100/decisions-round3.md`.
+
+### D5 — email `settings` / `set-settings` answer 200 where the Bun headless answers 400
+
+`POST /v1/email/settings` and `POST /v1/email/set-settings` return 200 with
+the real `email` settings section (`{enabled}`, default `false`), read and
+written through the host's settings store. The Bun headless host answers 400
+`serverTooOld` for everything under `email-v1` — it never starts the email
+service — so the Rust host is here *more* capable than the headless host it
+is measured against. Deliberate: the flag is a real local section, and
+flipping it switches nothing on, so the 200 is honest. (Decision R3-C1.)
+
+### D14 — error literals stay in English: wire parity, not debt
+
+Error strings on the wire are English, matching the Bun host byte for byte
+(`sourceText` returns the source string; localisation happens in the client,
+and the Bun backend matches errors by their English text). Translating them
+would break the app's error matching and diverge from the wire text. The
+English literals in `rpc_shared.rs` are therefore parity with the Bun wire
+protocol, not i18n debt. (Decision R3-C5.)

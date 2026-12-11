@@ -33,7 +33,11 @@ including the retired figures.
 app's 294 v1 codecs, with providers/MCP admin (45), host admin (30), routine
 extras (12), task/thread extras (6) and small UI extras (47) still missing —
 those landed in the 2026-12-08 Rust 100% migration; the per-area percentages
-from that date were retired with the rest of the unmeasured figures.)
+from that date were retired with the rest of the unmeasured figures. The "294"
+denominator does not reproduce: the 2026-12-11 recount with the guard's method
+gives 195 v1 codecs with attributable routes — the contracts declare 306 `-v1`
+names in total — and 183 of those 195 fully dispatched (93.8%). See "Rust host
+completeness (2026-12-11)" in the root [`docs/measured.md`](../../docs/measured.md).)
 
 ## What it implements
 

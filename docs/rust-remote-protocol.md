@@ -812,6 +812,30 @@ GET or POST, mutations are the `/set`, `/actions`, `/seed`, `/server` subroutes)
 | `GET /v1/remote-screen/capabilities` | `{ready:false, platform:"linux", runtime:"sunshine-moonlight", protocolVersion:2, displays:[], activeSessions:0, maxSessions:1}` |
 | `GET\|POST /v1/admin/host/update/status`, `POST /v1/admin/host/update/check` | live release check against GitHub `vX.Y.Z-rust` tags (hourly background poll, on-demand check); remote install disabled, no download/restart staged |
 
+**Honest shapes**
+
+Every route the host serves answers in one of four shapes. The host never
+returns a fake 200 and never invents data:
+
+| Shape | Meaning | Example |
+|---|---|---|
+| Real | Full implementation backed by a producer (projection tables, ACP, settings store). | `GET /v1/agents` from `projection_agents`; `POST /v1/email/set-settings` writing the real `email` section |
+| Empty shape | 200 with the codec's empty shape, where the empty state is the true state — there is a real source and it is empty. | `GET /v1/browser/tabs` → `[]` (no browser in headless mode); `vault list` with no encrypted vault store |
+| Honest 400 | The route exists but the subsystem behind it does not; the error names the missing producer. | `POST /v1/admin/connectors/*` → 400 (no connector subsystem on this host); `POST /v1/side-questions/ask` → 400 (no tool-less text generation) |
+| Honest 404 | The route exists and the resource genuinely does not exist. | `POST /v1/agents/<id>/retry-turn` with no turn to retry → 404 `not_found` |
+
+**Rule: only announce what has a route.** A capability appears in
+`GET /v1/compatibility` only if it has at least one dispatch arm in
+`dispatch_part1`–`4`; the guard (`scripts/check-capability-routes.py`, a
+gate step) fails if an advertised capability has a contract route with no
+handler. The reverse is allowed: a served capability may stay unannounced
+until its surface is real enough to show in the app. An arm existing is not
+a claim of a full surface — and the route counts count honest-400 and
+empty-shape arms as "served", so they are not a measure of useful coverage
+(see "Rust host completeness (2026-12-11)" in
+[`measured.md`](measured.md)). The round-2 arms, shape by shape, are in the
+table below.
+
 **Round 2 surfaces (2026-12-11, HEAD `6918574`)** — 126 new dispatch arms, 0
 removed. All honest stubs (empty shapes or honest 400s) unless noted; none
 announced except where stated.
@@ -823,6 +847,18 @@ announced except where stated.
 | `POST /v1/agent-import/*`, `POST /v1/hermes-import/*`, `POST /v1/agent-approvals/media/*`, `POST /v1/agents/<id>/duplicate` (15 arms) | import/export/transfer stage/apply/discard; honest 400 shapes, not announced |
 | `POST /v1/workflows/media/*`, `POST /v1/email/*`, `POST /v1/crm/source-sync` (24 arms) | workflows media catalog/credits/providers/service-accounts, email accounts/signature-cards/pictures, CRM source sync; `email-signature-cards-v1` announced, the rest not announced |
 | `POST /v1/admin/acp-registry/*`, `POST /v1/admin/agents/{install-marketplace,install-template,template-preview,template-publish,template-unpublish,update-marketplace}`, `POST /v1/admin/events/*`, `POST /v1/admin/webhook-tests/send`, `GET\|PUT\|DELETE /v1/channels/image`, `POST /v1/dashboard`, `POST /v1/dashboard/actions`, `GET /v1/direct/conversations/<id>/page`, `POST /v1/host/remote-chat-content`, `POST /v1/admin/host/remote-chat-content/update`, `POST /v1/routine-check-scripts*`, `POST /v1/server/safe-mode`, `GET\|POST /v1/sidebar-layout`, `POST /v1/side-questions/ask` (34 arms) | host/misc/provider surfaces; `local-providers`, `local-providers-v2`, `local-providers-v3`, `open-providers-v1` and `remote-chat-content-v1` announced, the rest served but not announced; `side-questions/ask` is an honest 400 (no tool-less text generation) |
+
+(Recounted 2026-12-11 with the guard's method — distinct (method,
+path-template) pairs in `dispatch_part1`–`4`, base `792992f` → `6918574`:
+37 + 16 + 15 + 24 + 34 = 126 added, 0 removed. The table is correct as
+written; the commit messages were the imprecise part. `0bd0ea3` said "25":
+the commit added 25 arms, but only 24 belong to the workflows/email/CRM
+family — `POST /v1/side-questions/ask` belongs to host/misc. `6918574` said
+"24": the commit added 27 arms (21 host/misc + 6 transfer-family
+media-approval/duplicate arms), and the host/misc row's 34 sums all five
+round-2 commits (6 acp-registry from `c65be33` + 6 agents-template from
+`6affe6a` + 1 side-questions from `0bd0ea3` + 21 from `6918574`). Likewise
+`c65be33` said "21" but added 22 arms (16 sign-in + 6 acp-registry).)
 
 On the `events` channel, `runtime-snapshot-request` is answered with a full
 `runtime-snapshot` event built from the database; `event-ack` is advisory and

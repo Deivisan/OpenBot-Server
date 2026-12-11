@@ -25,11 +25,33 @@ Separate two things that are easy to confuse:
 
 Full matrix: [`access-and-control.md`](access-and-control.md).
 
-## Not implemented here (upstream work)
+## Served as honest shapes vs still absent
 
-Connectors (WhatsApp/Telegram/Discord), MCP wiring, storage/attachments, voice and vault are
-OpenBot-side features. This repository drives the host; it does not fake what the host lacks —
-the panel only shows what actually exists.
+Round 2 (2026-12-11) changed what this section used to say: connectors, MCP
+admin, storage and vault are now *served* — as honest shapes, not full
+surfaces. A route can answer its codec's empty shape (`[]`,
+`{enabled: false}`) where the empty state is true, or an honest 400 where
+the host has no producer behind the route (the four shapes are defined in
+"Honest shapes" in [`rust-remote-protocol.md`](rust-remote-protocol.md)).
+An arm existing is not a claim of a full surface, and the route counts in
+[`measured.md`](measured.md) count honest-400/empty-shape arms as "served".
+What round 2 added, family by family, is in the "Round 2 surfaces" table in
+[`rust-remote-protocol.md`](rust-remote-protocol.md).
+
+Still absent — no arm, or an honest 400/404 with no producer behind it:
+
+- **Push sender** — `push-notifications/android-registration` answers an
+  honest 400; the host has no push sender.
+- **Live voice engine** — no audio pipeline; voice-model admin routes exist
+  only as honest shapes.
+- **Keystore** — no secret storage; `host-key-rotation` answers an honest
+  400 and is never announced.
+- **Instance transfer `apply`** — destructive restore, out of scope by
+  owner decision; `summary`/`export` (read-only) are a separate project.
+- **Telegram / watch relay** — wrong layer: served by the relay
+  (`remote/api`), not by the Team API the host serves.
+- **Browser engine** — by design (see above); `browser-control` and
+  `browser-view` do not exist in the headless host.
 
 ## Environment
 
