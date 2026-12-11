@@ -130,39 +130,57 @@ fn load_identity(dir: &Path) -> Result<Identity> {
     let text = std::fs::read_to_string(dir.join("openbot-team-server-v2.json"))
         .context("team store unreadable")?;
     let value: Value = serde_json::from_str(&text).context("team store is not JSON")?;
+    identity_from_value(&value)
+}
+
+/// Exact-match only: the host must be the unique one whose members include
+/// the active account, and the owner membership must be the unique member
+/// with role `owner`. Falling back to the first host/member could publish
+/// the wrong host under the wrong owner, so no match (or an ambiguous one)
+/// is an honest error instead.
+fn identity_from_value(value: &Value) -> Result<Identity> {
     let active = value
         .get("activeAccountId")
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("team store has no active account"))?;
     let hosts = value
         .get("hosts")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("team store has no hosts"))?;
-    let host = hosts
+    let mut matching = hosts.iter().filter(|h| {
+        h.get("members")
+            .and_then(Value::as_array)
+            .map(|ms| {
+                ms.iter()
+                    .any(|m| m.get("accountId").and_then(Value::as_str) == Some(active))
+            })
+            .unwrap_or(false)
+    });
+    let host = matching
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("team store has no host for the active account"))?;
+    if matching.next().is_some() {
+        bail!("team store has multiple hosts for the active account");
+    }
+    let members = host
+        .get("members")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("team store host has no members"))?;
+    let mut owners = members
         .iter()
-        .find(|h| {
-            !active.is_empty()
-                && h.get("members")
-                    .and_then(Value::as_array)
-                    .map(|ms| {
-                        ms.iter()
-                            .any(|m| m.get("accountId").and_then(Value::as_str) == Some(active))
-                    })
-                    .unwrap_or(false)
-        })
-        .or_else(|| hosts.first())
-        .ok_or_else(|| anyhow::anyhow!("team store has no host identity"))?;
-    let members = host.get("members").and_then(Value::as_array);
-    let owner_id = members
-        .and_then(|ms| {
-            ms.iter()
-                .find(|m| m.get("role").and_then(Value::as_str) == Some("owner"))
-                .or_else(|| ms.first())
-        })
-        .and_then(|m| m.get("id"))
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("owner"));
+    let owner = owners
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("team store has no owner membership"))?;
+    if owners.next().is_some() {
+        bail!("team store has multiple owner memberships");
+    }
+    let owner_id = owner
+        .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("team store has no owner membership"))?
+        .ok_or_else(|| anyhow::anyhow!("team store owner membership has no id"))?
         .to_string();
     Ok(Identity {
         host_id: host
@@ -191,21 +209,37 @@ fn load_identity(dir: &Path) -> Result<Identity> {
     })
 }
 
-async fn fetch_bearer(client: &reqwest::Client, session: &Session) -> String {
+/// Short-lived access token for the register/ticket calls. A failed
+/// issuance is an error: the long-lived session token must never be sent
+/// in its place.
+async fn fetch_bearer(client: &reqwest::Client, session: &Session) -> Result<String> {
     let url = format!("{}/v1/auth/access-token", session.api_url);
-    let issued = client.post(&url).bearer_auth(&session.token).send().await;
-    if let Ok(resp) = issued {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(t) = v.get("accessToken").and_then(Value::as_str) {
-                    if !t.is_empty() {
-                        return t.to_string();
-                    }
-                }
-            }
-        }
+    let resp = client
+        .post(&url)
+        .bearer_auth(&session.token)
+        .send()
+        .await
+        .context("access-token request failed")?;
+    if !resp.status().is_success() {
+        bail!(
+            "access-token issuance failed: HTTP {}",
+            resp.status().as_u16()
+        );
     }
-    session.token.clone()
+    let value: Value = resp
+        .json()
+        .await
+        .context("access-token response is not JSON")?;
+    access_token_from_value(&value)
+}
+
+fn access_token_from_value(value: &Value) -> Result<String> {
+    value
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .ok_or_else(|| anyhow::anyhow!("access-token response has no accessToken"))
 }
 
 async fn register(
@@ -323,7 +357,7 @@ async fn prepare(dir: &Path) -> Result<(Session, Identity, reqwest::Client, Stri
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
-    let bearer = fetch_bearer(&client, &session).await;
+    let bearer = fetch_bearer(&client, &session).await?;
     let machine_token = register(&client, &session, &identity, &bearer).await?;
     Ok((session, identity, client, machine_token))
 }
@@ -491,7 +525,14 @@ pub async fn run(
     // Shared by ticket failures and signal drops; reset on authentication.
     let mut backoff = Backoff::new();
     loop {
-        let bearer = fetch_bearer(&client, &session).await;
+        let bearer = match fetch_bearer(&client, &session).await {
+            Ok(bearer) => bearer,
+            Err(e) => {
+                eprintln!("[remote] access-token failed: {e:#}");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        };
         let (signal_url, ticket) =
             match ticket(&client, &session, &identity, &bearer, &machine_token).await {
                 Ok(x) => x,
@@ -689,5 +730,93 @@ mod tests {
         assert_eq!(frame.text(), Some(event_text(1).as_str()));
         drop(event_tx);
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(server_id: &str, members: Value) -> Value {
+        json!({
+            "serverId": server_id,
+            "serverName": "Host",
+            "publicKey": "pub",
+            "privateKey": "secret",
+            "members": members,
+        })
+    }
+
+    #[test]
+    fn identity_requires_the_exact_active_host_and_owner() {
+        // The active account is a member of the second host only; its owner
+        // is the second member. Neither may come from a `first()` fallback.
+        let value = json!({
+            "activeAccountId": "acct-1",
+            "hosts": [
+                host("host-other", json!([
+                    {"id": "m-other", "accountId": "acct-2", "role": "owner"},
+                ])),
+                host("host-mine", json!([
+                    {"id": "m-member", "accountId": "acct-1", "role": "member"},
+                    {"id": "m-owner", "accountId": "acct-1", "role": "owner"},
+                ])),
+            ],
+        });
+        let identity = identity_from_value(&value).expect("exact match resolves");
+        assert_eq!(identity.host_id, "host-mine");
+        assert_eq!(identity.owner_id, "m-owner");
+    }
+
+    #[test]
+    fn identity_without_exact_match_is_an_error_not_a_fallback() {
+        // No active account: must not publish the first host.
+        let no_active = json!({
+            "hosts": [host("host-1", json!([
+                {"id": "m-1", "accountId": "acct-1", "role": "owner"},
+            ]))],
+        });
+        assert!(identity_from_value(&no_active).is_err());
+        // Active account is a member of no host.
+        let no_host = json!({
+            "activeAccountId": "acct-9",
+            "hosts": [host("host-1", json!([
+                {"id": "m-1", "accountId": "acct-1", "role": "owner"},
+            ]))],
+        });
+        assert!(identity_from_value(&no_host).is_err());
+        // Host matches but nobody has the owner role: must not promote the
+        // first member.
+        let no_owner = json!({
+            "activeAccountId": "acct-1",
+            "hosts": [host("host-1", json!([
+                {"id": "m-1", "accountId": "acct-1", "role": "member"},
+            ]))],
+        });
+        assert!(identity_from_value(&no_owner).is_err());
+        // Ambiguous matches are refused rather than picked arbitrarily.
+        let two_hosts = json!({
+            "activeAccountId": "acct-1",
+            "hosts": [
+                host("host-1", json!([
+                    {"id": "m-1", "accountId": "acct-1", "role": "owner"},
+                ])),
+                host("host-2", json!([
+                    {"id": "m-2", "accountId": "acct-1", "role": "owner"},
+                ])),
+            ],
+        });
+        assert!(identity_from_value(&two_hosts).is_err());
+    }
+
+    #[test]
+    fn access_token_must_be_present_and_non_empty() {
+        assert_eq!(
+            access_token_from_value(&json!({"accessToken": "short-lived"})).unwrap(),
+            "short-lived"
+        );
+        assert!(access_token_from_value(&json!({})).is_err());
+        assert!(access_token_from_value(&json!({"accessToken": ""})).is_err());
+        assert!(access_token_from_value(&json!({"sessionToken": "long"})).is_err());
     }
 }

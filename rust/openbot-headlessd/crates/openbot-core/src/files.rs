@@ -453,8 +453,22 @@ impl Store {
         let meta_path = self.drafts.join(format!("{id}.json"));
         let text = fs::read_to_string(&meta_path).ok()?;
         let meta: Value = serde_json::from_str(&text).ok()?;
-        let path = PathBuf::from(meta.get("path")?.as_str()?);
-        if !path.is_file() {
+        let claimed = PathBuf::from(meta.get("path")?.as_str()?);
+        // The metadata file is not trusted: a planted `path` (or a symlink
+        // inside the draft dir) must not turn a download into an arbitrary
+        // file read. Canonicalise everything and require the real file to
+        // live inside `<drafts>/<id>/`, the same containment rule
+        // `storage::is_deletable_attachment` applies before deleting. Any
+        // escape or canonicalisation failure is "not found", never served.
+        let real_drafts = fs::canonicalize(&self.drafts).ok()?;
+        let real_dir = fs::canonicalize(self.drafts.join(id)).ok()?;
+        if real_dir.parent() != Some(real_drafts.as_path())
+            || real_dir.file_name().is_none_or(|name| name != id)
+        {
+            return None;
+        }
+        let path = fs::canonicalize(&claimed).ok()?;
+        if !path.is_file() || path == real_dir || !path.starts_with(&real_dir) {
             return None;
         }
         Some(Staged {
@@ -493,12 +507,62 @@ impl Store {
 
     /// Chunk a file for a download: `file-open`, the binary chunks, then
     /// `file-complete` — in that order on the wire.
+    ///
+    /// The file is read fully, in one pass, before any frame is built: the
+    /// advertised sha256 is the hash of exactly the bytes in the chunks.
+    /// An open/read failure, or a byte count that does not match the
+    /// declared size, yields `file-cancel` frames and no chunks — never a
+    /// `file-complete` over a truncated or unverified download. Callers
+    /// always send the first and third frames, so a failure repeats the
+    /// cancel in both slots rather than opening a transfer that cannot
+    /// finish.
     pub fn download_frames(
         staged: &Staged,
         transfer_id: &str,
         request_id: Option<&str>,
     ) -> (Value, Vec<Vec<u8>>, Value) {
-        let sha256 = sha256_file(&staged.path).unwrap_or_default();
+        let cancel = |reason: &str, message: &str| {
+            json!({
+                "version": 2,
+                "type": "file-cancel",
+                "transferId": transfer_id,
+                "reason": reason,
+                "message": message,
+            })
+        };
+        let read = (|| -> std::io::Result<(Vec<Vec<u8>>, u64, String)> {
+            let mut file = fs::File::open(&staged.path)?;
+            let mut hasher = Sha256::new();
+            let mut chunks = Vec::new();
+            let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+            let mut offset: u64 = 0;
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                chunks.push(encode_chunk(transfer_id, offset, &buf[..n]));
+                offset += n as u64;
+            }
+            Ok((chunks, offset, format!("{:x}", hasher.finalize())))
+        })();
+        let (chunks, size, sha256) = match read {
+            Ok(done) => done,
+            Err(e) => {
+                eprintln!("files: download read failed: {e}");
+                let frame = cancel("host_error", "cannot read the file");
+                return (frame.clone(), Vec::new(), frame);
+            }
+        };
+        if size != staged.size {
+            eprintln!(
+                "files: download size mismatch: declared {} read {size}",
+                staged.size
+            );
+            let frame = cancel("size_mismatch", "file size does not match its metadata");
+            return (frame.clone(), Vec::new(), frame);
+        }
         let open = json!({
             "version": 2,
             "type": "file-open",
@@ -509,21 +573,6 @@ impl Store {
             "sha256": sha256,
             "requestId": request_id,
         });
-        let mut chunks = Vec::new();
-        if let Ok(mut file) = fs::File::open(&staged.path) {
-            let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
-            let mut offset: u64 = 0;
-            loop {
-                match file.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        chunks.push(encode_chunk(transfer_id, offset, &buf[..n]));
-                        offset += n as u64;
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
         let complete = json!({
             "version": 2,
             "type": "file-complete",
@@ -852,6 +901,110 @@ mod tests {
         let offset = u64::from_be_bytes(first[2 + id_len..10 + id_len].try_into().unwrap());
         assert_eq!(offset, 0);
         assert_eq!(first.len(), 10 + id_len + DOWNLOAD_CHUNK_BYTES);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn planted_metadata_cannot_point_a_download_outside_the_draft_dir() {
+        let (store, root) = store();
+        let outside = root.join("outside.txt");
+        fs::write(&outside, b"not an attachment").unwrap();
+        // Metadata planted with a path outside `<drafts>/<id>/`, even though
+        // the draft dir itself exists.
+        let id = "planted-1";
+        fs::create_dir_all(store.drafts.join(id)).unwrap();
+        fs::write(
+            store.drafts.join(format!("{id}.json")),
+            json!({
+                "id": id,
+                "name": "outside.txt",
+                "size": 17,
+                "mimeType": "text/plain",
+                "path": outside.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.attachment(id).is_none());
+        // A symlink inside the draft dir pointing out is refused too:
+        // containment is checked on the canonical path.
+        #[cfg(unix)]
+        {
+            let link = store.drafts.join(id).join("link.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            fs::write(
+                store.drafts.join(format!("{id}.json")),
+                json!({
+                    "id": id,
+                    "name": "link.txt",
+                    "size": 17,
+                    "mimeType": "text/plain",
+                    "path": link.to_string_lossy(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(store.attachment(id).is_none());
+        }
+        // The real layout `save_attachment` writes still resolves, to the
+        // canonical path inside the draft dir.
+        let payload = b"real attachment";
+        open(&store, "t6", "real.txt", payload);
+        assert!(store.chunk(&chunk_frame("t6", 0, payload)).is_empty());
+        assert!(store
+            .control(&json!({"type": "file-complete", "transferId": "t6"}))
+            .is_empty());
+        let staged = store.staged("t6").unwrap();
+        let summary = store.save_attachment(&staged, None, None).expect("save");
+        let saved_id = summary["id"].as_str().unwrap();
+        let found = store.attachment(saved_id).expect("attachment resolves");
+        assert_eq!(fs::read(&found.path).unwrap(), payload);
+        assert!(found
+            .path
+            .starts_with(fs::canonicalize(store.drafts.join(saved_id)).unwrap()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn download_read_failure_cancels_instead_of_completing() {
+        let (_store, root) = store();
+        // Missing file: open fails.
+        let missing = Staged {
+            path: root.join("gone.bin"),
+            name: "gone.bin".to_string(),
+            mime: "application/octet-stream".to_string(),
+            size: 4,
+        };
+        let (open, chunks, last) = Store::download_frames(&missing, "dl-missing", None);
+        assert_eq!(open["type"], "file-cancel");
+        assert_eq!(open["transferId"], "dl-missing");
+        assert!(chunks.is_empty());
+        assert_eq!(last["type"], "file-cancel");
+        // A directory opens but fails on read.
+        let dir = Staged {
+            path: root.clone(),
+            name: "dir.bin".to_string(),
+            mime: "application/octet-stream".to_string(),
+            size: 4,
+        };
+        let (open, chunks, last) = Store::download_frames(&dir, "dl-dir", None);
+        assert_eq!(open["type"], "file-cancel");
+        assert!(chunks.is_empty());
+        assert_eq!(last["type"], "file-cancel");
+        // Declared size does not match the bytes on disk.
+        let path = root.join("short.bin");
+        fs::write(&path, b"abc").unwrap();
+        let short = Staged {
+            path,
+            name: "short.bin".to_string(),
+            mime: "application/octet-stream".to_string(),
+            size: 10,
+        };
+        let (open, chunks, last) = Store::download_frames(&short, "dl-short", None);
+        assert_eq!(open["type"], "file-cancel");
+        assert_eq!(open["reason"], "size_mismatch");
+        assert!(chunks.is_empty());
+        assert_eq!(last["type"], "file-cancel");
         let _ = fs::remove_dir_all(root);
     }
 
