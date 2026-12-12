@@ -210,6 +210,14 @@ func New(cfg Config) (*Daemon, error) {
 		db:       db,
 	}
 	d.sqlStore = teamapi.NewSQLStore(db)
+	// Stamp legacy plain routine prompts (pre-da84413 rows) so the app
+	// stops rendering their instruction as a user bubble. Additive and
+	// idempotent; runs before any peer connects.
+	if repaired, err := d.sqlStore.RepairLegacyRoutinePrompts(context.Background()); err != nil {
+		d.logf("daemon: routine prompt repair: %v", err)
+	} else if repaired > 0 {
+		d.logf("daemon: routine prompt repair: %d legacy message(s) stamped", repaired)
+	}
 	d.router = teamapi.NewRouter(d.sqlStore, cfg.Version)
 	// Manifest entries that stay unannounced until their producers
 	// activate (subagents folding wired in turns/acp; vault-skip
