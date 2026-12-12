@@ -219,6 +219,17 @@ func New(cfg Config) (*Daemon, error) {
 		d.logf("daemon: routine prompt repair: %d legacy message(s) stamped", repaired)
 	}
 	d.router = teamapi.NewRouter(d.sqlStore, cfg.Version)
+	// Google Apps usage (google-apps-usage-v1): the preference file and
+	// the paid-credits read (CentralAuth host headers) back the phone's
+	// Google Apps settings screen. The account client implements the
+	// credits source; a signed-out host serves the stored values.
+	var googleCredits teamapi.GoogleAppsPaidCredits
+	if source, ok := cfg.Account.(teamapi.GoogleAppsPaidCredits); ok {
+		googleCredits = source
+	}
+	if attached := d.router.WithGoogleAppsUsage(teamapi.GoogleAppsUsageDeps{UserData: userData, Credits: googleCredits}); len(attached) > 0 {
+		d.logf("daemon: google apps usage attached: %v", attached)
+	}
 	// Manifest entries that stay unannounced until their producers
 	// activate (subagents folding wired in turns/acp; vault-skip
 	// projection waits on takeover holds). Declaring registers the

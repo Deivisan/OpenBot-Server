@@ -226,9 +226,9 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   temporários) e a régua `scripts/go-capability-coverage.py`. Lane nunca
   roda o gate completo: só teste focado na própria package.
 - **Estado Go medido (2026-12-12, storage-v1 incluído):** gate
-  `./scripts/go-gate.sh --full` **verde**, **256** anunciadas sem conta
+  `./scripts/go-gate.sh --full` **verde**, **257** anunciadas sem conta
   (+1 bridge-only), p9 **124/135 (91,9%)**, p10 **179/196 (91,3%)**;
-  **264** com conta signed-in (`TestAccountCapsProofSignedInDaemonAnnouncesFive`
+  **265** com conta signed-in (`TestAccountCapsProofSignedInDaemonAnnouncesFive`
   rodado no HEAD; o antigo "266" era artefato de contagem;
   `crm-v1`/`email-v1`/`email-drafts-v1` ficam unannounced por
   política). `storage-v1` implementado em 2026-12-12 (usage/delete-file/
@@ -249,9 +249,10 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   pré-`turn-completed` + ordem de clear do Bun; reteste no
   virtual-display). Ports v0.88 no ar: `agent-thread-unread-v1`,
   `credits-hold-own-v1`, `queue-hold-sign-in-v1` (needles do classificador
-  Bun). Fork sync v0.88.0 candidato verde em
-  `Deivisan/openbot@sync/upstream-0.88` (`5bf596b5ad`) — promoção =
-  decisão do dono. Inventário 294: 195 DONE · 51 PARTIAL · 48 MISSING
+  Bun). Fork sync v0.88.0 **promovido em 2026-12-12**:
+  `headless-server-mode-0850` @ `5bf596b5ad` (a branch `sync/upstream-0.88`
+  aponta para o mesmo commit). Go `google-apps-usage-v1` portado (preferência
+  local + créditos via CentralAuth; tela Google Apps do app desbloqueada). Inventário 294: 195 DONE · 51 PARTIAL · 48 MISSING
   (+7 ELECTRON-ONLY); em escopo faltam só `agent-error-link-v1`
   (Antigravity-only), `openbot-credits-events-v1` (sem wallet),
   `usage-limit-event-v1` (gate subsystem) — todos bloqueados com spec.

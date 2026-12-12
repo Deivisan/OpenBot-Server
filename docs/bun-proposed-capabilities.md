@@ -1,5 +1,13 @@
 # Bun-proposed capabilities vs Go — coverage at the pin
 
+Update 2026-12-12 (v0.88 **promoted**): the fork pin is now
+`5bf596b5ad` (`headless-server-mode-0850` fast-forwarded, zero conflicts).
+Go announces **257** unsigned (+1 bridge-only `sync-v1`; 265 signed-in on
+device). `google-apps-usage-v1` was ported and announced — it is an
+**extra** beyond the Bun headless proposed set (the Bun route lives in
+`src/main/team-api/route-google-apps-usage.ts`; the headless options do not
+propose it). p9/p10 denominators are unchanged (135/196); extras 81.
+
 Update 2026-12-11 (v0.88 sync candidate `5bf596b5ad`): Go announces
 **255** unsigned (+1 bridge-only `sync-v1`; 264 signed-in on device).
 Coverage by `scripts/go-capability-coverage.py`: **124/135 (91.9%) at

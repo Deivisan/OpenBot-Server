@@ -5,6 +5,33 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 
 ## Update (2026-12-12)
 
+- **v0.88 promoted.** The fork `headless-server-mode-0850` was
+  fast-forwarded to `5bf596b5ad` (upstream v0.88.0, 162 commits, zero
+  conflicts) and pushed; the product pin/docs now point there. Bun
+  quality gates were already green at the candidate.
+- **`google-apps-usage-v1` ported to Go** (`WithGoogleAppsUsage`): the
+  same preference file as Bun (`openbot-google-apps-usage-v1.json`),
+  `limitCredits` update, and paid credits read through CentralAuth
+  (`GET /v1/google-apps/credits`, host headers — `account.Client.GoogleAppsPaidCredits`).
+  The host performs no Google app calls, so call counters stay at the file
+  value (zero) and `stopped` is null; the phone's Google Apps screen is
+  unlocked. Gate `--full` green, **257** announced unsigned (265
+  signed-in), extras 81, p9/p10 unchanged (the headless proposed set does
+  not include this capability).
+- **`usage-limit-event-v1` — why it is blocked.** There *is* a producer in
+  the Bun host: `src/backend/agent/usage-limit-gate.ts` (provider usage
+  limit detection, per-provider reset tracking, `resetsAt`/`agentCount`,
+  `openbot/usageLimit`), plus `src/main` notification consumers. The Go
+  host has no equivalent gate subsystem, so the event has no source; it is
+  a real gap, not an unannounced contract. Porting needs the provider
+  diagnostics (`src/backend/agent/provider-diagnostics.ts`) plus the gate
+  state machine.
+- **Other v0.88 codecs.** `gemini-live-voice-v1` is backed by the TS agent
+  service (`startGeminiLive`/`askGeminiLive`, `src/main/team-api/route-gemini-live-voice.ts`)
+  and needs a Gemini Live backend + API key; `host-shared-instructions-v1`
+  and `workflow-builder-v1` are `src/main` routes not proposed by the
+  headless set. None of them is announced by the Go host yet.
+
 - B8 fixed and verified on the device with the virtual-display IME hidden.
   `a7f24cc` orders event writes and auth reset. `30d4960` fixes the remaining
   cause: the mobile send waited until the agent finished before receiving its

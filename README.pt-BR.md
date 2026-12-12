@@ -97,7 +97,7 @@ e o rollback (`openbot-host-mode bun`).
 | Verificado por | `scripts/verify-go.sh` (gofmt, build, vet, testes herméticos, guarda de capabilities, cross-compile arm64) + CI (`.github/workflows/go.yml`) |
 
 O host Bun do fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot) (branch
-`headless-server-mode-0850`, pin `5221b9a222`) é **dependência pinada**: é a referência de
+`headless-server-mode-0850`, pin `5bf596b5ad`, v0.88.0) é **dependência pinada**: é a referência de
 protocolo contra a qual este host foi escrito e o caminho de rollback
 (`openbot-host-mode bun`), não um segundo produto. A regra do overlay é checada por
 `scripts/check-host-sync.sh` — ele só pode adicionar arquivos.
