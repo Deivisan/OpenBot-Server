@@ -14,6 +14,11 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 - B10 fixed in the same session: the agents list preview now updates after
   every main-chat turn (Bun parity), verified on the virtual display
   (`PREVIEW VD 789`, `agents-changed` before `turn-completed`).
+- B8 keyboard-open retest passed (2026-12-12 12:37): VD with the IME
+  enabled (local policy); plain and todowrite turns updated live with the
+  keyboard open (card 3 rows, answer rendered, `remote_peers=1`). The
+  earlier freeze was the harness hiding the IME; the app-side card header
+  still prints `3/` without the denominator.
 - B13 follow-up (2026-12-12 11:30): the first quiet fix still leaked
   narration because a late tool_call_update wiped the tracker; now only a
   tool start/in-progress opens a segment and completions are ignored.

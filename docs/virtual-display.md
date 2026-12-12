@@ -63,6 +63,12 @@ Método usado em todas as evidências VD citadas no tracker (`bugs-current.md`).
 
 ## Armadilhas conhecidas
 
+- O wrapper `~/.cache/tmp/opencode/vd-a7.py` troca
+  `--display-ime-policy=local` por `hide`: o IME **nunca** aparece no VD e
+  o app não vê teclado aberto. Para testar teclado aberto, use uma cópia
+  sem esse override (`vd-b8.py`); o Gboard renderiza no VD e o composer
+  sobe (~y1825). Foi assim que o B8 fechou (2026-12-12).
+
 - Corrida com restart do host: peers reconectam (`remote_peers=0`
   transitório); conferir `/v1/status` antes do plano.
 - Turno precisa de modelo pronto (`agent_state=ready`); após

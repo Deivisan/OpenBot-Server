@@ -444,11 +444,25 @@ arquivos e próximo passo.
   events without a sequence gap. The app support log has no gap or
   malformed event in that window. External APK traffic was not
   intercepted; push registration was exercised, not push delivery.
+- **Keyboard-open retest, 2026-12-12 12:35 (-03).** Same APK 1.4.15,
+  DeiviCel, virtual display with the IME **enabled** (scrcpy
+  `--display-ime-policy=local`; the harness wrapper normally forces
+  `hide`). Gboard is visible and the composer sits at y≈1825. Two turns:
+  a plain one (active 0→9 s) showed the user bubble and “Pensando…”
+  immediately, then the 5-line answer while the keyboard stayed open;
+  a `todowrite` turn (active 0→6 s) showed “Pensando…” live, then the
+  Tarefas card with all **3** rows and the `OK3` answer, still with the
+  keyboard open. `remote_peers=1`, `remote_signal=ready` throughout and
+  `agent_state=ready` after. B8 did **not** reproduce; the earlier
+  keyboard-open freeze was the harness hiding the IME, not the app.
+  Device keyboard settings and the APK were not changed (the
+  `show_ime_with_hard_keyboard` setting was already 1). Loopback ADB and
+  the virtual display were turned off afterwards.
 - **Still open:** the mobile checklist header renders `0/`, `1/`, `2/`,
   `3/` instead of including the denominator, while all three rows and
-  their states are correct. The expanded thinking panel shows the full
-  duration and step count, but its inline summary truncates them.
-  The keyboard-open scenario needs a separate run. Each live update
+  their states are correct (app-side; reproduced again as `3/`). The
+  expanded thinking panel shows the full duration and step count, but
+  its inline summary truncates them. Each live update
   still sends a full ~108 KB page; the short sync diff is also sent.
 - **Final deploy:** `ae2dcba`, SHA-256 prefix `71943adbfa4c`, gate
   `--full` green with 255 capabilities. Temporary trace, virtual
