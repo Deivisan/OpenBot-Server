@@ -5162,7 +5162,7 @@ pub async fn persist_turn_user(
          UPDATE projection_threads SET \
            last_event_sequence = COALESCE((SELECT last_event_sequence FROM projection_thread_messages \
                                            WHERE thread_id = {tid} AND message_id = {mid}), last_event_sequence), \
-           updated_at = {created}, active_turn_id = {turn} \
+           updated_at = {created} \
          WHERE thread_id = {tid};\n\
          COMMIT;\n",
         tid = tid,
