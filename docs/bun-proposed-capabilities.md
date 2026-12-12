@@ -2,7 +2,7 @@
 
 Update 2026-12-12 (v0.88 **promoted**): the fork pin is now
 `5bf596b5ad` (`headless-server-mode-0850` fast-forwarded, zero conflicts).
-Go announces **257** unsigned (+1 bridge-only `sync-v1`; 265 signed-in on
+Go announces **257** unsigned (+1 bridge-only `sync-v1`; 266 signed-in on
 device). `google-apps-usage-v1` was ported and announced — it is an
 **extra** beyond the Bun headless proposed set (the Bun route lives in
 `src/main/team-api/route-google-apps-usage.ts`; the headless options do not
