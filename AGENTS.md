@@ -225,12 +225,17 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   acrescenta build do hostd, dump de capabilities (userData/workdir
   temporários) e a régua `scripts/go-capability-coverage.py`. Lane nunca
   roda o gate completo: só teste focado na própria package.
-- **Estado Go medido (2026-12-11):** gate `./scripts/go-gate.sh --full`
-  **verde**, **255** anunciadas sem conta (+1 bridge-only), p9
-  **124/135 (91,9%)**, p10 **179/196 (91,3%)**; **264** com conta
-  signed-in medidas no aparelho (o antigo "266" era artefato de
-  contagem; `crm-v1`/`email-v1`/`email-drafts-v1` ficam unannounced por
-  política). B1/B2 fechados no host (sinal `conversation-invalidated`
+- **Estado Go medido (2026-12-12, HEAD `ee2d611`):** gate
+  `./scripts/go-gate.sh --full` **verde**, **255** anunciadas sem conta
+  (+1 bridge-only), p9 **124/135 (91,9%)**, p10 **179/196 (91,3%)**;
+  **264** com conta signed-in (`TestAccountCapsProofSignedInDaemonAnnouncesFive`
+  rodado no HEAD; o antigo "266" era artefato de contagem;
+  `crm-v1`/`email-v1`/`email-drafts-v1` ficam unannounced por
+  política). Faltam 14 no p10 com conta, classificadas por causa em
+  [`docs/go-parity-inventory.md`](docs/go-parity-inventory.md) §0
+  (3 bloqueadas sem produtor, 5 fora de escopo, 1 ELECTRON-ONLY,
+  5 de mídia gated por vendor/env). `agent-publish-v1` anuncia signed-in
+  mas segue PARTIAL (publish/unpublish honest 400 sem Publisher remoto). B1/B2 fechados no host (sinal `conversation-invalidated`
   pré-`turn-completed` + ordem de clear do Bun; reteste no
   virtual-display). Ports v0.88 no ar: `agent-thread-unread-v1`,
   `credits-hold-own-v1`, `queue-hold-sign-in-v1` (needles do classificador

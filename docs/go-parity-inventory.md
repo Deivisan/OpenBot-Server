@@ -8,6 +8,27 @@ Scope decisions applied (both recorded at the tail of `docs/go-migration-prompt.
 
 - 2026-12-09 owner correction: parity is **server-mode parity**. Codecs whose only possible producer is the desktop Electron app / desktop OS facilities are `ELECTRON-ONLY`, excluded from the denominator and never counted as missing. The test is what the **Bun headless host** (`packages/server-headless`) does today: if it registers an honest handler (even empty/refusing), the codec is server-mode scope; if no headless producer is possible, it is Electron-only.
 
+## 0. Current measurement (2026-12-12, HEAD `ee2d611`)
+
+Re-measured with the gate ruler at this HEAD (dump built from the tree, temp userData, no account) and the signed-in daemon proof:
+
+| Ruler | Value |
+|---|---|
+| Announced offline (dump) | **255** (+1 bridge-only `sync-v1`, +2 absent markers) |
+| Announced signed-in (live shape) | **264** (`TestAccountCapsProofSignedInDaemonAnnouncesFive`, run at this HEAD) |
+| p9 coverage (Bun-proposed 135) | **124/135 = 91.9%**, missing 11 |
+| p10 coverage offline (196) | **179/196 = 91.3%**, missing **17** |
+| p10 coverage signed-in | **182/196 = 92.9%**, missing **14** (`agent-publish-v1`, `context-usage-v1`, `conversation-delta-item-type-v1` announce signed-in) |
+
+The 14 remaining strings, grouped by cause (none announced without a source):
+
+- **Blocked, producer absent in this host (3):** `agent-error-link-v1` (Codex/Antigravity-only error link), `openbot-credits-events-v1` (no wallet/credits accounting), `usage-limit-event-v1` (requires the usage-limit-gate subsystem; the ACP exposes no gate).
+- **Owner-declined / out of scope (5):** `browser-secret-vault-v1`, `browser-vault-skip-v1` (browser surfaces), `hosted-site-event-markers` (sites), `near-payment-v1` (wallet), `phone-feedback-v1` (phone feedback).
+- **ELECTRON-ONLY (1):** `remote-desktop` (desktop capture; outside the server-mode denominator).
+- **Implemented seams, gated by vendor/env (5):** `video-generation-v1` and `workflows-media-{account,clips,size,transparent}-v1` — the media-gateway adapter exists; announcement needs `OPENBOT_MEDIA_GATEWAY_*` plus a healthy vendor (owner: no generator now).
+
+Announced-signed-in but still PARTIAL (served route, producer behind part of the surface absent): `agent-publish-v1` (preview works; publish/unpublish answer honest 400 because no remote Publisher is wired), and the policy-withheld CRM/email core strings (`crm-v1`, `email-v1`, `email-drafts-v1` — outside the p10 proposed set).
+
 ## 1. The two totals
 
 | Total | Count | Meaning |
