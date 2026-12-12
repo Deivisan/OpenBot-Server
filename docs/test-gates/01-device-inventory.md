@@ -320,8 +320,11 @@ exec env \
 Riscos no aparelho principal: `off`/`restart`/`SIGKILL` derrubam o app e podem deixar
 `opencode` órfão; `manual-stop` é pegajoso e some só com `on`; reboot sem `autostart`
 correto desliga a produção; `oom_score_adj` baixo pode matar a UI; `archctl`/desmontar
-chroot afeta o sistema todo. Só testes read-only (T0, T7, T12) são seguros na produção.
+chroot afeta o sistema todo. Testes read-only (T0, T7, T12) são os mais seguros na produção, mas produção **pode executar** os demais com ordem do dono (2026-12-12) — backup antes, um host por vez, `status` conferido depois.
 
-**Regra de ouro:** qualquer teste que mate/reinicie host, mexa em `manual-stop`/
-`autostart`, troque rede ou reinicie deve rodar em aparelho reserva ou instância de teste
-com `STATE`/`RUNTIME`/`CONTROL_DIR`/`HOME`/userData separados.
+**Regra de ouro:** teste destrutivo exploratório roda em aparelho reserva ou instância de
+teste com `STATE`/`RUNTIME`/`CONTROL_DIR`/`HOME`/userData separados. Com ordem do dono,
+execução em produção (matar/reiniciar host, mexer em `manual-stop`/`autostart`, trocar
+rede, reiniciar aparelho, trocar de host, enviar mensagens pelo app oficial) está
+**autorizada** — não é read-only. Backup antes, nunca dois hosts no mesmo
+`control.sock`, e `status` conferido depois.
