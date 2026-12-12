@@ -153,8 +153,8 @@ case "$free_kb" in
     fi ;;
 esac
 
-# 7) Se o status reporta o estado do agente, ele tem que ser ready. Campo
-#    ausente (ou vazio) não é falha: só uma observação.
+# 7) Rust starts ACP lazily and reaps it after inactivity. Idle is
+# healthy, but unlike ready it does not prove a successful agent turn.
 agent_state=
 agent_seen=0
 if [ -n "$status_json" ] && printf '%s' "$status_json" | grep -q '"agent_state"'; then
@@ -169,6 +169,8 @@ if [ "$agent_seen" = 0 ] || [ -z "$agent_state" ]; then
   ok "agente (sem agent_state no status)"
 elif [ "$agent_state" = ready ]; then
   ok agente
+elif [ "$HOST_IMPL" = rust ] && [ "$agent_state" = idle ]; then
+  ok "agente (ocioso, ativação sob demanda)"
 else
   falha agente "agent_state=$agent_state, esperado ready"
 fi
