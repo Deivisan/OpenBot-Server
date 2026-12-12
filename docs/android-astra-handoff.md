@@ -235,7 +235,8 @@ Artefatos (confira os SHA-256 antes de instalar):
 - daemon dentro do tarball:
   91b59144cd6d027e8c024eff7fdb45545d4fce546f1b09797b7095afd389e6c2
 
-Procedimento: siga docs/android-astra-handoff.md (neste repo) na ordem T0–T19.
+Procedimento: siga ANDROID-HANDOFF.md nesta pasta (no repo:
+docs/android-astra-handoff.md) na ordem T0–T19.
 Resumo: verificar hashes; instalar o ZIP do KernelSU e o tarball do chroot;
 criar/ajustar o usuário openbot, /opt/openbot e OPENBOT_HEADLESS_ACP_BIN;
 garantir a sessão de conta existente sem imprimi-la; reboot; confirmar um host
