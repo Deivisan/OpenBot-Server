@@ -46,6 +46,23 @@ arquivos e próximo passo.
   PongTimeout`). Commit `1ec46b6`, testes
   `TestIngressPingPongKeepsIdleSocketAlive`/`TestIngressMissingPongDropsSocket`.
   No aparelho (sha `93b40c10…`): **0 quedas em 164s** pós-restart.
+- **B11 — todos os modelos pararam com "Invalid credential"** (2026-12-12):
+  não foi regressão dos fixes B8/B10. O host arrancou às 01:38 com a chave
+  `opencode-go` então vigente; o dono regravou `~/.secrets/env` às 01:59
+  (chave nova, a antiga revogada) e o host seguiu com a chave velha no env
+  do ACP — os turnos das 02:24–02:25 morreram com `Failed to drain
+  Session ... error="Invalid credential"` no `opencode.log`. Correção:
+  `provider["opencode-go"].options.apiKey` do
+  `/var/lib/openbot/.config/opencode/opencode.json` atualizado com a chave
+  corrente e restart do host (env do ACP também renovado; nenhum valor
+  impresso). Prova: NetHunter (`opencode-go/deepseek-v4.1-flash`)
+  respondeu **MODELO OK.** em ~6 s e a prévia da lista virou `MODELO OK.`
+  (B10 junto). O nemotron free do Banco API (`opencode/nemotron…`) aceitou
+  o turno mas pensou ~3 min e terminou só com commentary, sem resposta
+  final — comportamento do modelo/provedor, não do host; trocar para um
+  modelo `opencode-go/*` resolve. Ao subir, o host herda a chave do env de
+  quem chama o controller; o boot deve ler a chave do próprio config do
+  Rodin (já atualizado).
 - **B10 — resumo do último turno não atualiza na lista de agentes** (2026-12-12,
   `9acfaeb`): o host Go nunca gravava o `preview` do `agent_json`; a lista
   mostrava o último texto escrito pelo Bun (9/dez). Bun atualiza em

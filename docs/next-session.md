@@ -14,6 +14,16 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 - B10 fixed in the same session: the agents list preview now updates after
   every main-chat turn (Bun parity), verified on the virtual display
   (`PREVIEW VD 789`, `agents-changed` before `turn-completed`).
+- B11 (2026-12-12 02:35): every model failed with "Invalid credential"
+  because the host still ran with the `opencode-go` key from before the
+  owner rotated `~/.secrets/env` at 01:59. Fixed by updating the Rodin
+  config key and restarting the host with the current env; NetHunter
+  (`opencode-go/deepseek-v4.1-flash`) answered `MODELO OK.` in ~6 s.
+  The Zen free model (nemotron) accepted the turn, reasoned ~3 min, and
+  ended with commentary only (provider behavior; prefer an
+  `opencode-go/*` model). No secret values were printed; the agent
+  workspace still has stale-key copies in logs/`wa-inbox.jsonl` (revoked
+  key) to purge on request.
 - Next checks: re-run with the keyboard open; investigate the missing
   denominator in the app's plan header. See [`bugs-current.md` §B8](bugs-current.md#b8--checklist-appears-only-at-turn-completion-fixed-on-device-with-the-keyboard-hidden).
 
