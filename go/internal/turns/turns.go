@@ -869,6 +869,16 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 		}
 	}
 	reply, stopReason, err := d.promptTurn(ctx, rec, text, opts)
+	// Quiet turns (scheduled routines, webhook/teammate runs) persist
+	// only the final answer: the provider narrates its work as ordinary
+	// message chunks before the last tool call, and Bun's quiet
+	// settlement drops that narration (routine-quiet-runs.ts). A turn
+	// with no tool call keeps the full reply.
+	if rec.quiet && err == nil {
+		if final := strings.TrimSpace(rec.client.LastFinalText()); final != "" {
+			reply = final
+		}
+	}
 	// Agent-status probe (E4): latch whether this turn's client
 	// ever established an ACP session, plus its model catalog.
 	d.noteAgentProbeFrom(rec.client.SessionID(), rec.client.Models())

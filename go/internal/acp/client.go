@@ -87,15 +87,18 @@ type Client struct {
 	// app UI. Set before the client runs.
 	OnPending func(*PendingRequest)
 
-	mu           sync.Mutex
-	cmd          *exec.Cmd
-	stdin        io.WriteCloser
-	dead         bool
-	writeMu      sync.Mutex // serialises stdin writes (read loop answers agent requests from a goroutine)
-	pending      map[int64]chan rpcResult
-	nextID       atomic.Int64
-	session      string
-	chunks       []string
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	dead    bool
+	writeMu sync.Mutex // serialises stdin writes (read loop answers agent requests from a goroutine)
+	pending map[int64]chan rpcResult
+	nextID  atomic.Int64
+	session string
+	chunks  []string
+	// finalText tracks the text after the last tool call (the final
+	// answer without provider narration; quiet routine settlement).
+	finalText    finalTextTracker
 	models       any
 	configOp     any
 	lastErr      *string
@@ -560,6 +563,9 @@ func (c *Client) handleSessionUpdate(params json.RawMessage) {
 		return
 	}
 	if upd, ok := ParseToolCallUpdate(params); ok {
+		c.mu.Lock()
+		c.finalText.toolCall()
+		c.mu.Unlock()
 		c.forwardToolCallUpdate(upd)
 	}
 	if kind == "agent_thought_chunk" {
@@ -583,6 +589,7 @@ func (c *Client) handleSessionUpdate(params json.RawMessage) {
 	}
 	c.mu.Lock()
 	c.chunks = append(c.chunks, text)
+	c.finalText.message(text)
 	sink := c.sink
 	c.mu.Unlock()
 	if sink != nil {
@@ -947,6 +954,18 @@ func (c *Client) setLastPromptUsage(resultMap map[string]any) {
 // LastPromptUsage returns the usage record of the last prompt
 // answer (nil before the first). The analytics recorder parses it
 // (turns.AgentEventsFinalParsePromptUsage).
+// LastFinalText returns the reply text after the last tool call (the
+// final answer, without provider narration). Falls back to the full
+// reply when the turn made no tool call. Empty before the first prompt.
+func (c *Client) LastFinalText() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.finalText.finalText()
+}
+
 func (c *Client) LastPromptUsage() map[string]any {
 	if c == nil {
 		return nil
@@ -963,6 +982,7 @@ func (c *Client) promptBlocksOnce(ctx context.Context, blocks []ContentBlock, cw
 	}
 	c.mu.Lock()
 	c.chunks = nil
+	c.finalText.reset()
 	c.mu.Unlock()
 	c.setLastPromptUsage(nil)
 	started := time.Now()

@@ -136,6 +136,19 @@ func runStubACP() {
 				continue
 			case "fail":
 				write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32000, "message": "stub failure"}})
+			case "narration":
+				// Narration chunk, a tool call, then the final answer:
+				// the quiet turn must persist only the answer.
+				write(stubUpdate("I'll start by checking the workspace."))
+				write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{
+					"sessionUpdate": "tool_call_update", "toolCallId": "todo-1", "name": "todowrite",
+					"status": "in_progress", "rawInput": map[string]any{"todos": []any{
+						map[string]any{"content": "Check", "status": "pending"},
+						map[string]any{"content": "Report", "status": "pending"},
+					}},
+				}}})
+				write(stubUpdate("The report."))
+				write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 			default:
 				text := stubPromptText(msg)
 				half := len(text) / 2
@@ -833,6 +846,29 @@ func TestStartTaskSendStop(t *testing.T) {
 	}
 	if _, err := d.SendTask(ctx, "nope", task.ID, "hi", ""); !errors.Is(err, ErrAgentNotFound) {
 		t.Fatalf("unknown agent SendTask err = %v, want ErrAgentNotFound", err)
+	}
+}
+
+func TestQuietRoutineKeepsOnlyTheFinalAnswer(t *testing.T) {
+	s, db := testStoreDB(t)
+	d, _ := newTestDriver(t, s, "narration")
+	reply, status, err := d.RunOnce(context.Background(), "a1", "th1", "routine instruction", RunOptions{Quiet: true, Routine: true})
+	if err != nil || status != StatusCompleted || reply != "The report." {
+		t.Fatalf("quiet narration turn: reply=%q status=%q err=%v", reply, status, err)
+	}
+	rows, err := db.Query(context.Background(),
+		"SELECT message_json, item_type FROM projection_thread_messages WHERE thread_id = 'th1' AND author = 'assistant' ORDER BY ordinal DESC LIMIT 1")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("assistant row: %v", err)
+	}
+	var stored map[string]any
+	rawJSON, _ := rows[0]["message_json"].(string)
+	if err := json.Unmarshal([]byte(rawJSON), &stored); err != nil {
+		t.Fatal(err)
+	}
+	itemType, _ := rows[0]["item_type"].(string)
+	if stored["text"] != "The report." || itemType != "routine_quiet_answer" {
+		t.Fatalf("persisted quiet answer = %v / %v", stored["text"], itemType)
 	}
 }
 
