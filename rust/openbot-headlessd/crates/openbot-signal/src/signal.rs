@@ -90,6 +90,10 @@ impl Payload {
 /// from the first app message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalEvent {
+    /// The Signal server acknowledged this socket with a `ready` frame. This
+    /// is the transport being ready, independent of any peer authenticating;
+    /// emitted once per connection attempt.
+    Ready,
     /// A peer completed the auth handshake (`auth-complete` verified).
     Authenticated { session_id: String },
     /// A previously authenticated peer is gone: its connection closed, the
@@ -1974,6 +1978,13 @@ async fn handle_answer(state: &Arc<ConnState>, sdp: &str) {
 // Signal message dispatch; returns true when `run` should end
 // ---------------------------------------------------------------------------
 
+/// Whether a Signal control frame is the server's `ready` acknowledgement.
+/// Only this frame (not `host-waiting`, `turn-refresh`, logs or the mere
+/// absence of errors) may transition `remote_signal` to `ready`.
+fn is_ready_frame(control: Option<&Value>) -> bool {
+    control.is_some_and(|v| v.get("type").and_then(Value::as_str) == Some("ready"))
+}
+
 async fn handle_signal(
     text: &str,
     shared: &Shared,
@@ -2668,10 +2679,11 @@ async fn run_inner(
                 match msg {
                     Ok(Message::Text(text)) => {
                         let control_frame = serde_json::from_str::<Value>(&text).ok();
-                        let is_ready = control_frame.as_ref().is_some_and(|v| {
-                            v.get("type").and_then(Value::as_str) == Some("ready")
-                        });
+                        let is_ready = is_ready_frame(control_frame.as_ref());
                         if is_ready {
+                            if ready_at.is_none() {
+                                send_event(&shared, SignalEvent::Ready);
+                            }
                             ready_at = Some(Instant::now());
                         }
                         // Only a real `error` frame with code `rate_limited`
@@ -3398,6 +3410,24 @@ mod tests {
             internal_rx.try_recv(),
             Ok(InternalEvent::PeerClosed(ref id)) if id == "sess-1"
         ));
+    }
+
+    #[test]
+    fn only_the_ready_frame_is_a_ready_frame() {
+        assert!(is_ready_frame(Some(
+            &json!({"version": 1, "type": "ready"})
+        )));
+        assert!(is_ready_frame(Some(
+            &json!({"version": 1, "type": "ready", "connectionId": "c-1"})
+        )));
+        assert!(!is_ready_frame(Some(
+            &json!({"version": 1, "type": "hello"})
+        )));
+        assert!(!is_ready_frame(Some(
+            &json!({"version": 1, "type": "turn-refresh"})
+        )));
+        assert!(!is_ready_frame(Some(&json!({"version": 1}))));
+        assert!(!is_ready_frame(None));
     }
 
     #[test]

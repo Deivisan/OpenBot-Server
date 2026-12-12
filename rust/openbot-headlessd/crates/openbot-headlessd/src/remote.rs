@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aes_gcm::aead::KeyInit;
 use aes_gcm::aead::{Aead, Payload};
@@ -27,11 +27,51 @@ use openbot_core::acp::Acp;
 use openbot_core::user_data_dir;
 use openbot_signal::signal::{AuthContext, SignalEvent, Transport};
 
+/// Signal transport state reported as `remote_signal` in `/v1/status`.
+///
+/// Every value is driven by a real event in [`run`]: `Ready` only after the
+/// Signal server's `ready` frame, never inferred from log lines or from the
+/// absence of errors. When the publish path is not running at all the status
+/// omits the field instead of pretending the Signal link is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteSignal {
+    /// Ticket/registration still in progress, or a fresh connection attempt
+    /// that has not reached `ready` yet.
+    Connecting,
+    /// The Signal server acknowledged the socket with a `ready` frame.
+    Ready,
+    /// The socket ended (or never came up) and a fresh ticket is being
+    /// requested; peers from the dead connection are gone.
+    Reconnecting,
+    /// The publish path stopped on purpose (Signal held off).
+    Closed,
+}
+
+impl RemoteSignal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteSignal::Connecting => "connecting",
+            RemoteSignal::Ready => "ready",
+            RemoteSignal::Reconnecting => "reconnecting",
+            RemoteSignal::Closed => "closed",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PublishState {
     pub account: String,
     pub message: String,
+    /// At least one authenticated peer right now (`remote_peers > 0`).
     pub signal_connected: bool,
+    /// `None` while the publish path is not running: `/v1/status` then omits
+    /// `remote_signal`/`remote_peers` rather than claiming a state.
+    pub signal: Option<RemoteSignal>,
+    /// Authenticated peers (distinct Signal session ids) right now.
+    pub peers: usize,
+    /// When the current connection last reached `ready`, for
+    /// `remote_last_ready_age_s`.
+    pub last_ready_at: Option<Instant>,
 }
 
 impl Default for PublishState {
@@ -40,7 +80,47 @@ impl Default for PublishState {
             account: "signed_out".to_string(),
             message: "the remote host is not published".to_string(),
             signal_connected: false,
+            signal: None,
+            peers: 0,
+            last_ready_at: None,
         }
+    }
+}
+
+impl PublishState {
+    /// A connection attempt starts (first one or after a drop): no peer can
+    /// be authenticated on a socket that has not reached `ready` yet.
+    pub fn begin_connect(&mut self) {
+        self.signal = Some(RemoteSignal::Connecting);
+        self.signal_connected = false;
+        self.peers = 0;
+    }
+
+    /// The Signal server's `ready` frame arrived on this socket.
+    pub fn signal_ready(&mut self) {
+        self.signal = Some(RemoteSignal::Ready);
+        self.last_ready_at = Some(Instant::now());
+    }
+
+    /// Authenticated peer bookkeeping; the count is the number of distinct
+    /// session ids, not a guess from traffic.
+    pub fn set_peers(&mut self, peers: usize) {
+        self.peers = peers;
+        self.signal_connected = peers > 0;
+    }
+
+    /// The socket ended and the caller will retry with a fresh ticket.
+    pub fn signal_lost(&mut self) {
+        self.signal = Some(RemoteSignal::Reconnecting);
+        self.signal_connected = false;
+        self.peers = 0;
+    }
+
+    /// The publish path stopped on purpose.
+    pub fn signal_closed(&mut self) {
+        self.signal = Some(RemoteSignal::Closed);
+        self.signal_connected = false;
+        self.peers = 0;
     }
 }
 
@@ -562,6 +642,7 @@ pub async fn run(
     };
     if let Ok(mut st) = state.lock() {
         st.account = "signed_in".to_string();
+        st.begin_connect();
     }
     eprintln!(
         "[remote] registered host={} name={} (machine token ok)",
@@ -625,6 +706,9 @@ pub async fn run(
         );
         if !signal_enabled {
             eprintln!("[remote] signal held off by OPENBOT_HEADLESS_SIGNAL");
+            if let Ok(mut st) = state.lock() {
+                st.signal_closed();
+            }
             return;
         }
         let (app_tx, mut app_rx) = mpsc::channel::<(String, openbot_signal::signal::Payload)>(64);
@@ -646,6 +730,7 @@ pub async fn run(
             api_url: session.api_url.clone(),
         };
         if let Ok(mut st) = state.lock() {
+            st.begin_connect();
             st.message = "the host is published; waiting for the app".to_string();
         }
         let (signal_event_tx, mut signal_event_rx) = mpsc::channel::<SignalEvent>(64);
@@ -687,6 +772,11 @@ pub async fn run(
             tokio::select! {
                 maybe = signal_event_rx.recv(), if signal_events_open => {
                     match maybe {
+                        Some(SignalEvent::Ready) => {
+                            if let Ok(mut st) = state.lock() {
+                                st.signal_ready();
+                            }
+                        }
                         Some(SignalEvent::Authenticated { session_id }) => {
                             authenticated.insert(session_id);
                             // Real authentication resets the reconnect
@@ -696,21 +786,26 @@ pub async fn run(
                                 "[remote] peer authenticated, rpc pump running peers={}",
                                 authenticated.len()
                             );
+                            if let Ok(mut st) = state.lock() {
+                                st.set_peers(authenticated.len());
+                            }
                         }
                         Some(SignalEvent::PeerClosed { session_id }) => {
                             authenticated.remove(&session_id);
                             eprintln!("[remote] peer closed peers={}", authenticated.len());
+                            if let Ok(mut st) = state.lock() {
+                                st.set_peers(authenticated.len());
+                            }
                         }
                         // Sender dropped with the Signal task; done_rx ends
                         // the loop, so just stop polling this branch.
                         None => signal_events_open = false,
                     }
                     if let Ok(mut st) = state.lock() {
-                        st.signal_connected = !authenticated.is_empty();
-                        st.message = if st.signal_connected {
-                            "the phone can reach this host".to_string()
-                        } else {
+                        st.message = if authenticated.is_empty() {
                             "the host is published; waiting for the app".to_string()
+                        } else {
+                            "the phone can reach this host".to_string()
                         };
                     }
                 }
@@ -741,7 +836,7 @@ pub async fn run(
         // sleep at the end of the iteration.
         connection_tasks.abort_all();
         if let Ok(mut st) = state.lock() {
-            st.signal_connected = false;
+            st.signal_lost();
             if st.account == "signed_in" {
                 st.message = "the remote host is not published".to_string();
             }
@@ -1040,6 +1135,60 @@ mod identity_tests {
         let state = PublishState::default();
         assert_eq!(state.account, "signed_out");
         assert!(!state.signal_connected);
+        assert_eq!(state.signal, None);
+        assert_eq!(state.peers, 0);
+        assert_eq!(state.last_ready_at, None);
+    }
+
+    #[test]
+    fn remote_signal_telemetry_follows_real_events_only() {
+        let mut state = PublishState::default();
+        // Nothing has run: no state to report, not a fake "closed".
+        assert_eq!(state.signal, None);
+
+        state.begin_connect();
+        assert_eq!(state.signal, Some(RemoteSignal::Connecting));
+        assert!(!state.signal_connected);
+        assert_eq!(state.peers, 0);
+        assert_eq!(state.signal.map(RemoteSignal::as_str), Some("connecting"));
+
+        // A socket that is up but not acknowledged stays `connecting`; only
+        // the server's ready frame flips it.
+        assert_eq!(state.signal, Some(RemoteSignal::Connecting));
+
+        state.signal_ready();
+        assert_eq!(state.signal, Some(RemoteSignal::Ready));
+        assert_eq!(state.signal.map(RemoteSignal::as_str), Some("ready"));
+        let ready_at = state.last_ready_at.expect("ready timestamp recorded");
+        assert!(ready_at.elapsed() < Duration::from_secs(5));
+
+        state.set_peers(2);
+        assert_eq!(state.peers, 2);
+        assert!(state.signal_connected);
+        state.set_peers(1);
+        assert_eq!(state.peers, 1);
+        state.set_peers(0);
+        assert!(!state.signal_connected);
+
+        // Losing the socket drops the peer count instead of leaving a stale
+        // positive, and reports reconnecting (the caller retries).
+        state.set_peers(1);
+        state.signal_lost();
+        assert_eq!(state.signal, Some(RemoteSignal::Reconnecting));
+        assert_eq!(state.peers, 0);
+        assert!(!state.signal_connected);
+        assert!(state.last_ready_at.is_some(), "last ready is history");
+
+        // A new attempt re-enters connecting; ready again is a fresh event.
+        state.begin_connect();
+        assert_eq!(state.signal, Some(RemoteSignal::Connecting));
+        state.signal_ready();
+        assert_eq!(state.signal, Some(RemoteSignal::Ready));
+
+        state.signal_closed();
+        assert_eq!(state.signal, Some(RemoteSignal::Closed));
+        assert_eq!(state.signal.map(RemoteSignal::as_str), Some("closed"));
+        assert_eq!(state.peers, 0);
     }
 
     #[test]

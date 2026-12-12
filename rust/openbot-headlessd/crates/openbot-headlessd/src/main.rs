@@ -122,7 +122,21 @@ fn status_text(app: &App) -> String {
         format!("model={current}"),
         format!("uptime_s={}", app.started.elapsed().as_secs()),
     ];
-    lines.join("\n") + "\n"
+    let mut out = lines.join("\n") + "\n";
+    // Remote link telemetry, only while the publish path is running: an
+    // absent field is honest ("no remote subsystem"), a made-up `closed`
+    // would make the panel claim the host dropped.
+    if let Some(signal) = publish.signal {
+        out.push_str(&format!("remote_signal={}\n", signal.as_str()));
+        out.push_str(&format!("remote_peers={}\n", publish.peers));
+        if let Some(at) = publish.last_ready_at {
+            out.push_str(&format!(
+                "remote_last_ready_age_s={}\n",
+                at.elapsed().as_secs()
+            ));
+        }
+    }
+    out
 }
 
 async fn v1_status(State(app): State<Arc<App>>) -> impl IntoResponse {
@@ -548,6 +562,16 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
+    let publish_enabled = env_or("OPENBOT_HEADLESS_PUBLISH", "0") == "1";
+    let publish_state = Arc::new(std::sync::Mutex::new(remote::PublishState::default()));
+    if publish_enabled {
+        // The publish path is starting; `remote_signal` says so from the
+        // first status read instead of being absent until the first event.
+        if let Ok(mut st) = publish_state.lock() {
+            st.signal = Some(remote::RemoteSignal::Connecting);
+        }
+    }
+
     let app = Arc::new(App {
         acp: Arc::new(Acp::new(acp_bin.clone())),
         started: Instant::now(),
@@ -555,7 +579,7 @@ async fn run() -> anyhow::Result<()> {
         workdir,
         log_path,
         turn: Arc::new(AsyncMutex::new(())),
-        publish: Arc::new(std::sync::Mutex::new(remote::PublishState::default())),
+        publish: Arc::clone(&publish_state),
     });
 
     let router = Router::new()
@@ -601,7 +625,7 @@ async fn run() -> anyhow::Result<()> {
     // and restarted with backoff) and owned by this guard, so shutdown
     // aborts them all instead of leaving detached tasks behind.
     let mut background = supervise::TaskGuard::new();
-    if env_or("OPENBOT_HEADLESS_PUBLISH", "0") == "1" {
+    if publish_enabled {
         let publish = Arc::clone(&app.publish);
         let acp = Arc::clone(&app.acp);
         let workdir = app.workdir.clone();
@@ -1064,6 +1088,36 @@ mod tests {
         // A cycle in corrupt input must not loop forever.
         let cyclic = [(2, 3), (3, 2)];
         assert!(descendants_of(1, &cyclic).is_empty());
+    }
+
+    #[test]
+    fn status_reports_remote_telemetry_only_while_publishing() {
+        let app = test_app();
+        // Publish path not running: fields stay absent, the controller keeps
+        // its empty default instead of reading a fabricated state.
+        let status = status_text(&app);
+        assert!(!status.contains("remote_signal="), "{status}");
+        assert!(!status.contains("remote_peers="), "{status}");
+        assert!(!status.contains("remote_last_ready_age_s="), "{status}");
+
+        {
+            let mut st = app.publish.lock().unwrap();
+            st.begin_connect();
+            st.signal_ready();
+            st.set_peers(2);
+        }
+        let status = status_text(&app);
+        assert!(status.contains("remote_signal=ready\n"), "{status}");
+        assert!(status.contains("remote_peers=2\n"), "{status}");
+        assert!(status.contains("remote_last_ready_age_s="), "{status}");
+
+        {
+            let mut st = app.publish.lock().unwrap();
+            st.signal_lost();
+        }
+        let status = status_text(&app);
+        assert!(status.contains("remote_signal=reconnecting\n"), "{status}");
+        assert!(status.contains("remote_peers=0\n"), "{status}");
     }
 
     #[tokio::test]
