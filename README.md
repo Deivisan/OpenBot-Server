@@ -18,13 +18,17 @@ control surface**, not the product.
 
 **[Landing (EN)](https://deivisan.github.io/OpenBot-Server/) · [(PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
 
-**Status: 134 capabilities advertised in `GET /v1/compatibility` (guard PASS,
-134 capabilities / 217 routes, after fix phase 2 at `4b9822a`); 570 of 587
-contract routes served (97.1%) and 191 of 195 v1 codecs fully dispatched
-(97.9%) at the last recount (2026-12-11, pre-fix-phases, not re-measured
-since).** See [Completion](#completion). Version of record: **0.0.5**
-(the Cargo workspace version; `module/module.prop` still says 0.0.3 and is
-bumped at release time — known drift, not hidden).
+**Status: 135 capabilities advertised in `GET /v1/compatibility` (guard PASS,
+135 capabilities / 248 routes, 2026-12-12).** 38 contract routes of the official
+v0.88.0 release (41 of upstream `main`) have no Rust dispatch arm and stay
+unadvertised. Local PC gates ran green on 2026-12-12: **723 release tests**,
+Clippy, remote e2e with **463 extras**, and AArch64 musl/GNU smoke + ACP under
+QEMU; the official client decoder accepts the explicit list with no baseline
+expansion. Remote GitHub Actions has not been re-run. Version of record:
+**0.0.5** (Cargo workspace, `module/module.prop`, and the local AArch64 bundle);
+published release binaries remain 0.0.4. **The only validation still pending is
+on the phone** — see [`docs/android-arm64-validation.md`](docs/android-arm64-validation.md)
+and the ready-to-run [`docs/android-astra-handoff.md`](docs/android-astra-handoff.md).
 
 ---
 
@@ -82,21 +86,23 @@ branch — it is not in this tree, is not merged, and no merge/archival decision
 is recorded yet; its development was paused by the owner on 2026-12-09 while
 focus is on `rust`. The repository has several branches (`master`, `rust`,
 `go`, `bun`, `main`, topic branches); no document should claim a single
-`master` branch. CI state, honestly: in GitHub Actions only 3 of 8 Rust crates
-(core, queue, signal) were confirmed green by parts; the Claude review's
-`cargo check` covered 6 of 8; the rest is compiled/tested on the owner's PC.
-No gate is claimed green for the current HEAD until that run exists. See
+`master` branch. CI state, honestly: GitHub Actions previously confirmed only
+3 of 8 Rust crates (core, queue, signal) by parts and the Claude review's
+`cargo check` covered 6 of 8; the **2026-12-12 local review** ran the full
+workspace suite (723 tests), Clippy, the remote e2e and AArch64 musl/GNU
+smoke + ACP green on the owner's PC. Remote Actions was not re-run, so no
+remote gate is claimed green for this commit. See
 [`docs/README.md`](docs/README.md) for which documents are living vs snapshots.
 
 
 | | This host |
 |---|---|
-| Binary / RSS | **Not measured for the current (134-capability) binary.** The historical 1.2 MB / ~5 MB idle figures are from the early small host (0.0.2–0.0.4 era, 2026-12-06, see `docs/measured.md`); a later `codegen-units=8` build was ~11 MB / ~15 MB idle. Do not quote either as the current size |
+| Binary / RSS | **AArch64 musl static: 14,401,880 B** (`91b59144…337a3`); GNU/glibc: 15,162,496 B; x86_64 release: 17,423,232 B. Host PSS measured on the PC with a **fake** ACP: 9.5 MiB idle, 16.9 MiB during a turn, 9.9 MiB after the 900 s idle reaper. The real OpenCode agent is heavier and was **not** measured on the phone (see `docs/measured.md`) |
 | Transport | Signal websocket → WebRTC answerer → Ed25519 auth → `rpc` / `events` / `files` channels |
 | RPC | the app's `http.request` surface, dispatched in `src/rpc.rs` |
 | Control | unix socket + `openbot-headless start\|stop\|restart\|status --json` |
 | Agent | the external `opencode acp` process — the agent is upstream, the host is ours |
-| Verified by | `scripts/verify-headless.sh` is the gate script (build, unit tests, contract, ACP, offline remote e2e) — it is **not** claimed green at the current HEAD; see the CI note above and `docs/compile-handoff.md` |
+| Verified by | `scripts/verify-headless.sh` (build, unit tests, contract, ACP, offline remote e2e) plus the 2026-12-12 suite: 723 release tests, Clippy, 463 e2e extras, ARM64 musl/GNU smoke + ACP. Local green; remote CI not re-run; phone gate pending (`docs/android-astra-handoff.md`) |
 
 The Bun host in the fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot) (branch
 `headless-server-mode-0850`) is a **pinned dependency**: it is the protocol reference this host
@@ -106,30 +112,31 @@ overlay rule is checked by `scripts/check-host-sync.sh` — it may only add file
 ## Completion
 
 Measured numbers only — no daily-use / every-screen percentage is published
-anymore (see [Superseded figures](#superseded-figures)). Route/codec recount:
-2026-12-11 at HEAD `0cfe876` plus the announcement flip (147 advertised then),
-against the pinned fork (`Deivisan/openbot` @ `7ca17a9b41`, 2026-12-07;
-`docs/REPOS.md`). Fix phases 1–2 (2026-12-11, up to `4b9822a`) then
-un-announced capabilities without a real consumer: **134 advertised**, guard
-PASS (134 capabilities, 217 routes). The 570/587 and 191/195 recount has not
-been re-run after those phases, so it is labelled with its date/HEAD, not
-presented as a measurement of `4b9822a`.
+anymore (see [Superseded figures](#superseded-figures)). Current recount:
+2026-12-12 against the official `v0.88.0` contracts (and `upstream/main`):
+**135 advertised**, guard PASS 135/248; **38 of 609** contract routes (41 of
+610 on main) have no matching Rust dispatch arm and stay unadvertised. The
+older 570/587 and 191/195 figures were measured 2026-12-11 at `0cfe876`
+against the pinned fork before the wire fixes; they are kept as dated history,
+not presented as current measurements.
 
 Method: the `capabilities` array is counted directly in
 `rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs` (`GET /v1/compatibility`
 handler); dispatch arms are counted with the same match-arm parsing as
 `scripts/check-capability-routes.py`, applied to `dispatch_part1`–`4`
 (`dispatch_http` itself holds no arms — it tries the four parts in order);
-contract routes come from the pinned fork's `packages/contracts/src`. A
-capability is only advertised when every route behind it exists.
+contract routes come from the official `packages/contracts/src`. A capability
+is only advertised when every route behind it exists.
 
 | Measure | Count |
 |---|---|
-| Capabilities advertised in `GET /v1/compatibility` | **134** at `4b9822a` — 121 names ending in `-v1` + 13 non-`-v1` (10 markers — `media-attachments`, `eml-attachments`, `zip-attachments`, `mp4-attachments`, `svg-attachments`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity` — plus `local-providers`, `local-providers-v2`, `local-providers-v3`). Guard PASS (134 capabilities, 217 routes). Was 147 before fix phases 1–2 un-announced no-consumer capabilities |
-| Dispatch arms (`dispatch_part1`–`4`) | **509** match arms → 715 (method, path-template) pairs, 715 distinct |
-| Contract routes served | **570 / 587** distinct (method, template) pairs (**97.1%**); 613 / 630 (97.3%) counting the 43 routes in multi-capability files |
-| v1 codecs fully dispatched | **191 / 195** with attributed contract routes (**97.9%**) |
-| Useful coverage | ~50–55% — estimate from 2026-12-08, not re-measured at this HEAD; the served percentage above now counts honest-400/empty-shape routes as served, so it is not a useful-coverage figure |
+| Capabilities advertised in `GET /v1/compatibility` | **135** (2026-12-12) — 122 names ending in `-v1` + 13 non-`-v1` (10 markers — `media-attachments`, `eml-attachments`, `zip-attachments`, `mp4-attachments`, `svg-attachments`, `any-file-attachments`, `conversation-pagination`, `agent-runtime-snapshots`, `conversation-unread`, `agent-activity` — plus `local-providers`, `local-providers-v2`, `local-providers-v3`). Guard PASS (135 capabilities, 248 routes). Was 134 after fix phase 2, 147 before |
+| Dispatch arms (`dispatch_part1`–`4`) | **716** (method, path-template) pairs parsed by the guard; 135 advertised capabilities |
+| Contract routes with a matching dispatch arm | **571 / 609** distinct (method, template) pairs of official `v0.88.0` (**93.8%**); **38 without**. On `main`: 569 / 610 (41 without). Structural match only — it does not prove payloads or producers |
+| v1 codecs fully dispatched | **191 / 195** with attributed contract routes (**97.9%**) — last recount 2026-12-11 at `0cfe876`, not re-run |
+| Useful coverage | ~50–55% — estimate from 2026-12-08, not re-measured; the served count above counts honest-400/empty-shape arms as served, so it is not a useful-coverage figure |
+| Local PC suite | **723** release tests, Clippy `-D warnings`, remote e2e **463** extras, AArch64 musl/GNU smoke + ACP under QEMU (2026-12-12) |
+| Phone gate | **pending** — the only validation not done; procedure and prompt in [`docs/android-astra-handoff.md`](docs/android-astra-handoff.md) |
 
 What is missing is listed under [What does not work yet](#what-does-not-work-yet); a capability
 is only advertised in `GET /v1/compatibility` when the route behind it exists, so the app hides
@@ -246,9 +253,7 @@ from a shell.
 ```sh
 git clone -b rust https://github.com/Deivisan/OpenBot-Server
 cd OpenBot-Server
-sh bun/install.sh          # controller only (bash), inside the chroot
 (cd rust/openbot-headlessd && cargo build --release && sudo sh install.sh)
-openbot-host-mode rust
 openbot-headless start
 openbot-headless status --json
 ```
@@ -273,7 +278,7 @@ binary (any executable that speaks the same CLI/socket contract can replace it).
 | Panel action answer | **31 ms** |
 | Cold start → control socket | 6–9 s (warm 1–3 s) |
 | `status` | 0.17 s chroot · 0.19–0.30 s through the WebUI bridge |
-| Rust host RSS (idle) | **~5 MB for the early small host (2026-12-06); current binary not measured** (Bun host: 237 MB then) |
+| Rust host RSS (idle) | **5 MB early host (2026-12-06); current host not measured on this phone.** PC fake-ACP PSS on 2026-12-12: 9.5 MiB idle, 16.9 MiB in a turn. The real-agent phone run is the pending gate (Bun host: 237 MB then) |
 | Host tree RSS (with the agent) | 686–883 MB, oscillating, no leak (threads 21→13, fds 32–41→32) |
 | Idle CPU | 0.1–0.5 % of 8 cores |
 | Device free RAM | 423 MB → 2.85 GB after freeing caches |

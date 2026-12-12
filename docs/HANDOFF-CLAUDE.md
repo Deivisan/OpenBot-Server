@@ -1,5 +1,12 @@
 # Handoff for Claude — continue the Rust port
 
+> **Snapshot — not a living document.** Written 2026-12-11; the work it
+> requested was completed by the 2026-12-12 local validation (723 tests,
+> Clippy, e2e 463 extras, ARM64 musl/GNU smoke + ACP). Current state:
+> [`README.md`](README.md), root `README.md`, and
+> [`android-astra-handoff.md`](android-astra-handoff.md) for the only pending
+> phone gate.
+
 Written by Deivinho (Deivi's cloud agent) on 2026-12-11, at Deivi's request.
 Deivi will ask you to continue from here because **you can compile** and our VM cannot
 (6 GiB RAM / 1.5 CPU; the big crates OOM here). Your job: compile what is left, run the

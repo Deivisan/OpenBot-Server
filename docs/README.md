@@ -6,30 +6,29 @@ for history, and **not** updated — every snapshot carries a header saying so.
 When a living doc and a snapshot disagree, the living doc wins. When two
 living docs disagree, that is a bug: fix it, do not pick one silently.
 
-## Current state in one paragraph (2026-12-11, branch `rust`, `4b9822a`)
+## Current state in one paragraph (2026-12-12, branch `rust`, `7a85c5c` + docs)
 
 Hosts: **Rust** on this branch is the host of record
-(`rust/openbot-headlessd`, version **0.0.5** — the Cargo workspace version;
-`module/module.prop` still says 0.0.3 and published binaries are 0.0.4, both
-bumped/rebuilt only at release). **Bun** lives in the pinned fork
-`Deivisan/openbot` @ `7ca17a9b41` as protocol reference and rollback
-(`openbot-host-mode bun`). **Go** exists on the diverged `go` branch — not in
-this tree, not merged, development paused by the owner on 2026-12-09, and no
-merge/archival decision is recorded yet. The repository has several branches
-(`master`, `rust`, `go`, `bun`, `main`, topic branches); no doc should claim a
-single `master` branch. Capabilities advertised: **135** (guard PASS
-135 capabilities / 248 routes in the 2026-12-12 local review; history: 134/217
-after fix phase 2 at `4b9822a`). Last route/codec recount
-(2026-12-11, `0cfe876` + announcement flip, not re-run since): 570/587
-contract routes served, 191/195 v1 codecs fully dispatched. CI, honestly:
-3 of 8 Rust crates (core, queue, signal) confirmed green in GitHub Actions by
-parts, 6 of 8 `cargo check` in the Claude review, the rest compiled/tested on
-the owner's PC — **no remote gate is claimed green at the current working
-tree** ([`compile-handoff.md`](compile-handoff.md)). The 2026-12-12 local
-review ran the full workspace suite (721 tests), Clippy, and the remote e2e on
-this PC. Binary size / idle RSS of the current build: 14,398,352 bytes for the
-AArch64 musl binary, ~9.5 MiB PSS with a fake idle ACP; the real agent is
-much heavier and is now started on demand.
+(`rust/openbot-headlessd`, version **0.0.5** — the Cargo workspace version,
+`module/module.prop`, and the local AArch64 bundle; published binaries are
+still 0.0.4). **Bun** lives in the pinned fork `Deivisan/openbot` @
+`7ca17a9b41` as protocol reference and rollback (`openbot-host-mode bun`).
+**Go** exists on the diverged `go` branch — not in this tree, not merged,
+development paused by the owner on 2026-12-09, and no merge/archival decision
+is recorded yet. The repository has several branches (`master`, `rust`, `go`,
+`bun`, `main`, topic branches); no doc should claim a single `master` branch.
+Capabilities advertised: **135** (guard PASS 135 capabilities / 248 routes in
+the 2026-12-12 review; history: 134/217 after fix phase 2 at `4b9822a`).
+**38** contract routes of official `v0.88.0` (**41** of `main`) have no
+matching Rust dispatch arm; all stay unadvertised. The 2026-12-12 local review
+ran the full workspace suite (**723 tests**), Clippy, the remote e2e
+(**463 extras**) and AArch64 musl/GNU smoke + ACP under QEMU on this PC.
+Remote GitHub Actions was not re-run; no remote gate is claimed green.
+Binary: **14,401,880 B** AArch64 musl static; host PSS with a fake idle ACP
+**9.5 MiB** (16.9 MiB during a turn, 9.9 MiB after the 900 s reaper). The real
+agent is heavier and is started on demand. **The only validation still pending
+is on the phone** — procedure and a ready-to-run prompt:
+[`android-astra-handoff.md`](android-astra-handoff.md).
 
 ## Living documents
 
@@ -44,6 +43,7 @@ much heavier and is now started on demand.
 | [`limitations.md`](limitations.md) | honest shapes vs absent surfaces |
 | [`rust-remote-protocol.md`](rust-remote-protocol.md) | wire specification the Rust host follows |
 | [`android-arm64-validation.md`](android-arm64-validation.md) | KernelSU/chroot packaging, transport, and verification |
+| [`android-astra-handoff.md`](android-astra-handoff.md) | single-prompt phone validation handoff (hashes, commands, gates, rollback) |
 | [`acp-rust.md`](acp-rust.md) | ACP-in-Rust decision study |
 | [`REPOS.md`](REPOS.md) | product vs fork, branch/host roles, fork pin (PT-BR, internal) |
 | [`RELEASES.md`](RELEASES.md) | release rules and current release state (PT-BR, internal) |
@@ -66,6 +66,7 @@ much heavier and is now started on demand.
 | [`rodin-rust-deploy.md`](rodin-rust-deploy.md) | 2026-12-06 device deploy record (0.0.4 then) |
 | [`decisions-round3.md`](decisions-round3.md) | round-3 decisions, 2026-12-11 |
 | [`REVIEW-COMPLETO.md`](REVIEW-COMPLETO.md) | full review, 2026-12-11 at `6c1b243`, before fix phases 1–3 |
+| [`HANDOFF-CLAUDE.md`](HANDOFF-CLAUDE.md) | 2026-12-11 cloud handoff; closed by the 2026-12-12 local validation |
 | [`review/claude/`](review/claude/) | Claude review waves + `findings.json` (statuses updated as fixes land) |
 
 Snapshots stay where they are (inbound links keep working) and carry a

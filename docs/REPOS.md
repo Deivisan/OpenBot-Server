@@ -51,8 +51,9 @@ scripts/check-host-sync.sh --repo ~/Projetos/openbot --base v0.87.0
 ```
 
 O script falha (exit 1) se o fork tocar **qualquer arquivo do upstream** — só
-`packages/server-headless/`, `.github/workflows/headless.yml`, `bun.lock` e `docs/` podem
-aparecer no diff. `--max-behind N` transforma o atraso em falha; o workflow
+`packages/server-headless/`, `.github/workflows/headless.yml`, `bun.lock`,
+`docs/` e `changelog.d/` podem aparecer no diff. `--max-behind N` transforma o atraso
+em falha; o workflow
 [`.github/workflows/host-sync.yml`](../.github/workflows/host-sync.yml) roda isso todo dia
 às 06:00 UTC com orçamento de 500 commits.
 

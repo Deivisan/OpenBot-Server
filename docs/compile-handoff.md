@@ -1,5 +1,15 @@
 # Handoff de compilação — OpenBot-Server, branch `rust`
 
+> **Status 2026-12-12: fechado no PC.** O pin histórico abaixo (`4b9822a`) já
+> foi ultrapassado; a validação final rodou no worktree isolado e foi
+> incorporada em `3555fa3` + `7a85c5c` (branch `rust`). Resultado local:
+> **723 testes release/0 falhas**, Clippy `-D warnings`, e2e remoto **463
+> extras**, smoke + ACP AArch64 musl/GNU sob QEMU, bundle 0.0.5 empacotado e
+> instalado em raiz falsa. O GitHub Actions remoto não foi reexecutado. **A
+> única pendência é o teste no celular** — procedimento e prompt em
+> [`android-astra-handoff.md`](android-astra-handoff.md). As instruções abaixo
+> ficam como registro do método, não como pendência.
+
 ## Contexto
 
 O código da branch `rust` foi escrito sem compilar na nuvem (a VM e o runner são fracos demais para o crate maior).

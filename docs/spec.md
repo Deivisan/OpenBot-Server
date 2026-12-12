@@ -10,8 +10,8 @@ code, so there is exactly one place to update per fact. Current state
 - Rust host (this branch, host of record): `rust/openbot-headlessd`, version
   **0.0.5** (Cargo workspace version is the single source;
   `OPENBOT_HEADLESS_VERSION` defaults to `0.0.5-headless`).
-  `module/module.prop` (0.0.3) and published binaries (0.0.4) lag until a
-  release bump/rebuild — known drift, recorded in `../CHANGELOG.md`.
+  `module/module.prop` and the local AArch64 bundle are also 0.0.5;
+  published binaries are still 0.0.4 until a release is tagged.
 - Bun host: pinned fork `Deivisan/openbot` @ `7ca17a9b41`
   (`packages/server-headless`), protocol reference and rollback. Pin rules:
   [`REPOS.md`](REPOS.md).
@@ -63,7 +63,8 @@ Free-text values split on the first `=` only. Device-side expectations:
   has a real producer/consumer — no announcing CRUD that does nothing in the
   turn. Enforced by `scripts/check-capability-routes.py` (guard PASS at
   `4b9822a`: 134 capabilities, 217 routes; 2026-12-12 local review: 135
-  capabilities, 248 routes). The advertised array lives in
+  capabilities, 248 routes; 38 v0.88 contract routes without a dispatch arm,
+  all unadvertised). The advertised array lives in
   `rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs` and is the source of
   truth; counts and method: [`../README.md`](../README.md#completion),
   [`measured.md`](measured.md).

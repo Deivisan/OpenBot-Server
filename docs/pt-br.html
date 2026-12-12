@@ -7,7 +7,7 @@
 <meta name="description" content="Rode o host do OpenBot no celular: o aparelho vira o servidor e o app, um cliente desktop ou a CLI se conectam a ele. Root é opcional.">
 <meta name="color-scheme" content="dark">
 <meta property="og:type" content="website">
-<meta property="og:title" content="OpenBot Android Server 0.0.2">
+<meta property="og:title" content="OpenBot Android Server 0.0.5">
 <meta property="og:description" content="O celular é o host. Os clientes se conectam a ele. Acesso: root total, shell limitado ou nenhum.">
 <meta property="og:image" content="https://deivisan.github.io/OpenBot-Server/screenshots/panel-online.png">
 <link rel="icon" href="assets/openbot-icon.svg">
@@ -209,7 +209,7 @@ footer a{color:var(--dim)}
 <header class="hero wrap">
   <div>
     <div class="pill-row">
-      <span class="pill"><b>0.0.2</b> · host 0.85.0</span>
+      <span class="pill"><b>0.0.5 fonte</b> · 0.0.4 release</span>
       <span class="pill">MIT</span>
       <span class="pill">root opcional</span>
       <span class="pill">painel PT-BR · EN</span>
@@ -220,7 +220,7 @@ footer a{color:var(--dim)}
     <div class="cta">
       <a class="btn primary" href="https://github.com/Deivisan/OpenBot-Server/releases/latest">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v12"/><path d="m7 12 5 5 5-5"/><path d="M5 21h14"/></svg>
-        Baixar 0.0.2
+        Baixar 0.0.4
       </a>
       <a class="btn ghost" href="https://github.com/Deivisan/OpenBot-Server">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.55v-1.94c-3.2.7-3.88-1.54-3.88-1.54-.53-1.34-1.3-1.7-1.3-1.7-1.05-.72.08-.7.08-.7 1.17.08 1.79 1.2 1.79 1.2 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.12 3.05.74.81 1.18 1.84 1.18 3.1 0 4.43-2.69 5.4-5.25 5.69.41.36.78 1.06.78 2.14v3.17c0 .3.2.66.79.55A11.5 11.5 0 0 0 23.5 12A11.5 11.5 0 0 0 12 .5z"/></svg>
@@ -288,7 +288,7 @@ footer a{color:var(--dim)}
     <div class="card"><h3>Isolado</h3><p>Termux sem root: próprios arquivos, APIs do Termux, rede.</p></div>
     <div class="card"><h3>Container</h3><p>Docker ou Podman: só os volumes que você montar.</p></div>
   </div>
-  <p class="sub" style="margin:16px 0 0"><a href="https://github.com/Deivisan/OpenBot-Server/blob/master/docs/access-and-control.md">Matriz completa de capacidades e exemplos de allow-list →</a></p>
+  <p class="sub" style="margin:16px 0 0"><a href="https://github.com/Deivisan/OpenBot-Server/blob/rust/docs/access-and-control.md">Matriz completa de capacidades e exemplos de allow-list →</a></p>
 </section>
 
 <section class="wrap reveal">
@@ -314,7 +314,7 @@ footer a{color:var(--dim)}
     <div class="stat"><b>0.1 %</b><span>CPU ociosa, de 8 núcleos</span></div>
     <div class="stat"><b>0</b><span>vazamento de memória em 7 min</span></div>
   </div>
-  <p class="sub" style="margin:16px 0 0">Medido num POCO X7 Pro 5G (Dimensity 8400-Ultra, Android 17, chroot Arch, Bun 1.4.5). Detalhes em docs/measured.md.</p>
+  <p class="sub" style="margin:16px 0 0">Os números do celular são da corrida histórica com Bun 1.4.5 num POCO X7 Pro 5G; o host Rust atual foi medido no PC com ACP falso e o gate no aparelho real está em docs/android-astra-handoff.md. Detalhes em docs/measured.md.</p>
 </section>
 
 <section id="install" class="wrap reveal">
@@ -323,18 +323,23 @@ footer a{color:var(--dim)}
 
   <details open>
     <summary>Celular + painel <span class="tag">chroot + módulo</span></summary>
-<pre><span class="c"># controlador dentro do seu chroot (como root)</span>
-git clone https://github.com/Deivisan/OpenBot-Server
-cd OpenBot-Server && sh bun/install.sh
+<pre><span class="c"># bundle já compilado: ZIP do módulo + tarball do chroot + SHA256SUMS</span>
+scp OpenBot-Server-0.0.5-arm64-local/* celular:/sdcard/Download/openbot/
+<span class="c"># instale o ZIP no KernelSU e, dentro do chroot (como root):</span>
+tar -xzf openbot-server-0.0.5-android-aarch64.tar.gz
+cd openbot-server-0.0.5-android-aarch64 &amp;&amp; sh install.sh
+openbot-host-mode status &amp;&amp; openbot-headless start
+sh /data/adb/modules/OpenBot/bin/openui.sh
 
-<span class="c"># zip do módulo (por dentro de module/, para o module.prop ficar na raiz do zip)</span>
-(cd module &amp;&amp; zip -r ../OpenBot-Android-Server.zip . -x '.*')
-sh /data/adb/modules/OpenBot/bin/openui.sh</pre>
+<span class="c"># ou compile dentro do chroot a partir do fonte</span>
+git clone -b rust https://github.com/Deivisan/OpenBot-Server
+cd OpenBot-Server/rust/openbot-headlessd &amp;&amp; cargo build --release &amp;&amp; sh install.sh</pre>
   </details>
 
   <details>
     <summary>Celular, sem painel <span class="tag">só chroot</span></summary>
-<pre>sh bun/install.sh
+<pre># dentro do chroot, com o tarball descompactado
+sh install.sh
 openbot-headless start
 openbot-headless status --json</pre>
   </details>
@@ -375,7 +380,7 @@ openbot start</pre>
 
 <footer>
   <div class="wrap in">
-    <div><b>OpenBot Android Server</b> 0.0.2 · MIT · feito por <a href="https://github.com/Deivisan">DeiviCel</a></div>
+    <div><b>OpenBot Android Server</b> 0.0.5 fonte · MIT · feito por <a href="https://github.com/Deivisan">DeiviCel</a></div>
     <div>Nome, ícone e arte do app pertencem a <a href="https://github.com/nightly-labs/openbot">nightly-labs/openbot</a></div>
   </div>
 </footer>

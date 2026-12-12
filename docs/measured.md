@@ -1,18 +1,42 @@
 # Measurements
 
 > Living document, but every number is dated: a figure is true for the
-> build/device/date stated next to it, not for the current HEAD. In
-> particular the Rust binary/RSS figures (1.2 MB / 5 MB) are the early small
-> host of 2026-12-06; the current 134-capability binary has **not** been
-> measured. Index: [`README.md`](README.md).
+> build/device/date stated next to it, not for the current HEAD. The old
+> Rust figures (1.2 MB / 5 MB) are the early small host of 2026-12-06. The
+> current 135-capability host was measured on the **PC** on 2026-12-12 with a
+> fake ACP: 14,401,880 B AArch64 musl, 9.5 MiB idle PSS. The real OpenCode
+> agent and the phone itself were **not** measured in that run. Index:
+> [`README.md`](README.md), procedure: [`android-astra-handoff.md`](android-astra-handoff.md).
 
-Everything here was measured on the phone below, with `/proc`, `/proc/pressure`,
-`zram0/mm_stat`, `dumpsys meminfo`, `logcat` and the project's own logs — not
-estimated.
+Everything below the 2026-12-12 section was measured on the phone, with
+`/proc`, `/proc/pressure`, `zram0/mm_stat`, `dumpsys meminfo`, `logcat` and the
+project's own logs — not estimated.
 
-**Device:** POCO X7 Pro 5G (`2412DPC0AG`, `rodin`) — Dimensity 8400-Ultra, 8 cores,
+## 2026-12-12 — current Rust host, desktop PC, fake ACP
+
+Build: Rust 1.100.1, `--locked --offline --release`, full workspace suite
+**723 passed / 0 failed**; Clippy `-D warnings`; remote e2e **463 extras**.
+The agent was `tests/fake-agent.py`, not OpenCode — these numbers measure the
+host, not a real turn's model memory.
+
+| Measure | Value |
+|---|---|
+| AArch64 musl static binary | **14,401,880 B** — SHA-256 `91b59144cd6d027e8c024eff7fdb45545d4fce546f1b09797b7095afd389e6c2` |
+| AArch64 GNU/glibc binary | 15,162,496 B |
+| x86_64 release binary | 17,423,232 B |
+| Host PSS, cold/idle (one process) | **9,535 KiB** |
+| Host PSS during/after a turn (two processes) | **16,913 KiB** |
+| Host PSS after the 900 s idle reaper (one process) | **9,871 KiB** |
+| Build peak (cgroup, musl) | 1.9 GiB, zero swap/OOM |
+| Build wall (musl, `-j 4`) | ~105 s |
+
+Not measured: real OpenCode/ACP tree, temperature, battery, Doze, LMK, radio.
+Those are the phone gate in [`android-astra-handoff.md`](android-astra-handoff.md).
+
+**Device (historical phone measurements below):** POCO X7 Pro 5G (`2412DPC0AG`, `rodin`) — Dimensity 8400-Ultra, 8 cores,
 12 GB LPDDR5X (10.6 GiB visible), 480 GB, Android 17 / HyperOS 3.0, KernelSU Next
-v3.4.2, Arch Linux ARM chroot, Bun 1.4.5.
+v3.4.2, Arch Linux ARM chroot, Bun 1.4.5. Those runs used the Bun host unless
+stated otherwise.
 
 ## Lifecycle
 
@@ -139,12 +163,13 @@ Same desktop, same agent binary, one chat turn served:
 Start via the controller: `online em 1s`. Stop: 1 s. Binary: 1.2 MB. The agent is
 untouched — this is the 201 MB the host process was costing.
 
-## Rust host completeness (2026-12-11)
+## Rust host completeness (2026-12-12)
 
-**Update after fix phases 1–2 (`4b9822a`): 134 capabilities advertised,
-guard PASS (134 capabilities, 217 routes).** The recount below (147
-advertised, 570/587, 191/195) predates those phases and has not been re-run;
-it stays as the dated measurement it is.
+**Current: 135 capabilities advertised, guard PASS (135 capabilities, 248
+routes); 38 contract routes of official `v0.88.0` (41 of `main`) have no
+dispatch arm and stay unadvertised.** The recount below (147 advertised,
+570/587, 191/195) predates the fix phases and the wire fixes; it stays as the
+dated measurement it is.
 
 Recount at HEAD `0cfe876` plus the announcement flip (147 advertised), fork
 pinned at `7ca17a9b41`, with the guard's own

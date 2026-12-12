@@ -13,10 +13,11 @@ no servidor do OpenBot. Entrega três coisas que saem juntas:
 3. **Host** — três implementações, papéis distintos (não são três produtos):
    - **Rust** (`rust/openbot-headlessd`, branch `rust`): host de referência desta
      árvore; mesmo control socket e contrato de CLI; serve painel, `openbotctl`,
-     chat/CLI local e o caminho remoto do app. Tamanho/RSS do binário atual
-     (134 capabilities) **não medidos** — 1,2 MB/~5 MB são do host pequeno
-     inicial (2026-12-06) e ~11 MB/~15 MB de um build `codegen-units=8`
-     posterior; não citar nenhum como atual.
+     chat/CLI local e o caminho remoto do app. Medido em 2026-12-12: binário
+     AArch64 musl estático **14.401.880 B** e PSS do host **9,5 MiB** ocioso com
+     ACP falso (16,9 MiB num turno, 9,9 MiB após o reaper); o agente OpenCode
+     real e o celular **não** foram medidos. 1,2 MB/~5 MB são do host pequeno
+     inicial (2026-12-06); não citar como atual.
    - **Bun** (`packages/server-headless` no fork `Deivisan/openbot`): referência
      de protocolo e rollback.
    - **Go** (branch `go`, divergente, fora desta árvore): candidato a host
@@ -161,9 +162,10 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   `claude-user-setup-v1`, `shared-tables-v1`, `feedback-withdraw-v1`.
   O desdobramento antigo "114 nomes v1 estritos + 31 markers" (soma 145, na
   recontagem de `179a9cd`) **não se reproduzia** — o real então era 132 nomes
-  `-v1` + 13 sem `-v1`; após o flip era 134 + 13 = 147; **hoje (pós-fase-2)
-  é 121 `-v1` + 13 sem `-v1` = 134** (contado no array em `4b9822a`).
-  Array em
+  `-v1` + 13 sem `-v1`; após o flip era 134 + 13 = 147; depois da fase 2,
+  121 `-v1` + 13 sem `-v1` = 134; **a revisão de 2026-12-12 acrescentou
+  `agent-thread-unread-v1` e ficou em 122 `-v1` + 13 sem `-v1` = 135**
+  (guard PASS 135/248). Array em
   `crates/openbot-rpc/src/rpc.rs`. Entraram em 2026-12-07 com teste
   unitário + `check_step` no `remote-e2e`: replies/with-files/requests/waits,
   `agent-plan-card-v1`, `routine-recovery-v1`, flow-stop/run-command/pause-reasons/
@@ -188,7 +190,8 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   e reportava 222 FAILs espúrios. O fix landed em `b7cad08` (o guarda agora lê as
   quatro partes e endurece contra falso-positivo) e o guarda **passa** após o flip
   (147 capabilities, 246 rotas então; **pós-fase-2: PASS 134 capabilities,
-  217 rotas**, contra o pin `7ca17a9b41`).
+  217 rotas**; **2026-12-12: PASS 135 capabilities, 248 rotas**, contra o pin
+  `7ca17a9b41` e os contratos oficiais `v0.88.0`/`main`).
   **Completude medida (2026-12-08)**: rotas presentes 526/749 (70,2%), codecs v1
   totalmente despachados 146/294 (49,7%) e cobertura útil estimada em ~50–55%
   descontando os ~140–150 pares honest-400.
@@ -296,8 +299,8 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   (`service.sh`, `9905cc7`); tetos por cluster 2,1 / 3,0 / 3,25 GHz.
 - **Versão:** fonte única é a versão do workspace Cargo — **0.0.5** em todos os
   crates (`OPENBOT_HEADLESS_VERSION` default `0.0.5-headless`).
-  `module/module.prop` ainda diz 0.0.3 e os artefatos binários publicados são
-  0.0.4: drift conhecido, bump/rebuild só no release (não esconder).
+  `module/module.prop` e o bundle AArch64 local também são 0.0.5; os artefatos
+  binários **publicados** ainda são 0.0.4 até a tag/release.
 
 ## Debugging no aparelho (2026-12-08)
 

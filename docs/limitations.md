@@ -1,5 +1,11 @@
 # Known limitations
 
+> **Validation status (2026-12-12):** the PC side is validated (723 release
+> tests, Clippy, remote e2e 463 extras, AArch64 musl/GNU smoke + ACP). The
+> items below are **product limits or deliberate scope**, not untested PC
+> code. The only validation still pending is the real-phone run:
+> [`android-astra-handoff.md`](android-astra-handoff.md).
+
 Separate two things that are easy to confuse:
 
 - **renderer** — a GUI: Electron window, browser view, a desktop interface. The host has none.

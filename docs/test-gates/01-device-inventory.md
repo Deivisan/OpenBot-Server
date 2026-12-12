@@ -1,5 +1,10 @@
 # Test gates — inventário do aparelho (rascunho 01)
 
+> **Status 2026-12-12:** this is the 2026-12-06/07 inventory, kept as a
+> reference. The ready-to-run device gate is
+> [`../android-astra-handoff.md`](../android-astra-handoff.md) (hashes, install,
+> T0–T19, evidence, rollback); the PC side is already green.
+
 > Contexto coletado por subagente em 2026-12-06/07, branch `rust`, sem execução no
 > aparelho. Serve de base para `docs/test-gates.md` (o plano consolidado PC + aparelho).
 > Nada aqui foi rodado: comandos e caminhos são leitura de código.

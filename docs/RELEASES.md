@@ -76,19 +76,26 @@ só leitura.
    limitações conhecidas e o roteiro do §3 para quem for testar no aparelho.
 5. Se um gate falhar, o release não existe — corrige ou rebaixa o escopo.
 
-## 5. Estado atual (2026-12-11; o bloco de 2026-12-07 abaixo é histórico)
+## 5. Estado atual (2026-12-12; o bloco de 2026-12-07 abaixo é histórico)
 
-- Versão de referência: **0.0.5** (workspace Cargo, todos os crates).
-  `module/module.prop` ainda 0.0.3; artefatos binários publicados ainda
-  0.0.4. Nenhum release das rodadas 2–3 / fases de correção 1–3 foi feito.
+- Versão de referência: **0.0.5** (workspace Cargo, todos os crates,
+  `module/module.prop` e o bundle AArch64 local). Artefatos binários
+  **publicados** ainda 0.0.4; nenhum release/tag das rodadas 2–3 / fases de
+  correção foi feito. O bundle local está pronto em
+  `~/Downloads/OpenBot-Server-0.0.5-arm64-local/` com `SHA256SUMS`.
 - Hosts: Rust (branch `rust`, referência), Bun (fork pinado,
   referência/rollback), Go (branch `go` divergente, pausado em 2026-12-09,
   sem merge/decisão registrada — não entra em release).
-- CI honesto: 3/8 crates Rust verdes no GitHub Actions por partes
-  (core, queue, signal), 6/8 `cargo check` no review do Claude, resto
-  compilando/testando no PC do dono (`compile-handoff.md`). **Nenhum gate
-  afirmado verde no HEAD atual** — pela regra §1.4, sem tag até isso existir.
-- Capabilities anunciadas: 134 (guard PASS 134/217, pós-fase-2).
+- Gates de PC: a revisão local de 2026-12-12 rodou **723 testes release**,
+  Clippy `-D warnings`, e2e remoto **463 extras** e smoke + ACP AArch64
+  musl/GNU sob QEMU — todos verdes no PC do dono. O GitHub Actions remoto não
+  foi reexecutado; nenhum gate remoto é afirmado verde.
+- Capabilities anunciadas: **135** (guard PASS 135/248). **38** rotas de
+  contrato da `v0.88.0` (41 do `main`) não têm braço Rust; todas ficam
+  desanunciadas.
+- **Única validação pendente: o aparelho.** Procedimento, hashes e prompt
+  único em [`android-astra-handoff.md`](android-astra-handoff.md). Sem o
+  relatório do aparelho, a regra §1.4 continua impedindo a tag.
 
 Histórico (2026-12-07):
 

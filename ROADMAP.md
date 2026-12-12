@@ -1,23 +1,23 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at 2026-12-11 (Rust 100% migration and rounds 2–3 landed; fix phases
-1–2 landed up to `4b9822a`): the remote path is implemented and was validated
-offline (pairing → auth → RPC → streaming chat → attachments → interrupt →
-queue). **The gate is not claimed green**: in GitHub Actions only 3 of 8 Rust
-crates (core, queue, signal) were confirmed green by parts, the Claude
-review's `cargo check` covered 6 of 8, and the rest compiles/tests on the
-owner's PC (`docs/compile-handoff.md`). Hosts: Rust on this branch is the host
-of record; Bun (pinned fork) is protocol reference/rollback; Go exists on the
-diverged `go` branch, paused 2026-12-09, no merge/archival decision recorded.
+State at 2026-12-12 (branch `rust` @ `7a85c5c` + docs): the remote path is
+implemented and was validated offline (pairing → auth → RPC → streaming chat →
+attachments → interrupt → queue). **Local PC gates are green**: 723 release
+tests, Clippy, remote e2e with 463 extras, and AArch64 musl/GNU smoke + ACP
+under QEMU. Remote GitHub Actions was not re-run, so no remote CI gate is
+claimed. Hosts: Rust on this branch is the host of record; Bun (pinned fork) is
+protocol reference/rollback; Go exists on the diverged `go` branch, paused
+2026-12-09, no merge/archival decision recorded.
 The host advertises **135 capabilities** in `GET /v1/compatibility`
-(guard PASS 135/248 in the 2026-12-12 local review; 134/217 after fix phase 2;
-`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`). The last route/codec
-recount — **570 of 587** distinct contract routes served (**97.1%**), **191
-of 195** v1 codecs fully dispatched (**97.9%**) — was measured 2026-12-11 at
-HEAD `0cfe876` plus the announcement flip (147 advertised then), against the
-pinned fork @ `7ca17a9b41`, and has not been re-run after fix phases 1–2
-(method in [`README.md`](README.md#completion)). No daily-use / every-screen percentage is
-published anymore: the old "~90% / ~75%" had no reproducible measurement (see
+(guard PASS 135/248 in the 2026-12-12 review; 134/217 after fix phase 2;
+`rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`). **38** contract
+routes of official `v0.88.0` (**41** of `main`) have no Rust dispatch arm and
+stay unadvertised. The older 570/587 route recount and 191/195 codec figure
+were measured 2026-12-11 at `0cfe876` against the pinned fork, before the wire
+fixes, and are kept as dated history. **The only validation still pending is
+on the phone** ([`docs/android-astra-handoff.md`](docs/android-astra-handoff.md)).
+No daily-use / every-screen percentage is published anymore: the old
+"~90% / ~75%" had no reproducible measurement (see
 [`README.md`](README.md#superseded-figures)).
 The 2026-12-07 batches (task/thread remainder, routines, chat/UI) landed, and the
 2026-12-08 Rust 100% migration added providers/MCP/skills admin and host admin; each
@@ -240,7 +240,7 @@ progress under the same migration, not refused.)
 |---|---|---|
 | I.1 | ~~Rust as the shipped default~~ | **done (2026-12-07)**: `bun/install.sh` seeds `/etc/openbot-headless-rust.conf` and `-bun.conf` and points the live conf at rust when the daemon is installed; `openbot-host-mode` seeds both on demand (and honours `OPENBOT_ROOT`). Covered by the `host mode` block in `scripts/verify-headless.sh`. |
 | I.2 | ~~`module/bin/selftest.sh`~~ | **done**: `module/bin/selftest.sh` runs read-only checks after an update (host answers, socket, agent state) and exits non-zero on the first failure |
-| I.3 | **Release** | bump version (Cargo workspace is 0.0.5; `module/module.prop` still 0.0.3, published binaries 0.0.4), tag, and run `scripts/verify-headless.sh --fork` so both hosts are green before publishing. Not done: no release claimed for rounds 2–3 / fix phases; CI is only 3/8 crates green in Actions (6/8 `cargo check` in review), rest on the owner's PC |
+| I.3 | **Release** | Local 0.0.5 bundle is ready (module ZIP + chroot tarball + `SHA256SUMS`; `module/module.prop` now 0.0.5). Still pending: the phone gate, then tag/publish — published binaries remain 0.0.4. Do not tag before the device report (`docs/RELEASES.md` §1.4). Remote CI has not been re-run; local gates are green (723 tests, Clippy, e2e 463 extras, ARM64 musl/GNU) |
 | I.4 | **Doc mirrors** | `README.md`/`README.pt-BR.md` and `docs/index.html`/`pt-br.html` move together; this roadmap stays single-language unless a PT-BR mirror is asked for |
 | I.5 | ~~`docs/rust-vs-bun.md` "Status"/"Why we did not do it"~~ | **done**: the file opens with "Status: the Rust host is the shipped server" and the scoreboard is current |
 
@@ -250,17 +250,18 @@ Order of work: **§5.6–§5.10 areas (channels/push, desktop/browser/protocol, 
 vault/workflows/credits/mailbox, security, release/docs) → release**, with P3 folded in
 when it is cheap. Each slice is its own branch/worktree, one atomic
 `feat`/`fix`/`docs` commit per unit, and the gate (`scripts/verify-headless.sh`)
-run before the merge — the same rule that produced `72fc9a7`. (At the current
-HEAD that gate run is still owed on the owner's PC; do not read this as
-"gate green".)
+run before the merge. The 2026-12-12 local run is green on the PC; the device
+gate in [`docs/android-astra-handoff.md`](docs/android-astra-handoff.md) is the
+only validation still owed.
 
-| Measure | Now (2026-12-11, 134 capabilities at `4b9822a`; route/codec recount from `0cfe876`+flip, not re-run) |
+| Measure | Now (2026-12-12, 135 capabilities; official `v0.88.0` contracts) |
 |---|---|
-| Capabilities advertised in `GET /v1/compatibility` | 134 (121 `-v1` names + 13 non-`-v1`: 10 markers + `local-providers`, `local-providers-v2`, `local-providers-v3`); guard PASS (134 capabilities, 217 routes) |
-| Dispatch arms (`dispatch_part1`–`4`) | 509 match arms → 715 (method, path) pairs, 715 distinct |
-| Contract routes served | 570 / 587 distinct (97.1%); 613 / 630 (97.3%) counting multi-capability files |
-| v1 codecs fully dispatched | 191 / 195 with attributed routes (97.9%) |
-| Useful coverage | ~50–55% (estimate from 2026-12-08, not re-measured; the served percentage now counts honest-400/empty-shape routes as served) |
+| Capabilities advertised in `GET /v1/compatibility` | 135 (122 `-v1` + 13 non-`-v1`: 10 markers + `local-providers`, `local-providers-v2`, `local-providers-v3`); guard PASS (135 capabilities, 248 routes) |
+| Dispatch arms (`dispatch_part1`–`4`) | 716 (method, path) pairs parsed by the guard |
+| Contract routes with a dispatch arm | 571 / 609 distinct (93.8%); 38 without. On `main`: 569 / 610 (41 without). Structural match only |
+| v1 codecs fully dispatched | 191 / 195 with attributed routes (97.9%) — last recount at `0cfe876`, not re-run |
+| Local PC suite | 723 release tests, Clippy, e2e 463 extras, ARM64 musl/GNU smoke + ACP (2026-12-12) |
+| Phone gate | **pending** — the only validation left |
 
 The "After P2" column is gone: P2 was reversed on 2026-12-08 (Rust 100%) and its target is
 now the whole app — 100%. The "Now" column is measured against the app; channels/voice/

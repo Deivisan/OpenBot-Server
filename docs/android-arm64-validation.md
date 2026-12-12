@@ -54,6 +54,26 @@ in the APK does not establish operational support: push delivery, live voice,
 connectors and desktop/browser functions need actual producers. Do not
 advertise them based on a matching stub response.
 
+## Validated local bundle (2026-12-12)
+
+`~/Downloads/OpenBot-Server-0.0.5-arm64-local/`:
+
+| File | SHA-256 |
+|---|---|
+| `openbot-module-0.0.5.zip` | `283117f0204e0751bdff0e570f178e20396966a9decb646cc088659b65c5e70d` |
+| `openbot-server-0.0.5-android-aarch64.tar.gz` | `0e89cc59bb1e1f49d1a8b8a33c3cb5a7e3247e8dba50199d1163c808e105f98f` |
+| daemon inside the tarball (AArch64 musl) | `91b59144cd6d027e8c024eff7fdb45545d4fce546f1b09797b7095afd389e6c2` |
+
+The ZIP is byte-identical to `module/` in the tree; the tarball's controller,
+installer and host-mode switch match the committed files. The bundle was
+extracted, installed in a fake root and driven by its own controller with the
+AArch64 host under QEMU: `start` online in 1 s, `status --json` with
+`host_impl=rust`, `control_ok=1`, `agent_state=idle`; `stop` in 1 s, no
+leftover process, clean log. Local PC gates: 723 release tests, Clippy,
+e2e 463 extras, musl/GNU smoke + ACP. **Only the real phone run is pending** —
+use [`android-astra-handoff.md`](android-astra-handoff.md), which contains the
+single prompt, exact commands, evidence to collect and rollback.
+
 ## Evidence and gates
 
 - `sh scripts/test-android-host.sh` verifies isolated installation, config

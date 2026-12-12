@@ -5,8 +5,8 @@ project depends on. The **agent stays TypeScript** (`opencode acp`): only the ho
 process changed.
 
 ```
-openbot-headlessd 0.0.5  ·  binary size / idle RSS of the current build: not measured
-(the 1.2 MB / 5 MB / 17-thread figures below are the early small host, 2026-12-06)
+openbot-headlessd 0.0.5  ·  AArch64 musl static 14.4 MB  ·  host PSS ~9.5 MiB idle with a fake ACP
+(the real OpenCode agent and the phone were not measured; 1.2 MB / 5 MB / 17-thread figures below are the early small host, 2026-12-06)
 ```
 
 Measured against the Bun host on the same machine and workload (see
@@ -14,32 +14,30 @@ Measured against the Bun host on the same machine and workload (see
 
 | | Bun host | Rust host |
 |---|---|---|
-| RSS, host process only | 237 MB | **5 MB** |
-| Whole tree, with the TS agent | 670–677 MB | **~469 MB** |
+| RSS, host process only | 237 MB | **5 MB early host; 9.5 MiB PSS idle with a fake ACP now** |
+| Whole tree, with the TS agent | 670–677 MB | **~469 MB** (historical real-agent run) |
 | Time to control socket | 2 s | **1 s** |
 | Stop (SIGTERM) | 1–3 s | **1 s** |
-| Binary / runtime | Bun + 21.8 MB bundle | 1.2 MB static binary (early host, 2026-12-06; current binary not measured — a later `codegen-units=8` build was ~11 MB) |
+| Binary / runtime | Bun + 21.8 MB bundle | **14.4 MB AArch64 musl static (0.0.5 local); early host 1.2 MB** |
 
-## Status (2026-12-11)
+## Status (2026-12-12)
 
-At `4b9822a` (2026-12-11, after fix phases 1–2): **134 capabilities
-advertised** in `GET /v1/compatibility` (121 `-v1` + 13 non-`-v1`), guard
-PASS (134 capabilities, 217 routes). **2026-12-12 local review:** **135
-capabilities / 248 routes** after adding the batch unread route and removing
-the `absent` key that made the official client expand its baseline. The full
-workspace suite (721 tests), Clippy, the remote e2e and the AArch64 musl/GNU
-smoke ran green on the owner's PC. Last route/codec recount (2026-12-11 at
-HEAD `0cfe876` plus the announcement flip, fork pinned @ `7ca17a9b41`, 147
-advertised then; not re-run after the fix phases): **570 of 587** distinct
-contract routes served (97.1%), **191 of 195** v1 codecs fully dispatched
-(97.9%). CI, honestly: 3/8 crates green in GitHub Actions by parts, 6/8
-`cargo check` in the Claude review, the rest on the owner's PC — no remote CI
-gate is claimed green at this HEAD (`docs/compile-handoff.md`). Version of record:
-0.0.5 (Cargo workspace, `module/module.prop` and the local 0.0.5 bundle);
-published binary artifacts are still 0.0.4. No daily-use / every-screen percentage is published anymore — the old
-"85% / 63%" (and "~90% / ~75%") had no reproducible measurement. The full
-measured table lives in the root [`README.md`](../../README.md#completion),
-including the retired figures.
+**135 capabilities advertised** in `GET /v1/compatibility` (122 `-v1` + 13
+non-`-v1`), guard PASS **135 capabilities / 248 routes**. 38 contract routes of
+official `v0.88.0` (41 of `main`) have no Rust dispatch arm and stay
+unadvertised. The **2026-12-12 local review** added the batch unread route and
+removed the `absent` key that made the official client expand its baseline; it
+reconstructed a compressed protocol-10 peer list so approvals are not
+cancelled. The full workspace suite (**723 tests**), Clippy, the remote e2e
+(**463 extras**) and the AArch64 musl/GNU smoke + ACP ran green on the owner's
+PC. Remote GitHub Actions was not re-run; no remote CI gate is claimed green
+at this commit (`docs/compile-handoff.md`). Version of record: **0.0.5**
+(Cargo workspace, `module/module.prop` and the local AArch64 bundle); published
+binary artifacts are still 0.0.4. **The only validation still pending is on the
+phone** (`docs/android-astra-handoff.md`). No daily-use / every-screen
+percentage is published anymore — the old "85% / 63%" (and "~90% / ~75%") had
+no reproducible measurement. The full measured table lives in the root
+[`README.md`](../../README.md#completion), including the retired figures.
 
 (History: on 2026-12-07 this section said 51 capabilities advertised out of the
 app's 294 v1 codecs, with providers/MCP admin (45), host admin (30), routine
@@ -362,6 +360,20 @@ heavier (1004 MB vs 845 MB) because it runs plugins in its own Bun helper. Numbe
 and method in `docs/rust-vs-bun.md`.
 
 ## Install from the release
+
+### Local 0.0.5 bundle (2026-12-12 — ready, not published)
+
+`~/Downloads/OpenBot-Server-0.0.5-arm64-local/` contains the validated local
+bundle and `SHA256SUMS`. It is the bundle the phone handoff uses; no Git tag or
+GitHub release has been created for it.
+
+| Asset | Size | sha256 |
+|---|---|---|
+| `openbot-module-0.0.5.zip` (KernelSU) | 214,612 B | `283117f0204e0751bdff0e570f178e20396966a9decb646cc088659b65c5e70d` |
+| `openbot-server-0.0.5-android-aarch64.tar.gz` (chroot) | 6,193,045 B | `0e89cc59bb1e1f49d1a8b8a33c3cb5a7e3247e8dba50199d1163c808e105f98f` |
+| daemon inside the tarball (AArch64 musl) | 14,401,880 B | `91b59144cd6d027e8c024eff7fdb45545d4fce546f1b09797b7095afd389e6c2` |
+
+### Published 0.0.4 release
 
 The last published release artifacts (0.0.4 — **not** the current 0.0.5
 source; no 0.0.5 binaries have been published) were two static binaries, the

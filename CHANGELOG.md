@@ -1,13 +1,37 @@
 # Changelog
 
-## Unreleased — rounds 2–3 and fix phases 1–3 (2026-12-11, branch `rust`)
+## Unreleased — 2026-12-12 review, rounds 2–3 and fix phases 1–3 (branch `rust`)
 
 Version of record: **0.0.5** (Cargo workspace version in every crate;
-`OPENBOT_HEADLESS_VERSION` defaults to `0.0.5-headless`). Known drift, stated
-not hidden: `module/module.prop` still says 0.0.3 and the last published
-binary artifacts are 0.0.4 — both are bumped/rebuilt at release time, which
-has not happened for this batch. No release is claimed for the entries below.
+`OPENBOT_HEADLESS_VERSION` defaults to `0.0.5-headless`). `module/module.prop`
+and the local AArch64 bundle are also 0.0.5; the last **published** binary
+artifacts are 0.0.4. No release/tag is claimed for the entries below.
 
+- **2026-12-12 — Android/wire readiness:**
+  - `/v1/compatibility` sends an explicit capability list and no `absent`
+    discriminator; the official decoder no longer expands 134 host
+    capabilities into 284 client-side ones. Official contracts now decode
+    protocol 10 (Android/Web) and 9 (legacy WebRTC) with exactly the host list
+    and no phantom `push-notifications-v1`.
+  - a protocol-10 peer compresses baseline capabilities out of `capabilities`;
+    the host reconstructs the list, so `pending-approval-v1` survives and
+    permission requests are held instead of cancelled.
+  - `agent-thread-unread-v1` (`POST /v1/agent-threads/unread`) serves badges
+    for every agent in one request over the same projection as
+    `agent-thread-reads-v1`; announced. Capabilities: 135, guard PASS 135/248.
+  - controller: auto-publish + Signal when an account session exists (stays
+    local-only signed out); forwards `OPENBOT_AUTH_API_URL` and update-check;
+    isolated manual-stop marker; `-fsS` socket probe.
+  - chroot bundle: `OPENBOT_ROOT` staging, relative mode symlink, service
+    user/workdir checks, lazy ACP defaults seeded without overriding explicit
+    values, upgrade preserves the active host.
+  - watchdog: only restarts a live-but-unresponsive host after confirming the
+    same PID, backs off on repeat failures, respects manual stop; governor is
+    opt-in. Module version read from `module.prop`.
+  - validation: **723 release tests**, Clippy `-D warnings`, remote e2e
+    **463 extras**, AArch64 musl/GNU smoke + ACP under QEMU; local bundle
+    installed in a fake root and driven by the bundled controller. **The only
+    pending validation is the phone** (`docs/android-astra-handoff.md`).
 - **Round 2:** the bulk of the remaining contract families landed (connectors,
   sign-in relay/OAuth, import/export/transfer, workflows media/CRM/email,
   host/misc/provider surfaces); persistent `rusqlite` connections replaced
@@ -35,10 +59,11 @@ has not happened for this batch. No release is claimed for the entries below.
   owner's PC — no gate claimed green); install docs install the Rust host;
   `docs/README.md` index (living vs snapshot) and `docs/spec.md` contract
   index added; language policy corrected to match the files.
-- **CI, honestly:** only 3 of 8 Rust crates (core, queue, signal) were
-  confirmed green in GitHub Actions by parts; compilation of the rest is
-  validated on the owner's PC (`docs/compile-handoff.md`). Nothing below
-  should be read as "gate green" for the current HEAD.
+- **CI, honestly:** GitHub Actions previously confirmed only 3 of 8 Rust crates
+  (core, queue, signal) by parts, and the Claude review's `cargo check`
+  covered 6 of 8. The 2026-12-12 local review ran the full workspace suite,
+  Clippy, the remote e2e and AArch64 musl/GNU smoke + ACP green on the owner's
+  PC; remote Actions was not re-run. The phone gate remains pending.
 
 ## 0.0.5-rust — 2026-12-07
 

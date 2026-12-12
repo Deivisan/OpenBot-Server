@@ -10,7 +10,9 @@ ran, with the projections labelled as projections.
 
 > Living measurements document; figures are dated. A Go host also exists on
 > the diverged `go` branch (paused 2026-12-09, not merged, not measured
-> here). Current binary size/RSS: not measured (see `measured.md`).
+> here). The current 135-capability host was measured on the PC on 2026-12-12
+> with a fake ACP: 14,401,880 B AArch64 musl and 9.5 MiB idle PSS; the real
+> agent and the phone were not measured (see `measured.md`).
 
 The scenario B below is no longer a projection — it is implemented and measured on
 the same desktop, same agent, same workload:
@@ -21,7 +23,7 @@ the same desktop, same agent, same workload:
 | Whole tree with the TS agent (no MCP) | 670 MB | **469 MB** |
 | Socket ready | 2 s | **1 s** |
 | SIGTERM to exit | 1–3 s | **1 s** |
-| Artifact | Bun + 21.8 MB bundle | **1.2 MB binary (early host, 2026-12-06; current binary not measured)** |
+| Artifact | Bun + 21.8 MB bundle | **14.4 MB AArch64 musl static (0.0.5 local); early host was 1.2 MB** |
 
 The Rust host keeps `opencode acp` exactly as it is, so the agent's 464 MB stays.
 It serves the local control socket (`/v1/status` key=value, `/v1/health`,
@@ -330,6 +332,9 @@ The "Agent warm at boot" row above is the default, not the only mode.
 product state (database, stores, model list, JSC heap), not configuration.
 
 ### Controller 0.0.4 (official, replaces the phone patch)
+
+> Historical release record (2026-12-07). The current source and the local
+> bundle are 0.0.5; no 0.0.5 release has been tagged/published yet.
 
 Release: <https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.0.4-rust>
 
