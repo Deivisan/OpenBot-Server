@@ -5,6 +5,20 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 
 ## Update (2026-12-12)
 
+- **Go host 0.3 released and deployed.** Tag `v0.3-go` on `6c05cea`;
+  GitHub Actions run `49011352198` (test + race on changed packages +
+  dump/ruler + arm64/amd64) green; release assets
+  `openbot-go-hostd-v0.3-linux-{arm64,amd64}` + sha256. Arm64 binary:
+  32,571,554 B, statically linked, `--version` = `0.3`, sha256
+  `17944f039ce6…`. Live host restarted on it: `version=0.3`,
+  `host_impl=go`, 266 signed-in capabilities, `google-apps-usage-v1`
+  announced, Signal ready. Backup at
+  `/usr/local/bin/openbot-go-hostd.bak-v0.3-20261212155357`.
+- **Version plumbing:** `go/VERSION` = `0.3`, stamped with
+  `-ldflags "-X main.version=…"` by CI and `scripts/go-phone-build.sh`;
+  `OPENBOT_HEADLESS_VERSION` still overrides at runtime. The release job
+  asserts `tag == v$(cat go/VERSION)-go`.
+
 - **Gate hardening (after a four-reviewer audit).** The coverage step now
   fails closed (`--min-p9 124 --min-p10 179 --expect-p9-total 135
   --expect-p10-total 196`); `--dump-capabilities` calls `Router.Validate()`

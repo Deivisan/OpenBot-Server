@@ -271,6 +271,11 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   recorrente **exclui `kind:"once"`** (one-shot só nos endpoints
   `routines-once/*`, builder próprio em `routines_once.rs`). Sintoma unificado:
   peer morria ~1s após autenticar em todo burst da sidebar.
+- **Go host 0.3 (2026-12-12):** tag `v0.3-go` (`6c05cea`), release
+  `openbot-go-hostd-v0.3-linux-{arm64,amd64}`, CI run `49011352198`
+  verde; live `version=0.3` (sha `17944f039ce6`), 266 signed-in caps,
+  `google-apps-usage-v1` anunciada. Backup em
+  `/usr/local/bin/openbot-go-hostd.bak-v0.3-20261212155357`.
 - **Build/deploy (decisão do dono): compilar na nuvem, implantar o artefato.**
   O job `rust-aarch64` do CI cross-builda o binário do aparelho (com cache por
   job — `key: x86_64|aarch64` — e tempos no job summary). Fluxo: push →
