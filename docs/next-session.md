@@ -20,7 +20,9 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
   audit has 68 rows while the dump announces 81 (13 unaudited); the Go
   router has no contract-derived route guard (only `Validate` over the
   hand-typed refs); `check-host-sync.sh` does not fetch tags or accept a
-  pin in CI yet.
+  pin in CI yet; and the full `-race` suite still trips on pre-existing
+  fixture races in `internal/connectors` (CI races only the packages this
+  release changes: acp, turns, teamapi, account, daemon).
 - **Quiet answers (F1/F2 fixed, `finalTextTracker`).** A repeated
   `tool_call_update` for the same `toolCallId` no longer splits the answer,
   and a turn that ends inside its first tool call reports nothing instead
