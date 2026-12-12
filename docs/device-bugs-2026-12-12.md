@@ -60,3 +60,27 @@ newer than the anchor are below the fold; the down-arrow jumps to them). The
 host serves `conversation-page?limit=…&before/around` correctly (latest 50 by
 default, 100 max) and the newest messages are in the page; this is not
 counted as a host bug.
+
+## Round 2 — conversation flow, control routes and tool work
+
+Audit of the app's own contracts (`apps/mobile`/`packages/contracts`) against the
+host responses found three more peer-killing bugs and the queue/ordering flow:
+
+| Commit | Fix |
+| --- | --- |
+| `2ad8e87`…`152caa7` | control routes answer **204 empty** like Bun (`interrupt`, `retry-turn`, `queue/cancel|steer|update|reorder`, `reactions`); a 200 JSON body has no v1 response projection and the app failed the peer with `projection is missing` |
+| `97968c6` | `GET /v1/messages/search` keys results by **`botId`** (the v1 contract reads `botId`, not `agentId`); the app's search pass killed the peer with `Invalid Team protocol v1 HTTP response` |
+| `238f52d` | the queued body carries the 202 `messageId`/delivery id; the turn persists the user row under those ids (the app dedupes its optimistic bubble by them) |
+| `238f52d` | `persist_turn_user` bumps `projection_threads.last_event_sequence` and `send_chat` emits `conversation-invalidated` with that revision **before** the answer streams, so the user message appears in order instead of only after the turn (or as a queue-block bubble below the reply) |
+| `238f52d` | ACP reader announces held `approval`/`prompt` events on the events bus and `agent-input-resolved` when answered/expired/cancelled; forwards `tool_call`/`tool_call_update` as `turn-progress` |
+| `b70a7a4` | the user persist no longer leaves `active_turn_id` behind (turn id only on the runtime snapshot) |
+
+Tests: `held_approval_is_announced_on_the_events_bus`,
+`persist_user_message_keeps_queue_ids_and_bumps_the_thread`; workspace
+**737 passed**, clippy, smoke/acp and `remote-e2e` (`PASS=463 FAIL=0`) green on
+`DeiviHome`. Deployed binary `49303529…` (rev `97968c6`, same bits for `0db3ea1`
+which only adds tests), pid 5944, selftest 7/7.
+
+The app lost its foreground to the device keyguard during the live check; the
+host side is validated, the remaining visual pass (send → bubble in order →
+tool call/approval) needs the phone unlocked with the app open.
