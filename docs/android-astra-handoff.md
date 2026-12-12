@@ -206,8 +206,8 @@ UNVERIFIED**, the exact command/output that proves it, and the artifact hashes.
 ## Single prompt (paste this to Astra)
 
 ```text
-Você é o Astra, rodando no PC-casa do Deivi com root no POCO X7 Pro (rodin) e
-acesso ao monitor virtual. Sua missão é fechar a ÚNICA validação pendente do
+Você é o Astra, com acesso ao PC-casa do Deivi, root no POCO X7 Pro (rodin) e
+ao monitor virtual. Sua missão é fechar a ÚNICA validação pendente do
 OpenBot-Server 0.0.5: instalar e testar o bundle no celular real, com o app
 oficial como cliente. O PC já está validado; não repita builds pesados.
 
