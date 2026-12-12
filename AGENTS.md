@@ -243,7 +243,9 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   contrato (`routine`, `routine_quiet_answer`, `plan`, marcadores etc.) e o
   host carimba prompts de rotina legados no boot
   (`RepairLegacyRoutinePrompts`, 6 linhas no aparelho); respostas quiet de
-  rotina guardam só o texto final após a última tool call. B1/B2 fechados no host (sinal `conversation-invalidated`
+  rotina guardam só o texto final após a última tool call; um
+  `tool_call_update` tardio não apaga mais a resposta (segmentos + só
+  start/in-progress abrem segmento — `4d47e9e`). B1/B2 fechados no host (sinal `conversation-invalidated`
   pré-`turn-completed` + ordem de clear do Bun; reteste no
   virtual-display). Ports v0.88 no ar: `agent-thread-unread-v1`,
   `credits-hold-own-v1`, `queue-hold-sign-in-v1` (needles do classificador
