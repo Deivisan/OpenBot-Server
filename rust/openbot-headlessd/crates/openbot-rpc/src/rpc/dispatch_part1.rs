@@ -514,10 +514,10 @@ pub(super) async fn dispatch_part1(
             let thread_id = body_thread_id(body)?;
             let cancelled = ctx.acp.cancel_scope(agent_id, thread_id.as_deref()).await;
             eprintln!("rpc: interrupt agent={agent_id} cancelled={cancelled}");
-            Ok((
-                http_result(200, json!({"ok": true, "cancelled": cancelled})),
-                Vec::new(),
-            ))
+            // Bun answers `empty(204)`: every rpc response body is decoded
+            // by the app, and this route has no response projection, so a
+            // 200 JSON body failed the peer ("projection is missing").
+            Ok((http_result(204, Value::Null), Vec::new()))
         }
         ("POST", ["v1", "agents", agent_id, "retry-turn"])
         | ("POST", ["v1", "agents", agent_id, "retry-turn", "model"]) => {
@@ -589,8 +589,10 @@ pub(super) async fn dispatch_part1(
                     }
                     let sent =
                         send_chat(ctx, request_id, agent_id, &json!({"text": text}), false).await?;
+                    // Bun `empty(204)`; the `agent-turn-retry-v1` codec
+                    // only accepts an empty body.
                     Ok((
-                        http_result(200, json!({"ok": true})),
+                        http_result(204, Value::Null),
                         text_frames(sent.event_frames),
                     ))
                 }
@@ -822,7 +824,8 @@ pub(super) async fn dispatch_part1(
                 _ => return Err(invalid_request("emoji is invalid")),
             };
             set_reaction(ctx, message_id, emoji.as_deref()).await?;
-            Ok((http_result(200, json!({})), Vec::new()))
+            // Bun `empty(204)`: the v1 route has no response projection.
+            Ok((http_result(204, Value::Null), Vec::new()))
         }
         // Per-agent limits the app edits (agent-usage-limit-v1,
         // agent-memory-limit-v1, agent-task-limit-v1, agent-fast-mode-v1,

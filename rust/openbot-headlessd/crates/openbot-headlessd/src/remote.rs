@@ -657,6 +657,10 @@ pub async fn run(
     // One broadcast bus for live events; each Signal connection forwards it
     // into its own rpc pump, so a reconnect does not need a new Ctx.
     let (event_tx, _) = tokio::sync::broadcast::channel::<(String, String)>(256);
+    // The ACP reader announces held approvals/questions and tool
+    // progress on this same bus: it has no Ctx, and the app only learns
+    // about a waiting tool from an event frame.
+    acp.set_events(event_tx.clone());
     let ctx = openbot_core::Ctx {
         acp: acp.clone(),
         workdir: workdir.clone(),

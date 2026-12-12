@@ -1727,12 +1727,24 @@ pub async fn send_chat_marking_turn_acquired(
         context_fingerprint: context.fingerprint.clone(),
     };
 
-    // Ids mirror the Bun projection rows: the turn uuid is both the user
-    // message id and the turn id; the assistant answer is `<turn>:assistant`.
+    // Ids mirror the Bun projection rows: the turn uuid names the turn
+    // and the assistant answer (`<turn>:assistant`); a queued delivery
+    // keeps the message/delivery ids reserved by the 202 receipt, so the
+    // row the app reloads is exactly the message it already drew.
     let turn_id = new_uuid();
-    let user_message_id = turn_id.clone();
+    let user_message_id = body
+        .get("__openbotQueueMessageId")
+        .and_then(Value::as_str)
+        .filter(|id| is_identifier(id))
+        .map(str::to_string)
+        .unwrap_or_else(|| turn_id.clone());
     let assistant_message_id = format!("{turn_id}:assistant");
-    let delivery_id = new_uuid();
+    let delivery_id = body
+        .get("__openbotQueueDeliveryId")
+        .and_then(Value::as_str)
+        .filter(|id| is_identifier(id))
+        .map(str::to_string)
+        .unwrap_or_else(new_uuid);
     let reply_to: Option<String> = body
         .get("replyToMessageId")
         .and_then(Value::as_str)
@@ -1819,7 +1831,7 @@ pub async fn send_chat_marking_turn_acquired(
     // failure is logged generically and never blocks the turn.
     let prep = prepare_persist(ctx, &thread_id).await;
     if prep.thread_exists {
-        let _ = persist_turn_user(
+        let user_seq = persist_turn_user(
             ctx,
             &thread_id,
             &turn_id,
@@ -1832,6 +1844,20 @@ pub async fn send_chat_marking_turn_acquired(
             &attachment_rows,
         )
         .await;
+        // Tell every open conversation that the user row is now part of
+        // the thread, so the message appears above the streaming answer
+        // instead of waiting for the turn to finish.
+        if let (Some(seq), Some(events)) = (user_seq, ctx.events.as_ref()) {
+            let _ = emit_event(
+                events,
+                json!({
+                    "type": "conversation-invalidated",
+                    "botId": resolved_agent,
+                    "revision": seq,
+                }),
+            )
+            .await;
+        }
     }
 
     // Live streaming: turn-started, an activity status, and one delta
@@ -2188,6 +2214,7 @@ pub async fn send_chat_marking_turn_acquired(
 
     Ok(SentChat {
         message_id: user_message_id,
+        turn_id,
         delivery_id,
         agent_id: resolved_agent,
         event_frames,
@@ -4945,8 +4972,10 @@ pub struct AttachmentRow {
 }
 
 pub struct SentChat {
-    /// User message id (the turn uuid; Bun receipts carry the user message).
+    /// User message id (a queued delivery keeps the 202 receipt id).
     pub message_id: String,
+    /// Turn uuid (`turn-started`/`turn-completed`, assistant id prefix).
+    pub turn_id: String,
     pub delivery_id: String,
     pub agent_id: String,
     pub event_frames: Vec<(String, String)>,
@@ -5083,7 +5112,7 @@ pub async fn persist_turn_user(
     reply_to: Option<&str>,
     sender_member: Option<&Value>,
     attachments: &[AttachmentRow],
-) -> bool {
+) -> Option<u64> {
     let summaries: Vec<Value> = attachments.iter().map(|a| a.summary.clone()).collect();
     let mut message = json!({
         "id": message_id,
@@ -5116,7 +5145,7 @@ pub async fn persist_turn_user(
     }
     let message_json = match serde_json::to_string(&message) {
         Ok(text) => text,
-        Err(_) => return false,
+        Err(_) => return None,
     };
     let tid = sql_lit(thread_id);
     let next_seq = "(SELECT COALESCE(MAX(s), 0) + 1 FROM (SELECT MAX(last_event_sequence) AS s FROM projection_threads UNION ALL SELECT MAX(last_event_sequence) FROM projection_thread_messages))";
@@ -5130,6 +5159,11 @@ pub async fn persist_turn_user(
            (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM projection_thread_messages WHERE thread_id = {tid}), \
            {group}, 0 \
          WHERE EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = {tid});\n\
+         UPDATE projection_threads SET \
+           last_event_sequence = COALESCE((SELECT last_event_sequence FROM projection_thread_messages \
+                                           WHERE thread_id = {tid} AND message_id = {mid}), last_event_sequence), \
+           updated_at = {created}, active_turn_id = {turn} \
+         WHERE thread_id = {tid};\n\
          COMMIT;\n",
         tid = tid,
         mid = sql_lit(message_id),
@@ -5139,10 +5173,19 @@ pub async fn persist_turn_user(
         seq = next_seq,
         group = sql_lit(&format!("turn:{turn_id}")),
     );
-    if sqlite_exec(ctx, &script).await.is_err() {
-        eprintln!("rpc: persist user message failed");
-        return false;
-    }
+    let tail = format!(
+        "SELECT last_event_sequence FROM projection_thread_messages \
+         WHERE thread_id = {tid} AND message_id = {mid};",
+        tid = tid,
+        mid = sql_lit(message_id),
+    );
+    let seq = match sqlite_exec_with_tail(ctx, &script, &tail).await {
+        Ok(Some(Value::Number(number))) => number.as_u64(),
+        _ => {
+            eprintln!("rpc: persist user message failed");
+            return None;
+        }
+    };
     // Attachment rows in their own statements: a projection without the
     // attachments table still keeps the message.
     let rows_sql = attachment_rows_sql(thread_id, message_id, created_at, attachments);
@@ -5152,7 +5195,7 @@ pub async fn persist_turn_user(
             eprintln!("rpc: persist attachments failed");
         }
     }
-    true
+    seq
 }
 
 /// Persist the assistant answer AFTER the prompt completes, in one

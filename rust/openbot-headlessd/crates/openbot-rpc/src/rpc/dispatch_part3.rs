@@ -301,7 +301,7 @@ pub(super) async fn dispatch_part3(
             // exited while that entry was held.
             ensure_queue_worker(ctx, agent_id).await;
             let frames = queue_changed_frames(ctx, agent_id).await;
-            Ok((http_result(200, json!({})), frames))
+            Ok((http_result(204, Value::Null), frames))
         }
         ("POST", ["v1", "agents", agent_id, "queue", "steer"]) => {
             let delivery_id = queue_delivery_id(body)?;
@@ -321,7 +321,7 @@ pub(super) async fn dispatch_part3(
             }
             ensure_queue_worker(ctx, agent_id).await;
             let frames = queue_changed_frames(ctx, agent_id).await;
-            Ok((http_result(200, json!({})), frames))
+            Ok((http_result(204, Value::Null), frames))
         }
         ("POST", ["v1", "agents", agent_id, "queue", "update"]) => {
             let delivery_id = queue_delivery_id(body)?;
@@ -343,7 +343,7 @@ pub(super) async fn dispatch_part3(
                 return Err(RpcError::new("not_found", "queued message not found", 404));
             }
             let frames = queue_changed_frames(ctx, agent_id).await;
-            Ok((http_result(200, json!({})), frames))
+            Ok((http_result(204, Value::Null), frames))
         }
         ("POST", ["v1", "agents", agent_id, "queue", "edit"]) => {
             let delivery_id = queue_delivery_id(body)?;
@@ -406,7 +406,7 @@ pub(super) async fn dispatch_part3(
                 .map_err(|_| RpcError::host_error("cannot reorder the queue"))?;
             ensure_queue_worker(ctx, agent_id).await;
             let frames = queue_changed_frames(ctx, agent_id).await;
-            Ok((http_result(200, json!({})), frames))
+            Ok((http_result(204, Value::Null), frames))
         }
         // Provider restart hold (queue-hold-v1): the app announces a
         // provider CLI restart and the queue snapshot carries the hold

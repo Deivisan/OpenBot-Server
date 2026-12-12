@@ -45,9 +45,19 @@ pub fn build_queued_entry(
             }
         }
     }
+    let id = new_uuid();
+    let message_id = new_uuid();
+    // The receipt answers with `messageId`/delivery id before the turn
+    // starts. Carry them through the replayed body so the persisted row
+    // keeps those ids (the app dedupes its optimistic bubble by them).
+    let mut stored_body = body.clone();
+    if let Some(map) = stored_body.as_object_mut() {
+        map.insert("__openbotQueueMessageId".to_string(), json!(message_id));
+        map.insert("__openbotQueueDeliveryId".to_string(), json!(id));
+    }
     Ok(crate::queue::QueuedMessage {
-        id: new_uuid(),
-        message_id: new_uuid(),
+        id,
+        message_id,
         client_message_id: body
             .get("clientMessageId")
             .and_then(Value::as_str)
@@ -66,6 +76,6 @@ pub fn build_queued_entry(
         edit_id: None,
         turn_id: None,
         created_at: now_rfc3339_millis(),
-        body: body.clone(),
+        body: stored_body,
     })
 }

@@ -544,10 +544,10 @@ async fn drain_queue(ctx: Ctx, agent: String, epoch: u64) {
         .await;
         match outcome {
             QueuedTurn::Finished(sent) => {
-                // `SentChat::message_id` IS the turn uuid (the user
-                // message id mirrors the turn id in send_chat).
+                // The turn uuid is what `turn-completed`/retry frames
+                // carry; the user message id may be the queued receipt id.
                 if turn_id.is_none() {
-                    turn_id = Some(sent.message_id.clone());
+                    turn_id = Some(sent.turn_id.clone());
                 }
                 // The core already broadcast completion under the event
                 // sequence lock. A second allocation would create a gap.
@@ -666,6 +666,7 @@ mod tests {
     fn sent_chat() -> SentChat {
         SentChat {
             message_id: "turn-1".to_string(),
+            turn_id: "turn-1".to_string(),
             delivery_id: "delivery-1".to_string(),
             agent_id: "agent-1".to_string(),
             event_frames: Vec::new(),

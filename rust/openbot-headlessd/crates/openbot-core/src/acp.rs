@@ -252,6 +252,11 @@ struct Inner {
     /// was seen recently (otherwise the turn would block for nobody).
     approval_seen: Mutex<Option<std::time::Instant>>,
     prompts_seen: Mutex<Option<std::time::Instant>>,
+    /// Live events bus (the same one the Ctx broadcasts on), when the
+    /// host runs published. Pending approvals/questions and tool
+    /// progress are announced here; without it the app never learns a
+    /// tool is waiting and the request expires.
+    events: Mutex<Option<tokio::sync::broadcast::Sender<(String, String)>>>,
     warmup_enabled: bool,
     idle_timeout: Option<Duration>,
     last_activity: Mutex<Option<Instant>>,
@@ -345,6 +350,95 @@ impl PendingRequest {
             "edit" | "delete" | "move" => "file-change",
             _ => "permissions",
         }
+    }
+
+    /// Wire `AgentApproval` (pending-approval-v1 / `approval` event).
+    pub fn approval_value(&self) -> Value {
+        let command = if self.approval_kind() == "command" {
+            printable_command(&self.raw_input)
+        } else {
+            None
+        };
+        let grant_root = if self.locations.len() == 1 {
+            self.locations
+                .first()
+                .map(|path| truncate_utf16(path, 4_096))
+        } else {
+            None
+        };
+        let permissions = if self.approval_kind() == "file-change" && !self.locations.is_empty() {
+            Some(json!({
+                "fileSystem": {
+                    "read": [],
+                    "write": self
+                        .locations
+                        .iter()
+                        .map(|path| truncate_utf16(path, 4_096))
+                        .collect::<Vec<String>>(),
+                },
+                "network": false,
+            }))
+        } else {
+            None
+        };
+        json!({
+            "requestId": self.id,
+            "agentId": self.agent_id,
+            "threadId": self.thread_id,
+            "turnId": self.turn_id,
+            "kind": self.approval_kind(),
+            "command": command.map(|text| truncate_utf16(&text, 100_000)),
+            "cwd": truncate_utf16(&self.cwd, 4_096),
+            "reason": self.title.as_deref().map(|text| truncate_utf16(text, 100_000)),
+            "grantRoot": grant_root,
+            "permissions": permissions,
+        })
+    }
+
+    /// Wire prompt card (pending-prompts-v1 / `prompt` event): one
+    /// question whose options are the ACP answer options.
+    pub fn prompt_value(&self) -> Value {
+        let header = self
+            .title
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Question");
+        let options: Vec<Value> = self
+            .options
+            .iter()
+            .filter(|option| !option.name.is_empty())
+            .map(|option| {
+                json!({
+                    "label": truncate_utf16(&option.name, 1_000),
+                    "description": truncate_utf16(&option.kind, 1_000),
+                })
+            })
+            .collect();
+        json!({
+            "requestId": self.id,
+            "agentId": self.agent_id,
+            "botId": self.agent_id,
+            "threadId": self.thread_id,
+            "turnId": self.turn_id,
+            "questions": [{
+                "id": self.question_id,
+                "header": truncate_utf16(header, 1_000),
+                "question": truncate_utf16(header, 100_000),
+                "isSecret": false,
+                "options": options,
+                "multiSelect": false,
+            }],
+        })
+    }
+
+    fn resolved_value(&self) -> Value {
+        json!({
+            "type": "agent-input-resolved",
+            "kind": if self.is_question() { "prompt" } else { "approval" },
+            "requestId": self.id,
+            "botId": self.agent_id,
+            "agentId": self.agent_id,
+        })
     }
 }
 
@@ -608,6 +702,7 @@ impl Acp {
                 turn_seq: AtomicU64::new(0),
                 approval_seen: Mutex::new(None),
                 prompts_seen: Mutex::new(None),
+                events: Mutex::new(None),
                 warmup_enabled,
                 idle_timeout,
                 last_activity: Mutex::new(None),
@@ -992,6 +1087,16 @@ impl Acp {
             generation: replaced.0,
         }
     }
+    /// Attach the process-wide events bus (called by the published host
+    /// after it creates the broadcast). The ACP reader has no other way
+    /// to reach the app: held approvals, questions and tool progress are
+    /// emitted through this sender.
+    pub fn set_events(&self, tx: tokio::sync::broadcast::Sender<(String, String)>) {
+        if let Ok(mut slot) = self.inner.events.lock() {
+            *slot = Some(tx);
+        }
+    }
+
     pub fn note_client_capabilities(&self, caps: &[&str]) {
         let now = std::time::Instant::now();
         if caps.contains(&"pending-approval-v1") {
@@ -1091,6 +1196,7 @@ impl Acp {
             }
             return Err(RespondError::WriteFailed);
         }
+        emit_pending_resolved(&self.inner, &entry).await;
         Ok(())
     }
 
@@ -1123,6 +1229,7 @@ impl Acp {
             }
             return Err(RespondError::WriteFailed);
         }
+        emit_pending_resolved(&self.inner, &entry).await;
         Ok(())
     }
     /// Release the default scope's held requests as `cancelled`
@@ -2419,6 +2526,60 @@ fn handle_agent_message(inner: &Arc<Inner>, msg: &Value) -> Option<Value> {
     None
 }
 
+/// Translate one tool call update into a `turn-progress` frame for the
+/// app: the run keeps the user informed while a long command/file edit
+/// is in flight, instead of minutes of silence. Only the start of a
+/// tool call and its terminal state are announced; intermediate
+/// progress would only repeat the same line.
+fn forward_tool_progress(inner: &Arc<Inner>, msg: &Value) {
+    let Some(session_id) = msg.pointer("/params/sessionId").and_then(Value::as_str) else {
+        return;
+    };
+    let turn = inner
+        .active_turns_by_session
+        .lock()
+        .ok()
+        .and_then(|turns| turns.get(session_id).cloned());
+    let Some(turn) = turn else {
+        return;
+    };
+    let Some(update) = msg.pointer("/params/update") else {
+        return;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+    let terminal = matches!(status, "completed" | "failed");
+    if kind == "tool_call_update" && !terminal {
+        return;
+    }
+    let detail = update
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(|text| truncate_utf16(text, 1_000))
+        .or_else(|| match status {
+            "completed" => Some("ferramenta concluída".to_string()),
+            "failed" => Some("ferramenta falhou".to_string()),
+            _ => None,
+        });
+    let Some(detail) = detail else { return };
+    send_pending_event(
+        inner,
+        json!({
+            "type": "turn-progress",
+            "botId": turn.context.agent_id,
+            "agentId": turn.context.agent_id,
+            "threadId": turn.context.thread_id,
+            "turnId": turn.context.turn_id,
+            "detail": detail,
+            "running": !terminal,
+        }),
+    );
+}
+
 /// Collect one `session/update` into the owning turn (and its sink).
 /// Thoughts and user echoes share the `content.text` shape; only the
 /// assistant's own message belongs in the reply.
@@ -2429,6 +2590,10 @@ fn handle_session_update(inner: &Arc<Inner>, msg: &Value) {
     let kind = msg
         .pointer("/params/update/sessionUpdate")
         .and_then(Value::as_str);
+    if matches!(kind, Some("tool_call") | Some("tool_call_update")) {
+        forward_tool_progress(inner, msg);
+        return;
+    }
     if !matches!(kind, None | Some("agent_message_chunk")) {
         return;
     }
@@ -2698,6 +2863,35 @@ fn hold_live(inner: &Inner, question: bool) -> bool {
         .is_some_and(|seen| seen.elapsed() < PENDING_HOLD_WINDOW)
 }
 
+/// Announce a pending approval/question on the events bus. The app only
+/// knows a tool is waiting because of this frame (it then reads the whole
+/// approval or renders the question card); without it the request would
+/// expire and the agent would answer without running the tool.
+fn send_pending_event(inner: &Arc<Inner>, payload: Value) {
+    let tx = inner
+        .events
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().cloned());
+    let Some(tx) = tx else { return };
+    tokio::spawn(async move {
+        let _ = crate::emit_event(&tx, payload).await;
+    });
+}
+
+/// Tell the app a held approval/question no longer pends (answered,
+/// expired or cancelled for turn end/scope reset).
+async fn emit_pending_resolved(inner: &Arc<Inner>, entry: &PendingRequest) {
+    let tx = inner
+        .events
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().cloned());
+    if let Some(tx) = tx {
+        let _ = crate::emit_event(&tx, entry.resolved_value()).await;
+    }
+}
+
 /// Hold a `session/request_permission` call for the user instead of
 /// answering it now. Returns false when the call is not held — no live
 /// session, no running turn, no capable client, or a malformed or
@@ -2801,6 +2995,18 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
         return false;
     }
     let key = entry.key.clone();
+    let announcement = if is_question {
+        let mut value = entry.prompt_value();
+        value["type"] = json!("prompt");
+        value
+    } else {
+        json!({
+            "type": "approval",
+            "approval": entry.approval_value(),
+            "botId": entry.agent_id,
+            "agentId": entry.agent_id,
+        })
+    };
     {
         let mut held = match inner.held_requests.lock() {
             Ok(guard) => guard,
@@ -2821,6 +3027,7 @@ fn register_pending_request(inner: &Arc<Inner>, params: Option<&Value>, id: Valu
         if is_question { "question" } else { "approval" },
         key
     );
+    send_pending_event(inner, announcement);
     let inner_for_expiry = Arc::clone(inner);
     tokio::spawn(async move {
         tokio::time::sleep(PENDING_TTL).await;
@@ -2858,6 +3065,7 @@ async fn expire_pending_entry(inner: &Arc<Inner>, key: &str) {
         return;
     };
     eprintln!("acp: pending expired request={key}");
+    emit_pending_resolved(inner, &entry).await;
     if let Err(error) = write_message(inner, &pending_reply(&entry.id, None)).await {
         eprintln!("acp: pending expiry reply failed: {error}");
     }
@@ -2921,6 +3129,7 @@ async fn cancel_pending_matching(inner: &Arc<Inner>, matches: impl Fn(&PendingRe
     // timeout per held request.
     let replies = async {
         for entry in entries {
+            emit_pending_resolved(inner, &entry).await;
             if let Err(error) = write_message(inner, &pending_reply(&entry.id, None)).await {
                 eprintln!("acp: pending cancel reply failed: {error}");
             }
