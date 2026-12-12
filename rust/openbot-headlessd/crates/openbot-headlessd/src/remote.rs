@@ -406,6 +406,13 @@ fn urlenc(s: &str) -> String {
     out
 }
 
+fn host_ticket_body(machine_token: &str) -> Value {
+    // The account service routes client tickets to the host's stored
+    // Signal home. Without this claim the host can receive `ready` on
+    // the entry server while the app gets `host_unavailable` elsewhere.
+    json!({ "machineToken": machine_token, "signalHome": true })
+}
+
 async fn ticket(
     client: &reqwest::Client,
     session: &Session,
@@ -421,15 +428,13 @@ async fn ticket(
     let resp = client
         .post(&url)
         .bearer_auth(bearer)
-        .json(&json!({ "machineToken": machine_token, "signalHome": false }))
+        .json(&host_ticket_body(machine_token))
         .send()
         .await
         .context("ticket request failed")?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        let body: String = body.chars().take(200).collect();
-        bail!("ticket failed: HTTP {status} {body}");
+        bail!("ticket failed: HTTP {status}");
     }
     let value: Value = resp.json().await.context("ticket response is not JSON")?;
     ticket_from_value(&value)
@@ -1051,6 +1056,14 @@ mod identity_tests {
         assert!(
             session_from_value(&json!({"sessionToken": ""}), "https://api.example".into()).is_err()
         );
+    }
+
+    #[test]
+    fn host_ticket_requests_the_same_signal_home_as_mobile_clients() {
+        let body = host_ticket_body("fixture");
+        assert_eq!(body["signalHome"], true);
+        assert_eq!(body["machineToken"], "fixture");
+        assert!(body.get("failedSignalUrl").is_none());
     }
 
     #[test]
