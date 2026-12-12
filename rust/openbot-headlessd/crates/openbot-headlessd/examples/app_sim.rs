@@ -185,6 +185,78 @@ struct Incoming {
     binary: Option<Vec<u8>>,
 }
 
+// Both the queue receipt and the user's message can echo the challenge.
+// Count only assistant deltas and never join chunks from different messages.
+#[derive(Default)]
+struct ReplyProbe {
+    message: String,
+    tail: String,
+}
+
+impl ReplyProbe {
+    fn observe(&mut self, incoming: &Incoming, agent: &str, marker: &str) -> bool {
+        if incoming.kind != "events" {
+            return false;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(&incoming.text) else {
+            return false;
+        };
+        let p = &frame["payload"];
+        if p["type"] != "conversation-delta" || p["botId"].as_str() != Some(agent) {
+            return false;
+        }
+        let (Some(id), Some(delta)) = (p["messageId"].as_str(), p["delta"].as_str()) else {
+            return false;
+        };
+        if id.is_empty() {
+            return false;
+        }
+        if id != self.message {
+            self.tail.clear();
+            self.message = id.to_owned();
+        }
+        // The challenge is ASCII. Keep only a possible prefix across frames.
+        for byte in delta.bytes() {
+            if !byte.is_ascii() {
+                self.tail.clear();
+                continue;
+            }
+            self.tail.push(byte.to_ascii_lowercase() as char);
+            while !marker.starts_with(&self.tail) {
+                self.tail.remove(0);
+            }
+            if self.tail == marker {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[test]
+fn reply_probe_rejects_echoes_and_tracks_split_deltas() {
+    let mut probe = ReplyProbe::default();
+    let mut check = |kind: &str, event: &str, bot: &str, id: &str, delta: &str| {
+        let incoming = Incoming {
+            kind: kind.into(),
+            binary: None,
+            text: json!({"payload": {
+                "type": event, "botId": bot, "messageId": id, "delta": delta
+            }})
+            .to_string(),
+        };
+        probe.observe(&incoming, "a", "pong42")
+    };
+    let delta = "conversation-delta";
+    assert!(!check("rpc", delta, "a", "1", "pong42"));
+    assert!(!check("events", "message", "a", "1", "pong42"));
+    assert!(!check("events", delta, "b", "1", "pong42"));
+    assert!(!check("events", delta, "a", "1", "pong"));
+    assert!(!check("events", delta, "a", "2", "42"));
+    assert!(!check("events", delta, "a", "2", "✅ PON"));
+    assert!(check("events", delta, "a", "2", "G42\n"));
+}
+
 /// Decode one OBW2 frame (text or binary) into its reassembled payload.
 fn decode_frame(
     assemblies: &mut HashMap<u32, (usize, Vec<u8>)>,
@@ -898,28 +970,14 @@ async fn run() -> Result<()> {
     }
 
     // chat round-trip with marker; collect rpc response + events until marker seen
-    let marker = if harness_mode { "reply-ok" } else { "pong42" };
-    let prompt_word = if harness_mode { "REPLY-OK" } else { "pong42" };
-    let is_reply = |incoming: &Incoming| {
-        if !harness_mode {
-            return incoming.text.to_lowercase().contains(marker);
-        }
-        // Queue events echo the user's prompt (which also contains the
-        // marker) before ACP has a session to interrupt. Wait for the
-        // fake agent's streamed reply, not that echo.
-        if incoming.kind != "events" {
-            return false;
-        }
-        let frame: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
-        let payload = &frame["payload"];
-        payload["type"] == "conversation-delta"
-            && payload["botId"].as_str() == Some(agent_id.as_str())
-            && payload["delta"]
-                .as_str()
-                .is_some_and(|delta| delta.eq_ignore_ascii_case(marker))
+    let marker = if harness_mode {
+        "reply-ok".to_owned()
+    } else {
+        format!("pong{}", &new_uuid()[..8])
     };
+    let prompt_word = marker.to_ascii_uppercase();
+    let mut probe = ReplyProbe::default();
     let send_body = json!({"text": format!("Responda apenas com a palavra: {prompt_word}")});
-    let (msg_tx, _msg_rx) = tokio::sync::oneshot::channel::<String>();
     let rpc_dc2 = rpc_dc.clone();
     let frame = json!({
         "version": 2, "type": "request", "requestId": "sim-msg",
@@ -934,48 +992,18 @@ async fn run() -> Result<()> {
     let mut found = String::new();
     let chat_deadline =
         tokio::time::Instant::now() + Duration::from_secs(if harness_mode { 40 } else { 240 });
-    let mut responses = 0usize;
     while tokio::time::Instant::now() < chat_deadline {
         let remaining = chat_deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, app_rx.recv()).await {
             Ok(Some(incoming)) => {
-                if is_reply(&incoming) {
+                if probe.observe(&incoming, &agent_id, &marker) {
                     found = incoming.kind;
                     break;
-                }
-                if !harness_mode && incoming.kind == "rpc" {
-                    let v: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
-                    if v.get("requestId").and_then(Value::as_str) == Some("sim-msg") {
-                        responses += 1;
-                        if responses >= 1
-                            && tokio::time::Instant::now() + Duration::from_secs(10) > chat_deadline
-                        {
-                            break;
-                        }
-                        if responses >= 1 {
-                            // give events a short grace window, then stop
-                            let grace = tokio::time::Instant::now() + Duration::from_secs(10);
-                            while tokio::time::Instant::now() < grace {
-                                match tokio::time::timeout(Duration::from_secs(2), app_rx.recv())
-                                    .await
-                                {
-                                    Ok(Some(extra)) if is_reply(&extra) => {
-                                        found = extra.kind;
-                                        break;
-                                    }
-                                    Ok(Some(_)) => {}
-                                    _ => break,
-                                }
-                            }
-                            break;
-                        }
-                    }
                 }
             }
             _ => break,
         }
     }
-    let _ = msg_tx.send(found.clone());
     step("chat-reply", !found.is_empty(), &format!("via={found}"));
 
     if harness_mode && std::env::var("OPENBOT_SIM_INTERRUPT").ok().as_deref() == Some("1") {
