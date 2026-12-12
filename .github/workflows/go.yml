@@ -1,57 +1,58 @@
 name: go
 
-# Go front of the headless host (branch `go`). The orchestrator pulls the
-# linux/arm64 artifact from the aarch64 job and deploys it on the device
-# with `openbot-host-mode go`; this workflow never deploys anything.
-# Go builds are light (no Rust OOM workarounds needed): no linker flags,
-# no single-job limits, short timeouts.
+# Go front of the headless host (branch `go`). This workflow tests the Go
+# module, builds the static device binary, and publishes it as a release
+# when a `v*-go` tag is pushed. It never deploys anything: the orchestrator
+# downloads the arm64 artifact and installs it with `openbot-host-mode go`.
+#
+# The `bun` branch carries its own gates and is not built here.
 on:
   push:
     branches: [go]
+    tags: ["v*-go"]
   pull_request:
     branches: [go]
-  # Manual runs on any branch (the device-binary job is the deploy path:
-  # dispatch on the target branch, then `gh run download` the artifact).
+  # Manual run on any branch: produces the artifacts (no release).
   workflow_dispatch:
-  # TODO: add `master` to the push/pull_request branch lists when the Go
-  # front merges to master.
 
-# Fast pushes/re-runs must not stack multiple jobs.
+# Fast pushes must not stack; never cancel a tag build mid-release.
 concurrency:
   group: go-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
 
+env:
+  # go.mod pins the language version; auto lets CI fetch a newer toolchain
+  # only if a dependency requires it.
+  GOTOOLCHAIN: auto
+
 jobs:
-  go:
-    name: go host
+  test:
+    name: go test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: go
     steps:
       - uses: actions/checkout@v4
 
-      # Pinned to the go.mod language level (1.26.0): the toolchain
-      # auto-upgrades past it when a newer stdlib is needed, but the
-      # pin must match go.mod — the old 1.23 pin predated the module's
-      # language bump and the cache warning came from setup-go
-      # defaulting to a go.sum at the repo root. The module now has
-      # external deps (pion, modernc sqlite), so the cache is on with
-      # the real go.sum path.
       - name: toolchain
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version-file: go/go.mod
           cache: true
           cache-dependency-path: go/go.sum
 
       - name: gofmt
         run: |
-          test -z "$(gofmt -l .)" || { echo "unformatted files:"; gofmt -l .; exit 1; }
+          test -z "$(gofmt -l ./cmd ./internal)" \
+            || { echo "unformatted:"; gofmt -l ./cmd ./internal; exit 1; }
+
+      - name: mod verify
+        run: go mod verify
 
       - name: build
         run: go build ./...
@@ -60,12 +61,27 @@ jobs:
         run: go vet ./...
 
       - name: test
-        run: go test ./...
+        run: go test -race ./... -count=1
 
-  go-aarch64:
-    name: go host (aarch64 device binary)
+      - name: capability dump (validate + ruler)
+        run: |
+          d=$(mktemp -d); w=$(mktemp -d)
+          go build -trimpath -o "$RUNNER_TEMP/hostd" ./cmd/openbot-go-hostd
+          OPENBOT_HEADLESS_USER_DATA="$d" OPENBOT_HEADLESS_WORKDIR="$w" \
+            "$RUNNER_TEMP/hostd" --dump-capabilities > "$RUNNER_TEMP/caps.txt"
+          wc -l "$RUNNER_TEMP/caps.txt"
+          python3 ../scripts/go-capability-coverage.py "$RUNNER_TEMP/caps.txt" \
+            --min-p9 124 --min-p10 179 --expect-p9-total 135 --expect-p10-total 196
+
+  build:
+    name: build (${{ matrix.arch }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
     defaults:
       run:
         working-directory: go
@@ -75,27 +91,87 @@ jobs:
       - name: toolchain
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version-file: go/go.mod
           cache: true
           cache-dependency-path: go/go.sum
 
-      - name: build aarch64 (device binary)
+      - name: version
+        id: v
+        run: echo "version=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: build release
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "0"
         run: |
+          name="openbot-go-hostd-v${VERSION}-linux-${GOARCH}"
           start=$(date +%s)
-          GOOS=linux GOARCH=arm64 go build -o "$RUNNER_TEMP/openbot-go-hostd" ./cmd/openbot-go-hostd
+          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+            -o "$RUNNER_TEMP/$name" ./cmd/openbot-go-hostd
           secs=$(( $(date +%s) - start ))
-          bin="$RUNNER_TEMP/openbot-go-hostd"
+          cd "$RUNNER_TEMP"
+          sha256sum "$name" > "$name.sha256"
           {
-            echo "## go host aarch64 (device binary)"
+            echo "## go host ${GOARCH}"
+            echo "- version: ${VERSION}"
             echo "- build: ${secs}s"
-            echo "- size: $(stat -c %s "$bin") bytes"
-            echo "- sha256: $(sha256sum "$bin" | cut -d' ' -f1)"
-            echo "- type: $(file -b "$bin")"
+            echo "- size: $(stat -c %s "$name") bytes"
+            echo "- sha256: $(cut -d' ' -f1 "$name.sha256")"
+            echo "- type: $(file -b "$name")"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: upload device binary
+      # Artifact names keep the historical `openbot-go-hostd-arm64` so the
+      # deploy path (`gh run download -n ...`) keeps working.
+      - name: upload
         uses: actions/upload-artifact@v4
         with:
-          name: openbot-go-hostd-arm64
-          path: ${{ runner.temp }}/openbot-go-hostd
+          name: openbot-go-hostd-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/openbot-go-hostd-v*-linux-${{ matrix.arch }}
+            ${{ runner.temp }}/openbot-go-hostd-v*-linux-${{ matrix.arch }}.sha256
           if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: release ${{ github.ref_name }}
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [test, build]
+    permissions:
+      contents: write # only this job may write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: tag matches go/VERSION
+        run: |
+          version=$(tr -d '[:space:]' < go/VERSION)
+          test "$GITHUB_REF_NAME" = "v${version}-go" \
+            || { echo "tag $GITHUB_REF_NAME != v${version}-go (go/VERSION)"; exit 1; }
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: checksums
+        working-directory: dist
+        run: |
+          cat ./*.sha256 > sha256sums.txt
+          ls -l
+
+      - name: publish
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" ./* --clobber
+          else
+            gh release create "$tag" ./* \
+              --title "OpenBot Go host ${tag#v}" \
+              --generate-notes --verify-tag
+          fi

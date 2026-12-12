@@ -43,7 +43,7 @@ Environment:
   OPENBOT_HEADLESS_WORKDIR      cwd for the agent, must exist (/opt/openbot)
   OPENBOT_HEADLESS_ACP_BIN      agent binary            (opencode)
   OPENBOT_HEADLESS_LOG          log file for /v1/logs   (unset)
-  OPENBOT_HEADLESS_VERSION      version reported        (0.0.1-go-headless)
+  OPENBOT_HEADLESS_VERSION      version reported        (build stamp from go/VERSION)
 
 Routes: /v1/status /v1/health /v1/metrics /v1/models /v1/logs
 `
@@ -55,10 +55,17 @@ func envOr(key, def string) string {
 	return def
 }
 
+// version is the release stamp (go/VERSION). CI and scripts/go-phone-build.sh
+// inject it with -ldflags "-X main.version=..."; a plain `go build` reports
+// "dev". The controller's OPENBOT_HEADLESS_VERSION still wins at runtime.
+var version = "dev"
+
 func main() {
 	// Arguments are handled before anything binds: --version used to start a
 	// daemon and steal the default control socket from a live Bun host.
-	version := envOr("OPENBOT_HEADLESS_VERSION", "0.0.1-go-headless")
+	if v := os.Getenv("OPENBOT_HEADLESS_VERSION"); v != "" {
+		version = v
+	}
 	for _, arg := range os.Args[1:] {
 		switch arg {
 		case "--version", "-V":
@@ -118,6 +125,12 @@ func dumpCapabilities(version string) error {
 		return err
 	}
 	defer d.Close()
+	// Fail closed: an announced capability whose route has no handler is a
+	// broken promise to the app. Validate the real daemon graph before
+	// printing anything, so the dump cannot silently shrink.
+	if err := d.Router().Validate(); err != nil {
+		return fmt.Errorf("capability dump: %w", err)
+	}
 	caps := d.Router().Capabilities()
 	sort.Strings(caps)
 	for _, name := range caps {

@@ -11,7 +11,7 @@ short, honest description. Everything else was consolidated into these three.
 | Release | Tag | Host | State | Artifacts |
 |---|---|---|---|---|
 | **Bun** | `v0.1.0-bun` | `bun` branch + fork pin | **Reference + rollback** (consolidated wave2) | KernelSU module `.zip` + controller `.tar.gz` |
-| **Go** | `v0.0.1-go` | `go` branch | **Primary host** — the server | `openbot-go-hostd` aarch64 + x86_64 + `sha256sums.txt` |
+| **Go** | `v0.3-go` | `go` branch | **Primary host** — the server | `openbot-go-hostd-v0.3-linux-{arm64,amd64}` + `sha256sums.txt` |
 | **Rust** | `v0.0.4-rust` | `rust` branch | **Archived blueprint** — *half Bun surface, Rust implementation* | Archives unchanged (host + controller) |
 
 ## Hosts
@@ -32,8 +32,10 @@ short, honest description. Everything else was consolidated into these three.
 
 ## Version rules
 
-1. **One version constant per artifact.** `OPENBOT_HEADLESS_VERSION` must match the
-   `appVersion` the host reports inside the same binary.
+1. **One version constant per artifact.** The Go host stamp lives in `go/VERSION`
+   (`0.3`); CI and `scripts/go-phone-build.sh` inject it with
+   `-ldflags "-X main.version=…"`, and `OPENBOT_HEADLESS_VERSION` still overrides it at
+   runtime. The release tag must be `v<go/VERSION>-go` (asserted by the workflow).
 2. **The status says who answered.** `/v1/status` carries `version` and, for Go,
    `host_impl=go`.
 3. **No tag without a green gate.** A release only exists after the PC gate
@@ -45,12 +47,15 @@ short, honest description. Everything else was consolidated into these three.
 ## Building the artifacts
 
 ```sh
-# Go — both targets, static, stripped (see scripts/go-phone-build.sh)
+# Go — both targets, static, stripped (CI does this on every push to `go`)
 cd go
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" \
-  -o openbot-go-hostd-0.0.1-aarch64-linux ./cmd/openbot-go-hostd
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
-  -o openbot-go-hostd-0.0.1-x86_64-linux ./cmd/openbot-go-hostd
+version=$(cat VERSION)
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+  -ldflags "-s -w -X main.version=$version" \
+  -o "openbot-go-hostd-v${version}-linux-arm64" ./cmd/openbot-go-hostd
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+  -ldflags "-s -w -X main.version=$version" \
+  -o "openbot-go-hostd-v${version}-linux-amd64" ./cmd/openbot-go-hostd
 
 # Bun — module zip (module.prop at the zip root) + controller tarball
 (cd module && zip -r ../OpenBot-Server-0.1.zip . -x '.*')
@@ -60,8 +65,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
 ## Install (Go, phone)
 
 ```sh
-# copy openbot-go-hostd-0.0.1-aarch64-linux into the Arch chroot
-cp openbot-go-hostd-0.0.1-aarch64-linux /data/arch/usr/local/bin/openbot-go-hostd
+# copy openbot-go-hostd-v0.3-linux-arm64 into the Arch chroot
+cp openbot-go-hostd-v0.3-linux-arm64 /data/arch/usr/local/bin/openbot-go-hostd
 chmod 755 /data/arch/usr/local/bin/openbot-go-hostd
 openbot-host-mode go          # switch the controller to the Go host
 openbot-headless status --json

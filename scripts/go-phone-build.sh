@@ -11,7 +11,8 @@
 set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-OUT=${1:-/tmp/opencode/openbot-go-hostd-linux-arm64}
+VERSION=$(tr -d '[:space:]' < "$ROOT/go/VERSION")
+OUT=${1:-/tmp/opencode/openbot-go-hostd-v${VERSION}-linux-arm64}
 
 mkdir -p "$(dirname "$OUT")"
 
@@ -26,7 +27,7 @@ fi
 cd "$ROOT/go"
 echo "building linux/arm64 (CGO_ENABLED=0) -> $OUT"
 "${RUN[@]}" env CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-  go build -trimpath -ldflags "-s -w" -o "$OUT" ./cmd/openbot-go-hostd
+  go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "$OUT" ./cmd/openbot-go-hostd
 
 echo "artifact: $OUT"
 ls -lh "$OUT"

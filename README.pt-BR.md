@@ -100,14 +100,17 @@ O host Bun do fork [`Deivisan/openbot`](https://github.com/Deivisan/openbot) (br
 `headless-server-mode-0850`, pin `5bf596b5ad`, v0.88.0) é **dependência pinada**: é a referência de
 protocolo contra a qual este host foi escrito e o caminho de rollback
 (`openbot-host-mode bun`), não um segundo produto. A regra do overlay é checada por
-`scripts/check-host-sync.sh` — ele só pode adicionar arquivos.
+`scripts/check-host-sync.sh` — ele só pode adicionar arquivos, exceto dois patches
+conhecidos de duas linhas no browser (`src/backend/browser-cdp.ts`,
+`src/backend/browser-host.ts`) e o changelog deles, até subirem para o upstream; qualquer
+outro arquivo do upstream editado falha a checagem.
 
 ## Completude
 
 As porcentagens são a fatia do escopo P0–P4 do brief que este host implementa hoje — não a
-fatia da superfície completa do app. Os números duros por trás delas: **o host anuncia 256
-capabilities sem conta e 265–266 com conta assinada** (gate `--full` verde, 2026-12-09),
-contra um denominador de **287 codecs** de modo servidor (os 7 codecs exclusivos do Electron
+fatia da superfície completa do app. Os números duros por trás delas: **o host anuncia 257
+capabilities sem conta e 266 com conta assinada** (gate `--full` verde, 2026-12-12),
+contra um denominador de **294 codecs** de modo servidor (os 7 codecs exclusivos do Electron
 ficam de fora e estão itemizados em
 [`docs/go-parity-inventory.md`](docs/go-parity-inventory.md)); a régua de paridade é `p9`
 **124/135 (91,9%)** e `p10` **177/194 (91,2%)**. Uma capability só é anunciada quando existe
@@ -128,9 +131,9 @@ o inventário registra. O brief completo e o log vivo de progresso estão em
 | Config do servidor — uso, métricas da máquina, fuso, armazenamento, cache/compactação, processos em background | ~90% (brief) |
 | Messaging — ingress Slack/Discord/Telegram, transporte, arquivos, aprovações, tools MCP (`messaging_post`, `messaging_list_places`, `messaging_history`, `messaging_remember`, `messaging_forget_memory`) | ~95% (brief; link do WhatsApp ainda 400 honesto) |
 | Canais, voz, navegador, desktop remoto | ~5% |
-| **Geral — dump de modo servidor (sem conta)** | **256 capabilities** |
-| **Geral — com conta assinada** | **265–266 capabilities** |
-| **Geral — régua de paridade** | **p9 124/135 (91,9%) · p10 177/194 (91,2%)** |
+| **Geral — dump de modo servidor (sem conta)** | **257 capabilities** |
+| **Geral — com conta assinada** | **266 capabilities** |
+| **Geral — régua de paridade** | **p9 124/135 (91,9%) · p10 179/196 (91,3%)** |
 
 O que falta está em [O que ainda não funciona](#o-que-ainda-não-funciona); uma capability só é
 anunciada em `GET /v1/compatibility` quando a rota por trás existe, então o app esconde o que

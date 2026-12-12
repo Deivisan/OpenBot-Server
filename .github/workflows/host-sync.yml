@@ -1,9 +1,10 @@
 name: host-sync
 
 # The Bun host lives in the fork (Deivisan/openbot) because it imports ~12k files of
-# upstream. docs/REPOS.md states the rule: the fork may only ADD files. This job checks
-# it daily: every file the overlay touches must be ours, and the fork must not fall
-# further behind upstream/main than the budget below.
+# upstream. docs/REPOS.md states the rule: the fork may only ADD files (with the two
+# known bridge patches and their changelog as the listed exception). This job checks it
+# daily against the merged release base: no new edited upstream file, and the release
+# lag stays within the budget below.
 on:
   schedule:
     - cron: "0 6 * * *"

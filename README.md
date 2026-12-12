@@ -12,7 +12,7 @@ control surface**, not the product.
 > lives in your hands, under your command.
 
 > **Branch note (2026-12-09):** the Go host is **the server** — release
-> [`v0.0.1-go`](https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.0.1-go), branch
+> [`v0.3-go`](https://github.com/Deivisan/OpenBot-Server/releases/tag/v0.3-go), branch
 > `go`. The Bun host stays as the shipped protocol reference and rollback on branch `bun`
 > (release `v0.1.0-bun`); the Rust host is archived as a blueprint on branch `rust`. The Go
 > migration brief, phases and live progress log are in
@@ -32,10 +32,10 @@ control surface**, not the product.
 
 **[Landing (EN)](https://deivisan.github.io/OpenBot-Server/) · [(PT-BR)](https://deivisan.github.io/OpenBot-Server/pt-br.html) · [Architecture](docs/architecture.md) · [Access & control](docs/access-and-control.md) · [Measured](docs/measured.md) · [Benchmarks (PC)](docs/benchmarks-pc-2026-12-09.md) · [Bun vs Rust](docs/rust-vs-bun.md) · [Releases](docs/RELEASES.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)**
 
-**Status: 256 capabilities announced without an account, 265–266 signed in (gate
-`--full` green, 2026-12-09).** The server-mode denominator is **287 codecs** (the 7
+**Status: 257 capabilities announced without an account, 266 signed in (gate
+`--full` green, 2026-12-12).** The server-mode denominator is **294 codecs** (the 7
 desktop-Electron-only codecs are out of scope and itemised); coverage is `p9` 124/135
-(91.9%) and `p10` 177/194 (91.2%). Idle memory on the PC: **40 MB** (Electron desktop:
+(91.9%) and `p10` 179/196 (91.3%). Idle memory on the PC: **40 MB** (Electron desktop:
 1.1 GB) — see [Benchmarks (PC)](docs/benchmarks-pc-2026-12-09.md). The live progress log
 is in [`docs/go-migration-prompt.md`](docs/go-migration-prompt.md).
 
@@ -102,16 +102,18 @@ The Bun host in the fork [`Deivisan/openbot`](https://github.com/Deivisan/openbo
 `headless-server-mode-0850`, pin `5bf596b5ad`, v0.88.0) is a **pinned dependency**: it is the protocol
 reference this host was written against and the rollback path (`openbot-host-mode bun`), not a
 second product. The overlay rule is checked by `scripts/check-host-sync.sh` — it may only add
-files.
+files, with two known two-line browser patches (`src/backend/browser-cdp.ts`,
+`src/backend/browser-host.ts`) and their changelog entry until they are upstreamed; any new
+edited upstream file fails the check.
 
 ## Completion
 
 Percentages below are the qualitative share of each area the host implements today. The
-hard numbers: the Go host **announces 256 capabilities without an account and 265–266 when
-signed in** (gate `--full` green, 2026-12-09), against a server-mode denominator of **287
+hard numbers: the Go host **announces 257 capabilities without an account and 266 when
+signed in** (gate `--full` green, 2026-12-12), against a server-mode denominator of **294
 codecs** (the 7 desktop-Electron-only codecs are excluded and itemised in
 [`docs/go-parity-inventory.md`](docs/go-parity-inventory.md)); the parity ruler is `p9`
-**124/135 (91.9%)** and `p10` **177/194 (91.2%)**. A capability is only advertised when a
+**124/135 (91.9%)** and `p10` **179/196 (91.3%)**. A capability is only advertised when a
 real producer exists behind it — without one, the host answers honestly (400/404/empty) and
 the inventory records it. The scope decisions (browser/takeover, sites, wallet,
 phone-sender and live voice out of scope; media gated behind `OPENBOT_MEDIA_GATEWAY_*`; no
@@ -130,9 +132,9 @@ auto-update) are in
 | Server config — usage, machine metrics, timezone, storage, cache/compaction, background processes | ~90% (brief) |
 | Messaging — Slack/Discord/Telegram ingress, transport, files, approvals, MCP tools (`messaging_post`, `messaging_list_places`, `messaging_history`, `messaging_remember`, `messaging_forget_memory`) | ~95% (brief; WhatsApp linking still honest 400) |
 | Channels, voice, browser, remote desktop | ~5% |
-| **Overall — server-mode dump (no account)** | **256 capabilities** |
-| **Overall — signed in** | **265–266 capabilities** |
-| **Overall — parity ruler** | **p9 124/135 (91.9%) · p10 177/194 (91.2%)** |
+| **Overall — server-mode dump (no account)** | **257 capabilities** |
+| **Overall — signed in** | **266 capabilities** |
+| **Overall — parity ruler** | **p9 124/135 (91.9%) · p10 179/196 (91.3%)** |
 
 What is missing is listed under [What does not work yet](#what-does-not-work-yet); a capability
 is only advertised in `GET /v1/compatibility` when the route behind it exists, so the app hides
@@ -152,7 +154,7 @@ locked in:
 | **Model** | the agent's provider config | any provider/model |
 | **Clients** | OpenBot protocol (v9/v10) | official mobile app, desktop app, another phone, CLI |
 
-The Go host is **the server** (branch `go`, release `v0.0.1-go`); Bun stays as the protocol
+The Go host is **the server** (branch `go`, release `v0.3-go`); Bun stays as the protocol
 reference and rollback (`openbot-host-mode bun`).
 
 Running more than one bot: give each instance its own config
