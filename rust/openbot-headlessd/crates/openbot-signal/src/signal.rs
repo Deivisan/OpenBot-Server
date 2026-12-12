@@ -2408,7 +2408,14 @@ fn drop_pending_kind(
 /// app-bound and app-originated data-channel frames (kind + prefix).
 fn debug_frames() -> bool {
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("OPENBOT_HEADLESS_DEBUG_FRAMES").is_some())
+    *DEBUG.get_or_init(|| {
+        let value = std::env::var("OPENBOT_HEADLESS_DEBUG_FRAMES").ok();
+        frame_debug_enabled(value.as_deref())
+    })
+}
+
+fn frame_debug_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 /// Field names whose string values must never reach the log. The debug
@@ -3309,6 +3316,14 @@ mod tests {
         let guard = connections.lock().await;
         assert_eq!(guard.len(), 1);
         assert!(guard.contains_key("conn-1"));
+    }
+
+    #[test]
+    fn wire_debug_requires_explicit_opt_in() {
+        for value in [None, Some(""), Some("0"), Some("false")] {
+            assert!(!frame_debug_enabled(value));
+        }
+        assert!(frame_debug_enabled(Some("1")));
     }
 
     #[test]
