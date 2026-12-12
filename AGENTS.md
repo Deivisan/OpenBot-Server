@@ -228,7 +228,7 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 - **Estado Go medido (2026-12-12, storage-v1 incluído):** gate
   `./scripts/go-gate.sh --full` **verde**, **257** anunciadas sem conta
   (+1 bridge-only), p9 **124/135 (91,9%)**, p10 **179/196 (91,3%)**;
-  **265** com conta signed-in (`TestAccountCapsProofSignedInDaemonAnnouncesFive`
+  **266** com conta signed-in (`TestAccountCapsProofSignedInDaemonAnnouncesFive`
   rodado no HEAD; o antigo "266" era artefato de contagem;
   `crm-v1`/`email-v1`/`email-drafts-v1` ficam unannounced por
   política). `storage-v1` implementado em 2026-12-12 (usage/delete-file/

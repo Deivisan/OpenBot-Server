@@ -18,7 +18,7 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
   announced (`/v1/debug/capabilities`) and the daemon logs
   `google apps usage attached`; the phone still hides the Google Apps row
   by design until `googleAppsCharged(month)` (2027-04), and then shows it
-  for an owner/admin. Gate `--full` green, **257** announced unsigned (265
+  for an owner/admin. Gate `--full` green, **257** announced unsigned (266
   signed-in), extras 81, p9/p10 unchanged (the headless proposed set does
   not include this capability). Live binary `d97b120b9fc5`.
 - **`usage-limit-event-v1` — why it is blocked.** There *is* a producer in
