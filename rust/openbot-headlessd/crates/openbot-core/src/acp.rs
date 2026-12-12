@@ -3710,6 +3710,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn held_approval_is_announced_on_the_events_bus() {
+        // The app only learns a tool is waiting from this frame; without
+        // it the request expires and the agent answers without running
+        // the tool (the reported "said it would do it and did not").
+        let acp = Arc::new(Acp::new("/nonexistent-acp-agent".to_string()));
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        acp.set_events(tx);
+        acp.set_session_id_for_test("sess-1").await;
+        acp.set_turn_context(TurnContext {
+            agent_id: "agent-1".to_string(),
+            thread_id: "t-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            cwd: "/work".to_string(),
+        });
+        acp.note_client_capabilities(&["pending-approval-v1", "pending-prompts-v1"]);
+        assert!(acp.register_pending(
+            &json!({
+                "sessionId": "sess-1",
+                "toolCall": { "toolCallId": "call-1", "title": "Run ls", "kind": "execute" },
+                "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                ],
+            }),
+            json!("req-1"),
+        ));
+        let (kind, text) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("announcement within 2s")
+            .expect("announcement frame");
+        assert_eq!(kind, "events");
+        let frame: Value = serde_json::from_str(&text).expect("json frame");
+        assert_eq!(frame["payload"]["type"], "approval", "{frame}");
+        assert_eq!(
+            frame["payload"]["approval"]["requestId"], "req-1",
+            "{frame}"
+        );
+        assert_eq!(
+            frame["payload"]["approval"]["agentId"], "agent-1",
+            "{frame}"
+        );
+        assert_eq!(frame["payload"]["approval"]["kind"], "command", "{frame}");
+        assert_eq!(frame["payload"]["approval"]["command"], "Run ls", "{frame}");
+    }
+
+    #[tokio::test]
     async fn respond_write_failure_is_reported_and_entry_kept_for_retry() {
         // No agent process: stdin is `None`, so every reply write
         // fails deterministically with "agent not running".

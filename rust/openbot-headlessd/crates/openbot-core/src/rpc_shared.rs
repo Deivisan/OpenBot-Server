@@ -6294,6 +6294,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persist_user_message_keeps_queue_ids_and_bumps_the_thread() {
+        // A queued delivery must persist under the 202 receipt ids (the
+        // app dedupes its optimistic bubble by them) and the thread
+        // revision must move to the new row so the app reloads the page
+        // with the user message while the answer streams.
+        let (dir, _db) = scratch_db(
+            "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT,                title TEXT, active_turn_id TEXT, created_at TEXT, updated_at TEXT,                last_event_sequence INTEGER);             CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT,                turn_id TEXT, author TEXT, status TEXT, item_type TEXT, created_at TEXT,                ordinal INTEGER, message_json TEXT, last_event_sequence INTEGER,                group_start TEXT, group_first INTEGER, group_id TEXT, turn_rank INTEGER,                PRIMARY KEY (thread_id, message_id));             INSERT INTO projection_threads VALUES ('t-1','agent-1','C',NULL,                '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',41);",
+        );
+        let ctx = ctx_for(&dir);
+        let seq = persist_turn_user(
+            &ctx,
+            "t-1",
+            "turn-1",
+            "queued-msg-1",
+            "delivery-1",
+            "hello",
+            "2026-01-02T00:00:00Z",
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("user message persisted");
+        assert!(seq > 41, "revision moved past the base");
+        let rows = sqlite_json_rows(
+            &ctx,
+            "SELECT message_id, turn_id, json_extract(message_json,'$.id') AS mid,                json_extract(message_json,'$.delivery.id') AS did,                json_extract(message_json,'$.delivery.status') AS dstatus              FROM projection_thread_messages;",
+        )
+        .await
+        .expect("read back");
+        assert_eq!(rows[0]["message_id"], "queued-msg-1");
+        assert_eq!(rows[0]["mid"], "queued-msg-1");
+        assert_eq!(rows[0]["turn_id"], "turn-1");
+        assert_eq!(rows[0]["did"], "delivery-1");
+        let thread = sqlite_json_rows(
+            &ctx,
+            "SELECT last_event_sequence, active_turn_id FROM projection_threads;",
+        )
+        .await
+        .expect("thread read");
+        assert_eq!(thread[0]["last_event_sequence"].as_u64(), Some(seq));
+        assert!(thread[0]["active_turn_id"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn async_wrappers_read_and_write_through_the_persistent_connection() {
         let (dir, _db) = scratch_db(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\
