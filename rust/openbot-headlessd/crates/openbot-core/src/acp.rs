@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::truncate_utf16;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -352,10 +353,26 @@ impl PendingRequest {
         }
     }
 
+    /// The command of an `execute` tool call: a string raw input as-is,
+    /// an object `{command: "..."}`, anything else as compact JSON.
+    pub fn printable_command(&self) -> Option<String> {
+        match &self.raw_input {
+            Value::String(text) => Some(text.clone()),
+            Value::Object(_) => self
+                .raw_input
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| serde_json::to_string(&self.raw_input).ok()),
+            Value::Null => None,
+            other => serde_json::to_string(other).ok(),
+        }
+    }
+
     /// Wire `AgentApproval` (pending-approval-v1 / `approval` event).
     pub fn approval_value(&self) -> Value {
         let command = if self.approval_kind() == "command" {
-            printable_command(&self.raw_input)
+            self.printable_command()
         } else {
             None
         };
