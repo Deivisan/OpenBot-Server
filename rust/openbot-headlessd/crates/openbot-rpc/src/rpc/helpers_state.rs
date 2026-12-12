@@ -1281,7 +1281,14 @@ pub(super) async fn handle_events(ctx: &Ctx, payload: &str) -> Vec<(String, Stri
         eprintln!("rpc: events result=ignored");
         return Vec::new();
     }
-    match build_runtime_snapshot(ctx).await {
+    let snapshot = build_runtime_snapshot(ctx).await;
+    if let Some(events) = &ctx.events {
+        // A direct RPC reply could overtake a previously sequenced delta
+        // still in the broadcast queue. Use one ordered path for both.
+        let _ = emit_event(events, snapshot).await;
+        return Vec::new();
+    }
+    match event_frame(snapshot) {
         Some(frame_text) => vec![("events".to_string(), frame_text)],
         None => {
             eprintln!("rpc: events snapshot result=error");
@@ -1462,7 +1469,7 @@ pub(super) fn snapshot_activity(
     (active_turns, work, background_work)
 }
 
-pub(super) async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
+pub(super) async fn build_runtime_snapshot(ctx: &Ctx) -> Value {
     let agents = load_agents(ctx).await.unwrap_or_default();
     let mut bots: Vec<Value> = Vec::new();
     let mut thread_ids: Vec<String> = Vec::new();
@@ -1611,8 +1618,7 @@ pub(super) async fn build_runtime_snapshot(ctx: &Ctx) -> Option<String> {
             break;
         }
     }
-    let payload = json!({"type": "runtime-snapshot", "snapshot": snapshot});
-    event_frame(payload)
+    json!({"type": "runtime-snapshot", "snapshot": snapshot})
 }
 
 /// Desktop channel: a stream proxy in the full protocol. MVP answers the

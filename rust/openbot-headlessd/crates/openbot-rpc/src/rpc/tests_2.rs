@@ -1182,7 +1182,18 @@ async fn events_and_files_channels_never_panic() {
         "type": "event-control",
         "control": {"type": "runtime-snapshot-request"},
     });
-    let _ = handle_text(&ctx, "events", &control.to_string()).await;
+    let direct = handle_text(&ctx, "events", &control.to_string()).await;
+    assert_eq!(direct.len(), 1);
+    let mut live = ctx.clone();
+    let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+    live.events = Some(tx);
+    let frames = handle_text(&live, "events", &control.to_string()).await;
+    assert!(frames.is_empty());
+    let (channel, text) = rx.try_recv().unwrap();
+    assert_eq!(channel, "events");
+    let event: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(event["payload"]["type"], "runtime-snapshot");
+    assert!(rx.try_recv().is_err());
     let _ = handle_text(&ctx, "events", "garbage").await;
     // files: open/ack/complete controls, then a bogus type.
     let open = json!({"version": 2, "type": "file-open", "transferId": "t1", "name": "a.txt", "size": 3, "mimeType": "text/plain", "sha256": "0".repeat(64)});
