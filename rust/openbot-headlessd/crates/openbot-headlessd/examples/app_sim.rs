@@ -2172,7 +2172,7 @@ async fn harness_crud_extras(
         json!({"messageId": target_message, "emoji": "❤"}),
     )
     .await;
-    let ok = xstatus(&reaction) == Some(200);
+    let ok = xstatus(&reaction) == Some(204);
     xverdict(
         &mut failures,
         "extras-reactions",
