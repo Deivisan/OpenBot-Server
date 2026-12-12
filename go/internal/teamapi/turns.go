@@ -34,6 +34,7 @@ type TurnDriver interface {
 	SendTask(ctx context.Context, agentID, taskID, text, clientMessageID string) (map[string]any, error)
 	StopTask(ctx context.Context, agentID, taskID string) error
 	CloseTask(ctx context.Context, agentID, taskID string) error
+	StartChatMessage(ctx context.Context, agentID, text string, draftIDs []string, timeout time.Duration) (turnID string, err error)
 	SendMessage(ctx context.Context, agentID, text string, timeout time.Duration) (turnID, status, reply string, err error)
 	// SendMessageWithFiles is SendMessage with attachment drafts: the
 	// driver resolves them (404 attachment_not_found, 400
@@ -665,19 +666,9 @@ func fromQueuedMessage(d TurnDriver) Handler {
 
 // agentMessages serves POST /v1/agents/{id}/messages
 // `{text, clientMessageId?, replyToMessageId?, timeout_s?/timeout?/
-// timeoutSec?, attachmentDraftIds?}` -> `{id, status, text}` when the
-// turn ends. The thread is the agent's newest live task (harness
-// parity: no live task is 404 `agent_not_found`). The route waits at
-// most `timeout` for the turn; the wait timeout only bounds the wait
-// — the turn runs under the driver lifetime and keeps going after the
-// route stops waiting (bug #1 fix). Attachment drafts
-// resolve through the turn driver (unknown draft is 404
-// `attachment_not_found`, a tampered file is 400 `hash_mismatch`);
-// text may be empty when drafts are present (contract parity). A
-// failed turn answers 500 (harness parity); a turn that does not
-// unwind in time answers 500 too, and its answer still lands in the
-// thread. Task start/send take no attachments in Bun, so this route
-// is the only one that consumes drafts.
+// timeoutSec?, attachmentDraftIds?}`. Remote peers receive the Bun
+// 202 receipt as soon as the turn starts; the outcome arrives on the
+// event stream. The local socket preserves its wait-for-turn behavior.
 func agentMessages(d TurnDriver) Handler {
 	return func(ctx context.Context, req Request) (Result, error) {
 		agentID := req.Params["id"]
@@ -710,7 +701,10 @@ func agentMessages(d TurnDriver) Handler {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		var turnID, status string
-		if len(drafts) > 0 {
+		if req.Peer.IsRemote() {
+			turnID, err = d.StartChatMessage(ctx, agentID, text, drafts, timeout)
+			status = "running"
+		} else if len(drafts) > 0 {
 			turnID, status, _, err = d.SendMessageWithFiles(ctx, agentID, text, drafts, timeout)
 		} else {
 			turnID, status, _, err = d.SendMessage(ctx, agentID, text, timeout)
@@ -722,16 +716,7 @@ func agentMessages(d TurnDriver) Handler {
 			return Result{}, &Error{Code: "host_error", Message: err.Error(), Status: 500}
 		}
 		switch status {
-		case "completed", "interrupted":
-			// Wire receipt (Bun route-agent-conversation.ts answers
-			// 202 with {messageId, deliveries}); the phone's core
-			// codec requires exactly that shape — the harness
-			// {id,status,text} body made every successful turn an
-			// invalid HTTP response and dropped the peer. The
-			// reply text itself rides the turn events/sync log.
-			// The driver mirrors the user message id in the turn
-			// id (send_chat parity), and the single delivery is
-			// the agent's own, already finished.
+		case "running", "completed", "interrupted":
 			return Result{Status: http.StatusAccepted, Body: map[string]any{
 				"messageId": turnID,
 				"deliveries": []any{map[string]any{

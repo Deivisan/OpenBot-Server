@@ -69,6 +69,14 @@ func (f *fakeTurnDriver) CloseTask(ctx context.Context, agentID, taskID string) 
 	return nil
 }
 
+func (f *fakeTurnDriver) StartChatMessage(_ context.Context, _, text string, draftIDs []string, timeout time.Duration) (string, error) {
+	f.record("messages-start")
+	f.lastText = text
+	f.lastTimeout = timeout
+	f.lastDraftIDs = draftIDs
+	return "turn-1", nil
+}
+
 func (f *fakeTurnDriver) SendMessage(ctx context.Context, agentID, text string, timeout time.Duration) (string, string, string, error) {
 	f.record("messages")
 	f.lastTimeout = timeout

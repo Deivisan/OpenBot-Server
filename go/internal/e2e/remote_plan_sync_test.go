@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -34,6 +35,9 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 	t.Setenv("OPENBOT_OPENCODE_PATH", os.Args[0])
 	t.Setenv(stubEnv, "1")
 	t.Setenv(stubModeEnv, "plan")
+	releasePlan := filepath.Join(t.TempDir(), "finish-plan")
+	t.Setenv(stubPlanReleaseEnv, releasePlan)
+	t.Cleanup(func() { _ = os.WriteFile(releasePlan, nil, 0600) })
 
 	userData := t.TempDir()
 	db, err := store.Open(userData)
@@ -285,6 +289,31 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 			Body:         json.RawMessage(`{"text":"PLAN-OK"}`),
 			Capabilities: caps}}
 	if err := phone.sendOn(webrtc.ChannelRPC, request); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := phone.waitRPCFrame(func(f map[string]any) bool {
+		return f["type"] == "response" && f["requestId"] == request.RequestID
+	}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("send receipt must arrive before the agent finishes: %v", err)
+	}
+	ackResult, _ := ack["result"].(map[string]any)
+	ackBody, _ := ackResult["body"].(map[string]any)
+	messageID, _ := ackBody["messageId"].(string)
+	entries, _ := ackBody["deliveries"].([]any)
+	if ackResult["status"] != float64(202) || messageID == "" || len(entries) != 1 {
+		t.Fatalf("expected 202 with a message receipt, got %v", ack)
+	}
+	entry, _ := entries[0].(map[string]any)
+	if entry["status"] != "running" {
+		t.Fatalf("receipt did not describe a live delivery: %v", entry)
+	}
+	collect(10*time.Second, func() bool { return len(planPages) >= 3 || completed })
+	if completed || len(planPages) < 3 || planTurnID != messageID {
+		t.Fatalf("expected live plan pages for receipt %q, got turn=%q pages=%v completed=%v",
+			messageID, planTurnID, planPages, completed)
+	}
+	if err := os.WriteFile(releasePlan, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	collect(25*time.Second, func() bool { return completed })

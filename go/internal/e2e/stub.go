@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"strings"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -22,6 +23,8 @@ const stubEnv = "GO_E2E_ACP_STUB"
 
 // stubModeEnv is the env var carrying the stub mode ("reply" | "hang").
 const stubModeEnv = "GO_E2E_STUB_MODE"
+
+const stubPlanReleaseEnv = "GO_E2E_PLAN_RELEASE"
 
 func stubConfigOptions() []any {
 	return []any{
@@ -119,6 +122,14 @@ func runStubACP() {
 				todos[0]["status"] = "completed"
 				todos[1]["status"] = "in_progress"
 				update(map[string]any{"sessionUpdate": "plan", "entries": todos})
+				if gate := os.Getenv(stubPlanReleaseEnv); gate != "" {
+					for {
+						if _, err := os.Stat(gate); err == nil {
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
 			}
 			// Echo the prompt text as two chunks (streaming), so the
 			// chat marker (the message text) comes back in the reply.

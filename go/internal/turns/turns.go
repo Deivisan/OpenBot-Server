@@ -1379,6 +1379,31 @@ func (d *Driver) agentCurrentThread(ctx context.Context, agentID string) (string
 	return d.store.FirstTaskThread(ctx, agentID)
 }
 
+// StartChatMessage starts an own-chat turn for the remote send receipt.
+// The driver owns the turn after admission, not the request context.
+func (d *Driver) StartChatMessage(ctx context.Context, agentID, text string, draftIDs []string, timeout time.Duration) (string, error) {
+	var attachments []Attachment
+	if len(draftIDs) > 0 {
+		var err error
+		attachments, err = d.resolveDrafts(draftIDs)
+		if err != nil {
+			return "", err
+		}
+	}
+	if _, err := validateTurnText(text, len(attachments) > 0); err != nil {
+		return "", err
+	}
+	threadID, err := d.agentCurrentThread(ctx, agentID)
+	if err != nil {
+		return "", err
+	}
+	if threadID == "" {
+		return "", ErrAgentNotFound
+	}
+	d.SkipWelcome(agentID)
+	return d.StartTurnWithOptions(ctx, agentID, threadID, text, RunOptions{Timeout: timeout, Attachments: attachments})
+}
+
 func (d *Driver) SendMessage(ctx context.Context, agentID, text string, timeout time.Duration) (turnID, status, reply string, err error) {
 	text, err = validateText(text)
 	if err != nil {
