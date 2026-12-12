@@ -238,7 +238,12 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   [`docs/go-parity-inventory.md`](docs/go-parity-inventory.md) §0
   (3 bloqueadas sem produtor, 5 fora de escopo, 1 ELECTRON-ONLY,
   5 de mídia gated por vendor/env). `agent-publish-v1` anuncia signed-in
-  mas segue PARTIAL (publish/unpublish honest 400 sem Publisher remoto). B1/B2 fechados no host (sinal `conversation-invalidated`
+  mas segue PARTIAL (publish/unpublish honest 400 sem Publisher remoto).
+  B12/B13 (2026-12-12): não-lido agora exclui os mesmos tipos/prefixos do
+  contrato (`routine`, `routine_quiet_answer`, `plan`, marcadores etc.) e o
+  host carimba prompts de rotina legados no boot
+  (`RepairLegacyRoutinePrompts`, 6 linhas no aparelho); respostas quiet de
+  rotina guardam só o texto final após a última tool call. B1/B2 fechados no host (sinal `conversation-invalidated`
   pré-`turn-completed` + ordem de clear do Bun; reteste no
   virtual-display). Ports v0.88 no ar: `agent-thread-unread-v1`,
   `credits-hold-own-v1`, `queue-hold-sign-in-v1` (needles do classificador
