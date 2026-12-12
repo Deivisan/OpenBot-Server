@@ -234,6 +234,10 @@ async fn message_search_finds_text_and_pages() {
         .cloned()
         .unwrap_or_default();
     assert_eq!(results.len(), 1, "limit honoured");
+    // The v1 wire projection reads `botId`; a body with only `agentId`
+    // failed the app's contract validator ("Invalid Team protocol v1
+    // HTTP response") and dropped the whole peer connection.
+    assert_eq!(results[0]["botId"], "agent-1");
     assert_eq!(results[0]["agentId"], "agent-1");
     assert!(results[0]["message"]["text"]
         .as_str()

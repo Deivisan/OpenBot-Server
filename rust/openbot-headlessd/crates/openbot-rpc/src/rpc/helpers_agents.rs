@@ -1136,7 +1136,10 @@ pub(super) async fn search_messages(
             continue;
         };
         let agent_id = row.get("agent_id").and_then(Value::as_str).unwrap_or("");
-        results.push(json!({"agentId": agent_id, "message": message}));
+        // The v1 `GET message-search` projection keys the result by
+        // `botId`; a body with only `agentId` failed the contract
+        // validator and killed the peer on the app's search/index pass.
+        results.push(json!({"botId": agent_id, "agentId": agent_id, "message": message}));
     }
     let next_cursor = if rows.len() > limit {
         Some(format!("offset:{}", offset + limit))
