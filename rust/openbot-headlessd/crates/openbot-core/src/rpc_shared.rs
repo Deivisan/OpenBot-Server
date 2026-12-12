@@ -904,10 +904,18 @@ async fn essential_memory_ids(ctx: &Ctx, agent_id: &str) -> Option<Vec<String>> 
     if !crate::threads::has_table(&tables, "agent_memory_selections") {
         return None;
     }
+    // `agent_memory_selections` is keyed by `memory_id` only (no
+    // `agent_id` column): scope the selection to the agent through the
+    // memory row, exactly like `agent_memories::load_selections`. Querying
+    // `WHERE agent_id = ...` here failed with "no such column" on every
+    // turn's context assembly.
     let rows = sqlite_json_rows(
         ctx,
         &format!(
-            "SELECT memory_id, inclusion FROM agent_memory_selections WHERE agent_id = {};",
+            "SELECT s.memory_id AS memory_id, s.inclusion AS inclusion \
+             FROM agent_memory_selections AS s \
+             JOIN projection_agent_memories AS m ON m.memory_id = s.memory_id \
+             WHERE m.agent_id = {};",
             sql_lit(agent_id)
         ),
     )
@@ -5623,6 +5631,37 @@ mod tests {
 
     fn drop_scratch(dir: &Path) {
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `agent_memory_selections` is keyed by `memory_id` only — it has no
+    /// `agent_id` column — so the helper must reach the agent through
+    /// `projection_agent_memories` (the join `agent_memories::
+    /// load_selections` uses). The previous `WHERE agent_id = ...` failed
+    /// with "no such column: agent_id", and the failure was swallowed as
+    /// "no selection" on every turn's context assembly.
+    #[tokio::test]
+    async fn essential_memory_ids_join_the_memory_row_to_scope_by_agent() {
+        let (dir, _db) = scratch_db(
+            "CREATE TABLE projection_agent_memories (memory_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);\
+             CREATE TABLE agent_memory_selections (\
+                memory_id TEXT PRIMARY KEY, inclusion TEXT NOT NULL DEFAULT 'searchable',\
+                user_controlled INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0);\
+             INSERT INTO projection_agent_memories VALUES ('m-a1', 'agent-a'), ('m-a2', 'agent-a'), ('m-b1', 'agent-b');\
+             INSERT INTO agent_memory_selections VALUES ('m-a1', 'essential', 0, 0), ('m-a2', 'searchable', 0, 0), ('m-b1', 'essential', 0, 0);",
+        );
+        let ctx = ctx_for(&dir);
+        assert_eq!(
+            essential_memory_ids(&ctx, "agent-a").await,
+            Some(vec!["m-a1".to_string()])
+        );
+        assert_eq!(
+            essential_memory_ids(&ctx, "agent-b").await,
+            Some(vec!["m-b1".to_string()])
+        );
+        // No selection row for this agent: the caller falls back to the
+        // stored memories (same as before), not to another agent's picks.
+        assert_eq!(essential_memory_ids(&ctx, "agent-c").await, None);
+        drop_scratch(&dir);
     }
 
     #[test]
