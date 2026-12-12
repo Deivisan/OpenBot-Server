@@ -2106,6 +2106,25 @@ pub async fn send_chat_marking_turn_acquired(
             .await;
         }
     } else {
+        // A task, a quiet routine or a partial cancellation must never
+        // replace the main conversation's sidebar preview. Check ownership
+        // again at write time in case the user started a new conversation.
+        let roster = if persisted_seq.is_some() && completed_status == "completed" {
+            let sql = preview_update(&resolved_agent, &thread_id, &reply, &assistant_created_at);
+            match sqlite_exec_with_tail(ctx, &sql, "SELECT changes();").await {
+                Ok(Some(n)) if n.as_i64() == Some(1) && ctx.events.is_some() => load_agents(ctx)
+                    .await
+                    .ok()
+                    .map(|rows| rows.into_iter().map(|row| row.bot).collect::<Vec<_>>()),
+                Err(_) => {
+                    eprintln!("rpc: sidebar preview update failed");
+                    None
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         // Allocate these frames' sequences under the same send lock
         // `emit_event` uses, so allocation order matches every other
         // producer's; the caller still owns the actual send of the
@@ -2123,16 +2142,8 @@ pub async fn send_chat_marking_turn_acquired(
             }),
             &mut event_frames,
         );
-        push_event(
-            json!({
-                "type": "turn-completed",
-                "botId": resolved_agent,
-                "threadId": thread_id,
-                "turnId": turn_id,
-                "status": completed_status,
-            }),
-            &mut event_frames,
-        );
+        // Let the app reconcile the persisted revision before it closes
+        // the live turn, rather than reloading a just-completed chat.
         if let Some(seq) = persisted_seq {
             push_event(
                 json!({
@@ -2143,6 +2154,22 @@ pub async fn send_chat_marking_turn_acquired(
                 &mut event_frames,
             );
         }
+        if let Some(agents) = roster {
+            push_event(
+                json!({"type": "agents-changed", "agents": agents}),
+                &mut event_frames,
+            );
+        }
+        push_event(
+            json!({
+                "type": "turn-completed",
+                "botId": resolved_agent,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "status": completed_status,
+            }),
+            &mut event_frames,
+        );
     }
 
     Ok(SentChat {
@@ -2151,6 +2178,18 @@ pub async fn send_chat_marking_turn_acquired(
         agent_id: resolved_agent,
         event_frames,
     })
+}
+
+fn preview_update(agent: &str, thread: &str, reply: &str, created: &str) -> String {
+    format!(
+        "UPDATE projection_agents SET agent_json = json_set(agent_json, \
+         '$.preview', {preview}, '$.updatedAt', {created}), updated_at = {created} \
+         WHERE agent_id = {agent} AND thread_id = {thread} AND json_valid(agent_json);",
+        preview = sql_lit(&truncate_utf16(reply, 180)),
+        created = sql_lit(created),
+        agent = sql_lit(agent),
+        thread = sql_lit(thread),
+    )
 }
 
 pub fn db_path(user_data: &Path) -> PathBuf {
@@ -3874,7 +3913,24 @@ pub const PAGE_ORDER_KEY_DESC: &str = "COALESCE(group_start, created_at) DESC, C
 
 pub const PAGE_VISIBLE_FILTER: &str = "author IN ('user', 'assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> ''";
 
-pub const READ_VISIBLE_FILTER: &str = "author IN ('assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> '' AND COALESCE(item_type, '') != 'commentary'";
+// Keep the same read boundary as Go 0.3. Timeline cards may be displayed
+// without being valid first-unread anchors in the mobile client.
+pub const READ_VISIBLE_FILTER: &str = "author IN ('assistant', 'agent')
+    AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought'
+    AND COALESCE(json_extract(message_json, '$.text'), '') <> ''
+    AND COALESCE(item_type, '') NOT IN (
+        'commentary', 'plan', 'subagents', 'memory-changes', 'plan-continuation',
+        'no-answer-notice', 'instructions-change', 'routine_quiet_answer',
+        'agent_attachment', 'agent-exchange', 'context-reset')
+    AND COALESCE(item_type, '') NOT LIKE 'visual-reply:%'
+    AND COALESCE(item_type, '') NOT LIKE 'skill-event:%'
+    AND COALESCE(item_type, '') NOT LIKE 'routine-event:%'
+    AND COALESCE(item_type, '') NOT LIKE 'routine-run-event:%'
+    AND COALESCE(item_type, '') NOT LIKE 'hosted-site-event:%'
+    AND COALESCE(item_type, '') NOT LIKE 'marketplace-suggestion:%'
+    AND COALESCE(item_type, '') NOT LIKE 'setting-link:%'
+    AND COALESCE(item_type, '') NOT LIKE 'model-switch:%'
+    AND COALESCE(item_type, '') NOT LIKE 'sign-in-failure:%'";
 
 pub const PAGE_COLUMNS: &str =
     "message_id, turn_id, author, status, created_at, ordinal, group_start, group_first, group_id, turn_rank, message_json";
@@ -4111,19 +4167,14 @@ pub async fn load_conversation_for_thread(
         newest_first.push(message);
     }
     newest_first.reverse();
-    let through_message_id: Value = newest_first
-        .last()
-        .and_then(|message| message.get("id"))
-        .and_then(Value::as_str)
-        .map(|id| json!(id))
-        .unwrap_or(Value::Null);
+    let read_state = crate::threads::conversation_read_state(ctx, thread_id).await;
     Ok(json!({
         "botId": agent_id,
         "threadId": thread_id,
         "activeTurnId": meta.active_turn_id,
         "revision": meta.revision,
         "messages": newest_first,
-        "readState": empty_read_state(through_message_id),
+        "readState": read_state,
     }))
 }
 
@@ -4351,12 +4402,8 @@ pub async fn load_conversation_page(
         }
     }
 
-    let through: Value = messages
-        .last()
-        .and_then(|m| m.get("id"))
-        .and_then(Value::as_str)
-        .map(|id| json!(id))
-        .unwrap_or(Value::Null);
+    // An older page's last message is not the user's read cursor.
+    let read_state = crate::threads::conversation_read_state(ctx, &thread_id).await;
     Ok(json!({
         "botId": agent_id,
         "threadId": thread_id,
@@ -4365,7 +4412,7 @@ pub async fn load_conversation_page(
         "messages": messages,
         "references": Value::Object(references),
         "pageInfo": {"hasOlder": has_older, "olderCursor": older_cursor},
-        "readState": empty_read_state(through),
+        "readState": read_state,
     }))
 }
 
@@ -5458,6 +5505,45 @@ pub fn quiet_turn_completed(agent_id: &str, thread_id: &str, turn_id: &str, stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_is_scoped_to_main_thread_and_bounded_in_utf16() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE projection_agents(agent_id, thread_id, agent_json, updated_at);
+             INSERT INTO projection_agents VALUES ('a', 'main', '{\"name\":\"test\"}', 'old');",
+        )
+        .unwrap();
+        let task = preview_update("a", "task", "wrong", "now");
+        assert_eq!(db.execute(&task, []).unwrap(), 0);
+        let prefix = format!("it's {}", "x".repeat(174));
+        let main = preview_update("a", "main", &format!("{prefix}✅🚀"), "now");
+        assert_eq!(db.execute(&main, []).unwrap(), 1);
+        let raw: String = db
+            .query_row("SELECT agent_json FROM projection_agents", [], |r| r.get(0))
+            .unwrap();
+        let bot: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(bot["name"], "test");
+        assert_eq!(bot["preview"], format!("{prefix}✅"));
+        assert_eq!(bot["updatedAt"], "now");
+    }
+
+    #[test]
+    fn unread_boundary_skips_cards_but_counts_plain_replies() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let sql = format!(
+            r#"WITH messages(message_id, author, item_type, message_json) AS (
+                VALUES ('a', 'assistant', NULL, '{{"text":"ok"}}'),
+                       ('b', 'assistant', 'plan', '{{"text":"plan"}}'),
+                       ('c', 'agent', 'routine-run-event:42', '{{"text":"run"}}'),
+                       ('d', 'agent', 'routine_quiet_answer', '{{"text":"quiet"}}'),
+                       ('e', 'user', NULL, '{{"text":"hello"}}'),
+                       ('f:thought', 'assistant', NULL, '{{"text":"thought"}}')
+            ) SELECT group_concat(message_id) FROM messages WHERE {READ_VISIBLE_FILTER}"#
+        );
+        let ids: String = conn.query_row(&sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(ids, "a");
+    }
 
     #[test]
     fn memory_redaction_masks_obvious_secrets() {
