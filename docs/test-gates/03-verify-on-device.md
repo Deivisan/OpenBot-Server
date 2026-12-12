@@ -1,7 +1,9 @@
 # Verificar as correções no aparelho
 
-Correções de 2026-12-06/07. Todos os comandos abaixo são **read-only** ou rodam em
-instância isolada (`tests/smoke.sh` usa `/tmp`). Nada aqui reinicia o host de produção.
+Correções de 2026-12-06/07. Os comandos abaixo são **read-only** ou rodam em
+instância isolada (`tests/smoke.sh` usa `/tmp`) — escopo desta verificação, não limite
+de produção: executar em produção (restart, troca de host, deploy, mensagens pelo app
+oficial) está autorizado com ordem do dono (2026-12-12).
 
 Pré-requisito, dentro do chroot Arch como root:
 
@@ -77,7 +79,7 @@ Com o host Rust ativo (`openbot-host-mode status` → `rust`), no app:
    "once" e apagar.
 5. Fila: mandar 2 mensagens rápido; com o host ocupado a segunda aparece como `queued`.
 
-Nada disso reinicia produção. Para provar a persistência da fila, use instância
+Nada disso reinicia produção **por esta verificação** (execução em produção está autorizada com ordem do dono — ver `AGENTS.md`). Para provar a persistência da fila, use instância
 isolada (`OPENBOT_HEADLESS_CONTROL_DIR`/`OPENBOT_HEADLESS_WORKDIR` em `/tmp`):
 enfileirar, matar o host, subir de novo e ver a entrega voltar como `queued`.
 
@@ -102,7 +104,7 @@ No app, com o host Rust ativo:
 7. **Apagar histórico**: apagar o histórico de um agente e confirmar que o agente
    continua existindo (com thread nova) e as tasks dele somem.
 
-Nada disso reinicia produção.
+Nada disso reinicia produção **por esta verificação** (execução em produção está autorizada com ordem do dono — ver `AGENTS.md`).
 
 ## O que ainda não está feito (por decisão, não é regressão)
 
