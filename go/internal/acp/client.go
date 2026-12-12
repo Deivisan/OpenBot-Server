@@ -564,7 +564,7 @@ func (c *Client) handleSessionUpdate(params json.RawMessage) {
 	}
 	if upd, ok := ParseToolCallUpdate(params); ok {
 		c.mu.Lock()
-		c.finalText.toolCall(upd.UpdateKind, upd.Status)
+		c.finalText.toolCall(upd.UpdateKind, upd.Status, upd.ToolCallID)
 		c.mu.Unlock()
 		c.forwardToolCallUpdate(upd)
 	}
@@ -954,16 +954,16 @@ func (c *Client) setLastPromptUsage(resultMap map[string]any) {
 // LastPromptUsage returns the usage record of the last prompt
 // answer (nil before the first). The analytics recorder parses it
 // (turns.AgentEventsFinalParsePromptUsage).
-// LastFinalText returns the reply text after the last tool call (the
-// final answer, without provider narration). Falls back to the full
-// reply when the turn made no tool call. Empty before the first prompt.
-func (c *Client) LastFinalText() string {
+// LastFinalAnswer returns the reply text after the last tool call and
+// whether it is a real answer (false = narration only, so a quiet turn
+// must persist nothing). A turn with no tool call keeps the full reply.
+func (c *Client) LastFinalAnswer() (string, bool) {
 	if c == nil {
-		return ""
+		return "", false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.finalText.finalText()
+	return c.finalText.answer()
 }
 
 func (c *Client) LastPromptUsage() map[string]any {

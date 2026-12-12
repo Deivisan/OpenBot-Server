@@ -873,10 +873,14 @@ func (d *Driver) runTurn(ctx context.Context, rec *turnRecord, text string, opts
 	// only the final answer: the provider narrates its work as ordinary
 	// message chunks before the last tool call, and Bun's quiet
 	// settlement drops that narration (routine-quiet-runs.ts). A turn
-	// with no tool call keeps the full reply.
+	// that ends inside its first tool call reports nothing (narration
+	// only), so reply is cleared and no assistant row is inserted. A
+	// turn with no tool call keeps the full reply.
 	if rec.quiet && err == nil {
-		if final := strings.TrimSpace(rec.client.LastFinalText()); final != "" {
-			reply = final
+		if final, ok := rec.client.LastFinalAnswer(); ok {
+			reply = strings.TrimSpace(final)
+		} else {
+			reply = ""
 		}
 	}
 	// Agent-status probe (E4): latch whether this turn's client

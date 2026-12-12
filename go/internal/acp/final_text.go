@@ -6,25 +6,39 @@ import "strings"
 // provider streams as ordinary agent_message_chunk items. Bun's quiet
 // routine settlement keeps the answer and drops the narration
 // (routine-quiet-runs.ts); the discriminator here is the last tool call:
-// everything before the most recent tool call is narration, everything
-// after it is the answer.
+// text before it is narration, text after it is the answer.
 //
-// Segments matter: providers emit tool_call (start) and tool_call_update
-// (status) frames, and a completion update can arrive after the answer
-// text (measured on device: the 11:00 routine answer carried the opening
-// narration because a late completion wiped it). Only a start — or an
-// update reporting pending/in_progress work — opens a new segment; a late
-// completion never erases text that already arrived.
+// Two details matter on real providers:
+//   - a tool call emits several frames (tool_call start, then
+//     tool_call_update status); only the first frame for a toolCallId
+//     opens a segment, so a repeated in-progress update mid-answer never
+//     truncates it;
+//   - a turn that ends inside its first tool call has no answer
+//     (narration only), and quiet settlement suppresses it instead of
+//     posting the narration.
+type finalTextSegment struct {
+	text      string
+	afterTool bool
+}
+
 type finalTextTracker struct {
-	full     strings.Builder
-	cur      strings.Builder
-	segments []string
+	full      strings.Builder
+	cur       strings.Builder
+	segments  []finalTextSegment
+	toolCalls int
+	seen      map[string]bool
 }
 
 func (t *finalTextTracker) reset() {
 	t.full.Reset()
 	t.cur.Reset()
 	t.segments = t.segments[:0]
+	t.toolCalls = 0
+	if t.seen == nil {
+		t.seen = map[string]bool{}
+	} else {
+		clear(t.seen)
+	}
 }
 
 func (t *finalTextTracker) message(text string) {
@@ -35,38 +49,59 @@ func (t *finalTextTracker) message(text string) {
 	t.cur.WriteString(text)
 }
 
-// toolCall records one tool call frame. kind is the ACP sessionUpdate
-// ("tool_call" for a start, "tool_call_update" for later status frames)
-// and status is the frame's status. Only a start or in-progress work
-// opens a new answer segment; completed/failed updates are ignored.
-func (t *finalTextTracker) toolCall(kind, status string) {
-	if kind == ToolCallSessionUpdate || status == "pending" || status == "in_progress" {
-		t.toolCallStart()
+// toolCall records one tool frame. kind is the ACP sessionUpdate
+// ("tool_call" for a start, "tool_call_update" for later status frames),
+// status is the frame status and id is the toolCallId. Completed/failed
+// frames are ignored, and a repeated frame for a seen id never opens a
+// second segment.
+func (t *finalTextTracker) toolCall(kind, status, id string) {
+	if kind != ToolCallSessionUpdate && status != "pending" && status != "in_progress" {
+		return
 	}
+	if id != "" {
+		if t.seen == nil {
+			t.seen = map[string]bool{}
+		}
+		if t.seen[id] {
+			return
+		}
+		t.seen[id] = true
+	}
+	t.toolCallStart()
 }
 
 // toolCallStart closes the current text segment: everything streamed so
 // far becomes narration and the next message chunk starts the answer.
 func (t *finalTextTracker) toolCallStart() {
-	if strings.TrimSpace(t.cur.String()) == "" {
-		t.cur.Reset()
-		return
+	if text := t.cur.String(); strings.TrimSpace(text) != "" {
+		t.segments = append(t.segments, finalTextSegment{text: text, afterTool: t.toolCalls > 0})
 	}
-	t.segments = append(t.segments, t.cur.String())
 	t.cur.Reset()
+	t.toolCalls++
 }
 
-// finalText returns the last non-empty segment after a tool call. It
-// falls back to the previous segment when the turn ended right after a
-// tool call, and to the full reply when the turn made no tool call.
-func (t *finalTextTracker) finalText() string {
+// answer returns the reply text after the last tool call and whether it
+// is a real answer. A segment that started before any tool call is
+// narration; a turn that ends inside its first tool call reports
+// nothing, like Bun's quiet settlement. A turn with no tool call keeps
+// the full reply.
+func (t *finalTextTracker) answer() (string, bool) {
 	if strings.TrimSpace(t.cur.String()) != "" {
-		return t.cur.String()
+		return t.cur.String(), true
+	}
+	if t.toolCalls == 0 {
+		full := t.full.String()
+		return full, strings.TrimSpace(full) != ""
 	}
 	for i := len(t.segments) - 1; i >= 0; i-- {
-		if strings.TrimSpace(t.segments[i]) != "" {
-			return t.segments[i]
+		segment := t.segments[i]
+		if strings.TrimSpace(segment.text) == "" {
+			continue
 		}
+		if segment.afterTool {
+			return segment.text, true
+		}
+		return "", false
 	}
-	return t.full.String()
+	return "", false
 }

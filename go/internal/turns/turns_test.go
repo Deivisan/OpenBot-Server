@@ -136,6 +136,15 @@ func runStubACP() {
 				continue
 			case "fail":
 				write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32000, "message": "stub failure"}})
+			case "narration-only":
+				// Narration, one tool call, then the turn ends: a quiet
+				// routine has no answer to persist (Bun suppresses it).
+				write(stubUpdate("Checking the calendar."))
+				write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{
+					"sessionUpdate": "tool_call", "toolCallId": "sh-1", "name": "bash",
+					"status": "pending", "rawInput": map[string]any{},
+				}}})
+				write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 			case "narration":
 				// Narration chunk, a tool call, then the final answer:
 				// the quiet turn must persist only the answer.
@@ -146,14 +155,14 @@ func runStubACP() {
 				}}})
 				write(stubUpdate("Running the helper."))
 				write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{
-					"sessionUpdate": "tool_call_update", "toolCallId": "sh-1", "name": "bash",
-					"status": "in_progress", "rawInput": map[string]any{},
+					"sessionUpdate": "tool_call", "toolCallId": "sh-2", "name": "bash",
+					"status": "pending", "rawInput": map[string]any{},
 				}}})
 				write(stubUpdate("The report."))
 				// A late completion for the same call arrives after the answer
 				// text; it must not wipe the answer (device 11:00 routine).
 				write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{
-					"sessionUpdate": "tool_call_update", "toolCallId": "sh-1", "name": "bash",
+					"sessionUpdate": "tool_call_update", "toolCallId": "sh-2", "name": "bash",
 					"status": "completed", "rawOutput": map[string]any{"output": "ok"},
 				}}})
 				write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
@@ -877,6 +886,23 @@ func TestQuietRoutineKeepsOnlyTheFinalAnswer(t *testing.T) {
 	itemType, _ := rows[0]["item_type"].(string)
 	if stored["text"] != "The report." || itemType != "routine_quiet_answer" {
 		t.Fatalf("persisted quiet answer = %v / %v", stored["text"], itemType)
+	}
+}
+
+func TestQuietRoutineNarrationOnlyPersistsNothing(t *testing.T) {
+	s, db := testStoreDB(t)
+	d, _ := newTestDriver(t, s, "narration-only")
+	reply, status, err := d.RunOnce(context.Background(), "a1", "th1", "routine instruction", RunOptions{Quiet: true, Routine: true})
+	if err != nil || status != StatusCompleted || reply != "" {
+		t.Fatalf("narration-only turn: reply=%q status=%q err=%v", reply, status, err)
+	}
+	rows, err := db.Query(context.Background(),
+		"SELECT message_id FROM projection_thread_messages WHERE thread_id = 'th1' AND author = 'assistant'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("assistant rows = %d, want 0 (narration suppressed)", len(rows))
 	}
 }
 
