@@ -3752,7 +3752,8 @@ mod tests {
             "{frame}"
         );
         assert_eq!(frame["payload"]["approval"]["kind"], "command", "{frame}");
-        assert_eq!(frame["payload"]["approval"]["command"], "Run ls", "{frame}");
+        // The tool call title rides `reason`; `command` is the raw input.
+        assert_eq!(frame["payload"]["approval"]["reason"], "Run ls", "{frame}");
     }
 
     #[tokio::test]
