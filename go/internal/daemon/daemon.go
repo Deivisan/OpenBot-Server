@@ -652,6 +652,18 @@ func New(cfg Config) (*Daemon, error) {
 		Channels: channelStore,
 		Files:    d.files,
 	})
+	// Baseline storage (storage-v1): usage/delete-file/clear over the
+	// projection tables + files store + host logs. Announcing it is
+	// what unhides the phone's Storage settings screen and the Library
+	// entry (the app gates both on storage-v1).
+	if announced := d.router.WithStorageBaseline(teamapi.StorageBaselineDeps{
+		Store:    d.sqlStore,
+		UserData: userData,
+		Files:    d.files,
+		LogPath:  os.Getenv("OPENBOT_HEADLESS_LOG"),
+	}); len(announced) > 0 {
+		d.logf("daemon: storage baseline attached: %v", announced)
+	}
 
 	// Workflows core (L5): SQLite store mirroring Bun migration 0046
 	// + paused; folders over the versioned JSON file. workflows-v1

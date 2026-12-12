@@ -225,13 +225,16 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   acrescenta build do hostd, dump de capabilities (userData/workdir
   temporários) e a régua `scripts/go-capability-coverage.py`. Lane nunca
   roda o gate completo: só teste focado na própria package.
-- **Estado Go medido (2026-12-12, HEAD `ee2d611`):** gate
-  `./scripts/go-gate.sh --full` **verde**, **255** anunciadas sem conta
+- **Estado Go medido (2026-12-12, storage-v1 incluído):** gate
+  `./scripts/go-gate.sh --full` **verde**, **256** anunciadas sem conta
   (+1 bridge-only), p9 **124/135 (91,9%)**, p10 **179/196 (91,3%)**;
   **264** com conta signed-in (`TestAccountCapsProofSignedInDaemonAnnouncesFive`
   rodado no HEAD; o antigo "266" era artefato de contagem;
   `crm-v1`/`email-v1`/`email-drafts-v1` ficam unannounced por
-  política). Faltam 14 no p10 com conta, classificadas por causa em
+  política). `storage-v1` implementado em 2026-12-12 (usage/delete-file/
+  clear, admin para mutações; scanner local, sem internet) — libera a tela
+  Armazenamento e a entrada Biblioteca no app. Faltam 14 no p10 com conta,
+  classificadas por causa em
   [`docs/go-parity-inventory.md`](docs/go-parity-inventory.md) §0
   (3 bloqueadas sem produtor, 5 fora de escopo, 1 ELECTRON-ONLY,
   5 de mídia gated por vendor/env). `agent-publish-v1` anuncia signed-in

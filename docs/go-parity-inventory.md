@@ -14,11 +14,13 @@ Re-measured with the gate ruler at this HEAD (dump built from the tree, temp use
 
 | Ruler | Value |
 |---|---|
-| Announced offline (dump) | **255** (+1 bridge-only `sync-v1`, +2 absent markers) |
+| Announced offline (dump) | **256** (+1 bridge-only `sync-v1`, +2 absent markers; +`storage-v1` on 2026-12-12) |
 | Announced signed-in (live shape) | **264** (`TestAccountCapsProofSignedInDaemonAnnouncesFive`, run at this HEAD) |
 | p9 coverage (Bun-proposed 135) | **124/135 = 91.9%**, missing 11 |
 | p10 coverage offline (196) | **179/196 = 91.3%**, missing **17** |
 | p10 coverage signed-in | **182/196 = 92.9%**, missing **14** (`agent-publish-v1`, `context-usage-v1`, `conversation-delta-item-type-v1` announce signed-in) |
+
+**2026-12-12 — storage-v1 implemented (the last interesting server-mode gap).** A device screen audit found the main screens healthy (Home, Agenda, Workflows, Store, Usage, Members: all loaded with real data, zero failed requests), while the Storage settings screen and the Library drawer entry were absent because the app gates both on `storage-v1` and the Go host served only the storage extras (`storage-disk-v1`, `storage-user-files-v1`, `storage-channel-v1`). The baseline is now implemented (`go/internal/teamapi/storage_baseline.go`): `POST /v1/storage/usage` scans agent workspaces, projection attachments/generated files, the database (chats), downloads, caches and logs, with real per-agent/per-conversation rows and a file list; `delete-file` and `clear` are admin-only and restricted to the contract's clearable categories (logs/caches; the active host log is truncated, rotated files removed). The response was validated against the fork's `decodeStorageUsage` before shipping. On the virtual display the Storage screen loads (1.0 GB used across 8 agents, 332.9 GB free) and the Library entry reappears. The p10 missing list is unchanged (storage-v1 is baseline, not one of the Bun-proposed 196); extras grew to 80. Remaining gaps are the same 14: 3 blocked without a producer, 5 owner-declined, 1 ELECTRON-ONLY, 5 media gated by vendor/env; `agent-publish-v1` stays PARTIAL (publish/unpublish need a remote Publisher).
 
 The 14 remaining strings, grouped by cause (none announced without a source):
 
