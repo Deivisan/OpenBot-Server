@@ -141,13 +141,21 @@ func runStubACP() {
 				// the quiet turn must persist only the answer.
 				write(stubUpdate("I'll start by checking the workspace."))
 				write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{
-					"sessionUpdate": "tool_call_update", "toolCallId": "todo-1", "name": "todowrite",
-					"status": "in_progress", "rawInput": map[string]any{"todos": []any{
-						map[string]any{"content": "Check", "status": "pending"},
-						map[string]any{"content": "Report", "status": "pending"},
-					}},
+					"sessionUpdate": "tool_call", "toolCallId": "sh-1", "name": "bash",
+					"status": "pending", "rawInput": map[string]any{},
+				}}})
+				write(stubUpdate("Running the helper."))
+				write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{
+					"sessionUpdate": "tool_call_update", "toolCallId": "sh-1", "name": "bash",
+					"status": "in_progress", "rawInput": map[string]any{},
 				}}})
 				write(stubUpdate("The report."))
+				// A late completion for the same call arrives after the answer
+				// text; it must not wipe the answer (device 11:00 routine).
+				write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{
+					"sessionUpdate": "tool_call_update", "toolCallId": "sh-1", "name": "bash",
+					"status": "completed", "rawOutput": map[string]any{"output": "ok"},
+				}}})
 				write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 			default:
 				text := stubPromptText(msg)

@@ -564,7 +564,7 @@ func (c *Client) handleSessionUpdate(params json.RawMessage) {
 	}
 	if upd, ok := ParseToolCallUpdate(params); ok {
 		c.mu.Lock()
-		c.finalText.toolCall()
+		c.finalText.toolCall(upd.UpdateKind, upd.Status)
 		c.mu.Unlock()
 		c.forwardToolCallUpdate(upd)
 	}
