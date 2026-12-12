@@ -27,8 +27,10 @@ import (
 // connector writes them). Stop states (limit/credits) are not produced
 // because credits are never spent by this host.
 //
-// Announcement unlocks the phone's Google Apps settings screen, which
-// is gated on google-apps-usage-v1.
+// Announcement is required for the phone's Google Apps settings screen
+// (the app gates the row on google-apps-usage-v1 and additionally hides
+// it until googleAppsCharged(month), i.e. 2027-04, when Google app calls
+// start being charged).
 
 // GoogleAppsUsageCapability is the google-apps-usage-v1 capability.
 const GoogleAppsUsageCapability = "google-apps-usage-v1"
