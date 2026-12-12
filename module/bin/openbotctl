@@ -17,7 +17,6 @@ set -u
 MODDIR=$(cd "${0%/*}/.." 2>/dev/null && pwd)
 [ -n "$MODDIR" ] || MODDIR=/data/adb/modules/OpenBot
 STATE=${OPENBOT_MODULE_STATE:-/data/adb/openbot}
-VERSION=0.0.2
 ARCH=${ARCH_ROOT:-/data/arch}
 ENTER=${OPENBOT_HEADLESS_ENTRY:-/usr/local/bin/openbot-headless}
 MODLOG=$STATE/module.log
@@ -281,7 +280,9 @@ cmd_autostart() {
 }
 
 cmd_diag() {
-  echo "OpenBot Android Server $VERSION"
+  local version
+  version=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n 1)
+  echo "OpenBot Android Server ${version:-unknown}"
   echo "módulo : $MODDIR"
   echo "estado : $STATE"
   echo "data   : $(date '+%F %T')"
@@ -333,6 +334,9 @@ case "${1:-status}" in
   autostart) shift || true; cmd_autostart "${1:-}" ;;
   selftest) cmd_selftest ;;
   diag) cmd_diag ;;
-  version) echo "OpenBot Android Server $VERSION" ;;
+  version)
+    version=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n 1)
+    echo "OpenBot Android Server ${version:-unknown}"
+    ;;
   *) echo "uso: openbotctl status [--json]|on|off|restart|logs [n] [--json]|autostart [on|off]|action|selftest|diag|version" >&2; exit 1 ;;
 esac

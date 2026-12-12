@@ -1,10 +1,10 @@
-#!/system/bin/sh
+#!/bin/sh
 # openbot-host-mode {rust|bun|status} — escolhe qual host serve o OpenBot.
 #   rust: openbot-headlessd — host padrao entregue por este repo; serve o caminho
 #         remoto completo do app (Signal/WebRTC/auth/RPC/files) e o control socket
 #   bun : packages/server-headless da branch 0850 — referencia de protocolo e rollback
 #
-# Funciona dentro do chroot Arch e tambem do lado Android (detecta /data/arch).
+# Funciona dentro do chroot Arch e, com `sh`, do lado Android (detecta /data/arch).
 # OPENBOT_ROOT=<dir> troca a raiz (usado pelo gate no PC); OPENBOT_HOST_MODE_NO_RESTART=1
 # cria/escolhe o conf sem reiniciar o host.
 
@@ -28,6 +28,7 @@ RUST_LINE='OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd'
 # demand — before this, `openbot-host-mode rust` failed with "sem rust.conf" on a
 # fresh install because the repo shipped neither file.
 ensure_confs() {
+  umask 077
   live="$R/etc/openbot-headless.conf"
   seed="$live"
   [ -f "$seed" ] || seed="$R/etc/openbot-headless.conf.example"
@@ -36,25 +37,38 @@ ensure_confs() {
   # from duplicating it (the live conf is a symlink to one of them).
   for m in rust bun; do
     target="$R/etc/openbot-headless-$m.conf"
-    [ -f "$target" ] && continue
-    { [ -f "$seed" ] && grep -v '^OPENBOT_HEADLESS_HOST_BIN=' "$seed"; } >"$target" 2>/dev/null || : >"$target"
-    [ "$m" = rust ] && printf '%s\n' "$RUST_LINE" >>"$target"
+    if [ ! -f "$target" ]; then
+      if [ -f "$seed" ]; then
+        grep -v '^OPENBOT_HEADLESS_HOST_BIN=' "$seed" >"$target" || [ "$?" -eq 1 ] || return 1
+      else
+        : >"$target" || return 1
+      fi
+      [ "$m" = rust ] && { printf '\n%s\n' "$RUST_LINE" >>"$target" || return 1; }
+    fi
+    if [ "$m" = rust ]; then
+      # Existing installs that never chose a value get the lazy ACP
+      # defaults; an explicit WARMUP/IDLE setting is never overridden.
+      grep -Eq '^[[:space:]]*(export[[:space:]]+)?OPENBOT_HEADLESS_WARMUP=' "$target" ||
+        printf '%s\n' 'OPENBOT_HEADLESS_WARMUP=0' >>"$target" || return 1
+      grep -Eq '^[[:space:]]*(export[[:space:]]+)?OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S=' "$target" ||
+        printf '%s\n' 'OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S=900' >>"$target" || return 1
+    fi
   done
   return 0
 }
 
-MODE="$1"
+MODE=${1:-}
 case "$MODE" in
   rust|bun)
     mkdir -p "$R/etc" 2>/dev/null || true
     ensure_confs || { echo "nao consegui criar /etc/openbot-headless-$MODE.conf"; exit 1; }
-    # Absolute target under the same root: with /data/arch (Android side) a
-    # plain /etc/... target would dangle.
-    ln -sf "$R/etc/openbot-headless-$MODE.conf" "$CONF"
+    # Resolve relative to /etc so the same link works from outside and
+    # inside the chroot, and when the image is mounted anywhere else.
+    ln -sf "openbot-headless-$MODE.conf" "$CONF" || exit 1
     echo "modo: $MODE"
     if [ "${OPENBOT_HOST_MODE_NO_RESTART:-0}" = 1 ]; then exit 0; fi
-    $ENTRY restart 2>&1 | tail -4
-    $ENTRY status 2>&1 | head -8
+    $ENTRY restart || exit $?
+    $ENTRY status
     ;;
   status)
     echo "conf -> $(readlink "$CONF" 2>/dev/null || echo 'arquivo regular')"

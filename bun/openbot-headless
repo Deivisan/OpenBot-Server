@@ -2,8 +2,8 @@
 # openbot-headless — ciclo de vida do host OpenBot em Bun, dentro do chroot.
 #
 # O host headless é o runtime PADRÃO do OpenBot no rodin: o app fala WebRTC com
-# este processo (register -> ticket -> Signal -> DataChannels) e o Electron fica
-# como fallback (`OPENBOT_SERVER=electron`).
+# este processo (register -> ticket -> Signal -> DataChannels). Rust é o host
+# do produto; Bun é o fallback sem Electron.
 #
 # Uso:
 #   openbot-headless start|stop|restart|status [--json]|metrics [--json]
@@ -33,7 +33,10 @@ CPU_CACHE=$RUNDIR/cpu.cache
 STATUS_CACHE=$RUNDIR/status.cache
 PERSIST=${OPENBOT_PERSIST_DIR:-/mnt/data-android/adb/openbot}
 MANUAL_STOP=$PERSIST/manual-stop
-LEGACY_MANUAL_STOP=/run/openbot-up.manual-stop
+# The old marker belongs only to the original global runtime. Portable
+# test/chroot instances must neither read nor remove a different host's stop.
+LEGACY_MANUAL_STOP=$RUNDIR/openbot-up.manual-stop
+[ "$RUNDIR" != /run/openbot-headless ] || LEGACY_MANUAL_STOP=/run/openbot-up.manual-stop
 SERVICE_USER=${OPENBOT_SERVICE_USER:-openbot}
 SERVICE_HOME=/var/lib/$SERVICE_USER
 USER_DATA=${OPENBOT_HEADLESS_USER_DATA:-$SERVICE_HOME/.config/OpenBot}
@@ -179,10 +182,10 @@ socket_status() { # key=value da control socket
   local out
   # Two short attempts beat one 4 s attempt: a busy event loop (turn, SQLite, burst of
   # events) usually answers on the second try, and a real hang still costs the same ~4 s.
-  out=$(curl -sS --max-time 2 --unix-socket "$SOCKET" http://openbot/v1/status 2>/dev/null) &&
+  out=$(curl -fsS --max-time 2 --unix-socket "$SOCKET" http://openbot/v1/status 2>/dev/null) &&
     [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
   sleep 0.3
-  out=$(curl -sS --max-time 2 --unix-socket "$SOCKET" http://openbot/v1/status 2>/dev/null) &&
+  out=$(curl -fsS --max-time 2 --unix-socket "$SOCKET" http://openbot/v1/status 2>/dev/null) &&
     [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
   return 1
 }
@@ -221,6 +224,10 @@ cmd_start() {
     echo "já está rodando (pid $pid)"
     cmd_status_short
     return 0
+  fi
+  if [ ! -d "$WORKDIR" ]; then
+    echo "openbot-headless: workdir não existe: $WORKDIR" >&2
+    return 1
   fi
   if [ -n "$HOST_BIN" ]; then
     [ -x "$HOST_BIN" ] || { echo "openbot-headless: HOST_BIN não é executável: $HOST_BIN" >&2; return 1; }
@@ -280,8 +287,20 @@ cmd_start() {
   # The fork picks the newest opencode build unless this is set; forward it so a pinned
   # agent version survives a restart instead of silently upgrading (or breaking).
   [ -n "${OPENBOT_OPENCODE_PATH:-}" ] && host_env+=("OPENBOT_OPENCODE_PATH=$OPENBOT_OPENCODE_PATH")
-  [ -n "${OPENBOT_HEADLESS_PUBLISH:-}" ] && host_env+=("OPENBOT_HEADLESS_PUBLISH=$OPENBOT_HEADLESS_PUBLISH")
-  [ -n "${OPENBOT_HEADLESS_SIGNAL:-}" ] && host_env+=("OPENBOT_HEADLESS_SIGNAL=$OPENBOT_HEADLESS_SIGNAL")
+  # A server on a phone is meant to be reachable by the app. Publish (and
+  # hold the Signal socket) as soon as the host has an account session,
+  # unless the config/export decided explicitly. Signed out stays local-only,
+  # so a fresh install does not retry the account API forever.
+  publish=${OPENBOT_HEADLESS_PUBLISH:-}
+  signal=${OPENBOT_HEADLESS_SIGNAL:-}
+  if [ -z "${OPENBOT_HEADLESS_PUBLISH+x}" ] && [ -r "$USER_DATA/openbot-central-auth-v1.bin" ]; then
+    publish=1
+    [ -n "${OPENBOT_HEADLESS_SIGNAL+x}" ] || signal=1
+  fi
+  [ -n "$publish" ] && host_env+=("OPENBOT_HEADLESS_PUBLISH=$publish")
+  [ -n "$signal" ] && host_env+=("OPENBOT_HEADLESS_SIGNAL=$signal")
+  [ -n "${OPENBOT_AUTH_API_URL:-}" ] && host_env+=("OPENBOT_AUTH_API_URL=$OPENBOT_AUTH_API_URL")
+  [ -n "${OPENBOT_HEADLESS_UPDATE_CHECK:-}" ] && host_env+=("OPENBOT_HEADLESS_UPDATE_CHECK=$OPENBOT_HEADLESS_UPDATE_CHECK")
   [ -n "${OPENBOT_HEADLESS_DEBUG_FRAMES:-}" ] && host_env+=("OPENBOT_HEADLESS_DEBUG_FRAMES=$OPENBOT_HEADLESS_DEBUG_FRAMES")
   # The Rust host skips the boot warm-up when this is 0 (tree stays ~1 MB until
   # the first turn); forward it so the conf value reaches the host.
@@ -370,7 +389,7 @@ cmd_status_short() {
 }
 
 status_pairs() {
-  local pid phase=offline account= email= server= remote= remote_signal= remote_peers= message= version= started= rss= threads= cpu= host_kb= host_impl= model= turn_limit= agent_state= bun_rss= total_rss= stale=0
+  local pid phase=offline account= email= server= remote= remote_signal= remote_peers= message= version= started= rss= threads= cpu= host_kb= host_impl= model= turn_limit= agent_state= bun_rss= total_rss= stale=0 control_ok=0
   if pid=$(bun_pid); then
     phase=running
     local stats rss_kb cpu_pct host_kb
@@ -385,6 +404,7 @@ status_pairs() {
     local raw
     raw=$(socket_status 2>/dev/null) || raw=""
     if [ -n "$raw" ]; then
+      control_ok=1
       printf '%s\n' "$raw" >"$STATUS_CACHE.$$" 2>/dev/null &&
         mv -f "$STATUS_CACHE.$$" "$STATUS_CACHE" 2>/dev/null
     elif [ -r "$STATUS_CACHE" ]; then
@@ -468,6 +488,7 @@ print(owner.get("email",""))
   printf 'remote_peers=%s\n' "$remote_peers"
   printf 'loopback=%s\n' "$remote"
   printf 'stale=%s\n' "$stale"
+  printf 'control_ok=%s\n' "$control_ok"
   printf 'message=%s\n' "$message"
   printf 'version=%s\n' "$version"
   printf 'uptime_s=%s\n' "${started:-0}"

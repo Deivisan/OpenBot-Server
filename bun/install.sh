@@ -14,6 +14,8 @@ bin=$here/bin/openbot-headless
 [ -f "$bin" ] || bin=$here/openbot-headless
 conf=$here/etc/openbot-headless.conf.example
 [ -f "$conf" ] || conf=$here/openbot-headless.conf.example
+mode_bin=$here/openbot-host-mode
+[ -f "$mode_bin" ] || mode_bin=$here/../scripts/openbot-host-mode
 
 version=$(cat "$here/VERSION" 2>/dev/null || true)
 if [ -z "$version" ] && [ -f "$here/../module/module.prop" ]; then
@@ -26,29 +28,43 @@ if [ -z "$root" ]; then
 fi
 
 install -Dm755 "$bin" "$root/usr/local/bin/openbot-headless"
+[ ! -f "$mode_bin" ] || install -Dm755 "$mode_bin" "$root/usr/local/bin/openbot-host-mode"
+fresh_conf=0
 if [ ! -f "$root/etc/openbot-headless.conf" ] && [ -f "$conf" ]; then
   install -Dm644 "$conf" "$root/etc/openbot-headless.conf"
+  fresh_conf=1
 fi
 
-# Rust é o host que este repo entrega. Semeia os dois confs de modo e aponta o
-# conf vivo para rust quando o daemon está instalado, para que
-# `openbot-host-mode rust|bun` funcione num aparelho novo (antes ele respondia
-# "sem rust.conf": o repo não trazia nenhum dos dois arquivos).
+# Seed both modes, but change the live mode only on a fresh install.
+# An existing regular file may intentionally select a different host.
 live="$root/etc/openbot-headless.conf"
+bun_conf="$root/etc/openbot-headless-bun.conf"
+rust_conf="$root/etc/openbot-headless-rust.conf"
 if [ -f "$live" ] && [ ! -L "$live" ]; then
-  bun_conf="$root/etc/openbot-headless-bun.conf"
-  rust_conf="$root/etc/openbot-headless-rust.conf"
-  grep -v '^OPENBOT_HEADLESS_HOST_BIN=' "$live" >"$bun_conf" 2>/dev/null || : >"$bun_conf"
+  umask 077
+  if [ ! -f "$bun_conf" ]; then
+    grep -v '^OPENBOT_HEADLESS_HOST_BIN=' "$live" >"$bun_conf" || [ "$?" -eq 1 ]
+  fi
   if [ ! -f "$rust_conf" ]; then
     cat "$bun_conf" >"$rust_conf"
-    printf '%s\n' 'OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd' >>"$rust_conf"
+    printf '\n%s\n' 'OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd' >>"$rust_conf"
   fi
-  if [ -x "$root/usr/local/bin/openbot-headlessd" ] || [ -x /usr/local/bin/openbot-headlessd ]; then
-    ln -sf "$rust_conf" "$live"
+  if [ "$fresh_conf" = 1 ] && [ -x "$root/usr/local/bin/openbot-headlessd" ]; then
+    ln -sf openbot-headless-rust.conf "$live"
     mode="rust"
-  else
-    mode="bun até instalar /usr/local/bin/openbot-headlessd"
+  elif [ "$fresh_conf" = 1 ]; then
+    mode="bun; use openbot-host-mode rust depois de instalar o daemon"
   fi
+fi
+# Never keep an idle ACP resident without an explicit choice; existing
+# WARMUP/IDLE settings are left untouched. Runs for an existing symlinked
+# install too (live -> rust.conf), not only for a regular file.
+if [ -f "$rust_conf" ]; then
+  umask 077
+  grep -Eq '^[[:space:]]*(export[[:space:]]+)?OPENBOT_HEADLESS_WARMUP=' "$rust_conf" ||
+    printf '%s\n' 'OPENBOT_HEADLESS_WARMUP=0' >>"$rust_conf"
+  grep -Eq '^[[:space:]]*(export[[:space:]]+)?OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S=' "$rust_conf" ||
+    printf '%s\n' 'OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S=900' >>"$rust_conf"
 fi
 
 echo "openbot-headless ${version:-?} instalado em $root/usr/local/bin/openbot-headless"

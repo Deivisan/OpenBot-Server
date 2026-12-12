@@ -84,7 +84,7 @@ hm=$(mktemp -d)
 mkdir -p "$hm/etc"
 printf '%s\n' '# base' 'OPENBOT_HEADLESS_WORKDIR=/opt/openbot' >"$hm/etc/openbot-headless.conf"
 if OPENBOT_ROOT="$hm" OPENBOT_HOST_MODE_NO_RESTART=1 sh "$ROOT/scripts/openbot-host-mode" rust >/dev/null 2>&1 \
-  && [ "$(readlink "$hm/etc/openbot-headless.conf")" = "$hm/etc/openbot-headless-rust.conf" ] \
+  && [ "$(readlink "$hm/etc/openbot-headless.conf")" = "openbot-headless-rust.conf" ] \
   && grep -q '^OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd$' "$hm/etc/openbot-headless-rust.conf" \
   && ! grep -q '^OPENBOT_HEADLESS_HOST_BIN=' "$hm/etc/openbot-headless-bun.conf" \
   && grep -q '^OPENBOT_HEADLESS_WORKDIR=/opt/openbot$' "$hm/etc/openbot-headless-rust.conf"; then
@@ -93,13 +93,20 @@ else
   no "host mode rust não produziu o estado esperado"
 fi
 if OPENBOT_ROOT="$hm" OPENBOT_HOST_MODE_NO_RESTART=1 sh "$ROOT/scripts/openbot-host-mode" bun >/dev/null 2>&1 \
-  && [ "$(readlink "$hm/etc/openbot-headless.conf")" = "$hm/etc/openbot-headless-bun.conf" ] \
+  && [ "$(readlink "$hm/etc/openbot-headless.conf")" = "openbot-headless-bun.conf" ] \
   && grep -q '^OPENBOT_HEADLESS_HOST_BIN=' "$hm/etc/openbot-headless-rust.conf"; then
   ok "bun troca só o symlink (rust.conf preservado)"
 else
   no "host mode bun não trocou o symlink"
 fi
 rm -rf "$hm"
+
+step "instalação e watchdog Android (raiz simulada)"
+if sh "$ROOT/scripts/test-android-host.sh"; then
+  ok "bundle de instalação e watchdog"
+else
+  no "bundle de instalação ou watchdog"
+fi
 
 step "rust build"
 if (cd "$RUST" && cargo build --release --bins --examples >/dev/null 2>&1); then ok "cargo build --release --bins --examples"; else no "cargo build --release --bins --examples"; fi

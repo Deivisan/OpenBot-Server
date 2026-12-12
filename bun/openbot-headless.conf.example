@@ -1,12 +1,20 @@
-# openbot-headless 0.0.2 — overrides (descomente o que precisar)
+# openbot-headless — optional per-install overrides
 # OPENBOT_HEADLESS_WORKDIR=/opt/openbot
 # OPENBOT_HEADLESS_BUN=/var/lib/openbot/.config/OpenBot/provider-runtimes/bun/linux-arm64/1.4.5/bin/bun
 # Host padrao: o Rust. Sem a linha abaixo, o controller sobe o host Bun.
 # OPENBOT_HEADLESS_HOST_BIN=/usr/local/bin/openbot-headlessd
-# Sem aquecimento do agente no boot (a arvore fica ~1 MB ate o primeiro turno):
+# Fresh Rust installer defaults: start ACP on demand and release it after 15 min.
+# Uncomment to override or to enable the same behavior in an existing install.
 # OPENBOT_HEADLESS_WARMUP=0
-# Desligar o agente apos N segundos sem turno (opt-in; sem a linha, nunca desliga sozinho):
 # OPENBOT_HEADLESS_AGENT_IDLE_TIMEOUT_S=900
+# Absolute ACP executable visible and executable by the chroot service user:
+# OPENBOT_HEADLESS_ACP_BIN=/usr/local/bin/opencode
+# Publish to the account automatically when the host has a session
+# (default; set 0 to keep it local-only). SIGNAL is implied unless set.
+# OPENBOT_HEADLESS_PUBLISH=1
+# OPENBOT_HEADLESS_SIGNAL=1
+# Optional account control-plane origin; this is not a Signal/WebRTC URL:
+# OPENBOT_AUTH_API_URL=https://api.openbot.run
 # OPENBOT_HEADLESS_MODEL=opencode/deepseek-v4.1-flash-free
 # OPENBOT_HEADLESS_USER_DATA=/var/lib/openbot/.config/OpenBot
 # OPENBOT_HEADLESS_LOG=/var/lib/openbot/openbot-headless.log

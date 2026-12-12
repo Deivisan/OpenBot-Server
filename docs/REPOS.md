@@ -12,10 +12,10 @@ contêm código de servidor.
 
 1. **Uma fonte de verdade por artefato.** O módulo/controller/Rust só mudam aqui; o host
    Bun só muda no fork. Nada é copiado de um para o outro.
-2. **O fork segue o upstream, não o contrário.** A branch de trabalho é
-   `headless-server-mode-0850`; ela é rebaseada/mergeada em cima de `upstream/main`
-   periodicamente (último sync: `upstream/main` @ `f0e05f8ef1`, 94 commits depois de
-   v0.85.0, merge `78844db8ce`).
+2. **Follow official releases without mixing histories.** The fork's
+   `headless-server-mode-0850` branch and the official desktop checkout have
+   separate lifecycles. After an upstream history rewrite, compare the official
+   release tag, the historical fork base and the current contract separately.
 3. **O produto consome o fork por caminho.** `OPENBOT_HEADLESS_WORKDIR` aponta para a
    árvore do fork no aparelho (`/opt/openbot`). Não há submódulo: o módulo instala a
    árvore, e o host Bun roda de lá.
@@ -29,12 +29,11 @@ contêm código de servidor.
   host Rust, host de referência), `go` (host Go divergente, pausado em
   2026-12-09, sem decisão de merge/arquivamento), `bun`, `main` e tópicos.
   Tags `v0.0.2-rust` … `v0.0.4-rust`. Versão de referência do host Rust:
-  **0.0.5** (workspace Cargo); `module/module.prop` ainda 0.0.3 e artefatos
-  publicados 0.0.4 (drift conhecido até o release). CI: 3/8 crates verdes no
-  Actions por partes, 6/8 `cargo check` no review, resto no PC do dono —
-  nenhum gate afirmado verde no HEAD atual.
-- Fork: branch de trabalho `headless-server-mode-0850` @ `7ca17a9b41`, sincronizada com
-  `upstream/main` @ `f0e05f8ef1` (2026-12-07). As branches `headless-server-mode` e
+  **0.0.5** (Cargo and `module/module.prop`). A local 0.0.5 package does not
+  change the published 0.0.4 tag or establish remote CI status.
+- Fork test pin: `headless-server-mode-0850` @ `7ca17a9b41`, based on
+  `f0e05f8ef1` (2026-12-07). This is a frozen fixture, not the branch tip.
+  As branches `headless-server-mode` e
   `headless-server-mode-0813` são histórico antigo (a `-0813` é ancestral da atual; a sem
   sufixo **não** é — tem commits próprios).
 
@@ -44,9 +43,11 @@ O fork é **pinado por commit**, não por "última versão": `7ca17a9b41` (2026-
 subir o pin:
 
 ```sh
-scripts/check-host-sync.sh --json          # estado atual (ahead/behind, overlay, drift)
-git -C ~/Projetos/openbot merge upstream/main
+scripts/check-host-sync.sh --json          # estado atual (base, ahead/behind, overlay, drift)
+# Review history and contract changes before attempting any merge.
 scripts/check-host-sync.sh --repo ~/Projetos/openbot
+# After an upstream rewrite, measure against the branch's actual base:
+scripts/check-host-sync.sh --repo ~/Projetos/openbot --base v0.87.0
 ```
 
 O script falha (exit 1) se o fork tocar **qualquer arquivo do upstream** — só
@@ -62,7 +63,20 @@ então as medições feitas contra o pin continuam válidas. O pin **não** muda
 é a base das medições; o checkout à frente só registra que o fork andou sem tocar
 os contratos.
 
-O logo do resultado: `ahead=12, behind=0, overlay=18 arquivos, foreign=0`.
+**Upstream rewrite (2026-12-12):** the official v0.88.0 release is `2c2216a71a`
+and official main was `e2eeafc706`. The old fork uses the previous history;
+its 0.87 branch tip and a 0.88 sync candidate are not substitutes for the
+pin. Keep official tags under `refs/tags/upstream/` locally when names
+collide; do not force-update the fork's existing tags. An overlay audit
+against rewritten main does not distinguish inherited files from fork
+edits. Audit the original overlay against its known historical base first.
+`check-host-sync.sh` now auto-detects this: when `upstream/main` is not an
+ancestor of the branch, it measures against the branch's nearest release tag
+(`--base` overrides) and reports the real overlay instead of thousands of
+false foreign files. The fork tip still has two type-only edits to upstream
+files (`src/backend/browser-cdp.ts`, `src/backend/browser-host.ts`); they are
+real drift and need a fork decision. `changelog.d/` additions are additive
+and allowed by the check.
 
 ## Se você procurar "openbot" no GitHub
 

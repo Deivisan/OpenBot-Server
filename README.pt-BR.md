@@ -196,17 +196,32 @@ externo (`opencode`). Ordem completa de build/validação, com pin de commit:
 
 ### A. Celular como servidor, com painel
 
+Há dois artefatos: o ZIP do KernelSU (painel) e o pacote do chroot (host +
+controller). Para empacotar localmente, veja
+[`docs/android-arm64-validation.md`](docs/android-arm64-validation.md).
+
 ```sh
-# dentro do chroot/distro que você usa (como root)
+# no PC, com o binário AArch64 já compilado
+sh scripts/package-android.sh rust/openbot-headlessd/target/aarch64-unknown-linux-musl/release/openbot-headlessd ./dist
+# dentro do chroot Arch (como root)
+tar -xzf openbot-server-0.0.5-android-aarch64.tar.gz
+cd openbot-server-0.0.5-android-aarch64 && sh install.sh   # daemon + controller + seletor
+openbot-host-mode status
+openbot-headless start
+openbot-headless status --json
+# instale o ZIP do KernelSU separadamente (pelo gerenciador de módulos)
+sh /data/adb/modules/OpenBot/bin/openui.sh
+```
+
+Ou compile no chroot:
+
+```sh
 git clone -b rust https://github.com/Deivisan/OpenBot-Server
 cd OpenBot-Server
-sh bun/install.sh          # só controller/painel — não é host Bun
 (cd rust/openbot-headlessd && cargo build --release && sudo sh install.sh)
-openbot-host-mode rust
 openbot-headless start
 openbot-headless status --json
 (cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
-sh /data/adb/modules/OpenBot/bin/openui.sh
 ```
 
 ### B. Celular/desktop como servidor, sem painel
@@ -214,9 +229,7 @@ sh /data/adb/modules/OpenBot/bin/openui.sh
 ```sh
 git clone -b rust https://github.com/Deivisan/OpenBot-Server
 cd OpenBot-Server
-sh bun/install.sh
 (cd rust/openbot-headlessd && cargo build --release && sudo sh install.sh)
-openbot-host-mode rust
 openbot-headless start
 openbot-headless status --json
 ```

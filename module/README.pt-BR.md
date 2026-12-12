@@ -74,10 +74,10 @@ O host padrão é o `openbot-headlessd` em Rust que este repositório entrega
 `bun` é o rollback — o `packages/server-headless` do fork, mantido como
 referência de protocolo (ver [`../docs/REPOS.md`](../docs/REPOS.md)).
 
-O `bun/install.sh` cria `/etc/openbot-headless-rust.conf` e
-`/etc/openbot-headless-bun.conf` e aponta o conf vivo para rust assim que
-`/usr/local/bin/openbot-headlessd` existe; o `openbot-host-mode` também cria os
-dois sob demanda, então a troca nunca responde "sem rust.conf" num aparelho novo.
+O pacote do chroot cria `/etc/openbot-headless-rust.conf` e
+`/etc/openbot-headless-bun.conf` e seleciona Rust em uma instalação nova.
+Atualizações preservam o modo ativo. O ZIP do KernelSU não contém o
+runtime do chroot. Veja [empacotamento e validação](../docs/android-arm64-validation.md).
 
 ## Estado
 

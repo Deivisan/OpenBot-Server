@@ -205,20 +205,32 @@ order, including the commit pin: [`docs/compile-handoff.md`](docs/compile-handof
 
 ### A. Phone as the server, with the panel
 
+Two artifacts: the KernelSU ZIP (panel) and the chroot bundle (host +
+controller). To package locally, see
+[`docs/android-arm64-validation.md`](docs/android-arm64-validation.md).
+
 ```sh
-# inside the chroot/distro you use (as root)
-git clone -b rust https://github.com/Deivisan/OpenBot-Server
-cd OpenBot-Server
-sh bun/install.sh          # installs the controller/panel plumbing only — not a Bun host
-(cd rust/openbot-headlessd && cargo build --release && sudo sh install.sh)
-openbot-host-mode rust     # select the Rust host (the default when installed)
+# on the PC, with the AArch64 binary already built
+sh scripts/package-android.sh rust/openbot-headlessd/target/aarch64-unknown-linux-musl/release/openbot-headlessd ./dist
+# inside the Arch chroot (as root)
+tar -xzf openbot-server-0.0.5-android-aarch64.tar.gz
+cd openbot-server-0.0.5-android-aarch64 && sh install.sh   # daemon + controller + mode switch
+openbot-host-mode status
 openbot-headless start
 openbot-headless status --json
-
-# the KernelSU module (build the zip from inside module/, so module.prop is at the zip root)
-(cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
-# install the zip, reboot, open the panel:
+# install the KernelSU ZIP separately (through the module manager)
 sh /data/adb/modules/OpenBot/bin/openui.sh
+```
+
+Or build inside the chroot:
+
+```sh
+git clone -b rust https://github.com/Deivisan/OpenBot-Server
+cd OpenBot-Server
+(cd rust/openbot-headlessd && cargo build --release && sudo sh install.sh)
+openbot-headless start
+openbot-headless status --json
+(cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
 ```
 
 `install.sh` in `rust/openbot-headlessd/` installs the built
