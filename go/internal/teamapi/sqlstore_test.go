@@ -499,3 +499,38 @@ func TestSQLStoreUTF16WireLimits(t *testing.T) {
 		t.Fatalf("pin thread title = %s, want 60 emoji (120 units)", got)
 	}
 }
+
+func TestUpdateAgentPreview(t *testing.T) {
+	s, db := sqlStoreFixture(t)
+	ctx := context.Background()
+	seed := `{"id":"a1","name":"Rodin","threadId":"th1","preview":"old","avatarSeed":"seed"}`
+	if _, err := db.Exec(ctx, "UPDATE projection_agents SET agent_json = ? WHERE agent_id = 'a1'", seed); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", 179) + "\U0001F600"
+	raw, err := s.UpdateAgentPreview(ctx, "a1", long)
+	if err != nil {
+		t.Fatalf("UpdateAgentPreview: %v", err)
+	}
+	var agent map[string]any
+	if err := json.Unmarshal(raw, &agent); err != nil {
+		t.Fatal(err)
+	}
+	preview, _ := agent["preview"].(string)
+	if got := utf16Len(preview); got != 179 {
+		t.Fatalf("preview units = %d, want 179 (a 181-unit input loses the lone surrogate)", got)
+	}
+	if agent["name"] != "Rodin" || agent["avatarSeed"] != "seed" || agent["threadId"] != "th1" {
+		t.Fatalf("other fields changed: %v", agent)
+	}
+	if updated, _ := agent["updatedAt"].(string); updated == "" {
+		t.Fatal("updatedAt not bumped")
+	}
+	stored, found, err := s.Agent(ctx, "a1")
+	if err != nil || !found || !strings.Contains(string(stored), `"preview":"`+strings.Repeat("x", 179)+`"`) {
+		t.Fatalf("stored preview = %s (found=%v err=%v)", stored, found, err)
+	}
+	if _, err := s.UpdateAgentPreview(ctx, "unknown", "x"); err != ErrAgentNotFound {
+		t.Fatalf("unknown agent error = %v, want ErrAgentNotFound", err)
+	}
+}

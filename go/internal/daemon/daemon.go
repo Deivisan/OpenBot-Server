@@ -852,6 +852,7 @@ func New(cfg Config) (*Daemon, error) {
 	d.turns.AttachThreadReadsChangedHook(d.emitThreadReadsChanged)
 	d.turns.AttachSyncMessageAppendedHook(d.emitSyncMessageAppended)
 	d.turns.AttachPlanChangedHook(d.emitPlanConversation)
+	d.turns.AttachAgentChangedHook(d.emitAgentsChanged)
 	d.router.WithThreadReadsEvents(d.sqlStore, teamapi.CombineThreadReadsObservers(
 		d.turns,
 		teamapi.NewSyncConversationReadsObserver(d.syncChanged),

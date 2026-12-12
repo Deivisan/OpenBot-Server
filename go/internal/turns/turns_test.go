@@ -188,6 +188,12 @@ CREATE TABLE projection_thread_messages (
 
 func testStore(t *testing.T) *teamapi.SQLStore {
 	t.Helper()
+	s, _ := testStoreDB(t)
+	return s
+}
+
+func testStoreDB(t *testing.T) (*teamapi.SQLStore, *store.DB) {
+	t.Helper()
 	dir := t.TempDir()
 	db, err := store.Open(dir)
 	if err != nil {
@@ -218,7 +224,7 @@ func testStore(t *testing.T) *teamapi.SQLStore {
 	exec(`INSERT INTO projection_threads
 		(thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence)
 		VALUES ('th1', 'a1', 'First chat', NULL, '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z', 3)`)
-	return teamapi.NewSQLStore(db)
+	return teamapi.NewSQLStore(db), db
 }
 
 // eventLog collects driver events in order.

@@ -169,6 +169,50 @@ func (s *SQLStore) AgentModel(ctx context.Context, id string) (string, error) {
 	return rowString(rows[0], "model"), nil
 }
 
+// AgentPreviewMaxLength is the sidebar preview cap: Bun
+// AgentStore.updatePreview stores `preview.slice(0, 180)` JS units.
+const AgentPreviewMaxLength = 180
+
+// UpdateAgentPreview stores the last answer as the agent's sidebar
+// preview, truncated to AgentPreviewMaxLength UTF-16 units, and bumps
+// updatedAt (Bun AgentStore.updatePreview). Unknown agents answer
+// ErrAgentNotFound. Other bot fields are preserved byte-for-byte.
+func (s *SQLStore) UpdateAgentPreview(ctx context.Context, id, preview string) (json.RawMessage, error) {
+	bot, found, err := s.Agent(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrAgentNotFound
+	}
+	agent := map[string]json.RawMessage{}
+	if len(bot) > 0 {
+		if err := json.Unmarshal(bot, &agent); err != nil {
+			return nil, err
+		}
+	}
+	encoded, err := json.Marshal(truncateUTF16(preview, AgentPreviewMaxLength))
+	if err != nil {
+		return nil, err
+	}
+	agent["preview"] = encoded
+	updatedAt, err := json.Marshal(nowRFC3339Millis())
+	if err != nil {
+		return nil, err
+	}
+	agent["updatedAt"] = updatedAt
+	merged, err := json.Marshal(agent)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.db.Exec(ctx,
+		"UPDATE projection_agents SET agent_json = ?, updated_at = ? WHERE agent_id = ?",
+		string(merged), nowRFC3339Millis(), id); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(merged), nil
+}
+
 // PatchAgent applies already-validated profile/model fields to one
 // agent's bot JSON (and the model column when `model` is set),
 // returning the updated bot value. Unknown agent answers

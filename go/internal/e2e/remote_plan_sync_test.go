@@ -152,15 +152,16 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 
 	// Observed mid-turn evidence, in wire order.
 	var (
-		planPages     []string // step tuples from conversation-page events
-		planPageIDs   []string
-		planCreated   []string
-		planRevisions []uint64
-		planSyncDiffs int
-		planTurnID    string
-		planProgress  []teamapi.AgentEventsPlanStepEntry
-		nextSequence  int
-		sawLogReset   bool
+		planPages          []string // step tuples from conversation-page events
+		planPageIDs        []string
+		planCreated        []string
+		planRevisions      []uint64
+		planSyncDiffs      int
+		planTurnID         string
+		planProgress       []teamapi.AgentEventsPlanStepEntry
+		nextSequence       int
+		sawLogReset        bool
+		agentRosterPreview string
 	)
 	pagesAtFirstInvalidated := -1
 	completed := false
@@ -259,6 +260,24 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 				planPageIDs = append(planPageIDs, m.ID)
 				planCreated = append(planCreated, m.CreatedAt)
 				planRevisions = append(planRevisions, f.Page.Revision)
+			case "agents-changed":
+				var f struct {
+					Agents []struct {
+						ID      string `json:"id"`
+						Preview string `json:"preview"`
+					} `json:"agents"`
+				}
+				if err := json.Unmarshal(frame.Payload, &f); err != nil {
+					t.Fatal(err)
+				}
+				for _, agent := range f.Agents {
+					if agent.ID == "agent-sim" {
+						agentRosterPreview = agent.Preview
+					}
+				}
+				if completed {
+					t.Fatal("agents-changed arrived after turn-completed")
+				}
 			case "runtime-snapshot":
 				var f struct {
 					Snapshot struct {
@@ -365,6 +384,23 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 	}
 	if err := json.Unmarshal(body, &final); err != nil {
 		t.Fatal(err)
+	}
+	if strings.TrimSpace(agentRosterPreview) == "" {
+		t.Fatal("no agents-changed preview before completion")
+	}
+	agentsBody, err := phone.RPCBody("plan-agents", "GET", "/v1/agents", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var agents []struct {
+		ID      string `json:"id"`
+		Preview string `json:"preview"`
+	}
+	if err := json.Unmarshal(agentsBody, &agents); err != nil {
+		t.Fatal(err)
+	}
+	if len(agents) == 0 || agents[0].ID != "agent-sim" || agents[0].Preview != agentRosterPreview {
+		t.Fatalf("agent roster preview after the turn: %+v (event %q)", agents, agentRosterPreview)
 	}
 	i := slices.IndexFunc(final.Messages, func(m teamapi.ConversationMessage) bool { return m.ID == planPageIDs[0] })
 	if final.Active != nil || i < 0 || final.Messages[i].Status != "completed" || final.Messages[i].CreatedAt != planCreated[0] {

@@ -960,6 +960,7 @@ func (d *Driver) finishTurn(rec *turnRecord, result TurnResult) {
 	// snapshot before turn-completed). The flush is sync-log
 	// convergence, not a live event, so quiet turns stay quiet.
 	d.notifySyncMessageAppended(rec.agentID)
+	d.publishAgentPreview(rec, result)
 	ev := Event{
 		Type: "turn-completed", AgentID: rec.agentID, ThreadID: rec.threadID,
 		TurnID: rec.id, Status: result.Status, StopReason: result.StopReason, Quiet: rec.quiet,

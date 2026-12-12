@@ -213,6 +213,7 @@ type agentEventsFinalState struct {
 	failedTurns      map[string]string        // agentID -> latest failed turnID
 	planTexts        map[string]planTextEntry // turnID -> last persisted plan text+steps (persistPlanMessage dedupe)
 	planChangedHook  func(agentID, threadID string)
+	agentChangedHook func()
 	lastStatus       string // last finished non-quiet turn status
 	lastTurnID       string // last finished non-quiet turn id
 	// Agent probe latch for /v1/status (Rust semantics:
