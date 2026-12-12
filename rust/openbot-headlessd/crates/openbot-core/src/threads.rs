@@ -340,18 +340,54 @@ async fn repoint_agent_thread_locked(
     Ok(())
 }
 
-/// Child tables the agent writes and the host only reads. Nothing
-/// cascades from `projection_threads` because the persistent connection
-/// runs without `PRAGMA foreign_keys`, so every delete below has to be explicit
-/// or the rows outlive their thread. `projection_thread_read_baselines` is
-/// the name in the released schemas; the older `projection_read_baselines`
-/// spelling is probed too and simply skipped when absent.
-const AGENT_WRITTEN_THREAD_TABLES: [&str; 5] = [
+/// Child tables that hang off `projection_threads`; the host reads them
+/// and the agent or the app writes them. Nothing cascades from the parent
+/// because the persistent connection runs without `PRAGMA foreign_keys`,
+/// so every delete below has to be explicit or the rows outlive their
+/// thread. `projection_thread_read_baselines` is the name in the released
+/// schemas; the older `projection_read_baselines` spelling is probed too
+/// and simply skipped when absent.
+const AGENT_WRITTEN_THREAD_TABLES: [&str; 8] = [
     "projection_turns",
     "projection_thread_activities",
     "projection_thread_read_baselines",
     "projection_provider_sessions",
     "projection_read_baselines",
+    "projection_thread_summaries",
+    "projection_deleted_thread_messages",
+    "thread_event_compaction",
+];
+
+/// Agent-scoped tables that do not hang off a thread. They are deleted in
+/// the same transaction as the agent row: the persistent connection does
+/// not enable `PRAGMA foreign_keys`, so the schema's `ON DELETE CASCADE`
+/// never runs and an agent delete would otherwise leave active routines
+/// (which the scheduler keeps firing), memories, waits and queued
+/// deliveries behind. The names include both the released `agent_waits` /
+/// `routine_flow_*` spellings and the `projection_` spellings this host
+/// creates lazily, so a database written by either host is cleaned.
+const AGENT_SCOPED_TABLES: [&str; 21] = [
+    "projection_routine_triggers",
+    "projection_routine_webhooks",
+    "routine_result_destinations",
+    "projection_webhook_receipts",
+    "routine_result_deliveries",
+    "projection_routine_runs",
+    "projection_agent_routines",
+    "projection_routine_once",
+    "routine_flow_links",
+    "routine_flow_positions",
+    "routine_flow_steps",
+    "projection_routine_flow_links",
+    "projection_routine_flow_positions",
+    "agent_waits",
+    "projection_agent_waits",
+    "projection_reactions",
+    "projection_queue_deliveries",
+    "projection_queue_finished_edits",
+    "projection_queue_state",
+    "projection_agent_memories",
+    "agent_memory_selections",
 ];
 
 /// `POST /v1/agent-threads/delete` `{agentId, taskId}` -> `{}`. Deletes the
@@ -898,8 +934,9 @@ pub async fn read_older(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 /// the agent: attachments (`owner_kind = 'thread-message'`) first (they
 /// link through `projection_thread_messages`), then pins, reads, messages,
 /// the `projection_agent_threads` registry rows and the agent-written child
-/// tables ([`AGENT_WRITTEN_THREAD_TABLES`]), then the thread rows and
-/// finally the agent row.
+/// tables ([`AGENT_WRITTEN_THREAD_TABLES`]), then the agent-scoped rows
+/// ([`AGENT_SCOPED_TABLES`]: routines, memories, waits, queue state), the
+/// thread rows and finally the agent row.
 ///
 /// `PRAGMA foreign_keys = ON` cannot do this cleanup: the schema this
 /// host writes against (see the `thread_fixture_db` / `agent_fixture_db`
@@ -924,6 +961,7 @@ pub async fn delete_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
         "projection_agent_threads",
     ];
     probe.extend(AGENT_WRITTEN_THREAD_TABLES);
+    probe.extend(AGENT_SCOPED_TABLES);
     let existing = existing_tables_checked(ctx, &probe).await?;
     let mut deletes = String::new();
     if has_table(&existing, "projection_attachments")
@@ -963,6 +1001,85 @@ pub async fn delete_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
             ));
         }
     }
+    // Agent-scoped children ([`AGENT_SCOPED_TABLES`]). Routine children go
+    // first, while the routine ids are still resolvable.
+    let routines_of_agent =
+        format!("(SELECT routine_id FROM projection_agent_routines WHERE agent_id = {agent})");
+    let has_routines = has_table(&existing, "projection_agent_routines");
+    let mut scoped_clauses: Vec<(&str, String)> = Vec::new();
+    if has_routines {
+        scoped_clauses.extend([
+            (
+                "projection_routine_triggers",
+                format!("routine_id IN {routines_of_agent}"),
+            ),
+            (
+                "projection_routine_webhooks",
+                format!("routine_id IN {routines_of_agent}"),
+            ),
+            (
+                "routine_result_destinations",
+                format!("routine_id IN {routines_of_agent}"),
+            ),
+            (
+                "projection_webhook_receipts",
+                format!("owner_kind = 'agent' AND routine_id IN {routines_of_agent}"),
+            ),
+        ]);
+    }
+    scoped_clauses.extend([
+        ("routine_result_deliveries", format!("agent_id = {agent}")),
+        ("projection_routine_runs", format!("agent_id = {agent}")),
+        (
+            "projection_routine_once",
+            format!("owner_kind = 'agent' AND owner_id = {agent}"),
+        ),
+        (
+            "routine_flow_links",
+            format!("from_agent_id = {agent} OR to_agent_id = {agent}"),
+        ),
+        (
+            "routine_flow_positions",
+            format!("canvas_agent_id = {agent} OR node_key = 'agent:' || {agent}"),
+        ),
+        ("routine_flow_steps", format!("agent_id = {agent}")),
+        (
+            "projection_routine_flow_links",
+            format!("from_agent_id = {agent} OR to_agent_id = {agent}"),
+        ),
+        (
+            "projection_routine_flow_positions",
+            format!("canvas_agent_id = {agent} OR node_key = 'agent:' || {agent}"),
+        ),
+        ("agent_waits", format!("agent_id = {agent}")),
+        ("projection_agent_waits", format!("agent_id = {agent}")),
+        ("projection_reactions", format!("agent_id = {agent}")),
+        ("projection_queue_deliveries", format!("agent_id = {agent}")),
+        (
+            "projection_queue_finished_edits",
+            format!("agent_id = {agent}"),
+        ),
+        ("projection_queue_state", format!("agent_id = {agent}")),
+        ("projection_agent_routines", format!("agent_id = {agent}")),
+    ]);
+    for (table, clause) in scoped_clauses {
+        if has_table(&existing, table) {
+            deletes.push_str(&format!("DELETE FROM {table} WHERE {clause};\n"));
+        }
+    }
+    if has_table(&existing, "projection_agent_memories") {
+        // Select by owner before removing the memories. A global orphan
+        // sweep would also discard unrelated selections during migration.
+        if has_table(&existing, "agent_memory_selections") {
+            deletes.push_str(&format!(
+                "DELETE FROM agent_memory_selections WHERE memory_id IN \
+                 (SELECT memory_id FROM projection_agent_memories WHERE agent_id = {agent});\n"
+            ));
+        }
+        deletes.push_str(&format!(
+            "DELETE FROM projection_agent_memories WHERE agent_id = {agent};\n"
+        ));
+    }
     let script = format!(
         "BEGIN IMMEDIATE;\n\
          {deletes}\
@@ -982,3 +1099,219 @@ pub async fn delete_agent(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
 // NOTE: HTTP-surface tests moved to openbot-rpc (src/core_http_tests.rs)
 // in the crate split: openbot-core cannot dev-depend on openbot-rpc
 // (dev-dep cycle duplicates the core types under test).
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::Acp;
+    use crate::files::Store;
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    fn scratch(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", crate::new_uuid()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn ctx_for(dir: &Path) -> Ctx {
+        Ctx {
+            acp: Arc::new(Acp::new("/nonexistent-acp-agent".to_string())),
+            workdir: dir.to_path_buf(),
+            user_data: dir.to_path_buf(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(Store::new(dir)),
+        }
+    }
+
+    async fn count(ctx: &Ctx, table: &str, filter: &str) -> i64 {
+        let rows = crate::sqlite_json_rows(
+            ctx,
+            &format!("SELECT COUNT(*) AS n FROM {table} WHERE {filter};"),
+        )
+        .await
+        .expect("count rows");
+        rows.first()
+            .and_then(|row| row.get("n"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    }
+
+    /// Agent deletion must remove the agent-owned rows that live outside
+    /// the thread tables: the released schema's foreign keys are inert
+    /// here (foreign keys off), so the explicit transaction is the only
+    /// cleanup. A leftover active routine would keep firing in the
+    /// scheduler after its agent is gone.
+    #[tokio::test]
+    async fn deleting_an_agent_removes_agent_scoped_memories_routines_and_queue() {
+        let dir = scratch("agent-delete-scoped");
+        let ctx = ctx_for(&dir);
+        crate::sqlite_exec(
+            &ctx,
+            "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT);\
+             CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_agent_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_thread_summaries (summary_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL);\
+             CREATE TABLE projection_deleted_thread_messages (thread_id TEXT NOT NULL, message_id TEXT NOT NULL);\
+             CREATE TABLE thread_event_compaction (thread_id TEXT PRIMARY KEY);\
+             CREATE TABLE projection_agent_memories (memory_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);\
+             CREATE TABLE agent_memory_selections (memory_id TEXT PRIMARY KEY);\
+             CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_routine_triggers (trigger_id TEXT PRIMARY KEY, routine_id TEXT NOT NULL);\
+             CREATE TABLE projection_routine_runs (run_id TEXT PRIMARY KEY, routine_id TEXT NOT NULL, agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_routine_once (routine_id TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL);\
+             CREATE TABLE projection_routine_webhooks (routine_id TEXT PRIMARY KEY);\
+             CREATE TABLE routine_result_destinations (routine_id TEXT PRIMARY KEY);\
+             CREATE TABLE routine_result_deliveries (run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_webhook_receipts (receipt_id TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, routine_id TEXT NOT NULL);\
+             CREATE TABLE routine_flow_links (link_id TEXT PRIMARY KEY, from_agent_id TEXT NOT NULL, to_agent_id TEXT NOT NULL);\
+             CREATE TABLE routine_flow_positions (canvas_agent_id TEXT NOT NULL, node_key TEXT NOT NULL);\
+             CREATE TABLE routine_flow_steps (step_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_routine_flow_links (link_id TEXT PRIMARY KEY, from_agent_id TEXT NOT NULL, to_agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_routine_flow_positions (canvas_agent_id TEXT NOT NULL, node_key TEXT NOT NULL);\
+             CREATE TABLE agent_waits (wait_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_agent_waits (wait_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);\
+             CREATE TABLE projection_reactions (agent_id TEXT NOT NULL, message_id TEXT NOT NULL);\
+             CREATE TABLE projection_queue_deliveries (agent_id TEXT NOT NULL, delivery_id TEXT NOT NULL);\
+             CREATE TABLE projection_queue_finished_edits (agent_id TEXT NOT NULL, delivery_id TEXT NOT NULL);\
+             CREATE TABLE projection_queue_state (agent_id TEXT PRIMARY KEY);\
+             INSERT INTO projection_agents VALUES ('agent-a','t-a'), ('agent-b','t-b');\
+             INSERT INTO projection_threads VALUES ('t-a','agent-a'), ('t-b','agent-b');\
+             INSERT INTO projection_agent_threads VALUES ('t-a','agent-a'), ('t-b','agent-b');\
+             INSERT INTO projection_thread_summaries VALUES ('summary-a','t-a'), ('summary-b','t-b');\
+             INSERT INTO projection_deleted_thread_messages VALUES ('t-a','m-a'), ('t-b','m-b');\
+             INSERT INTO thread_event_compaction VALUES ('t-a'), ('t-b');\
+             INSERT INTO projection_agent_memories VALUES ('mem-a','agent-a'), ('mem-b','agent-b');\
+             INSERT INTO agent_memory_selections VALUES ('mem-a'), ('mem-b'), ('unrelated');\
+             INSERT INTO projection_agent_routines VALUES ('routine-a','agent-a'), ('routine-b','agent-b');\
+             INSERT INTO projection_routine_triggers VALUES ('trigger-a','routine-a'), ('trigger-b','routine-b');\
+             INSERT INTO projection_routine_runs VALUES ('run-a','routine-a','agent-a'), ('run-b','routine-b','agent-b');\
+             INSERT INTO projection_routine_once VALUES ('once-a','agent','agent-a'), ('once-b','agent','agent-b');\
+             INSERT INTO projection_routine_webhooks VALUES ('routine-a'), ('routine-b');\
+             INSERT INTO routine_result_destinations VALUES ('routine-a'), ('routine-b');\
+             INSERT INTO routine_result_deliveries VALUES ('run-a','agent-a'), ('run-b','agent-b');\
+             INSERT INTO projection_webhook_receipts VALUES ('receipt-a','agent','routine-a'), ('receipt-b','agent','routine-b');\
+             INSERT INTO routine_flow_links VALUES ('link-a','agent-a','agent-b'), ('link-b','agent-b','agent-a'), ('link-bb','agent-b','agent-b');\
+             INSERT INTO routine_flow_positions VALUES ('agent-a','agent:agent-a'), ('agent-b','agent:agent-b'), ('agent-b','agent:agent-a');\
+             INSERT INTO routine_flow_steps VALUES ('step-a','agent-a'), ('step-b','agent-b');\
+             INSERT INTO projection_routine_flow_links VALUES ('plink-a','agent-a','agent-b'), ('plink-bb','agent-b','agent-b');\
+             INSERT INTO projection_routine_flow_positions VALUES ('agent-a','agent:agent-a'), ('agent-b','agent:agent-b');\
+             INSERT INTO agent_waits VALUES ('wait-a','agent-a'), ('wait-b','agent-b');\
+             INSERT INTO projection_agent_waits VALUES ('pwait-a','agent-a'), ('pwait-b','agent-b');\
+             INSERT INTO projection_reactions VALUES ('agent-a','m-a'), ('agent-b','m-b');\
+             INSERT INTO projection_queue_deliveries VALUES ('agent-a','d-a'), ('agent-b','d-b');\
+             INSERT INTO projection_queue_finished_edits VALUES ('agent-a','d-a'), ('agent-b','d-b');\
+             INSERT INTO projection_queue_state VALUES ('agent-a'), ('agent-b');",
+        )
+        .await
+        .expect("fixture");
+
+        delete_agent(&ctx, "agent-a").await.expect("delete agent");
+
+        for (table, filter) in [
+            ("projection_agents", "agent_id = 'agent-a'"),
+            ("projection_threads", "agent_id = 'agent-a'"),
+            ("projection_agent_threads", "agent_id = 'agent-a'"),
+            ("projection_thread_summaries", "thread_id = 't-a'"),
+            ("projection_deleted_thread_messages", "thread_id = 't-a'"),
+            ("thread_event_compaction", "thread_id = 't-a'"),
+            ("projection_agent_memories", "agent_id = 'agent-a'"),
+            ("projection_agent_routines", "agent_id = 'agent-a'"),
+            ("projection_routine_triggers", "trigger_id = 'trigger-a'"),
+            (
+                "projection_routine_runs",
+                "agent_id = 'agent-a' OR routine_id NOT IN (SELECT routine_id FROM projection_agent_routines)",
+            ),
+            (
+                "projection_routine_once",
+                "owner_kind = 'agent' AND owner_id = 'agent-a'",
+            ),
+            (
+                "projection_routine_webhooks",
+                "routine_id NOT IN (SELECT routine_id FROM projection_agent_routines)",
+            ),
+            (
+                "routine_result_destinations",
+                "routine_id NOT IN (SELECT routine_id FROM projection_agent_routines)",
+            ),
+            ("routine_result_deliveries", "agent_id = 'agent-a'"),
+            ("projection_webhook_receipts", "receipt_id = 'receipt-a'"),
+            (
+                "routine_flow_links",
+                "from_agent_id = 'agent-a' OR to_agent_id = 'agent-a'",
+            ),
+            (
+                "routine_flow_positions",
+                "canvas_agent_id = 'agent-a' OR node_key = 'agent:agent-a'",
+            ),
+            ("routine_flow_steps", "agent_id = 'agent-a'"),
+            (
+                "projection_routine_flow_links",
+                "from_agent_id = 'agent-a' OR to_agent_id = 'agent-a'",
+            ),
+            (
+                "projection_routine_flow_positions",
+                "canvas_agent_id = 'agent-a' OR node_key = 'agent:agent-a'",
+            ),
+            ("agent_waits", "agent_id = 'agent-a'"),
+            ("projection_agent_waits", "agent_id = 'agent-a'"),
+            ("projection_reactions", "agent_id = 'agent-a'"),
+            ("projection_queue_deliveries", "agent_id = 'agent-a'"),
+            ("projection_queue_finished_edits", "agent_id = 'agent-a'"),
+            ("projection_queue_state", "agent_id = 'agent-a'"),
+        ] {
+            assert_eq!(count(&ctx, table, filter).await, 0, "{table} kept the row");
+        }
+
+        // No unrelated selections are swept up in the delete.
+        assert_eq!(
+            count(&ctx, "agent_memory_selections", "memory_id = 'unrelated'").await,
+            1
+        );
+        assert_eq!(
+            count(&ctx, "agent_memory_selections", "memory_id = 'mem-a'").await,
+            0
+        );
+        for (table, filter) in [
+            ("projection_agents", "agent_id = 'agent-b'"),
+            ("projection_threads", "agent_id = 'agent-b'"),
+            ("projection_agent_threads", "agent_id = 'agent-b'"),
+            ("projection_thread_summaries", "thread_id = 't-b'"),
+            ("projection_deleted_thread_messages", "thread_id = 't-b'"),
+            ("thread_event_compaction", "thread_id = 't-b'"),
+            ("projection_agent_memories", "agent_id = 'agent-b'"),
+            ("projection_agent_routines", "agent_id = 'agent-b'"),
+            ("projection_routine_triggers", "routine_id = 'routine-b'"),
+            ("projection_routine_runs", "run_id = 'run-b'"),
+            ("projection_routine_once", "routine_id = 'once-b'"),
+            ("projection_routine_webhooks", "routine_id = 'routine-b'"),
+            ("routine_result_destinations", "routine_id = 'routine-b'"),
+            ("routine_result_deliveries", "run_id = 'run-b'"),
+            ("projection_webhook_receipts", "receipt_id = 'receipt-b'"),
+            ("routine_flow_links", "link_id = 'link-bb'"),
+            (
+                "routine_flow_positions",
+                "canvas_agent_id = 'agent-b' AND node_key = 'agent:agent-b'",
+            ),
+            ("routine_flow_steps", "agent_id = 'agent-b'"),
+            ("projection_routine_flow_links", "link_id = 'plink-bb'"),
+            (
+                "projection_routine_flow_positions",
+                "canvas_agent_id = 'agent-b' AND node_key = 'agent:agent-b'",
+            ),
+            ("agent_waits", "agent_id = 'agent-b'"),
+            ("projection_agent_waits", "agent_id = 'agent-b'"),
+            ("projection_reactions", "agent_id = 'agent-b'"),
+            ("projection_queue_deliveries", "agent_id = 'agent-b'"),
+            ("projection_queue_finished_edits", "agent_id = 'agent-b'"),
+            ("projection_queue_state", "agent_id = 'agent-b'"),
+            ("agent_memory_selections", "memory_id = 'mem-b'"),
+        ] {
+            assert_eq!(count(&ctx, table, filter).await, 1, "{table} lost agent B");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
