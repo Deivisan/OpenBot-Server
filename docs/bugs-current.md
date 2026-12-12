@@ -339,7 +339,45 @@ arquivos e próximo passo.
 ### B5 — Teste flaky por fuso (BAIXA, não-runtime)
 - **Corrigido** em `796bed1` (teste usa `EndDate` = hoje UTC). Gate verde.
 
-### B8 — Checklist appears only at turn completion (high; host event ordering fixed, device validation pending)
+### B8 — Checklist appears only at turn completion (fixed on device with the keyboard hidden)
+
+- **Device A/B test, 2026-12-12.** Android 1.4.15 (build 37), DeiviCel,
+  virtual display only, with its IME disabled. The first build with ordered
+  events sent four plan pages during the turn, without a gap, but
+  `POST /v1/agents/{id}/messages` held its 202 for **32.690 s** until
+  the agent finished. The app stayed at “Enviando…” and revealed the
+  completed checklist only after the receipt. This reproduces B8
+  independently of the keyboard and the old event-gap defect.
+- **Second host fix, `30d4960`.** A remote chat send now returns the
+  message/active-delivery receipt when the driver starts the turn,
+  rather than waiting for the agent outcome. The outcome stays on the
+  event stream. Local socket behavior is unchanged. An e2e regression
+  holds the fake ACP turn open and requires HTTP 202 and the live plan
+  pages before it releases the turn.
+- **Retest passed.** HTTP 202 at **1.530 s** from dispatch; four ordered
+  pages (seq 31/40/49/58), then invalidation (65) and completion (66).
+  Captures show 0, 1, 2, and 3 completed items while the turn is still
+  active. “Pensando…” clears, `VD B8 OK` appears, and there is no return
+  to the top of the chat. The checklist opens and closes, and the
+  finished thinking panel shows 31 seconds and seven steps. The
+  second trace has 117 inbound application frames, 45 authenticated
+  RPC responses (44 HTTP 200 and one 202), and 66 successfully sent
+  events without a sequence gap. The app support log has no gap or
+  malformed event in that window. External APK traffic was not
+  intercepted; push registration was exercised, not push delivery.
+- **Still open:** the mobile checklist header renders `0/`, `1/`, `2/`,
+  `3/` instead of including the denominator, while all three rows and
+  their states are correct. The expanded thinking panel shows the full
+  duration and step count, but its inline summary truncates them.
+  The keyboard-open scenario needs a separate run. Each live update
+  still sends a full ~108 KB page; the short sync diff is also sent.
+- **Final deploy:** `ae2dcba`, SHA-256 prefix `71943adbfa4c`, gate
+  `--full` green with 255 capabilities. Temporary trace, virtual
+  display, and loopback ADB listener are off. The Android keyboard's
+  global settings and the APK were not changed. Trace logs and video
+  stay in the private local debug directory.
+
+**Earlier analysis (before the send receipt fix):**
 
 - **Host defect found on 2026-12-12.** The Android support log for DeiviCel
   records `event-gap: expected 275, got 276` at 09:37:09 (-03) on
@@ -365,7 +403,7 @@ arquivos e próximo passo.
   calls `emitConversation(snapshot)` and emits a runtime snapshot when the
   step count changes. It does not send a special `conversation-delta`
   for the card, so Go does not add one.
-- **What remains unverified.** The gap explains an interruption during
+- **What was still unverified at handoff.** The gap explains an interruption during
   the tests, not every keyboard-open failure. The released chat list
   follows the end only in limited states. Upstream `f19e199451` adds
   arrival following, and `3fe32d19b2` changes send/finish placement;
@@ -374,7 +412,7 @@ arquivos e próximo passo.
   the fixed host and the keyboard open and closed. Check whether each
   row is visible after scrolling to the tail, and check the client log
   for gaps. Run the same control on Bun before attributing what remains
-  to the app. No device changes were made in this investigation.
+  to the app. At that point, no device changes were made.
 
 **Historical observations from 2026-12-11 (before the event ordering fix):**
 - **Sintoma confirmado (físico, dono, 2026-12-11, binário `bba1e2e7…`)**:

@@ -5,12 +5,14 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 
 ## Update (2026-12-12)
 
-- B8 investigation found an event gap in the app log during the virtual-display
-  run. The Go host could send events out of sequence and let an event overtake
-  the auth reset. Both paths are fixed locally and have regression tests.
-- No device changes. The next check is a device run with the fixed host,
-  keyboard open and closed. Compare with Bun if the checklist still stays
-  off-screen. See [`bugs-current.md` §B8](bugs-current.md#b8--checklist-appears-only-at-turn-completion-high-host-event-ordering-fixed-device-validation-pending).
+- B8 fixed and verified on the device with the virtual-display IME hidden.
+  `a7f24cc` orders event writes and auth reset. `30d4960` fixes the remaining
+  cause: the mobile send waited until the agent finished before receiving its
+  202 receipt. Retest showed all three checklist updates during the turn.
+- Live Go host: `ae2dcba`, SHA-256 prefix `71943adbfa4c`. Gate `--full` green,
+  255 capabilities. Virtual display, temporary ADB listener, and trace off.
+- Next checks: re-run with the keyboard open; investigate the missing
+  denominator in the app's plan header. See [`bugs-current.md` §B8](bugs-current.md#b8--checklist-appears-only-at-turn-completion-fixed-on-device-with-the-keyboard-hidden).
 
 ## Estado (2026-12-11 ~18:00 -03) — handoff anterior
 - **Missão da próxima IA**: analisar o código inteiro e resolver o

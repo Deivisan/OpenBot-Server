@@ -55,7 +55,7 @@ Método usado em todas as evidências VD citadas no tracker (`bugs-current.md`).
 3. Correlacionar com o host (só leitura):
    - `curl --unix-socket /run/openbot-headless/control.sock http://openbot/v1/debug/events` (ring; `conversation-page` por
      flip, `conversation-invalidated` só no completion = sem salto);
-   - `.../v1/debug/turns` (`active[]` + `lastStatus`);
+   - `.../v1/debug/turns` (`turns.active[]` + `turns.lastStatus`);
    - DB read-only: `sqlite3 "file:/var/lib/openbot/.config/OpenBot/openbot.db?mode=ro"`.
 4. O cartão do plano mid-turn só é conclusivo com o **teclado
    fechado** (correlação B8: teclado aberto congela a view do APK
