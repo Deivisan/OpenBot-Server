@@ -90,6 +90,13 @@ só leitura.
   Clippy `-D warnings`, e2e remoto **463 extras** e smoke + ACP AArch64
   musl/GNU sob QEMU — todos verdes no PC do dono. O GitHub Actions remoto não
   foi reexecutado; nenhum gate remoto é afirmado verde.
+- O binário AArch64 final já rodou **no celular** em runtime isolado
+  (4.836 KiB PSS, 10 threads, 10 fds), com o host Go ativo intacto. Ainda
+  faltam app oficial, rádio, Doze e reboot.
+- Watchdog: no snapshot do DeiviCel **não há processo watchdog** e
+  `watchdog.pid` está vazio; o gate §3 exige iniciá-lo/validá-lo ou registrar
+  a falha. O módulo instalado é 0.1/10; o ZIP 0.0.5 (versionCode 5) não deve
+  ser instalado.
 - Capabilities anunciadas: **135** (guard PASS 135/248). **38** rotas de
   contrato da `v0.88.0` (41 do `main`) não têm braço Rust; todas ficam
   desanunciadas.

@@ -4,9 +4,12 @@
 > build/device/date stated next to it, not for the current HEAD. The old
 > Rust figures (1.2 MB / 5 MB) are the early small host of 2026-12-06. The
 > current 135-capability host was measured on the **PC** on 2026-12-12 with a
-> fake ACP: 14,401,880 B AArch64 musl, 9.5 MiB idle PSS. The real OpenCode
-> agent and the phone itself were **not** measured in that run. Index:
-> [`README.md`](README.md), procedure: [`android-astra-handoff.md`](android-astra-handoff.md).
+> fake ACP: 14,401,880 B AArch64 musl, 9.5 MiB idle PSS. The same final binary
+> was then executed **on the phone** in an isolated runtime: **4,836 KiB PSS**,
+> 10 threads, 10 fds, while the active Go host kept serving. The real ACP,
+> app pairing, radio, Doze and reboot are still the phone gate. Index:
+> [`README.md`](README.md), procedure:
+> [`android-astra-handoff.md`](android-astra-handoff.md).
 
 Everything below the 2026-12-12 section was measured on the phone, with
 `/proc`, `/proc/pressure`, `zram0/mm_stat`, `dumpsys meminfo`, `logcat` and the
@@ -30,8 +33,30 @@ host, not a real turn's model memory.
 | Build peak (cgroup, musl) | 1.9 GiB, zero swap/OOM |
 | Build wall (musl, `-j 4`) | ~105 s |
 
-Not measured: real OpenCode/ACP tree, temperature, battery, Doze, LMK, radio.
-Those are the phone gate in [`android-astra-handoff.md`](android-astra-handoff.md).
+Not measured in this PC run: real OpenCode/ACP tree, radio, Doze, LMK and app
+pairing. Those are the phone gate in
+[`android-astra-handoff.md`](android-astra-handoff.md).
+
+## 2026-12-12 — final Rust binary on DeiviCel (isolated runtime)
+
+The exact AArch64 musl binary above (`91b59144…`) was copied to the phone and
+run as root through SSH, with a **separate** control dir, userData and workdir
+(`PUBLISH=0`, `SIGNAL=0`, `WARMUP=0`, update check off), while the active Go
+host 0.3 (PID 12156) kept serving the app. No session blob was used and no ACP
+was spawned.
+
+| Measure | Value |
+|---|---|
+| `GET /v1/status` | `host_impl=rust`, `version=0.0.5-headless`, `agent_state=idle`, `account=signed_out`, `server=online` |
+| Host PSS | **4,836 KiB** |
+| Host RSS | 4,844 KiB |
+| Threads / fds | **10 / 10** |
+| Stop | SIGTERM, clean; no leftover process |
+| Active Go host | PID 12156 untouched; `host_impl=go` after the run |
+| Not tested | app pairing, real ACP turn, attachments, approval, Wi-Fi ↔ mobile, Doze, reboot, thermal under load |
+
+This proves the final binary runs on the phone kernel and the control socket is
+healthy; it does **not** replace the app/radio/reboot gates.
 
 **Device (historical phone measurements below):** POCO X7 Pro 5G (`2412DPC0AG`, `rodin`) — Dimensity 8400-Ultra, 8 cores,
 12 GB LPDDR5X (10.6 GiB visible), 480 GB, Android 17 / HyperOS 3.0, KernelSU Next

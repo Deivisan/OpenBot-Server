@@ -26,9 +26,11 @@ release**, Clippy, e2e remoto com **463 extras**, e smoke + ACP AArch64
 musl/GNU sob QEMU; o decoder oficial aceita a lista explícita sem expansão de
 baseline. O GitHub Actions remoto não foi reexecutado. Versão de referência:
 **0.0.5** (workspace Cargo, `module/module.prop` e o bundle AArch64 local);
-os binários publicados continuam 0.0.4. **A única validação que falta é no
-celular** — veja [`docs/android-arm64-validation.md`](docs/android-arm64-validation.md)
-e o handoff pronto [`docs/android-astra-handoff.md`](docs/android-astra-handoff.md).
+os binários publicados continuam 0.0.4. **O binário AArch64 final já rodou no
+celular em runtime isolado** (4.836 KiB PSS, host Go intacto); falta o gate do
+app oficial, rádio, Doze e reboot — veja
+[`docs/android-arm64-validation.md`](docs/android-arm64-validation.md) e o
+handoff pronto [`docs/android-astra-handoff.md`](docs/android-astra-handoff.md).
 
 ---
 
@@ -234,6 +236,12 @@ openbot-headless start
 openbot-headless status --json
 (cd module && zip -r ../OpenBot-Android-Server.zip . -x '.*')
 ```
+
+Se o celular já tem um `openbot-host-mode` **que conhece `go`** (o caso do
+DeiviCel), não rode o `install.sh` do tarball: ele sobrescreveria o script com a
+versão da branch Rust, que não conhece `go`. Copie só `openbot-headlessd` e
+`openbot-headless` e mantenha o host-mode instalado — veja
+[`docs/android-astra-handoff.md`](docs/android-astra-handoff.md).
 
 ### B. Celular/desktop como servidor, sem painel
 

@@ -30,8 +30,12 @@ artifacts are 0.0.4. No release/tag is claimed for the entries below.
     opt-in. Module version read from `module.prop`.
   - validation: **723 release tests**, Clippy `-D warnings`, remote e2e
     **463 extras**, AArch64 musl/GNU smoke + ACP under QEMU; local bundle
-    installed in a fake root and driven by the bundled controller. **The only
-    pending validation is the phone** (`docs/android-astra-handoff.md`).
+    installed in a fake root and driven by the bundled controller. The exact
+    final binary also ran **on DeiviCel** in an isolated runtime (4,836 KiB
+    PSS, 10 threads, 10 fds) while the active Go host stayed up. **The only
+    pending validation is the official app/radio/Doze/reboot gate**
+    (`docs/android-astra-handoff.md`); the installed module is 0.1/10 and the
+    0.0.5 ZIP must not be installed (versionCode downgrade).
 - **Round 2:** the bulk of the remaining contract families landed (connectors,
   sign-in relay/OAuth, import/export/transfer, workflows media/CRM/email,
   host/misc/provider surfaces); persistent `rusqlite` connections replaced

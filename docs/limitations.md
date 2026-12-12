@@ -2,8 +2,10 @@
 
 > **Validation status (2026-12-12):** the PC side is validated (723 release
 > tests, Clippy, remote e2e 463 extras, AArch64 musl/GNU smoke + ACP). The
-> items below are **product limits or deliberate scope**, not untested PC
-> code. The only validation still pending is the real-phone run:
+> final host binary also ran on the phone in an isolated runtime (4,836 KiB
+> PSS), with the Go host untouched. The items below are **product limits or
+> deliberate scope**, not untested PC code. The remaining gate is the official
+> app pairing/radio/Doze/reboot:
 > [`android-astra-handoff.md`](android-astra-handoff.md).
 
 Separate two things that are easy to confuse:

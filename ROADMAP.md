@@ -1,13 +1,16 @@
 # Roadmap — Rust host (`rust/openbot-headlessd`)
 
-State at 2026-12-12 (branch `rust` @ `7a85c5c` + docs): the remote path is
-implemented and was validated offline (pairing → auth → RPC → streaming chat →
-attachments → interrupt → queue). **Local PC gates are green**: 723 release
-tests, Clippy, remote e2e with 463 extras, and AArch64 musl/GNU smoke + ACP
-under QEMU. Remote GitHub Actions was not re-run, so no remote CI gate is
-claimed. Hosts: Rust on this branch is the host of record; Bun (pinned fork) is
+State at 2026-12-12 (branch `rust`, code `3555fa3`/`7a85c5c` + docs): the
+remote path is implemented and was validated offline (pairing → auth → RPC →
+streaming chat → attachments → interrupt → queue). **Local PC gates are
+green**: 723 release tests, Clippy, remote e2e with 463 extras, and AArch64
+musl/GNU smoke + ACP under QEMU. Remote GitHub Actions was not re-run, so no
+remote CI gate is claimed. Hosts: Rust on this branch is the host of record; Bun (pinned fork) is
 protocol reference/rollback; Go exists on the diverged `go` branch, paused
-2026-12-09, no merge/archival decision recorded.
+2026-12-09, no merge/archival decision recorded. The exact final AArch64 binary
+already ran **on the phone** in an isolated runtime (4,836 KiB PSS, 10 threads,
+10 fds) while the Go host kept serving; app pairing, radio, Doze and reboot are
+still the phone gate.
 The host advertises **135 capabilities** in `GET /v1/compatibility`
 (guard PASS 135/248 in the 2026-12-12 review; 134/217 after fix phase 2;
 `rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`). **38** contract

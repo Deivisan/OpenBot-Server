@@ -6,7 +6,7 @@ for history, and **not** updated — every snapshot carries a header saying so.
 When a living doc and a snapshot disagree, the living doc wins. When two
 living docs disagree, that is a bug: fix it, do not pick one silently.
 
-## Current state in one paragraph (2026-12-12, branch `rust`, `7a85c5c` + docs)
+## Current state in one paragraph (2026-12-12, branch `rust`, code `3555fa3`/`7a85c5c` + docs)
 
 Hosts: **Rust** on this branch is the host of record
 (`rust/openbot-headlessd`, version **0.0.5** — the Cargo workspace version,
@@ -26,8 +26,10 @@ ran the full workspace suite (**723 tests**), Clippy, the remote e2e
 Remote GitHub Actions was not re-run; no remote gate is claimed green.
 Binary: **14,401,880 B** AArch64 musl static; host PSS with a fake idle ACP
 **9.5 MiB** (16.9 MiB during a turn, 9.9 MiB after the 900 s reaper). The real
-agent is heavier and is started on demand. **The only validation still pending
-is on the phone** — procedure and a ready-to-run prompt:
+agent is heavier and is started on demand. The exact final binary already ran
+**on the phone** in an isolated runtime with the Go host untouched (4,836 KiB
+PSS, 10 threads, 10 fds); the remaining gate is app pairing, radio, Doze and
+reboot — procedure and a ready-to-run prompt:
 [`android-astra-handoff.md`](android-astra-handoff.md).
 
 ## Living documents

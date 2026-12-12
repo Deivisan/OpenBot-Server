@@ -69,15 +69,25 @@ installer and host-mode switch match the committed files. The bundle was
 extracted, installed in a fake root and driven by its own controller with the
 AArch64 host under QEMU: `start` online in 1 s, `status --json` with
 `host_impl=rust`, `control_ok=1`, `agent_state=idle`; `stop` in 1 s, no
-leftover process, clean log. Local PC gates: 723 release tests, Clippy,
-e2e 463 extras, musl/GNU smoke + ACP. **Only the real phone run is pending** —
-use [`android-astra-handoff.md`](android-astra-handoff.md), which contains the
-single prompt, exact commands, evidence to collect and rollback.
+leftover process, clean log. The exact final binary also ran **on DeiviCel**
+in an isolated runtime (4,836 KiB PSS, 10 threads, 10 fds) while the Go host
+kept serving. Local PC gates: 723 release tests, Clippy, e2e 463 extras,
+musl/GNU smoke + ACP. **The remaining phone run is app pairing, radio, Doze and
+reboot** — use [`android-astra-handoff.md`](android-astra-handoff.md), which
+contains the single prompt, exact commands, evidence to collect and rollback.
 
 ## Evidence and gates
 
 - `sh scripts/test-android-host.sh` verifies isolated installation, config
   preservation, a relocatable mode symlink, and watchdog recovery/backoff.
+- **Device-specific warning (DeiviCel, 2026-12-12):** the installed KernelSU
+  module is **0.1/versionCode 10**; the 0.0.5 ZIP is **versionCode 5**. Do not
+  install that ZIP there (downgrade). The installed `openbot-host-mode` also
+  supports `go`; the tarball's version does not. Do **not** run `install.sh`
+  there — copy only `openbot-headlessd` and `openbot-headless` from the tarball
+  and keep the existing host-mode. Use the live config symlink / host-mode to
+  switch between Go and Rust, and restore Go after the test. The handoff has the
+  exact phone paths.
 - The pinned Rust toolchain can build `aarch64-unknown-linux-musl` with a
   musl-targeting C compiler for bundled SQLite and `ring`. Local AArch64 musl
   smoke and ACP tests can run under `qemu-aarch64-static`. As of this audit,

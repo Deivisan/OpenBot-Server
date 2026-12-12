@@ -26,9 +26,11 @@ Clippy, remote e2e with **463 extras**, and AArch64 musl/GNU smoke + ACP under
 QEMU; the official client decoder accepts the explicit list with no baseline
 expansion. Remote GitHub Actions has not been re-run. Version of record:
 **0.0.5** (Cargo workspace, `module/module.prop`, and the local AArch64 bundle);
-published release binaries remain 0.0.4. **The only validation still pending is
-on the phone** — see [`docs/android-arm64-validation.md`](docs/android-arm64-validation.md)
-and the ready-to-run [`docs/android-astra-handoff.md`](docs/android-astra-handoff.md).
+published release binaries remain 0.0.4. **The final AArch64 binary already ran
+on the phone in an isolated runtime** (4,836 KiB PSS, Go host untouched); what
+remains is the official-app pairing, radio, Doze and reboot gate — see
+[`docs/android-arm64-validation.md`](docs/android-arm64-validation.md) and the
+ready-to-run [`docs/android-astra-handoff.md`](docs/android-astra-handoff.md).
 
 ---
 
@@ -247,6 +249,12 @@ not require a specific KernelSU version — it needs a root manager that runs
 module scripts and (for the panel) the KernelSU-style WebUI bridge. Without
 that bridge the panel is simply not available; everything else keeps working
 from a shell.
+
+If the phone already has a **go-capable** `openbot-host-mode` (the DeiviCel
+case), do not run the tarball's `install.sh`: it would overwrite that script
+with the Rust-branch version, which does not know `go`. Copy only
+`openbot-headlessd` and `openbot-headless` and keep the installed host-mode —
+see [`docs/android-astra-handoff.md`](docs/android-astra-handoff.md).
 
 ### B. Phone/desktop as the server, no panel
 
