@@ -71,7 +71,8 @@ type bridge interface {
 
 // peerState is one connected phone: its Signal identity, the DTLS
 // fingerprints from the connected binding, the auth handshake state and
-// the event sequence. All fields are guarded by Glue.mu.
+// the event sequence. Glue.mu guards peer state except for nextSeq,
+// which is guarded by eventMu.
 type peerState struct {
 	peerID       string
 	connectionID string
@@ -87,7 +88,11 @@ type peerState struct {
 	clientPubPEM  string
 	clientFP      string
 	hostFP        string
-	nextSeq       int
+
+	// Serializes the event channel writes, including the auth reset.
+	// Never acquire this while holding Glue.mu.
+	eventMu sync.Mutex
+	nextSeq int
 }
 
 // Config builds a Glue. Account, Router and Files are required; Logf is

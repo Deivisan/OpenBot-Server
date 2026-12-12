@@ -117,15 +117,11 @@ func emitConversationOnCompletion(
 // subscriber's log current, and the page event reaches peers that
 // load chat by page.
 //
-// B8 (device, app 1.4.15): a sync-subscribed mobile peer received
-// the plan upsert over sync-log-changes, yet its store never
-// surfaced the card mid-turn — the sync-read/loadLatest chain did
-// not apply the streaming plan row (it only appeared at completion),
-// even though the wire frames are contract-correct (verified with
-// the fork's sync-client/store in simulation). The
-// conversation-page event is applied directly by the mobile store
-// (applyPage), bypassing that chain, so pagination peers now get
-// BOTH paths: sync for the log base, page for the live render.
+// B8 (Android 1.4.15): the conversation-page event lets the mobile
+// store apply the page directly, without the sync-read/loadLatest
+// path. Pagination peers get both paths: sync for the log base,
+// page for the live render. The debug ring records send attempts,
+// not client delivery or UI state.
 // Page applies retain the held window when they overlap (in-place
 // replaceEqualDeep), so this does not reintroduce the reload jump.
 // Legacy peers without pagination get the full snapshot, mirroring

@@ -339,26 +339,63 @@ arquivos e próximo passo.
 ### B5 — Teste flaky por fuso (BAIXA, não-runtime)
 - **Corrigido** em `796bed1` (teste usa `EndDate` = hoje UTC). Gate verde.
 
-### B8 — Checklist só aparece depois do fim do turno (ALTA, VERIFICADO 2026-12-11 — causa no app; SEM FIX, handoff p/ próxima IA)
+### B8 — Checklist appears only at turn completion (high; host event ordering fixed, device validation pending)
+
+- **Host defect found on 2026-12-12.** The Android support log for DeiviCel
+  records `event-gap: expected 275, got 276` at 09:37:09 (-03) on
+  Dec 11, in the B8 virtual-display test window. The app rejected the
+  stream and reset it at 09:37:10, before screenshot N1 at 09:37:15.
+  The host debug ring records attempted sends, not receipt. The app's
+  `remote-peer.ts` rejects a gap before it decodes or applies the payload.
+- **Cause and fix.** `sendEvent` reserved a sequence before it sent
+  the frame. A concurrent send could reach the bridge first, including
+  while a large page was being framed or the channel was draining.
+  Auth also exposed the peer to broadcasts before its reset was sent.
+  The host now serializes sequence assignment and event writes per
+  peer, including the initial reset, without holding `Glue.mu` during
+  transport I/O. A marshal failure no longer consumes a sequence.
+  The blocked-bridge regression reproduced both races before the fix.
+  `TestRemoteDaemonPlanStreamingSyncPeer` now checks a contiguous
+  stream, an initial sync window, live pages, and runtime plan progress
+  for the same turn.
+- **Runtime and Bun comparison.** The last observed protocol-10 peer
+  claims `agent-plan-steps-v1`. The app's chat card comes from the
+  conversation message (`projectPlan`), not from `runtime-snapshot.planSteps`;
+  the latter also feeds the live-activity coordinator. Bun's `#applyPlan`
+  calls `emitConversation(snapshot)` and emits a runtime snapshot when the
+  step count changes. It does not send a special `conversation-delta`
+  for the card, so Go does not add one.
+- **What remains unverified.** The gap explains an interruption during
+  the tests, not every keyboard-open failure. The released chat list
+  follows the end only in limited states. Upstream `f19e199451` adds
+  arrival following, and `3fe32d19b2` changes send/finish placement;
+  neither is in the Android 1.4.15 build-37 source tag. These changes
+  are candidates, not proof of an APK fix. Re-run on the device with
+  the fixed host and the keyboard open and closed. Check whether each
+  row is visible after scrolling to the tail, and check the client log
+  for gaps. Run the same control on Bun before attributing what remains
+  to the app. No device changes were made in this investigation.
+
+**Historical observations from 2026-12-11 (before the event ordering fix):**
 - **Sintoma confirmado (físico, dono, 2026-12-11, binário `bba1e2e7…`)**:
   a tela **não sobe mais** (parte do salto resolvida), mas a lista de
   tarefas **só aparece depois que o agente conclui o turno** — o
   modelo cria a tabela e fecha todos os itens de uma vez na tela,
   sem concluir um por um ao vivo.
-- **Verificação final — host entrega ao vivo (não é o host)**:
+- **Host send observations**:
   turno 16e6ab77 emitiu **6 `conversation-page` mid-turn, zero
   `conversation-invalidated` no meio** (ring seq367–439);
   `sync-log-changes` ~1,1KB por flip + `runtime-snapshot`. No DB só
   resta o estado final (`completed`, todos `[x]`) — esperado: o
   upsert é in-place por desenho, não há histórico no banco.
   Regressão e2e `TestRemoteDaemonPlanStreamingSyncPeer` verde.
-  Conclusão: o app recebe tudo ao vivo e só renderiza no fim.
+  This confirms frame production, not receipt by the app.
 - **Correlação mais forte (VD, shots N1/J4 vs K/M)**: com o
   **teclado aberto** durante todo o turno a view congela (nenhum
   flip renderiza); com o teclado **fechado** o cartão aparece ao
   vivo (N1: 4/5 com omega pendente, turno ativo; J4: 5/5 ainda
   `streaming`). Método em [`virtual-display.md`](virtual-display.md).
-- **Hipóteses restantes p/ a próxima IA** (ordenadas):
+- **Hipóteses levantadas no handoff** (respostas acima):
   (a) o cartão ao vivo depende de `planSteps` do runtime-snapshot
   (thinking-row), não da página — checar se `planSteps` chegam
   populados mid-turn e se o peer reclama `agent-plan-steps-v1`;
@@ -396,14 +433,12 @@ arquivos e próximo passo.
   runtime-snapshot. Cartão **visível mid-turn com steps pendentes**
   (shot N1: 4/5, omega pendente, turno ativo) e em 5/5 ainda
   streaming (J4). Final correto sem salto (B8-end2/L1/P1).
-- **Ressalva app-side (não-host, CONFIRMADA pelo dono 2026-12-11)**:
+- **Historical keyboard observation (the owner confirmed the symptom)**:
   salto não ocorre mais; com o **teclado aberto** durante todo o
   turno, a view do chat no APK 1.4.15 não re-renderiza os flips
   (todas as shots de teclado-aberto: sem cartão; teclado
   fechado/reabrir o chat: cartão ao vivo). Vale presumivelmente
-  também pro host Bun — é comportamento da view do app, não do
-  protocolo. Sem fix host pendente; próxima IA decide se registra
-  como bug do app após confirmar no Bun.
+  também pro host Bun — hipótese ainda sem teste direto.
 - **Sintoma (físico, dono, pós-fix B6, binário `e393a53d…`)**: pedir
   "Use todowrite pra criar uma lista de 5 tarefas e vá concluindo
   elas. É só um teste" → **a tela sobe toda vez que ele tenta

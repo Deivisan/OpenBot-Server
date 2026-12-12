@@ -28,9 +28,7 @@ func bulkItos(n int) string {
 // see the checklist both as sync-log diff upserts (Bun journal) and
 // as direct conversation-page applies mid-turn, flipping step by
 // step with no conversation-invalidated in between. The page path
-// matters because the installed app's sync-read chain does not
-// surface the streaming plan row live (device-verified); the page
-// event applies straight into its conversation store.
+// bypasses the mobile client's sync-read/loadLatest path.
 func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 	skipIfNoUDP(t)
 	t.Setenv("OPENBOT_OPENCODE_PATH", os.Args[0])
@@ -124,7 +122,8 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 		}
 	}
 
-	caps := []string{"sync-v1", teamapi.ConversationPaginationCapability, teamapi.AgentRuntimeSnapshotsCapability, teamapi.AgentExtPlanStepsCapability}
+	caps := []string{"sync-v1", teamapi.ConversationPaginationCapability, teamapi.AgentRuntimeSnapshotsCapability,
+		teamapi.AgentExtPlanStepsCapability, "agent-plan-card-v1"}
 	// Track the claims on the peer via a benign RPC carrying them.
 	req := webrtc.RPCRequest{Version: 2, Type: "request", RequestID: "pre-caps", Operation: "http.request",
 		Payload: webrtc.RPCPayload{Method: "GET", Path: "/v1/agents/agent-sim/conversation-page", Capabilities: caps}}
@@ -154,13 +153,17 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 		planCreated   []string
 		planRevisions []uint64
 		planSyncDiffs int
+		planTurnID    string
+		planProgress  []teamapi.AgentEventsPlanStepEntry
+		nextSequence  int
+		sawLogReset   bool
 	)
 	pagesAtFirstInvalidated := -1
 	completed := false
 
-	collect := func(dur time.Duration) {
+	collect := func(dur time.Duration, done func() bool) {
 		deadline := time.Now().Add(dur)
-		for time.Now().Before(deadline) && !completed {
+		for time.Now().Before(deadline) && !done() {
 			in, ok := phone.recv(time.Until(deadline))
 			if !ok {
 				break
@@ -170,10 +173,28 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 				continue
 			}
 			var frame struct {
-				Payload json.RawMessage `json:"payload"`
+				Type         string          `json:"type"`
+				Sequence     int             `json:"sequence"`
+				NextSequence int             `json:"nextSequence"`
+				Payload      json.RawMessage `json:"payload"`
 			}
 			if err := json.Unmarshal([]byte(value), &frame); err != nil {
+				t.Fatal(err)
+			}
+			switch frame.Type {
+			case "event-reset":
+				if nextSequence != 0 || frame.NextSequence <= 0 {
+					t.Fatalf("unexpected event reset: next %d, expected %d", frame.NextSequence, nextSequence)
+				}
+				nextSequence = frame.NextSequence
 				continue
+			case "event":
+				if nextSequence == 0 || frame.Sequence != nextSequence {
+					t.Fatalf("event stream gap: expected %d, got %d", nextSequence, frame.Sequence)
+				}
+				nextSequence++
+			default:
+				t.Fatalf("unexpected events frame: %q", frame.Type)
 			}
 			var probe struct {
 				Type string `json:"type"`
@@ -192,7 +213,10 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 						} `json:"value"`
 					} `json:"rows"`
 				}
-				_ = json.Unmarshal(frame.Payload, &f)
+				if err := json.Unmarshal(frame.Payload, &f); err != nil {
+					t.Fatal(err)
+				}
+				sawLogReset = sawLogReset || f.Reset
 				for _, r := range f.Rows {
 					if r.Value.ItemType == "plan" && !f.Reset {
 						planSyncDiffs++
@@ -201,8 +225,9 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 			case "conversation-page":
 				var f struct {
 					Page struct {
-						Revision uint64                        `json:"revision"`
-						Messages []teamapi.ConversationMessage `json:"messages"`
+						ActiveTurnID string                        `json:"activeTurnId"`
+						Revision     uint64                        `json:"revision"`
+						Messages     []teamapi.ConversationMessage `json:"messages"`
 					} `json:"page"`
 				}
 				if err := json.Unmarshal(frame.Payload, &f); err != nil {
@@ -213,6 +238,11 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 					continue
 				}
 				m := f.Page.Messages[i]
+				if f.Page.ActiveTurnID == "" || m.TurnID == nil || *m.TurnID != f.Page.ActiveTurnID ||
+					m.Status != "streaming" || (planTurnID != "" && f.Page.ActiveTurnID != planTurnID) {
+					t.Fatalf("plan page does not belong to the active turn: status=%q active=%q", m.Status, f.Page.ActiveTurnID)
+				}
+				planTurnID = f.Page.ActiveTurnID
 				tuple := ""
 				if m.Plan != nil {
 					parts := make([]string, len(m.Plan.Steps))
@@ -225,6 +255,16 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 				planPageIDs = append(planPageIDs, m.ID)
 				planCreated = append(planCreated, m.CreatedAt)
 				planRevisions = append(planRevisions, f.Page.Revision)
+			case "runtime-snapshot":
+				var f struct {
+					Snapshot struct {
+						PlanSteps []teamapi.AgentEventsPlanStepEntry `json:"planSteps"`
+					} `json:"snapshot"`
+				}
+				if err := json.Unmarshal(frame.Payload, &f); err != nil {
+					t.Fatal(err)
+				}
+				planProgress = append(planProgress, f.Snapshot.PlanSteps...)
 			case "conversation-invalidated":
 				if pagesAtFirstInvalidated < 0 {
 					pagesAtFirstInvalidated = len(planPages)
@@ -235,7 +275,10 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 		}
 	}
 
-	collect(3 * time.Second) // subscribe replies (reset window)
+	collect(10*time.Second, func() bool { return sawLogReset })
+	if !sawLogReset {
+		t.Fatal("did not receive the initial sync log window")
+	}
 
 	request := webrtc.RPCRequest{Version: 2, Type: "request", RequestID: "plan-send", Operation: "http.request",
 		Payload: webrtc.RPCPayload{Method: "POST", Path: "/v1/agents/agent-sim/messages",
@@ -244,7 +287,7 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 	if err := phone.sendOn(webrtc.ChannelRPC, request); err != nil {
 		t.Fatal(err)
 	}
-	collect(25 * time.Second)
+	collect(25*time.Second, func() bool { return completed })
 
 	if !completed {
 		t.Fatal("turn never completed")
@@ -262,6 +305,9 @@ func TestRemoteDaemonPlanStreamingSyncPeer(t *testing.T) {
 			t.Fatalf("plan pages %v missing %q in order", planPages, w)
 		}
 		at += next + 1
+	}
+	if !slices.Contains(planProgress, teamapi.AgentEventsPlanStepEntry{BotID: "agent-sim", TurnID: planTurnID, Current: 1, Total: 2}) {
+		t.Fatalf("no live runtime plan progress for turn %q: %v", planTurnID, planProgress)
 	}
 	for i := 1; i < len(planPageIDs); i++ {
 		if planPageIDs[i] != planPageIDs[0] || planCreated[i] != planCreated[0] {

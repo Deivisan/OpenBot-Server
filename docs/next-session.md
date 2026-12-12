@@ -3,7 +3,16 @@
 **Leia primeiro este arquivo.** Detalhe dos bugs: [`bugs-current.md`](bugs-current.md).
 Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.md).
 
-## Estado (2026-12-11 ~18:00 -03) — handoff p/ IA de análise profunda (sem novos fixes)
+## Update (2026-12-12)
+
+- B8 investigation found an event gap in the app log during the virtual-display
+  run. The Go host could send events out of sequence and let an event overtake
+  the auth reset. Both paths are fixed locally and have regression tests.
+- No device changes. The next check is a device run with the fixed host,
+  keyboard open and closed. Compare with Bun if the checklist still stays
+  off-screen. See [`bugs-current.md` §B8](bugs-current.md#b8--checklist-appears-only-at-turn-completion-high-host-event-ordering-fixed-device-validation-pending).
+
+## Estado (2026-12-11 ~18:00 -03) — handoff anterior
 - **Missão da próxima IA**: analisar o código inteiro e resolver o
   **B8 (checklist só aparece no fim)** + outros bugs que notar.
   Ponto de partida: `bugs-current.md` §B8 (verificado, hipóteses
@@ -21,10 +30,10 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 - **B9 (rotina no chat principal)**: fix `da84413` + refinamentos da
   onda. Validar no device: próxima rotina agendada deve renderizar
   só a linha de marcador (sem a bolha da instrução).
-- **B8 VERIFICADO (sem fix; causa no app)**: dono confirmou —
+- **B8 VERIFICADO (sintoma, antes do fix de ordenação)**: dono confirmou —
   sem salto, mas a lista só aparece no fim. Host entrega 6
   `conversation-page` ao vivo por turno (ring seq367–439, turno
-  16e6ab77); resíduo é view do app (teclado aberto congela).
+  16e6ab77); o ring não prova que o app aplicou cada página.
   Detalhe em `bugs-current.md` §B8.
 - Worktree: `~/Projetos/.wt/server-go` (branch `go`, em `fc1cbda`;
   demais branches não tocadas nesta sessão); commits da sessão:

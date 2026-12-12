@@ -118,12 +118,26 @@ func (g *Glue) handleAuthComplete(peerID string, frame map[string]any) {
 	clientNonce, _ := frame["clientNonce"].(string)
 	hostNonce, _ := frame["hostNonce"].(string)
 
+	p := g.peer(peerID)
+	if p == nil {
+		return
+	}
+	p.eventMu.Lock()
+	defer p.eventMu.Unlock()
+
 	g.mu.Lock()
-	p, ok := g.peers[peerID]
-	if !ok || p.clientNonce != clientNonce || p.hostNonce != hostNonce {
+	if g.peers[peerID] != p {
+		g.mu.Unlock()
+		return
+	}
+	if p.clientNonce != clientNonce || p.hostNonce != hostNonce {
 		g.mu.Unlock()
 		g.log("remote: auth-complete rejected for peer %s: nonce mismatch", peerID)
 		g.b.DisconnectPeer(peerID)
+		return
+	}
+	if p.authenticated {
+		g.mu.Unlock()
 		return
 	}
 	p.authenticated = true
@@ -147,5 +161,5 @@ func (g *Glue) handleAuthComplete(peerID string, frame map[string]any) {
 	// Standalone event-reset before the first event of this peer
 	// (AGENTS.md): {version:2,type:"event-reset",nextSequence} on the
 	// events channel, not wrapped in an event payload.
-	g.sendEventReset(peerID)
+	g.sendEventReset(peerID, p)
 }
