@@ -105,10 +105,15 @@ rm -f "$panel_out"
 
 step "controller (status --json)"
 json=$(bash "$ROOT/bun/openbot-headless" status --json 2>/dev/null)
-if printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "running" in d and "stale" in d' 2>/dev/null; then
+if printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "running" in d and "stale" in d and d["control_ok"] in ("0","1")' 2>/dev/null; then
   ok "status --json é JSON válido com os campos novos"
 else
-  no "status --json: $json"
+  no "invalid status --json (payload omitted)"
+fi
+if bash "$ROOT/scripts/test-control-status.bash"; then
+  ok "control socket and stale cache"
+else
+  no "control socket and stale cache"
 fi
 
 step "memory budget (guard #6; SKIP sem host rodando)"

@@ -369,6 +369,8 @@ cmd_status_short() {
 }
 
 status_pairs() {
+  # A cached online phase is not evidence that the control socket responded.
+  local control_ok=0
   local pid phase=offline account= email= server= remote= remote_signal= remote_peers= message= version= started= rss= threads= cpu= host_kb= host_impl= model= turn_limit= agent_state= bun_rss= total_rss= stale=0
   if pid=$(bun_pid); then
     phase=running
@@ -384,6 +386,7 @@ status_pairs() {
     local raw
     raw=$(socket_status 2>/dev/null) || raw=""
     if [ -n "$raw" ]; then
+      control_ok=1
       printf '%s\n' "$raw" >"$STATUS_CACHE.$$" 2>/dev/null &&
         mv -f "$STATUS_CACHE.$$" "$STATUS_CACHE" 2>/dev/null
     elif [ -r "$STATUS_CACHE" ]; then
@@ -481,6 +484,7 @@ print(owner.get("email",""))
   printf 'remote_peers=%s\n' "$remote_peers"
   printf 'loopback=%s\n' "$remote"
   printf 'stale=%s\n' "$stale"
+  printf 'control_ok=%s\n' "$control_ok"
   printf 'message=%s\n' "$message"
   printf 'version=%s\n' "$version"
   printf 'uptime_s=%s\n' "${started:-0}"
