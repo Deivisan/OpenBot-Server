@@ -39,7 +39,6 @@ use openbot_core::{
     wait_thread_lane, Ctx, RpcError, SentChat, MAX_TIMEOUT_S,
 };
 use openbot_signal::signal::Payload;
-use openbot_signal::text_frames::text_frames;
 use serde_json::{json, Value};
 
 pub struct QueueWorkerGuard {
@@ -550,26 +549,8 @@ async fn drain_queue(ctx: Ctx, agent: String, epoch: u64) {
                 if turn_id.is_none() {
                     turn_id = Some(sent.message_id.clone());
                 }
-                if let Some(events) = ctx.events.as_ref() {
-                    for (kind, payload) in text_frames(sent.event_frames) {
-                        if kind != "events" {
-                            continue;
-                        }
-                        let Some(text) = payload.text() else { continue };
-                        // Re-allocate the sequence at send time. These
-                        // frames were built during the turn, so their
-                        // numbers are older than anything emitted since;
-                        // forwarding them as-is can put N+1 on the wire
-                        // before N, and the client treats a gap as fatal.
-                        // Re-emitting the payload under the send lock keeps
-                        // allocation and delivery ordered.
-                        if let Ok(value) = serde_json::from_str::<Value>(text) {
-                            if let Some(payload) = value.get("payload") {
-                                let _ = emit_event(events, payload.clone()).await;
-                            }
-                        }
-                    }
-                }
+                // The core already broadcast completion under the event
+                // sequence lock. A second allocation would create a gap.
             }
             QueuedTurn::Failed(error) => {
                 eprintln!(

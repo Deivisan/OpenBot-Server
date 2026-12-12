@@ -61,9 +61,21 @@ pub async fn emit_event(
     let Some(frame) = event_frame(payload) else {
         return false;
     };
-    // Err means "no subscriber right now" (Signal disconnected): the turn
-    // still returns its frames in the RPC response, so nothing is lost.
+    // A reconnecting client recovers persisted messages from the snapshot.
     tx.send(("events".to_string(), frame)).is_ok()
+}
+
+// Called under event_send_lock. A live turn must publish its sequence now,
+// not reserve one for the worker to discard and replace with a second one.
+fn deliver_chat_event(ctx: &Ctx, payload: Value, fallback: &mut Vec<(String, String)>) {
+    if let Some(frame) = event_frame(payload) {
+        let item = ("events".to_string(), frame);
+        if let Some(events) = &ctx.events {
+            let _ = events.send(item);
+        } else {
+            fallback.push(item);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2066,9 +2078,7 @@ pub async fn send_chat_marking_turn_acquired(
             eprintln!("rpc: op=event result=dropped_too_large");
             return;
         }
-        if let Some(frame) = event_frame(payload) {
-            frames.push(("events".to_string(), frame));
-        }
+        deliver_chat_event(ctx, payload, frames);
     };
     if !quiet && streamed == 0 && !reply.is_empty() {
         let revision = persisted_seq.unwrap_or_else(|| prep.base_seq.saturating_add(2));
@@ -2125,12 +2135,8 @@ pub async fn send_chat_marking_turn_acquired(
         } else {
             None
         };
-        // Allocate these frames' sequences under the same send lock
-        // `emit_event` uses, so allocation order matches every other
-        // producer's; the caller still owns the actual send of the
-        // returned frames (full send-ordering needs the dispatcher to
-        // send under this lock too). Not held across the quiet path's
-        // `emit_event` above, which takes the lock itself.
+        // Allocate and broadcast the completion batch under the same
+        // lock as streamed deltas, with no intervening producer.
         let _event_seq_guard = event_send_lock().lock().await;
         push_event(
             json!({
@@ -5557,6 +5563,31 @@ mod tests {
             redact_memory_text("Authorization Bearer abcdefghij"),
             "Authorization [redacted] [redacted]"
         );
+    }
+
+    #[tokio::test]
+    async fn live_chat_completion_is_sent_once_without_worker_resequencing() {
+        let mut ctx = ctx_for(Path::new("."));
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        ctx.events = Some(tx);
+        let mut fallback = Vec::new();
+        let _guard = event_send_lock().lock().await;
+        let mut previous = None;
+        for kind in ["conversation-delta", "agents-changed", "turn-completed"] {
+            deliver_chat_event(&ctx, json!({"type":kind}), &mut fallback);
+            let (channel, frame) = rx.try_recv().unwrap();
+            assert_eq!(channel, "events");
+            let seq = event_frame_sequence(&frame).unwrap();
+            if let Some(last) = previous {
+                assert_eq!(seq, last + 1);
+            }
+            previous = Some(seq);
+        }
+        assert!(fallback.is_empty());
+        assert!(rx.try_recv().is_err());
+        ctx.events = None;
+        deliver_chat_event(&ctx, json!({"type":"turn-completed"}), &mut fallback);
+        assert_eq!(fallback.len(), 1);
     }
 
     #[tokio::test]
