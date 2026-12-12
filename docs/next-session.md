@@ -9,8 +9,11 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
   `a7f24cc` orders event writes and auth reset. `30d4960` fixes the remaining
   cause: the mobile send waited until the agent finished before receiving its
   202 receipt. Retest showed all three checklist updates during the turn.
-- Live Go host: `ae2dcba`, SHA-256 prefix `71943adbfa4c`. Gate `--full` green,
+- Live Go host: `9acfaeb`, SHA-256 prefix `0c314960ca96`. Gate `--full` green,
   255 capabilities. Virtual display, temporary ADB listener, and trace off.
+- B10 fixed in the same session: the agents list preview now updates after
+  every main-chat turn (Bun parity), verified on the virtual display
+  (`PREVIEW VD 789`, `agents-changed` before `turn-completed`).
 - Next checks: re-run with the keyboard open; investigate the missing
   denominator in the app's plan header. See [`bugs-current.md` §B8](bugs-current.md#b8--checklist-appears-only-at-turn-completion-fixed-on-device-with-the-keyboard-hidden).
 

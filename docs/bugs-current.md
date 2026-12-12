@@ -46,6 +46,23 @@ arquivos e próximo passo.
   PongTimeout`). Commit `1ec46b6`, testes
   `TestIngressPingPongKeepsIdleSocketAlive`/`TestIngressMissingPongDropsSocket`.
   No aparelho (sha `93b40c10…`): **0 quedas em 164s** pós-restart.
+- **B10 — resumo do último turno não atualiza na lista de agentes** (2026-12-12,
+  `9acfaeb`): o host Go nunca gravava o `preview` do `agent_json`; a lista
+  mostrava o último texto escrito pelo Bun (9/dez). Bun atualiza em
+  `turn-lifecycle.ts:3879` (`store.updatePreview(agentId, latestAssistant.text)`,
+  corte de 180 unidades UTF-16) e emite `agents-changed` **antes** do
+  `turn-completed`. O Go agora faz o mesmo: `UpdateAgentPreview` no
+  `SQLStore` (preview + `updatedAt`, campos preservados),
+  `publishAgentPreview` no `finishTurn` (só chat principal, só turno
+  completo, sem marcador `[[no-update]]`/`[silent]`, nunca quiet) e o hook
+  `AttachAgentChangedHook` → `emitAgentsChanged` (broadcast + sync
+  `agents.v1`). Evidência no VD: antes, turno `PREVIEW VD 456` deixou a prévia
+  antiga ("Estado atual da bateria…"); depois do deploy, `PREVIEW VD 789`
+  atualizou a linha para **PREVIEW VD 789 / 01:38** na lista, com
+  `agents-changed` seq 26 antes de `conversation-invalidated` 28 e
+  `turn-completed` 29. Testes: `TestPublishAgentPreview` (principal vs quiet,
+  marcadores e thread lateral) e `TestUpdateAgentPreview` (corte UTF-16 180,
+  campos preservados, 404) + e2e do plano agora exige prévia no roster.
 - **B1/B2 — sinal de completion (`conversation-invalidated`) + ordem Bun**
   (2026-12-11, commits `6f1282f` + `757855a`): o host agora emite, por
   peer, `conversation-invalidated{botId,revision}` (peer com
