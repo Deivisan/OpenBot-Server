@@ -944,6 +944,133 @@ async fn conversation_unread_counts_everything_after_clearing_the_cursor() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Regression: `GET /v1/agents/conversation-reads` must report the real
+/// read state of each agent's current thread. The route used to echo the
+/// stored cursor with a hardcoded `unreadCount: 0`, so the sidebar badge
+/// never reflected unread messages even though the cursor was right.
+#[tokio::test]
+async fn conversation_reads_reports_real_unread_counts() {
+    let dir = scratch("rpc-conv-reads-map");
+    let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
+    conn.execute_batch(
+        "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
+             model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
+             agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
+             CREATE TABLE projection_thread_messages (thread_id TEXT NOT NULL, \
+             message_id TEXT NOT NULL, turn_id TEXT, author TEXT NOT NULL, status TEXT NOT NULL, \
+             item_type TEXT, created_at TEXT NOT NULL, ordinal INTEGER NOT NULL, \
+             message_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL, \
+             group_start TEXT, group_first INTEGER, group_id TEXT, turn_rank INTEGER, \
+             PRIMARY KEY(thread_id, message_id));\
+             CREATE TABLE projection_thread_reads (thread_id TEXT NOT NULL, \
+             member_id TEXT NOT NULL, through_message_id TEXT, updated_at TEXT NOT NULL, \
+             PRIMARY KEY(thread_id, member_id));\
+             INSERT INTO projection_agents VALUES \
+             ('agent-1','t-1','opencode/x','2026-01-03T00:00:00.000Z',0,\
+             '{\"id\":\"agent-1\",\"threadId\":\"t-1\"}',0),\
+             ('agent-2','t-2','opencode/x','2026-01-03T00:00:00.000Z',1,\
+             '{\"id\":\"agent-2\",\"threadId\":\"t-2\"}',0),\
+             ('agent-3',NULL,'opencode/x','2026-01-03T00:00:00.000Z',2,\
+             '{\"id\":\"agent-3\"}',0),\
+             ('agent-4','t-4','opencode/x','2026-01-03T00:00:00.000Z',3,\
+             '{\"id\":\"agent-4\",\"threadId\":\"t-4\"}',0);\
+             INSERT INTO projection_thread_messages VALUES \
+             ('t-1','m-1',NULL,'user','completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+             '{\"id\":\"m-1\",\"text\":\"pergunta\"}',1,NULL,NULL,NULL,NULL),\
+             ('t-1','m-2',NULL,'assistant','completed',NULL,'2026-01-01T00:01:00.000Z',2,\
+             '{\"id\":\"m-2\",\"text\":\"resposta\"}',2,NULL,NULL,NULL,NULL),\
+             ('t-1','m-3',NULL,'agent','completed',NULL,'2026-01-01T00:02:00.000Z',3,\
+             '{\"id\":\"m-3\",\"text\":\"terceira\"}',3,NULL,NULL,NULL,NULL),\
+             ('t-1','m-4',NULL,'agent','completed','commentary','2026-01-01T00:03:00.000Z',4,\
+             '{\"id\":\"m-4\",\"text\":\"pensando\"}',4,NULL,NULL,NULL,NULL),\
+             ('t-2','m-5',NULL,'assistant','completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+             '{\"id\":\"m-5\",\"text\":\"um\"}',1,NULL,NULL,NULL,NULL),\
+             ('t-2','m-6',NULL,'agent','completed',NULL,'2026-01-01T00:01:00.000Z',2,\
+             '{\"id\":\"m-6\",\"text\":\"dois\"}',2,NULL,NULL,NULL,NULL),\
+             ('t-4','m-7',NULL,'assistant','completed',NULL,'2026-01-01T00:00:00.000Z',1,\
+             '{\"id\":\"m-7\",\"text\":\"antiga\"}',1,NULL,NULL,NULL,NULL),\
+             ('t-4','m-8',NULL,'assistant','completed',NULL,'2026-01-01T00:01:00.000Z',2,\
+             '{\"id\":\"m-8\",\"text\":\"ultima\"}',2,NULL,NULL,NULL,NULL);\
+             INSERT INTO projection_thread_reads VALUES \
+             ('t-1','local','m-1','2026-01-02T00:00:00.000Z'),\
+             ('t-4','local','gone-message','2026-01-02T00:00:00.000Z');",
+    )
+    .expect("seed conversation reads fixture");
+    let ctx = ctx_for(&dir);
+
+    let frame = only_rpc_frame(
+        &handle_text(
+            &ctx,
+            "rpc",
+            &http_request(
+                "conv-reads-1",
+                "GET",
+                "/v1/agents/conversation-reads",
+                json!(null),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(frame["result"]["status"], 200, "{frame}");
+    let body = &frame["result"]["body"];
+
+    // Cursor at m-1: m-2 and m-3 are unread; m-4 is commentary and m-1
+    // itself is the user's own message, so neither counts.
+    assert_eq!(
+        body["agent-1"],
+        json!({
+            "unreadCount": 2,
+            "firstUnreadMessageId": "m-2",
+            "throughMessageId": "m-1",
+        }),
+        "{frame}"
+    );
+    // No cursor row: every visible agent message is unread.
+    assert_eq!(
+        body["agent-2"],
+        json!({
+            "unreadCount": 2,
+            "firstUnreadMessageId": "m-5",
+            "throughMessageId": Value::Null,
+        }),
+        "{frame}"
+    );
+    // Agent without a current thread: the honest zero state.
+    assert_eq!(
+        body["agent-3"],
+        json!({
+            "unreadCount": 0,
+            "firstUnreadMessageId": Value::Null,
+            "throughMessageId": Value::Null,
+        }),
+        "{frame}"
+    );
+    // A cursor pointing at a gone message resets to the thread's latest
+    // message, the same rule `threads::conversation_read_state` applies.
+    assert_eq!(
+        body["agent-4"],
+        json!({
+            "unreadCount": 0,
+            "firstUnreadMessageId": Value::Null,
+            "throughMessageId": "m-8",
+        }),
+        "{frame}"
+    );
+
+    // Shape: exactly the three contract keys per agent, no per-thread
+    // `taskId` leaking from the batched core shape.
+    for (agent_id, state) in body.as_object().expect("read map object") {
+        let keys = state.as_object().expect("read state object");
+        assert_eq!(keys.len(), 3, "{agent_id}: {state}");
+        for key in ["unreadCount", "firstUnreadMessageId", "throughMessageId"] {
+            assert!(keys.contains_key(key), "{agent_id}: {state}");
+        }
+        assert!(!keys.contains_key("taskId"), "{agent_id}: {state}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Queue snapshots aggregate into the runtime snapshot's activity:
 /// a running delivery is an active turn and running work, a queued
 /// one is starting work, and every agent with pending work gets a

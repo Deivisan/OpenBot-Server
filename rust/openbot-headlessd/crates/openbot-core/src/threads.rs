@@ -497,7 +497,7 @@ fn mark_read_key_sql(thread_id: &str, message_id_column: &str) -> String {
 /// the same as the sibling `unread-from` route: a DB without those
 /// tables cannot answer reads at all, and a silent zero state would
 /// hide it.
-async fn batch_thread_read_states(
+pub async fn batch_thread_read_states(
     ctx: &Ctx,
     threads: &[(String, String)],
 ) -> Result<Vec<Value>, RpcError> {

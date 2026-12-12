@@ -1180,57 +1180,36 @@ pub(super) fn route_sidebar_action(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
 }
 
 /// `GET /v1/agents/conversation-reads`: map agentId -> read state (v1
-/// `isV1ConversationReadStates` shape). `throughMessageId` comes from
-/// `projection_thread_reads` (latest row per thread wins); unread counts are
-/// not recomputed by this host, so they are reported as 0/null.
+/// `isV1ConversationReadStates` shape) for the agent's current thread. The
+/// count/first/through trio is the same state
+/// `threads::conversation_read_state` computes — a stored cursor whose
+/// message is gone resets to the thread's latest message, and no cursor
+/// means every visible agent message is unread — but all agents' current
+/// threads are resolved in one SQL pass instead of one call per agent, so
+/// the sidebar burst pays no N+1. An agent without a current thread answers
+/// the zero state.
 pub(super) async fn load_conversation_reads(ctx: &Ctx) -> Result<Value, RpcError> {
     let agents = load_agents(ctx).await?;
-    let rows = sqlite_json_rows(
-        ctx,
-        "SELECT thread_id, through_message_id, updated_at \
-         FROM projection_thread_reads ORDER BY updated_at DESC LIMIT 5000;",
-    )
-    .await?;
-    let mut through_by_thread: Vec<(String, String)> = Vec::new();
-    for row in &rows {
-        let Some(thread_id) = row
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .filter(|s| valid_state_id(s))
-        else {
-            continue;
-        };
-        if through_by_thread.iter().any(|(t, _)| t == thread_id) {
-            continue;
-        }
-        let through = row
-            .get("through_message_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        through_by_thread.push((thread_id.to_string(), truncate_chars(through, 128)));
-    }
     let mut out = serde_json::Map::new();
-    for agent in &agents {
-        let through: Value = agent
-            .thread_id
-            .as_ref()
-            .and_then(|tid| {
-                through_by_thread
-                    .iter()
-                    .find(|(t, _)| t == tid)
-                    .map(|(_, v)| v.clone())
-            })
-            .filter(|v| !v.is_empty())
-            .map(|v| json!(v))
-            .unwrap_or(Value::Null);
-        out.insert(
-            agent.id.clone(),
-            json!({
-                "unreadCount": 0,
-                "firstUnreadMessageId": Value::Null,
-                "throughMessageId": through,
-            }),
-        );
+    let mut wanted = Vec::new();
+    for agent in agents {
+        if let Some(thread) = agent.thread_id.filter(|id| !id.is_empty()) {
+            wanted.push((thread, agent.id));
+        } else {
+            out.insert(agent.id, empty_read_state(Value::Null));
+        }
+    }
+    // The batch query preserves input order and echoes our correlation
+    // key as taskId. Only the three read-state fields belong on this wire.
+    let states = threads::batch_thread_read_states(ctx, &wanted).await?;
+    if states.len() != wanted.len() {
+        return Err(RpcError::host_error("incomplete conversation reads"));
+    }
+    for ((_, agent_id), mut state) in wanted.into_iter().zip(states) {
+        if let Some(fields) = state.as_object_mut() {
+            fields.remove("taskId");
+        }
+        out.insert(agent_id, state);
     }
     Ok(Value::Object(out))
 }
