@@ -8,6 +8,7 @@
 use openbot_core::{
     invalid_request, is_identifier, new_uuid, now_rfc3339_millis, Ctx, RpcError, MAX_TEXT_CHARS,
 };
+use serde_json::json;
 use serde_json::Value;
 
 pub fn build_queued_entry(
