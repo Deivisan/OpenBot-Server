@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 )
 
 // Google Apps credits (google-apps-usage-v1).
@@ -24,13 +25,15 @@ const GoogleAppsCreditsPath = "/v1/google-apps/credits"
 const (
 	creditMediaHostHeader      = "X-OpenBot-Host"
 	creditMediaHostTokenHeader = "X-OpenBot-Host-Token"
-	googleAppsMonthLimit       = 7 // YYYY-MM
 )
+
+// googleAppsMonthPattern is the contract's GOOGLE_APPS_MONTH_PATTERN.
+var googleAppsMonthPattern = regexp.MustCompile(`^[0-9]{4}-(0[1-9]|1[0-2])$`)
 
 // GoogleAppsPaidCredits returns the month's paid credits for this host.
 // month is YYYY-MM; the caller passes the current UTC month.
 func (c *Client) GoogleAppsPaidCredits(ctx context.Context, month string) (int, error) {
-	if len(month) != googleAppsMonthLimit {
+	if !googleAppsMonthPattern.MatchString(month) {
 		return 0, fmt.Errorf("account: invalid google apps month")
 	}
 	hostID := c.HostID()
@@ -53,7 +56,11 @@ func (c *Client) GoogleAppsPaidCredits(ctx context.Context, month string) (int, 
 	req.Header.Set(creditMediaHostHeader, hostID)
 	req.Header.Set(creditMediaHostTokenHeader, token)
 
-	resp, err := c.httpClient().Do(req)
+	// Refuse redirects: X-OpenBot-Host-Token is a custom header, and Go
+	// does not strip it across origins like it does Authorization.
+	client := *c.httpClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("account: google apps credits request failed: %w", err)
 	}
@@ -72,6 +79,9 @@ func (c *Client) GoogleAppsPaidCredits(ctx context.Context, month string) (int, 
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return 0, fmt.Errorf("account: google apps credits response is not JSON: %w", err)
+	}
+	if out.Month != month {
+		return 0, fmt.Errorf("account: google apps credits month mismatch")
 	}
 	if out.PaidCredits < 0 {
 		return 0, fmt.Errorf("account: google apps credits response is invalid")

@@ -131,6 +131,15 @@ func (r *Router) WithGoogleAppsUsage(deps GoogleAppsUsageDeps) []string {
 	return []string{GoogleAppsUsageCapability}
 }
 
+// googleAppsClaimCheck mirrors the Bun `capabilities.has(...)` guard: a
+// peer that did not claim google-apps-usage-v1 gets the honest 400.
+func googleAppsClaimCheck(req Request) error {
+	if req.Peer.Capabilities != nil && !PromptsExtPeerHasCapability(req.Peer, GoogleAppsUsageCapability) {
+		return errUnsupported("Google apps usage unsupported.")
+	}
+	return nil
+}
+
 func (s *googleAppsUsageService) month() string {
 	return s.now().UTC().Format("2006-01")
 }
@@ -153,6 +162,14 @@ func (s *googleAppsState) roll(month string) {
 	*s = googleAppsState{Version: 1, Month: month, LimitCredits: limit}
 }
 
+// googleAppsMonthOK mirrors GOOGLE_APPS_MONTH_PATTERN.
+func googleAppsMonthOK(month string) bool {
+	t, err := time.Parse("2006-01", month)
+	return err == nil && t.Format("2006-01") == month
+}
+
+const googleAppsMaxCalls = 1_000_000_000
+
 func (s *googleAppsUsageService) loadLocked() googleAppsState {
 	state := defaultGoogleAppsState()
 	raw, err := os.ReadFile(s.path)
@@ -163,7 +180,15 @@ func (s *googleAppsUsageService) loadLocked() googleAppsState {
 	if err := json.Unmarshal(raw, &stored); err != nil || stored.Version != 1 {
 		return state
 	}
-	if stored.Calls.Gmail < 0 || stored.Calls.Calendar < 0 || stored.Calls.Drive < 0 || stored.PaidCredits < 0 {
+	if !googleAppsMonthOK(stored.Month) {
+		return state
+	}
+	for _, calls := range []int{stored.Calls.Gmail, stored.Calls.Calendar, stored.Calls.Drive} {
+		if calls < 0 || calls > googleAppsMaxCalls {
+			return state
+		}
+	}
+	if stored.PaidCredits < 0 || stored.PaidCredits > googleAppsMaxCalls {
 		return state
 	}
 	if stored.LimitCredits != nil && (*stored.LimitCredits < 0 || *stored.LimitCredits > googleAppsLimitMax) {
@@ -172,22 +197,47 @@ func (s *googleAppsUsageService) loadLocked() googleAppsState {
 	return stored
 }
 
-func (s *googleAppsUsageService) saveLocked(state googleAppsState) {
+// saveLocked writes the preference atomically (unique temp file, fsync,
+// rename). Errors surface to the caller: a lost limit update must not
+// answer 200.
+func (s *googleAppsUsageService) saveLocked(state googleAppsState) error {
 	state.Version = 1
 	raw, err := json.Marshal(state)
 	if err != nil {
-		return
+		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return
+	tmp, err := os.CreateTemp(filepath.Dir(s.path), filepath.Base(s.path)+".tmp-*")
+	if err != nil {
+		return err
 	}
-	_ = os.Rename(tmp, s.path)
+	name := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, s.path); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
+}
+
+func googleAppsStoreError() *Error {
+	return &Error{Code: "host_error", Message: "Could not save the Google apps state.", Status: 500}
 }
 
 // snapshot builds the wire shape (GoogleAppsAllowance.usage).
-func (s *googleAppsUsageService) snapshot(state googleAppsState) map[string]any {
-	month := s.month()
+func (s *googleAppsUsageService) snapshot(state googleAppsState, month string) map[string]any {
 	var limit any
 	if state.LimitCredits != nil {
 		limit = *state.LimitCredits
@@ -210,18 +260,24 @@ func (s *googleAppsUsageService) snapshot(state googleAppsState) map[string]any 
 
 // refreshCredits reconciles the paid credits with CentralAuth. The
 // saved value only grows (GoogleAppsAllowance.#savePaid); a failed read
-// keeps the stored value and never fails the route.
-func (s *googleAppsUsageService) refreshCredits(ctx context.Context, state *googleAppsState) {
+// keeps the stored value and never fails the route. The network read
+// runs outside the mutex; the save re-loads the current state so a
+// concurrent /limit update is never overwritten.
+func (s *googleAppsUsageService) refreshCredits(ctx context.Context, month string) {
 	if s.credits == nil {
 		return
 	}
-	paid, err := s.credits.GoogleAppsPaidCredits(ctx, s.month())
-	if err != nil || paid < state.PaidCredits {
+	paid, err := s.credits.GoogleAppsPaidCredits(ctx, month)
+	if err != nil {
 		return
 	}
-	if paid != state.PaidCredits {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.loadLocked()
+	state.roll(month)
+	if paid > state.PaidCredits {
 		state.PaidCredits = paid
-		s.saveLocked(*state)
+		_ = s.saveLocked(state) // best effort: the read still answers
 	}
 }
 
@@ -230,20 +286,33 @@ func (s *googleAppsUsageService) handleUsage(ctx context.Context, req Request) (
 	if _, err := decodeAdminBody(req.Body, nil, nil); err != nil {
 		return Result{}, err
 	}
+	if err := googleAppsClaimCheck(req); err != nil {
+		return Result{}, err
+	}
+	month := s.month()
 	s.mu.Lock()
 	state := s.loadLocked()
-	if state.Month != s.month() {
-		state.roll(s.month())
-		s.saveLocked(state)
+	if state.Month != month {
+		state.roll(month)
+		if err := s.saveLocked(state); err != nil {
+			s.mu.Unlock()
+			return Result{}, googleAppsStoreError()
+		}
 	}
 	s.mu.Unlock()
-	s.refreshCredits(ctx, &state)
-	return Result{Status: 200, Body: s.snapshot(state)}, nil
+	s.refreshCredits(ctx, month)
+	s.mu.Lock()
+	snapshot := s.snapshot(s.loadLocked(), month)
+	s.mu.Unlock()
+	return Result{Status: 200, Body: snapshot}, nil
 }
 
 // handleLimit serves POST /v1/admin/host/google-apps-usage/limit
 // `{limitCredits: number|null}` -> the new snapshot.
 func (s *googleAppsUsageService) handleLimit(ctx context.Context, req Request) (Result, error) {
+	if err := googleAppsClaimCheck(req); err != nil {
+		return Result{}, err
+	}
 	raw, err := decodeAdminBody(req.Body, []string{"limitCredits"}, nil)
 	if err != nil {
 		return Result{}, err
@@ -256,11 +325,16 @@ func (s *googleAppsUsageService) handleLimit(ctx context.Context, req Request) (
 		}
 		limit = &parsed
 	}
+	month := s.month()
 	s.mu.Lock()
 	state := s.loadLocked()
-	state.roll(s.month())
+	state.roll(month)
 	state.LimitCredits = limit
-	s.saveLocked(state)
+	if err := s.saveLocked(state); err != nil {
+		s.mu.Unlock()
+		return Result{}, googleAppsStoreError()
+	}
+	snapshot := s.snapshot(state, month)
 	s.mu.Unlock()
-	return Result{Status: 200, Body: s.snapshot(state)}, nil
+	return Result{Status: 200, Body: snapshot}, nil
 }

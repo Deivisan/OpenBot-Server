@@ -32,6 +32,9 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/vault"
 )
 
+// Compile-time proof that the account client backs google-apps-usage-v1.
+var _ teamapi.GoogleAppsPaidCredits = (*account.Client)(nil)
+
 // AttachAdmin builds the admin producers and attaches their routes.
 // It is local-only: no account, no bridge, no network beyond the
 // unauthenticated GitHub read. A vault the daemon could not build is

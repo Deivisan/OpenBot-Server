@@ -181,6 +181,11 @@ func TestAccountCapsProofSignedInDaemonAnnouncesFive(t *testing.T) {
 		t.Fatalf("signed-in router Validate: %v", err)
 	}
 	announced := accountCapsProofAnnounced(d)
+	// Release baseline: a wiring change that silently changes the advertised
+	// set must fail here, not only in the docs.
+	if len(announced) != 266 {
+		t.Fatalf("signed-in daemon announces %d capabilities, want the audited 266", len(announced))
+	}
 	t.Logf("signed-in daemon announces %d capabilities; the five under test: publish=%v install=%v update=%v context-usage=%v conversation-delta=%v",
 		len(announced),
 		announced["agent-publish-v1"], announced["agent-install-v1"], announced["agent-update-v1"],
@@ -291,6 +296,9 @@ func TestAccountCapsProofNoAccountAnnouncesNoneOfFive(t *testing.T) {
 	defer d.Close()
 
 	announced := accountCapsProofAnnounced(d)
+	if len(announced) != 257 {
+		t.Fatalf("no-account daemon announces %d capabilities, want the audited 257", len(announced))
+	}
 	for _, name := range accountCapsProofFive {
 		if announced[name] {
 			t.Errorf("no-account daemon announces %q; want absent (this is the dump condition that undercounts)", name)

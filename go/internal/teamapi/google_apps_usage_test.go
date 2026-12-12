@@ -6,9 +6,23 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
+
+type blockingGoogleAppsCredits struct {
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+	paid    int
+}
+
+func (b *blockingGoogleAppsCredits) GoogleAppsPaidCredits(_ context.Context, _ string) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return b.paid, nil
+}
 
 type fakeGoogleAppsCredits struct {
 	paid  int
@@ -85,6 +99,57 @@ func TestGoogleAppsUsageSnapshot(t *testing.T) {
 	}
 	if stored.Version != 1 || stored.PaidCredits != 2 || stored.Month != "2026-12" {
 		t.Fatalf("stored = %+v", stored)
+	}
+}
+
+func TestGoogleAppsUsageClaimGate(t *testing.T) {
+	dir := t.TempDir()
+	fixed := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	router := NewRouter(newFakeStore(), "test")
+	router.WithGoogleAppsUsage(GoogleAppsUsageDeps{UserData: dir, Now: func() time.Time { return fixed }})
+	peer := PeerContext{MemberID: "m1", Role: RoleOwner, Capabilities: []string{"other-v1"}}
+	res := router.DispatchPeer(context.Background(), "POST", GoogleAppsUsageRoute, peer, json.RawMessage(`{}`))
+	if res.Status != 400 {
+		t.Fatalf("unclaimed capability = %d, want 400", res.Status)
+	}
+	peer.Capabilities = []string{GoogleAppsUsageCapability}
+	res = router.DispatchPeer(context.Background(), "POST", GoogleAppsUsageRoute, peer, json.RawMessage(`{}`))
+	if res.Status != 200 {
+		t.Fatalf("claimed capability = %d, want 200", res.Status)
+	}
+}
+
+func TestGoogleAppsUsageNoLostLimitUpdate(t *testing.T) {
+	dir := t.TempDir()
+	fixed := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	router := NewRouter(newFakeStore(), "test")
+	credits := &blockingGoogleAppsCredits{started: make(chan struct{}), release: make(chan struct{}), paid: 3}
+	router.WithGoogleAppsUsage(GoogleAppsUsageDeps{
+		UserData: dir,
+		Credits:  credits,
+		Now:      func() time.Time { return fixed },
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		res := dispatch(t, router, "POST", GoogleAppsUsageRoute, `{}`)
+		if res.Status != 200 {
+			t.Errorf("usage status = %d", res.Status)
+		}
+	}()
+	<-credits.started
+	if res := dispatch(t, router, "POST", GoogleAppsUsageLimitRoute, `{"limitCredits":42}`); res.Status != 200 {
+		t.Fatalf("limit status = %d", res.Status)
+	}
+	close(credits.release)
+	<-done
+	res := dispatch(t, router, "POST", GoogleAppsUsageRoute, `{}`)
+	snap := googleAppsSnapshot(t, res.Body)
+	if snap["limitCredits"] != float64(42) {
+		t.Fatalf("limitCredits = %v, want 42 (lost update)", snap["limitCredits"])
+	}
+	if snap["paidCredits"] != float64(3) {
+		t.Fatalf("paidCredits = %v, want 3", snap["paidCredits"])
 	}
 }
 
