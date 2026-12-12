@@ -77,6 +77,16 @@ Testes destrutivos (stop/restart/SIGKILL/rede/reboot) só em instância isolada 
 reserva — receita em [`docs/test-gates/01-device-inventory.md`](docs/test-gates/01-device-inventory.md).
 Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
 
+### Host migration checks
+
+- Verify a consistent database backup before rehearsing a migration on a
+  disposable copy. Compare agents, messages, memories and routines after shutdown.
+- Run `bash scripts/test-control-status.bash`. A cached online phase must not
+  count as a successful socket probe (`stale=1`, `control_ok=0`).
+- Record isolated tests separately from official app acceptance. Require a
+  successful agent turn, app pairing and a tested fallback on a spare device
+  before recommending a change of primary host.
+
 ## Convenções
 
 - Código, comentários, commits, issues e `docs/*.md` em **inglês**; interface do painel e
