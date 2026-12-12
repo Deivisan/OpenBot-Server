@@ -12,7 +12,7 @@ on the PC can connect as another client, independently of the phone module.
 - `openbot-module-<version>.zip` for KernelSU (module at the ZIP root);
 - `openbot-server-<version>-android-aarch64.tar.gz` with the daemon, controller,
   host-mode switch, config example and installer;
-- `SHA256SUMS` for both files.
+- `SHA256SUMS` for the archives (the handoff folder extends it to the docs).
 
 Verify the checksums. Unpack the tarball **inside the chroot** and run
 `sh install.sh` there as root. Install the ZIP through KernelSU separately.

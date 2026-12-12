@@ -24,7 +24,7 @@ Copy the whole folder to the phone, e.g. `/sdcard/Download/openbot/`.
 | `openbot-module-0.0.5.zip` (KernelSU) | `283117f0204e0751bdff0e570f178e20396966a9decb646cc088659b65c5e70d` |
 | `openbot-server-0.0.5-android-aarch64.tar.gz` (chroot) | `0e89cc59bb1e1f49d1a8b8a33c3cb5a7e3247e8dba50199d1163c808e105f98f` |
 | daemon inside the tarball (AArch64 musl) | `91b59144cd6d027e8c024eff7fdb45545d4fce546f1b09797b7095afd389e6c2` |
-| `SHA256SUMS` | verifies the two archives; daemon hash above is separate |
+| `SHA256SUMS` | verifies every file in the handoff folder (archives + handoff/prompt/README); the daemon hash above is separate |
 
 The PC gates: 723 release tests, Clippy, remote e2e 463 extras, ARM64
 musl/GNU smoke + ACP under QEMU. The bundle was installed in a fake root and
