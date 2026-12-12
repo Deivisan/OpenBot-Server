@@ -1475,10 +1475,14 @@ async fn interrupt_and_check(
                 let value: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
                 match value.get("requestId").and_then(Value::as_str) {
                     Some("sim-interrupt") => {
-                        cancelled = value
-                            .pointer("/result/body/cancelled")
-                            .and_then(Value::as_bool)
-                            == Some(true);
+                        // Bun answers `empty(204)`; the old Rust body
+                        // (`{ok, cancelled}`) is no longer on the wire.
+                        let status = value.pointer("/result/status").and_then(Value::as_u64);
+                        cancelled = status == Some(204)
+                            || value
+                                .pointer("/result/body/cancelled")
+                                .and_then(Value::as_bool)
+                                == Some(true);
                     }
                     Some("sim-msg") => chat_response = true,
                     _ => {}
