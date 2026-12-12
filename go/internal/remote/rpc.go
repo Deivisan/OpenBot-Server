@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Deivisan/OpenBot-Server/go/internal/files"
 	"github.com/Deivisan/OpenBot-Server/go/internal/teamapi"
@@ -77,6 +78,14 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 			query = u.Query()
 		}
 	}
+	traceStatus := 500
+	if debugFramesLog {
+		start := time.Now()
+		method, route := g.rpcTraceRoute(req.Payload.Method, path)
+		defer func() {
+			g.log("wire rpc method=%s route=%s status=%d elapsed_ms=%d", method, route, traceStatus, time.Since(start).Milliseconds())
+		}()
+	}
 	body := req.Payload.Body
 	bodyTransferID := req.Payload.BodyTransferID
 	contentType := req.Payload.ContentType
@@ -99,6 +108,7 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 	if status >= 400 && file == nil {
 		code, message := httpErrorFrameFields(status, bodyOut)
 		raw, _ := webrtc.MarshalRPCError(requestID, code, message, status)
+		traceStatus = status
 		_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
 		if after != nil {
 			after()
@@ -131,10 +141,32 @@ func (g *Glue) handleRequest(peerID string, frame map[string]any) {
 		_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
 		return
 	}
+	traceStatus = status
 	_ = g.b.Send(peerID, webrtc.ChannelRPC, string(raw))
 	if after != nil {
 		after()
 	}
+}
+
+func (g *Glue) rpcTraceRoute(method, path string) (string, string) {
+	switch method {
+	case "GET", "POST", "PATCH", "PUT", "DELETE", "HEAD", "OPTIONS":
+	default:
+		method = "other"
+	}
+	if g.router != nil {
+		if pattern := g.router.RoutePattern(method, path); pattern != "" {
+			return method, pattern
+		}
+	}
+	switch path {
+	case "/v1/compatibility", "/v1/attachments", "/v1/workspace-files", "/v1/shared-files", "/v1/sidebar-folders":
+		return method, path
+	}
+	if strings.HasPrefix(path, "/v1/attachments/") {
+		return method, "/v1/attachments/{ref}"
+	}
+	return method, "unmatched"
 }
 
 // httpErrorFrameFields extracts the RPC error code/message from a

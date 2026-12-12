@@ -516,6 +516,10 @@ func (g *Glue) OnEvent(ev webrtc.Event) {
 			g.log("remote: signal event dropped (queue full): %s", ev.Type)
 		}
 	case webrtc.EventData:
+		if debugFramesLog {
+			kind, size := traceInboundFrame(ev.Data)
+			g.log("wire in channel=%s type=%s bytes=%d", ev.Channel, kind, size)
+		}
 		switch ev.Channel {
 		case webrtc.ChannelRPC:
 			text, ok := ev.Data.(string)

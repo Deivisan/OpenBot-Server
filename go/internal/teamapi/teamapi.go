@@ -289,6 +289,12 @@ func (r *Router) Dispatch(ctx context.Context, method, path string, body json.Ra
 	return r.DispatchMember(ctx, method, path, "", body)
 }
 
+// RoutePattern returns the registered template, never request path values.
+func (r *Router) RoutePattern(method, path string) string {
+	route, _, _ := r.lookup(method, path)
+	return route.Pattern
+}
+
 // DispatchMember is Dispatch with the requesting member id. The bridge
 // calls it once the peer is authenticated; member-scoped routes
 // (sidebar pins) read it from Request.Member. Admin routes are gated

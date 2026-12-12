@@ -9,7 +9,7 @@ import (
 	"github.com/Deivisan/OpenBot-Server/go/internal/webrtc"
 )
 
-// debugFramesLog gates the compact lifecycle log in sendEvent
+// debugFramesLog gates the metadata-only transport trace
 // (env OPENBOT_HEADLESS_DEBUG_FRAMES=1, the Bun frame-debug switch
 // name). Off by default: the shipped binary must not log every
 // lifecycle event. The debug probe ring (/v1/debug/events) always
@@ -152,20 +152,13 @@ func (g *Glue) sendEvent(peerID string, payload map[string]any) {
 		return
 	}
 	p.nextSeq++
-	// Compact lifecycle log (scroll/flicker + turn closure
-	// tracing), env-gated: see debugFramesLog.
-	if debugFramesLog {
-		if typ, _ := payload["type"].(string); typ != "" {
-			switch typ {
-			case "turn-started", "turn-completed", "runtime-snapshot", "conversation", "conversation-invalidated", "sync-changes":
-				g.log("evt seq=%d type=%s bytes=%d", seq, typ, len(raw))
-			}
-		}
-	}
 	itemType, _ := payload["itemType"].(string)
 	evtType, _ := payload["type"].(string)
 	g.debugProbe.Record(seq, evtType, len(raw), itemType)
-	_ = g.b.Send(peerID, webrtc.ChannelEvents, string(raw))
+	err = g.b.Send(peerID, webrtc.ChannelEvents, string(raw))
+	if debugFramesLog {
+		g.log("evt seq=%d type=%s bytes=%d sent=%t", seq, evtType, len(raw), err == nil)
+	}
 }
 
 // sendEventReset sends the standalone event-reset frame
@@ -183,5 +176,43 @@ func (g *Glue) sendEventReset(peerID string, p *peerState) {
 	if err != nil {
 		return
 	}
-	_ = g.b.Send(peerID, webrtc.ChannelEvents, string(raw))
+	err = g.b.Send(peerID, webrtc.ChannelEvents, string(raw))
+	if debugFramesLog {
+		g.log("wire out channel=events type=event-reset next=%d sent=%t", p.nextSeq, err == nil)
+	}
+}
+
+func traceInboundFrame(data any) (string, int) {
+	var text string
+	switch v := data.(type) {
+	case []byte:
+		return "binary", len(v)
+	case string:
+		text = v
+	default:
+		return "unknown", 0
+	}
+	var frame struct {
+		Type    string `json:"type"`
+		Control struct {
+			Type string `json:"type"`
+		} `json:"control"`
+	}
+	if err := json.Unmarshal([]byte(text), &frame); err != nil {
+		return "invalid", len(text)
+	}
+	kind := frame.Type
+	if kind == "event-control" {
+		kind = frame.Control.Type
+	}
+	if teamapi.IsSyncClientMessageType(kind) {
+		return kind, len(text)
+	}
+	switch kind {
+	case "request", "auth-init", "auth-complete", "event-ack", "runtime-snapshot-request",
+		"team-typing", "file-open", "file-complete", "file-cancel", "file-ack":
+		return kind, len(text)
+	default:
+		return "unknown", len(text)
+	}
 }
