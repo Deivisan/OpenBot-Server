@@ -353,8 +353,8 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     </div>
     <div class="ram-bar" role="img" aria-label="RAM do host e do agente"><i class="seg-host" id="ram-seg-host"></i><i class="seg-agent" id="ram-seg-agent"></i></div>
     <div class="ram-legend">
-      <span><i class="dot host" aria-hidden="true"></i>host <span id="ram-host-val">—</span></span>
-      <span><i class="dot agent" aria-hidden="true"></i>agente <span id="ram-agent-val">—</span></span>
+      <span><i class="dot host" aria-hidden="true"></i><span id="ram-host-val">—</span></span>
+      <span><i class="dot agent" aria-hidden="true"></i><span id="ram-agent-val">—</span></span>
     </div>
     <div class="grid mini-grid">
       <div class="tile">
@@ -507,8 +507,8 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'Uso de RAM do aparelho': 'Device RAM usage',
       'RAM do host e do agente': 'Host and agent RAM',
       '{f} GB livres': '{f} GB free',
-      'host {h}M': 'host {h}M',
-      'agente {a}M': 'agent {a}M',
+      'host {h}': 'host {h}',
+      'agente {a}': 'agent {a}',
       'OpenCode (ACP)': 'OpenCode (ACP)',
       'Logs': 'Logs',
       'OpenBot Server · módulo 0.4 · KernelSU Next': 'OpenBot Server · module 0.4 · KernelSU Next',
@@ -594,8 +594,8 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'Uso de RAM do aparelho': '设备内存占用',
       'RAM do host e do agente': '主机与智能体内存',
       '{f} GB livres': '空闲 {f} GB',
-      'host {h}M': '主机 {h}M',
-      'agente {a}M': '智能体 {a}M',
+      'host {h}': '主机 {h}',
+      'agente {a}': '智能体 {a}',
       'OpenCode (ACP)': 'OpenCode (ACP)',
       'Logs': '日志',
       'OpenBot Server · módulo 0.4 · KernelSU Next': 'OpenBot Server · 模块 0.4 · KernelSU Next',
@@ -859,8 +859,9 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     devSeg.style.width = (unknown || !isFinite(devPct)) ? '0%' : Math.min(100, Math.max(0, devPct)) + '%';
     devSeg.className = (!unknown && isFinite(devPct) && devPct >= 85) ? 'bad' : (!unknown && isFinite(devPct) && devPct >= 70) ? 'warn' : '';
     text($('#m-rss'), (unknown || !totalMb) ? '—' : Math.round(totalMb) + 'M', true);
-    text($('#ram-host-val'), (unknown || !running || !totalMb) ? '—' : t('host {h}M', { h: Math.round(hostMb) }));
-    text($('#ram-agent-val'), (unknown || !running || !totalMb) ? '—' : t('agente {a}M', { a: Math.round(agentMb) }));
+    var showMemory = !unknown && running && totalMb;
+    text($('#ram-host-val'), t('host {h}', { h: showMemory ? Math.round(hostMb) + ' MB' : '—' }));
+    text($('#ram-agent-val'), t('agente {a}', { a: showMemory ? Math.round(agentMb) + ' MB' : '—' }));
     var segBase = totalMb || 1;
     $('#ram-seg-host').style.width = (unknown || !running || !totalMb) ? '0%' : Math.min(100, hostMb * 100 / segBase) + '%';
     $('#ram-seg-agent').style.width = (unknown || !running || !totalMb) ? '0%' : Math.min(100, agentMb * 100 / segBase) + '%';
