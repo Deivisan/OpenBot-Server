@@ -1,0 +1,62 @@
+# Device session 2026-12-12 — peer event gap and deploy of `2ad8e87`
+
+Operational record (PT-BR) of the production pass on the POCO X7 Pro (rodin).
+Host: Rust `0.0.5-headless`, commit `2ad8e87` (AArch64 musl, sha256
+`826ef7fb2e0591…9db9`), module `0.4`. The Go host stays installed as the
+documented rollback.
+
+## Root cause of the blank conversation: per-peer event reset
+
+Symptom: the official app authenticated two peers (`peers=2` on every
+reconnect), then failed the new one with `The host event stream has a gap`
+(`peer event-gap: expected 1, got 29`) and the open conversation went blank
+while the roster kept rendering.
+
+The reset that resyncs a fresh peer's event cursor was tracked per **Signal
+connection** (`LoopState::event_reset_pending`). Once the first peer consumed
+it, every later peer that became the outbound `events` target received
+mid-stream sequences without an `event-reset` and was failed by the client.
+
+Fix (`2ad8e87`): `Shared::events_reset_requested` is armed **before** an
+`events` channel enters the outbound registry (`promote_channels`,
+`bind_channel`) and consumed right before the next events frame or pending
+flush, so each newly promoted peer is preceded by `event-reset{nextSequence}`.
+After deploy the app log shows `peer event-reset: after 0, next N` on every
+peer switch and zero `event stream has a gap` for the rest of the session.
+
+## Other fixes landed in this pass
+
+| Commit | Fix |
+| --- | --- |
+| `7a2bafb` | chat completion broadcast once under the send lock; no skipped sequences |
+| `91f1df5` | wire capture only when `OPENBOT_HEADLESS_DEBUG_FRAMES=1` (not `0`) |
+| `2d1c5ca` | `essential_memory_ids` joins `projection_agent_memories` (no `agent_id` column) |
+| `cfaa45b` | `openbotctl` resolves absolute host conf symlinks inside the Arch root |
+| `58222b4` | panel memory labels rendered once (`host 14 MB` / `agente 190 MB`) |
+| `3d564db` | selftest accepts `agent_state=idle` on the Rust host |
+| `7f08825` | runtime snapshots go through the ordered event stream |
+
+## Validation
+
+- Build on `DeiviHome` (cross `aarch64-unknown-linux-musl`): fmt, clippy
+  `-D warnings`, workspace tests **735 passed / 0 failed**, smoke PASS,
+  acp PASS, `remote-e2e` `REMOTE E2E PASS` with `PASS=463 FAIL=0`.
+- Deploy with backup (`previous/`, `module.tar`, `assets.tar`, `openbot.db`
+  integrity `ok`, `SHA256SUMS`), atomic install, rollback to Go prepared.
+- `openbotctl selftest`: 7 ok, 0 falhas (agent idle accepted).
+- Official app: replies `DROIDRUST725` (Comandante Droid), `RUSTMSG725`,
+  `RUSTFIX725` and `EVT725` (Mensageiro) persisted in
+  `projection_thread_messages` and reflected in the roster previews; debug
+  frames showed `turn-started → turn-activity → conversation-delta →
+  conversation-invalidated → agents-changed → turn-completed` delivered in
+  sequence.
+- Device restored: virtual display stopped, `service.adb.tcp.port` empty
+  (no 5555 listener), IME list/default unchanged, watchdog running.
+
+## Known app-side behaviour
+
+The conversation view keeps the last scroll anchor when reopened (messages
+newer than the anchor are below the fold; the down-arrow jumps to them). The
+host serves `conversation-page?limit=…&before/around` correctly (latest 50 by
+default, 100 max) and the newest messages are in the page; this is not
+counted as a host bug.

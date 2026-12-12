@@ -65,6 +65,7 @@ reboot — procedure and a ready-to-run prompt:
 | [`upstream-sync-2026-12-07.md`](upstream-sync-2026-12-07.md) | 2026-12-07 upstream sync |
 | [`prompt-migracao-openbot-server.md`](prompt-migracao-openbot-server.md) | 2026-12-07 migration prompt (facts of that day) |
 | [`device-bugs-2026-12-08.md`](device-bugs-2026-12-08.md) | 2026-12-08 device bugs |
+| [`device-bugs-2026-12-12.md`](device-bugs-2026-12-12.md) | 2026-12-12 peer event-gap fix and deploy |
 | [`rodin-rust-deploy.md`](rodin-rust-deploy.md) | 2026-12-06 device deploy record (0.0.4 then) |
 | [`decisions-round3.md`](decisions-round3.md) | round-3 decisions, 2026-12-11 |
 | [`REVIEW-COMPLETO.md`](REVIEW-COMPLETO.md) | full review, 2026-12-11 at `6c1b243`, before fix phases 1–3 |
