@@ -200,6 +200,23 @@ struct Shared {
     /// most recent authenticated peer). Pre-auth binds are quarantined in
     /// the connection's own map and promoted on authentication.
     channels: Arc<Mutex<HashMap<String, Arc<RTCDataChannel>>>>,
+    /// Set whenever a peer's `events` channel enters the outbound
+    /// registry. Each app peer keeps its own `lastEventSequence`; a peer
+    /// that starts receiving mid-stream without an `event-reset` fails
+    /// the connection with "The host event stream has a gap." The loop
+    /// consumes the flag right before the next events frame (or flush)
+    /// and arms `event_reset_pending` for it.
+    events_reset_requested: Arc<AtomicBool>,
+}
+
+impl Shared {
+    fn request_events_reset(&self) {
+        self.events_reset_requested.store(true, Ordering::SeqCst);
+    }
+
+    fn take_events_reset(&self) -> bool {
+        self.events_reset_requested.swap(false, Ordering::SeqCst)
+    }
 }
 
 enum InternalEvent {
@@ -1299,6 +1316,12 @@ async fn promote_channels(state: &Arc<ConnState>, shared: &Shared) {
         .map(|(kind, dc)| (kind.clone(), Arc::clone(dc)))
         .collect();
     for (kind, dc) in channels {
+        // A newly promoted peer has its own event cursor: arm the reset
+        // before the registry insert so the very next events frame it
+        // receives is preceded by `event-reset`.
+        if kind == "events" {
+            shared.request_events_reset();
+        }
         shared.channels.lock().await.insert(kind.clone(), dc);
         send_internal(shared, InternalEvent::ChannelBound(kind));
     }
@@ -1751,6 +1774,9 @@ async fn bind_channel(dc: Arc<RTCDataChannel>, state: Arc<ConnState>, shared: Sh
         .insert(kind.clone(), Arc::clone(&dc));
     let phase = state.auth.lock().await.phase;
     if bind_promotes(phase) {
+        if kind == "events" {
+            shared.request_events_reset();
+        }
         shared
             .channels
             .lock()
@@ -2492,6 +2518,11 @@ async fn flush_pending(
     kind: &str,
     reset_pending: &mut bool,
 ) {
+    // The registry may have just switched to another peer's events
+    // channel: that peer needs its own `event-reset` first.
+    if kind == "events" && shared.take_events_reset() {
+        *reset_pending = true;
+    }
     let dc = shared.channels.lock().await.get(kind).cloned();
     let Some(dc) = dc else { return };
     if dc.ready_state() != RTCDataChannelState::Open {
@@ -2657,6 +2688,7 @@ async fn run_inner(
         auth_secret_pem,
         auth_api_url,
         channels: Arc::new(Mutex::new(HashMap::new())),
+        events_reset_requested: Arc::new(AtomicBool::new(false)),
     };
     let connections: Arc<Mutex<HashMap<String, Arc<ConnState>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -2747,6 +2779,13 @@ async fn run_inner(
                 } else {
                     shared.channels.lock().await.get(&kind).cloned()
                 };
+                // Consume a pending peer switch before this frame can be
+                // delivered to the newly promoted events channel: the flag
+                // is armed before that channel enters the registry, so a
+                // lookup that already found it must not skip the reset.
+                if kind == "events" && shared.take_events_reset() {
+                    ls.event_reset_pending = true;
+                }
                 let mut handled = false;
                 if let Some(dc) = &dc {
                     if dc.ready_state() == RTCDataChannelState::Open {
@@ -3222,6 +3261,7 @@ mod tests {
             auth_secret_pem: String::new(),
             auth_api_url: String::new(),
             channels: Arc::new(Mutex::new(HashMap::new())),
+            events_reset_requested: Arc::new(AtomicBool::new(false)),
         };
         (shared, to_app_rx, internal_rx, events_rx)
     }
@@ -3253,6 +3293,17 @@ mod tests {
         .await
         .expect("create connection");
         (api, connections, state)
+    }
+
+    #[tokio::test]
+    async fn events_reset_flag_is_consumed_once() {
+        // A peer switch arms the flag before the new events channel enters
+        // the registry; the next frame/flush consumes it exactly once.
+        let (shared, _to_app_rx, _internal_rx, _events_rx) = test_shared().await;
+        assert!(!shared.take_events_reset());
+        shared.request_events_reset();
+        assert!(shared.take_events_reset());
+        assert!(!shared.take_events_reset());
     }
 
     #[tokio::test]
@@ -3519,6 +3570,7 @@ mod tests {
             auth_secret_pem: String::new(),
             auth_api_url: String::new(),
             channels: Arc::new(Mutex::new(HashMap::new())),
+            events_reset_requested: Arc::new(AtomicBool::new(false)),
         };
         send_signal(&shared, json!({"type": "answer"}));
         // Queue full: dropped + logged, never blocks, never grows.
