@@ -62,9 +62,11 @@ O mínimo que fecha um release:
 | Recursos | RSS/threads/fds estáveis por 3 min; comparar com `docs/measured.md` |
 | Rede (só host Bun) | Wi-Fi↔dados sem restart; `remote_signal`/`remote_peers` voltam |
 
-Testes destrutivos rodam em **instância de teste** (`OPENBOT_HEADLESS_ENTRY`,
-`OPENBOT_MODULE_STATE`, runtime/userData separados) ou em aparelho reserva. Na produção,
-só leitura.
+Testes destrutivos rodam preferencialmente em **instância de teste** (`OPENBOT_HEADLESS_ENTRY`,
+`OPENBOT_MODULE_STATE`, runtime/userData separados) ou em aparelho reserva — mas produção
+**pode executar** com ordem do dono (decisão de 2026-12-12): deploy, restart, troca de
+host e envio de mensagens pelo app oficial estão autorizados, com backup antes e
+`status` conferido depois. Produção não é read-only.
 
 ## 4. Fluxo de um release
 
