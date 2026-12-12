@@ -25,8 +25,16 @@ MODLOG=$STATE/module.log
 # and the Bun host to openbot-headless.log — hardcoding either one shows the
 # panel a stale log whenever the other host is serving.
 host_log_path() {
-  local line
-  line=$(grep '^OPENBOT_HEADLESS_LOG=' "$ARCH/etc/openbot-headless.conf" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+  local line conf link
+  conf="$ARCH/etc/openbot-headless.conf"
+  # Absolute symlinks created inside the chroot resolve against Android's
+  # /etc outside it. Rebase the known host-mode targets before reading.
+  link=$(readlink "$conf" 2>/dev/null) || link=
+  case "$link" in
+    /etc/openbot-headless-rust.conf|/etc/openbot-headless-go.conf|/etc/openbot-headless-bun.conf)
+      conf="$ARCH$link" ;;
+  esac
+  line=$(grep '^OPENBOT_HEADLESS_LOG=' "$conf" 2>/dev/null | tail -n 1 | cut -d= -f2-)
   case "$line" in
     /*) printf '%s%s' "$ARCH" "$line" ;;
     *) printf '%s' "$ARCH/var/lib/openbot/openbot-headless.log" ;;
