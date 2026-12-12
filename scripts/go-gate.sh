@@ -48,7 +48,7 @@ cd "$GO_DIR"
 echo "host=$HOST nproc=$(nproc) GOMAXPROCS=$GOMAXPROCS"
 
 # gofmt: fail if any file is unformatted (paths from the orchestrator contract).
-UNFMT=$(gofmt -l ./cmd ./internal)
+UNFMT=$(gofmt -l .)
 if [ -n "$UNFMT" ]; then
   echo "gofmt: files need formatting:" >&2
   echo "$UNFMT" >&2
@@ -64,6 +64,7 @@ if [ "$MODE" = "--full" ]; then
   OUT=${TMPDIR:-/tmp}/opencode
   mkdir -p "$OUT"
   step "go build hostd" "${RUN[@]}" go build -trimpath -o "$OUT/go-hostd" ./cmd/openbot-go-hostd
+  step "build linux/arm64" "${RUN[@]}" env GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o "$OUT/go-hostd-arm64" ./cmd/openbot-go-hostd
 
   D=$(mktemp -d)
   W=$(mktemp -d)
@@ -74,7 +75,7 @@ if [ "$MODE" = "--full" ]; then
   }
   step "capability dump" dump_caps
 
-  step "parity coverage" python3 "$ROOT/scripts/go-capability-coverage.py" "$OUT/caps.txt"
+  step "parity coverage" python3 "$ROOT/scripts/go-capability-coverage.py" "$OUT/caps.txt" --min-p9 124 --min-p10 179 --expect-p9-total 135 --expect-p10-total 196
 fi
 
 echo

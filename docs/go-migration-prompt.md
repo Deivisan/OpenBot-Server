@@ -175,7 +175,7 @@ Na mesma ordem de entrega do Bun, cada uma com check hermético estilo
 - Ciclo de vida espelhado do Rust: recusa socket de host vivo (pidfile +
   probe de conexão), remove socket obsoleto, socket 0600, pidfile 0644,
   `--version`/`--help` antes de bindar, SIGINT/SIGTERM/SIGHUP removem socket
-  e pidfile. `OPENBOT_HEADLESS_VERSION` default `0.0.1-go-headless`.
+  e pidfile. `OPENBOT_HEADLESS_VERSION` default: the build stamp from `go/VERSION` (`0.3`; CI injects `-X main.version`), overridable at runtime.
 - Controller (`bun/openbot-headless`): `bun_pid` reconhece o comm truncado
   `openbot-go-host` (15 chars) e `host_impl` passa a detectar Go pelo cmdline
   e pelo `HOST_BIN` (antes, parado com `HOST_BIN` setado, dizia `rust`).

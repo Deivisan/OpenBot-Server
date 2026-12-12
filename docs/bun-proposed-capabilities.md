@@ -44,14 +44,14 @@ Stubs for non-option predicates: `canConfineProcesses() = false` (Android/Linux 
 | Metric | Protocol 9 | Protocol 10 |
 |---|---|---|
 | Bun headless proposes | **135** | **196** |
-| Go announces (plus 2 absent markers) | 255 | 255 |
+| Go announces (plus 2 absent markers) | 257 | 257 |
 | Covered by Go (announced + absent) | **124 (91.9%)** | **179 (91.3%)** |
 | Missing (Bun proposes, Go neither announces nor marks absent) | **11** | **17** |
-| Go extras (announced, Bun gates off) | — | 79 |
+| Go extras (announced, Bun gates off) | — | 81 |
 
 The previous 98–99% figure was route/surface coverage under a different ruler; it is **not** capability coverage of the Bun-proposed set.
 
-## Missing at protocol 10 (56), by inventory area
+## Missing at protocol 10 (17), by inventory area
 
 ### admin/host (0)
 
@@ -173,7 +173,7 @@ The previous 98–99% figure was route/surface coverage under a different ruler;
 - `ui-block-location-v1` — MISSING
 - `workflows-media-clips-v1` — MISSING
 
-## Go extras (Bun gates off), protocol 10 (71)
+## Go extras (Bun gates off), protocol 10 (81; list below predates the last ports)
 
 - `acp-registry-v1` — DONE
 - `agent-access-v1` — DONE

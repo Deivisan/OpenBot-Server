@@ -171,7 +171,10 @@ arquivos e próximo passo.
   `host-admin-v1` + `host-appearance-v1` + `workflow-presence-v1`).
   O antigo "266" era artefato (265 hermético + 1 bridge double-count);
   `crm-v1`/`email-v1`/`email-drafts-v1` ficam **unannounced por política**
-  (`teamapi/crm_email.go`). Missing **signed-in em escopo** = só 3:
+  (`teamapi/crm_email.go`). **Atualização 2026-12-12 (snapshot anterior
+  superseded):** gate `--full` = **257** anunciadas sem conta, **266**
+  signed-in, p10 **179/196 (91,3%)**; `26`/`261`/`177/194` acima são o
+  snapshot de 2026-12-11. Missing **signed-in em escopo** = só 3:
   `agent-error-link-v1`, `openbot-credits-events-v1`,
   `queue-hold-sign-in-v1` (o resto dos 14 é fora de escopo/ELECTRON).
 

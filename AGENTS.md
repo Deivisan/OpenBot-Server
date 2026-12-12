@@ -252,7 +252,7 @@ Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
   Bun). Fork sync v0.88.0 **promovido em 2026-12-12**:
   `headless-server-mode-0850` @ `5bf596b5ad` (a branch `sync/upstream-0.88`
   aponta para o mesmo commit). Go `google-apps-usage-v1` portado (preferência
-  local + créditos via CentralAuth; tela Google Apps do app desbloqueada). Inventário 294: 195 DONE · 51 PARTIAL · 48 MISSING
+  local + créditos via CentralAuth; tela Google Apps do app desbloqueada). Inventário 294: 196 DONE · 51 PARTIAL · 47 MISSING
   (+7 ELECTRON-ONLY); em escopo faltam só `agent-error-link-v1`
   (Antigravity-only), `openbot-credits-events-v1` (sem wallet),
   `usage-limit-event-v1` (gate subsystem) — todos bloqueados com spec.

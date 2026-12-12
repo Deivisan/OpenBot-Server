@@ -5,6 +5,28 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 
 ## Update (2026-12-12)
 
+- **Gate hardening (after a four-reviewer audit).** The coverage step now
+  fails closed (`--min-p9 124 --min-p10 179 --expect-p9-total 135
+  --expect-p10-total 196`); `--dump-capabilities` calls `Router.Validate()`
+  so an announced capability without a handler exits non-zero instead of
+  vanishing; the daemon proof test asserts 257 unsigned / 266 signed-in;
+  `go-gate.sh --full` builds linux/arm64; CI runs `go test -race` and the
+  same dump+ruler. `scripts/check-host-sync.sh` now measures the overlay
+  from the merged release parent (not `upstream/main`, which diverged from
+  the v0.88 tag) and lists the two known browser patches
+  (`src/backend/browser-cdp.ts`, `src/backend/browser-host.ts`) plus their
+  changelog; any new edited upstream file still fails.
+- **Known audit gaps (follow-up, not blocking 0.3):** the pinned extras
+  audit has 68 rows while the dump announces 81 (13 unaudited); the Go
+  router has no contract-derived route guard (only `Validate` over the
+  hand-typed refs); `check-host-sync.sh` does not fetch tags or accept a
+  pin in CI yet.
+- **Quiet answers (F1/F2 fixed, `finalTextTracker`).** A repeated
+  `tool_call_update` for the same `toolCallId` no longer splits the answer,
+  and a turn that ends inside its first tool call reports nothing instead
+  of persisting narration. Tests: repeated-update, narration-only (no
+  assistant row), trailing-tool answer.
+
 - **v0.88 promoted.** The fork `headless-server-mode-0850` was
   fast-forwarded to `5bf596b5ad` (upstream v0.88.0, 162 commits, zero
   conflicts) and pushed; the product pin/docs now point there. Bun

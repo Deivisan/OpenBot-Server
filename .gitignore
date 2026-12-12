@@ -7,3 +7,4 @@ target/
 
 # Local agent notes (machine-specific, never committed)
 AGENTS.local.md
+__pycache__/

@@ -19,6 +19,11 @@ contêm código de servidor.
    overlay intacto; tsc 0 erros + quality-gates 18/18 + bridge + remote-host
    PASS). **Promovido em 2026-12-12** (fast-forward da branch de trabalho,
    decisão do dono); a branch `sync/upstream-0.88` aponta para o mesmo commit.
+   Exceção única e listada: os dois patches de duas linhas do bridge P0
+   (`src/backend/browser-cdp.ts`, `src/backend/browser-host.ts`) e o changelog
+   deles. `scripts/check-host-sync.sh` mede o overlay desde o merge do último
+   release (não contra `upstream/main`, que diverge do tag) e falha em qualquer
+   outro arquivo do upstream editado.
 3. **O produto consome o fork por caminho.** `OPENBOT_HEADLESS_WORKDIR` aponta para a
    árvore do fork no aparelho (`/opt/openbot`). Não há submódulo: o módulo instala a
    árvore, e o host Bun roda de lá.
