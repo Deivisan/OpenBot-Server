@@ -35,13 +35,46 @@ host_log_path() {
 
 # toybox timeout não executa funções do shell: o chroot vai escrito em cada uso.
 ENV_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Tests can point this at a fake sysfs tree; real devices use /sys/class.
+SYSFS=${OPENBOT_SYSFS_ROOT:-/sys/class}
 
 manual_stopped() { [ -e "$STATE/manual-stop" ]; }
 
-# Both hosts: "bun ... server-headless/src/main.ts" and the Rust
-# openbot-headlessd (comm is truncated to 15 chars: "openbot-headles").
-HOST_MATCH=${OPENBOT_HEADLESS_HOST_MATCH:-server-headless/src/main.ts|openbot-headlessd}
+# The three hosts this module can live next to: Rust (the default), Bun (the
+# protocol reference / rollback) and a go-capable build some devices still
+# carry. Keep the match list and host_impl_name in sync with the docs.
+HOST_MATCH=${OPENBOT_HEADLESS_HOST_MATCH:-server-headless/src/main.ts|openbot-headlessd|openbot-go-hostd}
 RUNDIR=${OPENBOT_CTL_RUNTIME:-$ARCH/run/openbot-headless}
+
+# host_impl_name reports which binary the live conf selects, so the panel
+# label matches what openbot-headless actually starts. Unknown/missing conf
+# defaults to bun (the historical fallback), never to rust by accident.
+host_impl_name() {
+  local link
+  link=$(readlink "$ARCH/etc/openbot-headless.conf" 2>/dev/null)
+  case "$link" in
+    *-go.conf|*openbot-go*) echo go ;;
+    *-rust.conf|*openbot-headlessd*) echo rust ;;
+    *-bun.conf|*server-headless*) echo bun ;;
+    *) echo bun ;;
+  esac
+}
+
+host_impl_for_pid() { # live pid -> go|rust|bun (falls back to the live conf)
+  local pid=$1 comm line
+  comm=$(cat "/proc/$pid/comm" 2>/dev/null)
+  case "$comm" in
+    openbot-go-host*) echo go; return 0 ;;
+    openbot-headles|openbot-headless) echo rust; return 0 ;;
+  esac
+  line=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
+  case "$line" in
+    *openbot-go-hostd*) echo go ;;
+    *openbot-headlessd*) echo rust ;;
+    *server-headless*) echo bun ;;
+    *) host_impl_name ;;
+  esac
+}
 
 looks_like_host() { # pid -> 0 when the pid is alive and is a headless host
   local pid=$1 comm line
@@ -50,6 +83,8 @@ looks_like_host() { # pid -> 0 when the pid is alive and is a headless host
   case "$comm" in
     # The Rust daemon: the truncated comm is definitive, no other process uses it.
     openbot-headles|openbot-headless) return 0 ;;
+    # The Go host: comm truncates to "openbot-go-host" (15 chars).
+    openbot-go-host*) return 0 ;;
     # Bun is generic: only a matching cmdline (the Bun host) counts. An MCP that
     # happens to run under Bun must never be adopted as the host.
     bun) ;;
@@ -103,7 +138,64 @@ kill_tree() { # pid -> TERM em filhos e no pid (sh aceita recursão)
   kill -TERM "$p" 2>/dev/null || true
 }
 
+is_cpu_zone() { # thermal zone type -> 0 for CPU/SoC-ish zones
+  case "$1" in
+    cpu*|soc*|ap*|big*|little*|cluster*|mtktscpu*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+temp_from_zone() { # cpu|any -> first sane zone temperature in °C
+  local mode=$1 z type raw out
+  for z in "$SYSFS"/thermal/thermal_zone*; do
+    [ -r "$z/temp" ] || continue
+    type=$(cat "$z/type" 2>/dev/null)
+    if [ "$mode" = cpu ]; then
+      is_cpu_zone "$type" || continue
+    fi
+    raw=$(cat "$z/temp" 2>/dev/null)
+    case "$raw" in
+      ''|*[!0-9-]*) continue ;;
+    esac
+    out=$(awk -v t="$raw" 'BEGIN{
+      v=t
+      if (v>=1000) v=t/1000
+      else if (v>=200) v=t/10
+      if (v>0 && v<150) printf "%.1f", v
+    }')
+    [ -n "$out" ] || continue
+    printf '%s' "$out"
+    return 0
+  done
+  return 1
+}
+
+cpu_temp_c() {
+  local v
+  v=$(temp_from_zone cpu) || v=$(temp_from_zone any)
+  printf '%s' "$v"
+}
+
+battery_temp_c() {
+  local raw out
+  raw=$(cat "$SYSFS/power_supply/battery/temp" 2>/dev/null)
+  case "$raw" in
+    ''|*[!0-9-]*) return 1 ;;
+  esac
+  out=$(awk -v t="$raw" 'BEGIN{
+    v=t
+    if (v>=1000) v=t/1000
+    else if (v>=200) v=t/10
+    if (v>0 && v<100) printf "%.1f", v
+  }')
+  [ -n "$out" ] || return 1
+  printf '%s' "$out"
+}
+
 host_metrics() {
+  local cpu_temp batt_temp
+  cpu_temp=$(cpu_temp_c)
+  batt_temp=$(battery_temp_c)
   awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2} END{
       printf "ram_total_mb=%d\n", t/1024;
       printf "ram_used_mb=%d\n", (t-a)/1024;
@@ -112,9 +204,11 @@ host_metrics() {
     }' /proc/meminfo 2>/dev/null
   echo "load1=$(awk '{print $1}' /proc/loadavg 2>/dev/null)"
   echo "cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)"
-  echo "battery_pct=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)"
-  echo "charging=$(cat /sys/class/power_supply/battery/status 2>/dev/null)"
-  echo "temp_c=$(awk '{printf "%.1f", $1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+  echo "battery_pct=$(cat "$SYSFS/power_supply/battery/capacity" 2>/dev/null)"
+  echo "charging=$(cat "$SYSFS/power_supply/battery/status" 2>/dev/null)"
+  echo "temp_c=${cpu_temp:-}"
+  echo "temp_cpu_c=${cpu_temp:-}"
+  echo "temp_batt_c=${batt_temp:-}"
   echo "device_model=$(getprop ro.product.model 2>/dev/null)"
   echo "abi=$(getprop ro.product.cpu.abi 2>/dev/null)"
 }
@@ -148,6 +242,7 @@ cmd_status_pairs() {
   echo "autostart=$([ "$(cat "$STATE/autostart" 2>/dev/null || echo 1)" = 0 ] && echo 0 || echo 1)"
   echo "manual_stop=$(manual_stopped && echo 1 || echo 0)"
   echo "chroot=$([ -x "$ARCH/usr/bin/env" ] && echo up || echo down)"
+  echo "log_file=$(host_log_path)"
   host_metrics
 
   local pairs=""
@@ -158,20 +253,28 @@ cmd_status_pairs() {
 
   # Fallback sem chroot: o que o /proc do Android conta.
   if pid=$(host_pid); then
-    echo "running=1"
-    echo "pid=$pid"
-    echo "phase=running"
-    echo "rss_mb=$(host_tree_rss_mb "$pid")"
-    local up_ticks hz up
+    local tree_rss host_rss threads up_ticks hz up
+    tree_rss=$(host_tree_rss_mb "$pid")
+    host_rss=$(awk '/^VmRSS:/{printf "%d", $2/1024; exit}' "/proc/$pid/status" 2>/dev/null)
+    threads=$(awk '/^Threads:/{print $2; exit}' "/proc/$pid/status" 2>/dev/null)
     up_ticks=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)
     hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
     up=$(awk -v u="$(awk '{print $1}' /proc/uptime)" -v s="${up_ticks:-0}" -v hz="$hz" 'BEGIN{v=u-s/hz; if(v<0)v=0; printf "%d", v}')
+    echo "running=1"
+    echo "pid=$pid"
+    echo "phase=running"
+    echo "rss_mb=$tree_rss"
+    echo "tree_rss_mb=$tree_rss"
+    echo "host_rss_mb=${host_rss:-0}"
+    echo "total_rss_mb=$tree_rss"
+    echo "threads=${threads:-0}"
+    echo "control_ok=0"
     echo "uptime_s=$up"
     echo "account=unknown"
     echo "server=OpenBot"
     echo "version=?"
-    echo "host_impl=$(readlink "$ARCH/etc/openbot-headless.conf" 2>/dev/null | grep -q rust && echo rust || echo bun)"
-    echo "model=" 
+    echo "host_impl=$(host_impl_for_pid "$pid")"
+    echo "model="
   else
     echo "running=0"
     echo "pid="
@@ -179,8 +282,9 @@ cmd_status_pairs() {
     echo "account="
     echo "server="
     echo "version="
-    echo "host_impl=$(readlink "$ARCH/etc/openbot-headless.conf" 2>/dev/null | grep -q rust && echo rust || echo bun)"
-    echo "model=" 
+    echo "control_ok=0"
+    echo "host_impl=$(host_impl_name)"
+    echo "model="
   fi
 }
 
@@ -282,7 +386,7 @@ cmd_autostart() {
 cmd_diag() {
   local version
   version=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n 1)
-  echo "OpenBot Android Server ${version:-unknown}"
+  echo "OpenBot Server ${version:-unknown} (módulo)"
   echo "módulo : $MODDIR"
   echo "estado : $STATE"
   echo "data   : $(date '+%F %T')"
@@ -336,7 +440,7 @@ case "${1:-status}" in
   diag) cmd_diag ;;
   version)
     version=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n 1)
-    echo "OpenBot Android Server ${version:-unknown}"
+    echo "OpenBot Server ${version:-unknown} (módulo)"
     ;;
   *) echo "uso: openbotctl status [--json]|on|off|restart|logs [n] [--json]|autostart [on|off]|action|selftest|diag|version" >&2; exit 1 ;;
 esac

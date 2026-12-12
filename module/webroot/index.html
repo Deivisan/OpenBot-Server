@@ -16,7 +16,7 @@
     --line:rgba(255,255,255,.13);
     --line-soft:rgba(255,255,255,.08);
     --line2:rgba(255,255,255,.22);
-    --fg:#f6f1ff; --dim:#b3a3cc; --dimmer:#8b76ad;
+    --fg:#f6f1ff; --dim:#c0b3d8; --dimmer:#a18cbf;
     --accent:#a855f7; --accent2:#ec4899; --accent3:#22d3ee; --lav:#d8b4fe;
     --ok:#34d399; --warn:#fbbf24; --bad:#fb7185;
     --r:26px; --r2:22px;
@@ -57,12 +57,12 @@
     box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 10px 24px -12px rgba(168,85,247,.55)}
   .logo img{width:100%;height:100%;display:block;border-radius:15px}
   .titles{flex:1;min-width:0}
-  h1{margin:0;font-size:16px;font-weight:750;letter-spacing:.15px;line-height:1.2;
+  h1{margin:0;font-size:clamp(14px,4.2vw,16px);font-weight:750;letter-spacing:.15px;line-height:1.2;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   h1 em{font-style:normal;color:var(--lav)}
   .sub{margin:2px 0 0;font-size:10.5px;color:var(--dim);font-family:ui-monospace,monospace;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .icon-btn{width:40px;height:40px;border-radius:14px;display:grid;place-items:center;
+  .icon-btn{width:42px;height:42px;flex:0 0 auto;border-radius:14px;display:grid;place-items:center;
     background:linear-gradient(160deg,var(--glass-hi),var(--glass)),var(--glass-solid);
     border:1px solid var(--line);color:var(--dim);
     box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 10px 22px -14px rgba(0,0,0,.7);
@@ -112,7 +112,7 @@
     background:linear-gradient(160deg,var(--glass-hi),var(--glass));
     box-shadow:inset 0 1px 0 rgba(255,255,255,.16);white-space:nowrap}
 
-  .toggle{width:100%;margin-top:16px;padding:15px;border:1px solid rgba(255,255,255,.18);border-radius:18px;
+  .toggle{width:100%;min-height:52px;margin-top:16px;padding:15px;border:1px solid rgba(255,255,255,.18);border-radius:18px;
     font:inherit;font-size:13.5px;font-weight:780;letter-spacing:.9px;text-transform:uppercase;
     display:flex;align-items:center;justify-content:center;gap:9px;position:relative;overflow:hidden;
     background:linear-gradient(120deg,rgba(236,72,153,.94),rgba(168,85,247,.94));color:#1c0b28;
@@ -141,7 +141,7 @@
   @keyframes slide{0%{transform:translateX(-120%)}100%{transform:translateX(420%)}}
 
   .chips{display:flex;gap:7px;margin-top:13px;flex-wrap:wrap}
-  .chip{font-family:ui-monospace,monospace;font-size:10.5px;color:var(--dim);
+  .chip{font-family:ui-monospace,monospace;font-size:11px;color:var(--dim);
     background:rgba(255,255,255,.055);border:1px solid var(--line-soft);border-radius:99px;padding:5px 10px;
     box-shadow:inset 0 1px 0 rgba(255,255,255,.12);
     display:inline-flex;align-items:center;gap:5px}
@@ -154,14 +154,14 @@
   /* ---- cartões e métricas do host ---- */
   .card{margin-top:11px;border-radius:var(--r2);padding:15px 16px;flex:1;display:flex;flex-direction:column}
   .card-head{display:flex;align-items:center;gap:8px;margin-bottom:10px}
-  .card-head .t{font-size:10px;letter-spacing:1.1px;text-transform:uppercase;color:var(--dimmer);font-weight:650}
+  .card-head .t{font-size:10.5px;letter-spacing:1.1px;text-transform:uppercase;color:var(--dimmer);font-weight:650}
   .card-head .r{margin-left:auto;font-family:ui-monospace,monospace;font-size:11px;color:var(--lav)}
 
   .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:2px;flex:1;align-content:stretch}
   .tile{border-radius:18px;padding:11px 12px 12px;min-width:0;position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:center;
     transition:border-color .3s,background .3s}
-  .tile .sub{margin-top:3px;font-size:9.5px;color:var(--dim);font-family:ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .tile .k{display:flex;align-items:center;gap:5px;font-size:9px;letter-spacing:.8px;
+  .tile .sub{margin-top:3px;font-size:10px;color:var(--dim);font-family:ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tile .k{display:flex;align-items:center;gap:5px;font-size:10px;letter-spacing:.8px;
     text-transform:uppercase;color:var(--dimmer);font-weight:650}
   .tile .k svg{width:11px;height:11px;flex:0 0 auto;opacity:.8}
   .tile b{display:block;font-size:16px;font-weight:700;margin-top:4px;letter-spacing:-.2px;
@@ -171,6 +171,39 @@
   .mini{height:4px;border-radius:99px;background:rgba(0,0,0,.35);margin-top:7px;overflow:hidden}
   .mini i{display:block;height:100%;width:0;border-radius:99px;
     background:linear-gradient(90deg,var(--accent3),var(--accent));transition:width .6s ease}
+
+  /* ---- saúde do aparelho: RAM em barra + temperaturas ---- */
+  .health{flex:0 0 auto}
+  .ram-top{display:flex;align-items:baseline;gap:8px}
+  .ram-top .k{font-size:10px;letter-spacing:.8px;text-transform:uppercase;color:var(--dimmer);font-weight:650}
+  .ram-top b{font-size:19px;font-weight:750;letter-spacing:-.2px}
+  .ram-top .pct{margin-left:auto;font-family:ui-monospace,monospace;font-size:10.5px;color:var(--accent3)}
+  .ram-bar{display:flex;height:9px;border-radius:99px;overflow:hidden;background:rgba(0,0,0,.38);
+    margin-top:9px;box-shadow:inset 0 1px 2px rgba(0,0,0,.5)}
+  .ram-bar i{display:block;height:100%;width:0;transition:width .6s ease}
+  .ram-bar .seg-host{background:linear-gradient(90deg,var(--accent),var(--lav))}
+  .ram-bar .seg-agent{background:linear-gradient(90deg,var(--accent3),var(--ok))}
+  .ram-top.proc{margin-top:11px}
+  .ram-bar.dev{height:12px}
+  .ram-bar.dev i{background:linear-gradient(90deg,var(--accent3),var(--ok))}
+  .ram-bar.dev i.warn{background:linear-gradient(90deg,var(--warn),var(--accent2))}
+  .ram-bar.dev i.bad{background:linear-gradient(90deg,var(--accent2),var(--bad))}
+  .ram-legend{display:flex;gap:14px;margin-top:7px;font-family:ui-monospace,monospace;
+    font-size:10px;color:var(--dim);flex-wrap:wrap}
+  .ram-legend .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
+  .ram-legend .dot.host{background:var(--lav)}
+  .ram-legend .dot.agent{background:var(--accent3)}
+  #ram-host-val,#ram-agent-val{color:var(--fg);font-weight:700;font-size:11px}
+  .mini-grid{grid-template-columns:repeat(2,minmax(0,1fr));flex:none;margin-top:9px}
+  .mini-grid .tile{padding:9px 10px 10px;border-radius:15px}
+  .mini-grid .tile b{font-size:15px;margin-top:3px}
+  @media (min-width:430px){.mini-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+  .hdot{margin-left:auto;width:9px;height:9px;border-radius:50%;background:var(--dimmer);flex:0 0 auto}
+  .hdot.ok{background:var(--ok);box-shadow:0 0 10px rgba(52,211,153,.8)}
+  .hdot.warn{background:var(--warn);box-shadow:0 0 10px rgba(251,191,36,.8)}
+  .hdot.bad{background:var(--bad);box-shadow:0 0 10px rgba(251,113,133,.8)}
+  .health .kv{padding:7px 0 1px}
+
   /* esqueleto enquanto não há dado nenhum */
   body.blank .tile b{color:transparent;
     background:linear-gradient(90deg,rgba(255,255,255,.06),rgba(255,255,255,.16),rgba(255,255,255,.06));background-size:200% 100%;
@@ -186,7 +219,7 @@
   .acc-email{white-space:normal;word-break:break-all;font-size:11.5px;line-height:1.35}
 
   .row{display:flex;gap:8px;margin-top:9px}
-  .row button{flex:1;display:flex;align-items:center;justify-content:center;gap:7px;
+  .row button{flex:1;min-height:48px;display:flex;align-items:center;justify-content:center;gap:7px;
     padding:13px 8px;border-radius:17px;
     color:var(--fg);font:inherit;font-size:12px;font-weight:650;
     transition:transform .12s ease,background .2s,opacity .2s;position:relative;overflow:hidden}
@@ -205,18 +238,23 @@
   .logs-head{display:flex;align-items:center;gap:8px;padding:9px 12px;
     border-bottom:1px solid var(--line-soft);background:rgba(255,255,255,.04)}
   .logs-head .t{font-family:ui-monospace,monospace;font-size:10.5px;color:var(--dim)}
-  .logs-head button{margin-left:auto;background:none;border:0;color:var(--dimmer);
-    font:inherit;font-size:17px;line-height:1;padding:2px 6px}
-  pre{margin:0;max-height:250px;overflow:auto;padding:11px 12px;
-    font-family:ui-monospace,monospace;font-size:10.5px;line-height:1.6;
+  .logs-head button{margin-left:auto;background:none;border:0;color:var(--dim);
+    font:inherit;font-size:20px;line-height:1;min-width:40px;min-height:40px;border-radius:12px}
+  pre{margin:0;max-height:min(250px,45dvh);overflow:auto;padding:11px 12px;
+    font-family:ui-monospace,monospace;font-size:11px;line-height:1.6;
     color:#cdbde4;white-space:pre-wrap;word-break:break-word}
 
-  footer{padding:17px 4px 2px;text-align:center;color:#6a5889;font-size:10.5px;
+  footer{padding:17px 4px 2px;text-align:center;color:#9380b0;font-size:11px;
     font-family:ui-monospace,monospace}
-  .lang-switch{display:inline-flex;gap:4px;align-items:center;margin-left:6px}
-  .lang-switch button{border:0;background:none;color:inherit;font:inherit;font-size:17px;line-height:1;padding:2px 3px;cursor:pointer}
+  .lang-switch{display:inline-flex;gap:2px;align-items:center;margin-left:4px;flex:0 0 auto}
+  .lang-switch button{border:0;background:none;color:inherit;font:inherit;font-size:17px;line-height:1;
+    min-width:32px;min-height:32px;padding:0;border-radius:10px;cursor:pointer;
+    display:inline-grid;place-items:center}
   .head .lang-switch{margin-left:auto}
-  .lang-switch button[aria-pressed="true"]{color:var(--lav);text-decoration:underline}
+  .lang-switch button[aria-pressed="true"]{color:var(--lav);background:rgba(216,180,254,.12);text-decoration:underline}
+  button:focus-visible,.icon-btn:focus-visible,.lang-switch button:focus-visible{
+    outline:2px solid var(--accent3);outline-offset:2px}
+  pre:focus-visible{outline:2px solid var(--accent3);outline-offset:-2px}
 
   .toast{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));
     transform:translate(-50%,24px);
@@ -234,6 +272,14 @@
     .hero,.card,.tile,.row button,.icon-btn,.logs,.toast{background:var(--glass-solid)}
     header{background:rgba(14,10,26,.96)}
   }
+  @media (max-width:380px){
+    .head{gap:8px}
+    .logo{width:38px;height:38px;border-radius:13px}
+    .icon-btn{width:38px;height:38px;border-radius:12px}
+    .lang-switch{gap:0}
+    .lang-switch button{min-width:30px;min-height:34px}
+    h1{font-size:13.5px}
+  }
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -250,59 +296,89 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     <div class="logo"><img src="icon.png" alt="OpenBot"></div>
     <div class="titles">
       <h1>OpenBot <em>Server</em></h1>
-      <p class="sub" id="sub">carregando…</p>
+      <p class="sub" id="sub" aria-live="polite">carregando…</p>
     </div>
-    <span class="lang-switch" role="group" aria-label="Idioma"><button type="button" data-lang="pt-BR" aria-pressed="true" title="Português">🇧🇷</button><button type="button" data-lang="en" aria-pressed="false" title="English">🇬🇧</button><button type="button" data-lang="zh" aria-pressed="false" title="中文">🇨🇳</button></span>
-    <button class="icon-btn" id="btn-refresh" aria-label="Atualizar">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+    <span class="lang-switch" role="group" aria-label="Idioma">
+      <button type="button" data-lang="pt-BR" aria-pressed="true" aria-label="Português (PT-BR)" title="Português">🇧🇷</button>
+      <button type="button" data-lang="en" aria-pressed="false" aria-label="English (EN)" title="English">🇬🇧</button>
+      <button type="button" data-lang="zh" aria-pressed="false" aria-label="中文 (ZH)" title="中文">🇨🇳</button>
+    </span>
+    <button class="icon-btn" id="btn-refresh" type="button" aria-label="Atualizar">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
     </button>
   </div>
 </header>
 
-<div class="wrap">
-  <section class="hero off" id="power">
+<main class="wrap">
+  <section class="hero off" id="power" aria-live="polite">
     <div class="hero-top">
-      <div class="orb" id="orb"><i></i></div>
+      <div class="orb" id="orb" aria-hidden="true"><i></i></div>
       <div class="hero-txt">
         <strong id="state">Verificando…</strong>
         <span id="state-sub">lendo o host</span>
       </div>
-      <span class="pill" id="pill">0.0.3</span>
+      <span class="pill" id="pill" title="versão do módulo">0.4</span>
     </div>
 
-    <button class="toggle" id="toggle">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/></svg>
+    <button class="toggle" id="toggle" type="button">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/></svg>
       <span id="toggle-txt">Ligar</span>
     </button>
 
-    <div class="progress"><i></i></div>
+    <div class="progress" aria-hidden="true"><i></i></div>
 
     <div class="chips">
-      <span class="chip act" id="f-action" hidden><span class="dot"></span><b id="f-action-txt"></b></span>
+      <span class="chip act" id="f-action" hidden><span class="dot" aria-hidden="true"></span><b id="f-action-txt"></b></span>
       <span class="chip">uptime <b id="f-uptime">—</b></span>
       <span class="chip">pid <b id="f-pid">—</b></span>
-      <span class="chip">host <b id="f-ver">—</b></span>
+      <span class="chip" title="versão do host">host <b id="f-ver">—</b></span>
     </div>
   </section>
 
-  <section class="card">
-    <div class="card-head"><span class="t">host</span></div>
-    <div class="grid">
+  <section class="card health">
+    <div class="card-head">
+      <span class="t">saúde do aparelho</span>
+      <span class="r" id="a-hostimpl"></span>
+      <span class="hdot" id="health-dot" role="img" aria-label="saúde do host"></span>
+    </div>
+    <div class="ram-top">
+      <span class="k">ram do aparelho</span>
+      <b id="m-ram-used">—</b>
+      <span class="pct" id="m-ram-free"></span>
+    </div>
+    <div class="ram-bar dev" role="img" aria-label="Uso de RAM do aparelho"><i id="ram-dev-used"></i></div>
+    <div class="ram-top proc">
+      <span class="k">OpenBot</span>
+      <b id="m-rss">—</b>
+    </div>
+    <div class="ram-bar" role="img" aria-label="RAM do host e do agente"><i class="seg-host" id="ram-seg-host"></i><i class="seg-agent" id="ram-seg-agent"></i></div>
+    <div class="ram-legend">
+      <span><i class="dot host" aria-hidden="true"></i>host <span id="ram-host-val">—</span></span>
+      <span><i class="dot agent" aria-hidden="true"></i>agente <span id="ram-agent-val">—</span></span>
+    </div>
+    <div class="grid mini-grid">
       <div class="tile">
-        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg>ram total</span>
-        <b id="m-rss">—</b>
-        <span class="sub" id="m-ram-sub"></span>
-      </div>
-      <div class="tile">
-        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>cpu</span>
+        <span class="k"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>cpu</span>
         <b id="m-cpu">—</b>
+        <span class="sub" id="m-threads">—</span>
         <div class="mini"><i id="m-cpu-bar"></i></div>
       </div>
       <div class="tile">
-        <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>threads</span>
-        <b id="m-threads">—</b>
+        <span class="k"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v10.3c2 .6 3.5 2.4 3.5 4.7a3.5 3.5 0 1 1-7 0c0-2.3 1.5-4.1 3.5-4.7V3z"/></svg>temp. da cpu</span>
+        <b id="m-temp-cpu">—</b>
+      </div>
+      <div class="tile">
+        <span class="k"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h12v10H4zM16 10h3v4h-3M7 10h6v4H7z"/></svg>temp. da bateria</span>
+        <b id="m-temp-batt">—</b>
+        <span class="sub" id="m-batt-sub"></span>
+      </div>
+      <div class="tile">
+        <span class="k"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-5"/><path d="M4 18h16"/></svg>carga</span>
+        <b id="m-load">—</b>
       </div>
     </div>
+    <div class="kv"><span class="k">agente</span><span class="v" id="a-agent">—</span></div>
+    <div class="kv"><span class="k">estado do agente</span><span class="v" id="a-agentstate">—</span></div>
     <div class="kv"><span class="k">modelo do agente</span><span class="v" id="a-model">—</span></div>
     <div class="kv"><span class="k">servidor</span><span class="v" id="a-server">—</span></div>
     <div class="kv"><span class="k">email</span><span class="v acc-email" id="a-email">—</span></div>
@@ -311,32 +387,32 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
 
 
   <div class="row">
-    <button class="primary" id="btn-restart">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+    <button class="primary" id="btn-restart" type="button">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
       <span id="restart-txt">Reiniciar</span>
     </button>
-    <button id="btn-logs">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+    <button id="btn-logs" type="button" aria-controls="logs" aria-expanded="false">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
       Logs
     </button>
-    <button id="btn-boot" title="Sobe sozinho no boot">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/></svg>
+    <button id="btn-boot" type="button" title="Sobe sozinho no boot">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/></svg>
       <span id="boot-txt">Auto</span>
     </button>
   </div>
 
   <section class="logs" id="logs" hidden>
     <div class="logs-head">
-      <span class="t" id="logs-title">openbot-headless.log</span>
-      <button id="btn-logs-close" aria-label="Fechar">×</button>
+      <span class="t" id="logs-title">logs do host</span>
+      <button id="btn-logs-close" type="button" aria-label="Fechar">×</button>
     </div>
-    <pre id="out"></pre>
+    <pre id="out" tabindex="0"></pre>
   </section>
 
-  <footer>OpenBot Server · KernelSU Next</footer>
-</div>
+  <footer>OpenBot Server · módulo 0.4 · KernelSU Next</footer>
+</main>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <script>
 (function () {
@@ -347,7 +423,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
   var STATE = CFG.state || '/data/adb/openbot';
   var bridge = (typeof ksu !== 'undefined' && ksu) ? ksu : (window.ksu || null);
   var seq = 0;
-  var UI_VERSION = '0.0.3';
+  var UI_VERSION = '0.4';
   var LANG_KEY = 'openbot.lang';
   var I18N = {
     'pt-BR': {},
@@ -406,9 +482,37 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'ksu.exec indisponível': 'ksu.exec unavailable',
       'sem resposta do host (timeout)': 'no response from host (timeout)',
       'agentes simultâneos': 'simultaneous agents',
-      'ram total': 'total ram',
-      'Agente falhou': 'Agent failed',
-      'host {h}M · agentes {a}M · bun {b}M': 'host {h}M · agents {a}M · bun {b}M'
+      'saúde do aparelho': 'device health',
+      'saúde do host': 'host health',
+      'saúde ok': 'health OK',
+      'saúde em atenção': 'health warning',
+      'saúde crítica': 'health critical',
+      'ram do aparelho': 'device RAM',
+      'temp. da cpu': 'CPU temp',
+      'temp. da bateria': 'battery temp',
+      'carga': 'load',
+      'agente': 'agent',
+      'estado do agente': 'agent state',
+      'ocioso': 'idle',
+      'idle': 'idle',
+      'ready': 'ready',
+      'starting': 'starting',
+      'failed': 'failed',
+      '{n} threads': '{n} threads',
+      'carregando': 'charging',
+      'cheia': 'full',
+      'logs do host': 'host logs',
+      'versão do módulo': 'module version',
+      'versão do host': 'host version',
+      'Uso de RAM do aparelho': 'Device RAM usage',
+      'RAM do host e do agente': 'Host and agent RAM',
+      '{f} GB livres': '{f} GB free',
+      'host {h}M': 'host {h}M',
+      'agente {a}M': 'agent {a}M',
+      'OpenCode (ACP)': 'OpenCode (ACP)',
+      'Logs': 'Logs',
+      'OpenBot Server · módulo 0.4 · KernelSU Next': 'OpenBot Server · module 0.4 · KernelSU Next',
+      'Agente falhou': 'Agent failed'
     },
     zh: {
       'carregando…': '加载中…',
@@ -465,9 +569,37 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
       'ksu.exec indisponível': 'ksu.exec 不可用',
       'sem resposta do host (timeout)': '主机无响应（超时）',
       'agentes simultâneos': '同时代理数',
-      'ram total': '总内存',
-      'Agente falhou': '代理失败',
-      'host {h}M · agentes {a}M · bun {b}M': '主机 {h}M · 代理 {a}M · Bun {b}M'
+      'saúde do aparelho': '设备健康',
+      'saúde do host': '主机健康',
+      'saúde ok': '健康',
+      'saúde em atenção': '健康警告',
+      'saúde crítica': '健康严重',
+      'ram do aparelho': '设备内存',
+      'temp. da cpu': 'CPU 温度',
+      'temp. da bateria': '电池温度',
+      'carga': '负载',
+      'agente': '智能体',
+      'estado do agente': '智能体状态',
+      'ocioso': '空闲',
+      'idle': '空闲',
+      'ready': '就绪',
+      'starting': '启动中',
+      'failed': '失败',
+      '{n} threads': '{n} 线程',
+      'carregando': '充电中',
+      'cheia': '已充满',
+      'logs do host': '主机日志',
+      'versão do módulo': '模块版本',
+      'versão do host': '主机版本',
+      'Uso de RAM do aparelho': '设备内存占用',
+      'RAM do host e do agente': '主机与智能体内存',
+      '{f} GB livres': '空闲 {f} GB',
+      'host {h}M': '主机 {h}M',
+      'agente {a}M': '智能体 {a}M',
+      'OpenCode (ACP)': 'OpenCode (ACP)',
+      'Logs': '日志',
+      'OpenBot Server · módulo 0.4 · KernelSU Next': 'OpenBot Server · 模块 0.4 · KernelSU Next',
+      'Agente falhou': '代理失败'
     }
   };
 
@@ -608,6 +740,15 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     if (h) return h + 'h ' + m + 'm';
     return m + 'm ' + Math.floor(s % 60) + 's';
   }
+  function fixed(v, digits) { // locale decimal separator: 1,2 in PT, 1.2 in EN/ZH
+    var n = Number(v);
+    if (!isFinite(n)) return '—';
+    return n.toFixed(digits === undefined ? 1 : digits).replace('.', lang === 'pt-BR' ? ',' : '.');
+  }
+  function numOr(value) { // empty/undefined -> NaN, so the caller can show "—"
+    if (value === undefined || value === null || value === '') return NaN;
+    return Number(value);
+  }
   var prevTxt = {};
   function text(el, v, bump) {
     if (!el) return;
@@ -655,7 +796,7 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
 
     var agentBad = p.agent_state === 'failed';
     var agentBusy = p.agent_state === 'starting';
-    var unknown = !!p._stale;
+    var unknown = !!p._stale || p.stale === '1';
     var orb = $('#orb');
     orb.className = 'orb' + (acting || unknown || agentBad || agentBusy ? ' warn' : (phase === 'online' ? ' on' : (running ? ' warn' : ' bad')));
 
@@ -681,7 +822,9 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     text($('#state'), title);
     text($('#state-sub'), sub);
 
+    $('#power').setAttribute('aria-busy', acting ? 'true' : 'false');
     var btn = $('#toggle'), label = $('#toggle-txt');
+    btn.setAttribute('aria-busy', acting ? 'true' : 'false');
     if (acting) {
       btn.disabled = true; btn.className = 'toggle busy';
       label.textContent = state.action === 'off' ? t('Desligando') : (state.action === 'on' ? t('Ligando') : t('Reiniciando'));
@@ -694,28 +837,74 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
 
     text($('#f-uptime'), unknown ? '—' : (running ? uptime(p.uptime_s) : t('parado')));
     text($('#f-pid'), unknown ? '—' : (running ? p.pid : '—'));
-    text($('#f-ver'), (p.version || '').replace('-headless', ''));
+    var hostVer = String(p.version || '').replace('-headless', '');
+    if (hostVer === '?') hostVer = '';
+    text($('#f-ver'), [p.host_impl, hostVer].filter(Boolean).join(' ') || '—');
 
-    var totalMb = p.total_rss_mb || p.rss_mb;
-    text($('#m-rss'), unknown || !totalMb ? '—' : totalMb + 'M', true);
-    text($('#m-ram-sub'), unknown ? '' : t('host {h}M · agentes {a}M · bun {b}M', {
-      h: p.host_rss_mb || 0,
-      a: Math.max(0, (p.tree_rss_mb || p.rss_mb || 0) - (p.host_rss_mb || 0)),
-      b: p.bun_rss_mb || 0
-    }));
+    // Device RAM (whole phone) and the OpenBot tree split into host + agent.
+    var totalMb = numOr(p.total_rss_mb);
+    if (!isFinite(totalMb)) totalMb = numOr(p.tree_rss_mb);
+    if (!isFinite(totalMb)) totalMb = numOr(p.rss_mb);
+    if (!isFinite(totalMb)) totalMb = 0;
+    var hostMb = numOr(p.host_rss_mb);
+    if (!isFinite(hostMb)) hostMb = 0;
+    var agentMb = Math.max(0, totalMb - hostMb);
+    var deviceMb = numOr(p.ram_total_mb);
+    var usedMb = numOr(p.ram_used_mb);
+    var devPct = numOr(p.ram_pct);
+    if (!isFinite(devPct) && isFinite(deviceMb) && isFinite(usedMb) && deviceMb > 0) devPct = usedMb * 100 / deviceMb;
+    text($('#m-ram-used'), (unknown || !isFinite(deviceMb) || deviceMb <= 0) ? '—' : fixed(usedMb / 1024, 1) + ' GB', true);
+    text($('#m-ram-free'), (unknown || !isFinite(deviceMb) || deviceMb <= 0) ? '' : t('{f} GB livres', { f: fixed(Math.max(0, deviceMb - usedMb) / 1024, 1) }));
+    var devSeg = $('#ram-dev-used');
+    devSeg.style.width = (unknown || !isFinite(devPct)) ? '0%' : Math.min(100, Math.max(0, devPct)) + '%';
+    devSeg.className = (!unknown && isFinite(devPct) && devPct >= 85) ? 'bad' : (!unknown && isFinite(devPct) && devPct >= 70) ? 'warn' : '';
+    text($('#m-rss'), (unknown || !totalMb) ? '—' : Math.round(totalMb) + 'M', true);
+    text($('#ram-host-val'), (unknown || !running || !totalMb) ? '—' : t('host {h}M', { h: Math.round(hostMb) }));
+    text($('#ram-agent-val'), (unknown || !running || !totalMb) ? '—' : t('agente {a}M', { a: Math.round(agentMb) }));
+    var segBase = totalMb || 1;
+    $('#ram-seg-host').style.width = (unknown || !running || !totalMb) ? '0%' : Math.min(100, hostMb * 100 / segBase) + '%';
+    $('#ram-seg-agent').style.width = (unknown || !running || !totalMb) ? '0%' : Math.min(100, agentMb * 100 / segBase) + '%';
+
     var cpuKnown = !unknown && p.cpu_pct !== undefined && p.cpu_pct !== '';
     var cpu = Math.min(100, Math.max(0, Number(p.cpu_pct || 0)));
-    text($('#m-cpu'), cpuKnown ? (cpu < 10 ? cpu.toFixed(1).replace('.', ',') : cpu.toFixed(0)) + '%' : '—', true);
+    text($('#m-cpu'), cpuKnown ? fixed(cpu, cpu < 10 ? 1 : 0) + '%' : '—', true);
     $('#m-cpu-bar').style.width = cpuKnown ? Math.max(2, cpu) + '%' : '0%';
-    text($('#m-threads'), (unknown || p.threads === undefined || p.threads === '') ? '—' : p.threads);
+    text($('#m-threads'), (unknown || p.threads === undefined || p.threads === '') ? '—' : t('{n} threads', { n: p.threads }));
+    text($('#m-load'), (unknown || p.load1 === undefined || p.load1 === '') ? '—' : fixed(p.load1, 1), true);
+
+    var tempCpu = numOr(p.temp_cpu_c);
+    if (!isFinite(tempCpu)) tempCpu = numOr(p.temp_c);
+    var tempBatt = numOr(p.temp_batt_c);
+    text($('#m-temp-cpu'), (unknown || !isFinite(tempCpu)) ? '—' : fixed(tempCpu, 1) + '°', true);
+    text($('#m-temp-batt'), (unknown || !isFinite(tempBatt)) ? '—' : fixed(tempBatt, 1) + '°', true);
+    var battSub = '';
+    if (!unknown && p.battery_pct !== undefined && p.battery_pct !== '') battSub = p.battery_pct + '%';
+    if (!unknown && p.charging === 'Charging') battSub += (battSub ? ' · ' : '') + t('carregando');
+    else if (!unknown && p.charging === 'Full') battSub += (battSub ? ' · ' : '') + t('cheia');
+    text($('#m-batt-sub'), battSub);
+
+    var healthBad = !unknown && running && (agentBad ||
+      (isFinite(tempCpu) && tempCpu >= 92) ||
+      (isFinite(tempBatt) && tempBatt >= 52) ||
+      (isFinite(devPct) && devPct >= 92));
+    var healthWarn = !unknown && running && !healthBad && (agentBusy ||
+      (isFinite(tempCpu) && tempCpu >= 80) ||
+      (isFinite(tempBatt) && tempBatt >= 45) ||
+      (isFinite(devPct) && devPct >= 85));
+    var hdot = $('#health-dot');
+    hdot.className = 'hdot' + (healthBad ? ' bad' : healthWarn ? ' warn' : (!unknown && running ? ' ok' : ''));
+    hdot.setAttribute('aria-label', healthBad ? t('saúde crítica') : healthWarn ? t('saúde em atenção') : (!unknown && running ? t('saúde ok') : t('saúde do host')));
+    text($('#a-hostimpl'), unknown ? '' : String(p.host_impl || '').toUpperCase());
+    text($('#a-agent'), unknown ? '—' : (p.host_impl === 'rust' ? t('OpenCode (ACP)') : 'OpenCode'));
+    text($('#a-agentstate'), unknown ? '—' : t(p.agent_state || 'ocioso'));
     text($('#a-model'), unknown ? '—' : (p.model || '—'));
     text($('#a-server'), p.server || '—');
     text($('#a-email'), maskEmail(p.email));
     text($('#a-agents'), (unknown || p.turn_limit === undefined || p.turn_limit === '') ? '—' : p.turn_limit);
 
-
     $('#boot-txt').textContent = t('Auto: {state}', { state: t(p.autostart === '1' ? 'on' : 'off') });
     $('#btn-boot').dataset.on = p.autostart === '1' ? '1' : '0';
+    if (!logs.hidden) text($('#logs-title'), hostLogTitle());
 
     var subParts = [];
     if (p._stale) subParts.push(t('atualizando…'));
@@ -778,11 +967,19 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     }
   }
 
+  function setLogsOpen(open) {
+    logs.hidden = !open;
+    $('#btn-logs').setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
   function showLogs(txt, title) {
-    logs.hidden = false;
+    setLogsOpen(true);
     if (title) text($('#logs-title'), title);
     out.textContent = txt;
     out.scrollTop = out.scrollHeight;
+  }
+  function hostLogTitle() {
+    var path = String((last && last.log_file) || '');
+    return path ? path.split('/').pop() : t('logs do host');
   }
 
   function spinner(btn, on) {
@@ -873,14 +1070,14 @@ window.OPENBOT_CONFIG = window.OPENBOT_CONFIG || {};
     await refresh(true);
   });
   $('#btn-logs').addEventListener('click', async function () {
-    if (!logs.hidden) { logs.hidden = true; return; }
-    showLogs('…', 'openbot-headless.log');
+    if (!logs.hidden) { setLogsOpen(false); return; }
+    showLogs('…', hostLogTitle());
     var res = await exec('sh ' + CTL + ' logs --json', 20000);
     var txt = '';
     try { txt = decodeB64(parseJson(res.stdout).log_b64); } catch (e) { txt = res.stdout || res.stderr || ''; }
-    showLogs(txt || t('(vazio)'), 'openbot-headless.log');
+    showLogs(txt || t('(vazio)'), hostLogTitle());
   });
-  $('#btn-logs-close').addEventListener('click', function () { logs.hidden = true; });
+  $('#btn-logs-close').addEventListener('click', function () { setLogsOpen(false); });
 
   window.addEventListener('error', function (ev) {
     logLine('erro: ' + String(ev.message || ev.error || 'desconhecido').slice(0, 110));

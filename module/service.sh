@@ -4,7 +4,7 @@
 MODDIR=${0%/*}
 STATE=${OPENBOT_MODULE_STATE:-/data/adb/openbot}
 ARCH=${ARCH_ROOT:-/data/arch}
-ENTER=/usr/local/bin/openbot-headless
+ENTER=${OPENBOT_HEADLESS_ENTRY:-/usr/local/bin/openbot-headless}
 LOG=$STATE/module.log
 
 mkdir -p "$STATE" 2>/dev/null

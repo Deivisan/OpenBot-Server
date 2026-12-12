@@ -21,7 +21,6 @@ else
   ARCH=
 fi
 ENTER=${OPENBOT_HEADLESS_ENTRY:-/usr/local/bin/openbot-headless}
-HOST_BIN=${OPENBOT_HEADLESS_HOST_BIN:-/usr/local/bin/openbot-headlessd}
 RUNDIR=${OPENBOT_CTL_RUNTIME:-${ARCH:+$ARCH/run/openbot-headless}}
 [ -n "$RUNDIR" ] || RUNDIR=/run/openbot-headless
 SOCK=$RUNDIR/control.sock
@@ -35,12 +34,29 @@ inside() { # caminho dentro do chroot -> caminho visto do Android
   esac
 }
 
+active_host_impl() { # live conf -> rust|bun|go (same mapping as openbotctl)
+  local link
+  link=$(readlink "$ARCH/etc/openbot-headless.conf" 2>/dev/null)
+  case "$link" in
+    *-go.conf|*openbot-go*) echo go ;;
+    *-rust.conf|*openbot-headlessd*) echo rust ;;
+    *-bun.conf|*server-headless*) echo bun ;;
+    *) echo bun ;;
+  esac
+}
+
 ok_n=0
 falha_n=0
 ok() { ok_n=$((ok_n + 1)); printf 'ok   %s\n' "$1"; }
 falha() { falha_n=$((falha_n + 1)); printf 'falha %s: %s\n' "$1" "$2"; }
 
 CTL_BIN=$(inside "$ENTER")
+HOST_IMPL=$(active_host_impl)
+case "$HOST_IMPL" in
+  go) HOST_BIN=${OPENBOT_GO_HOST_BIN:-/usr/local/bin/openbot-go-hostd} ;;
+  bun) HOST_BIN=${OPENBOT_BUN_BIN:-/usr/local/bin/bun} ;;
+  *) HOST_BIN=${OPENBOT_HEADLESS_HOST_BIN:-/usr/local/bin/openbot-headlessd} ;;
+esac
 HOST_PATH=$(inside "$HOST_BIN")
 
 # 1) Raiz do chroot resolvível (a prova do openbotctl é o env executável).
@@ -57,11 +73,11 @@ else
   falha controller "openbot-headless não executável em $CTL_BIN"
 fi
 
-# 3) Binário do host presente e executável.
+# 3) Binário do host ativo presente e executável (rust, bun ou go).
 if [ -n "$ARCH" ] && [ -x "$HOST_PATH" ]; then
-  ok host
+  ok "host ($HOST_IMPL)"
 else
-  falha host "openbot-headlessd não executável em $HOST_PATH"
+  falha host "$HOST_IMPL não executável em $HOST_PATH"
 fi
 
 # 4) control.sock existe e GET /v1/status responde em até 3 s, com o mesmo

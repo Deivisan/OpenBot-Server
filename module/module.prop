@@ -1,8 +1,8 @@
 id=OpenBot
-name=OpenBot Android Server
-version=0.0.5
-versionCode=5
+name=OpenBot Server
+version=0.4
+versionCode=40
 author=DeiviCel
-description=Executa o host Rust do OpenBot no chroot Arch do Android, sem Electron no aparelho. O app oficial e o desktop se conectam via WebRTC; o painel do módulo controla o processo, as métricas e o autostart. Bun disponível como fallback.
+description=Módulo 0.4 (painel + ciclo de vida) do OpenBot Server no Android. O host Rust 0.0.5 roda no chroot Arch; Bun e Go continuam reconhecidos como rollback. O app oficial e o desktop conectam via WebRTC, e este painel controla o processo, as métricas, os logs e o autostart em PT-BR/EN/ZH.
 webuiIcon=icon.png
 banner=banner.png
