@@ -14,6 +14,13 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 - B10 fixed in the same session: the agents list preview now updates after
   every main-chat turn (Bun parity), verified on the virtual display
   (`PREVIEW VD 789`, `agents-changed` before `turn-completed`).
+- B12/B13 fixed (2026-12-12 10:30): unread counts now mirror the app's
+  read boundary (routine/quiet/plan rows never keep a dot), and the six
+  legacy plain routine prompts were stamped on startup so the Mensageiro
+  chat shows only routine markers. Quiet routine answers now persist the
+  post-tool final text (`finalTextTracker`), dropping provider narration.
+  Device check: no dots on DeiviCel, no prompt bubbles in the Mensageiro
+  chat; next scheduled routine run should confirm the clean quiet answer.
 - B11 (2026-12-12 02:35): every model failed with "Invalid credential"
   because the host still ran with the `opencode-go` key from before the
   owner rotated `~/.secrets/env` at 01:59. Fixed by updating the Rodin

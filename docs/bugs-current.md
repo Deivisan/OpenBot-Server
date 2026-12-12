@@ -63,6 +63,39 @@ arquivos e próximo passo.
   modelo `opencode-go/*` resolve. Ao subir, o host herda a chave do env de
   quem chama o controller; o boot deve ler a chave do próprio config do
   Rodin (já atualizado).
+- **B12 — bolinha de não-lido presa na lista de agentes** (2026-12-12,
+  `ba3d707`): o `readVisibleFilter` do Go contava como não-lidas as linhas
+  que o app nunca usa como cursor de leitura — prompt de rotina
+  (author user), `routine_quiet_answer`, `plan`, `subagents`,
+  `memory-changes`, marcadores `routine-event:`/`routine-run-event:`,
+  `context-reset`, etc. O Bun exclui exatamente esses tipos/prefixos
+  (`conversation-read.ts` / `itemTypeCountsAsUnread`). Resultado: uma
+  thread só com rotina/quiet answer tinha unread > 0, mas o app marcava
+  como lido o último **assistant normal** antigo — o cursor não avançava e
+  o ponto ficava fixo. O filtro agora espelha a lista do contrato (tipos e
+  prefixos) e o teste `TestReadStateIgnoresMarkersAndQuietAnswers` cobre
+  marcador/quiet/plan sem contar e uma resposta real contando 1. No
+  aparelho os pontos de Mensageiro e Comandante Droid sumiram após
+  reabrir. Falta a validação física do dono no uso real.
+- **B13 — prompt de rotina visível e resposta na "parte do pensamento"**
+  (2026-12-12, `3fe25cb` + `51e4cfe`): duas causas. (1) Antes de
+  `da84413`, o executor persistia a instrução da rotina como mensagem
+  `user` comum (sem `itemType`/`routine`), então o app mostrava a instrução
+  inteira como bolha; rodadas novas já nascem carimbadas em
+  `InsertRoutinePromptMessage`. O reparo de startup
+  (`RepairLegacyRoutinePrompts`, casamento exato instrução+agente+janela
+  de 10 min, aditivo e idempotente) carimbou **6 mensagens** legadas no
+  aparelho; a chat do Mensageiro passou a mostrar só as linhas "Rotina
+  aciona…", sem as bolhas de instrução. (2) Respostas quiet de rotina
+  guardavam a narração do provider ("I'll start by checking…") junto do
+  relatório, porque o cliente ACP concatenava todos os
+  `agent_message_chunk`; Bun descarta a narração no settle quiet
+  (`routine-quiet-runs.ts`). O cliente agora rastreia o texto após a
+  última tool call (`finalTextTracker`, `LastFinalText`) e o turno quiet
+  persiste só a resposta final (`TestQuietRoutineKeepsOnlyTheFinalAnswer`).
+  O texto já gravado em respostas quiet antigas não é reescrito; novas
+  rodadas saem limpas. Testes verdes; falta observar uma rotina agendada
+  real (a próxima execução diária).
 - **B10 — resumo do último turno não atualiza na lista de agentes** (2026-12-12,
   `9acfaeb`): o host Go nunca gravava o `preview` do `agent_json`; a lista
   mostrava o último texto escrito pelo Bun (9/dez). Bun atualiza em
