@@ -15,13 +15,15 @@ LC_ALL=C readelf -h "$bin" | grep -Eq 'Machine:[[:space:]]+AArch64$' || {
 }
 host_version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo/rust/openbot-headlessd/crates/openbot-headlessd/Cargo.toml" | head -n1)
 module_version=$(sed -n 's/^version=//p' "$repo/module/module.prop")
-[ -n "$host_version" ] && [ "$host_version" = "$module_version" ] || {
-  echo "host/module version mismatch: $host_version/$module_version" >&2
-  exit 1
-}
+# The KernelSU controller and the Rust daemon ship independently.
+for version in "$host_version" "$module_version"; do
+  case "$version" in
+    ''|*[!0-9.]*|.*|*.|*..*) echo "invalid Android artifact version" >&2; exit 1 ;;
+  esac
+done
 mkdir -p "$2"
 output=$(cd "$2" && pwd)
-module="openbot-module-$host_version.zip"
+module="openbot-module-$module_version.zip"
 bundle="openbot-server-$host_version-android-aarch64"
 for name in "$module" "$bundle.tar.gz" SHA256SUMS; do
   [ ! -e "$output/$name" ] || { echo "output already exists: $output/$name" >&2; exit 1; }
