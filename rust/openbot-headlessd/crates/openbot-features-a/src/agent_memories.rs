@@ -269,11 +269,11 @@ async fn backfill_selections(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> 
         if essential {
             selected.push(candidate.pop().unwrap_or(Value::Null));
         }
-        let _ = write!(
+        let _ = writeln!(
             script,
             "INSERT INTO agent_memory_selections(memory_id, inclusion) VALUES ({}, {}) \
              ON CONFLICT(memory_id) DO UPDATE SET inclusion = excluded.inclusion, \
-             revision = revision + 1 WHERE user_controlled = 0;\n",
+             revision = revision + 1 WHERE user_controlled = 0;",
             sql_lit(id),
             sql_lit(if essential { "essential" } else { "searchable" }),
         );
@@ -511,10 +511,10 @@ pub async fn memory_inclusion(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
     }
     let mut script = String::from("BEGIN IMMEDIATE;\n");
     for row in &updated {
-        let _ = write!(
+        let _ = writeln!(
             script,
             "UPDATE agent_memory_selections SET inclusion = {}, user_controlled = {}, \
-             revision = {} WHERE memory_id = {};\n",
+             revision = {} WHERE memory_id = {};",
             sql_lit(&row.inclusion),
             if row.user_controlled { 1 } else { 0 },
             row.revision,
@@ -546,9 +546,9 @@ pub async fn clear_memories(ctx: &Ctx, agent_id: &str) -> Result<(), RpcError> {
     }
     let mut script = String::from("BEGIN IMMEDIATE;\n");
     if memories {
-        let _ = write!(
+        let _ = writeln!(
             script,
-            "DELETE FROM projection_agent_memories WHERE agent_id = {};\n",
+            "DELETE FROM projection_agent_memories WHERE agent_id = {};",
             sql_lit(agent_id)
         );
     }
@@ -775,6 +775,10 @@ pub async fn effective_memory_context(
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -1329,7 +1333,8 @@ mod tests {
         extra.push_str(&selection_row("m-1", "essential", 1, 3));
         extra.push_str(&selection_row("m-2", "searchable", 0, 0));
         extra.push_str(&selection_row("m-9", "essential", 1, 1));
-        // An orphan row whose memory is already gone.
+        // Simulate an orphan left by a legacy connection with FKs off.
+        extra.push_str("PRAGMA foreign_keys=OFF;");
         extra.push_str(&selection_row("m-gone", "searchable", 0, 0));
         fixture(&dir, &extra);
         let ctx = ctx_for(&dir);

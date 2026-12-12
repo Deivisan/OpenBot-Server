@@ -672,7 +672,7 @@ Any route not listed returns an `unsupported_operation` error frame.
 
 | Method + route | Behaviour |
 |---|---|
-| `GET /v1/compatibility` | `{appVersion, protocol:{minimum:9, maximum:10}, capabilities, absent:[]}`; capabilities advertise only what the host serves |
+| `GET /v1/compatibility` | `{appVersion, protocol:{minimum:9, maximum:10}, capabilities}`; explicit list, without the `absent` discriminator that expands the client's baseline |
 | `GET /v1/health`, `GET /v1/status` | `{ok:true, status:"ok"}` |
 
 **Agents**

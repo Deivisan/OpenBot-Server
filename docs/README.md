@@ -17,16 +17,19 @@ bumped/rebuilt only at release). **Bun** lives in the pinned fork
 this tree, not merged, development paused by the owner on 2026-12-09, and no
 merge/archival decision is recorded yet. The repository has several branches
 (`master`, `rust`, `go`, `bun`, `main`, topic branches); no doc should claim a
-single `master` branch. Capabilities advertised: **134** (guard PASS
-134 capabilities / 217 routes after fix phase 2). Last route/codec recount
+single `master` branch. Capabilities advertised: **135** (guard PASS
+135 capabilities / 248 routes in the 2026-12-12 local review; history: 134/217
+after fix phase 2 at `4b9822a`). Last route/codec recount
 (2026-12-11, `0cfe876` + announcement flip, not re-run since): 570/587
 contract routes served, 191/195 v1 codecs fully dispatched. CI, honestly:
 3 of 8 Rust crates (core, queue, signal) confirmed green in GitHub Actions by
 parts, 6 of 8 `cargo check` in the Claude review, the rest compiled/tested on
-the owner's PC — **no gate is claimed green at the current HEAD**
-([`compile-handoff.md`](compile-handoff.md)). Binary size / idle RSS of the
-current build: **not measured** (1.2 MB / ~5 MB are the early small host of
-2026-12-06).
+the owner's PC — **no remote gate is claimed green at the current working
+tree** ([`compile-handoff.md`](compile-handoff.md)). The 2026-12-12 local
+review ran the full workspace suite (721 tests), Clippy, and the remote e2e on
+this PC. Binary size / idle RSS of the current build: 14,398,352 bytes for the
+AArch64 musl binary, ~9.5 MiB PSS with a fake idle ACP; the real agent is
+much heavier and is now started on demand.
 
 ## Living documents
 
@@ -40,6 +43,7 @@ current build: **not measured** (1.2 MB / ~5 MB are the early small host of
 | [`rust-vs-bun.md`](rust-vs-bun.md) | Bun-vs-Rust measurements and projections (dated figures) |
 | [`limitations.md`](limitations.md) | honest shapes vs absent surfaces |
 | [`rust-remote-protocol.md`](rust-remote-protocol.md) | wire specification the Rust host follows |
+| [`android-arm64-validation.md`](android-arm64-validation.md) | KernelSU/chroot packaging, transport, and verification |
 | [`acp-rust.md`](acp-rust.md) | ACP-in-Rust decision study |
 | [`REPOS.md`](REPOS.md) | product vs fork, branch/host roles, fork pin (PT-BR, internal) |
 | [`RELEASES.md`](RELEASES.md) | release rules and current release state (PT-BR, internal) |

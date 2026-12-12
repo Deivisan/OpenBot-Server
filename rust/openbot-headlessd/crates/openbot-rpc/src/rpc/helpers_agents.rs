@@ -6,92 +6,6 @@ pub(super) fn http_result(status: u64, body: Value) -> Value {
     json!({"status": status, "body": body})
 }
 
-/// Builds the queue entry for a busy `messages` post, validating like
-/// `send_chat` does before its turn (text bound, attachment drafts must
-/// resolve) so an invalid message is rejected here instead of failing
-/// later inside the worker.
-
-/// Queue snapshot with the provider-restart hold applied, when one is set
-/// for the agent (`queue-hold-v1`). Every snapshot the app reads — the
-/// queue route, the thread-queue list, the edit reply, the queue-changed
-/// frames and the worker's post-turn event — goes through here so the hold
-/// can never appear on one surface and be missing on another. `sign-in`
-/// is not served, so its flag stays false.
-
-/// `queue-changed` event frames for a dispatch response: broadcast live
-/// when an events sink exists, otherwise returned inline like the
-/// synchronous turn frames `send_chat` collects. The payload carries
-/// `botId` (wire key) at the top and the full snapshot (which itself
-/// carries `botId`/`agentId` plus both recipient keys per delivery).
-
-/// Extracts a `turnId` from a v2 events-channel frame text, if any.
-/// The turn itself reports its id in `turn-started` / `conversation-delta`
-/// / `turn-completed` payloads (and the failure frame carries it under
-/// `retry.turnId`); the worker harvests it so the `error` frame's retry
-/// target is the turn the app actually saw, not an invented id.
-/// Guard held for the whole drain loop: on ANY exit path (normal break,
-/// early return, panic unwinding through the task) it releases the worker
-/// slot and puts a `running` entry back to `queued`, so a dead worker can
-/// never wedge the agent's queue with `worker_running` claimed and the head
-/// stuck `running` forever (P0.6). Drop cannot await and must not build a
-/// runtime, so it only records the cleanup (agent + claimed epoch +
-/// delivery) in the queue's stale list; the next `claim_worker_epoch`
-/// applies it under the queue lock — and only while the recorded epoch is
-/// still the current one, so a dead worker never clears its replacement's
-/// slot. The normal loop exit disarms the guard (`forget`) after releasing
-/// through the async path; the guard only fires when the loop did not reach
-/// that point.
-
-/// Per-turn deadline for a queued turn: only an explicit body timeout
-/// (`timeout_s`/`timeout`/`timeoutSec`, cap `MAX_TIMEOUT_S`) creates
-/// one, doubled so the prompt's own timeout plus one transport retry
-/// can unwind first. No explicit timeout means no deadline.
-
-/// Drains already-buffered events-channel frames looking for the turn id
-/// the turn reported itself (`turn-started` is emitted live before the
-/// prompt). Non-blocking: whatever is in the buffer at failure time is
-/// what the turn managed to say; an empty harvest falls back to the
-/// entry's ids in `emit_queued_turn_failure`.
-
-/// How long a cancelled queued turn gets to unwind before the agent child is
-/// killed. Cancellation is a notification; the child still has to answer the
-/// in-flight prompt, and killing it is the only hard guarantee.
-
-/// Outcome of one queued turn under the worker deadline.
-
-/// Runs one queued turn without ever dropping a live ACP prompt.
-///
-/// `tokio::time::timeout(.., send_chat(..))` looked simple but dropped the
-/// future on expiry, which releases the turn lock (a `MutexGuard` owned by
-/// `send_chat`) while the agent child is still answering the prompt: the next
-/// turn then interleaves with it and the first answer lands on the new turn's
-/// stream. Here the turn owns its own task; on expiry the agent is asked to
-/// cancel and the task is awaited, so the lock is only ever released by the
-/// prompt that actually holds it. If the child refuses to unwind, it is
-/// killed — the next turn restarts it — because a wedged prompt must not be
-/// allowed to answer into a later turn.
-
-/// Spawns the per-agent drain worker when the queue has runnable work and
-/// none is running yet. The worker replays each entry through `send_chat`
-/// in FIFO order, forwards the collected event frames to the live channel
-/// (streamed deltas already went there during the turn), announces
-/// `queue-changed` after every step, and — when a queued turn fails —
-/// emits the same `error` frame (with `retry`) the synchronous path
-/// emits, so a failed queued turn is never dropped silently (P0.5). A
-/// per-turn deadline plus a Drop guard keep a hung or panicking worker
-/// from wedging the queue forever (P0.6).
-
-/// Emits the same failure frame the synchronous turn path emits on a
-/// prompt error (`rpc.rs` `turn_failed` + `retry`), so a queued turn
-/// that fails reaches the app instead of vanishing from the queue
-/// silently (P0.5). The retry turn id is `entry.turn_id` when recorded;
-/// otherwise the caller passes the id the turn itself reported
-/// (harvested from its event frames); the last resort is the entry's
-/// receipt message id, which `send_chat` uses AS the turn uuid — never
-/// an empty string, which the app rejects. Also emits the matching
-/// `turn-completed` (failed) frame the sync path sends, when a turn id
-/// is known to pair it with.
-
 pub(super) fn queue_delivery_id(body: &Value) -> Result<String, RpcError> {
     body.get("deliveryId")
         .and_then(Value::as_str)
@@ -155,63 +69,6 @@ pub(super) fn resolve_draft_summaries(
     }
     Ok((summaries, draft_ids))
 }
-
-/// One chat turn through the existing ACP client — the same call the local
-/// `POST /v1/chat` handler makes (`Acp::prompt(text, workdir, timeout)`),
-/// serialised by a process-wide turn lock. A quiet turn (routine runs that
-/// `routine_quiet::run_is_quiet` marks) still runs and persists its
-/// answer, but emits no live notification event: no `turn-started`, no
-/// streamed delta, no retry card — only one `quiet-turn-completed`
-/// (`origin: "routine"`). User turns, retries, queued turns and task
-/// messages always pass `false`.
-
-/// Persistent `rusqlite` connections, one per database path, so a burst of
-/// reads no longer spawns a `sqlite3` CLI per query. The CLI used to be the
-/// bottleneck: ~30 requests spawned 100+ processes and individual requests
-/// hit the client's 15 s deadline. A connection is reopened when the file
-/// at the path is replaced (dev/ino change), so a scratch database in tests
-/// is never read through a handle to a deleted file.
-
-/// Open (or reuse) the persistent connection for `db`. A read refuses
-/// instead of creating a missing database, matching the old `-readonly`
-/// CLI invocation; a write creates it, matching `-bail`.
-
-/// Convert one rusqlite cell to the JSON value the `sqlite3 -json` CLI
-/// would have printed for the same cell.
-
-/// A synthetic `std::process::Output` with an exit-code status, so the
-/// callers keep parsing the exact shape they got from the CLI.
-
-/// Run one SQL statement/script against the persistent `rusqlite`
-/// connection for `db`, returning the same `std::process::Output` shape
-/// the callers already parse. This replaces the per-query `sqlite3` CLI
-/// spawn: a burst of reads no longer forks a process per query. The
-/// `args` are the CLI flags the callers used to pass: `-json` runs the
-/// SQL as a query and returns the rows as a JSON array (an empty result
-/// set yields empty stdout, like the CLI), `-bail` runs the script and
-/// reports failure via a non-zero status, `-readonly` fails instead of
-/// creating a missing database, and `-cmd ".timeout 5000"` is a no-op
-/// (the connection carries a 5 s busy timeout). `timeout` bounds the
-/// wait for the connection lock; the SQLite lock wait itself is bounded
-/// by the busy timeout, and the callers also abandon the blocking task
-/// at the same `timeout`. Generic errors only — SQL text and paths are
-/// never logged.
-
-/// Run one read-only query through the persistent `rusqlite` connection
-/// (`-json` output shape) on a blocking thread with a timeout. On any
-/// failure the caller gets a generic host error.
-
-/// SQL string literal with single quotes doubled (the only escape SQLite
-/// string literals need; JSON payloads are already \-escaped by serde).
-
-/// Run a write script (BEGIN IMMEDIATE ... COMMIT) through the persistent
-/// `rusqlite` connection on a blocking thread with a timeout. Returns
-/// stdout on success.
-
-// ---- message pins -----------------------------------------------------------
-
-/// True when the agent exists in the projection (checked before queueing work,
-/// so a post for an unknown agent is a 404 instead of a doomed queued turn).
 
 /// The agent's current thread id, or `None` when the agent has no thread yet.
 pub(super) async fn agent_thread_id(ctx: &Ctx, agent_id: &str) -> Option<String> {
@@ -730,11 +587,6 @@ pub(super) async fn load_routines(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
         .collect()
 }
 
-/// One `Routine` from the joined projection row (`isRoutine` in the app).
-
-/// Creates (`routine_id: None`) or updates one routine, recomputing
-/// `nextRunAt` from the schedule in the routine's own timezone.
-
 pub(super) async fn insert_routine_run(
     ctx: &Ctx,
     routine: &Value,
@@ -1112,14 +964,6 @@ pub(super) async fn notify_agents_changed(ctx: &Ctx) {
     let _ = emit_event(events, json!({"type": "agents-changed", "agents": agents})).await;
 }
 
-/// Emits one of the app's per-agent change events (`routines-changed`,
-/// `memories-changed`, `agents-changed`).
-
-/// `AgentMemory[]` for one agent (wire keys match `isAgentMemory`). Shared
-/// with `agent_memories.rs` (page listing and the essential-bytes budget);
-/// the cap sits above the largest configured agent memory limit (512), so a
-/// page never silently loses rows.
-
 /// Creates (no `memory_id`) or updates one manual memory and returns the row.
 pub(super) async fn save_memory(
     ctx: &Ctx,
@@ -1184,9 +1028,6 @@ pub(super) async fn save_memory(
         "updatedAt": now,
     }))
 }
-
-/// Starts a new thread for the agent and points the agent row at it. History
-/// stays in the old thread rows; the app reads the new (empty) thread.
 
 /// One reaction per message, stored in the message JSON (`reaction` key) the
 /// same way the desktop projection does.
@@ -1454,71 +1295,6 @@ pub(super) async fn create_agent(ctx: &Ctx, body: &Value) -> Result<Value, RpcEr
     }
     Ok(agent)
 }
-
-/// `POST /v1/agents/<id>/duplicate` — a real copy of an agent (Bun
-/// `route-agents.ts` + `agent-store.ts#duplicateAgent`, gated by
-/// `duplication-gate.ts#duplicateAgentIntoLayout`).
-///
-/// The copy takes the source's provider, model, reasoning effort,
-/// title, description, notifications, access, computer-use flag,
-/// backup models, browser profile (`browserProfileId` +
-/// `ownBrowserSession`, Bun rule: a profile implies an own session)
-/// and avatar (seed/hue/color verbatim; a `openbot-avatar://` URL is
-/// remapped to the new id and its file copied under
-/// `<userData>/avatars/agents/<new-id>/`, like the Bun — an external
-/// URL is copied verbatim, it names no per-agent file). The name
-/// follows `duplicateAgentName`: the trailing `" copy"` /
-/// `" copy N"` is stripped, then `" copy"`, `" copy 2"`, … is appended
-/// until the name is unused (80 chars max); exhausting all 501
-/// candidates is a 409, like the Bun, which throws instead of
-/// inventing a name. The copy gets a new id, a new thread and its own
-/// workspace dir; the source workspace files are copied best-effort
-/// (a failure leaves an empty workspace rather than failing the
-/// duplicate).
-///
-/// The request body is exactly `{operationId}` with a UUID v4
-/// (the frozen v5–v8 decoder rejects anything else). The response is
-/// 201 `{agent, layout}` where `layout` is the sidebar snapshot with
-/// the copy placed right after the source (`placeDuplicateAfter`:
-/// same section as the source, inserted before the next agent of that
-/// section, else directly after the source; revision +1), re-read
-/// from disk after the save, so a 201 always names the persisted
-/// layout. A layout-save failure, a workspace-creation failure or a
-/// receipt-commit failure is a `host_error` (no 201) and the
-/// half-made copy (projection rows, layout entry) is rolled back,
-/// so a retry with the same `operationId` can succeed cleanly.
-///
-/// Idempotency: the committed result is persisted per `operationId`
-/// in the `agent-duplications` settings section
-/// (`{operationId: {sourceAgentId, agent, layout}}`, the Bun's
-/// `committedAgentDuplication` receipt — the Bun keeps it in its
-/// command store, this host in a settings section), and a retry with
-/// the same `operationId` replays the recorded `{agent, layout}`
-/// (201, no second copy). A receipt for another source agent is a
-/// 409; a receipt whose agent is gone is a `host_error`, like the
-/// Bun's `duplicatedAgentGone`. Only sequential retries are deduped:
-/// two concurrent duplicates with the same `operationId` can still
-/// race (no creation queue on this host), and the receipt store
-/// grows by one entry per duplication, like the Bun's command log.
-///
-/// Divergences from the Bun, documented, not hidden: memories and
-/// routines are NOT duplicated (the Bun copies both); the copy starts
-/// with no memories and no routines. Fields the Bun copies that have
-/// no home on this host's agent record are NOT copied (copying them
-/// onto `agent_json` would be inert — nothing here reads them):
-/// `sessionSettingOverrides`, `additionalFolders`,
-/// `excludedFolders` (no such field anywhere in this host),
-/// `chatColor`, `liveVoice`, `spokenVoice` (same), `taskLimit`
-/// (lives in the limits settings section, `limits.rs`, not on the
-/// record), `busyMessageMode` and `memory` (per-agent `own` values
-/// in the agent-settings section, `agent_settings.rs`, not on the
-/// record — so a source with `memory: false` still yields a copy
-/// with memory enabled, the host default). The avatar file copy is
-/// best-effort: this host owns no avatar files (it never writes
-/// `<userData>/avatars/`), so when the source file is not under this
-/// host's `userData` the URL is still remapped to the new id but no
-/// file is copied — the file copy stays pending on a host-owned
-/// avatar store.
 
 /// A UUID v4: 8-4-4-4-12 hex, version nibble `4`, variant `8`/`9`/`a`/`b`.
 pub(super) fn is_uuid_v4(value: &str) -> bool {

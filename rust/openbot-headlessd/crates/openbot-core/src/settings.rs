@@ -47,22 +47,19 @@ pub fn load(ctx: &Ctx, section: &str) -> Value {
     }
 }
 
+/// A settings section exists but cannot be read as a JSON object.
+/// Intentionally contains no settings contents or OS error details.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StrictLoadError;
+
 /// Strict load for callers that must fail closed: a missing file is
 /// `Ok({})` (the section was never written), but a file that exists
 /// and cannot be read, does not parse, or is not an object is `Err`.
 /// `load` collapses all of those to `{}`, which is right for polling
 /// routes and wrong for a secret scan that must not degrade silently.
 /// The error is content-free: no file text ever leaves this function.
-pub fn load_strict(ctx: &Ctx, section: &str) -> Result<Value, ()> {
-    let text = match std::fs::read_to_string(section_path(ctx, section)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
-        Err(_) => return Err(()),
-    };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(value) if value.is_object() => Ok(value),
-        _ => Err(()),
-    }
+pub fn load_strict(ctx: &Ctx, section: &str) -> Result<Value, StrictLoadError> {
+    load_strict_path(&section_path(ctx, section))
 }
 
 /// `O_NOFOLLOW` for the target Unix (no `libc` dependency in this
@@ -203,15 +200,15 @@ fn section_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
 
 /// Strict load from an explicit path (the blocking-thread half of
 /// `mutate`).
-fn load_strict_path(path: &Path) -> Result<Value, ()> {
+fn load_strict_path(path: &Path) -> Result<Value, StrictLoadError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
-        Err(_) => return Err(()),
+        Err(_) => return Err(StrictLoadError),
     };
     match serde_json::from_str::<Value>(&text) {
         Ok(value) if value.is_object() => Ok(value),
-        _ => Err(()),
+        _ => Err(StrictLoadError),
     }
 }
 
@@ -258,7 +255,7 @@ where
         tokio::task::spawn_blocking(move || load_strict_path(&path))
             .await
             .map_err(|_| RpcError::host_error("settings unavailable"))?
-            .map_err(|()| {
+            .map_err(|StrictLoadError| {
                 eprintln!("rpc: settings section corrupt; refusing to overwrite");
                 RpcError::host_error("settings unavailable")
             })?
@@ -391,9 +388,9 @@ mod tests {
         assert_eq!(load_strict(&ctx, "strict"), Ok(json!({"keep": true})));
         // Present but corrupt or non-object: an error, never `{}`.
         std::fs::write(section_path(&ctx, "strict"), b"{ not json").unwrap();
-        assert_eq!(load_strict(&ctx, "strict"), Err(()));
+        assert_eq!(load_strict(&ctx, "strict"), Err(StrictLoadError));
         std::fs::write(section_path(&ctx, "strict"), b"[1, 2]").unwrap();
-        assert_eq!(load_strict(&ctx, "strict"), Err(()));
+        assert_eq!(load_strict(&ctx, "strict"), Err(StrictLoadError));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

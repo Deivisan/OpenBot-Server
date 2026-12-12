@@ -713,7 +713,7 @@ async fn run() -> anyhow::Result<()> {
         background.push(supervise::spawn_supervised(
             "update-check",
             supervise::Policy::LOOP,
-            || host_update::refresh_loop(),
+            host_update::refresh_loop,
         ));
     }
 
@@ -729,11 +729,13 @@ async fn run() -> anyhow::Result<()> {
     // keep the daemon alive past a stop (previously the serve future
     // was simply dropped and connections/tasks were left to chance).
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut serve = supervise::AbortOnDrop(tokio::spawn(
-        axum::serve(listener, router).with_graceful_shutdown(async move {
-            let _ = shutdown_rx.wait_for(|stopping| *stopping).await;
-        }),
-    ));
+    let mut serve = supervise::AbortOnDrop(tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.wait_for(|stopping| *stopping).await;
+            })
+            .await
+    }));
 
     enum Trigger {
         Served(std::io::Result<()>),
@@ -748,6 +750,7 @@ async fn run() -> anyhow::Result<()> {
         _ = signals.recv() => Trigger::Signal,
         _ = host_lifecycle::wait_for_restart() => Trigger::Restart,
     };
+    let needs_drain = !matches!(&trigger, Trigger::Served(_));
     let result = match trigger {
         Trigger::Served(result) => result.map_err(anyhow::Error::from),
         Trigger::Signal => {
@@ -770,15 +773,18 @@ async fn run() -> anyhow::Result<()> {
         eprintln!("openbot-headlessd: second signal received, exiting now");
         std::process::exit(1);
     });
-    let _ = shutdown_tx.send(true);
-    if tokio::time::timeout(SERVE_DRAIN_TIMEOUT, &mut serve.0)
-        .await
-        .is_err()
-    {
-        eprintln!(
-            "openbot-headlessd: HTTP drain exceeded {SERVE_DRAIN_TIMEOUT:?}; aborting serve task"
-        );
-        serve.0.abort();
+    // The Served branch already consumed the JoinHandle's result.
+    if needs_drain {
+        let _ = shutdown_tx.send(true);
+        if tokio::time::timeout(SERVE_DRAIN_TIMEOUT, &mut serve.0)
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "openbot-headlessd: HTTP drain exceeded {SERVE_DRAIN_TIMEOUT:?}; aborting serve task"
+            );
+            serve.0.abort();
+        }
     }
     drop(serve);
 

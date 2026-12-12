@@ -24,15 +24,19 @@ Measured against the Bun host on the same machine and workload (see
 
 At `4b9822a` (2026-12-11, after fix phases 1–2): **134 capabilities
 advertised** in `GET /v1/compatibility` (121 `-v1` + 13 non-`-v1`), guard
-PASS (134 capabilities, 217 routes). Last route/codec recount (2026-12-11 at
+PASS (134 capabilities, 217 routes). **2026-12-12 local review:** **135
+capabilities / 248 routes** after adding the batch unread route and removing
+the `absent` key that made the official client expand its baseline. The full
+workspace suite (721 tests), Clippy, the remote e2e and the AArch64 musl/GNU
+smoke ran green on the owner's PC. Last route/codec recount (2026-12-11 at
 HEAD `0cfe876` plus the announcement flip, fork pinned @ `7ca17a9b41`, 147
 advertised then; not re-run after the fix phases): **570 of 587** distinct
 contract routes served (97.1%), **191 of 195** v1 codecs fully dispatched
 (97.9%). CI, honestly: 3/8 crates green in GitHub Actions by parts, 6/8
-`cargo check` in the Claude review, the rest on the owner's PC — no gate is
-claimed green at this HEAD (`docs/compile-handoff.md`). Version of record:
-0.0.5 (Cargo workspace); published binary artifacts are still 0.0.4 (below)
-and `module/module.prop` still says 0.0.3 — bumped/rebuilt only at release. No daily-use / every-screen percentage is published anymore — the old
+`cargo check` in the Claude review, the rest on the owner's PC — no remote CI
+gate is claimed green at this HEAD (`docs/compile-handoff.md`). Version of record:
+0.0.5 (Cargo workspace, `module/module.prop` and the local 0.0.5 bundle);
+published binary artifacts are still 0.0.4. No daily-use / every-screen percentage is published anymore — the old
 "85% / 63%" (and "~90% / ~75%") had no reproducible measurement. The full
 measured table lives in the root [`README.md`](../../README.md#completion),
 including the retired figures.
@@ -96,7 +100,8 @@ yet" below for the gaps that matter to the app.
 **Compatibility / probe**
 
 - `GET /v1/compatibility` → `{appVersion, protocol:{minimum:9, maximum:10},
-  capabilities, absent:[]}`. The advertised set is the **134 capabilities** in the Status
+  capabilities}`. The list is explicit, not baseline-compressed: `absent` would
+  make the official app enable its local baseline. The **135 capabilities** are in the Status
   section above; the list lives in `src/rpc.rs` and is the source of truth
   (attachments, turn retry, thread pages/reads/branches/archive,
   tasks, queue, models and steering, sidebar state, memories, routines, pins, message

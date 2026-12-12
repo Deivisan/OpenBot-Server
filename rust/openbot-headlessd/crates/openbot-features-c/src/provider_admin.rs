@@ -465,6 +465,7 @@ mod tests {
     use super::*;
     use crate::test_env::EnvGuard;
     use openbot_core::acp::Acp;
+    use std::{path::PathBuf, sync::Arc};
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));

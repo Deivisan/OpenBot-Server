@@ -82,7 +82,7 @@ pub async fn activity(_ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {

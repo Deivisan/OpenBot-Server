@@ -24,7 +24,7 @@
 //!
 //! Implemented routes (current team-API shapes, internal dispatch only —
 //! no listening port is opened here):
-//! * `GET  /v1/compatibility`   -> `{appVersion, protocol:{minimum,maximum}, capabilities, absent}`
+//! * `GET  /v1/compatibility`   -> `{appVersion, protocol:{minimum,maximum}, capabilities}`
 //! * `GET  /v1/agents`          -> bot summaries from `projection_agents` (rusqlite, read-only)
 //! * `GET  /v1/agents/status`   -> v1 agent-status object derived from the
 //!   live ACP scopes (`Acp::active_scopes`), the per-agent queues and the
@@ -169,6 +169,70 @@ pub(super) use openbot_queue::worker::queue_snapshot;
 pub(super) use openbot_signal::text_frames::text_frames;
 pub(super) use serde_json::{json, Value};
 
+// Keep the tuple/slice patterns in small matches: rustc's usefulness
+// analysis grows sharply across unrelated string patterns in one match.
+// Start a new group around 16 patterns, counting OR alternatives; keep
+// larger, existing shared-handler arms in groups of their own.
+// Groups are ordered, just like arms: only a miss advances to the next
+// group. Handlers stay in the caller, so `?`, `return` and `.await` behave
+// as they did in a single match.
+macro_rules! route_groups {
+    ($request:expr; $fallback:expr; $({$($arms:tt)*})+) => {{
+        let request = $request;
+        'matched: {
+            $(
+                'unmatched: {
+                    break 'matched match request {
+                        $($arms)*
+                        _ => break 'unmatched,
+                    };
+                }
+            )+
+            $fallback
+        }
+    }};
+}
+
+#[cfg(test)]
+#[test]
+fn route_groups_preserve_precedence_errors_and_fallback() {
+    fn route(method: &str, seg: &[&str]) -> Result<&'static str, &'static str> {
+        route_groups! { (method, seg); Err("unsupported");
+        {
+            ("GET" | "POST", ["v1", "reserved"]) => Err("reserved"),
+        } {
+            ("GET", ["v1", _id]) => Ok("resource"),
+        }
+        }
+    }
+
+    assert_eq!(route("GET", &["v1", "reserved"]), Err("reserved"));
+    assert_eq!(route("POST", &["v1", "reserved"]), Err("reserved"));
+    assert_eq!(route("GET", &["v1", "other"]), Ok("resource"));
+    assert_eq!(route("POST", &["v1", "other"]), Err("unsupported"));
+}
+
+#[test]
+fn compressed_peer_capabilities_restore_baseline_approvals() {
+    // v10 peer serving the approval UI: the baseline marker is filtered
+    // out of `capabilities`, and only unserved baseline capabilities are
+    // listed in `absent`. The approval capability must be restored.
+    let compressed = ["long-capability-lists-v1", "pending-prompts-v1"];
+    let peer = peer_capabilities(&compressed, &[]);
+    assert!(peer.contains(&"pending-prompts-v1"));
+    assert!(peer.contains(&"pending-approval-v1"));
+    // A v10 peer that does not serve approvals lists it in `absent`.
+    let peer = peer_capabilities(&compressed, &["pending-approval-v1"]);
+    assert!(!peer.contains(&"pending-approval-v1"));
+    // A legacy flat peer carries the baseline marker; nothing is inferred.
+    let flat = ["capability-baseline-v1", "pending-approval-v1"];
+    let peer = peer_capabilities(&flat, &[]);
+    assert!(peer.contains(&"pending-approval-v1"));
+    let flat_without = ["capability-baseline-v1", "long-capability-lists-v1"];
+    let peer = peer_capabilities(&flat_without, &[]);
+    assert!(!peer.contains(&"pending-approval-v1"));
+}
+
 // CR-004: the dispatch slices, helpers and tests live in submodules
 // under `rpc/` so no single file (or dispatch function) grows back
 // into the multi-thousand-line monolith that OOM-killed rustc.
@@ -197,6 +261,8 @@ use helpers_state::*;
 // Public paths preserved from the pre-split `rpc.rs` (callers use
 // `openbot_rpc::rpc::scheduler_loop`).
 pub use helpers_agents::{scheduler_loop, scheduler_tick};
+// `limits.rs` applies a model switch to the live scoped session.
+pub(crate) use helpers_agents::agent_scope;
 
 // `opencode.json` read/write — the source of truth for provider API keys,
 // custom providers and MCP servers (providers-design.md phase A). Atomic
@@ -371,13 +437,6 @@ pub use helpers_agents::{scheduler_loop, scheduler_tick};
 // record (scheduled/script/webhook), not per routine — see
 // src/routine_quiet.rs. A quiet run emits only `quiet-turn-completed`.
 
-/// Largest logical JSON frame the protocol allows (2 MiB).
-/// Chat text bound from the v1 message validator (100k chars).
-/// Default turn timeout, mirroring `v1_chat` in main.rs (180 s, cap 600 s).
-
-/// Allocates a sequence and pushes one `events` frame. Returns false when the
-/// payload is too large (no sequence burned) or the channel is gone.
-
 #[derive(Clone, Copy, PartialEq)]
 enum ChannelKind {
     Rpc,
@@ -409,13 +468,6 @@ fn channel_kind(channel: &str) -> ChannelKind {
     }
 }
 
-/// Truncate to a UTF-16 code-unit budget. The client validators measure
-/// string length in UTF-16 units (JS `.length`), so a char-count cut still
-/// overflows when the text carries surrogate pairs (emoji): 240 chars with
-/// one emoji is 241 units and the client rejects the whole event frame.
-
-/// `requestId`/`transferId` identifier: `[A-Za-z0-9:_-]{1,128}`.
-
 /// Operation/code pattern: `[a-z0-9][a-z0-9._:/-]{0,127}`.
 fn is_operation(value: &str) -> bool {
     let mut bytes = value.bytes();
@@ -444,6 +496,27 @@ fn protocol_supported(caps: &[&str]) -> bool {
                 | "long-capability-lists"
         )
     })
+}
+
+/// The capabilities a peer actually supports, reconstructed from a v10
+/// compressed list. `encodeTeamCapabilitiesV10` removes every baseline
+/// capability (`since <= 9`) from `capabilities`; the ones the peer does
+/// not serve go to `absent`, and the ones it does serve appear nowhere.
+/// `capability-baseline-v1` is itself a baseline capability, so its absence
+/// from `capabilities` marks the compressed form. The only baseline
+/// capability this host consumes is `pending-approval-v1` (the v9
+/// placement); `pending-prompts-v1` is a v10 capability and stays explicit.
+fn peer_capabilities<'a>(caps: &[&'a str], absent: &[&'a str]) -> Vec<&'a str> {
+    let compressed =
+        !caps.contains(&"capability-baseline-v1") && !caps.contains(&"team-capability-baseline");
+    let mut peer: Vec<&str> = caps.to_vec();
+    if compressed
+        && !absent.contains(&"pending-approval-v1")
+        && !peer.contains(&"pending-approval-v1")
+    {
+        peer.push("pending-approval-v1");
+    }
+    peer
 }
 
 fn result_frame(request_id: &str, result: Value) -> String {
@@ -590,7 +663,6 @@ pub async fn handle_text(ctx: &Ctx, channel: &str, payload: &str) -> Vec<(String
 
 /// One in-flight request: waiters subscribe and receive the same response
 /// frame the executor produced (spec §4.1 idempotency).
-
 enum IdempotencyStart {
     Cached(String),
     Wait(Arc<IdempotencySlot>),
@@ -844,6 +916,19 @@ async fn handle_rpc(ctx: &Ctx, payload: &str) -> Vec<(String, openbot_signal::si
     frames
 }
 
+/// Parsed once and borrowed by all four ordered dispatch slices.
+#[derive(Clone, Copy)]
+struct DispatchRequest<'a> {
+    method: &'a str,
+    seg: &'a [&'a str],
+    body: &'a Value,
+    query: &'a [(String, String)],
+    request_id: &'a str,
+    normalized: &'a str,
+    body_transfer: &'a Option<String>,
+    object: &'a serde_json::Map<String, Value>,
+}
+
 /// `http.request` dispatch. Returns `(result, event_frames)` where result is
 /// `{status, body}` per SS4.1.
 async fn dispatch_http(
@@ -914,10 +999,20 @@ async fn dispatch_http(
             426,
         ));
     }
+    let absent: Vec<&str> = object
+        .get("absent")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     // Capability negotiation for the pending registry: a peer that
     // announces the approval UI may be asked to answer permission
-    // requests (see `acp::PendingRequest`).
-    ctx.acp.note_client_capabilities(&caps);
+    // requests (see `acp::PendingRequest`). A v10 peer sends the baseline
+    // compressed: `capability-baseline-v1` is omitted and only the
+    // baseline capabilities it does NOT serve are listed in `absent`
+    // (`encodeTeamCapabilitiesV10` in `team-protocol/current.ts`), so the
+    // marker's absence is what tells a compressed list from a flat one.
+    ctx.acp
+        .note_client_capabilities(&peer_capabilities(&caps, &absent));
     let segments: Vec<String> = normalized
         .split('/')
         .filter(|seg| !seg.is_empty())
@@ -925,65 +1020,24 @@ async fn dispatch_http(
         .collect();
 
     let seg: Vec<&str> = segments.iter().map(String::as_str).collect();
-    if let Some(r) = dispatch_part1(
-        ctx,
-        &method,
-        &seg,
-        &body,
-        &query,
+    let request = DispatchRequest {
+        method: &method,
+        seg: &seg,
+        body: &body,
+        query: &query,
         request_id,
-        &normalized,
-        &body_transfer,
+        normalized: &normalized,
+        body_transfer: &body_transfer,
         object,
-        &caps,
-    )
-    .await?
-    {
+    };
+    if let Some(r) = dispatch_part1(ctx, request).await? {
         return Ok(r);
     }
-    if let Some(r) = dispatch_part2(
-        ctx,
-        &method,
-        &seg,
-        &body,
-        &query,
-        request_id,
-        &normalized,
-        &body_transfer,
-        object,
-        &caps,
-    )
-    .await?
-    {
+    if let Some(r) = dispatch_part2(ctx, request).await? {
         return Ok(r);
     }
-    if let Some(r) = dispatch_part3(
-        ctx,
-        &method,
-        &seg,
-        &body,
-        &query,
-        request_id,
-        &normalized,
-        &body_transfer,
-        object,
-        &caps,
-    )
-    .await?
-    {
+    if let Some(r) = dispatch_part3(ctx, request).await? {
         return Ok(r);
     }
-    dispatch_part4(
-        ctx,
-        &method,
-        &seg,
-        &body,
-        &query,
-        request_id,
-        &normalized,
-        &body_transfer,
-        object,
-        &caps,
-    )
-    .await
+    dispatch_part4(ctx, request).await
 }

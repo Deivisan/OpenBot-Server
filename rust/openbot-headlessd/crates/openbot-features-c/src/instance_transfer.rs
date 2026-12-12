@@ -423,14 +423,11 @@ fn is_sensitive_name(name: &str) -> bool {
     // A backup of a credential-shaped name is that name for this
     // filter; any other suffix (`.md`, say) is a different file.
     let mut base = name;
-    loop {
-        match [".bak", ".backup", ".old", ".orig", ".save"]
-            .iter()
-            .find_map(|suffix| base.strip_suffix(suffix))
-        {
-            Some(stripped) => base = stripped,
-            None => break,
-        }
+    while let Some(stripped) = [".bak", ".backup", ".old", ".orig", ".save"]
+        .iter()
+        .find_map(|suffix| base.strip_suffix(suffix))
+    {
+        base = stripped;
     }
     matches!(
         base,
@@ -1866,7 +1863,7 @@ async fn export_routines(ctx: &Ctx, agent_id: &str) -> Result<(Vec<Value>, Vec<V
                 ("missedPolicy", "missed_policy", &["skip", "run-once"][..]),
                 ("runIn", "run_in", &["chat", "thread"][..]),
             ] {
-                if let Some(value) = text(column).filter(|value| known.contains(&value)) {
+                if let Some(value) = text(column).filter(|value| known.contains(value)) {
                     map.insert(field.to_string(), json!(value));
                 }
             }

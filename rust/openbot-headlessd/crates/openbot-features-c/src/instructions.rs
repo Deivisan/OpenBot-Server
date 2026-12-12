@@ -272,6 +272,9 @@ pub fn effective_instructions_context(ctx: &Ctx, agent_id: &str) -> Result<Value
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("instr-{prefix}-{}", new_uuid()));

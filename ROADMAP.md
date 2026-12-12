@@ -9,8 +9,8 @@ review's `cargo check` covered 6 of 8, and the rest compiles/tests on the
 owner's PC (`docs/compile-handoff.md`). Hosts: Rust on this branch is the host
 of record; Bun (pinned fork) is protocol reference/rollback; Go exists on the
 diverged `go` branch, paused 2026-12-09, no merge/archival decision recorded.
-The host advertises **134 capabilities** in `GET /v1/compatibility`
-(guard PASS 134/217 after fix phase 2;
+The host advertises **135 capabilities** in `GET /v1/compatibility`
+(guard PASS 135/248 in the 2026-12-12 local review; 134/217 after fix phase 2;
 `rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs`). The last route/codec
 recount — **570 of 587** distinct contract routes served (**97.1%**), **191
 of 195** v1 codecs fully dispatched (**97.9%**) — was measured 2026-12-11 at

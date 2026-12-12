@@ -242,7 +242,7 @@ fn escape_like(value: &str) -> String {
 /// Rust).
 fn longest_term(normalized: &str) -> &str {
     normalized.split(' ').fold("", |longest, term| {
-        if !utf16_len_ok(term, longest).chars().count() {
+        if utf16_len(term) > utf16_len(longest) {
             term
         } else {
             longest
@@ -398,6 +398,10 @@ fn page_frame(total: usize, offset: usize, results: &[Value]) -> Value {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -436,6 +440,18 @@ mod tests {
         let rpc: Vec<&(String, String)> = frames.iter().filter(|(key, _)| key == "rpc").collect();
         assert_eq!(rpc.len(), 1, "exactly one rpc frame, got {frames:?}");
         serde_json::from_str(&rpc[0].1).expect("rpc frame is JSON")
+    }
+
+    /// Regression: `longest_term` compares UTF-16 units (JS `.length`),
+    /// not chars — two astral chars are 2 chars but 4 units and must beat
+    /// a 3-char ASCII term; equal lengths keep the first term.
+    #[test]
+    fn longest_term_counts_utf16_units() {
+        assert_eq!(longest_term("ab c"), "ab");
+        assert_eq!(longest_term("a 😀"), "😀");
+        assert_eq!(longest_term("😀😀 abc"), "😀😀");
+        assert_eq!(longest_term("ab cd"), "ab");
+        assert_eq!(longest_term(""), "");
     }
 
     /// One live thread with the noise variants (queued delivery, cancelled

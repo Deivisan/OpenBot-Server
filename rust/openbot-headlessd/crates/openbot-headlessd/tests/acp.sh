@@ -5,7 +5,7 @@
 #   sh crates/openbot-headlessd/tests/acp.sh --build     # cargo build --release, then run
 #
 # Covers the 2026-12-06 audit findings in acp.rs:
-#   * an agent -> client request must get a written reply (session/request_permission);
+#   * an agent -> client permission request must be cancelled without an approval UI;
 #   * its id must never resolve one of our pending calls (the fake agent reuses the
 #     prompt id on purpose);
 #   * agent_thought_chunk must not leak into the reply text.
@@ -75,12 +75,24 @@ grep -q '"reply":"REPLY-OK"' "$run/chat.json" && ok "reply keeps the agent messa
 grep -q 'THOUGHT-MUST-NOT-APPEAR' "$run/chat.json" && no "thought chunk leaked into the reply" ||
   ok "thought chunk filtered out"
 
-# The permission request must have been *answered*: a written JSON-RPC response with
-# our selected option, not our own pending call resolved with {}.
+# Without an approval UI, the agent request must receive a written
+# cancellation, not an auto-approval or our own pending call resolved with {}.
 grep -q 'permission-reply' "$log" && ok "agent request answered" || no "agent request unanswered"
-grep -q '"optionId": "allow-1"' "$log" && ok "allow option selected" ||
-  no "permission reply: $(grep permission-reply "$log" 2>/dev/null || echo none)"
-grep -q '"outcome": "selected"' "$log" && ok "outcome is selected" || no "outcome missing"
+if python3 - "$log" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as log:
+    replies = [json.loads(line.split("permission-reply ", 1)[1])
+               for line in log if "permission-reply " in line]
+assert replies and all(reply["result"]["outcome"] == {"outcome": "cancelled"}
+                       for reply in replies)
+PY
+then
+  ok "permission cancelled without an approval UI"
+else
+  no "permission was not cancelled"
+fi
 
 # The prompt itself must still return its own result (the agent's stopReason), which
 # only happens if the colliding id was not consumed by the request branch.

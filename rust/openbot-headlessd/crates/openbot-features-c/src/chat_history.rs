@@ -156,12 +156,13 @@ pub fn retry_prompt(messages: &[Value], turn_id: Option<&str>) -> Option<Value> 
 /// `retry_prompt` found the original prompt.
 const RETRY_CLAIMS_LIMIT: usize = 1_000;
 
-static RETRY_CLAIMS: std::sync::OnceLock<
-    std::sync::Mutex<(
-        std::collections::HashSet<(String, String)>,
-        std::collections::VecDeque<(String, String)>,
-    )>,
-> = std::sync::OnceLock::new();
+type RetryKey = (String, String);
+type RetryClaims = (
+    std::collections::HashSet<RetryKey>,
+    std::collections::VecDeque<RetryKey>,
+);
+static RETRY_CLAIMS: std::sync::OnceLock<std::sync::Mutex<RetryClaims>> =
+    std::sync::OnceLock::new();
 
 /// Claims `(agent_id, turn_id)` for one retry dispatch. `true` for the
 /// first claim, `false` for every duplicate.
@@ -199,6 +200,10 @@ pub fn channel_history_unsupported(body: &Value) -> RpcError {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));

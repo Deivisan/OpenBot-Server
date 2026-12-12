@@ -383,9 +383,9 @@ fn draft_ref(uid: u64) -> Value {
     json!({"folderPath": "Drafts", "uid": uid})
 }
 
-fn validate_draft(
-    body: &Value,
-) -> Result<(String, String, Vec<String>, Vec<String>, String, String), RpcError> {
+type DraftFields = (String, String, Vec<String>, Vec<String>, String, String);
+
+fn validate_draft(body: &Value) -> Result<DraftFields, RpcError> {
     let account_id = body
         .get("accountId")
         .and_then(Value::as_str)
@@ -1121,7 +1121,7 @@ fn picture_size(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
         "image/gif" => gif_size(bytes)?,
         _ => return None,
     };
-    if width >= 1 && width <= MAX_PICTURE_SIDE && height >= 1 && height <= MAX_PICTURE_SIDE {
+    if (1..=MAX_PICTURE_SIDE).contains(&width) && (1..=MAX_PICTURE_SIDE).contains(&height) {
         Some((width, height))
     } else {
         None
@@ -1283,6 +1283,7 @@ pub async fn email_attachment(_ctx: &Ctx, _body: &Value) -> Result<Value, RpcErr
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{path::Path, sync::Arc};
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));

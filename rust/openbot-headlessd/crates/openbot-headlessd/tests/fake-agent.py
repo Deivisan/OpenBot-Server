@@ -21,6 +21,7 @@ as a `prompt {...}` line, so tests can assert what text a turn carried
 import json
 import os
 import sys
+import time
 
 LOG = os.environ.get("FAKE_AGENT_LOG") or "/dev/null"
 
@@ -55,6 +56,20 @@ def chunk(kind, text):
 
 
 def main():
+    # Tests can select pipe faults by launching the checked-in executable
+    # through a symlink. No freshly written file is passed to exec.
+    mode = os.path.basename(sys.argv[0])
+    if mode == "fake-agent-wedged":
+        time.sleep(30)
+        return
+    if mode == "fake-agent-closed-stdin":
+        request = json.loads(sys.stdin.readline())
+        assert request["method"] == "initialize"
+        os.close(0)
+        emit({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}})
+        time.sleep(30)
+        return
+
     pending_prompt = None
     hang = os.environ.get("FAKE_AGENT_HANG") == "1"
     for raw in sys.stdin:

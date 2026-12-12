@@ -908,7 +908,7 @@ fn answer_spec_type_valid(type_text: &str) -> bool {
 /// (`parseWorkflowAnswerSpec` in `packages/contracts/src/ipc-workflow-answers.ts`).
 fn answer_spec_field_names(spec: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for line in spec.split(|c| c == '\n' || c == ';') {
+    for line in spec.split(['\n', ';']) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -1211,8 +1211,8 @@ fn workflow_answer_sources(graph: &Value, node_id: &str) -> Vec<AnswerSourceName
     sources
 }
 
-fn visit_answer_sources<'a>(
-    nodes: &HashMap<String, &'a Value>,
+fn visit_answer_sources(
+    nodes: &HashMap<String, &Value>,
     edges: &[(String, String, String)],
     seen: &mut HashSet<String>,
     sources: &mut Vec<AnswerSourceNames>,
@@ -1758,7 +1758,7 @@ fn contains_url_password(lower: &[u8]) -> bool {
             s -= 1;
         }
         let scheme_len = pos - s;
-        if scheme_len < 1 || scheme_len > 32 || !lower[s].is_ascii_alphabetic() {
+        if !(1..=32).contains(&scheme_len) || !lower[s].is_ascii_alphabetic() {
             continue;
         }
         let mut i = pos + 3;
@@ -2073,9 +2073,7 @@ fn json_value_has_secret(value: &Value, saved: &[String]) -> bool {
                     if json_value_has_secret(val, saved) {
                         return true;
                     }
-                } else if is_secret_key_name(key) {
-                    return true;
-                } else if json_value_has_secret(val, saved) {
+                } else if is_secret_key_name(key) || json_value_has_secret(val, saved) {
                     return true;
                 }
             }
@@ -3275,6 +3273,7 @@ pub async fn media_service_credits(ctx: &Ctx, body: &Value) -> Result<Value, Rpc
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{path::PathBuf, sync::Arc};
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -3631,7 +3630,7 @@ mod tests {
         let dir = scratch("workflow-export-secret");
         let ctx = ctx_for(&dir);
         let secret = "sk-abcdefghij1234567890";
-        let graph = json!({
+        let graph_with_secret = json!({
             "nodes": [
                 {"id": "n1", "kind": "llm", "at": {"x": 0, "y": 0},
                  "fields": {"prompt": format!("use this key: {secret}")}},
@@ -3639,7 +3638,7 @@ mod tests {
             "edges": [],
             "strokes": [],
         });
-        let id = create_workflow_with(&ctx, "Segredo", graph).await;
+        let id = create_workflow_with(&ctx, "Segredo", graph_with_secret).await;
         let frame = rpc(&ctx, "/v1/workflows/export", json!({"workflowId": id})).await;
         let body = result_body(&frame).clone();
         assert_eq!(body["text"], json!(null));
@@ -3904,7 +3903,7 @@ mod tests {
         let graph = json!({
             "nodes": [
                 {"id": "t1", "kind": "trigger", "at": {"x": 0, "y": 0},
-                 "fields": {"trigger": "message"}},
+                 "fields": {"trigger": "discord"}},
                 {"id": "c1", "kind": "condition", "at": {"x": 100, "y": 0},
                  "fields": {"check": "text = \"hi\""}},
             ],

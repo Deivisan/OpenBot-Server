@@ -34,6 +34,7 @@ pub use openbot_core::quiet_turn_completed;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn scheduled_runs_are_quiet_whatever_the_source() {

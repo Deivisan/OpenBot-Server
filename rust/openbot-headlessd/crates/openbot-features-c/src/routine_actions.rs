@@ -270,6 +270,7 @@ pub async fn set_run_place(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{path::PathBuf, sync::Arc};
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));

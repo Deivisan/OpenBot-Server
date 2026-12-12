@@ -1045,6 +1045,10 @@ pub fn effective_agent_settings_context(ctx: &Ctx, agent_id: &str) -> Value {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));

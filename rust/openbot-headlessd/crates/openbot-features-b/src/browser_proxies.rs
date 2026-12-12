@@ -85,7 +85,10 @@ fn require_object(body: &Value, what: &str) -> Result<(), RpcError> {
 }
 
 async fn ensure_schema(ctx: &Ctx) {
-    if sqlite_exec(ctx, SCHEMA_SQL).await.is_err() {
+    // The assignment table references profiles even when the caller has
+    // never visited a profile route. SQLite enforces the FK on deletes.
+    let schema = format!("{}\n{SCHEMA_SQL}", crate::browser_profiles::SCHEMA_SQL);
+    if sqlite_exec(ctx, &schema).await.is_err() {
         eprintln!("browser_proxies: cannot create browser proxy tables");
     }
 }
@@ -718,7 +721,7 @@ pub async fn computer(_ctx: &Ctx, _body: &Value) -> Result<Value, RpcError> {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {

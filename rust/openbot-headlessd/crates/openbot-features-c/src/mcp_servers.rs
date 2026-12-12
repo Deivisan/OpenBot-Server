@@ -842,9 +842,13 @@ mod tests {
     use super::*;
     use crate::test_env::EnvGuard;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{new_uuid()}"));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         dir
     }
@@ -1013,7 +1017,11 @@ mod tests {
         let bad: Vec<Value> = vec![
             json!({}),
             json!({"config": null}),
-            json!({"config": valid_config("x")}),
+            {
+                let mut bad = valid_config("x");
+                bad.as_object_mut().expect("config object").remove("id");
+                json!({"config": bad})
+            },
             json!({"config": {}}),
             {
                 let mut bad = valid_config("x");

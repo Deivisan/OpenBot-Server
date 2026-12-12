@@ -717,7 +717,7 @@ pub async fn settle_missed_routines(
         );
         let mut script = String::from("BEGIN IMMEDIATE;\n");
         if let Some(record) = &settlement.record {
-            let _ = write!(
+            let _ = writeln!(
                 script,
                 "INSERT INTO projection_routine_runs \
                    (run_id, routine_id, agent_id, trigger_id, run_kind, scheduled_for, \
@@ -732,7 +732,7 @@ pub async fn settle_missed_routines(
                    AND NOT EXISTS (SELECT 1 FROM projection_routine_runs \
                                     WHERE trigger_id = {trigger} \
                                       AND scheduled_for = {first} \
-                                      AND missed_count IS NOT NULL);\n",
+                                      AND missed_count IS NOT NULL);",
                 run = sql_lit(&new_uuid()),
                 routine = sql_lit(routine_id),
                 agent = sql_lit(agent_id),
@@ -749,12 +749,12 @@ pub async fn settle_missed_routines(
             );
         }
         if let Some(advance_to) = settlement.advance_to {
-            let _ = write!(
+            let _ = writeln!(
                 script,
                 "UPDATE projection_routine_triggers \
                  SET next_run_at = {next}, updated_at = {now} \
                  WHERE routine_id = {routine} AND trigger_id = {trigger} \
-                   AND next_run_at = {old_next};\n",
+                   AND next_run_at = {old_next};",
                 next = sql_lit(&rfc3339_millis(advance_to)),
                 now = sql_lit(&now_text),
                 routine = sql_lit(routine_id),
@@ -763,11 +763,11 @@ pub async fn settle_missed_routines(
             );
         }
         if settlement.complete {
-            let _ = write!(
+            let _ = writeln!(
                 script,
                 "UPDATE projection_agent_routines \
                  SET active = 0, updated_at = {now} \
-                 WHERE routine_id = {routine} AND active = 1 AND {guard};\n",
+                 WHERE routine_id = {routine} AND active = 1 AND {guard};",
                 now = sql_lit(&now_text),
                 routine = sql_lit(routine_id),
             );
@@ -796,6 +796,10 @@ pub async fn settle_missed_routines(
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     #[test]
     fn advanced_schedule_out_of_range_is_rejected_not_truncated() {

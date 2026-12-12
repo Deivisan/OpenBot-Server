@@ -272,6 +272,7 @@ struct Inner {
     extra_env: Vec<(String, String)>,
     profile_cwd: Option<PathBuf>,
 }
+#[derive(Clone)]
 pub struct PendingOption {
     pub option_id: String,
     pub name: String,
@@ -982,7 +983,7 @@ impl Acp {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let generation = self.inner.chunk_sink_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let replaced = std::mem::replace(&mut *slot, Some((generation, sink)));
+            let replaced = slot.replace((generation, sink));
             (generation, replaced)
         };
         drop(replaced.1);
@@ -1345,29 +1346,24 @@ impl Acp {
             // updates (or silence) is not killed by the reader. Only
             // EOF / a read error ends this loop, and that fails every
             // waiter on this generation instead of leaving it hung.
-            loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
-                        let line = line.trim();
-                        if line.is_empty() {
-                            continue;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if let Some(reply) = handle_agent_message(&inner, &msg) {
+                    // Answer off the read loop: a wedged stdin
+                    // must not stop chunk/response routing for
+                    // every other scope.
+                    let inner = Arc::clone(&inner);
+                    tokio::spawn(async move {
+                        if let Err(error) = write_message(&inner, &reply).await {
+                            eprintln!("acp: cannot answer agent request: {error}");
                         }
-                        let Ok(msg) = serde_json::from_str::<Value>(line) else {
-                            continue;
-                        };
-                        if let Some(reply) = handle_agent_message(&inner, &msg) {
-                            // Answer off the read loop: a wedged stdin
-                            // must not stop chunk/response routing for
-                            // every other scope.
-                            let inner = Arc::clone(&inner);
-                            tokio::spawn(async move {
-                                if let Err(error) = write_message(&inner, &reply).await {
-                                    eprintln!("acp: cannot answer agent request: {error}");
-                                }
-                            });
-                        }
-                    }
-                    Ok(None) | Err(_) => break,
+                    });
                 }
             }
             handle_process_eof(&inner, generation);
@@ -1890,6 +1886,7 @@ impl Acp {
     /// * an array of ACP content blocks, passed through verbatim
     ///   (text, image `{type: "image", data, mimeType}`, resource, ...);
     /// * a single content-block object — wrapped into a one-block array.
+    ///
     /// Anything else (number, bool, null, empty array) is an error
     /// before anything is sent.
     ///
@@ -3433,7 +3430,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cancel_path_write_times_out_on_a_wedged_stdin() {
-        use std::os::unix::fs::PermissionsExt;
         // An agent that never reads stdin: a small notice fits the
         // pipe buffer, so wedge it with a frame far larger than any
         // pipe capacity and prove the deadline, not the agent, ends
@@ -3454,12 +3450,22 @@ mod tests {
                 Err(error) => panic!("scratch dir {}: {error}", candidate.display()),
             }
         };
-        let script = dir.join("wedged-agent");
-        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("write fake");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake");
+        let script = dir.join("fake-agent-wedged");
+        std::os::unix::fs::symlink(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../openbot-headlessd/tests/fake-agent.py"
+            ),
+            &script,
+        )
+        .expect("link fake agent");
         let acp = Acp::new_with_config(script.to_string_lossy().into_owned(), false, None);
-        acp.ensure_started().await.expect("spawn wedged agent");
+        // Test the pipe-write deadline, not the initialize handshake: this
+        // fake intentionally never reads even the first frame.
+        {
+            let _start = acp.inner.start_lock.lock().await;
+            acp.spawn_process().await.expect("spawn wedged agent");
+        }
         let huge = json!({ "text": "x".repeat(4 * 1024 * 1024) });
         let started = Instant::now();
         let error = write_message_timeout(&acp.inner, &huge, Duration::from_millis(200))

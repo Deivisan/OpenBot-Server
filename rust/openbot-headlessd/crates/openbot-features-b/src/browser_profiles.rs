@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 /// (`src/backend/migrations/0045-browser-profiles.ts`). Created lazily
 /// with `IF NOT EXISTS`, like the queue mirror: no migration framework on
 /// this host, and the desktop creates the same table when it runs.
-const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS browser_profiles ( \
+pub(crate) const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS browser_profiles ( \
     profile_id TEXT NOT NULL PRIMARY KEY CHECK(length(profile_id) = 32), \
     name TEXT NOT NULL, \
     hue INTEGER NOT NULL CHECK(hue IN (0, 30, 55, 100, 150, 185, 215, 245, 280, 320)), \
@@ -556,7 +556,7 @@ pub async fn tabs(_ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {

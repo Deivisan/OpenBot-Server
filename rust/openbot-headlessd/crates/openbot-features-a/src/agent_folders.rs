@@ -780,6 +780,7 @@ pub fn effective_folder_context(ctx: &Ctx, agent_id: &str, workspace_only: bool)
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));

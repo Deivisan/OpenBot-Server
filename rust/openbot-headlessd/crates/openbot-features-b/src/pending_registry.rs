@@ -365,6 +365,10 @@ pub async fn respond_prompt(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
 mod tests {
     use super::*;
     use openbot_core::acp::{approval_reply, prompt_reply, Acp, TurnContext};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -373,18 +377,17 @@ mod tests {
     }
 
     fn ctx_for(dir: &Path) -> Ctx {
-        // A fake agent that just echoes stdin: answering a held
-        // request writes the reply to a real stdin, so the respond
-        // routes only succeed when delivery actually happens (a
-        // missing stdin is a 500 now, not a swallowed success).
-        let fake_agent = dir.join("fake-agent");
-        std::fs::write(&fake_agent, "#!/bin/sh\nexec cat\n").expect("write fake agent");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod fake agent");
-        }
+        // Use a real pipe and a fake that completes the ACP handshake.
+        // Echoing stdin would feed initialize back as an agent request.
+        ctx_with_agent(dir, Path::new(FAKE_AGENT))
+    }
+
+    const FAKE_AGENT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../openbot-headlessd/tests/fake-agent.py"
+    );
+
+    fn ctx_with_agent(dir: &Path, fake_agent: &Path) -> Ctx {
         Ctx {
             acp: Arc::new(Acp::new(fake_agent.to_string_lossy().into_owned())),
             workdir: dir.to_path_buf(),
@@ -541,17 +544,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn respond_write_failure_is_500_and_entry_kept_for_retry() {
         let dir = scratch("pending-registry-write-failure");
-        let ctx = ctx_for(&dir);
+        // Close the read side before replying to initialize. The child stays
+        // alive so a failed write, not shutdown's registry cleanup, is tested.
+        let fake = dir.join("fake-agent-closed-stdin");
+        std::os::unix::fs::symlink(FAKE_AGENT, &fake).expect("link fake agent");
+        let ctx = ctx_with_agent(&dir, &fake);
         arm_hold(&ctx).await;
         assert!(ctx.acp.register_pending(&approval_params(), json!(7)));
 
-        // Kill the agent: the reply write now fails, so the route
-        // answers 500 `host_error` (not a false 204, not the inactive
-        // 409) and the approval stays held for a retry.
-        ctx.acp.shutdown_and_wait().await;
+        // The route must not report success or discard the held request.
         let frame = rpc(
             &ctx,
             "/v1/approvals/respond",
@@ -570,6 +575,8 @@ mod tests {
         assert_eq!(frame["error"]["status"], 500, "{frame}");
         assert_eq!(ctx.acp.pending_requests().len(), 1);
 
+        ctx.acp.shutdown_and_wait().await;
+        assert!(ctx.acp.pending_requests().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

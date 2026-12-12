@@ -450,6 +450,43 @@ mod threads_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `agent-thread-unread-v1`: the same per-thread state, batched per
+    /// agent, and an agent with no live thread is omitted.
+    #[tokio::test]
+    async fn thread_unread_batch_lists_every_agent_once() {
+        let dir = scratch("threads-unread-batch");
+        thread_fixture_db(&dir);
+        db_exec(
+            &dir,
+            "INSERT INTO projection_agents VALUES ('agent-2','t-empty','opencode/x',\
+             '2026-01-03T00:00:00.000Z',1,'{\"id\":\"agent-2\"}',0);",
+        );
+        let ctx = ctx_for(&dir);
+
+        let listed = rpc_frame(&ctx, "POST", "/v1/agent-threads/unread", json!({})).await;
+        assert_eq!(listed["result"]["status"], 200, "{listed}");
+        let agents = listed["result"]["body"]["agents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            agents.len(),
+            1,
+            "an agent without live threads is omitted: {agents:?}"
+        );
+        assert_eq!(agents[0]["agentId"], "agent-1");
+        let reads = agents[0]["reads"].as_array().expect("reads");
+        let t1 = reads
+            .iter()
+            .find(|read| read["taskId"] == "t-1")
+            .expect("t-1 read state");
+        assert_eq!(t1["unreadCount"], 2, "{t1}");
+        assert_eq!(t1["firstUnreadMessageId"], "m-2");
+        assert_eq!(t1["throughMessageId"], "m-1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The list route answers every thread state in one call: a stored
     /// cursor, a thread never read, a cursor whose message is gone
     /// (reset to the latest message), and the visibility filter (thought

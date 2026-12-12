@@ -1556,27 +1556,6 @@ pub async fn reset_agent_scope(
     Ok(())
 }
 
-/// The ACP session scope for one agent/thread, with the agent's real
-/// workspace and current context fingerprint.
-async fn scope_for(
-    ctx: &Ctx,
-    agent_id: &str,
-    thread_id: &str,
-) -> Result<crate::acp::SessionScope, RpcError> {
-    let bot = load_agents(ctx)
-        .await
-        .ok()
-        .and_then(|rows| rows.into_iter().find(|row| row.id == agent_id))
-        .map(|row| row.bot);
-    let context = assemble_agent_context(ctx, agent_id, bot.as_ref()).await?;
-    Ok(crate::acp::SessionScope {
-        agent_id: agent_id.to_string(),
-        thread_id: thread_id.to_string(),
-        cwd: context.cwd.to_string_lossy().to_string(),
-        context_fingerprint: context.fingerprint,
-    })
-}
-
 /// Owns one turn's registered ACP turn context: dropping it (normal
 /// end, error return, abort of the `send_chat` future, panic unwind)
 /// clears exactly this turn's context, so an aborted turn's
@@ -2853,9 +2832,8 @@ pub async fn load_memories(ctx: &Ctx, agent_id: &str) -> Vec<Value> {
 /// same agent could interleave into a thread-less agent or a repoint
 /// at a just-deleted thread. Different agents never block each other.
 pub fn agent_thread_lock(ctx: &Ctx, agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>,
-    > = std::sync::OnceLock::new();
+    type ThreadLocks = HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>;
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<ThreadLocks>> = std::sync::OnceLock::new();
     let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() > 256 {
@@ -3351,7 +3329,7 @@ fn history_excerpt(text: &str, limit: usize) -> String {
     if limit <= marker_len {
         return chars[..limit].iter().collect();
     }
-    let head = (limit - marker_len + 1) / 2;
+    let head = (limit - marker_len).div_ceil(2);
     let tail = (limit - marker_len) / 2;
     let head_text: String = chars[..head].iter().collect();
     let tail_text: String = chars[chars.len() - tail..].iter().collect();
@@ -3847,7 +3825,7 @@ pub async fn load_agents(ctx: &Ctx) -> Result<Vec<AgentRow>, RpcError> {
                 truncate_chars(value, 64)
             }
         };
-        let bot = json!({
+        let mut bot = json!({
             "id": id,
             "provider": provider,
             "name": truncate_chars(non_empty(inner_str("name"), &id), 80),
@@ -3864,6 +3842,20 @@ pub async fn load_agents(ctx: &Ctx) -> Result<Vec<AgentRow>, RpcError> {
             "avatarHue": agent_json.get("avatarHue").cloned().unwrap_or(Value::Null),
             "avatarUrl": agent_json.get("avatarUrl").cloned().unwrap_or(Value::Null),
         });
+        // Carry only the typed browser choice through the summary projection.
+        // Duplication consumes the profile ID; never pass raw agent JSON through.
+        if let Some(profile_id) = agent_json
+            .get("browserProfileId")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        {
+            bot["browserProfileId"] = json!(profile_id);
+        }
         agents.push(AgentRow {
             id,
             thread_id: bot
@@ -6262,17 +6254,34 @@ mod tests {
             .expect("eleven attachments refuse");
         assert_eq!(error.code, "invalid_request");
         assert_eq!(error.message, "Attach at most 10 files.");
-        // Duplicates refuse with the same Bun message.
-        let error = validate_attachments(
-            &ctx,
-            &json!({ "attachmentDraftIds": ["draft-1", "draft-1"] }),
-        )
-        .err()
-        .expect("duplicate drafts refuse");
+        // Duplicates of a valid draft refuse with the same Bun message.
+        let path = dir.join("staged.txt");
+        std::fs::write(&path, b"x").expect("write staged attachment");
+        let summary = ctx
+            .files
+            .save_attachment(
+                &crate::files::Staged {
+                    path,
+                    name: "staged.txt".into(),
+                    mime: "text/plain".into(),
+                    size: 1,
+                },
+                None,
+                None,
+            )
+            .expect("save attachment draft");
+        let id = summary["id"].as_str().expect("draft identifier");
+        let error = validate_attachments(&ctx, &json!({ "attachmentDraftIds": [id, id] }))
+            .err()
+            .expect("duplicate drafts refuse");
         assert_eq!(error.message, "Attach at most 10 files.");
         // No drafts is fine; unknown drafts are a 400, never a panic.
         assert!(validate_attachments(&ctx, &json!({})).unwrap().is_empty());
-        assert!(validate_attachments(&ctx, &json!({ "attachmentDraftIds": ["nope"] })).is_err());
+        let error = validate_attachments(&ctx, &json!({ "attachmentDraftIds": ["nope"] }))
+            .err()
+            .expect("unknown draft refuses");
+        assert_eq!(error.status, 400);
+        assert_eq!(error.message, "attachment draft not found");
         drop_scratch(&dir);
     }
 

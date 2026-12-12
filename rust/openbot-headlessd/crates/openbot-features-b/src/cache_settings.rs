@@ -431,6 +431,7 @@ pub fn effective_cache_context(ctx: &Ctx, provider: &str) -> Value {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::sync::Arc;
 
     fn test_ctx(dir: &Path) -> Ctx {
         Ctx {

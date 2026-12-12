@@ -374,6 +374,7 @@ pub async fn browse(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -508,9 +509,11 @@ mod tests {
     #[tokio::test]
     async fn channel_folders_browse_lists_and_rejects() {
         let dir = scratch("channel-folders-browse");
-        let ctx = ctx_for(&dir);
-        std::fs::create_dir_all(dir.join("a-dir")).expect("create dir");
-        std::fs::write(dir.join("b-file.txt"), "x").expect("write file");
+        let mut ctx = ctx_for(&dir);
+        let workspace = dir.join("workspace");
+        ctx.workdir = workspace.clone();
+        std::fs::create_dir_all(workspace.join("a-dir")).expect("create dir");
+        std::fs::write(workspace.join("b-file.txt"), "x").expect("write file");
 
         let frame = rpc(
             &ctx,
@@ -532,7 +535,10 @@ mod tests {
 
         // A file is a 400; outside the workspace is a 404.
         for (path, status) in [
-            (dir.join("b-file.txt").to_string_lossy().into_owned(), 400),
+            (
+                workspace.join("b-file.txt").to_string_lossy().into_owned(),
+                400,
+            ),
             ("/etc".to_string(), 404),
         ] {
             let frame = rpc(

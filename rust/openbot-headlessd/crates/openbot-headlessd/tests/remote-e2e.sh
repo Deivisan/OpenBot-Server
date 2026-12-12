@@ -259,6 +259,7 @@ check_step() {
   fi
 }
 check_step compatibility
+check_step compatibility-compressed
 check_step agents
 check_step conversation-page
 check_step chat-reply

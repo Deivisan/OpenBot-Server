@@ -342,7 +342,7 @@ pub async fn analytics(
     let in_agent = |thread: &str| {
         agent_threads
             .as_ref()
-            .map_or(true, |set| set.contains(thread))
+            .is_none_or(|set| set.contains(thread))
     };
 
     let mut totals = Bucket::default();
@@ -526,6 +526,10 @@ mod tests {
     use super::*;
     use openbot_core::acp::Acp;
     use openbot_rpc::rpc::handle_text;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     /// One RPC round-trip with a fresh requestId (the idempotency cache is
     /// process-wide, so reused ids would replay cached frames).

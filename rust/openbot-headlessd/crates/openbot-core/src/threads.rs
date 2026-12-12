@@ -618,6 +618,26 @@ pub async fn list_thread_reads(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
     Ok(json!({"reads": reads}))
 }
 
+/// `POST /v1/agent-threads/unread` `{}` -> `{agents: [{agentId, reads}]}`
+/// (`agent-thread-unread-v1`): the same per-thread state as
+/// [`list_thread_reads`], batched for every projected agent. An agent with
+/// no live thread has no badge to show and is omitted; the registry cap
+/// matches the codec's 1000-entry agent list, and each agent reuses the two
+/// batched queries instead of one request per agent.
+pub async fn list_agents_unread(ctx: &Ctx) -> Result<Value, RpcError> {
+    let agents = load_agents(ctx).await?;
+    let mut out = Vec::new();
+    for row in agents.iter().take(1000) {
+        let threads = live_threads(ctx, &row.id, None).await?;
+        if threads.is_empty() {
+            continue;
+        }
+        let reads = batch_thread_read_states(ctx, &threads).await?;
+        out.push(json!({"agentId": row.id, "reads": reads}));
+    }
+    Ok(json!({"agents": out}))
+}
+
 /// Member id for the reads row: the thread's existing reads member, else
 /// the latest user message's `senderMember.id`, else `local` (the same
 /// single-user resolution as `mark_conversation_read`).

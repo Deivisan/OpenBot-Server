@@ -265,17 +265,17 @@ pub async fn record(ctx: &Ctx, changes: &[Value]) {
         let Ok(change_json) = serde_json::to_string(change) else {
             continue;
         };
-        let _ = write!(script,
-            "INSERT INTO server_audit_entries (id, at, actor_json, change_json) VALUES ({}, {}, NULL, {});\n",
+        let _ = writeln!(script,
+            "INSERT INTO server_audit_entries (id, at, actor_json, change_json) VALUES ({}, {}, NULL, {});",
             sql_lit(&new_uuid()),
             sql_lit(&now),
             sql_lit(&change_json),
         );
     }
-    let _ = write!(
+    let _ = writeln!(
         script,
         "DELETE FROM server_audit_entries WHERE seq NOT IN \
-         (SELECT seq FROM server_audit_entries ORDER BY seq DESC LIMIT {ENTRY_LIMIT});\n",
+         (SELECT seq FROM server_audit_entries ORDER BY seq DESC LIMIT {ENTRY_LIMIT});",
     );
     script.push_str("COMMIT;\n");
     if sqlite_exec(ctx, &script).await.is_err() {
@@ -431,6 +431,10 @@ pub async fn read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -477,9 +481,9 @@ mod tests {
              model TEXT NOT NULL, updated_at TEXT, sort_order INTEGER NOT NULL, \
              agent_json TEXT NOT NULL, last_event_sequence INTEGER NOT NULL);\
              INSERT INTO projection_agents VALUES ('agent-1','t-1','opencode/x', \
-             '2026-01-01T00:00:00.000Z',0,'{\\\"id\\\":\\\"agent-1\\\",\\\"name\\\":\\\"One\\\"}',0);\
+             '2026-01-01T00:00:00.000Z',0,'{\"id\":\"agent-1\",\"name\":\"One\"}',0);\
              INSERT INTO projection_agents VALUES ('agent-2','t-2','opencode/x', \
-             '2026-01-01T00:00:00.000Z',1,'{\\\"id\\\":\\\"agent-2\\\",\\\"name\\\":\\\"Two\\\"}',0);",
+             '2026-01-01T00:00:00.000Z',1,'{\"id\":\"agent-2\",\"name\":\"Two\"}',0);",
         )
         .expect("server audit fixture");
     }

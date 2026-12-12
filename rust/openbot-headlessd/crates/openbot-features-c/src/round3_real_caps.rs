@@ -173,7 +173,7 @@ pub async fn memory_review_update(ctx: &Ctx, body: &Value) -> Result<Value, RpcE
     let interval = saved
         .get("interval")
         .and_then(Value::as_u64)
-        .filter(|interval| MEMORY_REVIEW_INTERVALS.contains(&interval))
+        .filter(|interval| MEMORY_REVIEW_INTERVALS.contains(interval))
         .unwrap_or(DEFAULT_MEMORY_REVIEW_INTERVAL);
     Ok(json!({"interval": interval, "choices": MEMORY_REVIEW_INTERVALS}))
 }
@@ -318,6 +318,10 @@ pub async fn feedback_withdraw(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));

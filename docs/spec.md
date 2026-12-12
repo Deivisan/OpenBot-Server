@@ -62,7 +62,8 @@ Free-text values split on the first `=` only. Device-side expectations:
   `GET /v1/compatibility` only when every route behind it exists **and** it
   has a real producer/consumer — no announcing CRUD that does nothing in the
   turn. Enforced by `scripts/check-capability-routes.py` (guard PASS at
-  `4b9822a`: 134 capabilities, 217 routes). The advertised array lives in
+  `4b9822a`: 134 capabilities, 217 routes; 2026-12-12 local review: 135
+  capabilities, 248 routes). The advertised array lives in
   `rust/openbot-headlessd/crates/openbot-rpc/src/rpc.rs` and is the source of
   truth; counts and method: [`../README.md`](../README.md#completion),
   [`measured.md`](measured.md).

@@ -4,9 +4,7 @@
 //!
 //! (The local-servers list used to live here as an empty shape; it now
 //! serves the stored registry from `src/host_files.rs`.)
-//! - `POST /v1/admin/skills/list` (14 probes): skills admin is out of
-//!   scope by decision (ROADMAP P2); there is no skill store to list. The
-//!   contract answers a bare array, so the honest answer is `[]`.
+//! Skills admin now uses the installed skill store in `openbot-features-a`.
 //! - `POST /v1/usage-credits/list` (7 probes): this host tracks no usage
 //!   credits, so `{"accounts": []}`.
 //! - `POST /v1/admin/providers/accounts/list` (7 probes): provider
@@ -30,7 +28,6 @@
 //! exist and are unit-tested so the contract shapes are pinned.
 //!
 //! Shapes confirmed against `packages/contracts` (fork-recon §2.2):
-//! `skills-admin-v1.ts` (bare array),
 //! `usage-credits-v1.ts` (accounts), `provider-accounts-v1.ts`
 //! (providers/agents, limits), `connectors-v1.ts` (connections),
 //! `password-managers-v1.ts` (managers).
@@ -100,6 +97,10 @@ pub async fn password_managers(ctx: &Ctx, body: &Value) -> Result<Value, RpcErro
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -150,8 +151,7 @@ mod tests {
     /// (route, expected honest-empty body) for every 200 route in this
     /// module. `messaging/overview` is not here: it is an honest 400
     /// (see `messaging_overview_answers_honest_400`).
-    const CASES: [(&str, &str); 5] = [
-        ("/v1/admin/skills/list", r#"[]"#),
+    const CASES: [(&str, &str); 4] = [
         ("/v1/usage-credits/list", r#"{"accounts": []}"#),
         (
             "/v1/admin/providers/accounts/list",

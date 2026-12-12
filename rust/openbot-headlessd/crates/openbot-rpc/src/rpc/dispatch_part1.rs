@@ -8,24 +8,30 @@ use super::*;
 /// processes, measured 17+ GiB RSS in one process).
 pub(super) async fn dispatch_part1(
     ctx: &Ctx,
-    method: &str,
-    seg: &[&str],
-    body: &Value,
-    query: &Vec<(String, String)>,
-    request_id: &str,
-    normalized: &str,
-    body_transfer: &Option<String>,
-    object: &serde_json::Map<String, Value>,
-    caps: &[&str],
+    request: DispatchRequest<'_>,
 ) -> Result<Option<(Value, Vec<(String, openbot_signal::signal::Payload)>)>, RpcError> {
-    let _ = (request_id, normalized, body_transfer, object, caps);
-    let __r = match (method, seg) {
+    let DispatchRequest {
+        method,
+        seg,
+        body,
+        query,
+        request_id,
+        normalized,
+        body_transfer,
+        object,
+    } = request;
+    let result = route_groups! { (method, seg); return Ok(None);
+    {
         ("GET", ["v1", "compatibility"]) => Ok((
             http_result(
                 200,
                 json!({
                     "appVersion": env!("CARGO_PKG_VERSION"),
                     "protocol": {"minimum": 9, "maximum": 10},
+                    // Always send the explicit list. The official decoder
+                    // treats an `absent` key (even []) as baseline-compressed
+                    // and enables everything else in its own baseline.
+                    // That would advertise unimplemented peer capabilities.
                     // Only what this host actually serves: attachments go
                     // through the files channel, turn retry through the
                     // retry-turn route. Announcing a capability that has no
@@ -122,6 +128,9 @@ pub(super) async fn dispatch_part1(
                         "model-steering-v1",
                         "agent-threads-v1",
                         "agent-thread-reads-v1",
+                        // Batch badge read (one route, same projection as
+                        // `agent-thread-reads-v1`); see threads.rs.
+                        "agent-thread-unread-v1",
                         "agent-thread-pages-v1",
                         "message-delete-v1",
                         "message-pins-v1",
@@ -357,20 +366,6 @@ pub(super) async fn dispatch_part1(
                         "side-question-v1",
                         "side-question-threads-v1",
                     ],
-                    // V10 `absent`: baseline capabilities this host never
-                    // serves (host-admin design §5; Bun
-                    // `team-api-server.ts:3669-3670`). `mac-apps-limit-v1`
-                    // is absent off macOS and `workspace-only-process-
-                    // limit-v1` is absent where processes cannot be
-                    // confined; this host is a Linux chroot on Android, so
-                    // both hold permanently. Deferred/blocked capabilities
-                    // (key rotation, notification rules, instance transfer)
-                    // are NOT absent: they are pending decisions, not
-                    // confirmed never-servable.
-                    "absent": [
-                        "mac-apps-limit-v1",
-                        "workspace-only-process-limit-v1",
-                    ],
                 }),
             ),
             Vec::new(),
@@ -380,11 +375,11 @@ pub(super) async fn dispatch_part1(
             Vec::new(),
         )),
         ("POST", ["v1", "agents"]) => {
-            let created = create_agent(ctx, &body).await?;
+            let created = create_agent(ctx, body).await?;
             Ok((http_result(201, created), Vec::new()))
         }
         ("PATCH", ["v1", "agents", agent_id]) => {
-            let updated = update_agent(ctx, agent_id, &body).await?;
+            let updated = update_agent(ctx, agent_id, body).await?;
             Ok((http_result(200, updated), Vec::new()))
         }
         ("GET", ["v1", "agents"]) => {
@@ -417,18 +412,18 @@ pub(super) async fn dispatch_part1(
         // `local-providers`, `local-providers-v2`,
         // `local-providers-v3` and `open-providers-v1`.
         ("POST", ["v1", "agents", agent_id, "duplicate"]) => {
-            let duplicated = duplicate_agent(ctx, agent_id, &body).await?;
+            let duplicated = duplicate_agent(ctx, agent_id, body).await?;
             Ok((http_result(201, duplicated), Vec::new()))
         }
         // Agent instruction files (agent-instructions-v1): read/save the
         // AGENTS.md / CLAUDE.md of the agent's working directory; saves
         // carry optimistic-concurrency `expected` (409 on mismatch).
         ("POST", ["v1", "admin", "agents", "instructions"]) => {
-            let snapshot = instructions::read_instructions(ctx, &body)?;
+            let snapshot = instructions::read_instructions(ctx, body)?;
             Ok((http_result(200, snapshot), Vec::new()))
         }
         ("POST", ["v1", "admin", "agents", "instructions", "save"]) => {
-            let snapshot = instructions::save_instructions(ctx, &body)?;
+            let snapshot = instructions::save_instructions(ctx, body)?;
             Ok((http_result(200, snapshot), Vec::new()))
         }
         // Custom agents (custom-agents-v1): no spawner on this host, so all
@@ -437,6 +432,7 @@ pub(super) async fn dispatch_part1(
         ("POST", ["v1", "admin", "custom-agents", "list"])
         | ("POST", ["v1", "admin", "custom-agents", "save"])
         | ("POST", ["v1", "admin", "custom-agents", "delete"]) => Err(custom_agents::unavailable()),
+    } {
         // Agent transfer (agent-import-v1/v2, hermes-import-v1,
         // agent-install-v1, agent-publish-v1, agent-update-v1): no import,
         // install or publish producer on this host, so all fifteen routes
@@ -474,19 +470,20 @@ pub(super) async fn dispatch_part1(
             // persisted agent rows — see `agents_status`.
             Ok((http_result(200, agents_status(ctx).await), Vec::new()))
         }
+    } {
         ("GET", ["v1", "agents", agent_id, "conversation"]) => {
             let snapshot = load_conversation(ctx, agent_id).await?;
             Ok((http_result(200, snapshot), Vec::new()))
         }
         ("GET", ["v1", "agents", agent_id, "conversation-page"]) => {
-            let page = load_conversation_page(ctx, agent_id, &query).await?;
+            let page = load_conversation_page(ctx, agent_id, query).await?;
             Ok((http_result(200, page), Vec::new()))
         }
         // thread-message-search-v1: conversation messages whose text holds
         // the query, over the same projection and exclusions as the fork
         // (`src/thread_search.rs`).
         ("POST", ["v1", "messages", "search-threads"]) => Ok((
-            http_result(200, thread_search::search(ctx, &body).await?),
+            http_result(200, thread_search::search(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agents", agent_id, "messages"]) => {
@@ -498,7 +495,7 @@ pub(super) async fn dispatch_part1(
             // failure as `error` + `turn-completed` frames). No
             // synchronous fast-path turn, so a slow agent never holds
             // the RPC response hostage.
-            let (receipt, frames) = queue_message(ctx, agent_id, &body).await?;
+            let (receipt, frames) = queue_message(ctx, agent_id, body).await?;
             Ok((http_result(202, receipt), frames))
         }
         ("POST", ["v1", "agents", agent_id, "interrupt"]) => {
@@ -514,7 +511,7 @@ pub(super) async fn dispatch_part1(
             if !agent_exists(ctx, agent_id).await? {
                 return Err(RpcError::new("agent_not_found", "agent not found", 404));
             }
-            let thread_id = body_thread_id(&body)?;
+            let thread_id = body_thread_id(body)?;
             let cancelled = ctx.acp.cancel_scope(agent_id, thread_id.as_deref()).await;
             eprintln!("rpc: interrupt agent={agent_id} cancelled={cancelled}");
             Ok((
@@ -632,7 +629,7 @@ pub(super) async fn dispatch_part1(
             // picker — scoped, so another agent's session keeps its own
             // model. Best-effort: the persisted row is what the next
             // turn reads, a live-apply failure must not fail the picker.
-            let scope = agent_scope(ctx, agent_id, body_thread_id(&body)?.as_deref()).await;
+            let scope = agent_scope(ctx, agent_id, body_thread_id(body)?.as_deref()).await;
             if let Err(error) = ctx.acp.set_model_scoped(&scope, &combined).await {
                 eprintln!("rpc: pending-runtime model not applied live: {error}");
             }
@@ -713,15 +710,16 @@ pub(super) async fn dispatch_part1(
         // `agent_memory_selections`; `inclusion` is the revision-checked
         // toggle.
         ("POST", ["v1", "agent-memories", "page"]) => Ok((
-            http_result(200, agent_memories::memory_page(ctx, &body).await?),
+            http_result(200, agent_memories::memory_page(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         ("POST", ["v1", "agent-memories", "selection"]) => Ok((
-            http_result(200, agent_memories::memory_selection(ctx, &body).await?),
+            http_result(200, agent_memories::memory_selection(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-memories", "inclusion"]) => Ok((
-            http_result(200, agent_memories::memory_inclusion(ctx, &body).await?),
+            http_result(200, agent_memories::memory_inclusion(ctx, body).await?),
             Vec::new(),
         )),
         // Per-agent backup model order (agent-backup-models-v1): read the
@@ -731,26 +729,26 @@ pub(super) async fn dispatch_part1(
         ("POST", ["v1", "admin", "agents", "backup-models"]) => Ok((
             http_result(
                 200,
-                backup_models::backup_models_settings(ctx, &body).await?,
+                backup_models::backup_models_settings(ctx, body).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "agents", "backup-models", "update"]) => Ok((
-            http_result(200, backup_models::backup_models_update(ctx, &body).await?),
+            http_result(200, backup_models::backup_models_update(ctx, body).await?),
             Vec::new(),
         )),
         // Agent session settings (agent-session-settings-v1): the ACP
         // `configOptions` snapshot plus this agent's persisted overrides.
         ("POST", ["v1", "admin", "agents", "session-settings"]) => {
-            let agent_id = session_settings_agent_id(ctx, &body).await?;
+            let agent_id = session_settings_agent_id(ctx, body).await?;
             Ok((
                 http_result(200, session_settings_body(ctx, &agent_id).await),
                 Vec::new(),
             ))
         }
         ("POST", ["v1", "admin", "agents", "session-settings", "set"]) => {
-            let agent_id = session_settings_agent_id(ctx, &body).await?;
-            let setting_id = session_setting_id(&body)?;
+            let agent_id = session_settings_agent_id(ctx, body).await?;
+            let setting_id = session_setting_id(body)?;
             let value = match body.get("value") {
                 Some(Value::Bool(flag)) => Value::Bool(*flag),
                 Some(Value::String(text)) if text.chars().count() <= 4096 => {
@@ -765,8 +763,8 @@ pub(super) async fn dispatch_part1(
             ))
         }
         ("POST", ["v1", "admin", "agents", "session-settings", "reset"]) => {
-            let agent_id = session_settings_agent_id(ctx, &body).await?;
-            let setting_id = session_setting_id(&body)?;
+            let agent_id = session_settings_agent_id(ctx, body).await?;
+            let setting_id = session_setting_id(body)?;
             reset_session_setting(ctx, &agent_id, &setting_id).await?;
             Ok((
                 http_result(200, session_settings_body(ctx, &agent_id).await),
@@ -796,7 +794,7 @@ pub(super) async fn dispatch_part1(
             // The scope being discarded: the body's `threadId` when it
             // names one, else the agent's current thread (captured
             // before the rotation repoints the agent).
-            let thread_id = match body_thread_id(&body)? {
+            let thread_id = match body_thread_id(body)? {
                 Some(thread_id) => Some(thread_id),
                 None => agent_thread_id(ctx, agent_id).await,
             };
@@ -838,32 +836,33 @@ pub(super) async fn dispatch_part1(
         ("POST", ["v1", "admin", "host", "agent-memory-limit", "update"]) => Ok((
             http_result(
                 200,
-                crate::limits::memory_limit_update(&ctx.user_data, &body)?,
+                crate::limits::memory_limit_update(&ctx.user_data, body)?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "agents", "task-limit"]) => Ok((
-            http_result(200, crate::limits::task_limit_get(ctx, &body).await?),
+            http_result(200, crate::limits::task_limit_get(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "agents", "task-limit", "update"]) => Ok((
-            http_result(200, crate::limits::task_limit_update(ctx, &body).await?),
+            http_result(200, crate::limits::task_limit_update(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-fast-mode"]) => Ok((
-            http_result(200, crate::limits::fast_mode_get(ctx, &body).await?),
+            http_result(200, crate::limits::fast_mode_get(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-fast-mode", "update"]) => Ok((
-            http_result(200, crate::limits::fast_mode_update(ctx, &body).await?),
+            http_result(200, crate::limits::fast_mode_update(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-speed"]) => Ok((
-            http_result(200, crate::limits::speed_get(ctx, &body).await?),
+            http_result(200, crate::limits::speed_get(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         ("POST", ["v1", "agent-speed", "update"]) => Ok((
-            http_result(200, crate::limits::speed_update(ctx, &body).await?),
+            http_result(200, crate::limits::speed_update(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-usage-limit", "list"]) => Ok((
@@ -871,7 +870,7 @@ pub(super) async fn dispatch_part1(
             Vec::new(),
         )),
         ("POST", ["v1", "agent-usage-limit", "switch"]) => Ok((
-            http_result(200, crate::limits::usage_limit_switch(ctx, &body).await?),
+            http_result(200, crate::limits::usage_limit_switch(ctx, body).await?),
             Vec::new(),
         )),
         // Delete one message (the app gates this on message-delete-v1).
@@ -1006,12 +1005,12 @@ pub(super) async fn dispatch_part1(
         }
         // Message search: the app's search screen (no capability gate).
         ("GET", ["v1", "messages", "search"]) => {
-            let query_text = query_get(&query, "q").unwrap_or_default();
-            let limit = query_get(&query, "limit")
+            let query_text = query_get(query, "q").unwrap_or_default();
+            let limit = query_get(query, "limit")
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(50)
                 .clamp(1, 100);
-            let offset = query_get(&query, "cursor")
+            let offset = query_get(query, "cursor")
                 .and_then(|cursor| cursor.strip_prefix("offset:").map(str::to_string))
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(0);
@@ -1022,37 +1021,38 @@ pub(super) async fn dispatch_part1(
         // over the thread registry; start/send run the turn through
         // the same dispatch as the messages route.
         ("POST", ["v1", "agent-tasks", "list"]) => {
-            Ok((http_result(200, tasks::list(ctx, &body).await?), Vec::new()))
+            Ok((http_result(200, tasks::list(ctx, body).await?), Vec::new()))
         }
         ("POST", ["v1", "agent-tasks", "read"]) => {
-            Ok((http_result(200, tasks::read(ctx, &body).await?), Vec::new()))
+            Ok((http_result(200, tasks::read(ctx, body).await?), Vec::new()))
         }
         ("POST", ["v1", "agent-tasks", "stop"]) => {
-            Ok((http_result(200, tasks::stop(ctx, &body).await?), Vec::new()))
+            Ok((http_result(200, tasks::stop(ctx, body).await?), Vec::new()))
         }
         ("POST", ["v1", "agent-tasks", "close"]) => Ok((
-            http_result(200, tasks::close(ctx, &body).await?),
+            http_result(200, tasks::close(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-tasks", "reopen"]) => Ok((
-            http_result(200, tasks::reopen(ctx, &body).await?),
+            http_result(200, tasks::reopen(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-tasks", "start"]) => {
-            let (task, frames) = tasks::start(ctx, &body).await?;
+            let (task, frames) = tasks::start(ctx, body).await?;
             Ok((http_result(200, task), frames))
         }
         ("POST", ["v1", "agent-tasks", "send"]) => {
-            let (receipt, frames) = tasks::send(ctx, &body).await?;
+            let (receipt, frames) = tasks::send(ctx, body).await?;
             Ok((http_result(202, receipt), frames))
         }
         // agent-queue-task-v1: turn a queued delivery into a task (the
         // `start` shape). The task is created before the delivery is
         // cancelled so a turn can never be run twice.
         ("POST", ["v1", "agent-tasks", "from-queued-message"]) => {
-            let (task, frames) = tasks::from_queued_message(ctx, &body).await?;
+            let (task, frames) = tasks::from_queued_message(ctx, body).await?;
             Ok((http_result(200, task), frames))
         }
+    } {
         // Attachments. The app streams the bytes over the `files` channel
         // first and then calls this route with `bodyTransferId`.
         ("POST", ["v1", "attachments"]) => {
@@ -1070,7 +1070,7 @@ pub(super) async fn dispatch_part1(
                     400,
                 ));
             };
-            let name = query_get(&query, "name");
+            let name = query_get(query, "name");
             let mime = object.get("contentType").and_then(Value::as_str);
             match ctx.files.save_attachment(&staged, name.as_deref(), mime) {
                 Ok(summary) => Ok((http_result(201, summary), Vec::new())),
@@ -1080,9 +1080,7 @@ pub(super) async fn dispatch_part1(
                 }
             }
         }
-        // A non-JSON response is streamed over `files` and referenced from the
-        // RPC result (`{status, body: null, file}`), per spec §4.1.
-        _ => return Ok(None),
+    }
     };
-    __r.map(Some)
+    result.map(Some)
 }

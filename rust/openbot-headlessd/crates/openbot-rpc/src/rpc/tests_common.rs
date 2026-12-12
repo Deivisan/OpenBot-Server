@@ -82,6 +82,15 @@ pub(super) fn agent_fixture_db(dir: &Path) {
 /// Agent + main thread with two history messages + one open and
 /// one archived task, for the context-compact routes.
 pub(super) fn compact_fixture_db(dir: &Path, agent: &str) {
+    let workspace = dir.join("Agents").join(agent);
+    std::fs::create_dir_all(&workspace).expect("agent workspace");
+    let agent_json = sql_lit(
+        &json!({
+            "id": agent, "name": "Compact", "threadId": "t-main", "model": "fake/model",
+            "workspacePath": workspace,
+        })
+        .to_string(),
+    );
     let conn = rusqlite::Connection::open(dir.join("openbot.db")).expect("open fixture db");
     conn.execute_batch(&format!(
             "CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, thread_id TEXT, \
@@ -103,7 +112,7 @@ pub(super) fn compact_fixture_db(dir: &Path, agent: &str) {
              branch_through_message_id TEXT, routine_id TEXT);\
              INSERT INTO projection_agents VALUES ('{agent}','t-main','fake/model',\
              '2026-01-03T00:00:00.000Z',0,\
-             '{{\"id\":\"{agent}\",\"name\":\"Compact\",\"threadId\":\"t-main\",\"model\":\"fake/model\"}}',0);\
+             {agent_json},0);\
              INSERT INTO projection_threads VALUES ('t-main','{agent}','Conversa',NULL,\
              '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z',2);\
              INSERT INTO projection_thread_messages VALUES \
@@ -181,16 +190,19 @@ pub(super) fn ctx_with_fake_agent(dir: &Path) -> Ctx {
     }
 }
 
-/// The prompt texts the fake agent received, in order.
+/// The user prompt text for each turn the fake agent received. A cold
+/// session sends its developer instructions in a separate leading block.
 pub(super) fn fake_agent_prompts(dir: &Path) -> Vec<String> {
     let log = std::fs::read_to_string(dir.join("fake-agent.log")).unwrap_or_default();
     log.lines()
         .filter_map(|line| line.strip_prefix("prompt "))
         .filter_map(|params| serde_json::from_str::<Value>(params).ok())
         .filter_map(|params| {
-            params
-                .pointer("/prompt/0/text")
-                .and_then(Value::as_str)
+            params["prompt"]
+                .as_array()?
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .find(|text| !text.starts_with("<openbot-developer-instructions>"))
                 .map(str::to_string)
         })
         .collect()

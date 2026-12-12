@@ -693,9 +693,7 @@ fn parse_detection_list(
     }
     let mut out: Vec<String> = Vec::new();
     for entry in list {
-        let Some(text) = entry.as_str() else {
-            return None;
-        };
+        let text = entry.as_str()?;
         if !utf16_len_ok(text, MAX_DETECTION_ENTRY) {
             return None;
         }
@@ -1344,6 +1342,7 @@ mod tests {
     use super::*;
     use openbot_core::acp::Acp;
     use std::io::{Read, Write};
+    use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -1759,7 +1758,10 @@ mod tests {
             .iter()
             .find(|agent| agent["id"].as_str() == Some("goose"))
             .expect("goose is found");
-        assert_eq!(found["command"], goose.to_string_lossy());
+        assert_eq!(
+            found["command"].as_str(),
+            Some(goose.to_string_lossy().as_ref())
+        );
         assert_eq!(found["args"], json!(["acp"]));
         let _ = std::fs::remove_dir_all(&dir);
     }

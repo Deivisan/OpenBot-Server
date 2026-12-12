@@ -175,6 +175,7 @@ pub async fn safe_mode_reason(ctx: &Ctx, body: &Value) -> Result<Value, RpcError
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{path::Path, sync::Arc};
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -250,6 +251,9 @@ mod tests {
         let frame = rpc(&ctx, "POST", "/v1/admin/host/restart", json!({})).await;
         assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
         assert_eq!(frame["result"]["body"], json!({}));
+        // The dev-dependency dispatcher links a separate copy of this
+        // crate. Exercise the notifier and its waiter in the same copy.
+        assert_eq!(restart(&ctx, &json!({})).await.expect("restart"), json!({}));
         tokio::select! {
             _ = waiter => {}
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {

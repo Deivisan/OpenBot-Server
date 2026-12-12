@@ -591,7 +591,10 @@ async fn drain_queue(ctx: Ctx, agent: String, epoch: u64) {
                 }
             }
             QueuedTurn::TimedOut => {
-                eprintln!("rpc: queued turn timed out after {}s", deadline_s);
+                match deadline_s {
+                    Some(secs) => eprintln!("rpc: queued turn timed out after {secs}s"),
+                    None => eprintln!("rpc: queued turn timed out"),
+                }
                 // The turn was cancelled before it could finish, so it
                 // never emitted its own failure frame: report here.
                 if let Some(rx) = events_rx.as_mut() {
@@ -633,11 +636,13 @@ mod tests {
     use super::*;
 
     fn test_ctx(dir: &std::path::Path) -> Ctx {
+        let workdir = dir.join("work");
+        std::fs::create_dir_all(&workdir).expect("agent workdir");
         Ctx {
             acp: Arc::new(openbot_core::acp::Acp::new(
                 "/nonexistent-acp-agent".to_string(),
             )),
-            workdir: dir.to_path_buf(),
+            workdir,
             user_data: dir.to_path_buf(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             events: None,

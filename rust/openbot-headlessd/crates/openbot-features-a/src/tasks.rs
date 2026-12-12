@@ -614,6 +614,10 @@ pub async fn read(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -833,21 +837,12 @@ mod tests {
     /// A Ctx whose ACP binary is the repo's fake agent (python), so a
     /// `send_chat` turn completes offline with a `REPLY-OK` answer.
     fn ctx_with_fake_agent(dir: &Path) -> Ctx {
-        let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-agent.py");
-        let script = dir.join("fake-acp-agent");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\nexec python3 {} \"$@\"\n", fake.display()),
-        )
-        .expect("write fake acp wrapper");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod fake acp wrapper");
-        }
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../openbot-headlessd/tests/fake-agent.py"
+        );
         Ctx {
-            acp: Arc::new(Acp::new(script.to_string_lossy().to_string())),
+            acp: Arc::new(Acp::new(script.to_string())),
             workdir: dir.to_path_buf(),
             user_data: dir.to_path_buf(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
@@ -868,6 +863,7 @@ mod tests {
         task_fixture_db(&dir);
         let ctx = ctx_with_fake_agent(&dir);
         let agent = format!("agent-start-{}", new_uuid());
+        std::fs::create_dir_all(dir.join(&agent)).expect("agent workspace");
         assert_eq!(
             db_query(
                 &dir,
@@ -1153,6 +1149,7 @@ mod tests {
         // agent process-wide, so sharing `agent-1` would leak entries
         // from parallel tests and force this send into the queue.
         let agent = format!("agent-send-{}", new_uuid());
+        std::fs::create_dir_all(dir.join(&agent)).expect("agent workspace");
 
         // One task of its own (thread t-send, legacy id task-send),
         // pointed at t-2 so the send repoint is observable; plus a
@@ -1243,15 +1240,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// While the agent is busy (a queued delivery ahead, worker
-    /// parked on the held thread lane), `start` still creates the
-    /// task — state `queued` — and `send` answers the queued receipt
-    /// mirrored from the queue snapshot.
+    /// While a queued delivery is being edited and holds the FIFO head,
+    /// `start` still creates the queued task and `send` returns the receipt
+    /// mirrored from the queue snapshot. Starting a task changes lanes, so
+    /// holding the old thread lane would not reliably block the worker.
     #[tokio::test]
     async fn start_and_send_queue_while_the_turn_is_busy() {
         let dir = scratch("tasks-queued");
         task_fixture_db(&dir);
-        let ctx = ctx_with_fake_agent(&dir);
+        let ctx = ctx_for(&dir);
         let agent = format!("agent-queued-{}", new_uuid());
         assert_eq!(
             db_query(
@@ -1264,13 +1261,17 @@ mod tests {
             ),
             ""
         );
-        let _held_turn = try_acquire_thread_lane(&agent, &agent).expect("lane free");
         let parked =
             build_queued_entry(&ctx, &agent, &json!({"text": "na frente"})).expect("queued entry");
+        let parked_id = parked.id.clone();
         openbot_queue::queue::enqueue(&agent, parked)
             .await
             .expect("enqueue parked entry");
-        ensure_queue_worker(&ctx, &agent).await;
+        assert!(
+            openbot_queue::queue::edit_begin(&agent, &parked_id, "test-edit")
+                .await
+                .expect("hold the FIFO head")
+        );
 
         let frame = rpc_frame(
             &ctx,
@@ -1310,6 +1311,17 @@ mod tests {
             snapshot["deliveries"][2]["messageId"], receipt["messageId"],
             "{frame}"
         );
+        for delivery in snapshot["deliveries"]
+            .as_array()
+            .expect("deliveries")
+            .iter()
+            .rev()
+        {
+            let id = delivery["id"].as_str().expect("delivery id");
+            assert!(openbot_queue::queue::cancel(&agent, id)
+                .await
+                .expect("remove fixture entry"));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

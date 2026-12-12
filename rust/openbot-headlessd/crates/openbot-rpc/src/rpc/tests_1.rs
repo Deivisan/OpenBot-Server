@@ -198,38 +198,31 @@ async fn compatibility_advertises_protocol_9_to_10() {
 }
 
 #[tokio::test]
-async fn compatibility_absent_lists_unservable_markers() {
-    // V10 `absent` (host-admin design §5): the two baseline markers
-    // this host can never serve — not macOS, and the chroot cannot
-    // confine processes. Neither may be announced either.
-    let dir = scratch("rpc-compat-absent");
+async fn compatibility_uses_an_explicit_capability_list_for_both_versions() {
+    // The presence of `absent` selects baseline expansion in the
+    // official client even when it negotiates protocol 9.
+    let dir = scratch("rpc-compat-flat");
     let ctx = ctx_for(&dir);
     let frame = only_rpc_frame(
         &handle_text(
             &ctx,
             "rpc",
-            &http_request("c1", "GET", "/v1/compatibility", Value::Null),
+            &http_request("compat-flat", "GET", "/v1/compatibility", Value::Null),
         )
         .await,
     );
     assert_eq!(frame["result"]["status"], 200);
     let body = &frame["result"]["body"];
-    let absent: Vec<&str> = body
-        .get("absent")
-        .and_then(Value::as_array)
-        .map(|list| list.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    assert_eq!(
-        absent,
-        ["mac-apps-limit-v1", "workspace-only-process-limit-v1"]
-    );
+    assert!(body.get("absent").is_none(), "do not expand a baseline");
     let capabilities: Vec<&str> = body
         .get("capabilities")
         .and_then(Value::as_array)
         .map(|list| list.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+        .expect("flat capabilities array");
+    assert!(!capabilities.is_empty() && capabilities.len() <= 256);
     assert!(!capabilities.contains(&"mac-apps-limit-v1"));
     assert!(!capabilities.contains(&"workspace-only-process-limit-v1"));
+    assert!(!capabilities.contains(&"push-notifications-v1"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -309,6 +302,8 @@ async fn compatibility_announces_audited_capabilities() {
     // limit (creation gate): 128 + 6 = 134. Cache TTL, compaction
     // sizes, plan-card, browsing/review memory and fast/speed
     // stay unannounced (still no consumer).
+    // The 2026-12-12 review added `agent-thread-unread-v1` (batch badge
+    // read over the same projection as `agent-thread-reads-v1`): 134 -> 135.
     let dir = scratch("rpc-compat-audited");
     let ctx = ctx_for(&dir);
     let frame = only_rpc_frame(
@@ -334,8 +329,8 @@ async fn compatibility_announces_audited_capabilities() {
     // deliberately added or removed — update it with the audit.
     assert_eq!(
             capabilities.len(),
-            134,
-            "capability count changed (was 134): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
+            135,
+            "capability count changed (was 135): if one was added, pin its name below and update this count; if one was removed, redo the audit: {capabilities:?}"
         );
     for name in [
         // Protocol-floor markers (no routes by design).
@@ -347,6 +342,8 @@ async fn compatibility_announces_audited_capabilities() {
         "storage-v1",
         "queue-hold-v1",
         "agent-background-work-v1",
+        // Batch badges: one route over the agent-thread read projection.
+        "agent-thread-unread-v1",
         // B4 survivors with real consumers: memories (CRUD the app
         // renders + turn context), instructions (workspace files
         // the agent reads), usage-limit (switch moves the model).

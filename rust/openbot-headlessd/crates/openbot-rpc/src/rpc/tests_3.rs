@@ -425,6 +425,7 @@ async fn host_update_settings_start_cancel_member_and_release() {
 #[tokio::test]
 async fn queued_turn_deadline_reports_a_turn_blocked_on_the_lock() {
     let dir = scratch("rpc-queued-deadline");
+    std::fs::create_dir_all(dir.join("agent-deadline")).expect("agent workspace");
     let ctx = ctx_for(&dir);
     let held = try_acquire_thread_lane("agent-deadline", "agent-deadline").expect("lane free");
     let outcome = tokio::time::timeout(
@@ -660,23 +661,13 @@ async fn duplicate_agent_replays_the_same_copy_for_the_same_operation_id() {
     let operation = "123e4567-e89b-42d3-a456-426614174000";
     let duplicate = |request_id: &str, source: &str, op: &str| {
         let ctx = &ctx;
-        let source = source.to_string();
-        let op = op.to_string();
-        async move {
-            only_rpc_frame(
-                &handle_text(
-                    ctx,
-                    "rpc",
-                    &http_request(
-                        request_id,
-                        "POST",
-                        &format!("/v1/agents/{source}/duplicate"),
-                        json!({"operationId": op}),
-                    ),
-                )
-                .await,
-            )
-        }
+        let request = http_request(
+            request_id,
+            "POST",
+            &format!("/v1/agents/{source}/duplicate"),
+            json!({"operationId": op}),
+        );
+        async move { only_rpc_frame(&handle_text(ctx, "rpc", &request).await) }
     };
     let first = duplicate("dup-replay-1", &source_id, operation).await;
     assert_eq!(first["result"]["status"], 201, "{first}");
@@ -1000,7 +991,8 @@ async fn duplicate_agent_remaps_the_avatar_url_and_copies_the_file() {
     source_bot["avatarUrl"] = json!(format!(
         "openbot-avatar://agent/{source_id}?v={version}&type=image/png"
     ));
-    source_bot["browserProfileId"] = json!("profile-1");
+    let profile_id = "0123456789abcdef0123456789abcdef";
+    source_bot["browserProfileId"] = json!(profile_id);
     sqlite_exec(
         &ctx,
         &format!(
@@ -1042,7 +1034,7 @@ async fn duplicate_agent_remaps_the_avatar_url_and_copies_the_file() {
         .expect("copied avatar file"),
         b"fake-png"
     );
-    assert_eq!(agent["browserProfileId"], "profile-1");
+    assert_eq!(agent["browserProfileId"], profile_id);
     assert_eq!(agent["ownBrowserSession"], true);
 
     // An external avatar URL names no per-agent file: verbatim.

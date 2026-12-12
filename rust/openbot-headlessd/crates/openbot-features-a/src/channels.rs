@@ -112,9 +112,19 @@ const TASK_STOPPED: &str = "Stopped. Continue or reassign this task.";
 
 /// DDL for the channel projections, copied from the Bun host's migrations
 /// 0018 (`CHANNEL_SCHEMA_SQL`) and 0019 (`CHANNEL_SETTINGS_SCHEMA_SQL`).
+/// Includes the 0008 baseline thread table required by the context FK.
 /// `IF NOT EXISTS` throughout: a database the Bun already migrated meets
 /// its own tables, and a Rust-only database gains them.
 const CHANNEL_DDL: &str = "
+  CREATE TABLE IF NOT EXISTS projection_threads (
+    thread_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    active_turn_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_event_sequence INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS projection_channels (
     channel_id TEXT PRIMARY KEY,
     channel_json TEXT NOT NULL CHECK(json_valid(channel_json))
@@ -967,7 +977,7 @@ async fn command_save(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
     let known = known_agent_ids(ctx).await;
     let existing_members: Vec<String> = existing
         .as_ref()
-        .and_then(|stored| channel_wire(stored))
+        .and_then(channel_wire)
         .map(|wire| channel_members(&wire))
         .unwrap_or_default();
     let draft_members_list: Vec<Value> = draft
@@ -1017,10 +1027,10 @@ async fn command_save(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
         })
         .unwrap_or_default();
     let mut script = String::from("BEGIN IMMEDIATE;\n");
-    let _ = write!(
+    let _ = writeln!(
         script,
         "INSERT INTO projection_channels(channel_id, channel_json) VALUES ({}, {}) \
-         ON CONFLICT(channel_id) DO UPDATE SET channel_json = excluded.channel_json;\n",
+         ON CONFLICT(channel_id) DO UPDATE SET channel_json = excluded.channel_json;",
         sql_lit(channel_id),
         sql_lit(
             &serde_json::to_string(&stored)
@@ -1060,7 +1070,7 @@ async fn command_save(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
     drop(_guard);
     notify_channel(ctx, channel_id, revision).await;
     // `stored` is the channel JSON; the wire object is what the route returns.
-    Ok(channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?)
+    channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))
 }
 
 /// `archive` / `restore`. Archive refuses while a task is running and
@@ -1117,7 +1127,7 @@ async fn command_archive(ctx: &Ctx, channel_id: &str, archive: bool) -> Result<V
     let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
     drop(_guard);
     notify_channel(ctx, channel_id, revision).await;
-    Ok(channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?)
+    channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))
 }
 
 /// `read`: advances the owner's read cursor to `throughSequence`
@@ -1143,7 +1153,7 @@ async fn command_read(ctx: &Ctx, body: &Value, channel_id: &str) -> Result<Value
     let revision = stored.get("revision").and_then(Value::as_u64).unwrap_or(0);
     drop(_guard);
     notify_channel(ctx, channel_id, revision).await;
-    Ok(channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?)
+    channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))
 }
 
 /// A new channel task, mirroring the Bun service's `newTask`: a root task
@@ -1179,6 +1189,9 @@ fn new_channel_task(
 /// A new channel message, mirroring the Bun service's `message()`: the
 /// outer author is the member/agent, the inner message author is `user`
 /// for a member and `system` for an agent.
+#[allow(clippy::too_many_arguments)]
+// The many typed fields keep each wire key explicit; a params struct would
+// only move them around.
 fn new_channel_message(
     channel_id: &str,
     message_id: &str,
@@ -1261,6 +1274,7 @@ struct RoutineRunSpec<'a> {
 /// wake resolves them when it runs the turn and appends an `[Anexos]`
 /// listing to the prompt, the way `send_chat` does. The Bun instead
 /// commits them onto the message; the wire stays valid either way.
+#[allow(clippy::too_many_arguments)]
 async fn create_channel_message(
     ctx: &Ctx,
     channel: &Value,
@@ -1431,9 +1445,9 @@ async fn create_channel_message(
     let message_json = serde_json::to_string(&message)
         .map_err(|_| RpcError::host_error("cannot serialise the message"))?;
     let _ =
-        write!(script,
+        writeln!(script,
         "INSERT INTO projection_channel_messages(channel_id, message_id, sequence, message_json) \
-         VALUES ({}, {}, {sequence}, {});\n",
+         VALUES ({}, {}, {sequence}, {});",
         sql_lit(&channel_id),
         sql_lit(&message_id),
         sql_lit(&message_json)
@@ -1449,10 +1463,10 @@ async fn create_channel_message(
             .map(|id| sql_lit(id))
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = write!(script,
+        let _ = writeln!(script,
             "UPDATE projection_channel_messages SET message_json = json_set(message_json, '$.superseded', 1) \
              WHERE channel_id = {} AND json_extract(message_json, '$.taskId') IN ({list}) \
-               AND json_extract(message_json, '$.author.kind') = 'agent';\n",
+               AND json_extract(message_json, '$.author.kind') = 'agent';",
             sql_lit(&channel_id)
         );
     }
@@ -1466,8 +1480,8 @@ async fn create_channel_message(
         {
             script.push_str(&requeue_task_sql(task)?);
         } else {
-            let _ = write!(script,
-                "INSERT INTO projection_channel_tasks(task_id, channel_id, task_json) VALUES ({}, {}, {});\n",
+            let _ = writeln!(script,
+                "INSERT INTO projection_channel_tasks(task_id, channel_id, task_json) VALUES ({}, {}, {});",
                 sql_lit(id),
                 sql_lit(&channel_id),
                 sql_lit(&json)
@@ -1485,11 +1499,11 @@ async fn create_channel_message(
     if let Some(spec) = run_spec {
         let run_id = new_uuid();
         let now = now_rfc3339_millis();
-        let _ = write!(script,
+        let _ = writeln!(script,
             "INSERT INTO projection_channel_routine_runs \
              (run_id, routine_id, channel_id, trigger_id, run_kind, scheduled_for, routine_name, instruction, \
               request_message_id, status, error, created_at, updated_at, last_event_sequence) \
-             VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, 'queued', NULL, {}, {}, 0);\n",
+             VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, 'queued', NULL, {}, {}, 0);",
             sql_lit(&run_id),
             sql_lit(spec.routine_id),
             sql_lit(&channel_id),
@@ -1764,7 +1778,7 @@ async fn command_task(
             eprintln!("channels: stop cancelled the running turn cancelled={cancelled}");
         }
     }
-    Ok(channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))?)
+    channel_wire(&stored).ok_or_else(|| not_found("Channel not found."))
 }
 
 /// `POST /v1/channels/delete`: removes the channel and every row it owns.
@@ -1870,7 +1884,7 @@ pub async fn list_memories(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
 }
 
 /// `POST /v1/channels/memories/create` (201): a manual memory. A memory
-/// whose folded text already exists is returned as-is (200) instead of
+/// whose folded text already exists is returned as-is (also 201) instead of
 /// failing on the unique constraint.
 pub async fn create_memory(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> {
     let channel_id = req_id(body, "channelId")?;
@@ -2304,10 +2318,9 @@ pub async fn update_routine(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
         .and_then(Value::as_str)
         .unwrap_or("UTC")
         .to_string();
-    let next_run_at = if schedule.is_some() {
-        Some(routine_next_run(schedule.as_ref().unwrap(), &timezone)?)
-    } else {
-        None
+    let next_run_at = match &schedule {
+        Some(schedule) => Some(routine_next_run(schedule, &timezone)?),
+        None => None,
     };
     let now = now_rfc3339_millis();
     let mut script = String::from("BEGIN IMMEDIATE;\n");
@@ -2322,9 +2335,9 @@ pub async fn update_routine(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
         sets.push(format!("active = {}", if active { "1" } else { "0" }));
     }
     sets.push(format!("updated_at = {}", sql_lit(&now)));
-    let _ =
-        write!(script,
-        "UPDATE projection_channel_routines SET {} WHERE routine_id = {} AND channel_id = {};\n",
+    let _ = writeln!(
+        script,
+        "UPDATE projection_channel_routines SET {} WHERE routine_id = {} AND channel_id = {};",
         sets.join(", "),
         sql_lit(&routine_id),
         sql_lit(&channel_id)
@@ -2332,9 +2345,9 @@ pub async fn update_routine(ctx: &Ctx, body: &Value) -> Result<Value, RpcError> 
     if let Some(schedule) = &schedule {
         let schedule_json = serde_json::to_string(schedule)
             .map_err(|_| RpcError::host_error("cannot serialise the schedule"))?;
-        let _ = write!(script,
+        let _ = writeln!(script,
             "UPDATE projection_channel_routine_triggers SET schedule_json = {}, next_run_at = {}, updated_at = {} \
-             WHERE routine_id = {};\n",
+             WHERE routine_id = {};",
             sql_lit(&schedule_json),
             sql_lit(next_run_at.as_ref().unwrap()),
             sql_lit(&now),
@@ -2629,6 +2642,7 @@ async fn load_channel_context_messages(ctx: &Ctx, channel_id: &str) -> Vec<Value
 /// holds); attachment drafts are appended as an `[Anexos]` listing, the
 /// way `send_chat` does, and an unresolvable draft is skipped, never a
 /// reason to fail the task.
+#[allow(clippy::too_many_arguments)]
 async fn run_channel_turn(
     ctx: &Ctx,
     task_id: &str,
@@ -2677,9 +2691,9 @@ async fn run_channel_turn(
             .get("mimeType")
             .and_then(Value::as_str)
             .unwrap_or("application/octet-stream");
-        let _ = write!(
+        let _ = writeln!(
             listing,
-            "- {name} ({mime}): {}\n",
+            "- {name} ({mime}): {}",
             staged.path.to_string_lossy()
         );
     }
@@ -2847,9 +2861,9 @@ async fn complete_channel_task(
             .unwrap_or("")
             .to_string();
         let reply_json = serde_json::to_string(&reply_message).unwrap_or_default();
-        let _ = write!(script,
+        let _ = writeln!(script,
             "INSERT INTO projection_channel_messages(channel_id, message_id, sequence, message_json) \
-             VALUES ({}, {}, {sequence}, {});\n",
+             VALUES ({}, {}, {sequence}, {});",
             sql_lit(channel_id),
             sql_lit(&reply_id),
             sql_lit(&reply_json)
@@ -2869,9 +2883,9 @@ async fn complete_channel_task(
     }
     if !request_message_id.is_empty() {
         let _ =
-            write!(script,
+            writeln!(script,
             "UPDATE projection_channel_routine_runs SET status = {}, error = {}, updated_at = {} \
-             WHERE request_message_id = {} AND status IN ('queued', 'running');\n",
+             WHERE request_message_id = {} AND status IN ('queued', 'running');",
             sql_lit(run_status),
             match &error {
                 Some(message) => sql_lit(message),
@@ -3173,6 +3187,7 @@ mod tests {
     use super::*;
     use openbot_core::acp::Acp;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     #[test]
     fn advanced_schedule_out_of_range_is_rejected_not_truncated() {
@@ -3244,7 +3259,14 @@ mod tests {
     }
 
     fn result_body(frame: &Value) -> &Value {
-        assert_eq!(frame["result"]["status"], 200, "expected 200: {frame}");
+        result_body_status(frame, 200)
+    }
+
+    fn result_body_status(frame: &Value, status: u64) -> &Value {
+        assert_eq!(
+            frame["result"]["status"], status,
+            "expected {status}: {frame}"
+        );
         &frame["result"]["body"]
     }
 
@@ -3428,21 +3450,45 @@ mod tests {
         seed_agents(&dir);
         let ctx = ctx_for(&dir);
         create_channel(&ctx, "ch-1").await;
-        rpc(
+        let sent = rpc(
             &ctx,
             "POST",
             "/v1/channels/commands",
             json!({"type": "send", "operationId": new_uuid(), "channelId": "ch-1", "text": "news", "recipientAgentId": null, "replyToMessageId": null, "attachmentDraftIds": []}),
         )
         .await;
-        // Before reading, the list shows one unread message.
+        assert_eq!(sent["result"]["status"], 200, "{sent}");
+        // The viewer's own send is not unread. Seed an incoming agent
+        // reply in the projection so the test does not need a live agent.
+        let frame = rpc(&ctx, "GET", "/v1/channels", json!(null)).await;
+        assert_eq!(result_body(&frame)[0]["unreadCount"], 0, "{frame}");
+        let reply = new_channel_message(
+            "ch-1",
+            "agent-reply",
+            2,
+            None,
+            "agent",
+            "agent-1",
+            "Agent One",
+            "reply",
+            None,
+        );
+        sqlite_exec(
+            &ctx,
+            &format!(
+                "INSERT INTO projection_channel_messages VALUES ('ch-1', 'agent-reply', 2, {});",
+                sql_lit(&reply.to_string())
+            ),
+        )
+        .await
+        .expect("seed agent reply");
         let frame = rpc(&ctx, "GET", "/v1/channels", json!(null)).await;
         assert_eq!(result_body(&frame)[0]["unreadCount"], 1, "{frame}");
         let frame = rpc(
             &ctx,
             "POST",
             "/v1/channels/commands",
-            json!({"type": "read", "operationId": new_uuid(), "channelId": "ch-1", "throughSequence": 1}),
+            json!({"type": "read", "operationId": new_uuid(), "channelId": "ch-1", "throughSequence": 2}),
         )
         .await;
         assert_eq!(frame["result"]["status"], 200, "{frame}");
@@ -3747,6 +3793,8 @@ mod tests {
     #[tokio::test]
     async fn channel_delete_removes_everything() {
         let dir = scratch("channels-delete");
+        // Only the agent fixture exists initially. Channel schema setup
+        // must create the thread FK target before deletion can succeed.
         seed_agents(&dir);
         let ctx = ctx_for(&dir);
         create_channel(&ctx, "ch-1").await;
@@ -3792,8 +3840,10 @@ mod tests {
             json!({"channelId": "ch-1", "text": "The user likes tea."}),
         )
         .await;
-        assert_eq!(frame["result"]["status"], 201, "{frame}");
-        let memory_id = result_body(&frame)["id"].as_str().unwrap().to_string();
+        let memory_id = result_body_status(&frame, 201)["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         // The same text (different case/whitespace) returns the existing one.
         let frame = rpc(
             &ctx,
@@ -3802,7 +3852,7 @@ mod tests {
             json!({"channelId": "ch-1", "text": "  the USER likes  tea. "}),
         )
         .await;
-        assert_eq!(result_body(&frame)["id"], memory_id, "{frame}");
+        assert_eq!(result_body_status(&frame, 201)["id"], memory_id, "{frame}");
         let frame = rpc(
             &ctx,
             "POST",
@@ -3891,8 +3941,7 @@ mod tests {
             json!({"channelId": "ch-1", "name": "Morning", "instruction": "Summarise the news.", "active": true, "timezone": "UTC", "schedule": schedule}),
         )
         .await;
-        assert_eq!(frame["result"]["status"], 201, "{frame}");
-        let routine = result_body(&frame).clone();
+        let routine = result_body_status(&frame, 201).clone();
         let routine_id = routine["id"].as_str().unwrap().to_string();
         assert_eq!(
             routine["trigger"]["nextRunAt"], "2030-01-01T00:00:00.000Z",
@@ -3941,8 +3990,7 @@ mod tests {
             json!({"channelId": "ch-1", "routineId": routine_id}),
         )
         .await;
-        assert_eq!(frame["result"]["status"], 201, "{frame}");
-        let run = result_body(&frame).clone();
+        let run = result_body_status(&frame, 201).clone();
         assert_eq!(run["status"], "queued", "{run}");
         assert_eq!(run["kind"], "manual", "{run}");
         assert!(run["requestMessageId"].is_string(), "{run}");
@@ -4204,7 +4252,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
+    #[test]
     fn memory_text_folds_quotes_dashes_and_case() {
         assert_eq!(
             fold_memory_text("  The  USER\u{2019}s Tea\u{2014}hot "),

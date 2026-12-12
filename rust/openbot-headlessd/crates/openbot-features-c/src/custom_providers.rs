@@ -762,6 +762,10 @@ mod tests {
     use super::*;
     use crate::test_env::EnvGuard;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -865,7 +869,7 @@ mod tests {
         let frame = rpc(
             &ctx,
             "POST",
-            "/v1/admin/providers/api-key/set",
+            "/v1/admin/providers/v8/api-key/set",
             json!({"provider": "openai", "key": "sk-other"}),
         )
         .await;

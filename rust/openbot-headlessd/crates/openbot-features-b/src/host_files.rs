@@ -518,6 +518,7 @@ pub async fn hosted_sites_remove(ctx: &Ctx, body: &Value) -> Result<Value, RpcEr
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -655,10 +656,12 @@ mod tests {
     #[tokio::test]
     async fn workspace_directory_lists_the_workdir() {
         let dir = scratch("host-files-workdir");
-        std::fs::create_dir_all(dir.join("notes")).expect("subdir");
-        std::fs::write(dir.join("notes").join("a.txt"), b"hello").expect("file");
-        std::fs::write(dir.join("b.md"), b"world!").expect("file");
-        let ctx = ctx_for(&dir);
+        let mut ctx = ctx_for(&dir);
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(workspace.join("notes")).expect("subdir");
+        std::fs::write(workspace.join("notes").join("a.txt"), b"hello").expect("file");
+        std::fs::write(workspace.join("b.md"), b"world!").expect("file");
+        ctx.workdir = workspace;
 
         // Root listing: directories first, then files, by lowercase name.
         let frame = rpc(

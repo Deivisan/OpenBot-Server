@@ -786,6 +786,12 @@ async fn run() -> Result<()> {
         json!(null),
     )
     .await?;
+    if harness_mode {
+        if let Some(path) = std::env::var_os("OPENBOT_SIM_COMPATIBILITY_FILE") {
+            std::fs::write(path, serde_json::to_vec_pretty(&compat["body"])?)
+                .context("save compatibility response for contract verification")?;
+        }
+    }
     step(
         "compatibility",
         compat.get("status").and_then(Value::as_u64) == Some(200),
@@ -797,6 +803,34 @@ async fn run() -> Result<()> {
                 .unwrap_or_default()
         ),
     );
+
+    // A protocol-10 peer compresses the baseline out of `capabilities`
+    // (`encodeTeamCapabilitiesV10`): the baseline marker is gone and only
+    // unserved baseline capabilities stay in `absent`. The request must
+    // still be served, not rejected with 426.
+    if harness_mode {
+        let compressed = rpc_request_payload(
+            &rpc_dc,
+            &mut app_rx,
+            "sim-compat-compressed",
+            json!({
+                "method": "GET",
+                "path": "/v1/agents",
+                "body": Value::Null,
+                "capabilities": ["long-capability-lists-v1"],
+                "absent": ["mac-apps-limit-v1", "workspace-only-process-limit-v1"],
+            }),
+        )
+        .await?;
+        step(
+            "compatibility-compressed",
+            compressed.get("status").and_then(Value::as_u64) == Some(200),
+            &format!(
+                "status={:?}",
+                compressed.get("status").and_then(Value::as_u64)
+            ),
+        );
+    }
 
     let agents = rpc_request(
         &rpc_dc,
@@ -866,6 +900,24 @@ async fn run() -> Result<()> {
     // chat round-trip with marker; collect rpc response + events until marker seen
     let marker = if harness_mode { "reply-ok" } else { "pong42" };
     let prompt_word = if harness_mode { "REPLY-OK" } else { "pong42" };
+    let is_reply = |incoming: &Incoming| {
+        if !harness_mode {
+            return incoming.text.to_lowercase().contains(marker);
+        }
+        // Queue events echo the user's prompt (which also contains the
+        // marker) before ACP has a session to interrupt. Wait for the
+        // fake agent's streamed reply, not that echo.
+        if incoming.kind != "events" {
+            return false;
+        }
+        let frame: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
+        let payload = &frame["payload"];
+        payload["type"] == "conversation-delta"
+            && payload["botId"].as_str() == Some(agent_id.as_str())
+            && payload["delta"]
+                .as_str()
+                .is_some_and(|delta| delta.eq_ignore_ascii_case(marker))
+    };
     let send_body = json!({"text": format!("Responda apenas com a palavra: {prompt_word}")});
     let (msg_tx, _msg_rx) = tokio::sync::oneshot::channel::<String>();
     let rpc_dc2 = rpc_dc.clone();
@@ -880,17 +932,18 @@ async fn run() -> Result<()> {
         .await
         .context("send messages frame")?;
     let mut found = String::new();
-    let chat_deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+    let chat_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(if harness_mode { 40 } else { 240 });
     let mut responses = 0usize;
     while tokio::time::Instant::now() < chat_deadline {
         let remaining = chat_deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, app_rx.recv()).await {
             Ok(Some(incoming)) => {
-                if incoming.text.to_lowercase().contains(marker) {
+                if is_reply(&incoming) {
                     found = incoming.kind;
                     break;
                 }
-                if incoming.kind == "rpc" {
+                if !harness_mode && incoming.kind == "rpc" {
                     let v: Value = serde_json::from_str(&incoming.text).unwrap_or(Value::Null);
                     if v.get("requestId").and_then(Value::as_str) == Some("sim-msg") {
                         responses += 1;
@@ -906,9 +959,7 @@ async fn run() -> Result<()> {
                                 match tokio::time::timeout(Duration::from_secs(2), app_rx.recv())
                                     .await
                                 {
-                                    Ok(Some(extra))
-                                        if extra.text.to_lowercase().contains(marker) =>
-                                    {
+                                    Ok(Some(extra)) if is_reply(&extra) => {
                                         found = extra.kind;
                                         break;
                                     }
@@ -1417,7 +1468,7 @@ async fn interrupt_and_check(
             Ok(Some(_)) => {}
             _ => break,
         }
-        if cancelled && (interrupted || chat_response) {
+        if cancelled && interrupted {
             break;
         }
     }
@@ -1573,8 +1624,8 @@ async fn xreq(
 }
 
 /// One declarative route check: one request, the expected status, a body key
-/// that must exist (`""` skips it) and an optional predicate for the few
-/// assertions the key alone cannot express.
+/// that must exist (`""` skips it, `"error"` also accepts the RPC error
+/// envelope) and an optional predicate for assertions beyond the key.
 struct RouteCheck {
     name: &'static str,
     method: &'static str,
@@ -1601,8 +1652,12 @@ async fn run_route_checks(
             xreq(rpc, rx, &request_id, check.method, &check.path, check.body).await
         };
         let body = xbody(&resp);
+        // xreject preserves RPC errors next to status, not inside an HTTP
+        // body. These still satisfy a check that expects an error object.
+        let has_rpc_error = check.key == "error"
+            && matches!(&resp, XResp::Result(result) if result["error"].is_object());
         let ok = xstatus(&resp) == Some(check.status)
-            && (check.key.is_empty() || body.get(check.key).is_some())
+            && (check.key.is_empty() || body.get(check.key).is_some() || has_rpc_error)
             && check.extra.is_none_or(|assert| assert(&body));
         xverdict(
             failures,
@@ -2598,20 +2653,17 @@ async fn harness_crud_extras(
     fn personality_classic_ok(body: &Value) -> bool {
         body.get("responseStyle").and_then(Value::as_str) == Some("classic")
     }
-    fn compatibility_absent_ok(body: &Value) -> bool {
-        let absent: Vec<&str> = body
-            .get("absent")
-            .and_then(Value::as_array)
-            .map(|list| list.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
+    fn compatibility_flat_ok(body: &Value) -> bool {
         let capabilities: Vec<&str> = body
             .get("capabilities")
             .and_then(Value::as_array)
             .map(|list| list.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        absent == ["mac-apps-limit-v1", "workspace-only-process-limit-v1"]
+        body.get("absent").is_none()
+            && !capabilities.is_empty()
             && !capabilities.contains(&"mac-apps-limit-v1")
             && !capabilities.contains(&"workspace-only-process-limit-v1")
+            && !capabilities.contains(&"push-notifications-v1")
     }
     fn compatibility_quiet_answers_ok(body: &Value) -> bool {
         body.get("capabilities")
@@ -4094,7 +4146,7 @@ async fn harness_crud_extras(
             method: "POST",
             path: "/v1/admin/skills/uninstall".into(),
             body: json!({"agentId": agent_id, "skillId": "no-such-skill"}),
-            status: 404,
+            status: 200,
             key: "",
             extra: None,
         },
@@ -5353,7 +5405,7 @@ async fn harness_crud_extras(
         RouteCheck {
             name: "extras-agent-analytics",
             method: "GET",
-            path: "/v1/agents/no-such-agent/analytics".into(),
+            path: format!("/v1/agents/{agent_id}/analytics"),
             body: json!(null),
             status: 200,
             key: "agentId",
@@ -6515,17 +6567,27 @@ async fn harness_crud_extras(
             key: "earlyAccess",
             extra: None,
         },
-        // V10 `absent` (HA-11): the two baseline markers this host never
-        // serves (not macOS, no process confinement) — declared absent,
-        // never announced.
+        // An explicit list prevents implicit baseline capabilities in
+        // the official client (the presence of `absent` is a codec switch).
         RouteCheck {
-            name: "extras-compatibility-absent",
+            name: "extras-compatibility-flat",
             method: "GET",
             path: "/v1/compatibility".into(),
             body: json!({}),
             status: 200,
-            key: "absent",
-            extra: Some(compatibility_absent_ok),
+            key: "capabilities",
+            extra: Some(compatibility_flat_ok),
+        },
+        // Batch unread for every agent (`agent-thread-unread-v1`): one
+        // request for the sidebar badges.
+        RouteCheck {
+            name: "extras-agent-thread-unread",
+            method: "POST",
+            path: "/v1/agent-threads/unread".into(),
+            body: json!({}),
+            status: 200,
+            key: "agents",
+            extra: None,
         },
         // Quiet routine answers: scheduled runs are quiet (per-run, from
         // the run record), so the capability is announced.

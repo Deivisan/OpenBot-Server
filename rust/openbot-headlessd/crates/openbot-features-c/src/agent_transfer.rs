@@ -598,6 +598,11 @@ pub struct PublishTemplateRequest {
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use serde_json::{json, Value};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     const IMPORT_MESSAGE: &str = "Importing agents is not supported by this connection.";
     const HERMES_MESSAGE: &str = "This connection cannot import Hermes profiles from the server.";

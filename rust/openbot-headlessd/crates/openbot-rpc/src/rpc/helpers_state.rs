@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Duplicates the agent into its own workspace and thread, adjacent to the
+/// source in the sidebar. Records the operation receipt only after saving the
+/// layout so a failed copy can be rolled back and retried.
 pub(super) async fn duplicate_agent(
     ctx: &Ctx,
     agent_id: &str,
@@ -187,47 +190,6 @@ pub(super) async fn duplicate_agent(
     Ok(result)
 }
 
-/// `PATCH /v1/agents/<id>` — profile and runtime edits (name, description,
-/// notifications, model/provider/effort).
-
-/// `model` field of one agent (`provider/model`), read from the projection.
-
-/// Order key shared by the conversation/page queries (the Bun
-/// `ORDER_KEY_COLUMNS`): group_start, group_first, group_id, turn_rank,
-/// created_at, ordinal, message_id. Nullable group columns fall back to
-/// the row's own created_at/ordinal so legacy rows still order sanely.
-/// Same key with DESC per column (a trailing DESC alone would only
-/// apply to `message_id`).
-/// Visibility filter shared by `conversation` and `conversation-page`
-/// (the pre-existing MVP projection): user/assistant/agent rows with
-/// non-empty text, thought-step rows excluded.
-/// Visibility filter shared by the thread read-state queries (the
-/// `threads.rs` batch and `unread_from.rs`): agent-written messages with
-/// non-empty text, thought rows and commentary excluded — the same
-/// "unread" the Bun host counts for the sidebar badge.
-
-/// Persists the model/provider/effort picked in the app on the agent row.
-
-/// Marks the conversation read up to `through` (latest message when absent)
-/// or clears the read state. Single-user host: any member id in the row works
-/// for our own `conversation-reads` projection. The answer is always the
-/// resulting state recomputed from the stored cursor
-/// (`threads::conversation_read_state`): after marking unread the cursor is
-/// gone, so every visible agent message of the thread counts as unread —
-/// the old code answered `unreadCount: 0` here, which contradicted the badge
-/// the app shows from the same state.
-
-/// Thread revision/active turn from `projection_threads` — the same
-/// source the Bun API uses (`readConversationRevision` =
-/// `last_event_sequence`, conversation-queries.ts:294-302). Missing
-/// thread row or DB failure degrades to revision 0 / no active turn.
-
-/// Project one `projection_thread_messages` row to the wire message keys
-/// (`id`, `text`, `createdAt`, `author`, `status`, optional `turnId`) —
-/// the exact projection the pre-existing `conversation` route used, now
-/// shared with `conversation-page`. Returns the message plus its
-/// `replyToMessageId` (for `references` resolution), if any.
-
 /// `GET /v1/agents/<id>/conversation` (SS4.2): the newest messages of the
 /// agent thread. `revision`/`activeTurnId` now come from
 /// `projection_threads` (Bun semantics) instead of the returned count, so
@@ -245,22 +207,6 @@ pub(super) async fn load_conversation(ctx: &Ctx, agent_id: &str) -> Result<Value
     };
     load_conversation_for_thread(ctx, agent_id, &thread_id).await
 }
-
-/// Conversation snapshot of one specific thread of an agent (the body
-/// of `load_conversation` once the thread is resolved).
-
-/// SQL tuple literal of a row's effective order key, for row-value
-/// comparisons `(keys) < (values)` in anchor queries.
-
-/// `GET /v1/agents/<id>/conversation-page` (Bun
-/// `route-agent-conversation.ts:56-79`): anchored page over the same
-/// projection as `conversation`, plus `references` (reply targets outside
-/// the page) and `pageInfo {hasOlder, olderCursor}`. The cursor issued
-/// here is the oldest message id of the page; `before=<id>` returns the
-/// `limit` visible messages strictly older than it. Wire keys are the
-/// provider-aware conversation-page set (`botId`, `threadId`,
-/// `activeTurnId`, `revision`, `messages`, `references`, `pageInfo`,
-/// `readState`).
 
 // ---------------------------------------------------------------------------
 // UI-state routes (sidebar folders, hidden agents, colours, pins and
@@ -286,11 +232,6 @@ pub(super) fn epoch_secs() -> u64 {
         .map(|dur| dur.as_secs())
         .unwrap_or(0)
 }
-
-/// Lazy load: missing/corrupt file yields defaults (never an error, so a
-/// damaged mirror cannot wedge the polling routes). Unknown keys are kept.
-
-/// Atomic save: write a 0600 temp file in the same directory, fsync, rename.
 
 // ---- agent session settings (agent-session-settings-v1) --------------------
 //
@@ -548,8 +489,6 @@ pub(super) async fn reset_session_setting(
     save_session_setting_overrides(ctx, &all)
 }
 
-/// Codec identifier: non-empty, <= 128 chars, no whitespace/control chars.
-
 /// Nullable identifier field: missing or null -> `Some(None)`.
 pub(super) fn body_nullable_id(body: &Value, key: &str) -> Option<Option<String>> {
     match body.get(key) {
@@ -558,8 +497,6 @@ pub(super) fn body_nullable_id(body: &Value, key: &str) -> Option<Option<String>
         _ => None,
     }
 }
-
-/// `#rrggbb` lowercase hex (agent-colors-v1.ts COLOR_PATTERN).
 
 pub(super) fn valid_level(value: &str) -> bool {
     NOTIFICATION_LEVELS.contains(&value)
@@ -1298,36 +1235,9 @@ pub(super) async fn load_conversation_reads(ctx: &Ctx) -> Result<Value, RpcError
     Ok(Value::Object(out))
 }
 
-/// `GET /v1/channels`: one item per `projection_channels` row, shaped per
-/// channels-v1.ts `channelResponse` list decoder. The counters come from
-/// the channel projections the Bun host writes into the same database
-/// (migration 0018): unread messages after the read cursor in
-/// `projection_channel_reads`, running tasks in `projection_channel_tasks`,
-/// and the latest listed message in `projection_channel_messages`. A table
-/// this host never saw (old database, no channel traffic yet) degrades to
-/// the honest empty value — 0 counters, no preview, an empty list when the
-/// channels table itself is missing — never an error for a missing
-/// projection. The Bun host additionally strips markdown from the preview
-/// text; this host reports the raw text, truncated to the same 200
-/// UTF-16-unit budget.
-
-/// `GET /v1/remote-screen/capabilities` (v1 `isV1RemoteCapabilities`):
-/// valid object with the screen off — not ready, no displays.
-
 // `POST /v1/admin/host/update/status` + `/check` live in `host_update`:
 // the status is the cached release check (see the module header), and
 // `check` polls GitHub releases on demand.
-
-/// ACP model entries as `(id, name)`, tolerating both cached shapes
-/// (`Acp::models`: `{availableModels:[{modelId,name}], currentModelId}` or a
-/// raw list). Empty until the ACP session has reported its model option.
-
-/// Provider label for model lists: the first agent's provider when the DB is
-/// readable, else `opencode` (this host's ACP provider).
-
-/// `GET /v1/agents/models`: array of model options (v1 `isV1AgentModelOption`
-/// keys). The ACP cache carries no descriptions/efforts, so description is
-/// empty and the only advertised effort is the host default `medium`.
 
 /// `POST /v1/agent-speed/models`: `{models:[{provider,id,fastServiceTier}]}`.
 /// The ACP cache has no service-tier metadata; every model is listed with
@@ -1779,10 +1689,6 @@ pub(super) fn query_params(raw_path: &str) -> Vec<(String, String)> {
     }
     out
 }
-
-/// Random-looking uuid (v4 layout) from clock nanos + pid + a process
-/// counter — uniqueness is what matters here (ids, not secrets). No
-/// `rand` dependency; never panics.
 
 pub(super) fn percent_decode(segment: &str) -> String {
     let bytes = segment.as_bytes();

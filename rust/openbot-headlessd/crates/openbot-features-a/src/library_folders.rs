@@ -129,6 +129,7 @@ impl Snapshot {
 
 /// A refusal, with the HTTP status the Bun route maps it to:
 /// unknown-agent / unknown-folder / unknown-file are 404, the rest 400.
+#[derive(Debug)]
 struct Refusal(&'static str, u16);
 
 fn refuse(reason: &'static str) -> Refusal {
@@ -214,16 +215,18 @@ fn optional_id(body: &Value, key: &str) -> Result<Option<String>, RpcError> {
 }
 
 fn folder_name(body: &Value, key: &str) -> Result<String, RpcError> {
-    let name = match body.get(key).and_then(Value::as_str) {
-        Some(name) => name.trim().to_string(),
-        None => return Err(invalid_request(&format!("{key} is required"))),
-    };
-    if name.is_empty() || !utf16_len_ok(&name, MAX_NAME_UTF16) {
-        return Err(invalid_request(
-            "library folder name must be 1-80 characters",
-        ));
-    }
-    Ok(name)
+    let name = body
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_request(&format!("{key} is required")))?;
+    normalized_folder_name(name)
+        .map(str::to_string)
+        .ok_or_else(|| invalid_request("library folder name must be 1-80 characters"))
+}
+
+fn normalized_folder_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && utf16_len_ok(name, MAX_NAME_UTF16)).then_some(name)
 }
 
 fn file_id_list(body: &Value, key: &str) -> Result<Vec<String>, RpcError> {
@@ -573,7 +576,9 @@ fn apply(
             let folder = Folder {
                 id: id.clone(),
                 agent_id: agent_id.clone(),
-                name: name.clone(),
+                name: normalized_folder_name(name)
+                    .ok_or_else(|| refuse("name"))?
+                    .to_string(),
                 parent_id: parent_id.clone(),
             };
             let mut folders = current.folders.clone();
@@ -590,7 +595,8 @@ fn apply(
         }
         Action::Rename { folder_id, name } => {
             let folder = require_folder(&current, folder_id)?;
-            if *name == folder.name {
+            let name = normalized_folder_name(name).ok_or_else(|| refuse("name"))?;
+            if name == folder.name {
                 return Ok(current);
             }
             Ok(Snapshot {
@@ -601,7 +607,7 @@ fn apply(
                     .map(|candidate| {
                         if candidate.id == *folder_id {
                             Folder {
-                                name: name.clone(),
+                                name: name.to_string(),
                                 ..candidate.clone()
                             }
                         } else {
@@ -889,21 +895,6 @@ mod tests {
         )
     }
 
-    async fn make_agent(ctx: &Ctx, agent_id: &str) {
-        let workspace = ctx.workdir.join("Agents").join(agent_id);
-        std::fs::create_dir_all(&workspace).expect("agent workspace");
-        let now = now_rfc3339_millis();
-        let script = format!(
-            "INSERT INTO projection_agents (agent_id, thread_id, model, updated_at, sort_order, agent_json, last_event_sequence) \
-             VALUES ({id}, {thread}, 'opencode/test', {now}, 0, {json}, 0);",
-            id = sql_lit(agent_id),
-            thread = sql_lit("t-test"),
-            now = sql_lit(&now),
-            json = sql_lit(&json!({"id": agent_id}).to_string()),
-        );
-        sqlite_exec(ctx, &script).await.expect("insert agent");
-    }
-
     #[test]
     fn apply_create_rename_delete_round_trip() {
         let agents = BTreeSet::from(["agent-1".to_string()]);
@@ -1061,7 +1052,7 @@ mod tests {
     async fn read_and_actions_round_trip() {
         let dir = scratch("library-folders");
         let ctx = ctx_for(&dir);
-        make_agent(&ctx, "agent-1").await;
+        crate::test_support::make_agent(&ctx, "agent-1");
         let frame = rpc(&ctx, "POST", "/v1/library-folders", json!({})).await;
         let body = result_body(&frame);
         assert_eq!(body["revision"], 0);

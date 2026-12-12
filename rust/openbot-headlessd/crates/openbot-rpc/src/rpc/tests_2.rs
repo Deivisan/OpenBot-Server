@@ -1427,7 +1427,7 @@ async fn cache_settings_routes_round_trip_and_reject_bad_values() {
         async move { handle_text(&ctx, "rpc", &request).await }
     };
 
-    // Compatibility announces the four blocks (+ the pi alias of the TTL).
+    // These settings round-trip but must stay unannounced until consumed.
     let frame = only_rpc_frame(
         &handle_text(
             &ctx,
@@ -1446,7 +1446,7 @@ async fn cache_settings_routes_round_trip_and_reject_bad_values() {
         "claude-compact-window-v1",
         "cache-expiry-compaction-v1",
     ] {
-        assert!(caps.iter().any(|c| c == cap), "missing capability {cap}");
+        assert!(!caps.iter().any(|c| c == cap), "premature capability {cap}");
     }
 
     // Defaults on read.

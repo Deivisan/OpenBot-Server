@@ -1585,6 +1585,7 @@ const SKILL_NAME_LIMIT: usize = 256;
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::sync::Arc;
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));
@@ -1637,25 +1638,7 @@ mod tests {
         )
     }
 
-    /// Create an agent row in the scratch DB so `agent_exists` passes,
-    /// and return its workspace dir.
-    async fn make_agent(ctx: &Ctx, agent_id: &str) -> PathBuf {
-        let workspace = ctx.workdir.join("Agents").join(agent_id);
-        std::fs::create_dir_all(&workspace).expect("agent workspace");
-        let now = now_rfc3339_millis();
-        let script = format!(
-            "INSERT INTO projection_agents (agent_id, thread_id, model, updated_at, sort_order, agent_json, last_event_sequence) \
-             VALUES ({id}, {thread}, 'opencode/test', {now}, 0, {json}, 0);",
-            id = sql_lit(agent_id),
-            thread = sql_lit("t-test"),
-            now = sql_lit(&now),
-            json = sql_lit(&json!({"id": agent_id}).to_string()),
-        );
-        sqlite_exec(ctx, &script).await.expect("insert agent");
-        workspace
-    }
-
-    fn write_skill_md(dir: &Path, slug: &str, name: &str, description: &str) {
+    fn write_skill_md(dir: &Path, _slug: &str, name: &str, description: &str) {
         std::fs::create_dir_all(dir).expect("skill dir");
         std::fs::write(
             dir.join("SKILL.md"),
@@ -1699,7 +1682,7 @@ mod tests {
     async fn list_scans_lock_folders_and_home() {
         let dir = scratch("skills-list");
         let ctx = ctx_for(&dir);
-        let workspace = make_agent(&ctx, "agent-1").await;
+        let workspace = crate::test_support::make_agent(&ctx, "agent-1");
         // A locked skill (its SKILL.md lives in .agents/skills).
         write_skill_md(
             &workspace.join(".agents/skills/locked-one"),
@@ -1776,7 +1759,7 @@ mod tests {
     async fn install_uninstall_set_enabled_round_trip() {
         let dir = scratch("skills-install");
         let ctx = ctx_for(&dir);
-        let workspace = make_agent(&ctx, "agent-1").await;
+        let workspace = crate::test_support::make_agent(&ctx, "agent-1");
         write_skill_md(
             &workspace.join(".agents/skills/folder-one"),
             "folder-one",
@@ -1877,7 +1860,7 @@ mod tests {
     async fn library_lists_union_and_delete_hides() {
         let dir = scratch("skills-library");
         let ctx = ctx_for(&dir);
-        let workspace = make_agent(&ctx, "agent-1").await;
+        let workspace = crate::test_support::make_agent(&ctx, "agent-1");
         write_skill_md(
             &workspace.join(".agents/skills/folder-one"),
             "folder-one",
@@ -1922,7 +1905,7 @@ mod tests {
     async fn learning_settings_update_and_save() {
         let dir = scratch("skills-learning");
         let ctx = ctx_for(&dir);
-        make_agent(&ctx, "agent-1").await;
+        crate::test_support::make_agent(&ctx, "agent-1");
         let frame = rpc(&ctx, "POST", "/v1/admin/host/skill-learning", json!({})).await;
         let body = result_body(&frame);
         assert_eq!(body["mode"], "automatic");
@@ -2076,7 +2059,7 @@ mod tests {
     async fn uninstall_refuses_modified_and_symlinked_skills() {
         let dir = scratch("skills-uninstall-guard");
         let ctx = ctx_for(&dir);
-        let workspace = make_agent(&ctx, "agent-1").await;
+        let workspace = crate::test_support::make_agent(&ctx, "agent-1");
         write_skill_md(
             &workspace.join(".agents/skills/folder-one"),
             "folder-one",

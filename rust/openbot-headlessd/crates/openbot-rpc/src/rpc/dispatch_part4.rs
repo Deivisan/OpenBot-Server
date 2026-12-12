@@ -5,43 +5,44 @@ use super::*;
 /// Dispatch slice 4 of 4 (with the original fallback arm).
 pub(super) async fn dispatch_part4(
     ctx: &Ctx,
-    method: &str,
-    seg: &[&str],
-    body: &Value,
-    query: &Vec<(String, String)>,
-    request_id: &str,
-    normalized: &str,
-    body_transfer: &Option<String>,
-    object: &serde_json::Map<String, Value>,
-    caps: &[&str],
+    request: DispatchRequest<'_>,
 ) -> Result<(Value, Vec<(String, openbot_signal::signal::Payload)>), RpcError> {
-    let _ = (request_id, normalized, body_transfer, object, caps);
-    match (method, seg) {
+    let DispatchRequest {
+        method,
+        seg,
+        body,
+        query,
+        request_id,
+        ..
+    } = request;
+    route_groups! { (method, seg);
+        Err(RpcError::unsupported("route not supported by the Rust host yet"));
+    {
         ("POST", ["v1", "admin", "host", "skill-learning"]) => Ok((
-            http_result(200, skills::learning_settings(ctx, &body).await?),
+            http_result(200, skills::learning_settings(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "host", "skill-learning", "update"]) => Ok((
-            http_result(200, skills::learning_update(ctx, &body).await?),
+            http_result(200, skills::learning_update(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "skill-suggestions", "save"]) => Ok((
-            http_result(200, skills::learning_save(ctx, &body).await?),
+            http_result(200, skills::learning_save(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "skills", "github", "read"]) => Ok((
-            http_result(200, skills::github_read(ctx, &body).await?),
+            http_result(200, skills::github_read(ctx, body).await?),
             Vec::new(),
         )),
         // Library folders (`POST /v1/library-folders`, `/actions`): the
         // snapshot lives in the `library-folders` settings section; one
         // action mutates it. See src/library_folders.rs.
         ("POST", ["v1", "library-folders"]) => Ok((
-            http_result(200, library_folders::read(ctx, &body).await?),
+            http_result(200, library_folders::read(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "library-folders", "actions"]) => Ok((
-            http_result(200, library_folders::actions(ctx, &body).await?),
+            http_result(200, library_folders::actions(ctx, body).await?),
             Vec::new(),
         )),
         // Workflow folders (`POST /v1/workflow-folders`, `/actions`):
@@ -49,26 +50,26 @@ pub(super) async fn dispatch_part4(
         // one action mutates it. Announced (`workflow-folders-v1`).
         // See src/workflow_folders.rs.
         ("POST", ["v1", "workflow-folders"]) => Ok((
-            http_result(200, workflow_folders::read(ctx, &body).await?),
+            http_result(200, workflow_folders::read(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "workflow-folders", "actions"]) => Ok((
-            http_result(200, workflow_folders::actions(ctx, &body).await?),
+            http_result(200, workflow_folders::actions(ctx, body).await?),
             Vec::new(),
         )),
         // MCP access (`POST /v1/mcp-access`, `/set`): who may use each
         // MCP server, stored in the `mcp-access` settings section. See
         // src/mcp_access.rs.
         ("POST", ["v1", "mcp-access"]) => Ok((
-            http_result(200, mcp_access::read(ctx, &body).await?),
+            http_result(200, mcp_access::read(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "mcp-access", "set"]) => Ok((
-            http_result(200, mcp_access::set(ctx, &body).await?),
+            http_result(200, mcp_access::set(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "usage-credits", "list"]) => Ok((
-            http_result(200, admin_lists::usage_credits(ctx, &body).await?),
+            http_result(200, admin_lists::usage_credits(ctx, body).await?),
             Vec::new(),
         )),
         // CRM (`crm-v1`): overview/customers/payments/activity are honest
@@ -78,47 +79,48 @@ pub(super) async fn dispatch_part4(
         // would show an empty CRM the user cannot act on. See
         // src/crm_email.rs.
         ("POST", ["v1", "crm", "overview"]) => Ok((
-            http_result(200, crm_email::crm_overview(ctx, &body).await?),
+            http_result(200, crm_email::crm_overview(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "crm", "customers"]) => Ok((
-            http_result(200, crm_email::crm_customers(ctx, &body).await?),
+            http_result(200, crm_email::crm_customers(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "crm", "payments"]) => Ok((
-            http_result(200, crm_email::crm_payments(ctx, &body).await?),
+            http_result(200, crm_email::crm_payments(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "crm", "activity"]) => Ok((
-            http_result(200, crm_email::crm_activity(ctx, &body).await?),
+            http_result(200, crm_email::crm_activity(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "crm", "apply"]) => Ok((
-            http_result(200, crm_email::crm_apply(ctx, &body).await?),
+            http_result(200, crm_email::crm_apply(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         ("POST", ["v1", "crm", "source-connect"]) => Ok((
-            http_result(200, crm_email::crm_source_connect(ctx, &body).await?),
+            http_result(200, crm_email::crm_source_connect(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "crm", "source-disconnect"]) => Ok((
-            http_result(200, crm_email::crm_source_disconnect(ctx, &body).await?),
+            http_result(200, crm_email::crm_source_disconnect(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "crm", "source-sync"]) => Ok((
-            http_result(200, crm_email::crm_source_sync(ctx, &body).await?),
+            http_result(200, crm_email::crm_source_sync(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "crm", "sync"]) => Ok((
-            http_result(200, crm_email::crm_source_sync(ctx, &body).await?),
+            http_result(200, crm_email::crm_source_sync(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "crm", "settings"]) => Ok((
-            http_result(200, crm_email::crm_settings(ctx, &body).await?),
+            http_result(200, crm_email::crm_settings(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "crm", "set-settings"]) => Ok((
-            http_result(200, crm_email::crm_set_settings(ctx, &body).await?),
+            http_result(200, crm_email::crm_set_settings(ctx, body).await?),
             Vec::new(),
         )),
         // Email (`email-v1`, `email-drafts-v1`, `email-templates-v1`):
@@ -129,104 +131,105 @@ pub(super) async fn dispatch_part4(
         // the `email-drafts` and `email-templates` sections. Only the
         // drafts/templates capabilities are announced. See src/crm_email.rs.
         ("POST", ["v1", "email", "settings"]) => Ok((
-            http_result(200, crm_email::email_settings(ctx, &body).await?),
+            http_result(200, crm_email::email_settings(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "set-settings"]) => Ok((
-            http_result(200, crm_email::email_set_settings(ctx, &body).await?),
+            http_result(200, crm_email::email_set_settings(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "overview"]) => Ok((
-            http_result(200, crm_email::email_overview(ctx, &body).await?),
+            http_result(200, crm_email::email_overview(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "list"]) => Ok((
-            http_result(200, crm_email::email_list(ctx, &body).await?),
+            http_result(200, crm_email::email_list(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "detect"]) => Ok((
-            http_result(200, crm_email::email_detect(ctx, &body).await?),
+            http_result(200, crm_email::email_detect(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "add"]) => Ok((
-            http_result(200, crm_email::email_add_account(ctx, &body).await?),
+            http_result(200, crm_email::email_add_account(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "update"]) => Ok((
-            http_result(200, crm_email::email_update_account(ctx, &body).await?),
+            http_result(200, crm_email::email_update_account(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "remove"]) => Ok((
-            http_result(200, crm_email::email_remove_account(ctx, &body).await?),
+            http_result(200, crm_email::email_remove_account(ctx, body).await?),
             Vec::new(),
         )),
         // Contract paths for the account routes (`email-v1.ts`): same
         // honest 400s as the shorter arms above.
         ("POST", ["v1", "email", "add-account"]) => Ok((
-            http_result(200, crm_email::email_add_account(ctx, &body).await?),
+            http_result(200, crm_email::email_add_account(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "update-account"]) => Ok((
-            http_result(200, crm_email::email_update_account(ctx, &body).await?),
+            http_result(200, crm_email::email_update_account(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         ("POST", ["v1", "email", "remove-account"]) => Ok((
-            http_result(200, crm_email::email_remove_account(ctx, &body).await?),
+            http_result(200, crm_email::email_remove_account(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "thread"]) => Ok((
-            http_result(200, crm_email::email_thread(ctx, &body).await?),
+            http_result(200, crm_email::email_thread(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "apply"]) => Ok((
-            http_result(200, crm_email::email_apply(ctx, &body).await?),
+            http_result(200, crm_email::email_apply(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "send"]) => Ok((
-            http_result(200, crm_email::email_send(ctx, &body).await?),
+            http_result(200, crm_email::email_send(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "enhance"]) => Ok((
-            http_result(200, crm_email::email_enhance(ctx, &body).await?),
+            http_result(200, crm_email::email_enhance(ctx, body).await?),
             Vec::new(),
         )),
         // Suggest and attachment (`email-v1` / `email-suggest-v1` /
         // `email-files-v1`): honest 400s, they need an account (and a
         // provider for suggest). Not announced. See src/crm_email.rs.
         ("POST", ["v1", "email", "suggest"]) => Ok((
-            http_result(200, crm_email::email_suggest(ctx, &body).await?),
+            http_result(200, crm_email::email_suggest(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "attachment"]) => Ok((
-            http_result(200, crm_email::email_attachment(ctx, &body).await?),
+            http_result(200, crm_email::email_attachment(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "save-draft"]) => Ok((
-            http_result(200, crm_email::email_save_draft(ctx, &body).await?),
+            http_result(200, crm_email::email_save_draft(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "delete-draft"]) => Ok((
-            http_result(200, crm_email::email_delete_draft(ctx, &body).await?),
+            http_result(200, crm_email::email_delete_draft(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "templates"]) => Ok((
-            http_result(200, crm_email::email_templates(ctx, &body).await?),
+            http_result(200, crm_email::email_templates(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "save-template"]) => Ok((
-            http_result(200, crm_email::email_save_template(ctx, &body).await?),
+            http_result(200, crm_email::email_save_template(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "remove-template"]) => Ok((
-            http_result(200, crm_email::email_remove_template(ctx, &body).await?),
+            http_result(200, crm_email::email_remove_template(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "save-signature"]) => Ok((
-            http_result(200, crm_email::email_save_signature(ctx, &body).await?),
+            http_result(200, crm_email::email_save_signature(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "remove-signature"]) => Ok((
-            http_result(200, crm_email::email_remove_signature(ctx, &body).await?),
+            http_result(200, crm_email::email_remove_signature(ctx, body).await?),
             Vec::new(),
         )),
         // Default signature (`email-templates-v1`): always `{ok: false,
@@ -237,35 +240,36 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "email", "set-default-signature"]) => Ok((
             http_result(
                 200,
-                crm_email::email_set_default_signature(ctx, &body).await?,
+                crm_email::email_set_default_signature(ctx, body).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "signature-cards"]) => Ok((
-            http_result(200, crm_email::email_signature_cards(ctx, &body).await?),
+            http_result(200, crm_email::email_signature_cards(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         ("POST", ["v1", "email", "save-signature-card"]) => Ok((
-            http_result(200, crm_email::email_save_signature_card(ctx, &body).await?),
+            http_result(200, crm_email::email_save_signature_card(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "add-picture"]) => Ok((
-            http_result(200, crm_email::email_add_picture(ctx, &body).await?),
+            http_result(200, crm_email::email_add_picture(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "email", "picture"]) => Ok((
-            http_result(200, crm_email::email_picture(ctx, &body).await?),
+            http_result(200, crm_email::email_picture(ctx, body).await?),
             Vec::new(),
         )),
         // Media approval credits (`media-approval-credits-v1`):
         // settings/update over the `media-approval-credits` section.
         // Announced. See src/media_approval_credits.rs.
         ("POST", ["v1", "admin", "host", "media-approval-credits"]) => Ok((
-            http_result(200, media_approval_credits::settings(ctx, &body).await?),
+            http_result(200, media_approval_credits::settings(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "host", "media-approval-credits", "update"]) => Ok((
-            http_result(200, media_approval_credits::update(ctx, &body).await?),
+            http_result(200, media_approval_credits::update(ctx, body).await?),
             Vec::new(),
         )),
         // Media approval choice (`media-approval-choice-v1`): `read`
@@ -277,26 +281,26 @@ pub(super) async fn dispatch_part4(
         // offer flow at the core of the capability can never fire on
         // this host. See src/agent_settings.rs.
         ("POST", ["v1", "agent-approvals", "media", "read"]) => Ok((
-            http_result(200, agent_settings::media_approval_read(ctx, &body).await?),
+            http_result(200, agent_settings::media_approval_read(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-approvals", "media", "respond"]) => Ok((
             http_result(
                 200,
-                agent_settings::media_approval_respond(ctx, &body).await?,
+                agent_settings::media_approval_respond(ctx, body).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-approvals", "media", "hold"]) => Ok((
-            http_result(200, agent_settings::media_approval_hold(ctx, &body).await?),
+            http_result(200, agent_settings::media_approval_hold(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-approvals", "media", "muted"]) => Ok((
-            http_result(204, agent_settings::media_muted(ctx, &body).await?),
+            http_result(204, agent_settings::media_muted(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-approvals", "media", "muted", "read"]) => Ok((
-            http_result(200, agent_settings::media_muted_read(ctx, &body).await?),
+            http_result(200, agent_settings::media_muted_read(ctx, body).await?),
             Vec::new(),
         )),
         // Routine check scripts (`routine-check-scripts-v1`): the list is
@@ -308,14 +312,14 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "routine-check-scripts"]) => Ok((
             http_result(
                 200,
-                agent_settings::routine_check_scripts(ctx, &body).await?,
+                agent_settings::routine_check_scripts(ctx, body).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "routine-check-scripts", "remove"]) => Ok((
             http_result(
                 200,
-                agent_settings::routine_check_script_remove(ctx, &body).await?,
+                agent_settings::routine_check_script_remove(ctx, body).await?,
             ),
             Vec::new(),
         )),
@@ -337,36 +341,38 @@ pub(super) async fn dispatch_part4(
             Err(agent_settings::direct_page_unavailable())
         }
         ("POST", ["v1", "admin", "providers", "accounts", "list"]) => Ok((
-            http_result(200, admin_lists::provider_accounts(ctx, &body).await?),
+            http_result(200, admin_lists::provider_accounts(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "accounts", "usage"]) => Ok((
-            http_result(200, admin_lists::provider_usage(ctx, &body).await?),
+            http_result(200, admin_lists::provider_usage(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         // Provider accounts (rest of the family): the reads answer the
         // codec's empty shape — this host has no accounts — and the flows
         // that need an account are an honest 400. None is an announced
         // capability. See src/provider_accounts.rs.
         ("POST", ["v1", "admin", "providers", "accounts", "models"]) => Ok((
-            http_result(200, provider_accounts::models(ctx, &body).await?),
+            http_result(200, provider_accounts::models(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "accounts", "pool"]) => Ok((
-            http_result(200, provider_accounts::pool_list(ctx, &body).await?),
+            http_result(200, provider_accounts::pool_list(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "accounts", "pool", "strategy"]) => Ok((
             http_result(
                 200,
-                provider_accounts::pool_strategy_list(ctx, &body).await?,
+                provider_accounts::pool_strategy_list(ctx, body).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "usage-reset", "list"]) => Ok((
-            http_result(200, provider_accounts::usage_reset_list(ctx, &body).await?),
+            http_result(200, provider_accounts::usage_reset_list(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         ("POST", ["v1", "admin", "providers", "accounts", "sign-in", "start"])
         | ("POST", ["v1", "admin", "providers", "accounts", "sign-in", "status"])
         | ("POST", ["v1", "admin", "providers", "accounts", "sign-in", "cancel"])
@@ -385,6 +391,7 @@ pub(super) async fn dispatch_part4(
         | ("POST", ["v1", "admin", "providers", "usage-reset", "consume"]) => {
             Err(provider_accounts::unavailable())
         }
+    } {
         // Sign-in relay (`sign-in-relay-v1`, `sign-in-relay-deep-link-v1`,
         // `provider-sign-in-relay-v2`): starting a relay flow needs a
         // relay engine — a callback listener, a browser for the authorize
@@ -420,6 +427,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "sign-out"]) => {
             Err(provider_accounts::sign_out_unavailable())
         }
+    } {
         // ACP registry (`acp-registry-v1`): no registry engine on this
         // host — no index to search, no downloader, no installer — so
         // every route, reads included, is an honest 400. Not an
@@ -437,7 +445,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "custom-harness-choice", "list"]) => Ok((
             http_result(
                 200,
-                custom_providers::list(ctx, &body, custom_providers::Variant::HarnessChoice)
+                custom_providers::list(ctx, body, custom_providers::Variant::HarnessChoice)
                     .await?,
             ),
             Vec::new(),
@@ -445,7 +453,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "custom-harness-choice", "save"]) => Ok((
             http_result(
                 200,
-                custom_providers::save(ctx, &body, custom_providers::Variant::HarnessChoice)
+                custom_providers::save(ctx, body, custom_providers::Variant::HarnessChoice)
                     .await?,
             ),
             Vec::new(),
@@ -453,7 +461,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "custom-harness-choice", "delete"]) => Ok((
             http_result(
                 200,
-                custom_providers::delete(ctx, &body, custom_providers::Variant::HarnessChoice)
+                custom_providers::delete(ctx, body, custom_providers::Variant::HarnessChoice)
                     .await?,
             ),
             Vec::new(),
@@ -461,7 +469,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "custom-harness-choice", "update"]) => Ok((
             http_result(
                 200,
-                custom_providers::update(ctx, &body, custom_providers::Variant::HarnessChoice)
+                custom_providers::update(ctx, body, custom_providers::Variant::HarnessChoice)
                     .await?,
             ),
             Vec::new(),
@@ -469,70 +477,71 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "custom-edit", "list"]) => Ok((
             http_result(
                 200,
-                custom_providers::list(ctx, &body, custom_providers::Variant::Edit).await?,
+                custom_providers::list(ctx, body, custom_providers::Variant::Edit).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "custom-edit", "save"]) => Ok((
             http_result(
                 200,
-                custom_providers::save(ctx, &body, custom_providers::Variant::Edit).await?,
+                custom_providers::save(ctx, body, custom_providers::Variant::Edit).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "custom-edit", "delete"]) => Ok((
             http_result(
                 200,
-                custom_providers::delete(ctx, &body, custom_providers::Variant::Edit).await?,
+                custom_providers::delete(ctx, body, custom_providers::Variant::Edit).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "custom-edit", "update"]) => Ok((
             http_result(
                 200,
-                custom_providers::update(ctx, &body, custom_providers::Variant::Edit).await?,
+                custom_providers::update(ctx, body, custom_providers::Variant::Edit).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "custom-harness", "list"]) => Ok((
             http_result(
                 200,
-                custom_providers::list(ctx, &body, custom_providers::Variant::Harness).await?,
+                custom_providers::list(ctx, body, custom_providers::Variant::Harness).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "custom-harness", "save"]) => Ok((
             http_result(
                 200,
-                custom_providers::save(ctx, &body, custom_providers::Variant::Harness).await?,
+                custom_providers::save(ctx, body, custom_providers::Variant::Harness).await?,
             ),
             Vec::new(),
         )),
+    } {
         ("POST", ["v1", "admin", "providers", "custom-harness", "delete"]) => Ok((
             http_result(
                 200,
-                custom_providers::delete(ctx, &body, custom_providers::Variant::Harness).await?,
+                custom_providers::delete(ctx, body, custom_providers::Variant::Harness).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "custom", "list"]) => Ok((
             http_result(
                 200,
-                custom_providers::list(ctx, &body, custom_providers::Variant::Plain).await?,
+                custom_providers::list(ctx, body, custom_providers::Variant::Plain).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "custom", "save"]) => Ok((
             http_result(
                 200,
-                custom_providers::save(ctx, &body, custom_providers::Variant::Plain).await?,
+                custom_providers::save(ctx, body, custom_providers::Variant::Plain).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "custom", "delete"]) => Ok((
             http_result(
                 200,
-                custom_providers::delete(ctx, &body, custom_providers::Variant::Plain).await?,
+                custom_providers::delete(ctx, body, custom_providers::Variant::Plain).await?,
             ),
             Vec::new(),
         )),
@@ -544,7 +553,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "api-key", "state"]) => Ok((
             http_result(
                 200,
-                provider_admin::api_key_state(ctx, &body, provider_admin::ApiKeyVersion::V1)
+                provider_admin::api_key_state(ctx, body, provider_admin::ApiKeyVersion::V1)
                     .await?,
             ),
             Vec::new(),
@@ -552,14 +561,14 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "api-key", "set"]) => Ok((
             http_result(
                 200,
-                provider_admin::api_key_set(ctx, &body, provider_admin::ApiKeyVersion::V1).await?,
+                provider_admin::api_key_set(ctx, body, provider_admin::ApiKeyVersion::V1).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "api-key", "clear"]) => Ok((
             http_result(
                 200,
-                provider_admin::api_key_clear(ctx, &body, provider_admin::ApiKeyVersion::V1)
+                provider_admin::api_key_clear(ctx, body, provider_admin::ApiKeyVersion::V1)
                     .await?,
             ),
             Vec::new(),
@@ -567,7 +576,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v5", "api-key", "state"]) => Ok((
             http_result(
                 200,
-                provider_admin::api_key_state(ctx, &body, provider_admin::ApiKeyVersion::V5)
+                provider_admin::api_key_state(ctx, body, provider_admin::ApiKeyVersion::V5)
                     .await?,
             ),
             Vec::new(),
@@ -575,14 +584,14 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v5", "api-key", "set"]) => Ok((
             http_result(
                 200,
-                provider_admin::api_key_set(ctx, &body, provider_admin::ApiKeyVersion::V5).await?,
+                provider_admin::api_key_set(ctx, body, provider_admin::ApiKeyVersion::V5).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "v5", "api-key", "clear"]) => Ok((
             http_result(
                 200,
-                provider_admin::api_key_clear(ctx, &body, provider_admin::ApiKeyVersion::V5)
+                provider_admin::api_key_clear(ctx, body, provider_admin::ApiKeyVersion::V5)
                     .await?,
             ),
             Vec::new(),
@@ -590,7 +599,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v8", "api-key", "state"]) => Ok((
             http_result(
                 200,
-                provider_admin::api_key_state(ctx, &body, provider_admin::ApiKeyVersion::V8)
+                provider_admin::api_key_state(ctx, body, provider_admin::ApiKeyVersion::V8)
                     .await?,
             ),
             Vec::new(),
@@ -598,14 +607,14 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v8", "api-key", "set"]) => Ok((
             http_result(
                 200,
-                provider_admin::api_key_set(ctx, &body, provider_admin::ApiKeyVersion::V8).await?,
+                provider_admin::api_key_set(ctx, body, provider_admin::ApiKeyVersion::V8).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "providers", "v8", "api-key", "clear"]) => Ok((
             http_result(
                 200,
-                provider_admin::api_key_clear(ctx, &body, provider_admin::ApiKeyVersion::V8)
+                provider_admin::api_key_clear(ctx, body, provider_admin::ApiKeyVersion::V8)
                     .await?,
             ),
             Vec::new(),
@@ -613,7 +622,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "runtimes", "status"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V1)
+                provider_admin::runtimes_status(ctx, body, provider_admin::RuntimesVersion::V1)
                     .await?,
             ),
             Vec::new(),
@@ -621,7 +630,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "runtimes", "cancel"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V1)
+                provider_admin::runtimes_cancel(ctx, body, provider_admin::RuntimesVersion::V1)
                     .await?,
             ),
             Vec::new(),
@@ -629,15 +638,16 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "runtimes", "check-updates"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V1)
+                provider_admin::runtimes_check(ctx, body, provider_admin::RuntimesVersion::V1)
                     .await?,
             ),
             Vec::new(),
         )),
+    } {
         ("POST", ["v1", "admin", "providers", "v2", "runtimes", "status"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V2)
+                provider_admin::runtimes_status(ctx, body, provider_admin::RuntimesVersion::V2)
                     .await?,
             ),
             Vec::new(),
@@ -645,7 +655,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v2", "runtimes", "cancel"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V2)
+                provider_admin::runtimes_cancel(ctx, body, provider_admin::RuntimesVersion::V2)
                     .await?,
             ),
             Vec::new(),
@@ -653,7 +663,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v2", "runtimes", "check-updates"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V2)
+                provider_admin::runtimes_check(ctx, body, provider_admin::RuntimesVersion::V2)
                     .await?,
             ),
             Vec::new(),
@@ -661,7 +671,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v4", "runtimes", "status"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V4)
+                provider_admin::runtimes_status(ctx, body, provider_admin::RuntimesVersion::V4)
                     .await?,
             ),
             Vec::new(),
@@ -669,7 +679,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v4", "runtimes", "cancel"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V4)
+                provider_admin::runtimes_cancel(ctx, body, provider_admin::RuntimesVersion::V4)
                     .await?,
             ),
             Vec::new(),
@@ -677,7 +687,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v4", "runtimes", "check-updates"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V4)
+                provider_admin::runtimes_check(ctx, body, provider_admin::RuntimesVersion::V4)
                     .await?,
             ),
             Vec::new(),
@@ -685,7 +695,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v5", "runtimes", "status"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V5)
+                provider_admin::runtimes_status(ctx, body, provider_admin::RuntimesVersion::V5)
                     .await?,
             ),
             Vec::new(),
@@ -693,7 +703,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v5", "runtimes", "cancel"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V5)
+                provider_admin::runtimes_cancel(ctx, body, provider_admin::RuntimesVersion::V5)
                     .await?,
             ),
             Vec::new(),
@@ -701,7 +711,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v5", "runtimes", "check-updates"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V5)
+                provider_admin::runtimes_check(ctx, body, provider_admin::RuntimesVersion::V5)
                     .await?,
             ),
             Vec::new(),
@@ -709,7 +719,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v8", "runtimes", "status"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_status(ctx, &body, provider_admin::RuntimesVersion::V8)
+                provider_admin::runtimes_status(ctx, body, provider_admin::RuntimesVersion::V8)
                     .await?,
             ),
             Vec::new(),
@@ -717,7 +727,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v8", "runtimes", "cancel"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_cancel(ctx, &body, provider_admin::RuntimesVersion::V8)
+                provider_admin::runtimes_cancel(ctx, body, provider_admin::RuntimesVersion::V8)
                     .await?,
             ),
             Vec::new(),
@@ -725,11 +735,12 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "admin", "providers", "v8", "runtimes", "check-updates"]) => Ok((
             http_result(
                 200,
-                provider_admin::runtimes_check(ctx, &body, provider_admin::RuntimesVersion::V8)
+                provider_admin::runtimes_check(ctx, body, provider_admin::RuntimesVersion::V8)
                     .await?,
             ),
             Vec::new(),
         )),
+    } {
         // Runtime downloads: this host never downloads a provider
         // runtime, so every version answers the same honest 400.
         ("POST", ["v1", "admin", "providers", "runtimes", "download"])
@@ -739,6 +750,7 @@ pub(super) async fn dispatch_part4(
         | ("POST", ["v1", "admin", "providers", "v8", "runtimes", "download"]) => {
             Err(provider_admin::download_unavailable())
         }
+    } {
         // Code-login: a browser sign-in flow does not work headless, so
         // every version and step answers the same honest 400.
         ("POST", ["v1", "admin", "providers", "code-login", "start"])
@@ -758,13 +770,14 @@ pub(super) async fn dispatch_part4(
             Err(provider_admin::code_login_unavailable())
         }
         ("POST", ["v1", "admin", "connectors", "messaging", "overview"]) => Ok((
-            http_result(200, admin_lists::messaging_overview(ctx, &body).await?),
+            http_result(200, admin_lists::messaging_overview(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "password-managers", "list"]) => Ok((
-            http_result(200, admin_lists::password_managers(ctx, &body).await?),
+            http_result(200, admin_lists::password_managers(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         // Password-manager flows (`password-managers-v1` connect/cancel/
         // disconnect): no password-manager integration on this host, so
         // every flow is an honest 400. Deliberately not announced.
@@ -784,6 +797,7 @@ pub(super) async fn dispatch_part4(
         | ("POST", ["v1", "admin", "vault", "v4", "list"]) => {
             Ok((http_result(200, vault::list()), Vec::new()))
         }
+    } {
         ("POST", ["v1", "admin", "vault", "save"])
         | ("POST", ["v1", "admin", "vault", "delete"])
         | ("POST", ["v1", "admin", "vault", "reveal"])
@@ -803,6 +817,7 @@ pub(super) async fn dispatch_part4(
         | ("POST", ["v1", "admin", "vault", "v4", "reset"])
         | ("POST", ["v1", "admin", "vault", "v4", "codes"])
         | ("POST", ["v1", "admin", "vault", "import"]) => Err(vault::unavailable()),
+    } {
         // Routine webhook secrets (`webhook-agent-secret-v1`,
         // `webhook-sender-secret-v1`): no webhook routines are stored on
         // this host, so both routes are honest 400s. Deliberately not
@@ -817,6 +832,7 @@ pub(super) async fn dispatch_part4(
         ("POST", ["v1", "browser-secrets", "respond-and-save"]) => {
             Err(secrets::browser_vault_unavailable())
         }
+    } {
         // Honest-400 zero-served capabilities (round 3, R3-A6, R3-A8,
         // R3-A9): no producer on this host, so every route is an
         // explicit 400 with the body never inspected. Deliberately not
@@ -841,6 +857,7 @@ pub(super) async fn dispatch_part4(
         | ("POST", ["v1", "admin", "near-wallet", "v1", "signature"]) => {
             Err(honest_400::near_wallet_unavailable())
         }
+    } {
         // Context compaction (`context-compact-v1`, announced):
         // host-side handoff rotation — `compact` parks a history
         // packet for the agent and drops the shared ACP session so the
@@ -849,11 +866,11 @@ pub(super) async fn dispatch_part4(
         // rotation only serves the main thread). Handlers, budgets and
         // documented divergences live in `rpc_shared.rs`.
         ("POST", ["v1", "agent-context", "compact"]) => Ok((
-            http_result(200, compact_agent_context(ctx, &body).await?),
+            http_result(200, compact_agent_context(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "agent-context", "compact-task"]) => Ok((
-            http_result(200, compact_task_context(ctx, &body).await?),
+            http_result(200, compact_task_context(ctx, body).await?),
             Vec::new(),
         )),
         // Host key rotation (`host-key-rotation-v1`, 1 route): no keystore
@@ -878,7 +895,7 @@ pub(super) async fn dispatch_part4(
         // `mcp-servers-v1` + `mcp-many-servers-v1` announced).
         // See src/host_surface.rs.
         ("GET", ["v1", "analytics"]) => Ok((
-            http_result(200, host_analytics::analytics(ctx, &body, &query).await?),
+            http_result(200, host_analytics::analytics(ctx, body, query).await?),
             Vec::new(),
         )),
         // Per-agent analytics: the same real aggregation as
@@ -895,7 +912,7 @@ pub(super) async fn dispatch_part4(
                 .collect();
             q.insert(0, ("agentId".to_string(), agent_id.to_string()));
             Ok((
-                http_result(200, host_analytics::analytics(ctx, &body, &q).await?),
+                http_result(200, host_analytics::analytics(ctx, body, &q).await?),
                 Vec::new(),
             ))
         }
@@ -904,23 +921,23 @@ pub(super) async fn dispatch_part4(
         // the config and counts tools. Announced as `mcp-servers-v1` and
         // `mcp-many-servers-v1` (limit 100). See src/mcp_servers.rs.
         ("GET", ["v1", "mcp-servers"]) => Ok((
-            http_result(200, mcp_servers::list(ctx, &body).await?),
+            http_result(200, mcp_servers::list(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "mcp-servers", "save"]) => Ok((
-            http_result(200, mcp_servers::save(ctx, &body).await?),
+            http_result(200, mcp_servers::save(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "mcp-servers", "delete"]) => Ok((
-            http_result(200, mcp_servers::delete(ctx, &body).await?),
+            http_result(200, mcp_servers::delete(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "mcp-servers", "toggle"]) => Ok((
-            http_result(200, mcp_servers::toggle(ctx, &body).await?),
+            http_result(200, mcp_servers::toggle(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "mcp-servers", "test"]) => Ok((
-            http_result(200, mcp_servers::test(ctx, &body).await?),
+            http_result(200, mcp_servers::test(ctx, body).await?),
             Vec::new(),
         )),
         // MCP sign-in (`mcp-sign-in-v1.ts`): the reads answer the empty
@@ -928,11 +945,11 @@ pub(super) async fn dispatch_part4(
         // honest 400 — sign-in needs a browser this host has none of.
         // Not an announced capability.
         ("POST", ["v1", "admin", "mcp-servers", "sign-ins"]) => Ok((
-            http_result(200, mcp_servers::sign_ins_list(ctx, &body).await?),
+            http_result(200, mcp_servers::sign_ins_list(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "mcp-servers", "sign-out"]) => Ok((
-            http_result(200, mcp_servers::sign_out(ctx, &body).await?),
+            http_result(200, mcp_servers::sign_out(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "mcp-servers", "sign-in", "start"])
@@ -940,6 +957,7 @@ pub(super) async fn dispatch_part4(
         | ("POST", ["v1", "admin", "mcp-servers", "sign-in", "cancel"]) => {
             Err(mcp_servers::sign_in_unavailable())
         }
+    } {
         // MCP sign-in app (`mcp-sign-in-app-v1`): the per-server OAuth
         // app credentials (redirect URL, client id/secret, scope). No
         // OAuth flow and no app store on this host, so all three routes
@@ -952,32 +970,32 @@ pub(super) async fn dispatch_part4(
             Err(mcp_servers::sign_in_app_unavailable())
         }
         ("POST", ["v1", "host", "personality"]) => Ok((
-            http_result(200, host_surface::personality(ctx, &body).await?),
+            http_result(200, host_surface::personality(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "client", "focus"]) => Ok((
-            http_result(200, host_surface::client_focus(ctx, &body).await?),
+            http_result(200, host_surface::client_focus(ctx, body).await?),
             Vec::new(),
         )),
         // Host admin appearance (`host-appearance-v1`): the app sets the
         // server appearance; the value is stored in a settings section.
         // See src/host_admin.rs.
         ("POST", ["v1", "admin", "host", "appearance"]) => Ok((
-            http_result(200, host_admin::appearance(ctx, &body).await?),
+            http_result(200, host_admin::appearance(ctx, body).await?),
             Vec::new(),
         )),
         // Host admin personality update (`host-personality-v1`): the app
         // sets the response style; the settings route above reads the same
         // section. See src/host_admin.rs.
         ("POST", ["v1", "admin", "host", "personality", "update"]) => Ok((
-            http_result(200, host_admin::personality_update(ctx, &body).await?),
+            http_result(200, host_admin::personality_update(ctx, body).await?),
             Vec::new(),
         )),
         // Host admin identity (`host-admin-v1`): the app sets the server
         // name and logo; the values are merged into a settings section.
         // See src/host_admin.rs.
         ("POST", ["v1", "admin", "host", "identity"]) => Ok((
-            http_result(200, host_admin::identity(ctx, &body).await?),
+            http_result(200, host_admin::identity(ctx, body).await?),
             Vec::new(),
         )),
         // Remote chat content (`remote-chat-content-v1`): the `{enabled}`
@@ -985,13 +1003,13 @@ pub(super) async fn dispatch_part4(
         // Announced — both routes of the codec are served.
         // See src/host_admin.rs.
         ("POST", ["v1", "host", "remote-chat-content"]) => Ok((
-            http_result(200, host_admin::remote_chat_content(ctx, &body).await?),
+            http_result(200, host_admin::remote_chat_content(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "host", "remote-chat-content", "update"]) => Ok((
             http_result(
                 200,
-                host_admin::remote_chat_content_update(ctx, &body).await?,
+                host_admin::remote_chat_content_update(ctx, body).await?,
             ),
             Vec::new(),
         )),
@@ -1002,38 +1020,39 @@ pub(super) async fn dispatch_part4(
         // content above. Announced — both routes of each codec are
         // served. See src/round3_real_caps.rs.
         ("POST", ["v1", "admin", "host", "browsing-memory"]) => Ok((
-            http_result(200, round3_real_caps::browsing_memory(ctx, &body).await?),
+            http_result(200, round3_real_caps::browsing_memory(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "host", "browsing-memory", "update"]) => Ok((
             http_result(
                 200,
-                round3_real_caps::browsing_memory_update(ctx, &body).await?,
+                round3_real_caps::browsing_memory_update(ctx, body).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "host", "memory-review"]) => Ok((
-            http_result(200, round3_real_caps::memory_review(ctx, &body).await?),
+            http_result(200, round3_real_caps::memory_review(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "host", "memory-review", "update"]) => Ok((
             http_result(
                 200,
-                round3_real_caps::memory_review_update(ctx, &body).await?,
+                round3_real_caps::memory_review_update(ctx, body).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "host", "claude-user-setup"]) => Ok((
-            http_result(200, round3_real_caps::claude_user_setup(ctx, &body).await?),
+            http_result(200, round3_real_caps::claude_user_setup(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "host", "claude-user-setup", "update"]) => Ok((
             http_result(
                 200,
-                round3_real_caps::claude_user_setup_update(ctx, &body).await?,
+                round3_real_caps::claude_user_setup_update(ctx, body).await?,
             ),
             Vec::new(),
         )),
+    } {
         // Round-3 real capabilities (R3-A4–R3-A5): `shared-tables`
         // list is the true empty and delete is always 409 (no tables
         // producer exists), and `feedback-withdraw` answers the exact
@@ -1041,18 +1060,18 @@ pub(super) async fn dispatch_part4(
         // unknown one). Announced — every route of both codecs is
         // served. See src/round3_real_caps.rs.
         ("POST", ["v1", "admin", "shared-tables", "list"]) => Ok((
-            http_result(200, round3_real_caps::shared_tables_list(ctx, &body).await?),
+            http_result(200, round3_real_caps::shared_tables_list(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "admin", "shared-tables", "delete"]) => Ok((
             http_result(
                 200,
-                round3_real_caps::shared_tables_delete(ctx, &body).await?,
+                round3_real_caps::shared_tables_delete(ctx, body).await?,
             ),
             Vec::new(),
         )),
         ("POST", ["v1", "feedback", "withdraw"]) => Ok((
-            http_result(200, round3_real_caps::feedback_withdraw(ctx, &body).await?),
+            http_result(200, round3_real_caps::feedback_withdraw(ctx, body).await?),
             Vec::new(),
         )),
         // Instance transfer (`instance-transfer-v1`): the summary and
@@ -1065,11 +1084,11 @@ pub(super) async fn dispatch_part4(
         // routes keep the fallback 400. Served but not announced,
         // like notification rules. See src/instance_transfer.rs.
         ("POST", ["v1", "instance-transfer", "summary"]) => Ok((
-            http_result(200, instance_transfer::summary(ctx, &body).await?),
+            http_result(200, instance_transfer::summary(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "instance-transfer", "export"]) => {
-            instance_transfer::export(ctx, &body, request_id).await
+            instance_transfer::export(ctx, body, request_id).await
         }
         // Event routines (`events-v1`): honest 400s — this host has no
         // events service (no webhook-triggered routine store, no webhook
@@ -1101,9 +1120,10 @@ pub(super) async fn dispatch_part4(
         // Announced — the codec's only route is served.
         // See src/server_audit.rs.
         ("POST", ["v1", "admin", "host", "audit"]) => Ok((
-            http_result(200, server_audit::read(ctx, &body).await?),
+            http_result(200, server_audit::read(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         // Host voice model (`host-voice-model-v1`): the settings snapshot
         // is real (every local model is `missing` — this host has no voice
         // engine and no model files); `change` is an honest 400 because no
@@ -1121,7 +1141,7 @@ pub(super) async fn dispatch_part4(
         // exit + resurrection is untested on a device. See
         // src/host_lifecycle.rs.
         ("POST", ["v1", "admin", "host", "restart"]) => Ok((
-            http_result(200, host_lifecycle::restart(ctx, &body).await?),
+            http_result(200, host_lifecycle::restart(ctx, body).await?),
             Vec::new(),
         )),
         // Server safe-mode reason (`server-safe-mode-v1`): the reason the
@@ -1132,14 +1152,14 @@ pub(super) async fn dispatch_part4(
         // would claim a feature that cannot fire.
         // See src/host_lifecycle.rs.
         ("GET" | "POST", ["v1", "server", "safe-mode"]) => Ok((
-            http_result(200, host_lifecycle::safe_mode_reason(ctx, &body).await?),
+            http_result(200, host_lifecycle::safe_mode_reason(ctx, body).await?),
             Vec::new(),
         )),
         // Workspace directory (`workspace-directory-v1`): one directory
         // listing of the agent workspace (the host workdir). Announced.
         // See src/host_files.rs.
         ("POST", ["v1", "workspace-directory"]) => Ok((
-            http_result(200, host_files::workspace_directory(ctx, &body).await?),
+            http_result(200, host_files::workspace_directory(ctx, body).await?),
             Vec::new(),
         )),
         // Hosted sites (`hosted-sites-v1`): the list is the honest empty
@@ -1147,13 +1167,14 @@ pub(super) async fn dispatch_part4(
         // Deliberately not announced — the sites live on the central
         // service, which this host cannot reach. See src/host_files.rs.
         ("POST", ["v1", "hosted-sites", "list"]) => Ok((
-            http_result(200, host_files::hosted_sites_list(ctx, &body).await?),
+            http_result(200, host_files::hosted_sites_list(ctx, body).await?),
             Vec::new(),
         )),
         ("POST", ["v1", "hosted-sites", "delete"]) => Ok((
-            http_result(200, host_files::hosted_sites_remove(ctx, &body).await?),
+            http_result(200, host_files::hosted_sites_remove(ctx, body).await?),
             Vec::new(),
         )),
+    } {
         // Connector reads (round 3, R3-B1): the Bun headless host has no
         // connector subsystem at all, so its guard answers 400
         // `error.team.connectorsUnsupported` for every connector route —
@@ -1180,6 +1201,7 @@ pub(super) async fn dispatch_part4(
         | ("POST", ["v1", "admin", "connectors", "discord", "roles"]) => {
             Err(connectors::connectors_unavailable())
         }
+    } {
         // Connector flows (`whatsapp-connector-v1` link/connect/disconnect/
         // reconnect/enabled/orchestrator/senders/requests/own-number and
         // the four per-number updates, `connectors-v1` github connect/
@@ -1206,6 +1228,7 @@ pub(super) async fn dispatch_part4(
         | ("POST", ["v1", "admin", "connectors", "whatsapp", "working-message", "update"]) => {
             Err(connectors::whatsapp_unavailable())
         }
+    } {
         ("POST", ["v1", "admin", "connectors", "github", "connect"])
         | ("POST", ["v1", "admin", "connectors", "github", "cancel"])
         | ("POST", ["v1", "admin", "connectors", "github", "disconnect"]) => {
@@ -1230,8 +1253,6 @@ pub(super) async fn dispatch_part4(
         | ("POST", ["v1", "admin", "connectors", "onepassword", "disconnect"]) => {
             Err(connectors::onepassword_unavailable())
         }
-        _ => Err(RpcError::unsupported(
-            "route not supported by the Rust host yet",
-        )),
+    }
     }
 }

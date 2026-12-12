@@ -568,6 +568,10 @@ pub async fn compact_availability(_ctx: &Ctx, body: &Value) -> Result<Value, Rpc
 mod tests {
     use super::*;
     use openbot_core::acp::Acp;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     fn scratch(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_uuid()));

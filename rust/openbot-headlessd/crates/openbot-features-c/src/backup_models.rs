@@ -395,6 +395,7 @@ pub fn effective_backup_context(
 mod tests {
     use super::*;
     use openbot_core::files::Store as FilesStore;
+    use std::sync::Arc;
 
     fn test_ctx(dir: &Path) -> Ctx {
         Ctx {
