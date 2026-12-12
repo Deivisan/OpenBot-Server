@@ -269,12 +269,17 @@ config symlink, so:
 
 Do **not** install the 0.0.5 module ZIP. Its `versionCode=5` is lower than the
 installed `10`. The new watchdog was validated on the PC with a fake controller;
-if you want to test it on the phone, back up
-`/data/adb/modules/OpenBot/bin/watchdog.sh`, copy only that script from the ZIP
-(`unzip -p openbot-module-0.0.5.zip bin/watchdog.sh`), run it with
-`OPENBOT_MODULE_STATE=/var/lib/openbot/astra-watchdog-state` and a **test**
-controller, then restore the original. Do not replace `service.sh` or the whole
-module on this production phone.
+the installed one is **not running** (`watchdog.pid` is NULs). If you want T4,
+start the installed script explicitly:
+
+```sh
+nsenter -t 1 -m -- sh -c 'setsid nohup sh /data/adb/modules/OpenBot/bin/watchdog.sh >/dev/null 2>&1 &'
+sleep 1
+nsenter -t 1 -m -- sh -c 'cat /data/adb/openbot/watchdog.pid; ps -ef | grep watchdog.sh | grep -v grep'
+```
+
+If it does not stay up, record the failure and mark T4 UNVERIFIED. Do not
+replace `service.sh` or the whole module on this production phone.
 
 ## Test matrix (report PASS / PARTIAL / UNVERIFIED with command output)
 
