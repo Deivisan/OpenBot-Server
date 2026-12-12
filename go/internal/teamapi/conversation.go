@@ -21,7 +21,28 @@ const pageColumns = "message_id, turn_id, author, status, created_at, ordinal, g
 
 // readVisibleFilter is the unread filter: like the page filter but only
 // assistant/agent authors and no commentary rows.
-const readVisibleFilter = "author IN ('assistant', 'agent') AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought' AND COALESCE(json_extract(message_json, '$.text'), '') <> '' AND COALESCE(item_type, '') != 'commentary'"
+// readVisibleFilter mirrors the Bun UNREAD_FILTER
+// (conversation-read-store.ts): only assistant/agent rows, minus the
+// item types and prefixes the app's read boundary ignores
+// (itemTypeCountsAsUnread). The routine prompt/quiet answer, plan,
+// subagents, markers and other event rows never count as unread; a
+// count that included them left a dot the app could not clear.
+const readVisibleFilter = `author IN ('assistant', 'agent')
+	AND message_id NOT LIKE '%:thought:%' AND message_id NOT LIKE '%:thought'
+	AND COALESCE(json_extract(message_json, '$.text'), '') <> ''
+	AND COALESCE(item_type, '') NOT IN (
+		'commentary', 'plan', 'subagents', 'memory-changes', 'plan-continuation',
+		'no-answer-notice', 'instructions-change', 'routine_quiet_answer',
+		'agent_attachment', 'agent-exchange', 'context-reset')
+	AND COALESCE(item_type, '') NOT LIKE 'visual-reply:%'
+	AND COALESCE(item_type, '') NOT LIKE 'skill-event:%'
+	AND COALESCE(item_type, '') NOT LIKE 'routine-event:%'
+	AND COALESCE(item_type, '') NOT LIKE 'routine-run-event:%'
+	AND COALESCE(item_type, '') NOT LIKE 'hosted-site-event:%'
+	AND COALESCE(item_type, '') NOT LIKE 'marketplace-suggestion:%'
+	AND COALESCE(item_type, '') NOT LIKE 'setting-link:%'
+	AND COALESCE(item_type, '') NOT LIKE 'model-switch:%'
+	AND COALESCE(item_type, '') NOT LIKE 'sign-in-failure:%'`
 
 // pageOrderKey is the 7-component order key, ascending.
 const pageOrderKey = "COALESCE(group_start, created_at), COALESCE(group_first, ordinal), COALESCE(group_id, ''), COALESCE(turn_rank, 0), created_at, ordinal, message_id"

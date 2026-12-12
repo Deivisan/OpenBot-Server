@@ -534,3 +534,47 @@ func TestUpdateAgentPreview(t *testing.T) {
 		t.Fatalf("unknown agent error = %v, want ErrAgentNotFound", err)
 	}
 }
+
+func TestReadStateIgnoresMarkersAndQuietAnswers(t *testing.T) {
+	s, db := sqlStoreFixture(t)
+	ctx := context.Background()
+	if _, err := s.MarkRead(ctx, "th1", "th1", "m3"); err != nil {
+		t.Fatalf("MarkRead: %v", err)
+	}
+	insert := func(id, author, itemType, text, createdAt string, ordinal int64) {
+		t.Helper()
+		msg, _ := json.Marshal(map[string]any{"text": text})
+		item := "NULL"
+		args := []any{id, author, createdAt, ordinal, string(msg)}
+		if itemType != "" {
+			item = "?"
+			args = append(args, itemType)
+		}
+		query := `INSERT INTO projection_thread_messages
+			(message_id, thread_id, turn_id, author, status, created_at, ordinal, message_json, item_type, last_event_sequence)
+			VALUES (?, 'th1', NULL, ?, 'completed', ?, ?, ?, ` + item + `, 0)`
+		if _, err := db.Exec(ctx, query, args...); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+	insert("r-prompt", "user", "routine", "routine instruction", "2026-12-08T00:03:00Z", 4)
+	insert("r-answer", "assistant", "routine_quiet_answer", "quiet answer", "2026-12-08T00:04:00Z", 5)
+	insert("r-event", "system", "routine-run-event:succeeded:routine-1:run-1", "Routine", "2026-12-08T00:05:00Z", 6)
+	insert("r-plan", "assistant", "plan", "plan", "2026-12-08T00:06:00Z", 7)
+	insert("r-commentary", "assistant", "commentary", "thinking", "2026-12-08T00:07:00Z", 8)
+	state, err := s.ReadState(ctx, "th1", "th1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.UnreadCount != 0 {
+		t.Fatalf("unread = %d, want 0 (markers and quiet answers never count)", state.UnreadCount)
+	}
+	insert("r-final", "assistant", "", "the real answer", "2026-12-08T00:08:00Z", 9)
+	state, err = s.ReadState(ctx, "th1", "th1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.UnreadCount != 1 {
+		t.Fatalf("unread = %d, want 1 after a real answer", state.UnreadCount)
+	}
+}
