@@ -157,7 +157,8 @@ async fn reactions_and_message_delete_write_the_projection() {
         )
         .await,
     );
-    assert_eq!(reacted["result"]["status"], 200, "{reacted}");
+    assert_eq!(reacted["result"]["status"], 204, "{reacted}");
+    assert_eq!(reacted["result"]["body"], Value::Null, "{reacted}");
     let read = db_query(
             &dir,
             "SELECT json_extract(message_json,'$.reaction.emoji') FROM projection_thread_messages WHERE message_id='m-1';",
@@ -642,7 +643,7 @@ async fn queue_routes_enqueue_edit_steer_reorder_and_cancel() {
             )
             .await,
         );
-    assert_eq!(updated["result"]["status"], 200, "{updated}");
+    assert_eq!(updated["result"]["status"], 204, "{updated}");
 
     // queue/edit: begin holds the entry, a stale editId is refused,
     // save applies the text and closes the session.
@@ -739,7 +740,7 @@ async fn queue_routes_enqueue_edit_steer_reorder_and_cancel() {
         )
         .await,
     );
-    assert_eq!(steered["result"]["status"], 200, "{steered}");
+    assert_eq!(steered["result"]["status"], 204, "{steered}");
     let after_steer = openbot_queue::queue::snapshot(&agent).await;
     assert_eq!(after_steer["deliveries"][0]["id"], second_id);
 
@@ -756,7 +757,7 @@ async fn queue_routes_enqueue_edit_steer_reorder_and_cancel() {
         )
         .await,
     );
-    assert_eq!(reordered["result"]["status"], 200, "{reordered}");
+    assert_eq!(reordered["result"]["status"], 204, "{reordered}");
     let after_reorder = openbot_queue::queue::snapshot(&agent).await;
     assert_eq!(after_reorder["deliveries"][0]["id"], first_id);
     assert_eq!(after_reorder["deliveries"][1]["id"], second_id);
@@ -775,7 +776,7 @@ async fn queue_routes_enqueue_edit_steer_reorder_and_cancel() {
         )
         .await,
     );
-    assert_eq!(cancelled["result"]["status"], 200, "{cancelled}");
+    assert_eq!(cancelled["result"]["status"], 204, "{cancelled}");
     let missing = only_rpc_frame(
         &handle_text(
             &ctx,

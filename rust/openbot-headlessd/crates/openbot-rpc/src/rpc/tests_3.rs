@@ -1448,9 +1448,10 @@ async fn interrupt_targets_only_the_named_agent_scope() {
         )
         .await,
     );
-    assert_eq!(frame["result"]["status"], 200, "{frame}");
-    assert_eq!(frame["result"]["body"]["ok"], true, "{frame}");
-    assert_eq!(frame["result"]["body"]["cancelled"], false, "{frame}");
+    // Bun `empty(204)`: a JSON body here failed the app's response
+    // projection and killed the peer.
+    assert_eq!(frame["result"]["status"], 204, "{frame}");
+    assert_eq!(frame["result"]["body"], Value::Null, "{frame}");
 
     let bad_thread = only_rpc_frame(
         &handle_text(
