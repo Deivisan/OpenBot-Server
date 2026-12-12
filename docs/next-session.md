@@ -14,6 +14,13 @@ Histórico da sessão: [`debug-session-2026-12-09.md`](debug-session-2026-12-09.
 - B10 fixed in the same session: the agents list preview now updates after
   every main-chat turn (Bun parity), verified on the virtual display
   (`PREVIEW VD 789`, `agents-changed` before `turn-completed`).
+- B13 follow-up (2026-12-12 11:30): the first quiet fix still leaked
+  narration because a late tool_call_update wiped the tracker; now only a
+  tool start/in-progress opens a segment and completions are ignored.
+  Proven against the real provider on a temp copy of the device DB (quiet
+  answer persisted as "RESULTADO: ok" while the model narrated first);
+  binary `14712d04b0de` is live. Next scheduled routine should be the
+  final confirmation.
 - B12/B13 fixed (2026-12-12 10:30): unread counts now mirror the app's
   read boundary (routine/quiet/plan rows never keep a dot), and the six
   legacy plain routine prompts were stamped on startup so the Mensageiro

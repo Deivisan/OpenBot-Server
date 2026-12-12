@@ -94,8 +94,20 @@ arquivos e próximo passo.
   última tool call (`finalTextTracker`, `LastFinalText`) e o turno quiet
   persiste só a resposta final (`TestQuietRoutineKeepsOnlyTheFinalAnswer`).
   O texto já gravado em respostas quiet antigas não é reescrito; novas
-  rodadas saem limpas. Testes verdes; falta observar uma rotina agendada
-  real (a próxima execução diária).
+  rodadas saem limpas. **Seguimento (2026-12-12, `4d47e9e`, pós-deploy do
+  primeiro fix):** a rotina das 11:00 do aparelho AINDA gravou a narração
+  ("I'll start by checking the helper script…"). Causa: o tracker zerava o
+  texto final em **qualquer** frame de tool — e um `tool_call_update`
+  tardio (completion emitida depois do texto da resposta) apagava o
+  relatório e o fallback repunha o texto completo. O tracker agora guarda
+  os segmentos de texto e só abre segmento novo em `tool_call` (start) ou
+  update `pending`/`in_progress`; completion/failed tardios são ignorados.
+  Provado num host separado sobre **cópia** do DB do aparelho, com o
+  provider real: prompt que narra ("Vou executar o comando agora."), roda
+  `printf ok` na shell e responde "RESULTADO: ok" gravou como quiet answer
+  só `RESULTADO: ok`. Testes: `TestFinalTextTracker` (inclui update tardio
+  e update in-progress) e `TestQuietRoutineKeepsOnlyTheFinalAnswer` com
+  stub que emite completion depois da resposta.
 - **B10 — resumo do último turno não atualiza na lista de agentes** (2026-12-12,
   `9acfaeb`): o host Go nunca gravava o `preview` do `agent_json`; a lista
   mostrava o último texto escrito pelo Bun (9/dez). Bun atualiza em
