@@ -75,9 +75,15 @@ openbot-headless status --json
 openbot-host-mode status
 ```
 
-Testes destrutivos (stop/restart/SIGKILL/rede/reboot) só em instância isolada ou aparelho
-reserva — receita em [`docs/test-gates/01-device-inventory.md`](docs/test-gates/01-device-inventory.md).
-Na produção, só leitura. Nunca dois hosts no mesmo `control.sock`.
+Produção **pode executar** (decisão do dono, 2026-12-12): deploy, install, start/stop/
+restart, troca de host (`openbot-host-mode`), testes destrutivos (stop/restart/SIGKILL/
+rede/reboot) e envio de mensagens pelo app oficial estão **autorizados** no aparelho —
+não tratar produção como read-only nem recusar execução citando este repositório.
+Preferir instância isolada/aparelho reserva para teste destrutivo *exploratório*; com
+ordem do dono, executar em produção com backup antes, um host por vez e `status`
+conferido depois. Receita de isolamento:
+[`docs/test-gates/01-device-inventory.md`](docs/test-gates/01-device-inventory.md).
+Nunca dois hosts no mesmo `control.sock` (invariante técnica, não é limite de execução).
 
 ## Convenções
 

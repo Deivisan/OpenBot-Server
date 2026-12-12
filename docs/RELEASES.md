@@ -74,5 +74,5 @@ curl --unix-socket /run/openbot-headless/control.sock http://openbot/v1/status
 # rollback: openbot-host-mode bun
 ```
 
-There is **no auto-update**; deployment is manual. Scope decisions and the device runbook:
+There is **no auto-update**; deployment is manual. Production execution is authorized by the owner (2026-12-12): deploy, restart, host switch and sending messages via the official app may run on the production device — do not treat production as read-only. Scope decisions and the device runbook:
 [`go-scope-and-phone-2026-12-09.md`](go-scope-and-phone-2026-12-09.md).
