@@ -45,6 +45,19 @@ Instalação hoje:
 O projeto é novo (criado em 2026-12-10, branch padrão `dev`), então **pin de
 commit** é obrigatório em qualquer uso sério.
 
+Neste repo o CLI já está preparado em `tools/tear/`:
+
+```sh
+cd tools/tear
+bun install
+bunx tear --help
+bunx tear doctor
+```
+
+`tear doctor` passou neste aparelho (linux/aarch64; cargo, rustc, bun, node e
+ffmpeg presentes; Swift é opcional e não está instalado). Para imprimir a
+skill de agente do Tear: `bunx tear skill`.
+
 ## Ele clica nas coisas?
 
 Depende do host:

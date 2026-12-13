@@ -34,6 +34,21 @@ crate. It is an **opt-in development tool**, not part of
 `tear-pbt` from a pinned Tear commit, so normal builds stay offline and
 unaffected.
 
+## Run the CLI
+
+`tools/tear/package.json` pins the npm package (`@anomaly/tear` 0.3.1):
+
+```sh
+cd tools/tear
+bun install
+bunx tear --help
+bunx tear doctor
+```
+
+`tear doctor` passed on this device (linux/aarch64; cargo, rustc, bun, node and
+ffmpeg present; Swift is optional and absent). `bunx tear skill` prints the
+agent skill.
+
 ## Run the pilot
 
 Compile it on the build host (DeiviHome); the phone is not the default Cargo
