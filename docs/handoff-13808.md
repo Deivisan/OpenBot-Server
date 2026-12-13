@@ -9,16 +9,19 @@ Prompt for a fresh session:
 
 Status: the reply comment was already posted on 2026-12-13:
 <https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7663239629>.
-Do not post again. The design issue is **not** open yet — it comes after the
-measurements.
+Do not post again. The design issue is **open**: #30266
+(<https://github.com/nightly-labs/openbot/issues/30266>, posted 2026-12-13).
 
-Status update (2026-12-13, measurements done): the table, method and the
-350/212 MB + 11/1% reconciliation are in
+Status update (2026-12-13, measurements done and posted): the table, method and
+the 350/212 MB + 11/1% reconciliation are in
 [`upstream-13808-measurements.md`](upstream-13808-measurements.md); the design
-issue draft is [`upstream-13808-issue-draft.md`](upstream-13808-issue-draft.md)
-and the #13807/#13808/number correction drafts are in
-[`upstream-13808-drafts.md`](upstream-13808-drafts.md). Nothing was posted.
-Production was restored (Rust host on, `selftest` 7/7, app peer back).
+issue body is archived in
+[`upstream-13808-issue-draft.md`](upstream-13808-issue-draft.md) and the
+#13807/#13808/number correction drafts are in
+[`upstream-13808-drafts.md`](upstream-13808-drafts.md). #13807 was commented
+(proposal to close as completed, still open); #13808 was commented and closed
+as superseded. Production was restored (Rust host on, `selftest` 7/7, app
+peer back).
 
 ## Context (what already happened)
 

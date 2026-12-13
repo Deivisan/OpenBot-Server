@@ -1,11 +1,17 @@
 # #13807 / #13808 — rascunhos de correção (não postados)
 
-Status: **rascunhos**. Nada aqui pode ser postado, editado ou fechado no GitHub
-sem autorização explícita do dono. Ordem sugerida de postagem está no fim.
+Status: **posted** on 2026-12-13 (owner-authorized): issue
+<https://github.com/nightly-labs/openbot/issues/30266>, comment on #13807
+(<https://github.com/nightly-labs/openbot/issues/13807#issuecomment-7673739963>),
+comment on #13808 and the PR closed as superseded
+(<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7673740482>).
+The #13807 issue remains open; the number-correction texts below remain local
+drafts unless the owner asks to post them.
 
-Contexto: o comentário-resposta do #13808 já foi postado em 2026-12-13
+Contexto: o comentário-resposta do #13808 foi postado em 2026-12-13
 (<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7663239629>).
-Não postar de novo. A issue de design ainda não existe; ela vem primeiro.
+Não republicar. A issue de design foi postada em 2026-12-13 como #30266; o
+#13808 foi fechado como superseded, o #13807 segue aberto.
 
 ## 1. Comentário para #13807 (issue — renderer em host de servidor)
 
@@ -150,15 +156,18 @@ time") — não cita número, então **não precisa de correção**. Se quiserem
 número no release note, usar: "saves about 212 MB of app-tree RSS at p50
 (0.75.0, renderer loaded vs skipped)". Não usar 350 MB como economia.
 
-## 4. Checklist de postagem (somente com aprovação do dono)
+## 4. Estado da postagem (2026-12-13)
 
-1. Dono aprova o texto da issue de design
-   ([`upstream-13808-issue-draft.md`](upstream-13808-issue-draft.md)).
-2. Postar a issue; pedir o label `approved` (regra do `CONTRIBUTING.md`:
-   feature nova / dependência nova / refactor grande exige issue aprovada).
-3. Comentar no #13807 linkando a issue e propor fechar como completed.
-4. Comentar no #13808 com o plano de split (texto acima, com o número da
-   issue); fechar como superseded **só depois** que a issue existir.
-5. Se o dono quiser, publicar o doc de medições (ou colar a tabela na issue).
-6. Não republicar o comentário de 2026-12-13; se a issue contradizer algum
-   número dele, uma única nota de correção com link para o doc resolve.
+1. ✅ Issue de design publicada: #30266
+   (<https://github.com/nightly-labs/openbot/issues/30266>); o label `approved`
+   é decisão do maintainer.
+2. ✅ #13807 comentado com o link e a proposta de fechar como completed
+   (<https://github.com/nightly-labs/openbot/issues/13807#issuecomment-7673739963>);
+   o issue segue **aberto** — fechar é decisão do dono/maintainer.
+3. ✅ #13808 comentado com o plano de split e **fechado como superseded**
+   (<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7673740482>).
+4. ⏳ Se o maintainer pedir, publicar o doc de medições (gist/comentário); o
+   corpo da issue já é autossuficiente.
+5. ✅ Não republicar o comentário de 2026-12-13; nenhuma correção de número foi
+   postada ainda (se contradizer o comentário antigo, uma nota única com link
+   para o doc resolve).

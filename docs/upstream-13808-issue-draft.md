@@ -1,10 +1,9 @@
 # Draft — design issue: an opt-in headless host runtime for servers
 
-Status: **draft, not posted.** The owner posts or authorizes it. Ask for the
-`approved` label per `CONTRIBUTING.md` (new feature / large change / new
-dependencies). Full method and raw values live in a separate local note
-(`upstream-13808-measurements.md`); the tables below are self-contained and the
-note can be published as a comment or gist if wanted.
+Status: **posted upstream** on 2026-12-13 as
+<https://github.com/nightly-labs/openbot/issues/30266>. This file is the
+archived copy of the body that was published; the `approved` label is the
+maintainer's call.
 
 Suggested title: **Server hosts: an opt-in headless runtime package (measured
 against #24120)**
