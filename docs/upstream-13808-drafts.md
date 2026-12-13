@@ -1,7 +1,7 @@
 # #13807 / #13808 — rascunhos de correção (não postados)
 
 Status: **posted** on 2026-12-13 (owner-authorized): issue
-<https://github.com/nightly-labs/openbot/issues/30266>, comment on #13807
+<https://github.com/nightly-labs/openbot/issues/30269>, comment on #13807
 (<https://github.com/nightly-labs/openbot/issues/13807#issuecomment-7673739963>),
 comment on #13808 and the PR closed as superseded
 (<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7673740482>).
@@ -159,7 +159,7 @@ número no release note, usar: "saves about 212 MB of app-tree RSS at p50
 ## 4. Estado da postagem (2026-12-13)
 
 1. ✅ Issue de design publicada: #30269
-   (<https://github.com/nightly-labs/openbot/issues/30266>); o label `approved`
+   (<https://github.com/nightly-labs/openbot/issues/30269>); o label `approved`
    é decisão do maintainer.
 2. ✅ #13807 comentado com o link e a proposta de fechar como completed
    (<https://github.com/nightly-labs/openbot/issues/13807#issuecomment-7673739963>);
