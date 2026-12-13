@@ -139,6 +139,17 @@ cargo test   # falha no id, com caso mínimo e token de replay
 git worktree remove /tmp/openbot-prefix --force
 ```
 
+Evidência de 2026-12-13: no commit `aa4fcd7^` o property test falhou com
+`"hello"` (o menor caso), mostrando dois UUIDs diferentes para delivery e
+mensagem; o replay token foi
+`tpbt2_VFBCVAIA9qImF6iA640BAwElcXVldWVkX2VudHJ5X2FuZF9yZWNlaXB0X3NoYXJlX29uZV9pZAISdGVzdHMvcXVldWVfaWRzLnJzAxASsfH3e2_cjOGBv7S-NIxtAwACAAACAAACAAUAAAMEAAMBAAEDAQEDAgEsRVQH`.
+O fix `aa4fcd7` faz o teste passar.
+
+O primeiro run **atual** também achou um caso que não era o alvo: texto com NUL
+(`"\0"`) quebrava o `INSERT` do mirror (o SQL do SQLite termina em NUL) e
+virava 500. `build_queued_entry` agora rejeita NUL com 400 e o `openbot-queue`
+tem teste unitário para isso.
+
 ## Onde não vale a pena
 
 - **Performance**: PSS/CPU é medição, não teste de propriedade. Continua no

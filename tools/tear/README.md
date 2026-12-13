@@ -70,7 +70,11 @@ cargo test
 ```
 
 `tear-pbt` shrinks a failing case; the replay token in the report reproduces
-it exactly on any machine. Remove the worktree afterwards:
+it exactly on any machine. On 2026-12-13 the run against `aa4fcd7^` shrank the
+regression to `("hello", None, None)`: two different UUIDs for the delivery and
+the message. The fixed commit (`aa4fcd7`) passes the same property.
+
+Remove the worktree afterwards:
 
 ```sh
 git worktree remove /tmp/openbot-prefix --force
