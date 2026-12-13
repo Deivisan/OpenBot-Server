@@ -87,11 +87,17 @@ fn queued_entry_and_receipt_share_one_id() {
             .expect("generated text is accepted");
         prop_assert_eq!(&entry.id, &entry.message_id);
         prop_assert_eq!(
-            entry.body.get("__openbotQueueMessageId").and_then(Value::as_str),
+            entry
+                .body
+                .get("__openbotQueueMessageId")
+                .and_then(Value::as_str),
             Some(entry.message_id.as_str())
         );
         prop_assert_eq!(
-            entry.body.get("__openbotQueueDeliveryId").and_then(Value::as_str),
+            entry
+                .body
+                .get("__openbotQueueDeliveryId")
+                .and_then(Value::as_str),
             Some(entry.id.as_str())
         );
     })
@@ -129,10 +135,7 @@ fn hydrated_delivery_keeps_the_receipt_ids() {
             assert_eq!(loaded.len(), 1, "one row for a unique agent");
             let got = loaded.pop().expect("one row");
             assert_eq!(got.id, expected.0, "delivery id survives the reload");
-            assert_eq!(
-                got.message_id, expected.1,
-                "message id survives the reload"
-            );
+            assert_eq!(got.message_id, expected.1, "message id survives the reload");
             assert_eq!(
                 got.body
                     .get("__openbotQueueMessageId")
