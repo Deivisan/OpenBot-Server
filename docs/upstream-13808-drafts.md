@@ -10,7 +10,7 @@ drafts unless the owner asks to post them.
 
 Contexto: o comentário-resposta do #13808 foi postado em 2026-12-13
 (<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7663239629>).
-Não republicar. A issue de design foi postada em 2026-12-13 como #30266; o
+Não republicar. A issue de design foi postada em 2026-12-13 como #30269; o
 #13808 foi fechado como superseded, o #13807 segue aberto.
 
 ## 1. Comentário para #13807 (issue — renderer em host de servidor)
@@ -158,7 +158,7 @@ número no release note, usar: "saves about 212 MB of app-tree RSS at p50
 
 ## 4. Estado da postagem (2026-12-13)
 
-1. ✅ Issue de design publicada: #30266
+1. ✅ Issue de design publicada: #30269
    (<https://github.com/nightly-labs/openbot/issues/30266>); o label `approved`
    é decisão do maintainer.
 2. ✅ #13807 comentado com o link e a proposta de fechar como completed

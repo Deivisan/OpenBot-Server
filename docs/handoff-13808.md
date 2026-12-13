@@ -9,7 +9,7 @@ Prompt for a fresh session:
 
 Status: the reply comment was already posted on 2026-12-13:
 <https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7663239629>.
-Do not post again. The design issue is **open**: #30266
+Do not post again. The design issue is **open**: #30269
 (<https://github.com/nightly-labs/openbot/issues/30266>, posted 2026-12-13).
 
 Status update (2026-12-13, measurements done and posted): the table, method and
