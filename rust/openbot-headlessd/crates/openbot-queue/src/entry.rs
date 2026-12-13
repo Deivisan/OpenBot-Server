@@ -30,6 +30,13 @@ pub fn build_queued_entry(
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(RpcError::new("invalid_request", "text is too long", 400));
     }
+    // SQLite's SQL text is NUL-terminated; the queue mirror builds its
+    // statements with `sql_lit`, so an embedded NUL would truncate the
+    // INSERT and turn a valid chat body into a 500. Reject it here (the
+    // Tear pilot found this with a generated `"\0"` body).
+    if text.contains('\0') {
+        return Err(invalid_request("text contains a NUL character"));
+    }
     let mut draft_ids = Vec::new();
     let mut summaries = Vec::new();
     if let Some(ids) = body.get("attachmentDraftIds").and_then(Value::as_array) {
@@ -114,6 +121,18 @@ mod tests {
         assert_eq!(entry.id, entry.message_id);
         assert_eq!(entry.body["__openbotQueueMessageId"], entry.id);
         assert_eq!(entry.body["__openbotQueueDeliveryId"], entry.id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nul_text_is_rejected_before_the_sql_mirror() {
+        // The mirror builds SQL with string literals; an embedded NUL
+        // truncates the statement. A rejected body is a 400, not a 500.
+        let (ctx, dir) = ctx();
+        let error = build_queued_entry(&ctx, "agent-1", &json!({"text": "a\u{0}b"}))
+            .expect_err("NUL text is invalid");
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(error.status, 400);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

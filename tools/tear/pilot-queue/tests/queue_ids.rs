@@ -47,13 +47,17 @@ fn pilot_dir() -> PathBuf {
 /// filtering cases away.
 fn body_gen() -> Gen<Body> {
     gens::tuple((
-        gens::string().map(|text| {
-            if text.trim().is_empty() {
-                "hello".to_string()
-            } else {
-                text
-            }
-        }),
+        gens::string()
+            // The route rejects NUL text (SQLite's SQL text is
+            // NUL-terminated); everything else is valid generated input.
+            .map(|text| text.replace('\0', ""))
+            .map(|text| {
+                if text.trim().is_empty() {
+                    "hello".to_string()
+                } else {
+                    text
+                }
+            }),
         gens::option(gens::alphanumeric()),
         gens::option(gens::alphanumeric()),
     ))
@@ -149,4 +153,17 @@ fn hydrated_delivery_keeps_the_receipt_ids() {
         });
     })
     .check();
+}
+
+/// The first Tear run generated `"\0"` and found that the SQL mirror's
+/// literals are NUL-terminated. The route now rejects that body as a 400
+/// instead of failing the INSERT with a 500.
+#[test]
+fn nul_text_is_rejected_before_the_mirror() {
+    let dir = pilot_dir();
+    let ctx = ctx_for(&dir);
+    let error = build_queued_entry(&ctx, "pilot-agent", &json!({"text": "a\u{0}b"}))
+        .expect_err("NUL text is invalid");
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(error.status, 400);
 }

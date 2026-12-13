@@ -82,9 +82,13 @@ git worktree remove /tmp/openbot-prefix --force
   and injects both into the body the worker replays.
 - `queue_store::insert` → `queue_store::load` preserves `delivery_id`,
   `message_id`, `__openbotQueueMessageId` and `__openbotQueueDeliveryId`.
+- NUL text is rejected with a 400 before the SQL mirror. The first Tear run
+  generated `"\0"` and found that the mirror's NUL-terminated SQL literal made
+  the `INSERT` fail with a 500; `build_queued_entry` now rejects it and
+  `openbot-queue` has a unit test for it.
 
-Both properties run over generated text and optional client/reply ids, not a
-single fixture.
+Both id properties run over generated text and optional client/reply ids, not
+a single fixture.
 
 ## Next candidates
 

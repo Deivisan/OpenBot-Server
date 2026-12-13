@@ -113,7 +113,12 @@ normais) com dois property tests sobre o `openbot-queue` real:
    no body replayed;
 2. `queue_store::insert` → `queue_store::load` preserva `delivery_id`,
    `message_id`, `__openbotQueueMessageId` e `__openbotQueueDeliveryId` (o
-   caminho de restart que causou a bolha “Não confirmada”).
+   caminho de restart que causou a bolha “Não confirmada”);
+3. texto com NUL (`"\0"`) é rejeitado com 400 antes de chegar ao mirror — o
+   primeiro run do Tear gerou exatamente esse caso e mostrou que o `INSERT`
+   montado com literal SQL quebrava com 500 (texto SQL do SQLite termina em
+   NUL). A correção está em `build_queued_entry` e tem teste unitário no
+   `openbot-queue`.
 
 Rodar (de preferência no DeiviHome, não no celular):
 
