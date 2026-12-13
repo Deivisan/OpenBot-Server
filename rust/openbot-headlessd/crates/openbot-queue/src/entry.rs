@@ -47,10 +47,14 @@ pub fn build_queued_entry(
         }
     }
     let id = new_uuid();
-    let message_id = new_uuid();
-    // The receipt answers with `messageId`/delivery id before the turn
-    // starts. Carry them through the replayed body so the persisted row
-    // keeps those ids (the app dedupes its optimistic bubble by them).
+    // The app's optimistic conversation row uses the DELIVERY id
+    // (`conversationMessageId(receipt)`), not the receipt's `messageId`.
+    // Both ids are therefore the same value: the persisted user row and
+    // the queue row must match for the app to dedupe its bubble (and for
+    // the queued projection filter to hide the right row).
+    let message_id = id.clone();
+    // Carry both through the replayed body so the persisted row keeps
+    // the ids the 202 receipt answered with.
     let mut stored_body = body.clone();
     if let Some(map) = stored_body.as_object_mut() {
         map.insert("__openbotQueueMessageId".to_string(), json!(message_id));

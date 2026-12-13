@@ -286,15 +286,6 @@ pub(super) async fn queue_message(
     // was already streaming; only a real backlog needs that snapshot.
     let busy_before = openbot_queue::queue::is_busy(agent_id).await;
     let entry = build_queued_entry(ctx, agent_id, body)?;
-    eprintln!(
-        "rpc: queue entry id={} message={} body_message={:?}",
-        entry.id,
-        entry.message_id,
-        entry
-            .body
-            .get("__openbotQueueMessageId")
-            .and_then(Value::as_str)
-    );
     let position = openbot_queue::queue::enqueue(agent_id, entry.clone())
         .await
         .map_err(|_| RpcError::host_error("cannot queue the message"))?;
