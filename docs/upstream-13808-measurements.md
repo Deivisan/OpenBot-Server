@@ -1,7 +1,7 @@
 # Upstream #13808 — host measurements on the device (2026-12-13)
 
 Status: **measured on the phone** (POCO X7 Pro, `rodin`). The design issue was
-posted as <https://github.com/nightly-labs/openbot/issues/30266> on 2026-12-13;
+posted as <https://github.com/nightly-labs/openbot/issues/30269> on 2026-12-13;
 this measurement note itself was not posted (it can be shared as a comment or
 gist on request). Related drafts:
 [`upstream-13808-issue-draft.md`](upstream-13808-issue-draft.md),
