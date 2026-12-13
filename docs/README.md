@@ -71,7 +71,7 @@ reboot — procedure and a ready-to-run prompt:
 | [`handoff-13808.md`](handoff-13808.md) | upstream #13808 measurement/issue handoff for a fresh session |
 | [`upstream-13808-measurements.md`](upstream-13808-measurements.md) | 2026-12-13 on-device Electron(0.88.0 ± #24120)/Bun/Go/Rust measurements + 350/212 MB and 11/1% reconciliation |
 | [`upstream-13808-issue-draft.md`](upstream-13808-issue-draft.md) | design issue body, posted as #30269: opt-in headless runtime package |
-| [`upstream-13808-drafts.md`](upstream-13808-drafts.md) | posted #13807/#13808 comments (PR closed as superseded); number corrections still local |
+| [`upstream-13808-drafts.md`](upstream-13808-drafts.md) | posted #13807/#13808 comments; #13807 closed completed; #13808 closed superseded; #30269 open; reply comment edited |
 | [`rodin-rust-deploy.md`](rodin-rust-deploy.md) | 2026-12-06 device deploy record (0.0.4 then) |
 | [`decisions-round3.md`](decisions-round3.md) | round-3 decisions, 2026-12-11 |
 | [`REVIEW-COMPLETO.md`](REVIEW-COMPLETO.md) | full review, 2026-12-11 at `6c1b243`, before fix phases 1–3 |

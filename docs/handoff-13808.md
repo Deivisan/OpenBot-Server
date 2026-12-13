@@ -18,10 +18,11 @@ the 350/212 MB + 11/1% reconciliation are in
 issue body is archived in
 [`upstream-13808-issue-draft.md`](upstream-13808-issue-draft.md) and the
 #13807/#13808/number correction drafts are in
-[`upstream-13808-drafts.md`](upstream-13808-drafts.md). #13807 was commented
-(proposal to close as completed, still open); #13808 was commented and closed
-as superseded. Production was restored (Rust host on, `selftest` 7/7, app
-peer back).
+[`upstream-13808-drafts.md`](upstream-13808-drafts.md). Final upstream state:
+#30269 is **open** (awaiting `approved`); #13807 was **closed as completed**;
+#13808 was **closed as superseded**; the reply comment on #13808 was edited to
+the past tense with #30269 and the corrected numbers. Production was restored
+(Rust host on, `selftest` 7/7, app peer back).
 
 ## Context (what already happened)
 

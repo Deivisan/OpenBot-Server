@@ -5,13 +5,16 @@ Status: **posted** on 2026-12-13 (owner-authorized): issue
 (<https://github.com/nightly-labs/openbot/issues/13807#issuecomment-7673739963>),
 comment on #13808 and the PR closed as superseded
 (<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7673740482>).
-The #13807 issue remains open; the number-correction texts below remain local
-drafts unless the owner asks to post them.
+**#13807 was closed as completed**; **#30269 is open** (awaiting `approved`);
+the reply comment on #13808 was edited to the past tense with #30269 and the
+corrected numbers. The number-correction texts below are now reflected in
+#30269; the changelog entry for #24120 is qualitative and needs no change.
 
 Contexto: o comentário-resposta do #13808 foi postado em 2026-12-13
-(<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7663239629>).
-Não republicar. A issue de design foi postada em 2026-12-13 como #30269; o
-#13808 foi fechado como superseded, o #13807 segue aberto.
+(<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7663239629>) e
+depois editado para o tom de concluído, com #30269 e os números corrigidos.
+Não republicar. A issue de design foi postada como #30269; o #13808 foi
+fechado como superseded e o #13807 foi fechado como **completed**.
 
 ## 1. Comentário para #13807 (issue — renderer em host de servidor)
 
@@ -156,18 +159,21 @@ time") — não cita número, então **não precisa de correção**. Se quiserem
 número no release note, usar: "saves about 212 MB of app-tree RSS at p50
 (0.75.0, renderer loaded vs skipped)". Não usar 350 MB como economia.
 
-## 4. Estado da postagem (2026-12-13)
+## 4. Estado final da postagem (2026-12-13)
 
-1. ✅ Issue de design publicada: #30269
+1. ✅ Issue de design publicada e **aberta**: #30269
    (<https://github.com/nightly-labs/openbot/issues/30269>); o label `approved`
-   é decisão do maintainer.
-2. ✅ #13807 comentado com o link e a proposta de fechar como completed
-   (<https://github.com/nightly-labs/openbot/issues/13807#issuecomment-7673739963>);
-   o issue segue **aberto** — fechar é decisão do dono/maintainer.
+   é decisão do maintainer. A primeira tentativa (#30266) foi fechada pelo bot
+   de política por não usar o formulário; a #30269 usa e passou (workflow
+   `success`).
+2. ✅ #13807 comentado com o link e **fechado como completed**
+   (<https://github.com/nightly-labs/openbot/issues/13807#issuecomment-7673739963>).
 3. ✅ #13808 comentado com o plano de split e **fechado como superseded**
    (<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7673740482>).
-4. ⏳ Se o maintainer pedir, publicar o doc de medições (gist/comentário); o
-   corpo da issue já é autossuficiente.
-5. ✅ Não republicar o comentário de 2026-12-13; nenhuma correção de número foi
-   postada ainda (se contradizer o comentário antigo, uma nota única com link
-   para o doc resolve).
+4. ✅ O comentário-resposta de 2026-12-13 no #13808 foi **editado**: passou para
+   o tom de concluído, cita #30269 e traz a reconciliação correta dos números
+   (212 MB/~1% = delta; ~350 MB = absoluto; 11% = leitura absoluta do stock).
+5. ⏳ Se o maintainer pedir, publicar o doc de medições (gist/comentário); o
+   corpo da #30269 já é autossuficiente.
+6. ✅ Não republicar o comentário antigo; a edição acima é a correção única.
+   O changelog do #24120 é qualitativo e não precisa de mudança.

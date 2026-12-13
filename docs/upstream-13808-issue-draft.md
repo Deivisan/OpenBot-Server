@@ -1,10 +1,12 @@
 # Draft — design issue: an opt-in headless runtime for servers
 
 Status: **posted upstream** on 2026-12-13 as
-<https://github.com/nightly-labs/openbot/issues/30269>. This file is the
-archived copy of the published body (feature-request form sections included).
-The first attempt, #30266, was created outside the issue form and the repo
-policy bot closed it as invalid; #30269 is the form-compliant issue.
+<https://github.com/nightly-labs/openbot/issues/30269> (open, awaiting the
+`approved` label). #13807 was closed as completed; #13808 was closed as
+superseded. This file is the archived copy of the published body
+(feature-request form sections included). The first attempt, #30266, was
+created outside the issue form and the repo policy bot closed it as invalid;
+#30269 is the form-compliant issue.
 
 Suggested title: **Server hosts: an opt-in headless runtime package (measured
 against #24120)**
