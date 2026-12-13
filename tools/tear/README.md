@@ -116,5 +116,5 @@ a single fixture.
 ## Links
 
 - <https://github.com/anomalyco/tear>
-- <https://anomalyco.github.io/tear-docs/> (docs book)
+- <https://github.com/anomalyco/tear/tree/dev/web/book/src/content/docs> (docs book source; the GitHub Pages build was not published when checked on 2026-12-13)
 - `docs/tear.md` — daily-use notes in PT-BR for this repo.

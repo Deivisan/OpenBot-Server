@@ -171,8 +171,8 @@ depois a issue de design com os números, e só então propor o teste upstream.
 ## Links
 
 - Repo: <https://github.com/anomalyco/tear>
-- Docs: <https://anomalyco.github.io/tear-docs/>
-- CLI: <https://anomalyco.github.io/tear-docs/reference/cli/>
-- Mobile: <https://anomalyco.github.io/tear-docs/mbt/mobile/>
-- Browser: <https://anomalyco.github.io/tear-docs/mbt/browser/>
-- PBT Rust: <https://anomalyco.github.io/tear-docs/pbt/rust/>
+- Docs: <https://github.com/anomalyco/tear/tree/dev/web/book/src/content/docs>
+- CLI: <https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/cli.mdx>
+- Mobile: <https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/mobile.mdx>
+- Browser: <https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/browser.mdx>
+- PBT Rust: <https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/pbt/rust.mdx>
