@@ -280,12 +280,21 @@ pub(super) async fn queue_message(
             return Ok((receipt, Vec::new()));
         }
     }
+    // An idle agent starts the delivery immediately (the worker is
+    // spawned below). Announcing the transient `queued` snapshot first
+    // made the app show the message in its queue bar while the answer
+    // was already streaming; only a real backlog needs that snapshot.
+    let busy_before = openbot_queue::queue::is_busy(agent_id).await;
     let entry = build_queued_entry(ctx, agent_id, body)?;
     let position = openbot_queue::queue::enqueue(agent_id, entry.clone())
         .await
         .map_err(|_| RpcError::host_error("cannot queue the message"))?;
     ensure_queue_worker(ctx, agent_id).await;
-    let frames = queue_changed_frames(ctx, agent_id).await;
+    let frames = if busy_before {
+        queue_changed_frames(ctx, agent_id).await
+    } else {
+        Vec::new()
+    };
     // Bun `QueuedMessageReceipt`: `{messageId, deliveries:[{id,
     // recipientAgentId, status, position}]}` (`recipientBotId` rides
     // along as the wire key the client converts, like every other
