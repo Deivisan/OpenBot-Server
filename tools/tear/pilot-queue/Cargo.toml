@@ -1,0 +1,22 @@
+[package]
+name = "openbot-tear-pilot-queue"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone on purpose: the pilot is not a member of the
+# `rust/openbot-headlessd` workspace, so the normal gates never fetch
+# Tear or build this crate.
+[workspace]
+
+[dependencies]
+openbot-core = { path = "../../../rust/openbot-headlessd/crates/openbot-core" }
+openbot-queue = { path = "../../../rust/openbot-headlessd/crates/openbot-queue" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+# Pinned to the Tear `dev` revision audited on 2026-12-13. Crates are not on
+# crates.io yet; the docs book tells users to use the git URL. Update the rev
+# deliberately and re-run the pilot after the update.
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "ddecb8dcef31f320f67fc771985454e550497307" }

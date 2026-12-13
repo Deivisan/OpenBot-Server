@@ -47,6 +47,7 @@ reboot — procedure and a ready-to-run prompt:
 | [`android-arm64-validation.md`](android-arm64-validation.md) | KernelSU/chroot packaging, transport, and verification |
 | [`android-astra-handoff.md`](android-astra-handoff.md) | single-prompt phone validation handoff (hashes, commands, gates, rollback) |
 | [`acp-rust.md`](acp-rust.md) | ACP-in-Rust decision study |
+| [`tear.md`](tear.md) | Tear (PBT/MBT): CLI, browser click vs mobile state, daily recipes, queue pilot (PT-BR) |
 | [`REPOS.md`](REPOS.md) | product vs fork, branch/host roles, fork pin (PT-BR, internal) |
 | [`RELEASES.md`](RELEASES.md) | release rules and current release state (PT-BR, internal) |
 | [`compile-handoff.md`](compile-handoff.md) | build/validation order on the owner's PC, commit pin (PT-BR, internal) |

@@ -63,6 +63,10 @@ scripts/verify-headless.sh --fast             # sem remote-e2e (loop interno)
 scripts/verify-headless.sh --fork <clone>     # + gates do host Bun
 scripts/verify-headless.sh --with-agent       # opt-in: provider real
 
+# Tear (dev-only, fora dos gates): property tests da fila.
+# Compile no DeiviHome; o primeiro run busca o commit pinado do tear-pbt.
+cd tools/tear/pilot-queue && cargo test
+
 # host Rust direto
 cd rust/openbot-headlessd && cargo build --release
 sh crates/openbot-headlessd/tests/smoke.sh && sh crates/openbot-headlessd/tests/acp.sh
