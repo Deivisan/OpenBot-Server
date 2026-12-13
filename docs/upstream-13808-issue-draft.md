@@ -2,8 +2,9 @@
 
 Status: **draft, not posted.** The owner posts or authorizes it. Ask for the
 `approved` label per `CONTRIBUTING.md` (new feature / large change / new
-dependencies). Measurements behind it:
-[`upstream-13808-measurements.md`](upstream-13808-measurements.md).
+dependencies). Full method and raw values live in a separate local note
+(`upstream-13808-measurements.md`); the tables below are self-contained and the
+note can be published as a comment or gist if wanted.
 
 Suggested title: **Server hosts: an opt-in headless runtime package (measured
 against #24120)**
@@ -168,6 +169,7 @@ you prefer a narrower first step — e.g. the conformance test only, or a
 documented "bring your own host" contract — say so and I will scope it that
 way. I will not push the 1.8M-line branch as a PR.
 
-Measurements: methodology, raw artifact paths, and the 350/212 MB + 11/1% CPU
-reconciliation are in `upstream-13808-measurements.md` in this repo draft
-(published separately once approved).
+Measurements: the full methodology, raw artifact paths and the
+350/212 MB + 11/1% CPU reconciliation are in a separate measurement note; I can
+publish it in this thread or as a gist once you want it. The numbers in the
+tables above are the same ones.
