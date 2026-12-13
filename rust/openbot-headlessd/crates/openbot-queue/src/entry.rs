@@ -130,7 +130,8 @@ mod tests {
         // truncates the statement. A rejected body is a 400, not a 500.
         let (ctx, dir) = ctx();
         let error = build_queued_entry(&ctx, "agent-1", &json!({"text": "a\u{0}b"}))
-            .expect_err("NUL text is invalid");
+            .err()
+            .expect("NUL text is invalid");
         assert_eq!(error.code, "invalid_request");
         assert_eq!(error.status, 400);
         let _ = std::fs::remove_dir_all(dir);

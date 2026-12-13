@@ -163,7 +163,8 @@ fn nul_text_is_rejected_before_the_mirror() {
     let dir = pilot_dir();
     let ctx = ctx_for(&dir);
     let error = build_queued_entry(&ctx, "pilot-agent", &json!({"text": "a\u{0}b"}))
-        .expect_err("NUL text is invalid");
+        .err()
+        .expect("NUL text is invalid");
     assert_eq!(error.code, "invalid_request");
     assert_eq!(error.status, 400);
 }
