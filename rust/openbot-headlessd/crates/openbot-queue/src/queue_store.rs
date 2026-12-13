@@ -341,6 +341,17 @@ fn queued_from_row(row: &Value) -> QueuedMessage {
         if let Some(client) = client_message_id.as_deref() {
             map.insert("clientMessageId".to_string(), json!(client));
         }
+        // Keep the ids the 202 receipt reserved: a hydrated delivery must
+        // persist its user row under the same messageId, or the app's
+        // optimistic bubble can never dedupe after a host restart.
+        map.insert(
+            "__openbotQueueMessageId".to_string(),
+            json!(string_field(row, "message_id")),
+        );
+        map.insert(
+            "__openbotQueueDeliveryId".to_string(),
+            json!(string_field(row, "delivery_id")),
+        );
     }
     QueuedMessage {
         id: string_field(row, "delivery_id"),
@@ -550,6 +561,29 @@ mod tests {
             created_at: "2026-01-01T00:00:00.000Z".to_string(),
             body: json!({ "text": "hi" }),
         }
+    }
+
+    #[test]
+    fn hydrated_row_keeps_the_receipt_ids_in_the_replay_body() {
+        let row = json!({
+            "delivery_id": "del-1",
+            "message_id": "msg-1",
+            "client_message_id": null,
+            "text": "hello",
+            "attachments_json": "[]",
+            "attachment_draft_ids_json": "[]",
+            "reply_to_message_id": null,
+            "status": "queued",
+            "position": 1,
+            "created_at": "2026-01-01T00:00:00.000Z",
+        });
+        let entry = queued_from_row(&row);
+        assert_eq!(entry.id, "del-1");
+        assert_eq!(entry.message_id, "msg-1");
+        // A restart must not mint a new user message id: the app keeps
+        // the 202 receipt id and dedupes its bubble by it.
+        assert_eq!(entry.body["__openbotQueueMessageId"], "msg-1");
+        assert_eq!(entry.body["__openbotQueueDeliveryId"], "del-1");
     }
 
     /// The injected path is the isolation boundary: the same agent id in
