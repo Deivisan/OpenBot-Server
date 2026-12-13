@@ -84,3 +84,32 @@ which only adds tests), pid 5944, selftest 7/7.
 The app lost its foreground to the device keyguard during the live check; the
 host side is validated, the remaining visual pass (send → bubble in order →
 tool call/approval) needs the phone unlocked with the app open.
+
+## Round 3 — the id the app actually dedupes by
+
+The app's `conversationMessageId(receipt)` returns **`delivery.id`**, not the
+receipt's `messageId` (`apps/mobile/src/features/workspace/model/conversation.ts`).
+The persisted user row therefore has to use the **queue delivery id** as its
+message id, or the optimistic bubble never matches the projected row and shows
+the old "Não confirmada" ghost below the answer.
+
+- `aa4fcd7` — `build_queued_entry` reserves one id and uses it for both the
+  delivery and the user message; the replayed body carries it into
+  `send_chat`/`persist_turn_user`.
+- `1c7b4fd` — a queue row reloaded from `projection_queue_deliveries` after a
+  restart keeps the receipt ids in the rebuilt replay body (they used to be
+  dropped, minting a new id and orphaning the app's bubble).
+- `eba872e` — an idle send no longer announces a transient `queued` snapshot
+  (the app painted the message in its queue bar while the answer streamed);
+  the snapshot is emitted only for a real backlog.
+- `a5bae2c` — unit test pinning `entry.id == entry.message_id` and the body keys.
+
+Diagnostic runs proved the chain: queue entry `id == body __openbotQueueMessageId
+== persisted projection_thread_messages.message_id`, and the app's outbox row
+stores that same id. With the final binary the receipt, the queue row and the
+conversation row share one id.
+
+The live UI pass after the final deploy was blocked by the app's own composer
+going unresponsive after the long 2000-word/history turns (the host kept
+serving: selftest 7/7, no protocol errors in the support log); the id chain was
+verified with the diagnostic build plus the queue/core tests.
