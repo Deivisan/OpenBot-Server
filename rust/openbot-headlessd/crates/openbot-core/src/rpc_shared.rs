@@ -1748,9 +1748,9 @@ pub async fn send_chat_marking_turn_acquired(
     // Temporary diagnosis: does the replayed queued body carry the ids
     // the 202 receipt reserved?
     eprintln!(
-        "rpc: turn ids queue_message={} queue_delivery={}",
-        body.get("__openbotQueueMessageId").is_some(),
-        body.get("__openbotQueueDeliveryId").is_some()
+        "rpc: turn ids queue_message={:?} queue_delivery={:?}",
+        body.get("__openbotQueueMessageId").and_then(Value::as_str),
+        body.get("__openbotQueueDeliveryId").and_then(Value::as_str)
     );
     let reply_to: Option<String> = body
         .get("replyToMessageId")
