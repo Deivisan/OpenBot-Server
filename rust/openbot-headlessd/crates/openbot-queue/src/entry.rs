@@ -84,3 +84,36 @@ pub fn build_queued_entry(
         body: stored_body,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn ctx() -> (Ctx, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("openbot-entry-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let ctx = Ctx {
+            acp: Arc::new(openbot_core::acp::Acp::new("/nonexistent".to_string())),
+            workdir: dir.clone(),
+            user_data: dir.clone(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            events: None,
+            files: Arc::new(openbot_core::files::Store::new(&dir)),
+        };
+        (ctx, dir)
+    }
+
+    #[test]
+    fn queued_entry_shares_the_delivery_and_message_id() {
+        // The app's optimistic conversation row uses the DELIVERY id
+        // (conversationMessageId(receipt)); the persisted user row must
+        // use the same id or the bubble can never dedupe.
+        let (ctx, dir) = ctx();
+        let entry = build_queued_entry(&ctx, "agent-1", &json!({"text": "hello"})).expect("entry");
+        assert_eq!(entry.id, entry.message_id);
+        assert_eq!(entry.body["__openbotQueueMessageId"], entry.id);
+        assert_eq!(entry.body["__openbotQueueDeliveryId"], entry.id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
