@@ -8,6 +8,16 @@ Question: what does a server host cost on this phone — the Electron server mod
 after #24120 (renderer skipped), the same Electron with the renderer loaded, the
 Bun `packages/server-headless` host, the Go host, and the Rust host?
 
+Context: the Rust host is the owner's **personal port/adaptation** of the OpenBot
+host to this device (Bun and Go variants came along the way). The goal is
+efficiency on a phone that is also the server: the smallest possible RAM
+footprint, the least CPU time (which is the battery cost proxy) and a cold start
+fast enough to be invisible. The collection ran on the owner's **working phone**,
+with **several agent sessions running in parallel** and the repository being
+updated during the campaign — that is the real workload this host lives in, not
+a lab. Host metrics are process-scoped; wall-clock numbers (cold start, turn) ran
+under that contention and are reported as such.
+
 ## Result
 
 Same device, same `openbot.db` copy, same 60 s idle window, one host at a time.
@@ -36,7 +46,7 @@ What the rows mean for the architecture question:
 
 - **Electron server mode, even with #24120, is ~537.5 MiB PSS, 6 processes,
   ~14% of one core idle, ~9 s cold.** Skipping the UI renderer still leaves the
-  Electron main process (~440 MiB), an empty page renderer (~23 MiB), the GPU
+  Electron main process (~430 MiB), an empty page renderer (~23 MiB), the GPU
   process (~29 MiB), the network utility (~29 MiB) and zygotes.
 - **#24120 does what it says for memory**: removing the renderer gate adds
   ~236–240 MiB PSS and one process on 0.88.0. The CPU delta did not reproduce
@@ -46,18 +56,26 @@ What the rows mean for the architecture question:
   `serve` ≈281–284 MiB peak, ~0.8 s CPU for the `MED725` turn), not the host.
 - **Bun is not a small host**: it loads the app backend in Bun and starts the
   ACP agent at boot, so its idle tree is 660.6 MiB / 3 processes / ~1.9% of one
-  core. It is cheaper than Electron but 3 orders of magnitude above Rust/Go.
+  core. It is cheaper than Electron but ~100× the Rust host and ~19× the Go
+  host in idle PSS.
+
+Derived from the idle CPU column (fraction of one core, not a mAh
+measurement): Electron server mode spends ~8.7 minutes of CPU per hour at idle
+(~3.5 h/day); the Rust host spends ~0.7 second per hour (~17 s/day). On a phone
+that is the heat/battery difference the port is chasing.
 
 ## Method
 
 Device: POCO X7 Pro (`rodin`), Dimensity 8400-Ultra, 12 GB RAM, Android 16 /
 HyperOS OS3.0.302.0, Arch Linux ARM chroot at `/data/arch`, governor
-`sugov_ext`. Battery 47%, discharging; screen off, Android in Doze
-(`mWakefulness=Dozing`, `mScreenOn=false`); a kernel wakelock
-(`openbot-measure-13808`) was held for every window so the device did not
-suspend mid-window. One run on 2026-12-13 was discarded because the device
-suspended before the wakelock was held (it stretched the wall clock while host
-CPU stayed frozen); it is kept in the artifacts as
+`sugov_ext`. Battery 47%, discharging, no charger; temperature 34–37 °C; screen
+off, Android in Doze (`mWakefulness=Dozing`, `mScreenOn=false`); a kernel
+wakelock (`openbot-measure-13808`) was held for every window so the device did
+not suspend mid-window. No mAh-per-host measurement was made: CPU time is the
+battery-cost proxy (the idle/CPU columns are what a host spends continuously on
+a phone that lives on battery). One run on 2026-12-13 was discarded because the
+device suspended before the wakelock was held (it stretched the wall clock while
+host CPU stayed frozen); it is kept in the artifacts as
 `rust/run1-suspend-contaminated`.
 
 Isolation: production host stopped first (`openbot-headless stop`, which writes
@@ -71,7 +89,15 @@ for the headless hosts; Electron server mode ran with a scratch `HOME` whose
 `userData` contained only the DB, so it stayed signed out). No app was
 connected during the runtime pass. The production Rust host was measured
 separately **before** stopping it, with the official app attached (connected
-reference).
+reference). The whole campaign ran on the owner's working phone with **several
+agent sessions running in parallel** (and files being updated), so load average
+stayed at 13–16 and the Android app was itself busy; metrics are process-scoped,
+but cold start and turn wall time saw that contention.
+
+ACP agent for every turn: `/var/lib/openbot/bin/opencode-rodin` (a shim to the
+OpenCode Rodin binary that reports `opencode v2.4.6`), the same agent the
+production host uses — not a fake. This is why the turn cost is attributed to
+the agent, not to the host runtime.
 
 Per run: cold start = spawn → `/v1/status` answering on the control socket;
 settle 30 s after cold start; 60 s idle window; then the turn if the host has a
@@ -89,11 +115,11 @@ Electron build (newest source on the device): `openbot-0850` at `5bf596b5ad`
 resource dirs from `resources/`). The binary was renamed `openbot.real` — in
 this layout Electron reported `app.isPackaged = true` only after the executable
 stopped being named `electron` — and `openbot-rootpatch` was applied (root +
-child processes). It
-ran under `xvfb-run` with `OPENBOT_SERVER=1` and `--no-sandbox`, same as
-production did. The "pre-#24120" row is the **same bundle** with the single
-`if (server) return;` line removed from `loadRenderer` (the exact behavior of
-the renderer part of #24120); it is not a different app version. Xvfb itself
+child processes). It ran under `xvfb-run` with `OPENBOT_SERVER=1` and
+`--no-sandbox`, same as production did. The "pre-#24120" row is the **same
+bundle** with the single `if (server) return;` line removed from `loadRenderer`
+(the exact behavior of the renderer part of #24120); it is not a different app
+version. Xvfb itself
 (≈34–35 MiB PSS) is display infrastructure and is excluded from the app tree
 and from the table; it was recorded per run.
 
@@ -105,12 +131,13 @@ and from the table; it was recorded per run.
   the 2026-11-21 numbers are not on the device, so the historical absolute
   rows could not be re-run; the renderer mechanism was reproduced on 0.88.0
   instead.
-- **Turns for Electron, Bun, Go**: their server-mode control sockets expose
-  status/login (/metrics/logs for Rust and Go) but no local chat route
-  (`GET /v1/chat` → 404; Rust → 405 because it is POST-only). A turn on them
-  needs the paired mobile app over Signal/WebRTC, and reusing the production
-  Signal identity on a scratch copy was intentionally avoided; the Rust turn
-  was measured over `/v1/chat` and is representative of the shared ACP cost.
+- **Turns for Electron, Bun, Go**: their control sockets serve the app/status
+  surface (Rust and Go also serve `/v1/metrics` and `/v1/logs`) but expose no
+  local chat route (`GET /v1/chat` → 404; Rust → 405 because it is POST-only).
+  A turn on them needs the paired mobile app over Signal/WebRTC, and reusing
+  the production Signal identity on a scratch copy was intentionally avoided;
+  the Rust turn was measured over `/v1/chat` and is representative of the
+  shared ACP cost.
 - **Connected pass for Bun/Go**: same reason — it would need publishing the
   production account identity from a scratch copy. The Rust connected
   reference covers the Signal/WebRTC baseline (9.11 MiB PSS idle, 0.25% CPU).
@@ -156,12 +183,16 @@ idle remain.
 
 ## Limitations
 
+- The campaign ran on the owner's working phone with several agent sessions in
+  parallel and files being updated; that is the intended workload, but it adds
+  background CPU/I/O. Host metrics are process-scoped; cold start and turn wall
+  time are upper bounds under that load.
 - Scratch DB, signed out, no app attached (except the Rust connected
   reference): pairing/remote traffic is not exercised, so these are host
   baselines, not "in use" numbers.
-- The Android app (`run.openbot.mobile`) was spinning at ~97% of one core and
-  load average was 13–16 during the session; metrics are process-scoped, but
-  cold start and turn wall time include scheduler contention.
+- No mAh measurement per host. CPU time is the battery proxy; the phone was at
+  47%, discharging, 34–37 °C, and the Android app itself was spinning at ~97%
+  of one core when the session started.
 - n = 3 (+ raw capture runs); min/median/max is reported instead of p95 —
   with n = 3 a p95 is not meaningful.
 - Electron numbers include software rendering (SwiftShader) under Xvfb, as in

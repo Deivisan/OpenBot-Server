@@ -15,6 +15,26 @@ stay. This issue is the focused follow-up you asked for: the architecture, the
 cost/benefit against that small change, and a proposal to ship the runtime as
 an **opt-in package**, not as a replacement for the desktop app's server mode.
 
+**TL;DR:** keep #24120. On this phone, Electron server mode still costs
+~537.5 MiB PSS / 6 processes / ~14% of one core at idle and ~9 s to the control
+socket; a no-Electron host for the same protocol and database costs 6.6 MiB /
+1 process / ~0.02% / 0.23 s and leaves the agent cost unchanged. I am asking
+for `approved` to ship that host as an **opt-in package** plus a
+host-agnostic conformance test — not to replace the default server mode and
+not to merge the old branch.
+
+## About this work
+
+This runtime is my **personal adaptation/port** of the OpenBot host for this
+phone: I ported the host to Rust (Bun and Go variants came along the way) to get
+the most performance and the lowest RAM/CPU (and therefore battery) cost on a
+device that is both the server and my daily phone. It is not a generic rewrite
+proposal; it is a device-specific port that I maintain outside the desktop
+release. The numbers below were collected on that working phone while several
+agents of mine ran in parallel and the repo was being updated — realistic load,
+not a clean lab. Host metrics are process-scoped; cold start and turn wall time
+are upper bounds under that load.
+
 ## What #24120 changed, and what it did not
 
 #24120 (10 files, +22/−3) stops a server from loading the desktop UI renderer
@@ -64,10 +84,39 @@ and raw values in the linked doc):
 | Go `openbot-go-hostd` 0.3 | 35.3 MiB | 1 | 0.03% | 1.9 s |
 | Rust `openbot-headlessd` 0.0.5 | 6.6 MiB | 1 | 0.02% | 0.23 s |
 
-The turn cost is the same ACP agent on every host (OpenCode `serve`, ~281–284
-MiB peak and ~0.8 s CPU for a short turn); the runtime does not make the agent
-cheaper. The saving is host-side: ~530 MiB and 5 processes, plus seconds of
-cold start.
+The turn cost is the same ACP agent on every host (the real OpenCode Rodin
+agent this device uses, `opencode v2.4.6`; ~281–284 MiB peak and ~0.8 s CPU for
+a short turn); the runtime does not make the agent cheaper. The saving is
+host-side: ~531 MiB, 5 processes, and seconds of cold start.
+
+### What this means for battery and heat
+
+CPU time is the battery-cost proxy. As a fraction of one core at idle:
+Electron server mode ~14.4% ≈ 8.7 minutes of CPU per hour (~3.5 h/day); Rust
+~0.02% ≈ 0.7 second per hour (~17 s/day). On a phone that is always on, that is
+heat and drain before an agent even runs. Memory-wise, the runtime frees
+~531 MiB; at measurement time only ~1.9 GiB of RAM was available, so that is
+~28% of the free memory — room for another agent/session instead of swap/zram
+churn. These numbers are arithmetic derived from the measured CPU/PSS columns;
+I did not measure mAh per host.
+
+## What the project can reuse
+
+- **#24120 itself**: keep it — it is small, it removes a real renderer cost,
+  and it is already merged.
+- **A host-agnostic conformance test**: replay the control socket + app
+  protocol against any host (status shape, RPC/events, files, queue restart).
+  That is useful even if no second runtime is accepted; it documents the wire
+  surface and catches regressions.
+- **The host-selection hook** (only if you want it): one config/var that points
+  a server install at another binary, one host per control socket, default
+  unchanged.
+- **The portable observation**: the agent dominates the turn in every design
+  (~282 MiB peak); the host runtime is the part worth shrinking.
+
+I am **not** asking to merge my branch (it is not based on `main`), to change
+the default server mode, or to make the package a dependency of the desktop
+app.
 
 ## Why an opt-in package, not a mainline replacement
 
@@ -95,6 +144,21 @@ cold start.
   contracts and the offline e2e already cover a large part of this.
 - Maintenance of the runtime stays outside the desktop release cadence; if it
   rots, the default is unaffected. Deprecation = stop publishing the package.
+
+## Risks and mitigations
+
+- **Protocol drift** between the app and an opt-in host: mitigated by the
+  conformance test above and by pinning the package to the contracts it was
+  tested against; a host that fails the suite is not announced as compatible.
+- **Maintenance burden**: the package is versioned and released separately; if
+  it rots, the default Electron server mode is untouched. Deprecation is just
+  stopping the package.
+- **Support confusion**: default stays the same, the package is explicit at
+  install time, and the docs state one host per control socket.
+- **Security surface**: the package uses the same account/pairing/auth model
+  and the same local control socket; it adds no new network-facing service
+  beyond what the current host already exposes. Happy to have that reviewed
+  before any package is published.
 
 ## What I am asking for
 

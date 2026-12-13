@@ -45,8 +45,10 @@ EN, pronto para colar **somente depois que a issue de design existir** (trocar
 > The runtime is now proposed separately as an **opt-in package**, not a
 > mainline replacement: #<issue> has the architecture, the measured
 > cost/benefit against #24120, the dependency policy and the maintenance
-> proposal. Any future code would be small PRs based on `main`; no more pushes
-> to this branch.
+> proposal. This runtime is my personal port of the host to Rust (with Bun/Go
+> variants), built for this phone's RAM/CPU/battery; the measurements ran with
+> several agents of mine in parallel on the device. Any future code would be
+> small PRs based on `main`; no more pushes to this branch.
 >
 > Once #<issue> is open I will close this PR as superseded, unless you prefer
 > to keep it open as a draft. On the numbers: 212 MB / ~1% was the renderer
@@ -57,6 +59,39 @@ EN, pronto para colar **somente depois que a issue de design existir** (trocar
 PT-BR: plano de split; #24120 fica; branch não será mergeada; runtime vira
 pacote opt-in na issue #<issue>; fechar este PR como superseded depois que a
 issue existir; números antigos separados por medição.
+
+## 2b. Resumo PT-BR para o seu texto humano
+
+Pontos para usar (e não inventar além disto):
+
+- **Criação pessoal**: o runtime é um porte/adaptação **seu** do host para
+  Rust (com variantes Bun e Go no caminho), feito para este aparelho. Não é
+  um rewrite genérico nem uma proposta de substituir o Electron por padrão.
+- **Objetivo**: máximo desempenho com o menor consumo de RAM e de CPU — e CPU
+  aqui é a proxy de bateria e calor. O alvo é um celular que também é servidor.
+- **Coleta real**: as medições foram feitas no seu celular de uso, com vários
+  agentes rodando em paralelo e o repositório sendo atualizado durante a
+  campanha; um host por vez, métricas por processo. O agente é o real (OpenCode
+  Rodin, `opencode v2.4.6`), não um fake.
+- **Números**: Electron 0.88.0 server mode ~537,5 MiB PSS / 6 processos /
+  ~14,4% de um core / 9,1 s de cold start, mesmo com o #24120 (renderer
+  pulado). Rust 6,6 MiB / 1 processo / 0,02% / 0,23 s. Go 35,3 MiB / 0,03% /
+  1,9 s. Bun 660,6 MiB de árvore / 3 processos / 1,9% / 5,8 s.
+- **#24120**: vale manter — é pequeno, já está mergeado e economiza
+  ~236 MiB PSS no 0.88.0 (ou ~212 MB no 0.75.0). Ele **não** transforma o
+  Electron em host pequeno, e o delta de CPU não reproduziu no idle.
+- **Números antigos**: 212 MB / ~1% era **delta** do renderer (0.74→0.75);
+  ~350 MB era o **absoluto** pós-patch; 11% era leitura absoluta do host stock.
+  Não misturar.
+- **Pedido**: issue de design com label `approved` para o runtime como pacote
+  **opt-in**; de preferência com o teste de conformidade de protocolo no
+  mainline. Não pedir merge do branch de 1,8M de linhas.
+- **Bateria**: não medimos mAh por host; a comparação de CPU é a proxy. Pode
+  dizer que 14,4% de um core ocioso vs 0,02% é a diferença que aparece em calor
+  e consumo ao longo do dia, sem prometer número de bateria.
+- **O que evitar**: dizer que o Rust "substitui" o Electron; dizer que o #24120
+  resolve o custo de servidor; dizer que os números antigos eram todos da mesma
+  medição; prometer paridade de 100% das rotas sem o teste de conformidade.
 
 ## 3. Correção de números (changelog / corpo do PR / docs do fork)
 
