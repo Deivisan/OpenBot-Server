@@ -163,7 +163,8 @@ número no release note, usar: "saves about 212 MB of app-tree RSS at p50
 
 1. ✅ Issue de design publicada e **aberta**: #30269
    (<https://github.com/nightly-labs/openbot/issues/30269>); o label `approved`
-   é decisão do maintainer. A primeira tentativa (#30266) foi fechada pelo bot
+   é decisão do maintainer. O corpo inclui a reconciliação 350/212 MB e 11/1%
+   e linka #13807/#13808. A primeira tentativa (#30266) foi fechada pelo bot
    de política por não usar o formulário; a #30269 usa e passou (workflow
    `success`).
 2. ✅ #13807 comentado com o link e **fechado como completed**

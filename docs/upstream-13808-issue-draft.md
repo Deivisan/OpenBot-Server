@@ -4,9 +4,10 @@ Status: **posted upstream** on 2026-12-13 as
 <https://github.com/nightly-labs/openbot/issues/30269> (open, awaiting the
 `approved` label). #13807 was closed as completed; #13808 was closed as
 superseded. This file is the archived copy of the published body
-(feature-request form sections included). The first attempt, #30266, was
-created outside the issue form and the repo policy bot closed it as invalid;
-#30269 is the form-compliant issue.
+(feature-request form sections included, plus the number reconciliation added
+on the same day). The first attempt, #30266, was created outside the issue form
+and the repo policy bot closed it as invalid; #30269 is the form-compliant
+issue.
 
 Suggested title: **Server hosts: an opt-in headless runtime package (measured
 against #24120)**
@@ -14,7 +15,7 @@ against #24120)**
 ---
 
 Thanks again for #24120 — it is merged, it is the right shape, and it should
-stay. This issue is the focused follow-up you asked for: the architecture, the
+stay. This issue is the focused follow-up to #13807 (closed as completed by #24120) and #13808 (closed as superseded): the architecture, the
 cost/benefit against that small change, and a proposal to ship the runtime as
 an **opt-in package**, not as a replacement for the desktop app's server mode.
 
@@ -81,7 +82,7 @@ Measured idle cost of the candidates on the same device/database:
 | Host | Idle PSS | Processes | Idle CPU | Cold start |
 | --- | --- | --- | --- | --- |
 | Electron 0.88.0 server mode (+#24120) | 537.5 MiB | 6 | 14.4% | 9.1 s |
-| Bun `packages/server-headless` | 660.6 MiB tree (413.0 host + ACP) | 3 | 1.9% | 5.8 s |
+| Bun `packages/server-headless` | 660.6 MiB tree (413.1 host + ACP) | 3 | 1.9% | 5.8 s |
 | Go `openbot-go-hostd` 0.3 | 35.3 MiB | 1 | 0.03% | 1.9 s |
 | Rust `openbot-headlessd` 0.0.5 | 6.6 MiB | 1 | 0.02% | 0.23 s |
 
@@ -150,6 +151,15 @@ are upper bounds under that load.
 renderer and saves ~236 MiB PSS / one process on 0.88.0 (~212 MB / ~1% of one
 core at 0.74→0.75). It does not make Electron a small server host: the main
 process, an empty page renderer, the GPU process and the network utility remain.
+
+### Number reconciliation (350/212 MB and 11/1% CPU)
+
+The two pairs were different measurements, not one comparison. **212 MB / ~1%**
+was the renderer delta at 0.74→0.75 (the app's RSS self-monitor; CPU from
+`/proc` stat deltas over 150 s). **~350 MB** was the absolute post-patch app
+tree (p50 359 MB), not the saving. **11%** was an absolute stock reading, not
+the renderer cost. On 0.88.0 the memory delta is ~236 MiB PSS; the CPU delta
+did not reproduce at idle (both variants ~14% of one core here).
 
 ### Measurements and method
 
