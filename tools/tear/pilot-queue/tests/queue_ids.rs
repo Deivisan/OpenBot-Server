@@ -100,6 +100,10 @@ fn queued_entry_and_receipt_share_one_id() {
 #[test]
 fn hydrated_delivery_keeps_the_receipt_ids() {
     let dir = pilot_dir();
+    // Point the public store wrappers at this test's directory. Without the
+    // override a `cargo test` binary that cargo places outside `deps/` would
+    // resolve the real profile; the pilot must never touch it.
+    std::env::set_var("OPENBOT_HEADLESS_USER_DATA", &dir);
     let ctx = ctx_for(&dir);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
