@@ -12,6 +12,14 @@ Status: the reply comment was already posted on 2026-12-13:
 Do not post again. The design issue is **not** open yet — it comes after the
 measurements.
 
+Status update (2026-12-13, measurements done): the table, method and the
+350/212 MB + 11/1% reconciliation are in
+[`upstream-13808-measurements.md`](upstream-13808-measurements.md); the design
+issue draft is [`upstream-13808-issue-draft.md`](upstream-13808-issue-draft.md)
+and the #13807/#13808/number correction drafts are in
+[`upstream-13808-drafts.md`](upstream-13808-drafts.md). Nothing was posted.
+Production was restored (Rust host on, `selftest` 7/7, app peer back).
+
 ## Context (what already happened)
 
 - `#13807` (issue, Deivisan): do not load the desktop UI renderer on a server

@@ -1,0 +1,129 @@
+# #13807 / #13808 — rascunhos de correção (não postados)
+
+Status: **rascunhos**. Nada aqui pode ser postado, editado ou fechado no GitHub
+sem autorização explícita do dono. Ordem sugerida de postagem está no fim.
+
+Contexto: o comentário-resposta do #13808 já foi postado em 2026-12-13
+(<https://github.com/nightly-labs/openbot/pull/13808#issuecomment-7663239629>).
+Não postar de novo. A issue de design ainda não existe; ela vem primeiro.
+
+## 1. Comentário para #13807 (issue — renderer em host de servidor)
+
+EN, pronto para colar:
+
+> This landed upstream as #24120 (merged 2026-12-05, `Co-authored-by: Deivisan`),
+> so the renderer part of this issue is done: a server no longer loads the
+> desktop UI renderer into the hidden window. I re-measured it on the target
+> phone with the same 0.88.0 bundle, same database copy: renderer loaded
+> 773.6 MiB PSS / 7 processes vs renderer skipped 537.5 MiB / 6 processes —
+> ~236 MiB and one process saved. The CPU delta did not reproduce at idle in
+> my scratch state (~14% of one core in both variants, dominated by the
+> Electron main process); the saving is memory, as #24120 says.
+>
+> I propose closing this as completed. The remaining question — whether a
+> screenless host should run Electron at all — is a runtime decision, not a
+> renderer one; I am opening a separate design issue for it as an opt-in
+> package, and I will link it here. (The old "350 MB / 11% CPU" wording mixed
+> an absolute stock reading with the 212 MB / ~1% delta; the corrected
+> numbers and method are in the design issue.)
+
+PT-BR (para revisão do dono): o mesmo texto, em resumo — o #24120 já entregou a
+parte do renderer; propomos fechar o #13807 como concluído; a discussão de
+runtime continua na issue de design (opt-in); os números antigos foram
+separados (350 MB absoluto ≠ 212 MB de delta; 11% absoluto ≠ ~1% de delta).
+
+## 2. Comentário para #13808 (PR — branch de rewrite)
+
+EN, pronto para colar **somente depois que a issue de design existir** (trocar
+`#<issue>` pelo número):
+
+> Split plan, as promised: the core change of this PR is already upstream as
+> #24120 (merged 2026-12-05) and stays there. The rest is not going to be
+> merged as a branch: the 9,852-file / +1.79M-line diff comes from a branch
+> that is not based on `main`, which was my mistake.
+>
+> The runtime is now proposed separately as an **opt-in package**, not a
+> mainline replacement: #<issue> has the architecture, the measured
+> cost/benefit against #24120, the dependency policy and the maintenance
+> proposal. Any future code would be small PRs based on `main`; no more pushes
+> to this branch.
+>
+> Once #<issue> is open I will close this PR as superseded, unless you prefer
+> to keep it open as a draft. On the numbers: 212 MB / ~1% was the renderer
+> delta at 0.74→0.75 (RSS self-monitor, `/proc` CPU over 150 s); ~350 MB was
+> the absolute post-patch tree, and 11% was an absolute stock reading — three
+> different measurements, now separated with one method in the issue.
+
+PT-BR: plano de split; #24120 fica; branch não será mergeada; runtime vira
+pacote opt-in na issue #<issue>; fechar este PR como superseded depois que a
+issue existir; números antigos separados por medição.
+
+## 3. Correção de números (changelog / corpo do PR / docs do fork)
+
+O que os números mediam (detalhe em
+[`upstream-13808-measurements.md`](upstream-13808-measurements.md)):
+
+- **212 MB** = delta de memória do renderer (app tree p50 571 → 359 MB, 0.74.0
+  → 0.75.0, monitor de RSS do próprio app, 2026-11-21).
+- **~1%** = delta de CPU do mesmo patch (`/proc/<pid>/stat` em 150 s).
+- **~350 MB** = valor **absoluto** da árvore depois do patch (p50 359 MB,
+  arredondado) — não é a economia.
+- **11%** = leitura **absoluta** do host stock, sem janela/método registrados —
+  não é o custo do renderer; o delta medido foi ~1%.
+
+Medição nova (0.88.0, mesmo aparelho, PSS externo): renderer carregado
+773.6 MiB vs skip 537.5 MiB → **~236 MiB** e 1 processo; CPU de ambos ~13–15,5%
+de um core ocioso. Ou seja: a economia de memória reproduz (e cresceu com a
+versão); o delta de CPU não reproduz no estado ocioso/oculto; "350 MB de
+economia" nunca foi o que o número dizia.
+
+### 3a. Cabeçalho do `openbot-gui-less` (script do aparelho, `/usr/local/bin`)
+
+Trocar o trecho "~11% de CPU e ~350 MB de RAM no rodin" por algo como:
+
+> ... em modo servidor ele ainda carrega o renderer do UI React numa janela
+> invisível. Medido no rodin em 2026-11-21 (0.74→0.75): a árvore p50 cai
+> 571 → 359 MB (**delta ~212 MB, −37%**) e o processador economiza **~1% de um
+> core**; o patcher evita o renderer, não o processo principal do Electron.
+> Re-medido em 2026-12-13 no 0.88.0: 773.6 → 537.5 MiB PSS (~236 MiB) e 1
+> processo; CPU ociosa ~13–15,5% em ambos. Ver
+> `docs/upstream-13808-measurements.md`.
+
+### 3b. `docs/headless-bun-module-roadmap.md` (fork), linha ~32
+
+Manter o delta e rotular o CPU como delta:
+
+> - Renderer patch on the same host: app tree p50 571 MB → 359 MB
+>   (**−212 MB, −37%**); window renderer 232 → 73 MB; one Chromium process
+>   less. CPU delta small at idle (**~1% of one core**, `/proc` deltas over
+>   150 s); the win is memory. PR #13808 / issue #13807 / merged as #24120.
+
+### 3c. Corpo do PR #13808 (se o dono quiser editar)
+
+Substituir qualquer frase com "350 MB" ou "11%" por:
+
+> Memory: the renderer patch (merged as #24120) saves ~212 MB of app-tree RSS
+> at p50 on 0.75.0 (571 → 359 MB, −37%), or ~236 MiB PSS on 0.88.0
+> (773.6 → 537.5 MiB). CPU: the measured delta is ~1% of one core at idle; the
+> ~11% figure was an absolute stock reading, not the renderer cost. Full
+> method and raw values: `docs/upstream-13808-measurements.md`.
+
+### 3d. Changelog upstream do #24120
+
+O fragmento mergeado é qualitativo ("uses less memory and less processor
+time") — não cita número, então **não precisa de correção**. Se quiserem um
+número no release note, usar: "saves about 212 MB of app-tree RSS at p50
+(0.75.0, renderer loaded vs skipped)". Não usar 350 MB como economia.
+
+## 4. Checklist de postagem (somente com aprovação do dono)
+
+1. Dono aprova o texto da issue de design
+   ([`upstream-13808-issue-draft.md`](upstream-13808-issue-draft.md)).
+2. Postar a issue; pedir o label `approved` (regra do `CONTRIBUTING.md`:
+   feature nova / dependência nova / refactor grande exige issue aprovada).
+3. Comentar no #13807 linkando a issue e propor fechar como completed.
+4. Comentar no #13808 com o plano de split (texto acima, com o número da
+   issue); fechar como superseded **só depois** que a issue existir.
+5. Se o dono quiser, publicar o doc de medições (ou colar a tabela na issue).
+6. Não republicar o comentário de 2026-12-13; se a issue contradizer algum
+   número dele, uma única nota de correção com link para o doc resolve.
